@@ -104,33 +104,38 @@ fn desired_agy_hook_block(binary: &Path) -> Value {
         "SessionStart": [{
             "hooks": [{
                 "type": "command",
-                "command": format!("{bin} companion bridge hook agy session-start")
+                "command": format!("{bin} companion bridge hook agy session-start"),
+                "timeout": 5
             }]
         }],
         "PreInvocation": [{
             "hooks": [{
                 "type": "command",
-                "command": format!("{bin} companion bridge hook agy pre-invocation")
+                "command": format!("{bin} companion bridge hook agy pre-invocation"),
+                "timeout": 5
             }]
         }],
         "PostToolUse": [{
             "matcher": "edit_file|write_file|run_command",
             "hooks": [{
                 "type": "command",
-                "command": format!("{bin} companion bridge hook agy post-tool-use")
+                "command": format!("{bin} companion bridge hook agy post-tool-use"),
+                "timeout": 5
             }]
         }],
         "Stop": [{
             "hooks": [{
                 "type": "command",
-                "command": format!("{bin} companion bridge hook agy stop")
+                "command": format!("{bin} companion bridge hook agy stop"),
+                "timeout": 5
             }]
         }]
     })
 }
 
 /// Merge CSR's `"csr-bridge"` hook block into an agy `hooks.json` document.
-/// Leaves a foreign `"csr-bridge"` key (not running `csr-engine`) untouched.
+/// Leaves a foreign `"csr-bridge"` key (where `command_is_csr` is false) untouched
+/// and logs a warning instead of overwriting the user's hook.
 /// Returns `true` when `doc` changed.
 pub fn merge_agy_hooks(doc: &mut Value, binary: &Path) -> bool {
     let before = doc.clone();
@@ -142,6 +147,10 @@ pub fn merge_agy_hooks(doc: &mut Value, binary: &Path) -> bool {
         .get(AGY_HOOK_KEY)
         .is_some_and(|existing| !agy_hook_entry_is_ours(existing))
     {
+        tracing::warn!(
+            "agy hooks.json already has a non-CSR '{}' entry; leaving it untouched",
+            AGY_HOOK_KEY
+        );
         return false;
     }
     obj.insert(AGY_HOOK_KEY.to_string(), desired_agy_hook_block(binary));

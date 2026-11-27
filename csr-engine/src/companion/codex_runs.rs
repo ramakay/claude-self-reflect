@@ -393,8 +393,9 @@ impl CodexRolloutIndex {
         let reading = week
             // past its reset the figure is the last week's: unavailable
             .filter(|w| w.2.is_none_or(|resets| resets > now))
-            .map(|(_, percent, resets)| {
+            .map(|(at, percent, resets)| {
                 json!({
+                    "at": (at > 0.).then_some(at),
                     "percent": percent,
                     "resets_at": resets,
                     "level": if percent >= RED {
@@ -575,6 +576,7 @@ mod tests {
         assert_eq!(row["tokens"], 51_000);
         assert_eq!(row["minutes"], 10);
         assert_eq!(got["week"]["percent"], 41.4);
+        assert_eq!(got["week"]["at"], NOW - 20.);
         assert!(got["week"]["level"].is_null());
         assert_eq!(
             week_line(&got["week"], 1).split(" · ").next().unwrap(),

@@ -130,6 +130,8 @@ pub struct Limit {
     pub label: String,
     /// Named parts of `used`, stacked from the bottom (a model's share of the week).
     pub parts: Vec<(String, f64)>,
+    /// Epoch seconds when this limit reading was observed (`None` when unknown).
+    pub at: Option<f64>,
 }
 
 /// A window's state from its percent used: red from 90, amber from 75.
@@ -148,7 +150,12 @@ pub fn sev_for(used: f64) -> String {
 /// Codex week, then the Antigravity CLI's groups when it has a reading (agy.rs).
 pub fn limits(c: &Composition) -> Vec<Limit> {
     let mut out = claude_limits(c);
-    super::claude_quota::fold(&mut out, &c.figure["scoped"], c.now);
+    super::claude_quota::fold_at(
+        &mut out,
+        &c.figure["scoped"],
+        c.figure["scoped_at"].as_f64().filter(|t| *t > 0.),
+        c.now,
+    );
     out.extend(codex(c).map(|(n, line)| Limit {
         code: "CX".into(),
         name: "Codex 7D".into(),
@@ -157,6 +164,7 @@ pub fn limits(c: &Composition) -> Vec<Limit> {
         line,
         group: "Codex".into(),
         label: "Weekly".into(),
+        at: c.codex_week["at"].as_f64().filter(|t| *t > 0.),
         ..Limit::default()
     }));
     out.extend(super::agy::limits(&c.figure["agy"], c.now));
@@ -166,6 +174,11 @@ pub fn limits(c: &Composition) -> Vec<Limit> {
 /// Claude's windows: the forecast's, or with no outlook the bare quotas, with no pace.
 fn claude_limits(c: &Composition) -> Vec<Limit> {
     let g = &c.figure;
+    let claude_at = g["at"]
+        .as_f64()
+        .or_else(|| g["outlook"]["at"].as_f64())
+        .or_else(|| g["ctx"]["at"].as_f64())
+        .filter(|t| *t > 0.);
     if let Some(windows) = g["outlook"]["windows"].as_array() {
         return windows
             .iter()
@@ -179,6 +192,7 @@ fn claude_limits(c: &Composition) -> Vec<Limit> {
                 group: "Claude".into(),
                 label: string(&w["name"]).to_owned(),
                 parts: vec![],
+                at: w["at"].as_f64().filter(|t| *t > 0.).or(claude_at),
             })
             .collect();
     }
@@ -210,6 +224,7 @@ fn claude_limits(c: &Composition) -> Vec<Limit> {
                 group: "Claude".into(),
                 label: name.to_owned(),
                 parts: vec![],
+                at: q["at"].as_f64().filter(|t| *t > 0.).or(claude_at),
             }
         })
         .collect()

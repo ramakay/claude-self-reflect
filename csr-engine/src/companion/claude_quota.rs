@@ -69,6 +69,9 @@ pub fn with(limits: Value, paths: &Paths, now: f64, ask: bool) -> Value {
             limits = json!({});
         }
         limits["scoped"] = kept["scoped"].clone();
+        if let Some(ts) = at {
+            limits["scoped_at"] = json!(ts);
+        }
     }
     limits
 }
@@ -186,6 +189,11 @@ pub fn reading(body: &Value, at: f64) -> Value {
 /// Puts a column per model with its own weekly limit after Claude's windows, and stacks each
 /// model's points into the Weekly column, so the week reads as Fable's part and the rest.
 pub fn fold(out: &mut Vec<Limit>, scoped: &Value, now: f64) {
+    fold_at(out, scoped, None, now);
+}
+
+/// [`fold`] carrying the observation timestamp (`at`) onto each added model-limit column.
+pub fn fold_at(out: &mut Vec<Limit>, scoped: &Value, observed_at: Option<f64>, now: f64) {
     let rows: Vec<&Value> = super::array(scoped)
         .iter()
         .filter(|r| r["model"].is_string())
@@ -244,6 +252,7 @@ pub fn fold(out: &mut Vec<Limit>, scoped: &Value, now: f64) {
             line,
             group: "Claude".into(),
             label: model.to_owned(),
+            at: observed_at,
             ..Limit::default()
         }
     });
@@ -381,6 +390,7 @@ mod tests {
         );
         assert_eq!(got["seven_day"]["used_percentage"], 77);
         assert_eq!(got["scoped"][0]["model"], "Fable");
+        assert_eq!(got["scoped_at"], NOW - 60.);
         assert_eq!(with(json!({}), &paths, NOW + SHOWN_FOR, false), json!({}));
     }
 }

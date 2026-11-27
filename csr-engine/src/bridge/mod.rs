@@ -11,6 +11,7 @@ pub mod claude;
 pub mod cli;
 pub mod codex;
 pub mod item;
+pub mod offer;
 pub mod sanitize;
 pub mod scope;
 pub mod setup_agy;

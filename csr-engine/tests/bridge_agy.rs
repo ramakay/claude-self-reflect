@@ -511,6 +511,13 @@ fn setup_agy_merges_idempotently_and_uninstall_restores_cleanly() {
             .unwrap()
             .contains("companion bridge hook agy pre-invocation")
     );
+    for ev in ["SessionStart", "PreInvocation", "PostToolUse", "Stop"] {
+        assert_eq!(
+            hooks_val["csr-bridge"][ev][0]["hooks"][0]["timeout"],
+            json!(5),
+            "each agy hook entry must carry explicit timeout: 5 ({ev})"
+        );
+    }
 
     let mcp_val: Value = serde_json::from_str(&mcp_after_first).unwrap();
     assert_eq!(
@@ -540,4 +547,28 @@ fn setup_agy_merges_idempotently_and_uninstall_restores_cleanly() {
     let mcp_final: Value = serde_json::from_str(&fs::read_to_string(&mcp_path).unwrap()).unwrap();
     assert!(mcp_final["mcpServers"].get("claude-self-reflect").is_none());
     assert!(mcp_final["mcpServers"].get("other-mcp").is_some());
+}
+
+#[test]
+fn setup_agy_leaves_foreign_csr_bridge_key_and_mcp_server_untouched() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let config_dir = home.join(".gemini/config");
+    fs::create_dir_all(&config_dir).unwrap();
+
+    // Non-pretty JSON so any unintended rewrite would break byte equality.
+    let foreign_hooks = r#"{"csr-bridge":{"PreInvocation":[{"hooks":[{"type":"command","command":"/opt/user/my-bridge"}]}]}}"#;
+    let foreign_mcp =
+        r#"{"mcpServers":{"claude-self-reflect":{"command":"/opt/user/custom-mcp","args":[]}}}"#;
+    let hooks_path = config_dir.join("hooks.json");
+    let mcp_path = config_dir.join("mcp_config.json");
+    fs::write(&hooks_path, foreign_hooks).unwrap();
+    fs::write(&mcp_path, foreign_mcp).unwrap();
+
+    let rep =
+        setup_agy::install_into(&home, Path::new("/Users/dev/.local/bin/csr-engine")).unwrap();
+    assert!(!rep.hooks_changed);
+    assert!(!rep.mcp_changed);
+    assert_eq!(fs::read_to_string(&hooks_path).unwrap(), foreign_hooks);
+    assert_eq!(fs::read_to_string(&mcp_path).unwrap(), foreign_mcp);
 }

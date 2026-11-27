@@ -203,6 +203,7 @@ pub fn reading(usage: &Value, credits: Option<&Value>, at: f64) -> Value {
 /// has passed has refilled since the reading: it reads as full. The group's one line under the
 /// chart rides on its tightest window and names the models that share the group's limits.
 pub fn limits(agy: &Value, now: f64) -> Vec<Limit> {
+    let observed_at = agy["at"].as_f64().filter(|t| *t > 0.);
     let credit = agy["credits"]
         .as_f64()
         .filter(|n| *n > 0.)
@@ -234,6 +235,7 @@ pub fn limits(agy: &Value, now: f64) -> Vec<Limit> {
                 sev: super::contract::sev_for(used),
                 group: format!("agy {group}"),
                 label: label.into(),
+                at: observed_at,
                 ..Limit::default()
             };
             cols.push((limit, resets.filter(|r| *r > now)));
@@ -324,6 +326,7 @@ mod tests {
         );
         assert_eq!(cols[1].group, "agy Gemini");
         assert_eq!(cols[1].label, "Weekly");
+        assert_eq!(cols[1].at, Some(NOW));
         assert_eq!(cols[1].used.round(), 15.);
         assert_eq!(cols[1].sev, "ok");
         assert_eq!(
