@@ -442,11 +442,12 @@ pub fn popup_view(item: &Value) -> super::handed::View {
     }];
 
     if let Some(body) = item["body_text"].as_str().filter(|s| !s.is_empty()) {
-        let heading = match item["body_kind"].as_str() {
-            Some("diff") => "Diff".to_string(),
-            Some("file") => "File".to_string(),
-            Some("transcript") => "Turn".to_string(),
-            _ => "Details".to_string(),
+        let (heading, look) = match item["body_kind"].as_str() {
+            Some("diff") => ("Diff".to_string(), Look::Code),
+            Some("file") => ("File".to_string(), Look::Code),
+            Some("tool_output") => ("Output".to_string(), Look::Code),
+            Some("transcript") => ("Turn".to_string(), Look::Plain),
+            _ => ("Details".to_string(), Look::Code),
         };
         let rows: Vec<Row> = body
             .lines()
@@ -459,7 +460,7 @@ pub fn popup_view(item: &Value) -> super::handed::View {
         sections.push(Section {
             heading,
             meta: format!("{} bytes", body.len()),
-            look: Look::Quiet,
+            look,
             rows,
         });
     } else if item["has_body"] == true {
@@ -547,4 +548,55 @@ pub fn accept_handoff_offer(
         "Handed off to {} via the bridge.",
         offer.target_label
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::companion::handed::Look;
+
+    #[test]
+    fn popup_view_uses_monospace_code_without_bullets_for_diff_file_and_tool_output() {
+        for (kind, expect_heading) in [
+            ("diff", "Diff"),
+            ("file", "File"),
+            ("tool_output", "Output"),
+        ] {
+            let item = json!({
+                "origin_label": "Codex",
+                "kind": "file_changed",
+                "caption": "sent",
+                "headline": "Codex edited src/store.rs",
+                "body_kind": kind,
+                "body_text": "--- src/store.rs\n+++ src/store.rs\n@@ -1 +1 @@\n-fn old() {}\n+fn new() {}\n",
+                "has_body": true,
+            });
+            let view = popup_view(&item);
+            assert_eq!(view.sections.len(), 2);
+            assert_eq!(view.sections[1].heading, expect_heading);
+            assert_eq!(
+                view.sections[1].look,
+                Look::Code,
+                "{kind} body must render with Look::Code (no bullets)"
+            );
+            let plain = view.plain_titled("Bridge");
+            assert!(plain.contains("-fn old() {}\n+fn new() {}\n"), "{plain}");
+            assert!(
+                !plain.contains("- -fn old() {}") && !plain.contains("- +fn new() {}"),
+                "plain copy must not prefix diff lines with bullets: {plain}"
+            );
+        }
+
+        let turn_item = json!({
+            "origin_label": "Claude",
+            "kind": "answer",
+            "caption": "read",
+            "headline": "Lead review notes",
+            "body_kind": "transcript",
+            "body_text": "Plain paragraph line",
+            "has_body": true,
+        });
+        let turn_view = popup_view(&turn_item);
+        assert_eq!(turn_view.sections[1].look, Look::Plain);
+    }
 }

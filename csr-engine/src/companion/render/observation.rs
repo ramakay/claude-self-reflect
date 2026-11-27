@@ -1126,6 +1126,8 @@ enum HRow {
         dot: Option<Rgba>,
         indent: f32,
         caption: bool,
+        mono: bool,
+        ink: Option<Rgba>,
         first: bool,
     },
 }
@@ -1144,19 +1146,37 @@ const DOT_CAPTION: f32 = 16.;
 /// The popup's scrolling rows, wrapped to the panel's text width.
 fn handed_rows(f: &Fonts, v: &crate::companion::handed::View, t: &Tokens) -> Vec<HRow> {
     use crate::companion::handed::Look;
-    let (body, caption) = (
+    let (body, caption, code) = (
         sans(POP_BODY_SIZE, t.regular),
         sans(POP_CAPTION_SIZE, t.regular),
+        mono(POP_CAPTION_SIZE, t.regular),
     );
     let mut rows = vec![];
     for section in &v.sections {
         rows.push(HRow::Rule);
         rows.push(HRow::Heading(section.heading.clone(), section.meta.clone()));
         for r in &section.rows {
-            let (st, small, indent, dot) = match section.look {
-                Look::Lead | Look::Plain => (body, false, 0., None),
-                Look::Gold => (body, false, DOT_BODY, Some(t.dream)),
-                Look::Quiet => (caption, true, DOT_CAPTION, Some(t.faint)),
+            let (st, small, is_mono, indent, dot) = match section.look {
+                Look::Lead | Look::Plain => (body, false, false, 0., None),
+                Look::Gold => (body, false, false, DOT_BODY, Some(t.dream)),
+                Look::Quiet => (caption, true, false, DOT_CAPTION, Some(t.faint)),
+                Look::Code => (code, true, true, 0., None),
+            };
+            let line_ink = if is_mono {
+                if r.text.starts_with('+') && !r.text.starts_with("+++") {
+                    Some(t.mint)
+                } else if r.text.starts_with('-') && !r.text.starts_with("---") {
+                    Some(t.warn)
+                } else if r.text.starts_with("@@")
+                    || r.text.starts_with("---")
+                    || r.text.starts_with("+++")
+                {
+                    Some(t.quiet)
+                } else {
+                    None
+                }
+            } else {
+                None
             };
             let (text, bold) = match &r.label {
                 Some(l) => (format!("{l}: {}", r.text), l.chars().count() + 1),
@@ -1174,6 +1194,8 @@ fn handed_rows(f: &Fonts, v: &crate::companion::handed::View, t: &Tokens) -> Vec
                     dot,
                     indent,
                     caption: small,
+                    mono: is_mono,
+                    ink: line_ink,
                     first: i == 0,
                 });
             }
@@ -1252,7 +1274,11 @@ fn overlay_handed(
         sans(POP_CAPTION_SIZE, t.medium),
         sans(POP_CAPTION_SIZE, t.regular),
     );
-    let (body, lead) = (sans(POP_BODY_SIZE, t.regular), sans(POP_BODY_SIZE, t.bold));
+    let (body, lead, code) = (
+        sans(POP_BODY_SIZE, t.regular),
+        sans(POP_BODY_SIZE, t.bold),
+        mono(POP_CAPTION_SIZE, t.regular),
+    );
     let mut cursor = y + P;
     canvas.text(
         f,
@@ -1303,27 +1329,36 @@ fn overlay_handed(
                 dot,
                 indent,
                 caption,
+                mono: is_mono,
+                ink,
                 first,
             } => {
-                let st = if *caption { cap } else { body };
+                let st = if *is_mono {
+                    code
+                } else if *caption {
+                    cap
+                } else {
+                    body
+                };
                 let line_h = if *caption {
                     POP_CAPTION_LINE
                 } else {
                     POP_BODY_LINE
                 };
                 let base = centred(f, st, cursor, line_h);
-                if let (Some(ink), true) = (dot, *first) {
+                if let (Some(dot_ink), true) = (dot, *first) {
                     let r = if *caption { 2.5 } else { 3.25 };
-                    canvas.circle(TEXT_X + r + 1., base - f.cap(st) / 2., r, *ink);
+                    canvas.circle(TEXT_X + r + 1., base - f.cap(st) / 2., r, *dot_ink);
                 }
                 let x = TEXT_X + indent;
+                let text_ink = ink.unwrap_or(t.ink);
                 if *bold > 0 {
                     let head: String = text.chars().take(*bold).collect();
                     let tail: String = text.chars().skip(*bold).collect();
-                    let w = canvas.text(f, &head, x, base, lead, t.ink, A::L);
-                    canvas.text(f, &tail, x + w, base, body, t.ink, A::L);
+                    let w = canvas.text(f, &head, x, base, lead, text_ink, A::L);
+                    canvas.text(f, &tail, x + w, base, body, text_ink, A::L);
                 } else {
-                    canvas.text(f, text, x, base, st, t.ink, A::L);
+                    canvas.text(f, text, x, base, st, text_ink, A::L);
                 }
             }
         }

@@ -40,6 +40,8 @@ pub enum Look {
     Quiet,
     /// Body size, no mark.
     Plain,
+    /// Monospace code / diff / tool-output lines: no bullet mark, +/- diff tinting.
+    Code,
 }
 
 #[derive(Clone, Debug, PartialEq)]
