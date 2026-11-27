@@ -3,14 +3,21 @@ use crate::companion::{paths::valid_id, private};
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::{collections::HashSet, path::Path, process::Stdio, time::Duration};
+use std::{collections::HashSet, fs::File, path::Path, process::Stdio, time::Duration};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     process::Command,
+    time::{sleep_until, Instant},
 };
 
 const SETTINGS: &str = r#"{"toolPermission":"strict","permissions":{"deny":["command(*)","read_file(*)","write_file(*)","read_url(*)","execute_url(*)","unsandboxed(*)","mcp(*)"]}}"#;
 const STATE_ERROR: &str = "neon-error:reader state";
+pub(crate) const READER_BUSY: &str = "neon-denied:reader busy";
+const READER_POLL: Duration = Duration::from_millis(250);
+
+pub(crate) struct ReaderLock {
+    _file: File,
+}
 
 #[derive(Default, Serialize, Deserialize)]
 struct State {
@@ -38,7 +45,7 @@ struct Answer {
     response: String,
     status: String,
     usage: Usage,
-    duration_seconds: f64,
+    duration_seconds: Option<f64>,
 }
 
 fn message(prompt: &str, transcript: &str) -> Result<Vec<u8>, &'static str> {
@@ -84,20 +91,54 @@ fn message(prompt: &str, transcript: &str) -> Result<Vec<u8>, &'static str> {
 }
 
 impl Seat {
+    fn try_reader(&self) -> Result<ReaderLock, &'static str> {
+        let keep = &self.paths.keep;
+        let file = private::open_private(&keep.join("neon/reader.lock"), true, keep)
+            .map_err(|_| STATE_ERROR)?;
+        file.try_lock_exclusive().map_err(|error| {
+            if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() {
+                READER_BUSY
+            } else {
+                STATE_ERROR
+            }
+        })?;
+        Ok(ReaderLock { _file: file })
+    }
+
+    pub(crate) async fn wait_for_reader(
+        &self,
+        deadline: Instant,
+    ) -> Result<ReaderLock, &'static str> {
+        while Instant::now() < deadline {
+            match self.try_reader() {
+                Err(READER_BUSY) => sleep_until((Instant::now() + READER_POLL).min(deadline)).await,
+                result => return result,
+            }
+        }
+        Err(READER_BUSY)
+    }
+
     pub(crate) async fn read(
         &self,
         session: &str,
         prompt: &str,
         now: f64,
     ) -> Result<Value, &'static str> {
+        self.read_locked(session, prompt, now, self.try_reader()?)
+            .await
+    }
+
+    pub(crate) async fn read_locked(
+        &self,
+        session: &str,
+        prompt: &str,
+        now: f64,
+        _reader: ReaderLock,
+    ) -> Result<Value, &'static str> {
         let paths = &self.paths;
         let path = paths
             .kept_file("neon/sessions", session)
             .ok_or(STATE_ERROR)?;
-        let lock = private::open_private(&paths.keep.join("neon/reader.lock"), true, &paths.keep)
-            .map_err(|_| STATE_ERROR)?;
-        lock.try_lock_exclusive()
-            .map_err(|_| "neon-denied:reader busy")?;
         let (at, group) = meter(paths);
         if !at.is_some_and(|t| (0.0..=600.0).contains(&(now - t))) {
             return Err("neon-denied:stale meter");

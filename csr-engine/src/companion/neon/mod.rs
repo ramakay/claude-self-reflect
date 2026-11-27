@@ -8,6 +8,7 @@ use std::{collections::BTreeSet, path::PathBuf};
 
 mod seat;
 mod view;
+pub(crate) use seat::READER_BUSY;
 pub(crate) use view::clean;
 pub const MODEL: &str = "gemini-4-neon-high";
 
@@ -29,7 +30,7 @@ enum Action {
     },
 }
 
-fn selected(paths: &Paths) -> bool {
+pub(super) fn selected(paths: &Paths) -> bool {
     std::env::var("CSR_NO_NEON").as_deref() != Ok("1")
         && std::env::var_os("CSR_READER")
             .map(|s| s.to_string_lossy().into_owned())
@@ -129,7 +130,7 @@ impl Seat {
     }
 }
 
-fn last(paths: &Paths, sid: &str) -> Value {
+pub(super) fn last(paths: &Paths, sid: &str) -> Value {
     paths
         .kept_file("neon/looks", sid)
         .map_or(Value::Null, |p| read_json(&p))
@@ -140,7 +141,10 @@ pub(crate) fn record(paths: &Paths, row: &Value) -> std::io::Result<()> {
         .as_str()
         .and_then(|s| paths.kept_file("neon/looks", s))
     {
-        let receipt = json!({"at":row["at"],"session":row["session"],"outcome":row["outcome"],"tokens":row["tokens"],"usage":row["usage"],"duration_seconds":row["duration_seconds"]});
+        let mut receipt = json!({"at":row["at"],"session":row["session"],"outcome":row["outcome"],"tokens":row["tokens"],"usage":row["usage"],"duration_seconds":row["duration_seconds"]});
+        if let Some(retry) = row.get("reader_retry") {
+            receipt["reader_retry"] = retry.clone();
+        }
         private::write_atomic(&p, &receipt.to_string(), &paths.keep)?;
     }
     Ok(())

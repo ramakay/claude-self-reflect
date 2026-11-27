@@ -25,16 +25,21 @@ use crate::companion::{
         state::{self, strings},
     },
     lease::Step,
+    neon::{Seat, READER_BUSY},
     relay::dispatch::Ctx,
     retire,
     store::MACHINE,
 };
 use anyhow::Result;
 use serde_json::{json, Map, Value};
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Arc, Mutex,
+use std::{
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
+    time::Duration,
 };
+use tokio::time::Instant;
 
 /// The last 50 dreams are never asked again.
 pub const SEEN_KEPT: usize = 50;
@@ -42,6 +47,7 @@ pub const SEEN_KEPT: usize = 50;
 pub const FACTS_KEPT: usize = 400;
 /// The lease is renewed this often while a look runs.
 pub const LEASE_RENEW_MS: f64 = 60_000.;
+const READER_WAIT: Duration = Duration::from_secs(60);
 
 /// What started a look: the main session's own schedule, or the completion of agents (the keys
 /// of their identities).
@@ -125,6 +131,7 @@ async fn lease(cx: &Ctx, step: Step, busy: bool) -> bool {
 #[derive(Clone, Debug)]
 pub struct Spent {
     pub neon: bool,
+    pub reader_retry: Option<&'static str>,
     pub duration_seconds: Option<f64>,
     pub usage: Value,
     pub model: Option<String>,
@@ -139,6 +146,9 @@ fn spent_fields(spent: Option<&Spent>) -> Map<String, Value> {
     if spent.neon {
         fields.insert("reader".into(), json!("neon"));
         fields.insert("duration_seconds".into(), json!(spent.duration_seconds));
+        if let Some(retry) = spent.reader_retry {
+            fields.insert("reader_retry".into(), json!(retry));
+        }
     }
     for name in [
         "input_tokens",
@@ -338,6 +348,36 @@ fn ours(opening: Chapter, change: Change) -> Change {
     })
 }
 
+type ReaderReply = std::result::Result<Value, &'static str>;
+
+async fn retry_neon(
+    cx: &Ctx,
+    tenure: &Tenure,
+    opening: &Chapter,
+    seat: &Seat,
+    prompt: &str,
+) -> Result<(ReaderReply, &'static str)> {
+    let deadline = Instant::now() + READER_WAIT;
+    let reader = match seat.wait_for_reader(deadline).await {
+        Ok(reader) => reader,
+        Err(READER_BUSY) => return Ok((Err(READER_BUSY), "expired")),
+        Err(error) => return Ok((Err(error), "cancelled")),
+    };
+    if !tenure.owns().await || !same(&chapter_of(cx).await?, opening) {
+        return Ok((Err("neon-denied:look expired"), "cancelled"));
+    }
+    if is_busy(cx) {
+        return Ok((Err("neon-denied:note already open"), "cancelled"));
+    }
+    if Instant::now() >= deadline {
+        return Ok((Err(READER_BUSY), "expired"));
+    }
+    let reply = seat
+        .read_locked(&cx.sid, prompt, cx.clock.now() / 1000., reader)
+        .await;
+    Ok((reply, "attempted"))
+}
+
 #[allow(clippy::too_many_lines)]
 async fn look(
     cx: &Ctx,
@@ -458,16 +498,28 @@ async fn look(
         return Ok(());
     }
     trace.forked = true;
+    let mut reader_retry = None;
     let reply = if let Some(seat) = &neon {
-        match seat.read(&session, &prompt, cx.clock.now() / 1000.).await {
+        let initial = seat.read(&session, &prompt, cx.clock.now() / 1000.).await;
+        let reply = if matches!(initial, Err(READER_BUSY)) {
+            let (reply, retry) = retry_neon(cx, tenure, &opening, seat, &prompt).await?;
+            reader_retry = Some(retry);
+            reply
+        } else {
+            initial
+        };
+        match reply {
             Ok(value) => value,
             Err(outcome) => {
                 trace.threw = outcome.starts_with("neon-error:");
                 trace.forked = trace.threw;
-                let chapter = own_chapter(soonish(agent, base)).await?;
+                let chapter = own_chapter(ours(opening.clone(), soonish(agent, base))).await?;
                 let mut extra = more(cx, &pace, last_step, began, &reason, trigger);
                 extra.insert("reader".into(), json!("neon"));
                 extra.insert("model".into(), json!(crate::companion::neon::MODEL));
+                if let Some(retry) = reader_retry {
+                    extra.insert("reader_retry".into(), json!(retry));
+                }
                 if trace.threw {
                     extra.insert("tokens".into(), Value::Null);
                 }
@@ -526,6 +578,7 @@ async fn look(
         };
         Some(Spent {
             neon: neon.is_some(),
+            reader_retry,
             duration_seconds: reply["duration_seconds"].as_f64(),
             usage: reply["usage"].clone(),
             model,
@@ -665,6 +718,21 @@ async fn look(
     );
     let chapter = own_chapter(change).await?;
     if !is_shown {
+        if reader_retry.is_some() {
+            let mut extra = more(cx, &pace, last_step, began, &reason, trigger);
+            extra.extend(thread_record);
+            return look_came_to(
+                cx,
+                tenure,
+                "busy",
+                &chapter,
+                base,
+                used,
+                spent.as_ref(),
+                extra,
+            )
+            .await;
+        }
         return Ok(());
     }
     if !tenure.owns().await {

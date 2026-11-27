@@ -1,6 +1,12 @@
 use super::*;
-use crate::companion::{neon::Seat, paths::Paths};
+use crate::companion::{
+    neon::{Seat, READER_BUSY},
+    paths::Paths,
+    private,
+};
+use fs2::FileExt;
 use std::{fs, io::Write, os::unix::fs::PermissionsExt};
+use tokio::time::Instant;
 
 struct Trial {
     r: Rig,
@@ -74,6 +80,13 @@ impl Trial {
 
     fn output(&self, name: &str) -> String {
         fs::read_to_string(self.seat.paths.keep.join("neon").join(name)).unwrap_or_default()
+    }
+
+    fn hold_reader(&self) -> fs::File {
+        let keep = &self.seat.paths.keep;
+        let reader = private::open_private(&keep.join("neon/reader.lock"), true, keep).unwrap();
+        reader.try_lock_exclusive().unwrap();
+        reader
     }
 
     async fn look(&self) {
@@ -168,6 +181,69 @@ async fn denied_looks_record_the_reason_and_start_neither_reader() {
             format!("neon-denied:{reason}")
         );
     }
+}
+
+#[tokio::test]
+async fn busy_reader_retries_once_when_the_lock_is_released() {
+    let t = Trial::new(true);
+    let reader = t.hold_reader();
+    let release = async {
+        assert_eq!(t.r.of_kind("looking").len(), 1);
+        assert!(t.r.looks().is_empty());
+        assert!(t.output("calls").is_empty());
+        drop(reader);
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(biased; t.look(), release)
+    })
+    .await
+    .unwrap();
+
+    assert!(t.r.forks().is_empty());
+    assert_eq!(t.output("calls").lines().count(), 1);
+    let records = t.r.looks();
+    assert_eq!(records.len(), 1);
+    let record = &records[0];
+    assert_eq!(record["reader_retry"], "attempted");
+    assert_eq!(record["outcome"], "none");
+    assert_eq!(record["same_page"]["line"], "You asked for a test.");
+    let paths = &t.seat.paths;
+    crate::companion::dreams::keep(paths, record).unwrap();
+    let receipt = paths.kept_file("neon/looks", SID).unwrap();
+    let receipt = crate::companion::paths::read_json(&receipt);
+    assert_eq!(receipt["reader_retry"], "attempted");
+    assert_eq!(receipt["outcome"], "none");
+}
+
+#[tokio::test(start_paused = true)]
+async fn busy_reader_records_expiry_after_sixty_seconds() {
+    let t = Trial::new(true);
+    let _reader = t.hold_reader();
+    let start = Instant::now();
+    t.look().await;
+
+    assert!((Duration::from_secs(60)..Duration::from_secs(61)).contains(&start.elapsed()));
+    assert!(t.output("calls").is_empty());
+    assert!(t.r.forks().is_empty());
+    assert_eq!(t.r.looks().len(), 1);
+    let record = t.r.looks().pop().unwrap();
+    assert_eq!(record["reader_retry"], "expired");
+    assert_eq!(record["outcome"], READER_BUSY);
+}
+
+#[tokio::test]
+async fn neon_reply_without_duration_reaches_the_look_record() {
+    let t = Trial::new(true);
+    let dir = t.seat.paths.keep.join("neon");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("omit-duration"), "").unwrap();
+    t.look().await;
+
+    let record = t.r.looks().pop().unwrap();
+    assert_eq!(record["reader"], "neon");
+    assert_eq!(record["outcome"], "none");
+    assert_eq!(record["tokens"], 19);
+    assert!(record["duration_seconds"].is_null());
 }
 
 #[tokio::test]
