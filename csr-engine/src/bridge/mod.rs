@@ -32,6 +32,9 @@ pub const MAX_CHAIN_LEN: usize = 3;
 /// Maximum items injected per turn-boundary hook push.
 pub const PUSH_MAX_ITEMS: usize = 2;
 
+/// Maximum mid-turn addressed injections allowed within one running turn (Tier 1).
+pub const MID_TURN_MAX_PER_TURN: i64 = 3;
+
 /// Maximum UTF-8 byte length of a turn-boundary hook push block (including header and sentinel).
 pub const PUSH_MAX_BYTES: usize = 512;
 

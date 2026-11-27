@@ -51,6 +51,30 @@ pub fn default_path(keep: &Path) -> PathBuf {
     keep.join(DB_FILE)
 }
 
+/// Fast per-session signal file touched when an addressed (`to = session`) item
+/// is published. `PostToolUse` / `PreInvocation(n > 0)` / `Stop` stat this file
+/// BEFORE opening `bridge.db` so the miss path does zero SQLite I/O.
+pub fn addressed_signal_path(keep: &Path, session: &str) -> PathBuf {
+    let hash = blake3::hash(session.as_bytes()).to_hex();
+    keep.join("bridge-pending").join(&hash[..16])
+}
+
+/// True when `session` may have pending addressed items (cheap single `stat(2)`).
+pub fn has_addressed_signal(keep: &Path, session: &str) -> bool {
+    addressed_signal_path(keep, session).is_file()
+}
+
+/// Create `<keep>/bridge-pending/<hash>` with `0700`/`0600` permissions.
+pub fn touch_addressed_signal(keep: &Path, session: &str) {
+    let path = addressed_signal_path(keep, session);
+    let _ = private::write_atomic(&path, "1", keep);
+}
+
+/// Remove `<keep>/bridge-pending/<hash>` once no pending addressed items remain.
+pub fn clear_addressed_signal(keep: &Path, session: &str) {
+    let _ = std::fs::remove_file(addressed_signal_path(keep, session));
+}
+
 /// True when `err` is SQLite lock contention (`SQLITE_BUSY` / `SQLITE_LOCKED`).
 pub fn is_busy_error(err: &anyhow::Error) -> bool {
     err.chain().any(|cause| {
@@ -169,6 +193,55 @@ pub struct BodyPage {
     pub total_bytes: usize,
 }
 
+/// One active stream subscription row in `bridge_subscriptions`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Subscription {
+    pub subscriber_session: String,
+    pub source_session: String,
+    /// Either `"all"` or a comma-separated list of lowercase `ItemKind` names.
+    pub kinds: String,
+    pub since_seq: i64,
+}
+
+/// Normalize and validate a subscription `kinds` specification (`"all"` or
+/// comma-separated `ItemKind` names).
+pub fn normalize_subscription_kinds(kinds: &str) -> Result<String> {
+    let trimmed = kinds.trim().to_ascii_lowercase();
+    if trimmed == "all" {
+        return Ok("all".to_string());
+    }
+    let mut parsed = Vec::new();
+    for part in trimmed.split(',') {
+        let token = part.trim();
+        if token.is_empty() {
+            continue;
+        }
+        let Some(kind) = ItemKind::parse(token) else {
+            bail!("unknown bridge subscription kind: {token}");
+        };
+        let canonical = kind.as_str();
+        if !parsed.contains(&canonical) {
+            parsed.push(canonical);
+        }
+    }
+    if parsed.is_empty() {
+        bail!("bridge subscription kinds must be 'all' or at least one item kind");
+    }
+    Ok(parsed.join(","))
+}
+
+/// True when a stored subscription `kinds` string accepts `kind`.
+pub fn subscription_matches(kinds: &str, kind: ItemKind) -> bool {
+    let trimmed = kinds.trim();
+    if trimmed.eq_ignore_ascii_case("all") {
+        return true;
+    }
+    let target = kind.as_str();
+    trimmed
+        .split(',')
+        .any(|part| part.trim().eq_ignore_ascii_case(target))
+}
+
 /// Snapshot of one room for the companion pane or CLI status.
 #[derive(Debug, Clone, Default)]
 pub struct RoomSnapshot {
@@ -266,11 +339,29 @@ CREATE TABLE IF NOT EXISTS bridge_session_files (
     PRIMARY KEY (session, path)
 );
 
+CREATE TABLE IF NOT EXISTS bridge_subscriptions (
+    subscriber_session TEXT NOT NULL,
+    source_session TEXT NOT NULL,
+    kinds TEXT NOT NULL,
+    since_seq INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (subscriber_session, source_session)
+);
+
+CREATE TABLE IF NOT EXISTS bridge_turn_guards (
+    session TEXT NOT NULL,
+    turn_key TEXT NOT NULL,
+    mid_turn_count INTEGER NOT NULL DEFAULT 0,
+    stop_blocks INTEGER NOT NULL DEFAULT 0,
+    updated_at REAL NOT NULL,
+    PRIMARY KEY (session, turn_key)
+);
+
 CREATE INDEX IF NOT EXISTS idx_bridge_sessions_room ON bridge_sessions(room);
 CREATE INDEX IF NOT EXISTS idx_bridge_sessions_pid ON bridge_sessions(agent_pid);
 CREATE INDEX IF NOT EXISTS idx_bridge_items_room_seq ON bridge_items(room, seq DESC);
 CREATE INDEX IF NOT EXISTS idx_bridge_items_expires ON bridge_items(expires_at);
 CREATE INDEX IF NOT EXISTS idx_bridge_inbox_recipient_state ON bridge_inbox(recipient, state);
+CREATE INDEX IF NOT EXISTS idx_bridge_subscriptions_source ON bridge_subscriptions(source_session);
 "#;
 
 fn tighten_db_files(path: &Path) {
@@ -498,7 +589,7 @@ impl BridgeStore {
         let expires_at = req.observed_at + ttl;
         let id = item_id(&req.room, &req.origin.session, req.kind, &req.event_key);
 
-        let (outcome, wake_sids) = self.with_conn(|conn| {
+        let (outcome, wake_sids, addressed_sids) = self.with_conn(|conn| {
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
 
             // Idempotent retry: return existing item if already committed.
@@ -511,6 +602,7 @@ impl BridgeStore {
                         recipients: 0,
                         redacted_secrets: total_hits,
                     },
+                    Vec::new(),
                     Vec::new(),
                 ));
             }
@@ -561,6 +653,24 @@ impl BridgeStore {
             };
             item.validate()?;
 
+            // Fan out inbox rows atomically to enrolled, active, unmuted peers in the same room.
+            // For stream-only kinds (`turn`), if no active subscriber exists, write ZERO rows
+            // (no bridge_items row, no bridge_bodies row, no wake).
+            let recipients = select_fanout_recipients(&tx, &item, req.observed_at)?;
+            if item.kind.is_stream_only() && recipients.is_empty() {
+                tx.commit()?;
+                return Ok((
+                    PublishOutcome {
+                        item,
+                        created: false,
+                        recipients: 0,
+                        redacted_secrets: total_hits,
+                    },
+                    Vec::new(),
+                    Vec::new(),
+                ));
+            }
+
             let data_json = serde_json::to_string(&item.data)?;
             let chain_json = serde_json::to_string(&item.chain)?;
             tx.execute(
@@ -597,8 +707,6 @@ impl BridgeStore {
                 )?;
             }
 
-            // Fan out inbox rows atomically to enrolled, active, unmuted peers in the same room.
-            let recipients = select_fanout_recipients(&tx, &item, req.observed_at)?;
             for recipient in &recipients {
                 tx.execute(
                     "INSERT OR IGNORE INTO bridge_inbox (recipient, item_id, state)
@@ -610,8 +718,13 @@ impl BridgeStore {
             prune_tx(&tx, req.observed_at)?;
             tx.commit()?;
 
+            let addressed_sids = if item.to.is_some() && !item.kind.is_stream_only() {
+                recipients.clone()
+            } else {
+                Vec::new()
+            };
             let mut wake_sids = recipients.clone();
-            if !wake_sids.contains(&item.origin.session) {
+            if !item.kind.is_stream_only() && !wake_sids.contains(&item.origin.session) {
                 wake_sids.push(item.origin.session.clone());
             }
             Ok((
@@ -622,10 +735,14 @@ impl BridgeStore {
                     redacted_secrets: total_hits,
                 },
                 wake_sids,
+                addressed_sids,
             ))
         })?;
 
         if let Some(keep) = keep_for_wake {
+            for sid in &addressed_sids {
+                touch_addressed_signal(keep, sid);
+            }
             for sid in &wake_sids {
                 let _ = wake::notify(keep, sid, wake::Kind::Now);
             }
@@ -783,13 +900,34 @@ impl BridgeStore {
                 rows
             };
 
+            let subscribed_turn_sources: std::collections::HashSet<String> = {
+                let mut stmt = conn.prepare(
+                    "SELECT source_session, kinds FROM bridge_subscriptions
+                     WHERE subscriber_session = ?1",
+                )?;
+                let rows = stmt
+                    .query_map(params![recipient], |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                rows.into_iter()
+                    .filter(|(_, k)| subscription_matches(k, ItemKind::Turn))
+                    .map(|(src, _)| src)
+                    .collect()
+            };
+
             let mut filtered: Vec<BridgeItem> = all
                 .into_iter()
                 .filter(|item| {
-                    kinds
-                        .map(|ks| ks.contains(&item.kind))
-                        .unwrap_or(true)
+                    if item.kind.is_stream_only() {
+                        let explicit_self = item.origin.session == recipient
+                            && kinds.is_some_and(|ks| ks.contains(&item.kind));
+                        return explicit_self
+                            || subscribed_turn_sources.contains(&item.origin.session);
+                    }
+                    true
                 })
+                .filter(|item| kinds.map(|ks| ks.contains(&item.kind)).unwrap_or(true))
                 .filter(|item| {
                     // Never return items sent to someone else or echoed back through our own chain.
                     item.origin.session == recipient
@@ -848,6 +986,19 @@ impl BridgeStore {
             };
             if item.room != room || item.expires_at <= now {
                 return Ok(None);
+            }
+            if item.kind.is_stream_only() && item.origin.session != recipient {
+                let sub_kinds: Option<String> = conn
+                    .query_row(
+                        "SELECT kinds FROM bridge_subscriptions
+                         WHERE subscriber_session = ?1 AND source_session = ?2",
+                        params![recipient, item.origin.session],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if !sub_kinds.is_some_and(|k| subscription_matches(&k, item.kind)) {
+                    return Ok(None);
+                }
             }
             if let Some(to) = &item.to {
                 if to != recipient && item.origin.session != recipient {
@@ -965,6 +1116,7 @@ impl BridgeStore {
                      WHERE b.recipient = ?1
                        AND i.room = ?2
                        AND i.expires_at > ?3
+                       AND i.kind != 'turn'
                        AND b.state != 'acked'",
                     params![viewer, room, now],
                     |r| r.get(0),
@@ -979,7 +1131,7 @@ impl BridgeStore {
                         summary, data, to_session, trust, chain, caused_by,
                         body_kind, body_bytes, observed_at, expires_at
                  FROM bridge_items
-                 WHERE room = ?1 AND expires_at > ?2
+                 WHERE room = ?1 AND expires_at > ?2 AND kind != 'turn'
                  ORDER BY seq DESC
                  LIMIT ?3",
             )?;
@@ -1007,7 +1159,7 @@ impl BridgeStore {
             let mut h = std::collections::hash_map::DefaultHasher::new();
             let (max_seq, count): (i64, i64) = conn.query_row(
                 "SELECT COALESCE(MAX(seq), 0), COUNT(*) FROM bridge_items
-                 WHERE room = ?1 AND expires_at > ?2",
+                 WHERE room = ?1 AND expires_at > ?2 AND kind != 'turn'",
                 params![room, now],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )?;
@@ -1015,7 +1167,7 @@ impl BridgeStore {
                 "SELECT COUNT(*), SUM(CASE WHEN state='acked' THEN 1 ELSE 0 END)
                  FROM bridge_inbox b
                  JOIN bridge_items i ON i.id = b.item_id
-                 WHERE i.room = ?1",
+                 WHERE i.room = ?1 AND i.kind != 'turn'",
                 params![room],
                 |r| Ok((r.get(0)?, r.get::<_, Option<i64>>(1)?.unwrap_or(0))),
             )?;
@@ -1059,6 +1211,19 @@ impl BridgeStore {
         })
     }
 
+    /// Current highest `seq` in `room` (0 when empty), for anchoring a new
+    /// subscription's `since_seq` after seeding.
+    pub fn room_max_seq(&self, room: &str) -> Result<i64> {
+        self.with_conn(|conn| {
+            conn.query_row(
+                "SELECT COALESCE(MAX(seq), 0) FROM bridge_items WHERE room = ?1",
+                params![room],
+                |r| r.get(0),
+            )
+            .map_err(Into::into)
+        })
+    }
+
     /// List all active rooms and session counts (for CLI status).
     pub fn summary_stats(&self, now: f64) -> Result<(usize, usize, usize)> {
         self.with_conn(|conn| {
@@ -1095,6 +1260,9 @@ fn push_priority(
     recipient: &str,
     recently_edited: &std::collections::HashSet<String>,
 ) -> Option<u8> {
+    if item.kind.is_stream_only() {
+        return None;
+    }
     if item.to.as_deref() == Some(recipient) {
         return Some(0);
     }
@@ -1114,6 +1282,48 @@ fn push_priority(
 }
 
 fn select_fanout_recipients(conn: &Connection, item: &BridgeItem, now: f64) -> Result<Vec<String>> {
+    if item.kind.is_stream_only() {
+        // Stream-only kinds (`turn`) go ONLY to enrolled, active, unmuted
+        // subscribers in the same room that asked for this source's stream.
+        let mut stmt = conn.prepare(
+            "SELECT s.session, s.muted_until, sub.kinds
+             FROM bridge_subscriptions sub
+             JOIN bridge_sessions s ON s.session = sub.subscriber_session
+             WHERE sub.source_session = ?1
+               AND s.room = ?2
+               AND s.left_at IS NULL",
+        )?;
+        let rows = stmt
+            .query_map(params![item.origin.session, item.room], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<f64>>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+
+        let mut out = Vec::new();
+        for (sess, muted_until, kinds) in rows {
+            if sess == item.origin.session || item.chain.iter().any(|h| h == &sess) {
+                continue;
+            }
+            if muted_until.is_some_and(|u| u > now) {
+                continue;
+            }
+            if !subscription_matches(&kinds, item.kind) {
+                continue;
+            }
+            if let Some(target) = &item.to {
+                if target != &sess {
+                    continue;
+                }
+            }
+            out.push(sess);
+        }
+        return Ok(out);
+    }
+
     let mut stmt = conn.prepare(
         "SELECT session, muted_until FROM bridge_sessions
          WHERE room = ?1 AND left_at IS NULL",
@@ -1142,7 +1352,30 @@ fn select_fanout_recipients(conn: &Connection, item: &BridgeItem, now: f64) -> R
     Ok(out)
 }
 
+fn has_pending_addressed_conn(conn: &Connection, recipient: &str, now: f64) -> Result<bool> {
+    let exists: Option<i64> = conn
+        .query_row(
+            "SELECT 1
+             FROM bridge_inbox b
+             JOIN bridge_items i ON i.id = b.item_id
+             WHERE b.recipient = ?1
+               AND b.state = 'pending'
+               AND i.to_session = ?1
+               AND i.kind != 'turn'
+               AND i.expires_at > ?2
+             LIMIT 1",
+            params![recipient, now],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(exists.is_some())
+}
+
 fn prune_tx(tx: &Connection, now: f64) -> Result<()> {
+    tx.execute(
+        "DELETE FROM bridge_turn_guards WHERE updated_at <= ?1",
+        params![now - DEFAULT_TTL_SECS],
+    )?;
     tx.execute(
         "DELETE FROM bridge_inbox WHERE item_id IN (SELECT id FROM bridge_items WHERE expires_at <= ?1)",
         params![now],
@@ -1418,363 +1651,9 @@ pub fn explicit_join(
     )
 }
 
+#[path = "store_delivery.rs"]
+mod delivery;
+
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::bridge::item::room_id;
-    use crate::redact::DisabledForTest;
-    use serde_json::json;
-
-    fn test_store() -> (tempfile::TempDir, PathBuf, BridgeStore) {
-        let dir = tempfile::tempdir().unwrap();
-        let keep = dir.path().join("keep");
-        let db = default_path(&keep);
-        let store = BridgeStore::open(&db).unwrap();
-        (dir, keep, store)
-    }
-
-    fn enroll(store: &BridgeStore, provider: Provider, session: &str, room: &str, now: f64) {
-        let origin = Origin {
-            provider,
-            session: session.into(),
-            worktree: "/repo".into(),
-        };
-        explicit_join(store, room, &origin, None, now).unwrap();
-    }
-
-    fn make_req(
-        room: &str,
-        provider: Provider,
-        session: &str,
-        kind: ItemKind,
-        summary: &str,
-        event_key: &str,
-        now: f64,
-    ) -> PublishRequest {
-        PublishRequest {
-            room: room.into(),
-            origin: Origin {
-                provider,
-                session: session.into(),
-                worktree: "/repo".into(),
-            },
-            kind,
-            summary: summary.into(),
-            data: json!({}),
-            to: None,
-            body: None,
-            enforce_body_cap: true,
-            trust: Trust::Observed,
-            event_key: event_key.into(),
-            caused_by: None,
-            observed_at: now,
-            ttl_secs: None,
-        }
-    }
-
-    #[test]
-    fn private_wal_permissions_retry_idempotence_and_restart_persistence() {
-        let (_dir, keep, store) = test_store();
-        let room = room_id("/repo/.git");
-        enroll(&store, Provider::Claude, "s-claude", &room, 100.0);
-        enroll(&store, Provider::Agy, "s-agy", &room, 100.0);
-
-        let req = make_req(
-            &room,
-            Provider::Claude,
-            "s-claude",
-            ItemKind::Blocker,
-            "Build blocked on missing fixture",
-            "ev-1",
-            101.0,
-        );
-        let first = store.publish(req.clone(), Some(&keep)).unwrap();
-        assert!(first.created);
-        assert_eq!(first.recipients, 1);
-
-        // Retry with same event_key produces 0 duplicate items and 0 duplicate inbox rows.
-        let retry = store.publish(req, None).unwrap();
-        assert!(!retry.created);
-        assert_eq!(retry.item.id, first.item.id);
-        assert_eq!(retry.item.seq, first.item.seq);
-
-        // Verify 0700 folder and 0600 db/wal files.
-        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode(&keep), 0o700);
-        assert_eq!(mode(store.path()), 0o600);
-        let mut wal = store.path().as_os_str().to_os_string();
-        wal.push("-wal");
-        assert_eq!(mode(Path::new(&wal)), 0o600);
-
-        // Reopen across restart: item and pending inbox row survive.
-        let db_path = store.path().to_path_buf();
-        drop(store);
-        let reopened = BridgeStore::open(&db_path).unwrap();
-        let pending = reopened.select_for_push("s-agy", 102.0).unwrap();
-        assert_eq!(pending.len(), 1);
-        assert_eq!(pending[0].id, first.item.id);
-    }
-
-    #[test]
-    fn room_isolation_leave_and_mute_prevent_delivery_and_catchup_burst() {
-        let (_dir, _keep, store) = test_store();
-        let room_a = room_id("/repo-a/.git");
-        let room_b = room_id("/repo-b/.git");
-        enroll(&store, Provider::Claude, "a1", &room_a, 100.0);
-        enroll(&store, Provider::Agy, "a2", &room_a, 100.0);
-        enroll(&store, Provider::Codex, "a3-left", &room_a, 100.0);
-        enroll(&store, Provider::Codex, "a4-muted", &room_a, 100.0);
-        enroll(&store, Provider::Agy, "b1-other", &room_b, 100.0);
-
-        store.mark_session_left("a3-left", 101.0).unwrap();
-        store.mute_session("a4-muted", Some(500.0), 101.0).unwrap();
-
-        let out = store
-            .publish(
-                make_req(
-                    &room_a,
-                    Provider::Claude,
-                    "a1",
-                    ItemKind::Blocker,
-                    "Room A blocker",
-                    "ev-room-a",
-                    102.0,
-                ),
-                None,
-            )
-            .unwrap();
-        assert_eq!(out.recipients, 1, "only a2 should receive");
-        assert_eq!(store.select_for_push("a2", 103.0).unwrap().len(), 1);
-        assert!(store.select_for_push("a3-left", 103.0).unwrap().is_empty());
-        assert!(store.select_for_push("a4-muted", 103.0).unwrap().is_empty());
-        assert!(store.select_for_push("b1-other", 103.0).unwrap().is_empty());
-
-        // Unmuting a4-muted must NOT cause a catch-up burst of items sent while muted.
-        store.unmute_session("a4-muted").unwrap();
-        assert!(store.select_for_push("a4-muted", 104.0).unwrap().is_empty());
-    }
-
-    #[test]
-    fn three_hop_echo_chain_and_cycle_are_rejected() {
-        let (_dir, _keep, store) = test_store();
-        let room = room_id("/repo/.git");
-        enroll(&store, Provider::Claude, "A", &room, 100.0);
-        enroll(&store, Provider::Agy, "B", &room, 100.0);
-        enroll(&store, Provider::Codex, "C", &room, 100.0);
-        enroll(&store, Provider::Claude, "D", &room, 100.0);
-
-        let h1 = store
-            .publish(
-                make_req(
-                    &room,
-                    Provider::Claude,
-                    "A",
-                    ItemKind::Ask,
-                    "Q1",
-                    "k1",
-                    101.0,
-                ),
-                None,
-            )
-            .unwrap();
-        let mut r2 = make_req(
-            &room,
-            Provider::Agy,
-            "B",
-            ItemKind::Answer,
-            "A1",
-            "k2",
-            102.0,
-        );
-        r2.caused_by = Some(h1.item.id.clone());
-        let h2 = store.publish(r2, None).unwrap();
-        assert_eq!(h2.item.chain, vec!["B", "A"]);
-
-        // A trying to echo B's reply to A back into the loop is rejected.
-        let mut loop_req = make_req(
-            &room,
-            Provider::Claude,
-            "A",
-            ItemKind::Decision,
-            "Loop back",
-            "k-loop",
-            103.0,
-        );
-        loop_req.caused_by = Some(h2.item.id.clone());
-        assert!(store.publish(loop_req, None).is_err());
-
-        // Hop 3 (C) succeeds (chain = [C, B, A], len 3), then Hop 4 (D) is rejected (> MAX_CHAIN_LEN).
-        let mut r3 = make_req(
-            &room,
-            Provider::Codex,
-            "C",
-            ItemKind::Decision,
-            "Hop3",
-            "k3",
-            104.0,
-        );
-        r3.caused_by = Some(h2.item.id);
-        let h3 = store.publish(r3, None).unwrap();
-        assert_eq!(h3.item.chain.len(), 3);
-
-        let mut r4 = make_req(
-            &room,
-            Provider::Claude,
-            "D",
-            ItemKind::Decision,
-            "Hop4",
-            "k4",
-            105.0,
-        );
-        r4.caused_by = Some(h3.item.id);
-        assert!(store.publish(r4, None).is_err());
-    }
-
-    #[test]
-    fn secret_canaries_never_reach_sqlite_or_wal_bytes_and_scrub_off_writes_zero_rows() {
-        let (_dir, _keep, store) = test_store();
-        let room = room_id("/repo/.git");
-        enroll(&store, Provider::Claude, "s1", &room, 100.0);
-        enroll(&store, Provider::Agy, "s2", &room, 100.0);
-
-        let secret = format!("ghp_{}", "Q9w8E7r6".repeat(5));
-        let bearer = format!("tok_live_{}", "112233445566778899");
-        let mut req = make_req(
-            &room,
-            Provider::Claude,
-            "s1",
-            ItemKind::FileChanged,
-            &format!("Edited auth.rs with {secret}"),
-            "ev-sec",
-            101.0,
-        );
-        req.body = Some((
-            BodyKind::Diff,
-            format!("+Authorization: Bearer {bearer}\n+const KEY = \"{secret}\";"),
-        ));
-        req.data = json!({"path": "src/auth.rs", "token": secret});
-
-        let out = store.publish(req, None).unwrap();
-        assert!(out.redacted_secrets >= 3);
-
-        // Scan raw SQLite DB and -wal file bytes: zero secret canary bytes may appear!
-        for suffix in ["", "-wal"] {
-            let mut p = store.path().as_os_str().to_os_string();
-            p.push(suffix);
-            if let Ok(bytes) = std::fs::read(PathBuf::from(p)) {
-                let text = String::from_utf8_lossy(&bytes);
-                assert!(!text.contains(&secret), "raw {suffix} leaked github token");
-                assert!(!text.contains(&bearer), "raw {suffix} leaked bearer token");
-            }
-        }
-
-        // With CSR_NO_SECRET_SCRUB=1, publish fails closed and writes 0 rows.
-        {
-            let _off = DisabledForTest::set(true);
-            let res = store.publish(
-                make_req(
-                    &room,
-                    Provider::Claude,
-                    "s1",
-                    ItemKind::Decision,
-                    "Clean text while scrub is off",
-                    "ev-off",
-                    102.0,
-                ),
-                None,
-            );
-            assert!(res.is_err());
-        }
-        let pulled = store.pull_list("s2", &room, None, None, 20, 103.0).unwrap();
-        assert_eq!(pulled.len(), 1, "0 rows written while scrub was off");
-    }
-
-    #[test]
-    fn push_priority_and_body_paging_and_hook_busy_timeout() {
-        let (_dir, _keep, store) = test_store();
-        let room = room_id("/repo/.git");
-        enroll(&store, Provider::Claude, "s1", &room, 100.0);
-        enroll(&store, Provider::Agy, "s2", &room, 100.0);
-        store
-            .record_touched_file("s2", "src/hot.rs", 100.0)
-            .unwrap();
-
-        // Routine decision: pull-only, NOT pushed.
-        store
-            .publish(
-                make_req(
-                    &room,
-                    Provider::Claude,
-                    "s1",
-                    ItemKind::Decision,
-                    "Routine choice",
-                    "d1",
-                    101.0,
-                ),
-                None,
-            )
-            .unwrap();
-        assert!(store.select_for_push("s2", 102.0).unwrap().is_empty());
-
-        // Colliding file edit + direct ask -> direct ask wins priority 0, colliding edit is priority 2.
-        let mut fc = make_req(
-            &room,
-            Provider::Claude,
-            "s1",
-            ItemKind::FileChanged,
-            "Edited src/hot.rs",
-            "f1",
-            103.0,
-        );
-        fc.data = json!({"path": "src/hot.rs"});
-        fc.body = Some((BodyKind::Diff, "x".repeat(25_000)));
-        let fc_out = store.publish(fc, None).unwrap();
-
-        let mut ask = make_req(
-            &room,
-            Provider::Claude,
-            "s1",
-            ItemKind::Ask,
-            "Check this?",
-            "a1",
-            104.0,
-        );
-        ask.to = Some("s2".into());
-        let ask_out = store.publish(ask, None).unwrap();
-
-        let pushed = store.select_for_push("s2", 105.0).unwrap();
-        assert_eq!(pushed.len(), 2);
-        assert_eq!(pushed[0].id, ask_out.item.id, "addressed item ranks first");
-        assert_eq!(pushed[1].id, fc_out.item.id, "colliding file ranks second");
-
-        // Body paging returns 16 KiB slices within 20 KiB MCP cap.
-        let p1 = store
-            .pull_body("s2", &room, &fc_out.item.id, 0, 106.0)
-            .unwrap()
-            .unwrap();
-        assert_eq!(p1.text.len(), PULL_PAGE_BYTES);
-        assert_eq!(p1.next_offset, Some(PULL_PAGE_BYTES));
-        let p2 = store
-            .pull_body("s2", &room, &fc_out.item.id, p1.next_offset.unwrap(), 106.0)
-            .unwrap()
-            .unwrap();
-        assert_eq!(p2.text.len(), 25_000 - PULL_PAGE_BYTES);
-        assert_eq!(p2.next_offset, None);
-
-        // Held write lock causes hook connection (10 ms busy) to fail fast instead of blocking.
-        let locker = Connection::open(store.path()).unwrap();
-        locker.execute_batch("BEGIN EXCLUSIVE").unwrap();
-        let hook_store = BridgeStore::open_for_hook(store.path()).unwrap();
-        let start = Instant::now();
-        let err = hook_store
-            .mark_pushed("s2", std::slice::from_ref(&ask_out.item.id), 107.0)
-            .unwrap_err();
-        assert!(is_busy_error(&err), "expected busy error, got {err}");
-        assert!(
-            start.elapsed() < Duration::from_millis(250),
-            "hook busy wait took {:?}",
-            start.elapsed()
-        );
-        locker.execute_batch("ROLLBACK").unwrap();
-    }
-}
+#[path = "store_tests.rs"]
+mod tests;

@@ -1,0 +1,501 @@
+//! Subscription streams (`bridge_subscriptions`) and Tier 1 / Tier 2
+//! mid-turn & urgent Stop delivery guards on [`BridgeStore`].
+
+use std::path::Path;
+
+use anyhow::{bail, Result};
+use rusqlite::{params, OptionalExtension};
+use serde_json::Value;
+
+use super::{
+    clear_addressed_signal, has_pending_addressed_conn, load_deliveries,
+    normalize_subscription_kinds, row_to_item, row_to_session, subscription_matches, BridgeStore,
+    ItemView, Subscription,
+};
+use crate::bridge::item::{format_injection, BridgeItem, ItemKind};
+use crate::bridge::MID_TURN_MAX_PER_TURN;
+
+impl BridgeStore {
+    /// Subscribe `subscriber_session` to items from `source_session` (for rubber-duck
+    /// streams, e.g. `kinds = "all"`).
+    pub fn subscribe(
+        &self,
+        subscriber_session: &str,
+        source_session: &str,
+        kinds: &str,
+        since_seq: i64,
+    ) -> Result<()> {
+        let sub = subscriber_session.trim();
+        let src = source_session.trim();
+        if sub.is_empty() || src.is_empty() {
+            bail!("subscriber_session and source_session must be non-empty");
+        }
+        if sub == src {
+            bail!("a session cannot subscribe to itself");
+        }
+        let normalized = normalize_subscription_kinds(kinds)?;
+        let since = since_seq.max(0);
+        self.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO bridge_subscriptions (subscriber_session, source_session, kinds, since_seq)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(subscriber_session, source_session) DO UPDATE SET
+                    kinds = excluded.kinds,
+                    since_seq = excluded.since_seq",
+                params![sub, src, normalized, since],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Remove a subscription row. Returns true when a row was deleted.
+    pub fn unsubscribe(&self, subscriber_session: &str, source_session: &str) -> Result<bool> {
+        self.with_conn(|conn| {
+            let n = conn.execute(
+                "DELETE FROM bridge_subscriptions
+                 WHERE subscriber_session = ?1 AND source_session = ?2",
+                params![subscriber_session, source_session],
+            )?;
+            Ok(n > 0)
+        })
+    }
+
+    /// List all subscriptions owned by `subscriber_session`.
+    pub fn subscriptions_for(&self, subscriber_session: &str) -> Result<Vec<Subscription>> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT subscriber_session, source_session, kinds, since_seq
+                 FROM bridge_subscriptions
+                 WHERE subscriber_session = ?1
+                 ORDER BY source_session ASC",
+            )?;
+            let rows = stmt
+                .query_map(params![subscriber_session], |r| {
+                    Ok(Subscription {
+                        subscriber_session: r.get(0)?,
+                        source_session: r.get(1)?,
+                        kinds: r.get(2)?,
+                        since_seq: r.get(3)?,
+                    })
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        })
+    }
+
+    /// Fast indexed check: true when at least one active, non-left, non-muted
+    /// subscriber in the same room subscribes to `(source_session, kind)`.
+    /// Hooks call this BEFORE building a `turn` body so no subscriber means
+    /// zero extra I/O and zero `turn` rows written.
+    pub fn has_subscriber(&self, source_session: &str, kind: ItemKind, now: f64) -> Result<bool> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT sub.kinds
+                 FROM bridge_subscriptions sub
+                 JOIN bridge_sessions sub_s ON sub_s.session = sub.subscriber_session
+                 JOIN bridge_sessions src_s ON src_s.session = sub.source_session
+                 WHERE sub.source_session = ?1
+                   AND sub_s.room = src_s.room
+                   AND sub_s.left_at IS NULL
+                   AND (sub_s.muted_until IS NULL OR sub_s.muted_until <= ?2)",
+            )?;
+            let rows = stmt
+                .query_map(params![source_session, now], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows.iter().any(|k| subscription_matches(k, kind)))
+        })
+    }
+
+    /// Transfer all subscriptions following `old_source` to `new_source`
+    /// (e.g., when Claude rotates session IDs on `/clear` or `claude -c`).
+    pub fn rebind_subscription_source(&self, old_source: &str, new_source: &str) -> Result<usize> {
+        if old_source == new_source || new_source.trim().is_empty() {
+            return Ok(0);
+        }
+        self.with_conn(|conn| {
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let mut stmt = tx.prepare(
+                "SELECT subscriber_session, kinds, since_seq
+                 FROM bridge_subscriptions WHERE source_session = ?1",
+            )?;
+            let rows = stmt
+                .query_map(params![old_source], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            drop(stmt);
+            let mut moved = 0usize;
+            for (subscriber, kinds, since_seq) in rows {
+                if subscriber == new_source {
+                    continue;
+                }
+                tx.execute(
+                    "INSERT INTO bridge_subscriptions (subscriber_session, source_session, kinds, since_seq)
+                     VALUES (?1, ?2, ?3, ?4)
+                     ON CONFLICT(subscriber_session, source_session) DO UPDATE SET
+                        kinds = excluded.kinds,
+                        since_seq = MAX(bridge_subscriptions.since_seq, excluded.since_seq)",
+                    params![subscriber, new_source, kinds, since_seq],
+                )?;
+                tx.execute(
+                    "DELETE FROM bridge_subscriptions
+                     WHERE subscriber_session = ?1 AND source_session = ?2",
+                    params![subscriber, old_source],
+                )?;
+                moved += 1;
+            }
+            tx.commit()?;
+            Ok(moved)
+        })
+    }
+
+    /// Advance a subscription's `since_seq` watermark monotonically.
+    pub fn advance_subscription(
+        &self,
+        subscriber_session: &str,
+        source_session: &str,
+        since_seq: i64,
+    ) -> Result<bool> {
+        self.with_conn(|conn| {
+            let n = conn.execute(
+                "UPDATE bridge_subscriptions
+                 SET since_seq = MAX(since_seq, ?3)
+                 WHERE subscriber_session = ?1 AND source_session = ?2",
+                params![subscriber_session, source_session, since_seq],
+            )?;
+            Ok(n > 0)
+        })
+    }
+
+    /// Pull unseen items from `source_session` matching `(subscriber_session, source_session)`'s
+    /// subscription filter and `since_seq` watermark.
+    pub fn pull_subscribed(
+        &self,
+        subscriber_session: &str,
+        source_session: &str,
+        limit: usize,
+        now: f64,
+    ) -> Result<Vec<ItemView>> {
+        let limit = limit.clamp(1, 200);
+        self.with_conn(|conn| {
+            let Some(sess) = conn
+                .query_row(
+                    "SELECT session, provider, room, worktree, agent_pid, agent_started_at, last_seen, muted_until, left_at
+                     FROM bridge_sessions WHERE session = ?1",
+                    params![subscriber_session],
+                    row_to_session,
+                )
+                .optional()?
+            else {
+                return Ok(Vec::new());
+            };
+            if sess.left_at.is_some() || sess.muted_until.is_some_and(|u| u > now) {
+                return Ok(Vec::new());
+            }
+            let Some((kinds, since_seq)) = conn
+                .query_row(
+                    "SELECT kinds, since_seq FROM bridge_subscriptions
+                     WHERE subscriber_session = ?1 AND source_session = ?2",
+                    params![subscriber_session, source_session],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+                )
+                .optional()?
+            else {
+                return Ok(Vec::new());
+            };
+
+            let all = {
+                let mut stmt = conn.prepare(
+                    "SELECT seq, id, room, origin_session, origin_provider, kind,
+                            summary, data, to_session, trust, chain, caused_by,
+                            body_kind, body_bytes, observed_at, expires_at
+                     FROM bridge_items
+                     WHERE room = ?1
+                       AND origin_session = ?2
+                       AND seq > ?3
+                       AND expires_at > ?4
+                       AND (to_session IS NULL OR to_session = ?5)
+                     ORDER BY seq ASC",
+                )?;
+                let rows = stmt
+                    .query_map(
+                        params![sess.room, source_session, since_seq, now, subscriber_session],
+                        row_to_item,
+                    )?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                rows
+            };
+
+            let mut filtered: Vec<BridgeItem> = all
+                .into_iter()
+                .filter(|item| subscription_matches(&kinds, item.kind))
+                .filter(|item| !item.chain.iter().any(|h| h == subscriber_session))
+                .take(limit)
+                .collect();
+
+            if !filtered.is_empty() {
+                let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                for item in &filtered {
+                    tx.execute(
+                        "UPDATE bridge_inbox SET state = 'pulled'
+                         WHERE recipient = ?1 AND item_id = ?2 AND state IN ('pending', 'pushed')",
+                        params![subscriber_session, item.id],
+                    )?;
+                }
+                tx.commit()?;
+            }
+
+            let mut out = Vec::with_capacity(filtered.len());
+            for item in filtered.drain(..) {
+                let deliveries = load_deliveries(conn, &item.id, now)?;
+                out.push(ItemView { item, deliveries });
+            }
+            Ok(out)
+        })
+    }
+
+    /// True when `recipient` has at least one pending addressed (`to = recipient`) item.
+    pub fn has_pending_addressed(&self, recipient: &str, now: f64) -> Result<bool> {
+        self.with_conn(|conn| has_pending_addressed_conn(conn, recipient, now))
+    }
+
+    /// Tier 1 (mid-turn): select at most 1 pending addressed (`to = recipient`) item
+    /// for delivery inside a running turn (`PostToolUse` / `PreInvocation(n > 0)`),
+    /// respecting the per-turn limit ([`MID_TURN_MAX_PER_TURN`] = 3).
+    /// Does NOT mark `pushed`; caller must flush stdout first and call [`Self::mark_mid_turn_pushed`].
+    pub fn prepare_mid_turn_push(
+        &self,
+        recipient: &str,
+        turn_key: &str,
+        now: f64,
+    ) -> Result<Option<(String, String)>> {
+        let item = self.with_conn(|conn| {
+            let Some(sess) = conn
+                .query_row(
+                    "SELECT session, provider, room, worktree, agent_pid, agent_started_at, last_seen, muted_until, left_at
+                     FROM bridge_sessions WHERE session = ?1",
+                    params![recipient],
+                    row_to_session,
+                )
+                .optional()?
+            else {
+                return Ok(None);
+            };
+            if sess.left_at.is_some() || sess.muted_until.is_some_and(|u| u > now) {
+                return Ok(None);
+            }
+            let used: i64 = conn
+                .query_row(
+                    "SELECT mid_turn_count FROM bridge_turn_guards
+                     WHERE session = ?1 AND turn_key = ?2",
+                    params![recipient, turn_key],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .unwrap_or(0);
+            if used >= MID_TURN_MAX_PER_TURN {
+                return Ok(None);
+            }
+            let mut stmt = conn.prepare(
+                "SELECT i.seq, i.id, i.room, i.origin_session, i.origin_provider, i.kind,
+                        i.summary, i.data, i.to_session, i.trust, i.chain, i.caused_by,
+                        i.body_kind, i.body_bytes, i.observed_at, i.expires_at
+                 FROM bridge_inbox b
+                 JOIN bridge_items i ON i.id = b.item_id
+                 WHERE b.recipient = ?1
+                   AND b.state = 'pending'
+                   AND i.room = ?2
+                   AND i.to_session = ?1
+                   AND i.kind != 'turn'
+                   AND i.expires_at > ?3
+                 ORDER BY i.seq ASC",
+            )?;
+            let candidates = stmt
+                .query_map(params![recipient, sess.room, now], row_to_item)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(candidates.into_iter().find(|item| {
+                item.origin.session != recipient && !item.chain.iter().any(|h| h == recipient)
+            }))
+        })?;
+        let Some(item) = item else {
+            return Ok(None);
+        };
+        let Some(text) = format_injection(std::slice::from_ref(&item)) else {
+            return Ok(None);
+        };
+        Ok(Some((text, item.id)))
+    }
+
+    /// Commit a Tier 1 mid-turn delivery AFTER stdout flush succeeds: marks the
+    /// inbox row `pushed`, increments the turn guard counter, and clears the
+    /// fast signal file if no pending addressed items remain.
+    pub fn mark_mid_turn_pushed(
+        &self,
+        recipient: &str,
+        turn_key: &str,
+        item_id: &str,
+        keep: Option<&Path>,
+        now: f64,
+    ) -> Result<usize> {
+        let (updated, more) = self.with_conn(|conn| {
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let updated = tx.execute(
+                "UPDATE bridge_inbox SET state = 'pushed', pushed_at = ?3
+                 WHERE recipient = ?1 AND item_id = ?2 AND state = 'pending'",
+                params![recipient, item_id, now],
+            )?;
+            if updated > 0 {
+                tx.execute(
+                    "INSERT INTO bridge_turn_guards (session, turn_key, mid_turn_count, stop_blocks, updated_at)
+                     VALUES (?1, ?2, 1, 0, ?3)
+                     ON CONFLICT(session, turn_key) DO UPDATE SET
+                        mid_turn_count = bridge_turn_guards.mid_turn_count + 1,
+                        updated_at = excluded.updated_at",
+                    params![recipient, turn_key, now],
+                )?;
+            }
+            let more = has_pending_addressed_conn(&tx, recipient, now)?;
+            tx.commit()?;
+            Ok((updated, more))
+        })?;
+        if !more {
+            if let Some(k) = keep {
+                clear_addressed_signal(k, recipient);
+            }
+        }
+        Ok(updated)
+    }
+
+    /// Tier 2 (Stop hook, urgent only): select at most 1 pending addressed item
+    /// with `data.urgent == true`. Returns `None` when `stop_hook_active` is true
+    /// or this turn has already blocked once.
+    pub fn prepare_stop_urgent(
+        &self,
+        recipient: &str,
+        turn_key: &str,
+        stop_hook_active: bool,
+        now: f64,
+    ) -> Result<Option<(String, String)>> {
+        if stop_hook_active {
+            return Ok(None);
+        }
+        let item = self.with_conn(|conn| {
+            let Some(sess) = conn
+                .query_row(
+                    "SELECT session, provider, room, worktree, agent_pid, agent_started_at, last_seen, muted_until, left_at
+                     FROM bridge_sessions WHERE session = ?1",
+                    params![recipient],
+                    row_to_session,
+                )
+                .optional()?
+            else {
+                return Ok(None);
+            };
+            if sess.left_at.is_some() || sess.muted_until.is_some_and(|u| u > now) {
+                return Ok(None);
+            }
+            let blocked: i64 = conn
+                .query_row(
+                    "SELECT stop_blocks FROM bridge_turn_guards
+                     WHERE session = ?1 AND turn_key = ?2",
+                    params![recipient, turn_key],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .unwrap_or(0);
+            if blocked >= 1 {
+                return Ok(None);
+            }
+            let mut stmt = conn.prepare(
+                "SELECT i.seq, i.id, i.room, i.origin_session, i.origin_provider, i.kind,
+                        i.summary, i.data, i.to_session, i.trust, i.chain, i.caused_by,
+                        i.body_kind, i.body_bytes, i.observed_at, i.expires_at
+                 FROM bridge_inbox b
+                 JOIN bridge_items i ON i.id = b.item_id
+                 WHERE b.recipient = ?1
+                   AND b.state = 'pending'
+                   AND i.room = ?2
+                   AND i.to_session = ?1
+                   AND i.kind != 'turn'
+                   AND i.expires_at > ?3
+                 ORDER BY i.seq ASC",
+            )?;
+            let candidates = stmt
+                .query_map(params![recipient, sess.room, now], row_to_item)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(candidates.into_iter().find(|item| {
+                item.origin.session != recipient
+                    && !item.chain.iter().any(|h| h == recipient)
+                    && item.data.get("urgent").and_then(Value::as_bool) == Some(true)
+            }))
+        })?;
+        let Some(item) = item else {
+            return Ok(None);
+        };
+        let Some(text) = format_injection(std::slice::from_ref(&item)) else {
+            return Ok(None);
+        };
+        Ok(Some((text, item.id)))
+    }
+
+    /// Commit a Tier 2 Stop-hook urgent block AFTER stdout flush succeeds.
+    pub fn mark_stop_blocked(
+        &self,
+        recipient: &str,
+        turn_key: &str,
+        item_id: &str,
+        keep: Option<&Path>,
+        now: f64,
+    ) -> Result<usize> {
+        let (updated, more) = self.with_conn(|conn| {
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let updated = tx.execute(
+                "UPDATE bridge_inbox SET state = 'pushed', pushed_at = ?3
+                 WHERE recipient = ?1 AND item_id = ?2 AND state = 'pending'",
+                params![recipient, item_id, now],
+            )?;
+            if updated > 0 {
+                tx.execute(
+                    "INSERT INTO bridge_turn_guards (session, turn_key, mid_turn_count, stop_blocks, updated_at)
+                     VALUES (?1, ?2, 0, 1, ?3)
+                     ON CONFLICT(session, turn_key) DO UPDATE SET
+                        stop_blocks = bridge_turn_guards.stop_blocks + 1,
+                        updated_at = excluded.updated_at",
+                    params![recipient, turn_key, now],
+                )?;
+            }
+            let more = has_pending_addressed_conn(&tx, recipient, now)?;
+            tx.commit()?;
+            Ok((updated, more))
+        })?;
+        if !more {
+            if let Some(k) = keep {
+                clear_addressed_signal(k, recipient);
+            }
+        }
+        Ok(updated)
+    }
+
+    /// Count of recorded Tier 2 Stop blocks (across all sessions or one session).
+    pub fn total_stop_blocks(&self, session: Option<&str>) -> Result<i64> {
+        self.with_conn(|conn| {
+            let count: i64 = match session {
+                Some(s) => conn.query_row(
+                    "SELECT COALESCE(SUM(stop_blocks), 0) FROM bridge_turn_guards WHERE session = ?1",
+                    params![s],
+                    |r| r.get(0),
+                )?,
+                None => conn.query_row(
+                    "SELECT COALESCE(SUM(stop_blocks), 0) FROM bridge_turn_guards",
+                    [],
+                    |r| r.get(0),
+                )?,
+            };
+            Ok(count)
+        })
+    }
+}

@@ -50,8 +50,8 @@ impl Provider {
     }
 }
 
-/// Typed item categories frozen for 10.1.3 (includes `ask`/`answer` for live
-/// threads and Phase 2 consult).
+/// Typed item categories frozen for 10.1.3: 8 shared peer kinds plus `turn`
+/// (rubber-duck subscriber-only stream of host turns).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ItemKind {
@@ -63,10 +63,12 @@ pub enum ItemKind {
     ContextState,
     Ask,
     Answer,
+    Turn,
 }
 
 impl ItemKind {
-    pub const ALL: [Self; 8] = [
+    /// The 8 peer-shared kinds visible to enrolled peers and the companion pane.
+    pub const SHARED: [Self; 8] = [
         Self::Decision,
         Self::FileChanged,
         Self::Blocker,
@@ -76,6 +78,25 @@ impl ItemKind {
         Self::Ask,
         Self::Answer,
     ];
+
+    /// All 9 frozen kinds including subscriber-only `turn`.
+    pub const ALL: [Self; 9] = [
+        Self::Decision,
+        Self::FileChanged,
+        Self::Blocker,
+        Self::Task,
+        Self::WaitingOn,
+        Self::ContextState,
+        Self::Ask,
+        Self::Answer,
+        Self::Turn,
+    ];
+
+    /// True for kinds delivered only to explicit `bridge_subscriptions` readers
+    /// (never pushed in 512 B peer notices and never shown as pane rows by default).
+    pub const fn is_stream_only(self) -> bool {
+        matches!(self, Self::Turn)
+    }
 
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -87,6 +108,7 @@ impl ItemKind {
             Self::ContextState => "context_state",
             Self::Ask => "ask",
             Self::Answer => "answer",
+            Self::Turn => "turn",
         }
     }
 
@@ -100,6 +122,7 @@ impl ItemKind {
             "context_state" => Some(Self::ContextState),
             "ask" => Some(Self::Ask),
             "answer" => Some(Self::Answer),
+            "turn" => Some(Self::Turn),
             _ => None,
         }
     }
@@ -117,6 +140,7 @@ impl ItemKind {
             Self::ContextState => "",
             Self::Ask => "asks",
             Self::Answer => "answered",
+            Self::Turn => "turn",
         }
     }
 }
@@ -369,14 +393,108 @@ pub fn short_sid(session: &str) -> String {
     }
 }
 
+/// One brief tool-call record included in a `turn` item body.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TurnToolBrief {
+    pub name: String,
+    pub detail: String,
+}
+
+/// Per-tool output cap inside a `turn` body before cutting with a marker.
+const TURN_TOOL_DETAIL_CAP: usize = 2048;
+
+/// Cut `text` to `cap` UTF-8 bytes, appending a visible truncation marker when cut.
+pub fn truncate_with_marker(text: &str, cap: usize) -> String {
+    if text.len() <= cap {
+        return text.to_string();
+    }
+    let omitted = text.len().saturating_sub(cap);
+    let marker = format!("\n[... truncated {omitted} bytes ...]");
+    if cap <= marker.len() {
+        return truncate_utf8(text, cap).to_string();
+    }
+    let head_cap = cap - marker.len();
+    let head = truncate_utf8(text, head_cap);
+    let real_omitted = text.len().saturating_sub(head.len());
+    let final_marker = format!("\n[... truncated {real_omitted} bytes ...]");
+    let keep = cap.saturating_sub(final_marker.len());
+    format!("{}{final_marker}", truncate_utf8(text, keep))
+}
+
+/// Extract the single-line summary for a `turn` item from the prompt's first
+/// non-empty line (or fallback label), capped to [`MAX_SUMMARY_BYTES`].
+pub fn turn_summary_from_prompt(prompt: &str, fallback: &str) -> String {
+    let first = prompt
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or(fallback);
+    let single: String = first
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let trimmed = single.trim();
+    let chosen = if trimmed.is_empty() {
+        fallback
+    } else {
+        trimmed
+    };
+    truncate_utf8(chosen, MAX_SUMMARY_BYTES)
+        .trim_end()
+        .to_string()
+}
+
+/// Assemble a `turn` body (full prompt + brief tool calls + reply) bounded to
+/// [`MAX_BODY_BYTES`] (64 KiB), cutting long tool outputs and overall overflow
+/// with an explicit truncation marker.
+pub fn format_turn_body(
+    prompt: Option<&str>,
+    reply: Option<&str>,
+    tools: &[TurnToolBrief],
+) -> String {
+    let mut sections: Vec<String> = Vec::new();
+    if let Some(p) = prompt.map(str::trim).filter(|s| !s.is_empty()) {
+        sections.push(format!("Prompt:\n{p}"));
+    }
+    if !tools.is_empty() {
+        let mut lines = vec!["Tools:".to_string()];
+        for t in tools {
+            let name = t.name.trim();
+            if name.is_empty() {
+                continue;
+            }
+            let detail = t.detail.trim();
+            if detail.is_empty() {
+                lines.push(format!("- {name}"));
+            } else {
+                let cut = truncate_with_marker(detail, TURN_TOOL_DETAIL_CAP);
+                lines.push(format!("- {name}: {cut}"));
+            }
+        }
+        if lines.len() > 1 {
+            sections.push(lines.join("\n"));
+        }
+    }
+    if let Some(r) = reply.map(str::trim).filter(|s| !s.is_empty()) {
+        sections.push(format!("Reply:\n{r}"));
+    }
+    let assembled = sections.join("\n\n");
+    truncate_with_marker(&assembled, MAX_BODY_BYTES)
+}
+
 /// Format at most 2 peer items into the bounded 512-byte turn-boundary prompt
 /// block carrying `BRIDGE_HEADER` and closing `BRIDGE_SENTINEL`.
 ///
+/// Stream-only items (`turn`) are always excluded from 512-byte peer pushes.
 /// With 1 item, the summary gets up to 240 bytes; with 2 items, each summary is
 /// cut on a UTF-8 character boundary to at most 176 bytes (or tighter if needed
 /// so the complete block never exceeds 512 UTF-8 bytes).
 pub fn format_injection(items: &[BridgeItem]) -> Option<String> {
-    let batch: Vec<&BridgeItem> = items.iter().take(PUSH_MAX_ITEMS).collect();
+    let batch: Vec<&BridgeItem> = items
+        .iter()
+        .filter(|i| !i.kind.is_stream_only())
+        .take(PUSH_MAX_ITEMS)
+        .collect();
     if batch.is_empty() {
         return None;
     }
@@ -440,7 +558,7 @@ mod tests {
     }
 
     #[test]
-    fn golden_fixtures_for_all_eight_kinds_and_body_validate() {
+    fn golden_fixtures_for_all_nine_kinds_and_body_validate() {
         let dir = fixtures_dir();
         let expected = [
             ("decision.json", ItemKind::Decision),
@@ -451,6 +569,7 @@ mod tests {
             ("context_state.json", ItemKind::ContextState),
             ("ask.json", ItemKind::Ask),
             ("answer.json", ItemKind::Answer),
+            ("turn.json", ItemKind::Turn),
             ("with_body.json", ItemKind::FileChanged),
         ];
         for (name, kind) in expected {
@@ -465,6 +584,46 @@ mod tests {
                 serde_json::from_str(&serde_json::to_string(&item).unwrap()).unwrap();
             assert_eq!(item, roundtrip, "{name}");
         }
+    }
+
+    #[test]
+    fn turn_items_are_excluded_from_peer_injection_and_turn_bodies_truncate_with_marker() {
+        let room = room_id("/Users/dev/repo/.git");
+        let turn_item = BridgeItem {
+            schema: SCHEMA.into(),
+            id: item_id(&room, "host-1", ItemKind::Turn, "t-1"),
+            seq: 1,
+            room,
+            origin: Origin {
+                provider: Provider::Claude,
+                session: "host-1".into(),
+                worktree: "/Users/dev/repo".into(),
+            },
+            kind: ItemKind::Turn,
+            summary: turn_summary_from_prompt("First line\nSecond line", "turn"),
+            data: serde_json::json!({"turn_id": "t-1"}),
+            to: Some("peer-1".into()),
+            body: None,
+            trust: Trust::Observed,
+            chain: vec!["host-1".into()],
+            caused_by: None,
+            observed_at: 1_795_730_000.0,
+            expires_at: 1_795_816_400.0,
+        };
+        assert_eq!(turn_item.summary, "First line");
+        assert_eq!(format_injection(&[turn_item]), None);
+
+        let long_tool = TurnToolBrief {
+            name: "Bash".into(),
+            detail: "z".repeat(4000),
+        };
+        let body = format_turn_body(
+            Some(&"p".repeat(1000)),
+            Some(&"r".repeat(70_000)),
+            &[long_tool],
+        );
+        assert!(body.len() <= MAX_BODY_BYTES, "len={}", body.len());
+        assert!(body.contains("[... truncated "), "missing marker: {body}");
     }
 
     #[test]

@@ -1,0 +1,699 @@
+use super::*;
+use crate::bridge::item::room_id;
+use crate::redact::DisabledForTest;
+use serde_json::json;
+
+fn test_store() -> (tempfile::TempDir, PathBuf, BridgeStore) {
+    let dir = tempfile::tempdir().unwrap();
+    let keep = dir.path().join("keep");
+    let db = default_path(&keep);
+    let store = BridgeStore::open(&db).unwrap();
+    (dir, keep, store)
+}
+
+fn enroll(store: &BridgeStore, provider: Provider, session: &str, room: &str, now: f64) {
+    let origin = Origin {
+        provider,
+        session: session.into(),
+        worktree: "/repo".into(),
+    };
+    explicit_join(store, room, &origin, None, now).unwrap();
+}
+
+fn make_req(
+    room: &str,
+    provider: Provider,
+    session: &str,
+    kind: ItemKind,
+    summary: &str,
+    event_key: &str,
+    now: f64,
+) -> PublishRequest {
+    PublishRequest {
+        room: room.into(),
+        origin: Origin {
+            provider,
+            session: session.into(),
+            worktree: "/repo".into(),
+        },
+        kind,
+        summary: summary.into(),
+        data: json!({}),
+        to: None,
+        body: None,
+        enforce_body_cap: true,
+        trust: Trust::Observed,
+        event_key: event_key.into(),
+        caused_by: None,
+        observed_at: now,
+        ttl_secs: None,
+    }
+}
+
+#[test]
+fn private_wal_permissions_retry_idempotence_and_restart_persistence() {
+    let (_dir, keep, store) = test_store();
+    let room = room_id("/repo/.git");
+    enroll(&store, Provider::Claude, "s-claude", &room, 100.0);
+    enroll(&store, Provider::Agy, "s-agy", &room, 100.0);
+
+    let req = make_req(
+        &room,
+        Provider::Claude,
+        "s-claude",
+        ItemKind::Blocker,
+        "Build blocked on missing fixture",
+        "ev-1",
+        101.0,
+    );
+    let first = store.publish(req.clone(), Some(&keep)).unwrap();
+    assert!(first.created);
+    assert_eq!(first.recipients, 1);
+
+    // Retry with same event_key produces 0 duplicate items and 0 duplicate inbox rows.
+    let retry = store.publish(req, None).unwrap();
+    assert!(!retry.created);
+    assert_eq!(retry.item.id, first.item.id);
+    assert_eq!(retry.item.seq, first.item.seq);
+
+    // Verify 0700 folder and 0600 db/wal files.
+    let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&keep), 0o700);
+    assert_eq!(mode(store.path()), 0o600);
+    let mut wal = store.path().as_os_str().to_os_string();
+    wal.push("-wal");
+    assert_eq!(mode(Path::new(&wal)), 0o600);
+
+    // Reopen across restart: item and pending inbox row survive.
+    let db_path = store.path().to_path_buf();
+    drop(store);
+    let reopened = BridgeStore::open(&db_path).unwrap();
+    let pending = reopened.select_for_push("s-agy", 102.0).unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].id, first.item.id);
+}
+
+#[test]
+fn room_isolation_leave_and_mute_prevent_delivery_and_catchup_burst() {
+    let (_dir, _keep, store) = test_store();
+    let room_a = room_id("/repo-a/.git");
+    let room_b = room_id("/repo-b/.git");
+    enroll(&store, Provider::Claude, "a1", &room_a, 100.0);
+    enroll(&store, Provider::Agy, "a2", &room_a, 100.0);
+    enroll(&store, Provider::Codex, "a3-left", &room_a, 100.0);
+    enroll(&store, Provider::Codex, "a4-muted", &room_a, 100.0);
+    enroll(&store, Provider::Agy, "b1-other", &room_b, 100.0);
+
+    store.mark_session_left("a3-left", 101.0).unwrap();
+    store.mute_session("a4-muted", Some(500.0), 101.0).unwrap();
+
+    let out = store
+        .publish(
+            make_req(
+                &room_a,
+                Provider::Claude,
+                "a1",
+                ItemKind::Blocker,
+                "Room A blocker",
+                "ev-room-a",
+                102.0,
+            ),
+            None,
+        )
+        .unwrap();
+    assert_eq!(out.recipients, 1, "only a2 should receive");
+    assert_eq!(store.select_for_push("a2", 103.0).unwrap().len(), 1);
+    assert!(store.select_for_push("a3-left", 103.0).unwrap().is_empty());
+    assert!(store.select_for_push("a4-muted", 103.0).unwrap().is_empty());
+    assert!(store.select_for_push("b1-other", 103.0).unwrap().is_empty());
+
+    // Unmuting a4-muted must NOT cause a catch-up burst of items sent while muted.
+    store.unmute_session("a4-muted").unwrap();
+    assert!(store.select_for_push("a4-muted", 104.0).unwrap().is_empty());
+}
+
+#[test]
+fn three_hop_echo_chain_and_cycle_are_rejected() {
+    let (_dir, _keep, store) = test_store();
+    let room = room_id("/repo/.git");
+    enroll(&store, Provider::Claude, "A", &room, 100.0);
+    enroll(&store, Provider::Agy, "B", &room, 100.0);
+    enroll(&store, Provider::Codex, "C", &room, 100.0);
+    enroll(&store, Provider::Claude, "D", &room, 100.0);
+
+    let h1 = store
+        .publish(
+            make_req(
+                &room,
+                Provider::Claude,
+                "A",
+                ItemKind::Ask,
+                "Q1",
+                "k1",
+                101.0,
+            ),
+            None,
+        )
+        .unwrap();
+    let mut r2 = make_req(
+        &room,
+        Provider::Agy,
+        "B",
+        ItemKind::Answer,
+        "A1",
+        "k2",
+        102.0,
+    );
+    r2.caused_by = Some(h1.item.id.clone());
+    let h2 = store.publish(r2, None).unwrap();
+    assert_eq!(h2.item.chain, vec!["B", "A"]);
+
+    // A trying to echo B's reply to A back into the loop is rejected.
+    let mut loop_req = make_req(
+        &room,
+        Provider::Claude,
+        "A",
+        ItemKind::Decision,
+        "Loop back",
+        "k-loop",
+        103.0,
+    );
+    loop_req.caused_by = Some(h2.item.id.clone());
+    assert!(store.publish(loop_req, None).is_err());
+
+    // Hop 3 (C) succeeds (chain = [C, B, A], len 3), then Hop 4 (D) is rejected (> MAX_CHAIN_LEN).
+    let mut r3 = make_req(
+        &room,
+        Provider::Codex,
+        "C",
+        ItemKind::Decision,
+        "Hop3",
+        "k3",
+        104.0,
+    );
+    r3.caused_by = Some(h2.item.id);
+    let h3 = store.publish(r3, None).unwrap();
+    assert_eq!(h3.item.chain.len(), 3);
+
+    let mut r4 = make_req(
+        &room,
+        Provider::Claude,
+        "D",
+        ItemKind::Decision,
+        "Hop4",
+        "k4",
+        105.0,
+    );
+    r4.caused_by = Some(h3.item.id);
+    assert!(store.publish(r4, None).is_err());
+}
+
+#[test]
+fn secret_canaries_never_reach_sqlite_or_wal_bytes_and_scrub_off_writes_zero_rows() {
+    let (_dir, _keep, store) = test_store();
+    let room = room_id("/repo/.git");
+    enroll(&store, Provider::Claude, "s1", &room, 100.0);
+    enroll(&store, Provider::Agy, "s2", &room, 100.0);
+
+    let secret = format!("ghp_{}", "Q9w8E7r6".repeat(5));
+    let bearer = format!("tok_live_{}", "112233445566778899");
+    let mut req = make_req(
+        &room,
+        Provider::Claude,
+        "s1",
+        ItemKind::FileChanged,
+        &format!("Edited auth.rs with {secret}"),
+        "ev-sec",
+        101.0,
+    );
+    req.body = Some((
+        BodyKind::Diff,
+        format!("+Authorization: Bearer {bearer}\n+const KEY = \"{secret}\";"),
+    ));
+    req.data = json!({"path": "src/auth.rs", "token": secret});
+
+    let out = store.publish(req, None).unwrap();
+    assert!(out.redacted_secrets >= 3);
+
+    // Scan raw SQLite DB and -wal file bytes: zero secret canary bytes may appear!
+    for suffix in ["", "-wal"] {
+        let mut p = store.path().as_os_str().to_os_string();
+        p.push(suffix);
+        if let Ok(bytes) = std::fs::read(PathBuf::from(p)) {
+            let text = String::from_utf8_lossy(&bytes);
+            assert!(!text.contains(&secret), "raw {suffix} leaked github token");
+            assert!(!text.contains(&bearer), "raw {suffix} leaked bearer token");
+        }
+    }
+
+    // With CSR_NO_SECRET_SCRUB=1, publish fails closed and writes 0 rows.
+    {
+        let _off = DisabledForTest::set(true);
+        let res = store.publish(
+            make_req(
+                &room,
+                Provider::Claude,
+                "s1",
+                ItemKind::Decision,
+                "Clean text while scrub is off",
+                "ev-off",
+                102.0,
+            ),
+            None,
+        );
+        assert!(res.is_err());
+    }
+    let pulled = store.pull_list("s2", &room, None, None, 20, 103.0).unwrap();
+    assert_eq!(pulled.len(), 1, "0 rows written while scrub was off");
+}
+
+#[test]
+fn push_priority_and_body_paging_and_hook_busy_timeout() {
+    let (_dir, _keep, store) = test_store();
+    let room = room_id("/repo/.git");
+    enroll(&store, Provider::Claude, "s1", &room, 100.0);
+    enroll(&store, Provider::Agy, "s2", &room, 100.0);
+    store
+        .record_touched_file("s2", "src/hot.rs", 100.0)
+        .unwrap();
+
+    // Routine decision: pull-only, NOT pushed.
+    store
+        .publish(
+            make_req(
+                &room,
+                Provider::Claude,
+                "s1",
+                ItemKind::Decision,
+                "Routine choice",
+                "d1",
+                101.0,
+            ),
+            None,
+        )
+        .unwrap();
+    assert!(store.select_for_push("s2", 102.0).unwrap().is_empty());
+
+    // Colliding file edit + direct ask -> direct ask wins priority 0, colliding edit is priority 2.
+    let mut fc = make_req(
+        &room,
+        Provider::Claude,
+        "s1",
+        ItemKind::FileChanged,
+        "Edited src/hot.rs",
+        "f1",
+        103.0,
+    );
+    fc.data = json!({"path": "src/hot.rs"});
+    fc.body = Some((BodyKind::Diff, "x".repeat(25_000)));
+    let fc_out = store.publish(fc, None).unwrap();
+
+    let mut ask = make_req(
+        &room,
+        Provider::Claude,
+        "s1",
+        ItemKind::Ask,
+        "Check this?",
+        "a1",
+        104.0,
+    );
+    ask.to = Some("s2".into());
+    let ask_out = store.publish(ask, None).unwrap();
+
+    let pushed = store.select_for_push("s2", 105.0).unwrap();
+    assert_eq!(pushed.len(), 2);
+    assert_eq!(pushed[0].id, ask_out.item.id, "addressed item ranks first");
+    assert_eq!(pushed[1].id, fc_out.item.id, "colliding file ranks second");
+
+    // Body paging returns 16 KiB slices within 20 KiB MCP cap.
+    let p1 = store
+        .pull_body("s2", &room, &fc_out.item.id, 0, 106.0)
+        .unwrap()
+        .unwrap();
+    assert_eq!(p1.text.len(), PULL_PAGE_BYTES);
+    assert_eq!(p1.next_offset, Some(PULL_PAGE_BYTES));
+    let p2 = store
+        .pull_body("s2", &room, &fc_out.item.id, p1.next_offset.unwrap(), 106.0)
+        .unwrap()
+        .unwrap();
+    assert_eq!(p2.text.len(), 25_000 - PULL_PAGE_BYTES);
+    assert_eq!(p2.next_offset, None);
+
+    // Held write lock causes hook connection (10 ms busy) to fail fast instead of blocking.
+    let locker = Connection::open(store.path()).unwrap();
+    locker.execute_batch("BEGIN EXCLUSIVE").unwrap();
+    let hook_store = BridgeStore::open_for_hook(store.path()).unwrap();
+    let start = Instant::now();
+    let err = hook_store
+        .mark_pushed("s2", std::slice::from_ref(&ask_out.item.id), 107.0)
+        .unwrap_err();
+    assert!(is_busy_error(&err), "expected busy error, got {err}");
+    assert!(
+        start.elapsed() < Duration::from_millis(250),
+        "hook busy wait took {:?}",
+        start.elapsed()
+    );
+    locker.execute_batch("ROLLBACK").unwrap();
+}
+
+#[test]
+fn no_subscriber_writes_zero_turn_rows_and_zero_bodies() {
+    let (_dir, _keep, store) = test_store();
+    let room = room_id("/repo/.git");
+    enroll(&store, Provider::Claude, "host-claude", &room, 100.0);
+    enroll(&store, Provider::Codex, "peer-codex", &room, 100.0);
+
+    assert!(!store
+        .has_subscriber("host-claude", ItemKind::Turn, 101.0)
+        .unwrap());
+
+    let mut req = make_req(
+        &room,
+        Provider::Claude,
+        "host-claude",
+        ItemKind::Turn,
+        "Private prompt with no duck subscribed",
+        "turn-nosub-1",
+        101.0,
+    );
+    req.body = Some((
+        BodyKind::Transcript,
+        "Prompt:\nFull private transcript".into(),
+    ));
+    let out = store.publish(req, None).unwrap();
+    assert!(!out.created, "no subscriber must not create a turn row");
+    assert_eq!(out.recipients, 0);
+
+    let (sessions, items, pending) = store.summary_stats(102.0).unwrap();
+    assert_eq!(sessions, 2);
+    assert_eq!(items, 0, "bridge_items must hold 0 turn rows");
+    assert_eq!(pending, 0, "bridge_inbox must hold 0 rows");
+    assert_eq!(store.room_max_seq(&room).unwrap(), 0);
+}
+
+#[test]
+fn turn_items_bypass_peer_push_and_pane_and_reach_only_subscribers() {
+    let (_dir, _keep, store) = test_store();
+    let room = room_id("/repo/.git");
+    enroll(&store, Provider::Claude, "host-claude", &room, 100.0);
+    enroll(&store, Provider::Codex, "peer-codex", &room, 100.0);
+    enroll(&store, Provider::Agy, "duck-neon", &room, 100.0);
+
+    // Duck subscribes to host-claude with kinds = all. Ordinary peer does not subscribe.
+    store
+        .subscribe("duck-neon", "host-claude", "all", 0)
+        .unwrap();
+    assert!(store
+        .has_subscriber("host-claude", ItemKind::Turn, 100.5)
+        .unwrap());
+    let subs = store.subscriptions_for("duck-neon").unwrap();
+    assert_eq!(subs.len(), 1);
+    assert_eq!(subs[0].source_session, "host-claude");
+    assert_eq!(subs[0].kinds, "all");
+    assert_eq!(subs[0].since_seq, 0);
+
+    // Publish a turn with a 25 KiB body (tests 64 KiB cap + 16 KiB paging).
+    let mut turn_req = make_req(
+        &room,
+        Provider::Claude,
+        "host-claude",
+        ItemKind::Turn,
+        "Why does the WAL checkpoint stall?",
+        "turn-1",
+        101.0,
+    );
+    turn_req.data = json!({"turn_id": "turn-1", "phase": "complete"});
+    turn_req.body = Some((BodyKind::Transcript, "t".repeat(25_000)));
+    let published = store.publish(turn_req, None).unwrap();
+    assert!(published.created);
+    assert_eq!(
+        published.recipients, 1,
+        "only subscribed duck receives turn inbox row"
+    );
+
+    // Even an addressed turn item to an unsubscribed peer is dropped (0 rows, 0 pushes).
+    let mut addressed_turn = make_req(
+        &room,
+        Provider::Claude,
+        "host-claude",
+        ItemKind::Turn,
+        "Second host turn",
+        "turn-2",
+        102.0,
+    );
+    addressed_turn.to = Some("peer-codex".into());
+    let dropped = store.publish(addressed_turn, None).unwrap();
+    assert!(!dropped.created);
+    assert_eq!(dropped.recipients, 0);
+
+    // Ordinary peer sees zero turns in push, pull_list, or pull_body.
+    assert!(store
+        .select_for_push("peer-codex", 103.0)
+        .unwrap()
+        .is_empty());
+    assert!(store
+        .pull_list("peer-codex", &room, None, None, 20, 103.0)
+        .unwrap()
+        .is_empty());
+    assert!(store
+        .pull_list(
+            "peer-codex",
+            &room,
+            None,
+            Some(&[ItemKind::Turn]),
+            20,
+            103.0
+        )
+        .unwrap()
+        .is_empty());
+    assert!(store
+        .pull_body("peer-codex", &room, &published.item.id, 0, 103.0)
+        .unwrap()
+        .is_none());
+
+    // Companion pane snapshot excludes turn rows and unread counts by default.
+    let snap = store
+        .room_snapshot(&room, Some("duck-neon"), 20, 103.0)
+        .unwrap();
+    assert!(snap.items.is_empty(), "pane snapshot must hide turn rows");
+    assert_eq!(snap.unread_count, 0);
+
+    // Duck does NOT get turn items in 512 B peer push either; it pulls its subscription stream.
+    assert!(store
+        .select_for_push("duck-neon", 103.0)
+        .unwrap()
+        .is_empty());
+    let stream = store
+        .pull_subscribed("duck-neon", "host-claude", 20, 103.0)
+        .unwrap();
+    assert_eq!(stream.len(), 1);
+    assert_eq!(stream[0].item.id, published.item.id);
+    assert_eq!(stream[0].item.kind, ItemKind::Turn);
+
+    // Duck reads paged 16 KiB body of the turn item.
+    let p1 = store
+        .pull_body("duck-neon", &room, &published.item.id, 0, 103.0)
+        .unwrap()
+        .unwrap();
+    assert_eq!(p1.text.len(), PULL_PAGE_BYTES);
+    assert_eq!(p1.next_offset, Some(PULL_PAGE_BYTES));
+    let p2 = store
+        .pull_body(
+            "duck-neon",
+            &room,
+            &published.item.id,
+            p1.next_offset.unwrap(),
+            103.0,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(p2.text.len(), 25_000 - PULL_PAGE_BYTES);
+    assert_eq!(p2.next_offset, None);
+
+    // Advancing subscription cursor hides already-consumed turns.
+    assert!(store
+        .advance_subscription("duck-neon", "host-claude", published.item.seq)
+        .unwrap());
+    assert!(store
+        .pull_subscribed("duck-neon", "host-claude", 20, 104.0)
+        .unwrap()
+        .is_empty());
+
+    // Rebinding source across `/clear` transfers the duck's subscription cleanly.
+    enroll(
+        &store,
+        Provider::Claude,
+        "host-claude-cleared",
+        &room,
+        104.5,
+    );
+    assert_eq!(
+        store
+            .rebind_subscription_source("host-claude", "host-claude-cleared")
+            .unwrap(),
+        1
+    );
+    assert!(!store
+        .has_subscriber("host-claude", ItemKind::Turn, 104.6)
+        .unwrap());
+    assert!(store
+        .has_subscriber("host-claude-cleared", ItemKind::Turn, 104.6)
+        .unwrap());
+    let after_clear = store
+        .publish(
+            make_req(
+                &room,
+                Provider::Claude,
+                "host-claude-cleared",
+                ItemKind::Turn,
+                "Post-clear turn",
+                "turn-clear-1",
+                104.7,
+            ),
+            None,
+        )
+        .unwrap();
+    assert!(after_clear.created);
+    assert_eq!(after_clear.recipients, 1);
+
+    // Unsubscribing stops future turn capture (0 rows written).
+    assert!(store
+        .unsubscribe("duck-neon", "host-claude-cleared")
+        .unwrap());
+    let after_unsub = store
+        .publish(
+            make_req(
+                &room,
+                Provider::Claude,
+                "host-claude-cleared",
+                ItemKind::Turn,
+                "Turn after unsubscribe",
+                "turn-3",
+                105.0,
+            ),
+            None,
+        )
+        .unwrap();
+    assert!(!after_unsub.created);
+    assert_eq!(after_unsub.recipients, 0);
+}
+
+#[test]
+fn mid_turn_addressed_delivery_cap_fast_signal_and_stop_urgent_guards() {
+    let (_dir, keep, store) = test_store();
+    let room = room_id("/repo/.git");
+    enroll(&store, Provider::Claude, "host", &room, 100.0);
+    enroll(&store, Provider::Agy, "neon", &room, 100.0);
+
+    // Initially no fast signal file exists -> PostToolUse miss path skips SQLite completely.
+    assert!(!has_addressed_signal(&keep, "host"));
+
+    // Broadcast item does NOT touch addressed signal and is NOT returned by mid-turn push.
+    store
+        .publish(
+            make_req(
+                &room,
+                Provider::Agy,
+                "neon",
+                ItemKind::Blocker,
+                "Room-wide blocker",
+                "bcast-1",
+                101.0,
+            ),
+            Some(&keep),
+        )
+        .unwrap();
+    assert!(!has_addressed_signal(&keep, "host"));
+    assert!(store
+        .prepare_mid_turn_push("host", "turn-1", 101.5)
+        .unwrap()
+        .is_none());
+
+    // Publish 4 addressed items -> touches fast signal; mid-turn delivers at most 3 per turn.
+    let mut ids = Vec::new();
+    for i in 0..4 {
+        let mut req = make_req(
+            &room,
+            Provider::Agy,
+            "neon",
+            ItemKind::Ask,
+            &format!("Addressed question {i}"),
+            &format!("addr-{i}"),
+            102.0 + i as f64,
+        );
+        req.to = Some("host".into());
+        if i == 3 {
+            req.data = json!({"urgent": true});
+        }
+        let out = store.publish(req, Some(&keep)).unwrap();
+        ids.push(out.item.id);
+    }
+    assert!(has_addressed_signal(&keep, "host"));
+
+    for expected_id in ids.iter().take(3) {
+        let (text, got_id) = store
+            .prepare_mid_turn_push("host", "turn-1", 110.0)
+            .unwrap()
+            .expect("expected mid-turn item");
+        assert_eq!(&got_id, expected_id);
+        assert!(text.len() <= crate::bridge::PUSH_MAX_BYTES);
+        assert_eq!(
+            store
+                .mark_mid_turn_pushed("host", "turn-1", &got_id, Some(&keep), 110.0)
+                .unwrap(),
+            1
+        );
+    }
+    // 4th item in the same turn is capped by MID_TURN_MAX_PER_TURN = 3.
+    assert!(store
+        .prepare_mid_turn_push("host", "turn-1", 110.0)
+        .unwrap()
+        .is_none());
+    // Signal stays set because the 4th item is still pending.
+    assert!(has_addressed_signal(&keep, "host"));
+
+    // Tier 2 Stop hook: never blocks when stop_hook_active is true.
+    assert!(store
+        .prepare_stop_urgent("host", "turn-1", true, 111.0)
+        .unwrap()
+        .is_none());
+    // With stop_hook_active=false, urgent 4th item blocks once and is counted.
+    let (urgent_text, urgent_id) = store
+        .prepare_stop_urgent("host", "turn-1", false, 111.0)
+        .unwrap()
+        .expect("urgent item should block once");
+    assert_eq!(urgent_id, ids[3]);
+    assert!(urgent_text.len() <= crate::bridge::PUSH_MAX_BYTES);
+    assert_eq!(
+        store
+            .mark_stop_blocked("host", "turn-1", &urgent_id, Some(&keep), 111.0)
+            .unwrap(),
+        1
+    );
+    assert_eq!(store.total_stop_blocks(Some("host")).unwrap(), 1);
+    // Signal clears automatically once 0 pending addressed items remain.
+    assert!(!has_addressed_signal(&keep, "host"));
+
+    // A second urgent item in the SAME turn cannot trigger a second Stop block.
+    let mut u2 = make_req(
+        &room,
+        Provider::Agy,
+        "neon",
+        ItemKind::Blocker,
+        "Second urgent in same turn",
+        "addr-u2",
+        112.0,
+    );
+    u2.to = Some("host".into());
+    u2.data = json!({"urgent": true});
+    store.publish(u2, Some(&keep)).unwrap();
+    assert!(store
+        .prepare_stop_urgent("host", "turn-1", false, 112.5)
+        .unwrap()
+        .is_none());
+    // Next turn CAN deliver it.
+    assert!(store
+        .prepare_stop_urgent("host", "turn-2", false, 113.0)
+        .unwrap()
+        .is_some());
+}

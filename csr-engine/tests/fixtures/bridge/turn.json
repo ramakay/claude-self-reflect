@@ -1,0 +1,28 @@
+{
+  "schema": "csr.bridge.item.v1",
+  "id": "b1_9999999999999999",
+  "seq": 10,
+  "room": "r_0123456789ab",
+  "origin": {
+    "provider": "claude",
+    "session": "e8804001-host",
+    "worktree": "/Users/dev/repo"
+  },
+  "kind": "turn",
+  "summary": "Check why bridge_subscriptions misses turn bodies on resume",
+  "data": {
+    "turn_id": "turn-001",
+    "phase": "complete",
+    "tool_count": 2
+  },
+  "to": null,
+  "body": {
+    "kind": "transcript",
+    "bytes": 184
+  },
+  "trust": "observed",
+  "chain": ["e8804001-host"],
+  "caused_by": null,
+  "observed_at": 1795730010.0,
+  "expires_at": 1795816410.0
+}
