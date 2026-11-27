@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::Path;
 use std::time::Instant;
 
@@ -112,10 +113,10 @@ pub struct BridgeCardSnapshot {
     pub waiting_deadline: Option<f64>,
     pub nodes: Vec<BridgeNode>,
     pub agent_count: usize,
-    pub for_you: usize,
     pub folded_nodes: usize,
     pub folded_updates: usize,
-    pub waiting: Option<usize>,
+    #[serde(default)]
+    pub waiting_rows: Vec<usize>,
     pub recent: Vec<usize>,
     pub arrival: Option<usize>,
 }
@@ -128,10 +129,9 @@ impl Default for BridgeCardSnapshot {
             waiting_deadline: None,
             nodes: vec![BridgeNode::new(BridgeLane::Claude, "", vec![])],
             agent_count: 1,
-            for_you: 0,
             folded_nodes: 0,
             folded_updates: 0,
-            waiting: None,
+            waiting_rows: vec![],
             recent: vec![],
             arrival: None,
         }
@@ -139,6 +139,11 @@ impl Default for BridgeCardSnapshot {
 }
 
 impl BridgeCardSnapshot {
+    /// Home previews the newest request. The remaining rows are available on Bridge.
+    pub(crate) fn first_waiting(&self) -> Option<usize> {
+        self.waiting_rows.first().copied()
+    }
+
     pub fn viewer(&self) -> Provider {
         self.viewer_provider.unwrap_or(Provider::Claude)
     }
@@ -162,16 +167,25 @@ impl BridgeCardSnapshot {
         rows: &[BridgeRow],
         now: f64,
     ) -> Self {
-        let index = |id: &str| rows.iter().position(|r| r.id == id);
+        let indices: HashMap<_, _> = rows
+            .iter()
+            .enumerate()
+            .map(|(i, r)| (r.id.as_str(), i))
+            .collect();
+        let index = |id: &str| indices.get(id).copied();
         let mut card = Self {
             viewer_provider: peers
                 .iter()
                 .find(|p| p.session == viewer_sid)
                 .map(|p| p.provider),
-            for_you: items.attention.waiting.len(),
             waiting_deadline: items.attention.next_change,
             folded_updates: items.folded_updates,
-            waiting: items.attention.waiting.first().and_then(|id| index(id)),
+            waiting_rows: items
+                .attention
+                .waiting
+                .iter()
+                .filter_map(|id| index(id))
+                .collect(),
             recent: items.recent.iter().filter_map(|id| index(id)).collect(),
             arrival: items.arrival.as_deref().and_then(index),
             ..Self::default()

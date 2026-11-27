@@ -1897,7 +1897,7 @@ fn assemble(
     }
     if c.dream.state == Batch::Ready {
         hero.extend(fact_rows(
-            if c.bridge.card.waiting.is_some() {
+            if c.bridge.card.first_waiting().is_some() {
                 "y helpful · 2 thought of it · 3 not relevant · 4 ask the agent"
             } else {
                 "1 helpful · 2 thought of it · 3 not relevant · 4 ask the agent"
@@ -1948,7 +1948,7 @@ fn assemble(
     if c.offer {
         out.extend(wrap(&format!(
             "Press {} to turn dreams on in all your sessions.",
-            if c.bridge.card.waiting.is_some() {
+            if c.bridge.card.first_waiting().is_some() {
                 "y"
             } else {
                 "1"
@@ -4393,7 +4393,7 @@ pub fn draw(
             let mut x = IX;
             for (label, answer) in [
                 (
-                    if c.bridge.card.waiting.is_some() {
+                    if c.bridge.card.first_waiting().is_some() {
                         "y ✓ helpful"
                     } else {
                         "1 ✓ helpful"
@@ -4425,7 +4425,7 @@ pub fn draw(
             let b = cursor + f.cap(hcap);
             let mut x = IX;
             x += canvas.text(f, "Press", x, b, hcap, t.quiet, A::L) + ICON_GAP;
-            let key = if c.bridge.card.waiting.is_some() {
+            let key = if c.bridge.card.first_waiting().is_some() {
                 "y"
             } else {
                 "1"

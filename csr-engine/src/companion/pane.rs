@@ -823,7 +823,7 @@ impl Pane {
             attach_running_tool(&mut bridge, &self.sid, &s["active_tool"]);
             self.waiting = bridge
                 .card
-                .waiting
+                .first_waiting()
                 .filter(|_| !super::render::bridge_card::compact(&bridge));
             self.bridge_turn_keys = bridge.turns.iter().map(|turn| turn.popup_index).collect();
             composition.bridge_items = super::bridge_view::popup_items_stub_for(&bridge);
@@ -1803,7 +1803,7 @@ impl Pane {
         if !open.bridge && !open.usage && !composition.dream.queue.is_empty() {
             keys.push(("d", "queue"));
         }
-        let bridge_label = format!("bridge ({})", composition.bridge.card.for_you);
+        let bridge_label = format!("bridge ({})", composition.bridge.card.waiting_rows.len());
         if open.usage {
             keys.extend([("v", "back"), ("i", "figure")]);
         } else if open.bridge {

@@ -183,6 +183,75 @@ fn empty_sections_and_missing_node_context_take_no_row() {
 }
 
 #[test]
+fn ended_senders_task_answer_and_turn_show_one_waiting_row() {
+    set_cell_override(Some((26, 58)));
+    let room = Room::new(false);
+    store::explicit_join(&room.store, &room.room, &room.peer, None, NOW).unwrap();
+    let sender = participant(&room, "round-four-codex");
+    store::explicit_join(&room.store, &room.room, &sender, None, NOW - 620.).unwrap();
+    room.publish_from(&sender, ItemKind::Task, "Review R4", true, NOW - 610.);
+    room.publish_from(&sender, ItemKind::Answer, "Build ready", true, NOW - 605.);
+    assert!(room
+        .store
+        .record_turn_reply(&room.room, &sender, "r4", "Finished R4.", NOW - 601.)
+        .unwrap());
+    room.store
+        .mark_session_left(&sender.session, NOW - 600.)
+        .unwrap();
+    let snap = load_snapshot(&room.paths.keep, &room.repo, "sess-now", NOW);
+    assert_eq!(snap.unread, 3);
+    assert_eq!(snap.card.waiting_rows.len(), 1);
+    assert_eq!(snap.rows[snap.card.waiting_rows[0]].kind, "task");
+    let mut pane = room.pane(30, Theme::Dark);
+    let frame = pane.frame(35, 30, NOW);
+    let home = words(&pane);
+    assert!(
+        home.contains("1 for Claude") && frame.last().unwrap().contains("bridge (1)"),
+        "{home}"
+    );
+    let (_, section) = home.split_once("For Claude").unwrap();
+    let (waiting, recent) = section.split_once("Recent").unwrap();
+    assert!(
+        waiting.contains("Review R4") && !waiting.contains("more"),
+        "{waiting}"
+    );
+    assert!(
+        recent.contains("Build ready") && recent.contains("Finished R4"),
+        "{recent}"
+    );
+    set_cell_override(None);
+}
+
+#[test]
+fn five_waiting_tasks_show_the_total_and_overflow_on_short_home() {
+    set_cell_override(Some((26, 58)));
+    let room = Room::new(true);
+    for i in 1..=5 {
+        room.publish(
+            ItemKind::Task,
+            &format!("Review task {i}"),
+            true,
+            NOW - 10. + f64::from(i),
+        );
+    }
+    let mut pane = room.pane(24, Theme::Dark);
+    let frame = pane.frame(35, 24, NOW);
+    let home = words(&pane);
+    assert!(
+        home.contains("5 for Claude") && frame.last().unwrap().contains("bridge (5)"),
+        "{home}"
+    );
+    let (_, section) = home.split_once("For Claude").unwrap();
+    let (waiting, _) = section.split_once("Recent").unwrap();
+    assert_eq!(waiting.matches("Review task").count(), 1, "{waiting}");
+    assert!(
+        waiting.contains("Review task 5") && waiting.trim_end().ends_with("+4 more · g all"),
+        "{waiting}"
+    );
+    set_cell_override(None);
+}
+
+#[test]
 fn stale_unanswered_and_own_activity_stay_in_turn_history() {
     let room = live_room();
     let fresh = participant(&room, "brief-visit");
@@ -200,10 +269,10 @@ fn stale_unanswered_and_own_activity_stay_in_turn_history() {
     room.publish(ItemKind::Ask, "Old but still live", true, NOW - 7300.);
     let snap = |at| load_snapshot(&room.paths.keep, &room.repo, "sess-now", at);
     let before = snap(NOW);
-    assert_eq!(before.card.for_you, 3);
+    assert_eq!(before.card.waiting_rows.len(), 3);
     assert_eq!(before.card.waiting_deadline, Some(NOW + 1.));
     let after = snap(NOW + 1.);
-    assert_eq!(after.card.for_you, 2);
+    assert_eq!(after.card.waiting_rows.len(), 2);
     for phrase in ["Old review request", "Still recent"] {
         let turn = after
             .turns
@@ -214,7 +283,7 @@ fn stale_unanswered_and_own_activity_stay_in_turn_history() {
     }
     assert!(after.turns.iter().any(|turn| turn.origin_label == "You"
         && turn.steps.iter().any(|line| line.contains("my own file"))));
-    for i in after.card.waiting.iter().chain(&after.card.recent) {
+    for i in after.card.waiting_rows.iter().chain(&after.card.recent) {
         assert_ne!(after.rows[*i].origin_session, "sess-now");
     }
 }

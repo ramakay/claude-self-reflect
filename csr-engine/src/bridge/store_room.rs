@@ -247,8 +247,9 @@ fn pane_items(
         .collect::<rusqlite::Result<_>>()?;
 
     // Keep the Bridge page's window. Add any older card items so both use the same popup indices.
-    for id in waiting.into_iter().chain(&recent).chain(&arrival) {
-        if !items.iter().any(|v| &v.item.id == id) {
+    let mut loaded: HashSet<String> = items.iter().map(|v| v.item.id.clone()).collect();
+    for id in attention.waiting.iter().chain(&recent).chain(&arrival) {
+        if loaded.insert(id.clone()) {
             if let Some(item) = load_item_by_id(conn, id)? {
                 let deliveries = load_deliveries(conn, id, now)?;
                 items.push(ItemView { item, deliveries });

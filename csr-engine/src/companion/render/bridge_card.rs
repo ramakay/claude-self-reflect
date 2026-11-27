@@ -26,7 +26,7 @@ pub(super) fn header(b: &BridgeSnapshot) -> String {
     format!(
         "{n} agent{} · {} for {}",
         if n == 1 { "" } else { "s" },
-        b.card.for_you,
+        b.card.waiting_rows.len(),
         super::super::bridge_view::provider_display(b.card.viewer())
     )
 }
@@ -101,15 +101,21 @@ fn footer(b: &BridgeSnapshot) -> String {
     }
 }
 
+fn overflow(b: &BridgeSnapshot) -> Option<String> {
+    let hidden = b.card.waiting_rows.len().saturating_sub(1);
+    (hidden > 0).then(|| format!("+{hidden} more · g all"))
+}
+
 pub(super) fn height(b: &BridgeSnapshot) -> f32 {
     if compact(b) {
         return 72.;
     }
     let list = if b.enabled {
-        [b.card.waiting.as_slice(), &b.card.recent]
-            .iter()
-            .filter(|s| !s.is_empty())
-            .map(|s| 19. + ITEM_H * s.len() as f32)
+        let waiting_lines = b.card.waiting_rows.len().min(2);
+        [waiting_lines, b.card.recent.len()]
+            .into_iter()
+            .filter(|&n| n > 0)
+            .map(|n| 19. + ITEM_H * n as f32)
             .sum()
     } else {
         ITEM_H
@@ -258,8 +264,9 @@ pub(super) fn text_rows(b: &BridgeSnapshot, cols: usize, now: f64) -> Vec<String
     let mut lines = vec![format!("Bridge · {}", header(b))];
     lines.extend(node_lines(b, now));
     if b.enabled {
-        if let Some(r) = b.card.waiting.and_then(|i| b.rows.get(i)) {
+        if let Some(r) = b.card.first_waiting().and_then(|i| b.rows.get(i)) {
             lines.push(format!("{} · 1 {}", b.card.addressed_heading(), r.headline));
+            lines.extend(overflow(b));
         }
         if !b.card.recent.is_empty() {
             lines.push("Recent".into());
@@ -269,7 +276,7 @@ pub(super) fn text_rows(b: &BridgeSnapshot, cols: usize, now: f64) -> Vec<String
                 lines.push(r.headline.to_owned());
             }
         }
-        if b.card.waiting.is_some() || !b.card.recent.is_empty() {
+        if b.card.first_waiting().is_some() || !b.card.recent.is_empty() {
             if b.card.folded_updates > 0 {
                 lines.push(footer(b));
             }
@@ -295,11 +302,11 @@ pub(crate) fn home_text_hits(
         return Vec::new();
     }
     let mut hits = Vec::new();
-    for &index in b.card.waiting.iter().chain(&b.card.recent) {
+    for &index in b.card.first_waiting().iter().chain(&b.card.recent) {
         let Some(row) = b.rows.get(index) else {
             continue;
         };
-        let title = if Some(index) == b.card.waiting {
+        let title = if Some(index) == b.card.first_waiting() {
             format!("{} · 1 {}", b.card.addressed_heading(), row.headline)
         } else {
             row.headline.clone()
@@ -475,11 +482,12 @@ pub(super) fn draw(
     draw_nodes(canvas, f, b, y, now, t);
     let mut at = y + ROW_TOP;
     if b.enabled {
-        if b.card.waiting.is_none() && b.card.recent.is_empty() {
+        let waiting = b.card.first_waiting();
+        if waiting.is_none() && b.card.recent.is_empty() {
             return;
         }
         for (section, indices) in [
-            (b.card.addressed_heading(), b.card.waiting.as_slice()),
+            (b.card.addressed_heading(), waiting.as_slice()),
             ("Recent", b.card.recent.as_slice()),
         ] {
             if indices.is_empty() {
@@ -535,6 +543,12 @@ pub(super) fn draw(
                 }
                 hits.push((ObsCard::Bridge, idx, at + 11.));
                 at += ITEM_H;
+            }
+            if section == b.card.addressed_heading() {
+                if let Some(label) = overflow(b) {
+                    canvas.text(f, &label, IX, at + 16., sans(13., t.medium), t.quiet, A::L);
+                    at += ITEM_H;
+                }
             }
         }
         canvas.text(

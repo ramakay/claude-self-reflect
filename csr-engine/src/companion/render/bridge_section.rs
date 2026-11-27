@@ -28,7 +28,7 @@ fn header(b: &BridgeSnapshot) -> String {
     format!(
         "{} · {} for {}",
         names.join(", "),
-        b.card.for_you,
+        b.card.waiting_rows.len(),
         super::super::bridge_view::provider_display(b.card.viewer())
     )
 }
