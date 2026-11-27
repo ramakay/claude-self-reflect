@@ -284,6 +284,9 @@ pub fn run_client(db_path: &Path, projects_dir: &Path, started: Instant) {
             .to_string_lossy()
             .into_owned(),
     );
+    // Live bridge Tier 3 prompt delivery (opt-in, ≤ 512 B, 10 ms DB timeout,
+    // flush-before-mark; no-op when bridge is off or subagent).
+    crate::bridge::claude::deliver_on_prompt(db_path, &input);
     let project = crate::search::cross_project::resolve_project_from_cwd(
         input.cwd.as_deref().unwrap_or_default(),
     )

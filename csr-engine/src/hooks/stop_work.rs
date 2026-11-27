@@ -285,6 +285,9 @@ pub fn detach_stop(
     stdin_elapsed: Duration,
 ) -> Handoff {
     let started = Instant::now();
+    // Tier 2 urgent Stop bridge delivery: single signal-file stat on miss;
+    // never blocks when stop_hook_active is true.
+    crate::bridge::claude::deliver_stop_urgent(db_path, input);
     let handoff = detach_stop_with(db_path, projects_dir, input, &DetachedSpawner);
     if handoff == Handoff::Detached {
         let project = input
@@ -469,6 +472,7 @@ impl Runner<'_> {
         if let Err(e) = super::stop::handle_with(input, engine, &cwd, self.detached).await {
             eprintln!("CSR: stop worker error (non-fatal): {e}");
         }
+        crate::bridge::claude::on_stop_episode(self.db_path, input, &cwd);
     }
 }
 

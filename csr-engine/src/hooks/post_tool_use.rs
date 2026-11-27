@@ -91,9 +91,14 @@ pub fn bash_written_files(input: &HookInput) -> Vec<PathBuf> {
 /// built: a Bash PostToolUse that wrote no file. Everything else, including a
 /// Bash call that did write, goes on to [`handle`].
 pub fn exits_before_engine(hook_name: &str, input: &HookInput) -> bool {
-    hook_name == "post-tool-use"
+    let early = hook_name == "post-tool-use"
         && input.tool_name.as_deref() == Some("Bash")
-        && bash_written_files(input).is_empty()
+        && bash_written_files(input).is_empty();
+    if early {
+        // Tier 1 mid-turn bridge delivery: fast signal-file stat (~0.05 ms on miss).
+        crate::bridge::claude::deliver_mid_turn_from_hook(input);
+    }
+    early
 }
 
 /// Handle the post-tool-use hook.
@@ -122,6 +127,10 @@ async fn handle_with(
     super::codemap_session_post_tool_use(input, engine);
 
     let touched = touched_files(input, &bash_files);
+    // Live bridge: publish sanitized file_changed (opt-in, 10 ms busy timeout, fail-open)
+    // and deliver any pending addressed mid-turn notice (Tier 1).
+    crate::bridge::claude::on_post_tool_use(input, &touched);
+    crate::bridge::claude::deliver_mid_turn_from_hook(input);
     // The graph: the hook's only write to it is a snapshot of each edit
     // (`codegraph::insert_snapshot`, or the lock-free spool when the database
     // will not take it quickly). The drain extracts it
@@ -206,6 +215,7 @@ pub fn spool_if_database_busy(db_path: &Path, input: &HookInput, wait: Duration)
             ) =>
         {
             let spooled = spool_without_database(db_path, input);
+            crate::bridge::claude::deliver_mid_turn_from_hook(input);
             eprintln!(
                 "CSR: database busy, {spooled} graph snapshot(s) spooled unopened (non-fatal)"
             );

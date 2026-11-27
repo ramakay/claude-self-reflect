@@ -6,6 +6,7 @@
 //! the `[[CSR:BRIDGE]]` echo guard registered in `extraction::provenance` and
 //! `import::contamination`.
 
+pub mod claude;
 pub mod cli;
 pub mod item;
 pub mod sanitize;
