@@ -374,11 +374,10 @@ impl Pane {
     }
     fn look(&self, now: f64) -> super::gate::Snapshot {
         let transcript = self.session.as_ref().and_then(|s| s.path.as_deref());
-        // Codex's rollouts feed the weekly figure and live outside everything else the
-        // snapshot covers; bridge.db changes redraw the pane when peers publish.
+        // Keep CODEX_ROLLOUTS last so `frame()`'s `.including(CODEX_ROLLOUTS, ...)` preserves order.
         super::gate::Snapshot::take(&self.paths, &self.sid, transcript)
-            .including(CODEX_ROLLOUTS, self.codex_fingerprint(now))
             .including(BRIDGE_STATE, self.bridge_fingerprint(now))
+            .including(CODEX_ROLLOUTS, self.codex_fingerprint(now))
     }
     /// The session's transcript, once found.
     pub fn transcript(&self) -> Option<&std::path::Path> {
@@ -2468,7 +2467,7 @@ impl Pane {
                 self.instrument_open.scroll = 0;
                 return true;
             }
-            "w" if self.view == "main" => {
+            "w" if self.view == "main" && self.instrument_open.bridge => {
                 if !self.exporting {
                     let now = super::paths::now();
                     match super::bridge_view::toggle_bridge(&self.paths.keep, &self.paths.home) {
@@ -2491,7 +2490,7 @@ impl Pane {
                 }
                 return true;
             }
-            "u" if self.view == "main" => {
+            "u" if self.view == "main" && self.instrument_open.bridge => {
                 if !self.exporting {
                     let now = super::paths::now();
                     if let Some(msg) = super::bridge_view::toggle_mute_peer(
