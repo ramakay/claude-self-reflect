@@ -8,7 +8,7 @@
 //!   checkouts and linked worktrees share one room while other repos and
 //!   non-git folders have no room.
 //! - MCP caller identity is NEVER read from tool arguments and NEVER guessed
-//!   from rollout mtimes. Binding walks ancestor PIDs nearest-first and
+//!   from rollout mtimes. Binding stops at the nearest recognized agent and
 //!   verifies BOTH `agent_pid` AND `agent_started_at` (process start time from
 //!   macOS `sysctl KERN_PROC_PID` / Linux `/proc/<pid>/stat`) so a reused PID
 //!   cannot impersonate a dead session.
@@ -433,19 +433,21 @@ pub fn bind_mcp_with(
     fallback_cwd: Option<&Path>,
     now: f64,
 ) -> BindResult {
-    let mut saw_non_claude_agent = false;
-    let mut nearest_claude: Option<&ProcInfo> = None;
+    // Codex 0.170 sends the session ID to the hook, but not to its stdio MCP
+    // child. Both share the Codex parent, so look up its hook enrollment on
+    // each call. An unenrolled inner agent cannot use an outer agent's identity.
+    let host = chain
+        .iter()
+        .find_map(|proc| Some((proc, provider_of_comm(&proc.comm)?)));
+    let (candidates, host_provider) = host.map_or((chain, None), |(proc, provider)| {
+        (std::slice::from_ref(proc), Some(provider))
+    });
+    let use_claude_identity = matches!(host_provider, None | Some(Provider::Claude));
 
-    for proc in chain {
-        match provider_of_comm(&proc.comm) {
-            Some(Provider::Agy | Provider::Codex) => saw_non_claude_agent = true,
-            Some(Provider::Claude) if nearest_claude.is_none() => nearest_claude = Some(proc),
-            _ => {}
-        }
-
+    for proc in candidates {
         // 1. Check Claude Code's own PID session file first when this ancestor has one
         //    (tracks `/clear` and `claude -c` immediately on the live PID).
-        if let Some(dir) = claude_sessions_dir {
+        if let Some(dir) = claude_sessions_dir.filter(|_| use_claude_identity) {
             if let Some(cs) = crate::claude_sessions::session_of(dir, proc.pid) {
                 if let Ok(Some(existing)) = store.session_by_id(&cs.session_id) {
                     if existing.left_at.is_some() {
@@ -511,7 +513,7 @@ pub fn bind_mcp_with(
         // 2. Check `bridge_sessions` by (agent_pid, agent_started_at).
         if let Ok(rows) = store.sessions_for_pid(proc.pid) {
             for row in rows {
-                if row.left_at.is_some() {
+                if row.left_at.is_some() || host_provider.is_some_and(|p| p != row.provider) {
                     continue;
                 }
                 match row.agent_started_at {
@@ -541,9 +543,8 @@ pub fn bind_mcp_with(
         }
     }
 
-    // 3. Fallback to `CLAUDE_CODE_SESSION_ID` ONLY when no agy/codex ancestor exists
-    //    (prevents an agy or Codex child launched from a Claude terminal from binding as Claude).
-    if !saw_non_claude_agent {
+    // 3. Claude's env may be stale after /clear and may be inherited by other agents.
+    if use_claude_identity {
         if let Some(sid) = claude_env_sid.map(str::trim).filter(|s| !s.is_empty()) {
             if let Ok(Some(existing)) = store.session_by_id(sid) {
                 if existing.left_at.is_some() {
@@ -570,8 +571,8 @@ pub fn bind_mcp_with(
                     provider: Provider::Claude,
                     room: room.clone(),
                     worktree: worktree.clone(),
-                    agent_pid: nearest_claude.map(|p| p.pid),
-                    agent_started_at: nearest_claude.map(|p| p.started_at_us),
+                    agent_pid: host.map(|(proc, _)| proc.pid),
+                    agent_started_at: host.map(|(proc, _)| proc.started_at_us),
                     last_seen: now,
                     muted_until: None,
                     left_at: None,
