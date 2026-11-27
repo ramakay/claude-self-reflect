@@ -125,6 +125,7 @@ async fn lease(cx: &Ctx, step: Step, busy: bool) -> bool {
 #[derive(Clone, Debug)]
 pub struct Spent {
     pub neon: bool,
+    pub duration_seconds: Option<f64>,
     pub usage: Value,
     pub model: Option<String>,
 }
@@ -137,6 +138,7 @@ fn spent_fields(spent: Option<&Spent>) -> Map<String, Value> {
     let mut usage = Map::new();
     if spent.neon {
         fields.insert("reader".into(), json!("neon"));
+        fields.insert("duration_seconds".into(), json!(spent.duration_seconds));
     }
     for name in [
         "input_tokens",
@@ -524,6 +526,7 @@ async fn look(
         };
         Some(Spent {
             neon: neon.is_some(),
+            duration_seconds: reply["duration_seconds"].as_f64(),
             usage: reply["usage"].clone(),
             model,
         })

@@ -6,11 +6,14 @@ use serde_json::Value;
 use std::{
     collections::{HashSet, VecDeque},
     fs::File,
-    io::{self, BufRead, BufReader},
+    io::{self, Read, Seek, SeekFrom},
+    os::unix::fs::MetadataExt,
     path::Path,
 };
 
-const CAP: usize = 240_000;
+pub(super) const CAP: usize = 150_000;
+// Bound work even when the tail consists entirely of images or discarded tool output.
+const MAX_RAW: u64 = 2 * 1024 * 1024;
 
 pub(crate) fn clean(text: &str) -> String {
     if is_csr_tool_payload(text) || crate::extraction::provenance::is_csr_emission(text) {
@@ -24,12 +27,17 @@ pub(crate) fn clean(text: &str) -> String {
 pub(super) struct Cursor {
     end: u64,
     digest: String,
+    #[serde(default)]
+    tools: HashSet<String>,
+    #[serde(default)]
+    turn: usize,
 }
 
 #[derive(Default)]
 struct Window {
     lines: VecDeque<String>,
     size: usize,
+    full: bool,
 }
 
 impl Window {
@@ -39,6 +47,7 @@ impl Window {
             return;
         }
         let clipped: String = if limit == CAP && text.len() > CAP - 80 {
+            self.full = true;
             text[text.ceil_char_boundary(text.len() - (CAP - 80))..].to_owned()
         } else {
             text.chars().take(limit).collect()
@@ -47,6 +56,7 @@ impl Window {
         self.size += line.len();
         self.lines.push_back(line);
         while self.size > CAP {
+            self.full = true;
             self.size -= self.lines.pop_front().unwrap().len();
         }
     }
@@ -77,26 +87,54 @@ fn clean_input(value: &mut Value) {
 }
 
 pub(super) fn read(path: &Path, previous: Option<&Cursor>) -> io::Result<View> {
-    let mut reader = BufReader::new(File::open(path)?);
-    let mut raw = Vec::new();
-    let mut hash = blake3::Hasher::new();
-    let mut end = 0;
-    let mut window = Window::default();
-    let mut resumed = false;
-    let mut tools = HashSet::new();
-    let mut turn = 0;
-    loop {
-        raw.clear();
-        if reader.read_until(b'\n', &mut raw)? == 0 || !raw.ends_with(b"\n") {
-            break;
+    let mut file = File::open(path)?;
+    let len = file.metadata()?.len();
+    let previous = match previous {
+        Some(c)
+            if c.end <= len && len - c.end <= MAX_RAW && anchor(&mut file, c.end)? == c.digest =>
+        {
+            Some(c)
         }
-        hash.update(&raw);
-        end += raw.len() as u64;
-        if let Ok(row) = serde_json::from_slice::<Value>(&raw) {
+        _ => None,
+    };
+    let mut span = CAP as u64;
+    loop {
+        let start = previous.map_or_else(|| len.saturating_sub(span), |c| c.end);
+        file.seek(SeekFrom::Start(start.saturating_sub(1)))?;
+        let mut raw = Vec::new();
+        (&mut file)
+            .take(len - start.saturating_sub(1))
+            .read_to_end(&mut raw)?;
+        // At an arbitrary seek offset the first bytes can be the middle of a JSON row.
+        let skip = if start == 0 {
+            0
+        } else {
+            raw.iter()
+                .position(|b| *b == b'\n')
+                .map_or(raw.len(), |i| i + 1)
+        };
+        let mut end = if previous.is_some() { start } else { 0 };
+        let mut offset = start.saturating_sub(1) + skip as u64;
+        let mut window = Window::default();
+        let mut resumed = previous.is_some();
+        let mut boundary = false;
+        let mut tools = previous.map_or_else(HashSet::new, |c| c.tools.clone());
+        let mut turn = previous.map_or(0, |c| c.turn);
+        for line in raw[skip..].split_inclusive(|b| *b == b'\n') {
+            if !line.ends_with(b"\n") {
+                break;
+            }
+            offset += line.len() as u64;
+            end = offset;
+            let Ok(row) = serde_json::from_slice::<Value>(line) else {
+                continue;
+            };
             if row["type"] == "system" && row["subtype"] == "compact_boundary" {
+                boundary = true;
                 resumed = false;
                 window = Window::default();
                 tools.clear();
+                turn = 0;
                 if let Some(summary) = row["content"].as_str() {
                     window.push("Compaction", summary, CAP);
                 }
@@ -104,19 +142,36 @@ pub(super) fn read(path: &Path, previous: Option<&Cursor>) -> io::Result<View> {
                 add_row(&row, &mut tools, &mut turn, &mut window);
             }
         }
-        if previous.is_some_and(|c| c.end == end && c.digest == hash.finalize().to_hex().as_str()) {
-            resumed = true;
-            window = Window::default();
+        if previous.is_some() || start == 0 || boundary || window.full || span == MAX_RAW {
+            return Ok(View {
+                text: window.lines.into_iter().collect(),
+                cursor: Cursor {
+                    end,
+                    digest: anchor(&mut file, end)?,
+                    tools,
+                    turn,
+                },
+                resumed,
+            });
         }
+        span = (span * 2).min(MAX_RAW);
     }
-    Ok(View {
-        text: window.lines.into_iter().collect(),
-        cursor: Cursor {
-            end,
-            digest: hash.finalize().to_hex().to_string(),
-        },
-        resumed,
-    })
+}
+
+// Check the file identity and the bytes immediately before the last complete row.
+// Legacy full-prefix hashes simply cause one cold seed after upgrade.
+fn anchor(file: &mut File, end: u64) -> io::Result<String> {
+    let metadata = file.metadata()?;
+    let start = end.saturating_sub(4096);
+    file.seek(SeekFrom::Start(start))?;
+    let mut tail = vec![0; (end - start) as usize];
+    file.read_exact(&mut tail)?;
+    Ok(format!(
+        "{}:{}:{}",
+        metadata.dev(),
+        metadata.ino(),
+        blake3::hash(&tail)
+    ))
 }
 
 fn add_row(row: &Value, tools: &mut HashSet<String>, turn: &mut usize, window: &mut Window) {
@@ -192,5 +247,46 @@ fn add_row(row: &Value, tools: &mut HashSet<String>, turn: &mut usize, window: &
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        io::Write,
+        time::{Duration, Instant},
+    };
+
+    #[test]
+    fn large_cold_tail_and_warm_cursor_skip_history_and_partial_rows() {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        file.as_file().set_len(136 * 1024 * 1024).unwrap();
+        file.seek(SeekFrom::End(0)).unwrap();
+        writeln!(
+            file,
+            "\n{}",
+            serde_json::json!({"type":"user","message":{"content":"Cold end"}})
+        )
+        .unwrap();
+        let complete = file.stream_position().unwrap();
+        write!(file, r#"{{"type":"user","message":{{"content":"Warm"#).unwrap();
+        let start = Instant::now();
+        let cold = read(file.path(), None).unwrap();
+        assert_eq!(cold.cursor.end, complete);
+        assert!(cold.text.contains("Cold end"));
+        assert!(start.elapsed() < Duration::from_secs(2));
+        writeln!(file, r#" delta"}}}}"#).unwrap();
+        let warm = read(file.path(), Some(&cold.cursor)).unwrap();
+        assert!(warm.resumed);
+        assert_eq!(warm.text, "Turn 2 user: Warm delta\n");
+        writeln!(
+            file,
+            r#"{{"type":"system","subtype":"compact_boundary","content":"New chapter"}}"#
+        )
+        .unwrap();
+        let next = read(file.path(), Some(&warm.cursor)).unwrap();
+        assert!(!next.resumed);
+        assert_eq!(next.text, "Compaction: New chapter\n");
     }
 }

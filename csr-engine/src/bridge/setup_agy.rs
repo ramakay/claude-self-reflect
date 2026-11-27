@@ -204,8 +204,12 @@ fn atomic_json_merge(
     let (existing_raw, mut doc) = if path.exists() {
         let raw =
             std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-        let parsed: Value = serde_json::from_str(&raw)
-            .with_context(|| format!("{} is not valid JSON; left untouched", path.display()))?;
+        let parsed: Value = if raw.trim().is_empty() {
+            json!({})
+        } else {
+            serde_json::from_str(&raw)
+                .with_context(|| format!("{} is not valid JSON; left untouched", path.display()))?
+        };
         (Some(raw), parsed)
     } else {
         (None, json!({}))

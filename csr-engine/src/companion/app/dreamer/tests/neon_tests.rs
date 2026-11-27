@@ -129,6 +129,7 @@ async fn neon_stdin_reaches_cards_without_a_claude_fork_or_charge() {
     assert_eq!(record["same_page"]["line"], "You asked for a test.");
     assert_eq!(record["confusing_claude"][0]["line"], "A missed request");
     assert_eq!(record["tokens"], 19);
+    assert_eq!(record["duration_seconds"], 2.75);
     let cards = crate::companion::same_page::card(
         &json!({"dream_records":[record]}),
         &json!({"id":SID}),
@@ -174,14 +175,57 @@ async fn warm_resume_sends_delta_and_cold_rotation_seeds_chapter() {
     let t = Trial::new(true);
     let now = t.r.cx().clock.now() / 1000.;
     t.seat.read(SID, "Look", now).await.unwrap();
+    assert!(t.output("argv").contains("--print-timeout\n120s"));
     t.append(json!({"type":"user","message":{"content":"Follow-up request"}}));
     let reply = t.seat.read(SID, "Look", now + 180.).await.unwrap();
     assert_eq!(reply["usage"]["cache_read_input_tokens"], 20);
     assert!(t.output("argv").contains("--resume\ntrial-thread"));
+    assert!(t.output("argv").contains("--print-timeout\n60s"));
     assert!(t.output("stdin").contains("Follow-up request"));
     assert!(!t.output("stdin").contains("Initial request"));
     t.seat.read(SID, "Look", now + 480.).await.unwrap();
     assert!(!t.output("argv").contains("--resume"));
     assert!(t.output("stdin").contains("Initial request"));
     assert!(t.output("stdin").contains("Follow-up request"));
+}
+
+#[tokio::test]
+async fn truncating_child_sees_full_prompt_and_input_fits_wire_budget() {
+    let t = Trial::new(true);
+    fs::create_dir_all(t.seat.paths.keep.join("neon")).unwrap();
+    fs::write(t.seat.paths.keep.join("neon/truncate"), "").unwrap();
+    let row = format!("{} Newest words", "文\t\"\\".repeat(30_000));
+    t.append(json!({"type":"assistant","message":{"content":row}}));
+    let prompt = "Read the newest turn and give the receipt. END OF QUESTION";
+    t.seat
+        .read(SID, prompt, t.r.cx().clock.now() / 1000.)
+        .await
+        .unwrap();
+    let input = t.output("stdin");
+    assert!(input.len() <= 150_000 && input.len() > 100_000);
+    assert!(input.contains("Newest words"));
+    let received = fs::read(t.seat.paths.keep.join("neon/received")).unwrap();
+    let received = String::from_utf8_lossy(&received);
+    assert!(received.contains(prompt));
+    assert!(received.contains("Answer from the transcript below only. Do not call tools."));
+}
+
+#[tokio::test]
+async fn denied_tool_finishes_the_look_and_completed_tool_kills_the_child() {
+    for state in ["ERROR", "DONE"] {
+        let t = Trial::new(true);
+        let dir = t.seat.paths.keep.join("neon");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("tool-state"), state).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), t.look())
+            .await
+            .unwrap();
+        let record = t.r.looks().pop().unwrap();
+        assert!(t.r.forks().is_empty());
+        if state == "DONE" {
+            assert_eq!(record["outcome"], "neon-error:tool ran");
+        } else {
+            assert!(record["same_page"].is_object());
+        }
+    }
 }

@@ -710,6 +710,8 @@ fn agy_session_enrolled_via_bridge_join_receives_addressed_item_on_next_pre_invo
     init_git_repo(&repo);
 
     // 1. `bridge on` reminds already-running agy sessions to restart (and names `bridge join`).
+    let mcp_config = home.join(".gemini/config/mcp_config.json");
+    fs::write(&mcp_config, "").unwrap();
     let on_out = Command::new(bin())
         .args(["companion", "bridge", "on"])
         .env("HOME", &home)
@@ -717,6 +719,11 @@ fn agy_session_enrolled_via_bridge_join_receives_addressed_item_on_next_pre_invo
         .output()
         .unwrap();
     assert!(on_out.status.success());
+    let config: Value = serde_json::from_slice(&fs::read(mcp_config).unwrap()).unwrap();
+    assert!(config["mcpServers"]["claude-self-reflect"]["command"]
+        .as_str()
+        .unwrap()
+        .ends_with("csr-engine"));
     let on_stdout = String::from_utf8_lossy(&on_out.stdout);
     assert!(
         on_stdout.contains("must restart"),

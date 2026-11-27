@@ -13,15 +13,20 @@ pub const MODEL: &str = "gemini-4-neon-high";
 
 #[derive(Debug, clap::Args)]
 pub struct ReaderArgs {
-    #[arg(value_enum, default_value = "status")]
-    action: Action,
+    #[command(subcommand)]
+    action: Option<Action>,
 }
 
-#[derive(Clone, Copy, Debug, clap::ValueEnum)]
+#[derive(Debug, clap::Subcommand)]
 enum Action {
     Host,
     Neon,
     Status,
+    #[command(hide = true)]
+    Probe {
+        #[arg(long)]
+        session: String,
+    },
 }
 
 fn selected(paths: &Paths) -> bool {
@@ -52,10 +57,11 @@ fn weekly_left(group: &Value) -> Option<f64> {
 
 pub fn run(args: &ReaderArgs) -> anyhow::Result<()> {
     let paths = Paths::from_env();
-    if let Some(word) = match args.action {
-        Action::Host => Some("host"),
-        Action::Neon => Some("neon"),
-        Action::Status => None,
+    if let Some(word) = match args.action.as_ref() {
+        Some(Action::Host) => Some("host"),
+        Some(Action::Neon) => Some("neon"),
+        None | Some(Action::Status) => None,
+        Some(Action::Probe { session }) => return probe(paths, session),
     } {
         private::write_atomic(&paths.keep.join("reader"), word, &paths.keep)?;
     }
@@ -86,6 +92,28 @@ pub fn run(args: &ReaderArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn probe(paths: Paths, session: &str) -> anyhow::Result<()> {
+    use super::app::dreamer::text::{dream_prompt, parse_sections};
+    let seat = Seat::selected(paths).ok_or_else(|| anyhow::anyhow!("Neon reader is off"))?;
+    let prompt = dream_prompt("", &[], &[], &[], "", &[]);
+    let reply = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(seat.read(session, &prompt, now()))
+        .map_err(anyhow::Error::msg)?;
+    let sections = parse_sections(reply["text"].as_str().unwrap_or_default());
+    println!(
+        "{}",
+        json!({
+            "duration_seconds": reply["duration_seconds"], "usage": reply["usage"],
+            "same_page_parsed": sections["same_page"].is_object(),
+            "confusing_claude": super::array(&sections["confusing_claude"]).len(),
+            "should_be": super::array(&sections["should_be"]).len(),
+        })
+    );
+    Ok(())
+}
+
 #[derive(Clone)]
 pub struct Seat {
     pub paths: Paths,
@@ -112,7 +140,7 @@ pub(crate) fn record(paths: &Paths, row: &Value) -> std::io::Result<()> {
         .as_str()
         .and_then(|s| paths.kept_file("neon/looks", s))
     {
-        let receipt = json!({"at":row["at"],"session":row["session"],"outcome":row["outcome"],"tokens":row["tokens"],"usage":row["usage"]});
+        let receipt = json!({"at":row["at"],"session":row["session"],"outcome":row["outcome"],"tokens":row["tokens"],"usage":row["usage"],"duration_seconds":row["duration_seconds"]});
         private::write_atomic(&p, &receipt.to_string(), &paths.keep)?;
     }
     Ok(())

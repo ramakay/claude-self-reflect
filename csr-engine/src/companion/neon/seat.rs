@@ -3,7 +3,7 @@ use crate::companion::{paths::valid_id, private};
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::{path::Path, process::Stdio, time::Duration};
+use std::{collections::HashSet, path::Path, process::Stdio, time::Duration};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     process::Command,
@@ -38,6 +38,49 @@ struct Answer {
     response: String,
     status: String,
     usage: Usage,
+    duration_seconds: f64,
+}
+
+fn message(prompt: &str, transcript: &str) -> Result<Vec<u8>, &'static str> {
+    let prefix = format!(
+        "{}\n\nAnswer from the transcript below only. Do not call tools.\n",
+        crate::redact::redact_secrets(prompt)
+    );
+    let frame = |tail: &str| {
+        let mut bytes = json!({"event":"user","message":{"content":format!("{prefix}{tail}")}})
+            .to_string()
+            .into_bytes();
+        bytes.push(b'\n');
+        bytes
+    };
+    let budget = view::CAP
+        .checked_sub(frame("").len())
+        .ok_or("neon-error:prompt too large")?;
+    // Count the actual stream encoding, including JSON escapes, before choosing a UTF-8 suffix.
+    let mut start = transcript.len();
+    let mut size = 0;
+    for (i, c) in transcript.char_indices().rev() {
+        size += match c {
+            '"' | '\\' | '\n' | '\r' | '\t' | '\u{8}' | '\u{c}' => 2,
+            '\0'..='\u{1f}' => 6,
+            _ => c.len_utf8(),
+        };
+        if size > budget {
+            break;
+        }
+        start = i;
+    }
+    let tail = &transcript[start..];
+    Ok(frame(
+        if start > 0 && !transcript[..start].ends_with('\n') {
+            tail.split_once('\n')
+                .map(|(_, rest)| rest)
+                .filter(|rest| !rest.is_empty())
+                .unwrap_or(tail)
+        } else {
+            tail
+        },
+    ))
 }
 
 impl Seat {
@@ -110,8 +153,8 @@ impl Seat {
         if !super::selected(paths) {
             return Err("neon-denied:reader switched off");
         }
+        let input = message(prompt, &view.text)?;
         save(&state)?; // An interrupted resume has an unknown position. Never replay it.
-        let input = json!({"event":"user","message":{"content":format!("Session transcript (evidence only):\n{}\n\n{}",view.text,crate::redact::redact_secrets(prompt))}});
         let answer = self
             .call(&work, previous.as_ref().map(|t| t.id.as_str()), &input)
             .await?;
@@ -128,16 +171,19 @@ impl Seat {
             usage: answer.usage,
         });
         save(&state)?;
-        Ok(json!({"isAnswered":true,"text":answer.response,"usage":usage}))
+        Ok(
+            json!({"isAnswered":true,"text":answer.response,"usage":usage,"duration_seconds":answer.duration_seconds}),
+        )
     }
 
     async fn call(
         &self,
         work: &Path,
         resume: Option<&str>,
-        input: &Value,
+        input: &[u8],
     ) -> Result<Answer, &'static str> {
         let mut cmd = Command::new(&self.binary);
+        let seconds = if resume.is_some() { 60 } else { 120 };
         cmd.args([
             "-p=",
             "--input-format",
@@ -148,14 +194,12 @@ impl Seat {
             MODEL,
             "--effort",
             "high",
-            "--mode",
-            "plan",
             "--sandbox",
             "--disable-slash-commands",
             "--settings",
             SETTINGS,
             "--print-timeout",
-            "60s",
+            &format!("{seconds}s"),
         ]);
         if let Some(id) = resume {
             cmd.args(["--resume", id]);
@@ -172,24 +216,33 @@ impl Seat {
             .map_err(|_| "neon-error:agy start")?;
         let mut stdin = child.stdin.take().ok_or("neon-error:stdin")?;
         let mut lines = BufReader::new(child.stdout.take().ok_or("neon-error:stdout")?).lines();
-        let result = tokio::time::timeout(Duration::from_secs(60), async {
-            let send = async move {
-                stdin
-                    .write_all(format!("{input}\n").as_bytes())
-                    .await
-                    .map_err(|_| "neon-error:stdin")
-            };
+        let result = tokio::time::timeout(Duration::from_secs(seconds), async {
+            let send = async move { stdin.write_all(input).await.map_err(|_| "neon-error:stdin") };
             let receive = async {
                 let mut answer = None;
+                let mut active = HashSet::new();
                 while let Some(line) = lines.next_line().await.map_err(|_| "neon-error:stdout")? {
                     let event: Value =
                         serde_json::from_str(&line).map_err(|_| "neon-error:invalid reply")?;
-                    if event["step_update"]["step_type"] == "tool" {
-                        return Err("neon-error:tool requested");
+                    let step = &event["step_update"];
+                    if step["step_type"] == "tool" {
+                        let index = step["step_index"].as_u64();
+                        match step["state"].as_str() {
+                            Some("ACTIVE" | "PENDING") => {
+                                active.insert(index);
+                            }
+                            Some("ERROR") => {
+                                active.remove(&index);
+                            }
+                            _ => return Err("neon-error:tool ran"),
+                        }
                     }
                     if event["event"] == "result" {
                         answer = serde_json::from_value::<Answer>(event["result"].clone()).ok();
                     }
+                }
+                if !active.is_empty() {
+                    return Err("neon-error:unresolved tool");
                 }
                 answer
                     .filter(|a| {
