@@ -815,9 +815,7 @@ impl BridgeStore {
 
             let mut ranked: Vec<(u8, i64, BridgeItem)> = Vec::new();
             for item in candidates {
-                if item.origin.session == recipient
-                    || item.chain.iter().any(|h| h == recipient)
-                {
+                if is_chain_echo_for(&item, recipient) {
                     continue;
                 }
                 if let Some(prio) = push_priority(&item, recipient, &touched) {
@@ -943,9 +941,9 @@ impl BridgeStore {
                 })
                 .filter(|item| kinds.map(|ks| ks.contains(&item.kind)).unwrap_or(true))
                 .filter(|item| {
-                    // Never return items sent to someone else or echoed back through our own chain.
-                    item.origin.session == recipient
-                        || !item.chain.iter().any(|h| h == recipient)
+                    // Never return items echoed back through our own chain, except
+                    // explicit replies addressed directly to `recipient`.
+                    item.origin.session == recipient || !is_chain_echo_for(item, recipient)
                 })
                 .take(limit)
                 .collect();
@@ -1295,6 +1293,21 @@ fn push_priority(
     }
 }
 
+/// True when delivering `item` to `recipient` would echo it back through its
+/// own provenance chain. Always skips `item.origin.session`. Unaddressed
+/// broadcasts skip every session already in `item.chain`, while an explicitly
+/// addressed reply (`item.to == Some(recipient)`, e.g. an `answer` back to the
+/// asker with `caused_by = ask_id`) is delivered so answers reach the asker.
+pub(super) fn is_chain_echo_for(item: &BridgeItem, recipient: &str) -> bool {
+    if item.origin.session == recipient {
+        return true;
+    }
+    if item.to.as_deref() == Some(recipient) {
+        return false;
+    }
+    item.chain.iter().any(|h| h == recipient)
+}
+
 fn select_fanout_recipients(conn: &Connection, item: &BridgeItem, now: f64) -> Result<Vec<String>> {
     if item.kind.is_stream_only() {
         // Stream-only kinds (`turn`) go ONLY to enrolled, active, unmuted
@@ -1350,7 +1363,7 @@ fn select_fanout_recipients(conn: &Connection, item: &BridgeItem, now: f64) -> R
 
     let mut out = Vec::new();
     for (sess, muted_until) in rows {
-        if sess == item.origin.session || item.chain.iter().any(|h| h == &sess) {
+        if is_chain_echo_for(item, &sess) {
             continue;
         }
         if muted_until.is_some_and(|u| u > now) {

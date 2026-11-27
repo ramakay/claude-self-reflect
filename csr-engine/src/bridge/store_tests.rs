@@ -1182,3 +1182,120 @@ fn miss_path_checks_signal_file_only_without_opening_sqlite() {
     clear_addressed_signal(&keep, "host-session");
     assert!(!has_addressed_signal(&keep, "host-session"));
 }
+
+#[test]
+fn answer_addressed_to_asker_delivers_despite_asker_in_chain() {
+    let (_d, keep, store) = test_store();
+    let room = room_id("/tmp/repo-f9");
+    let now = 2_000_000.0;
+    enroll(&store, Provider::Claude, "asker", &room, now);
+    enroll(&store, Provider::Agy, "helper", &room, now);
+
+    // 1. Asker sends an ask to helper (chain = ["asker"]).
+    let ask = store
+        .publish(
+            PublishRequest {
+                room: room.clone(),
+                origin: Origin {
+                    provider: Provider::Claude,
+                    session: "asker".into(),
+                    worktree: "/tmp/repo-f9".into(),
+                },
+                kind: ItemKind::Ask,
+                summary: "Please check finding 9".into(),
+                data: json!({}),
+                to: Some("helper".into()),
+                body: None,
+                enforce_body_cap: false,
+                trust: Trust::AgentReported,
+                event_key: "f9-ask".into(),
+                caused_by: None,
+                observed_at: now,
+                ttl_secs: None,
+            },
+            Some(&keep),
+        )
+        .unwrap();
+    assert_eq!(ask.recipients, 1);
+
+    // 2. Helper answers back to asker with caused_by = ask.id (chain = ["helper", "asker"]).
+    let ans = store
+        .publish(
+            PublishRequest {
+                room: room.clone(),
+                origin: Origin {
+                    provider: Provider::Agy,
+                    session: "helper".into(),
+                    worktree: "/tmp/repo-f9".into(),
+                },
+                kind: ItemKind::Answer,
+                summary: "Fixed: answers now reach the asker".into(),
+                data: json!({}),
+                to: Some("asker".into()),
+                body: None,
+                enforce_body_cap: false,
+                trust: Trust::AgentReported,
+                event_key: "f9-ans".into(),
+                caused_by: Some(ask.item.id.clone()),
+                observed_at: now + 1.0,
+                ttl_secs: None,
+            },
+            Some(&keep),
+        )
+        .unwrap();
+    assert_eq!(ans.item.chain, vec!["helper", "asker"]);
+    assert_eq!(
+        ans.recipients, 1,
+        "addressed answer must fan out to asker despite asker in chain"
+    );
+
+    // Mid-turn push, next-prompt push, and pull_list must all deliver the answer to asker.
+    let (mid_block, mid_id) = store
+        .prepare_mid_turn_push("asker", "t1", now + 2.0)
+        .unwrap()
+        .expect("mid-turn push must see addressed answer");
+    assert_eq!(mid_id, ans.item.id);
+    assert!(mid_block.contains("Fixed: answers now reach the asker"));
+
+    let (prompt_block, prompt_ids) = store
+        .prepare_push("asker", now + 2.0)
+        .unwrap()
+        .expect("prompt push must see addressed answer");
+    assert_eq!(prompt_ids, vec![ans.item.id.clone()]);
+    assert!(prompt_block.contains("Fixed: answers now reach the asker"));
+
+    let pulled = store
+        .pull_list("asker", &room, None, None, 20, now + 2.0)
+        .unwrap();
+    assert!(pulled.iter().any(|v| v.item.id == ans.item.id));
+
+    // 3. Unaddressed broadcast inheriting asker in chain must STILL skip asker (0 echoes).
+    let bcast = store
+        .publish(
+            PublishRequest {
+                room: room.clone(),
+                origin: Origin {
+                    provider: Provider::Agy,
+                    session: "helper".into(),
+                    worktree: "/tmp/repo-f9".into(),
+                },
+                kind: ItemKind::Decision,
+                summary: "Broadcast referencing ask must not echo back to asker".into(),
+                data: json!({}),
+                to: None,
+                body: None,
+                enforce_body_cap: false,
+                trust: Trust::AgentReported,
+                event_key: "f9-bcast".into(),
+                caused_by: Some(ask.item.id),
+                observed_at: now + 3.0,
+                ttl_secs: None,
+            },
+            Some(&keep),
+        )
+        .unwrap();
+    assert_eq!(
+        bcast.recipients, 0,
+        "unaddressed broadcast must still skip sessions in its chain"
+    );
+}

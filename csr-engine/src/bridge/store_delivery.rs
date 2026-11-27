@@ -8,7 +8,7 @@ use rusqlite::{params, OptionalExtension};
 use serde_json::Value;
 
 use super::{
-    clear_addressed_signal, has_pending_addressed_conn, load_deliveries,
+    clear_addressed_signal, has_pending_addressed_conn, is_chain_echo_for, load_deliveries,
     normalize_subscription_kinds, row_to_item, row_to_session, subscription_matches, BridgeStore,
     ItemView, Subscription,
 };
@@ -317,9 +317,9 @@ impl BridgeStore {
             let candidates = stmt
                 .query_map(params![recipient, sess.room, now], row_to_item)?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
-            Ok(candidates.into_iter().find(|item| {
-                item.origin.session != recipient && !item.chain.iter().any(|h| h == recipient)
-            }))
+            Ok(candidates
+                .into_iter()
+                .find(|item| !is_chain_echo_for(item, recipient)))
         })?;
         let Some(item) = item else {
             return Ok(None);
@@ -428,8 +428,7 @@ impl BridgeStore {
                 .query_map(params![recipient, sess.room, now], row_to_item)?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             Ok(candidates.into_iter().find(|item| {
-                item.origin.session != recipient
-                    && !item.chain.iter().any(|h| h == recipient)
+                !is_chain_echo_for(item, recipient)
                     && item.data.get("urgent").and_then(Value::as_bool) == Some(true)
             }))
         })?;
