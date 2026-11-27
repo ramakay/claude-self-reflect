@@ -386,7 +386,9 @@ fn handle_post_tool_use(
             else {
                 return;
             };
-            let rel = relative_to_worktree(raw_path, &worktree);
+            let Some(rel) = relative_to_worktree(raw_path, &worktree) else {
+                return;
+            };
             let _ = store.record_touched_file(sid, &rel, now);
             let target = args
                 .get("Target")
@@ -427,7 +429,9 @@ fn handle_post_tool_use(
             else {
                 return;
             };
-            let rel = relative_to_worktree(raw_path, &worktree);
+            let Some(rel) = relative_to_worktree(raw_path, &worktree) else {
+                return;
+            };
             let _ = store.record_touched_file(sid, &rel, now);
             let body = args
                 .get("Content")
@@ -465,7 +469,9 @@ fn handle_post_tool_use(
             let written = bash_writes(cmd, Path::new(&cwd_str));
             for (idx, path) in written.into_iter().enumerate() {
                 let raw = path.to_string_lossy();
-                let rel = relative_to_worktree(&raw, &worktree);
+                let Some(rel) = relative_to_worktree(&raw, &worktree) else {
+                    continue;
+                };
                 let _ = store.record_touched_file(sid, &rel, now);
                 // Shell commands NEVER fabricate a diff body (`body = None`).
                 let req = PublishRequest {

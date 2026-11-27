@@ -394,7 +394,9 @@ pub fn tail_once(keep: &Path, codex_dir: &Path, now: f64) -> Result<usize> {
                 if !touched.is_empty() {
                     let body_text = truncate_utf8(patch_text, MAX_BODY_BYTES).to_string();
                     for (idx, raw_p) in touched.iter().enumerate() {
-                        let rel = relative_to_worktree(raw_p, worktree);
+                        let Some(rel) = relative_to_worktree(raw_p, worktree) else {
+                            continue;
+                        };
                         let _ = store.record_touched_file(sid, &rel, now);
                         if !recent_files.contains(&rel) {
                             recent_files.push(rel.clone());

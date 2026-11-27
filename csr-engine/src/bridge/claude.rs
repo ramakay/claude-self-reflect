@@ -91,26 +91,58 @@ fn session_id(input: &HookInput) -> Option<&str> {
         .filter(|s| !s.is_empty())
 }
 
-pub(crate) fn relative_to_worktree(file_path: &str, worktree: &str) -> String {
-    let fp = Path::new(file_path);
-    let wt = Path::new(worktree);
-    if let Ok(rel) = fp.strip_prefix(wt) {
+fn normalize_lexical(path: &Path) -> Option<PathBuf> {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    return None;
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    Some(out)
+}
+
+/// Return `file_path` relative to `worktree` ONLY when it resolves strictly
+/// inside `worktree`. Paths outside the worktree (e.g. `/tmp/...`, `~/.claude/...`,
+/// or `..` escapes) return `None` so hooks never publish out-of-repo file edits.
+pub(crate) fn relative_to_worktree(file_path: &str, worktree: &str) -> Option<String> {
+    let trimmed = file_path.trim();
+    let wt_trimmed = worktree.trim();
+    if trimmed.is_empty() || wt_trimmed.is_empty() || wt_trimmed == "/" {
+        return None;
+    }
+    let wt = Path::new(wt_trimmed);
+    let fp = Path::new(trimmed);
+    let joined = if fp.is_absolute() {
+        fp.to_path_buf()
+    } else {
+        wt.join(fp)
+    };
+    let norm_wt = normalize_lexical(wt)?;
+    let norm_fp = normalize_lexical(&joined)?;
+    if let Ok(rel) = norm_fp.strip_prefix(&norm_wt) {
         let s = rel.to_string_lossy();
         if !s.is_empty() {
-            return s.into_owned();
+            return Some(s.into_owned());
         }
     }
     if let Ok(cwt) = wt.canonicalize() {
-        if let Ok(cfp) = fp.canonicalize() {
+        if let Ok(cfp) = norm_fp.canonicalize() {
             if let Ok(rel) = cfp.strip_prefix(&cwt) {
                 let s = rel.to_string_lossy();
                 if !s.is_empty() {
-                    return s.into_owned();
+                    return Some(s.into_owned());
                 }
             }
         } else {
             let mut tail = Vec::new();
-            let mut cur = Some(fp);
+            let mut cur = Some(norm_fp.as_path());
             while let Some(p) = cur {
                 if let Ok(canon) = p.canonicalize() {
                     let mut full = canon;
@@ -120,7 +152,7 @@ pub(crate) fn relative_to_worktree(file_path: &str, worktree: &str) -> String {
                     if let Ok(rel) = full.strip_prefix(&cwt) {
                         let s = rel.to_string_lossy();
                         if !s.is_empty() {
-                            return s.into_owned();
+                            return Some(s.into_owned());
                         }
                     }
                     break;
@@ -132,7 +164,7 @@ pub(crate) fn relative_to_worktree(file_path: &str, worktree: &str) -> String {
             }
         }
     }
-    file_path.to_string()
+    None
 }
 
 fn build_diff_from_pairs(path: &str, pairs: &[(String, String)]) -> Option<String> {
@@ -280,7 +312,9 @@ pub fn on_post_tool_use_at(
     let mut published = 0usize;
     let nonce = (now * 1_000_000.0) as u64;
     for (idx, raw_path) in touched_paths.iter().enumerate() {
-        let rel = relative_to_worktree(raw_path, &worktree);
+        let Some(rel) = relative_to_worktree(raw_path, &worktree) else {
+            continue;
+        };
         let _ = store.record_touched_file(sid, &rel, now);
         let body = if tool_name == "Bash" {
             None
@@ -673,7 +707,7 @@ pub fn on_stop_episode_at(keep: &Path, input: &HookInput, cwd: &Path, now: f64) 
             .files_modified
             .iter()
             .take(16)
-            .map(|f| relative_to_worktree(f, &worktree))
+            .filter_map(|f| relative_to_worktree(f, &worktree))
             .collect();
         let tools: Vec<TurnToolBrief> = episode
             .tools_used

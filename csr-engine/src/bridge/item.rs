@@ -311,9 +311,10 @@ impl BridgeItem {
             bail!("invalid origin.session");
         }
         if !std::path::Path::new(&self.origin.worktree).is_absolute()
+            || self.origin.worktree.trim() == "/"
             || has_control(&self.origin.worktree)
         {
-            bail!("origin.worktree must be an absolute path without control characters");
+            bail!("origin.worktree must be an absolute non-root path without control characters");
         }
         if self.summary.trim().is_empty() {
             bail!("bridge item summary is empty");

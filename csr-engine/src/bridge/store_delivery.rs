@@ -212,7 +212,8 @@ impl BridgeStore {
                 let mut stmt = conn.prepare(
                     "SELECT seq, id, room, origin_session, origin_provider, kind,
                             summary, data, to_session, trust, chain, caused_by,
-                            body_kind, body_bytes, observed_at, expires_at
+                            body_kind, body_bytes, observed_at, expires_at,
+                            COALESCE(NULLIF(origin_worktree, ''), (SELECT s.worktree FROM bridge_sessions s WHERE s.session = bridge_items.origin_session), '')
                      FROM bridge_items
                      WHERE room = ?1
                        AND origin_session = ?2
@@ -303,7 +304,8 @@ impl BridgeStore {
             let mut stmt = conn.prepare(
                 "SELECT i.seq, i.id, i.room, i.origin_session, i.origin_provider, i.kind,
                         i.summary, i.data, i.to_session, i.trust, i.chain, i.caused_by,
-                        i.body_kind, i.body_bytes, i.observed_at, i.expires_at
+                        i.body_kind, i.body_bytes, i.observed_at, i.expires_at,
+                        COALESCE(NULLIF(i.origin_worktree, ''), (SELECT s.worktree FROM bridge_sessions s WHERE s.session = i.origin_session), '')
                  FROM bridge_inbox b
                  JOIN bridge_items i ON i.id = b.item_id
                  WHERE b.recipient = ?1
@@ -413,7 +415,8 @@ impl BridgeStore {
             let mut stmt = conn.prepare(
                 "SELECT i.seq, i.id, i.room, i.origin_session, i.origin_provider, i.kind,
                         i.summary, i.data, i.to_session, i.trust, i.chain, i.caused_by,
-                        i.body_kind, i.body_bytes, i.observed_at, i.expires_at
+                        i.body_kind, i.body_bytes, i.observed_at, i.expires_at,
+                        COALESCE(NULLIF(i.origin_worktree, ''), (SELECT s.worktree FROM bridge_sessions s WHERE s.session = i.origin_session), '')
                  FROM bridge_inbox b
                  JOIN bridge_items i ON i.id = b.item_id
                  WHERE b.recipient = ?1

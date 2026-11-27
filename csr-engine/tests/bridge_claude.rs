@@ -6,6 +6,7 @@
 //! - `PostToolUse` capture (`Edit`/`MultiEdit`/`Write` bodies vs `Bash` `body = None`)
 //! - Subagent skip, `CSR_NO_BRIDGE=1` no-op, and L005 subscriber-gated `turn` capture.
 
+use std::fs;
 use std::io::{self, Write};
 use std::path::Path;
 use std::process::Command;
@@ -450,6 +451,7 @@ fn thousand_run_latency_miss_path_and_hit_path_under_25ms_p99() {
     let (room, worktree) =
         scope::resolve_room(&repo, Instant::now() + Duration::from_secs(5)).unwrap();
     let store = BridgeStore::open(&store::default_path(&keep)).unwrap();
+    let live_pid = Some((std::process::id(), 1_700_000_000));
     store::explicit_join(
         &store,
         &room,
@@ -458,7 +460,7 @@ fn thousand_run_latency_miss_path_and_hit_path_under_25ms_p99() {
             session: "lat-host".into(),
             worktree: worktree.clone(),
         },
-        None,
+        live_pid,
         100.0,
     )
     .unwrap();
@@ -470,7 +472,7 @@ fn thousand_run_latency_miss_path_and_hit_path_under_25ms_p99() {
             session: "lat-peer".into(),
             worktree: worktree.clone(),
         },
-        None,
+        live_pid,
         100.0,
     )
     .unwrap();
@@ -564,4 +566,90 @@ fn thousand_run_latency_miss_path_and_hit_path_under_25ms_p99() {
         hit_p99 <= Duration::from_millis(25),
         "hit-path p99 exceeded 25ms: {hit_p99:?}"
     );
+}
+
+#[test]
+fn outside_worktree_paths_are_not_published_and_origin_worktree_never_slash() {
+    let tmp = tempfile::tempdir().unwrap();
+    let keep = tmp.path().join("keep");
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(repo.join("src")).unwrap();
+    init_git_repo(&repo);
+    scope::set_enabled(&keep, true, "test", &[Provider::Claude, Provider::Agy]).unwrap();
+
+    let (room, real_wt) =
+        scope::resolve_room(&repo, Instant::now() + Duration::from_secs(5)).unwrap();
+    let now = store::now_secs();
+    let store = BridgeStore::open(&store::default_path(&keep)).unwrap();
+    let peer = Origin {
+        provider: Provider::Agy,
+        session: "agy-peer".into(),
+        worktree: real_wt.clone(),
+    };
+    store::explicit_join(&store, &room, &peer, None, now).unwrap();
+
+    let inside = repo.join("src/inside.rs");
+    let outside_tmp = "/tmp/claude-501/scratch.md".to_string();
+    let outside_mem = "/Users/example/.claude/projects/foo/memory/note.md".to_string();
+    let outside_rel = repo.join("../escape.rs").to_string_lossy().into_owned();
+
+    let hook_in = HookInput {
+        session_id: Some("claude-wt".into()),
+        cwd: Some(repo.to_string_lossy().into_owned()),
+        tool_name: Some("Edit".into()),
+        tool_input: Some(json!({
+            "file_path": inside.to_string_lossy(),
+            "old_string": "a",
+            "new_string": "b",
+        })),
+        ..Default::default()
+    };
+    let count = on_post_tool_use_at(
+        &keep,
+        &hook_in,
+        &[
+            outside_tmp,
+            outside_mem,
+            outside_rel,
+            inside.to_string_lossy().into_owned(),
+        ],
+        now + 1.0,
+    );
+    assert_eq!(count, 1, "only paths inside the worktree may be published");
+
+    let pulled = store
+        .pull_list("agy-peer", &room, None, None, 20, now + 2.0)
+        .unwrap();
+    assert_eq!(pulled.len(), 1);
+    assert_eq!(pulled[0].item.summary, "Edited src/inside.rs");
+    assert_ne!(
+        pulled[0].item.origin.worktree, "/",
+        "origin.worktree must never fall back to /"
+    );
+    assert_eq!(pulled[0].item.origin.worktree, real_wt);
+
+    // Explicitly publishing origin.worktree == "/" must fail validation.
+    let bad = store.publish(
+        PublishRequest {
+            room,
+            origin: Origin {
+                provider: Provider::Claude,
+                session: "claude-wt".into(),
+                worktree: "/".into(),
+            },
+            kind: ItemKind::Decision,
+            summary: "bad root worktree".into(),
+            data: json!({}),
+            to: None,
+            body: None,
+            enforce_body_cap: false,
+            trust: Trust::AgentReported,
+            event_key: "bad-wt-root".into(),
+            caused_by: None,
+            observed_at: now + 3.0,
+            ttl_secs: None,
+        },
+        Some(&keep),
+    );
+    assert!(bad.is_err(), "origin.worktree='/' must be rejected");
 }

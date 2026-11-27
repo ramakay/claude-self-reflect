@@ -349,7 +349,8 @@ CREATE TABLE IF NOT EXISTS bridge_items (
     body_kind TEXT,
     body_bytes INTEGER,
     observed_at REAL NOT NULL,
-    expires_at REAL NOT NULL
+    expires_at REAL NOT NULL,
+    origin_worktree TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS bridge_bodies (
@@ -436,6 +437,17 @@ impl BridgeStore {
         conn.busy_timeout(busy)?;
         enable_wal(&conn, busy)?;
         conn.execute_batch(SCHEMA_SQL)?;
+        let has_wt_col: bool = conn
+            .prepare("PRAGMA table_info(bridge_items)")?
+            .query_map([], |r| r.get::<_, String>(1))?
+            .filter_map(|r| r.ok())
+            .any(|name| name == "origin_worktree");
+        if !has_wt_col {
+            let _ = conn.execute(
+                "ALTER TABLE bridge_items ADD COLUMN origin_worktree TEXT NOT NULL DEFAULT ''",
+                [],
+            );
+        }
         tighten_db_files(path);
         Ok(Self {
             path: path.to_path_buf(),
@@ -737,8 +749,8 @@ impl BridgeStore {
                 "INSERT INTO bridge_items (
                     id, room, origin_session, origin_provider, kind, summary, data,
                     to_session, trust, chain, caused_by, body_kind, body_bytes,
-                    observed_at, expires_at
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+                    observed_at, expires_at, origin_worktree
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
                 params![
                     item.id,
                     item.room,
@@ -755,6 +767,7 @@ impl BridgeStore {
                     item.body.as_ref().map(|b| b.bytes as i64),
                     item.observed_at,
                     item.expires_at,
+                    item.origin.worktree,
                 ],
             )?;
             item.seq = tx.last_insert_rowid();
@@ -846,7 +859,8 @@ impl BridgeStore {
             let mut stmt = conn.prepare(
                 "SELECT i.seq, i.id, i.room, i.origin_session, i.origin_provider, i.kind,
                         i.summary, i.data, i.to_session, i.trust, i.chain, i.caused_by,
-                        i.body_kind, i.body_bytes, i.observed_at, i.expires_at
+                        i.body_kind, i.body_bytes, i.observed_at, i.expires_at,
+                        COALESCE(NULLIF(i.origin_worktree, ''), (SELECT s.worktree FROM bridge_sessions s WHERE s.session = i.origin_session), '')
                  FROM bridge_inbox b
                  JOIN bridge_items i ON i.id = b.item_id
                  WHERE b.recipient = ?1
@@ -944,7 +958,8 @@ impl BridgeStore {
                 let mut stmt = conn.prepare(
                     "SELECT seq, id, room, origin_session, origin_provider, kind,
                             summary, data, to_session, trust, chain, caused_by,
-                            body_kind, body_bytes, observed_at, expires_at
+                            body_kind, body_bytes, observed_at, expires_at,
+                            COALESCE(NULLIF(origin_worktree, ''), (SELECT s.worktree FROM bridge_sessions s WHERE s.session = bridge_items.origin_session), '')
                      FROM bridge_items
                      WHERE room = ?1
                        AND seq > ?2
@@ -1190,7 +1205,8 @@ impl BridgeStore {
             let mut item_stmt = conn.prepare(
                 "SELECT seq, id, room, origin_session, origin_provider, kind,
                         summary, data, to_session, trust, chain, caused_by,
-                        body_kind, body_bytes, observed_at, expires_at
+                        body_kind, body_bytes, observed_at, expires_at,
+                        COALESCE(NULLIF(origin_worktree, ''), (SELECT s.worktree FROM bridge_sessions s WHERE s.session = bridge_items.origin_session), '')
                  FROM bridge_items
                  WHERE room = ?1 AND expires_at > ?2 AND kind != 'turn'
                  ORDER BY seq DESC
@@ -1508,7 +1524,8 @@ fn load_item_by_id(conn: &Connection, id: &str) -> Result<Option<BridgeItem>> {
     conn.query_row(
         "SELECT seq, id, room, origin_session, origin_provider, kind,
                 summary, data, to_session, trust, chain, caused_by,
-                body_kind, body_bytes, observed_at, expires_at
+                body_kind, body_bytes, observed_at, expires_at,
+                COALESCE(NULLIF(origin_worktree, ''), (SELECT s.worktree FROM bridge_sessions s WHERE s.session = bridge_items.origin_session), '')
          FROM bridge_items WHERE id = ?1",
         params![id],
         row_to_item,
@@ -1644,8 +1661,18 @@ fn row_to_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<BridgeItem> {
         _ => None,
     };
 
-    // Worktree is not duplicated in bridge_items; look up best-effort or default "/".
     let origin_session: String = row.get(3)?;
+    let worktree = row
+        .get::<_, String>(16)
+        .ok()
+        .filter(|s| !s.is_empty() && s != "/")
+        .or_else(|| {
+            data.get("_worktree")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty() && *s != "/")
+                .map(str::to_string)
+        })
+        .unwrap_or_default();
     Ok(BridgeItem {
         schema: SCHEMA.to_string(),
         id: row.get(1)?,
@@ -1654,11 +1681,7 @@ fn row_to_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<BridgeItem> {
         origin: Origin {
             provider,
             session: origin_session,
-            worktree: data
-                .get("_worktree")
-                .and_then(Value::as_str)
-                .unwrap_or("/")
-                .to_string(),
+            worktree,
         },
         kind,
         summary: row.get(6)?,
