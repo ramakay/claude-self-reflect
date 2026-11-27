@@ -4,6 +4,7 @@ pub mod instrument;
 mod instrument_gfx;
 mod instrument_icons;
 mod instrument_mood;
+mod instrument_soak;
 pub mod kitty;
 pub mod observation;
 pub mod pictures;

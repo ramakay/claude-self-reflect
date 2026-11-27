@@ -1,5 +1,8 @@
 //! The single companion surface. Both renderers consume this composition, built from live feeds.
 #![allow(clippy::too_many_arguments)]
+pub(crate) use super::instrument_soak::{draw_mix_donut, MIX_R, MIX_W};
+use super::instrument_soak::{draw_soak, soak_plan, soak_rows};
+pub use super::instrument_soak::{session_mix, session_mix_of};
 use super::{
     instrument_gfx::*,
     instrument_icons::{self as icons, Icon},
@@ -1389,7 +1392,7 @@ fn scroll_footer(from: usize, shown: usize, total: usize) -> String {
     )
 }
 /// The line that ends a section clipped to the room it was given.
-fn more_line(hidden: usize) -> String {
+pub(super) fn more_line(hidden: usize) -> String {
     format!("+{hidden} more")
 }
 pub(super) const CONFUSED_TITLE: &str = "What confused the agent";
@@ -2982,9 +2985,18 @@ const NOTICE_LINES: usize = 3;
 pub(super) const M: f32 = S4;
 pub(super) const P: f32 = S4;
 pub(super) const CW: f32 = W - 2. * M;
-const IX: f32 = M + P;
-const IW: f32 = CW - 2. * P;
-fn label(c: &mut Canvas, f: &Fonts, s: &str, x: f32, y: f32, size: f32, col: Rgba, w: f32) {
+pub(super) const IX: f32 = M + P;
+pub(super) const IW: f32 = CW - 2. * P;
+pub(super) fn label(
+    c: &mut Canvas,
+    f: &Fonts,
+    s: &str,
+    x: f32,
+    y: f32,
+    size: f32,
+    col: Rgba,
+    w: f32,
+) {
     let title_icon = match s {
         "Context" => Some(Icon::Gauge),
         "Quotas" => Some(Icon::Hourglass),
@@ -3018,14 +3030,14 @@ fn context_title_w(f: &Fonts, t: &Tokens) -> f32 {
     14. + ICON_GAP + f.width("Context", heading(t))
 }
 /// The style of every card heading: the serif the dreamer's question is set in, at one size.
-fn heading(t: &Tokens) -> St {
+pub(super) fn heading(t: &Tokens) -> St {
     serif(theme::TITLE_SIZE, t.bold)
 }
 /// The Context card's headings, at the rows' larger heading size.
 fn dash_heading(t: &Tokens) -> St {
     serif(theme::row_title_size(), t.bold)
 }
-fn panel(c: &mut Canvas, y: f32, h: f32, t: &Tokens) {
+pub(super) fn panel(c: &mut Canvas, y: f32, h: f32, t: &Tokens) {
     c.panels.push((y, h));
     c.shadow(M, y, CW, h, 24., t.ambient_shadow);
     c.shadow(M, y, CW, h, 24., t.contact_shadow);
@@ -3053,7 +3065,7 @@ fn panel(c: &mut Canvas, y: f32, h: f32, t: &Tokens) {
         t.top_highlight,
     );
 }
-fn single(
+pub(super) fn single(
     c: &mut Canvas,
     f: &Fonts,
     s: &str,
@@ -5861,8 +5873,8 @@ fn figure(
 // context with a labelled bar and a row per part, what CSR did this session, then the fresh
 // tokens per turn. The older ring layouts stay for a card too short to hold it.
 // ---------------------------------------------------------------------------------------------
-const DASH_HEAD_LINE: f32 = theme::TITLE_LINE;
-const DASH_ROW: f32 = 14.;
+pub(super) const DASH_HEAD_LINE: f32 = theme::TITLE_LINE;
+pub(super) const DASH_ROW: f32 = 14.;
 /// The Context card's rows are drawn at the rows' scale (`theme::ROW_*`): its row pitch, its row
 /// names and its lead lines, and a name's line.
 fn drow() -> f32 {
@@ -5897,81 +5909,6 @@ fn part_short_name(name: &str) -> &str {
         other => other,
     }
 }
-/// The session mix the Context card's donut shows, from the breakdown's parts alone (no new
-/// read): Tools = tool results; Context = messages and system text (`breakdown.rs` counts tool
-/// calls' input into the message text, so they land here); Other = the rest (CSR injected).
-/// Shares are of the three together. The verdict names a slice holding at least
-/// `MIX_HEAVY` (half) of it, else "mixed".
-pub fn session_mix(parts: &[(&'static str, f64, Rgba)]) -> Option<([f64; 3], &'static str)> {
-    let mut mix = [0f64; 3];
-    for (name, n, _) in parts {
-        let slot = match *name {
-            "Tool results" => 0,
-            "Setup" | "Summary + setup" | "Messages" => 1,
-            "In use" => return None,
-            _ => 2,
-        };
-        mix[slot] += n.max(0.);
-    }
-    let total: f64 = mix.iter().sum();
-    if total <= 0. {
-        return None;
-    }
-    let shares = mix.map(|n| n / total);
-    let verdict = if shares[0] >= MIX_HEAVY {
-        "tool-heavy"
-    } else if shares[1] >= MIX_HEAVY {
-        "context-heavy"
-    } else {
-        "mixed"
-    };
-    Some((shares, verdict))
-}
-/// `session_mix` for a session whose three sizes are known directly (a transcript's bytes, not
-/// the live breakdown's parts): the same shares and the same verdict words and threshold.
-pub fn session_mix_of(tools: f64, context: f64, other: f64) -> Option<([f64; 3], &'static str)> {
-    let ink = [0u8; 4];
-    session_mix(&[
-        ("Tool results", tools, ink),
-        ("Messages", context, ink),
-        ("CSR injected", other, ink),
-    ])
-}
-/// The session-mix donut at (`cx`, `cy`): a track and one arc per slice (Tools, Context, Other)
-/// with a hairline gap between slices, as between the parts bar's segments.
-pub(crate) fn draw_mix_donut(c: &mut Canvas, cx: f32, cy: f32, shares: &[f64; 3], t: &Tokens) {
-    draw_mix_donut_sized(c, cx, cy, MIX_R, MIX_W, shares, t);
-}
-/// [`draw_mix_donut`] at another size: ring radius `r` and stroke `w`, in pt. The slice inks
-/// (Tools, Context, Other) are the Context card's.
-pub(crate) fn draw_mix_donut_sized(
-    c: &mut Canvas,
-    cx: f32,
-    cy: f32,
-    r: f32,
-    w: f32,
-    shares: &[f64; 3],
-    t: &Tokens,
-) {
-    c.arc(cx, cy, r, 0., 1., w, t.track, false);
-    let mut from = 0f32;
-    for (share, ink) in shares.iter().zip(mix_inks(t)) {
-        let to = from + *share as f32;
-        // a hairline gap between slices, as between the parts bar's segments
-        c.arc(cx, cy, r, from, (to - 0.012).max(from), w, ink, false);
-        from = to;
-    }
-}
-/// The slices' inks: Tools, Context, Other.
-pub(crate) fn mix_inks(t: &Tokens) -> [Rgba; 3] {
-    [t.asked, t.sky, t.csr_share]
-}
-/// A slice is "heavy" at half the session or more.
-const MIX_HEAVY: f64 = 0.5;
-/// The session-mix donut on the parts bar's line: its radius and stroke, in pt. Its outer edge
-/// (radius + half the stroke = 7 pt) stays inside the S1 gap above the bar and the S2 gap below.
-pub(crate) const MIX_R: f32 = 5.25;
-pub(crate) const MIX_W: f32 = 3.5;
 /// The parts on each line of the legend: one line, two only when one cannot hold them.
 fn legend_lines(f: &Fonts, parts: &[(&'static str, f64, Rgba)], t: &Tokens) -> Vec<Vec<usize>> {
     let caption = sans(theme::row_caption_size(), t.regular);
@@ -5996,252 +5933,6 @@ fn legend_lines(f: &Fonts, parts: &[(&'static str, f64, Rgba)], t: &Tokens) -> V
         }
     }
     lines
-}
-
-/// The words and numbers the dashboard draws, from the composition alone.
-/// The CSR performance card's lines, fitted, and its height.
-struct SoakPlan {
-    head: Vec<String>,
-    h: f32,
-    /// Whether the clock line and its progress bar are drawn.
-    clock: bool,
-    /// 2: every check row. 1 and 0: only a failing check; 0 also drops the clock and bar.
-    level: u8,
-    /// The check rows drawn, and how many `level` has: fewer drawn ends in a "+N more" row.
-    shown: usize,
-    total: usize,
-    /// Whether the road line is drawn under the checks.
-    road: bool,
-}
-/// The height of the progress bar under the card's clock line.
-const SOAK_BAR_H: f32 = 6.;
-
-fn soak_plan(
-    f: &Fonts,
-    card: &crate::companion::live_eval::Card,
-    t: &Tokens,
-    level: u8,
-    max_rows: usize,
-) -> SoakPlan {
-    let head: Vec<String> = f
-        .wrap(&card.line1, heading(t), IW)
-        .into_iter()
-        .take(2)
-        .collect();
-    let clock = level >= 1 && !card.line2.is_empty();
-    let total = soak_rows(card, level).count();
-    let shown = total.min(max_rows.max(1));
-    let road = level >= 1 && card.road.is_some();
-    let rows = shown + usize::from(card.warning.is_some()) + usize::from(road);
-    let h = P
-        + theme::TITLE_LINE
-        + S2
-        + head.len() as f32 * DASH_HEAD_LINE
-        + if clock {
-            S1 + theme::CAPTION_LINE + S1 + SOAK_BAR_H
-        } else {
-            0.
-        }
-        + if rows > 0 { S2 } else { 0. }
-        + rows as f32 * DASH_ROW
-        + if road { S1 } else { 0. }
-        + P;
-    SoakPlan {
-        head,
-        h,
-        clock,
-        level,
-        shown,
-        total,
-        road,
-    }
-}
-/// The check rows a card shows at `level`: all of them at 2, only the failing ones below.
-fn soak_rows(
-    card: &crate::companion::live_eval::Card,
-    level: u8,
-) -> impl Iterator<Item = &crate::companion::live_eval::Row> {
-    card.rows
-        .iter()
-        .filter(move |row| level >= 2 || row.sev == "red")
-}
-
-/// The trial label `"<words> <sha>"` fitted to `room` pt: unchanged when it fits, else its words
-/// are cut with an ellipsis and the trailing short sha stays whole. `None` when not even the sha
-/// fits.
-fn fit_candidate(f: &Fonts, candidate: &str, st: St, room: f32) -> Option<String> {
-    if candidate.is_empty() || room <= 0. {
-        return None;
-    }
-    if f.width(candidate, st) <= room {
-        return Some(candidate.to_owned());
-    }
-    let Some((words, sha)) = candidate
-        .rsplit_once(' ')
-        .filter(|(_, s)| s.len() >= 7 && s.chars().all(|ch| ch.is_ascii_hexdigit()))
-    else {
-        // No sha to keep: cut the label itself.
-        let shown = f.fit(candidate, st, room);
-        return (shown != "\u{2026}").then_some(shown);
-    };
-    if f.width(sha, st) > room {
-        return None;
-    }
-    let tail = format!(" {sha}");
-    let cut = f.fit(words, st, room - f.width(&tail, st));
-    Some(
-        if cut == "\u{2026}" && f.width(&format!("\u{2026}{tail}"), st) > room {
-            sha.to_owned()
-        } else {
-            format!("{cut}{tail}")
-        },
-    )
-}
-
-/// The CSR performance card at `y`: its heading, the big number and headline, the clock with its
-/// progress bar, then a line to each check and the stale-data warning.
-fn draw_soak(
-    c: &mut Canvas,
-    f: &Fonts,
-    card: &crate::companion::live_eval::Card,
-    plan: &SoakPlan,
-    y: f32,
-    t: &Tokens,
-) {
-    panel(c, y, plan.h, t);
-    let caption = sans(theme::CAPTION_SIZE, t.regular);
-    let ink = dash_sev_ink(&card.sev, t);
-    label(
-        c,
-        f,
-        &card.title,
-        IX,
-        y + P + f.cap(heading(t)),
-        theme::TITLE_SIZE,
-        t.ink,
-        t.bold,
-    );
-    // The trial label sits right of the title, in what room the title leaves. A long label loses
-    // words from its end, never its trailing short sha; with no room at all it is dropped.
-    let room = IW - f.width(&icons::line(&card.title), heading(t)) - S3;
-    if let Some(shown) = fit_candidate(f, &card.candidate, caption, room) {
-        c.text(
-            f,
-            &shown,
-            IX + IW,
-            y + P + f.cap(caption),
-            caption,
-            t.quiet,
-            A::R,
-        );
-    }
-    let mut at = y + P + theme::TITLE_LINE + S2;
-    let st = heading(t);
-    for (i, line) in plan.head.iter().enumerate() {
-        let shown = if i + 1 == plan.head.len() && plan.head.len() == 2 {
-            f.fit(line, st, IW)
-        } else {
-            line.clone()
-        };
-        c.text(f, &shown, IX, at + f.cap(st), st, ink, A::L);
-        at += DASH_HEAD_LINE;
-    }
-    if plan.clock {
-        at += S1;
-        single(
-            c,
-            f,
-            &card.line2,
-            IX,
-            at + f.cap(caption),
-            IW,
-            theme::CAPTION_SIZE,
-            t.quiet,
-            t,
-        );
-        at += theme::CAPTION_LINE + S1;
-        c.rrect(IX, at, IW, SOAK_BAR_H, SOAK_BAR_H / 2., t.track);
-        if card.progress > 0. {
-            let w = (IW * card.progress as f32).clamp(SOAK_BAR_H, IW);
-            c.rrect(IX, at, w, SOAK_BAR_H, SOAK_BAR_H / 2., ink);
-        }
-        at += SOAK_BAR_H;
-    }
-    if plan.shown > 0 || card.warning.is_some() || plan.road {
-        at += S2;
-    }
-    let row_st = sans(11., t.regular);
-    let cut = plan.shown < plan.total;
-    let kept = if cut { plan.shown - 1 } else { plan.shown };
-    for row in soak_rows(card, plan.level).take(kept) {
-        let mark = match row.sev.as_str() {
-            "ok" => t.mint,
-            "red" => t.risk,
-            _ => t.quiet,
-        };
-        let base = at + f.cap(row_st);
-        c.text(f, &row.mark, IX, base, sans(11., t.bold), mark, A::L);
-        single(
-            c,
-            f,
-            &row.text,
-            IX + 16.,
-            base,
-            IW - 16.,
-            11.,
-            if row.sev == "quiet" { t.quiet } else { t.ink },
-            t,
-        );
-        at += DASH_ROW;
-    }
-    if cut {
-        c.text(
-            f,
-            &more_line(plan.total - kept),
-            IX + 16.,
-            at + f.cap(row_st),
-            row_st,
-            t.quiet,
-            A::L,
-        );
-        at += DASH_ROW;
-    }
-    if let Some(road) = card.road.as_ref().filter(|_| plan.road) {
-        // A hairline in the air above, so the road reads as its own track and not as one more check.
-        c.rect(IX, at + S1 / 2., IW, t.hair_width, t.hair);
-        at += S1;
-        let mark = match road.sev.as_str() {
-            "ok" => t.mint,
-            "red" => t.risk,
-            _ => t.quiet,
-        };
-        let base = at + f.cap(row_st);
-        c.text(f, &road.mark, IX, base, sans(11., t.bold), mark, A::L);
-        single(c, f, &road.text, IX + 16., base, IW - 16., 11., t.ink, t);
-        at += DASH_ROW;
-    }
-    if let Some(warning) = &card.warning {
-        c.icon(
-            f,
-            Icon::CircleAlert,
-            IX,
-            at + f.cap(caption) + 1.,
-            12.,
-            10.,
-            t.amber,
-        );
-        single(
-            c,
-            f,
-            warning,
-            IX + 18.,
-            at + f.cap(caption) + 1.,
-            IW - 18.,
-            theme::CAPTION_SIZE,
-            t.amber,
-            t,
-        );
-    }
 }
 
 struct DashPlan {
@@ -6712,7 +6403,7 @@ fn credit_lines(f: &Fonts, row: &str, st: St, w: f32, max: usize) -> Vec<String>
     lines.iter().map(|l| f.fit(l, st, w)).collect()
 }
 
-fn dash_sev_ink(sev: &str, t: &Tokens) -> Rgba {
+pub(super) fn dash_sev_ink(sev: &str, t: &Tokens) -> Rgba {
     match sev {
         "red" => t.risk,
         "amber" => t.amber,
