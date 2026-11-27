@@ -34,7 +34,8 @@
 # Answering yes at the "Run setup now?" prompt also gives setup its consent for
 # dreams (CSR_DREAMS_CONSENT=yes), so setup does not ask a second time. On
 # macOS a yes is followed by the model limits question (default no), passed to
-# setup as CSR_MODEL_LIMITS_CONSENT=yes|no.
+# setup as CSR_MODEL_LIMITS_CONSENT=yes|no, and the live bridge question
+# (default no), passed to setup as CSR_BRIDGE_CONSENT=yes|no.
 
 set -e
 
@@ -830,8 +831,9 @@ build, so the engine cannot be built for this platform either."
     # covers the dreams and `claude -p` disclosure printed with it, so setup is
     # told not to ask again. CSR_AUTO_SETUP never sets it.
     PROMPTED_YES=no
-    # The model limits answer from the prompt below; empty when not asked.
+    # The model limits and live bridge answers from the prompts below; empty when not asked.
     MODEL_LIMITS=""
+    BRIDGE_CONSENT=""
     TTY_DEV="${CSR_TTY:-/dev/tty}"
     if [ "${CSR_SKIP_SETUP:-}" = "1" ]; then
         RUN_SETUP=no
@@ -890,6 +892,36 @@ build, so the engine cannot be built for this platform either."
                 *)                 MODEL_LIMITS=no ;;
             esac
         fi
+        # Live bridge across installed agents is opt-in (default no) and names
+        # only the vendors present on this machine. Not asked again once
+        # bridge.json is on file.
+        if [ "$PROMPTED_YES" = "yes" ] \
+            && [ ! -e "$HOME/.claude-self-reflect/csr-companion/bridge.json" ]; then
+            BRIDGE_VENDORS=""
+            if [ -d "$HOME/.claude" ] || command -v claude >/dev/null 2>&1 || [ -f "$HOME/.local/bin/claude" ]; then
+                BRIDGE_VENDORS="Anthropic (Claude Code)"
+            fi
+            if [ -d "$HOME/.codex" ] || command -v codex >/dev/null 2>&1; then
+                BRIDGE_VENDORS="${BRIDGE_VENDORS:+${BRIDGE_VENDORS}, }OpenAI (Codex)"
+            fi
+            if [ -d "$HOME/.gemini/antigravity-cli" ] || command -v agy >/dev/null 2>&1 || [ -f "$HOME/.local/bin/agy" ]; then
+                BRIDGE_VENDORS="${BRIDGE_VENDORS:+${BRIDGE_VENDORS}, }Google (agy / Neon)"
+            fi
+            [ -n "$BRIDGE_VENDORS" ] || BRIDGE_VENDORS="the agents you enroll"
+            {
+                printf '\n  Optional: the live bridge shares sanitized summaries and opted-in diffs\n'
+                printf '  across sessions in the same git repository.\n'
+                printf '  Agents installed here: %s.\n' "$BRIDGE_VENDORS"
+                printf '  Secrets are scrubbed locally; CSR_NO_BRIDGE=1 turns it off.\n\n'
+                printf '  \033[1mTurn on the live bridge? [y/N]\033[0m '
+            } >> "$TTY_DEV"
+            bridge_ans=""
+            read -r bridge_ans <&3 || bridge_ans=""
+            case "$bridge_ans" in
+                [Yy]|[Yy][Ee][Ss]) BRIDGE_CONSENT=yes ;;
+                *)                 BRIDGE_CONSENT=no ;;
+            esac
+        fi
         exec 3<&-
     fi
 
@@ -938,6 +970,10 @@ run_setup() (
     if [ -n "$MODEL_LIMITS" ]; then
         CSR_MODEL_LIMITS_CONSENT="$MODEL_LIMITS"
         export CSR_MODEL_LIMITS_CONSENT
+    fi
+    if [ -n "$BRIDGE_CONSENT" ]; then
+        CSR_BRIDGE_CONSENT="$BRIDGE_CONSENT"
+        export CSR_BRIDGE_CONSENT
     fi
     if [ "$PROMPTED_YES" = "yes" ]; then
         CSR_DREAMS_CONSENT=yes "${INSTALL_DIR}/${BINARY_NAME}" setup

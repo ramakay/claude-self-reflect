@@ -388,6 +388,10 @@ fn no_subscriber_writes_zero_turn_rows_and_zero_bodies() {
     assert_eq!(sessions, 2);
     assert_eq!(items, 0, "bridge_items must hold 0 turn rows");
     assert_eq!(pending, 0, "bridge_inbox must hold 0 rows");
+    let bodies: i64 = store
+        .with_conn(|c| Ok(c.query_row("SELECT COUNT(*) FROM bridge_bodies", [], |r| r.get(0))?))
+        .unwrap();
+    assert_eq!(bodies, 0, "bridge_bodies must hold 0 turn bodies");
     assert_eq!(store.room_max_seq(&room).unwrap(), 0);
 }
 
@@ -696,4 +700,485 @@ fn mid_turn_addressed_delivery_cap_fast_signal_and_stop_urgent_guards() {
         .prepare_stop_urgent("host", "turn-2", false, 113.0)
         .unwrap()
         .is_some());
+}
+
+#[test]
+fn second_session_in_same_checkout_cannot_pull_firsts_addressed_item_or_impersonate() {
+    use crate::bridge::scope::{bind_mcp_with, BindResult, ProcInfo};
+
+    let (_dir, keep, store) = test_store();
+    let room = room_id("/repo/.git");
+    store
+        .upsert_session(
+            &SessionRecord {
+                session: "sess-a".into(),
+                provider: Provider::Codex,
+                room: room.clone(),
+                worktree: "/repo".into(),
+                agent_pid: Some(1001),
+                agent_started_at: Some(50_000),
+                last_seen: 100.0,
+                muted_until: None,
+                left_at: None,
+            },
+            true,
+        )
+        .unwrap();
+    store
+        .upsert_session(
+            &SessionRecord {
+                session: "sess-b".into(),
+                provider: Provider::Codex,
+                room: room.clone(),
+                worktree: "/repo".into(),
+                agent_pid: Some(1002),
+                agent_started_at: Some(60_000),
+                last_seen: 100.0,
+                muted_until: None,
+                left_at: None,
+            },
+            true,
+        )
+        .unwrap();
+    enroll(&store, Provider::Claude, "sender", &room, 100.0);
+
+    // Send a private addressed item strictly to sess-a.
+    let mut req = make_req(
+        &room,
+        Provider::Claude,
+        "sender",
+        ItemKind::Ask,
+        "Private question for sess-a only",
+        "priv-a-1",
+        101.0,
+    );
+    req.to = Some("sess-a".into());
+    req.body = Some((BodyKind::Diff, "+secret_only_for_a".into()));
+    let published = store.publish(req, Some(&keep)).unwrap();
+    assert_eq!(published.recipients, 1);
+
+    // sess-b binds ONLY as sess-b, never as sess-a.
+    let chain_b = vec![ProcInfo {
+        pid: 1002,
+        ppid: 1,
+        started_at_us: 60_000,
+        comm: "codex".into(),
+    }];
+    match bind_mcp_with(&store, &chain_b, None, None, None, 102.0) {
+        BindResult::Bound(caller) => assert_eq!(caller.origin.session, "sess-b"),
+        other => panic!("expected sess-b bound, got {other:?}"),
+    }
+
+    // sess-b cannot see, pull, read body of, mid-turn receive, or ack sess-a's item.
+    assert!(store
+        .pull_list("sess-b", &room, None, None, 20, 102.0)
+        .unwrap()
+        .is_empty());
+    assert!(store
+        .pull_body("sess-b", &room, &published.item.id, 0, 102.0)
+        .unwrap()
+        .is_none());
+    assert!(store.select_for_push("sess-b", 102.0).unwrap().is_empty());
+    assert!(store
+        .prepare_mid_turn_push("sess-b", "t1", 102.0)
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        store
+            .ack("sess-b", std::slice::from_ref(&published.item.id), 102.0)
+            .unwrap(),
+        0
+    );
+
+    // sess-a still has its item pending and readable.
+    let a_items = store
+        .pull_list("sess-a", &room, None, None, 20, 103.0)
+        .unwrap();
+    assert_eq!(a_items.len(), 1);
+    assert_eq!(a_items[0].item.id, published.item.id);
+    assert!(store
+        .pull_body("sess-a", &room, &published.item.id, 0, 103.0)
+        .unwrap()
+        .is_some());
+}
+
+#[test]
+fn pull_retry_before_ack_returns_same_item_and_ack_is_idempotent_with_zero_dup_inbox_rows() {
+    let (_dir, _keep, store) = test_store();
+    let room = room_id("/repo/.git");
+    enroll(&store, Provider::Claude, "s1", &room, 100.0);
+    enroll(&store, Provider::Agy, "s2", &room, 100.0);
+
+    let req = make_req(
+        &room,
+        Provider::Claude,
+        "s1",
+        ItemKind::Task,
+        "Verify retry path",
+        "retry-ev-1",
+        101.0,
+    );
+    let first = store.publish(req.clone(), None).unwrap();
+    let dup = store.publish(req, None).unwrap();
+    assert!(!dup.created);
+    assert_eq!(dup.item.id, first.item.id);
+
+    // Retrying pull before ack returns the exact same item.
+    let p1 = store.pull_list("s2", &room, None, None, 20, 102.0).unwrap();
+    let p2 = store.pull_list("s2", &room, None, None, 20, 102.5).unwrap();
+    assert_eq!(p1.len(), 1);
+    assert_eq!(p2.len(), 1);
+    assert_eq!(p1[0].item.id, first.item.id);
+    assert_eq!(p2[0].item.id, first.item.id);
+    assert_eq!(p2[0].deliveries[0].state, InboxState::Pulled);
+
+    // Acking twice is idempotent and leaves exactly 1 inbox row (0 duplicates).
+    assert_eq!(
+        store
+            .ack("s2", std::slice::from_ref(&first.item.id), 103.0)
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        store
+            .ack("s2", std::slice::from_ref(&first.item.id), 104.0)
+            .unwrap(),
+        1
+    );
+    let inbox_rows: i64 = store
+        .with_conn(|c| {
+            Ok(c.query_row(
+                "SELECT COUNT(*) FROM bridge_inbox WHERE recipient = 's2' AND item_id = ?1",
+                params![first.item.id],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(inbox_rows, 1, "zero duplicate inbox rows");
+    let after_ack = store.pull_list("s2", &room, None, None, 20, 105.0).unwrap();
+    assert_eq!(after_ack[0].deliveries[0].state, InboxState::Acked);
+}
+
+#[test]
+fn offsets_survive_reopen_and_failed_fanout_leaves_zero_partial_item_rows() {
+    let (_dir, _keep, store) = test_store();
+    let room = room_id("/repo/.git");
+    enroll(&store, Provider::Claude, "s1", &room, 100.0);
+    enroll(&store, Provider::Codex, "s2", &room, 100.0);
+
+    // Offsets persist across store close + reopen.
+    store
+        .set_offset("/tmp/rollout-2026.jsonl", 987_654, 12_345)
+        .unwrap();
+    let db_path = store.path().to_path_buf();
+    drop(store);
+    let reopened = BridgeStore::open(&db_path).unwrap();
+    assert_eq!(
+        reopened.get_offset("/tmp/rollout-2026.jsonl").unwrap(),
+        Some((987_654, 12_345))
+    );
+
+    // Simulate a crash/abort right between inserting bridge_items/bridge_bodies
+    // and inserting into bridge_inbox: the whole transaction must roll back.
+    reopened
+        .with_conn(|c| {
+            c.execute_batch(
+                "CREATE TRIGGER fail_fanout BEFORE INSERT ON bridge_inbox
+                 BEGIN
+                     SELECT RAISE(ABORT, 'simulated failure before fanout');
+                 END;",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    let mut req = make_req(
+        &room,
+        Provider::Claude,
+        "s1",
+        ItemKind::FileChanged,
+        "Should roll back cleanly",
+        "atomic-ev-1",
+        101.0,
+    );
+    req.body = Some((BodyKind::Diff, "+line that must not persist".into()));
+    let err = reopened.publish(req, None).unwrap_err();
+    assert!(
+        err.to_string().contains("simulated failure before fanout"),
+        "{err}"
+    );
+
+    reopened
+        .with_conn(|c| {
+            c.execute_batch("DROP TRIGGER fail_fanout;")?;
+            Ok(())
+        })
+        .unwrap();
+    drop(reopened);
+
+    let after = BridgeStore::open(&db_path).unwrap();
+    let (items, bodies, inbox): (i64, i64, i64) = after
+        .with_conn(|c| {
+            Ok((
+                c.query_row("SELECT COUNT(*) FROM bridge_items", [], |r| r.get(0))?,
+                c.query_row("SELECT COUNT(*) FROM bridge_bodies", [], |r| r.get(0))?,
+                c.query_row("SELECT COUNT(*) FROM bridge_inbox", [], |r| r.get(0))?,
+            ))
+        })
+        .unwrap();
+    assert_eq!((items, bodies, inbox), (0, 0, 0), "no half-committed state");
+}
+
+#[test]
+fn reimported_bridge_block_is_recognized_and_rejected_across_three_hops() {
+    let (_dir, _keep, store) = test_store();
+    let room = room_id("/repo/.git");
+    enroll(&store, Provider::Claude, "s1", &room, 100.0);
+    enroll(&store, Provider::Agy, "s2", &room, 100.0);
+
+    let out = store
+        .publish(
+            make_req(
+                &room,
+                Provider::Claude,
+                "s1",
+                ItemKind::Blocker,
+                "Parser fails on empty file",
+                "echo-ev-1",
+                101.0,
+            ),
+            None,
+        )
+        .unwrap();
+
+    // The formatted injection is recognized by the contamination registry.
+    let block = format_injection(std::slice::from_ref(&out.item)).unwrap();
+    let hits = crate::import::contamination::detect(&block);
+    assert_eq!(hits.len(), 1);
+    assert_eq!(
+        hits[0].reason,
+        crate::import::contamination::ContaminationReason::BridgeItem
+    );
+
+    // Attempting to republish the injected block as a summary fails closed (echo rejected).
+    let flat_block = block.replace('\n', " ");
+    let mut echo_summary = make_req(
+        &room,
+        Provider::Agy,
+        "s2",
+        ItemKind::Decision,
+        &flat_block,
+        "echo-bad-1",
+        102.0,
+    );
+    echo_summary.summary = block.lines().next().unwrap().to_string();
+    assert!(
+        store.publish(echo_summary, None).is_err(),
+        "bridge header/emission in summary must be rejected"
+    );
+
+    // Quoted [[CSR:BRIDGE]] in ordinary text is NOT over-matched and can be published normally.
+    let quoted = "Discussed `[[CSR:BRIDGE]]` sentinel naming in docs";
+    assert!(
+        crate::import::contamination::detect(quoted).is_empty(),
+        "quoted sentinel must not be flagged as contamination"
+    );
+    let ok = store
+        .publish(
+            make_req(
+                &room,
+                Provider::Agy,
+                "s2",
+                ItemKind::Decision,
+                quoted,
+                "quoted-ok-1",
+                103.0,
+            ),
+            None,
+        )
+        .unwrap();
+    assert!(ok.created);
+}
+
+#[test]
+fn all_secret_canary_classes_absent_from_db_wal_and_pull_in_summary_path_body_and_data() {
+    let (_dir, _keep, store) = test_store();
+    let room = room_id("/repo/.git");
+    enroll(&store, Provider::Claude, "s1", &room, 100.0);
+    enroll(&store, Provider::Agy, "s2", &room, 100.0);
+
+    let ghp = format!("ghp_{}", "A1b2C3d4".repeat(5));
+    let ant = format!("sk-ant-api03-{}", "Z9y8X7w6".repeat(5));
+    let oai = format!("sk-proj-{}", "M1n2O3p4".repeat(5));
+    let aws = format!("AKIA{}", "9K8L7M6N5P4Q3R2S");
+    let phx = format!("phx_{}", "P".repeat(43));
+    let xoxb = format!("xoxb-11111111111-22222222222-{}", "R".repeat(24));
+    let xai = format!("xai-{}", "X7y8Z9a0".repeat(4));
+    let hf = format!("hf_{}", "H1f2G3h4".repeat(4));
+    let bearer_tok = format!("b_live_{}", "9876543210abcdef");
+    let basic_tok = "dXNlcjpzdXBlcnNlY3JldA==";
+    let token_tok = format!("tok_val_{}", "fedcba0987654321");
+    let priv_secret = "TOP_PRIVATE_NOTE_CANARY_8844";
+    let key_pem = format!(
+        "-----BEGIN RSA PRIVATE KEY-----\n{}\n-----END RSA PRIVATE KEY-----",
+        "MIIEowIBAAKCAQEA1234567890abcdef".repeat(2)
+    );
+    let data_secret = "CREDENTIAL_FIELD_CANARY_7733";
+
+    let canaries: Vec<(&str, &str)> = vec![
+        ("ghp", &ghp),
+        ("sk-ant", &ant),
+        ("sk-proj", &oai),
+        ("aws", &aws),
+        ("phx", &phx),
+        ("xoxb", &xoxb),
+        ("xai", &xai),
+        ("hf", &hf),
+        ("bearer", &bearer_tok),
+        ("basic", basic_tok),
+        ("token", &token_tok),
+        ("private_tag", priv_secret),
+        ("pem", "MIIEowIBAAKCAQEA1234567890abcdef"),
+        ("data_cred", data_secret),
+    ];
+
+    let mut published_ids = Vec::new();
+    for (idx, (label, secret)) in canaries.iter().enumerate() {
+        let mut req = make_req(
+            &room,
+            Provider::Claude,
+            "s1",
+            ItemKind::FileChanged,
+            &match *label {
+                "bearer" => format!("Set Authorization: Bearer {secret} in client"),
+                "basic" => format!("Set Authorization: Basic {secret} in client"),
+                "token" => format!("Set Authorization: Token {secret} in client"),
+                "private_tag" => format!("Note <private>{secret}</private> kept local"),
+                "pem" => format!("Key header {ghp} replaced"),
+                "data_cred" => format!("Updated client credentials using {xai}"),
+                _ => format!("Touched config carrying {secret}"),
+            },
+            &format!("canary-{idx}"),
+            101.0 + idx as f64,
+        );
+        req.data = json!({
+            "path": format!("src/{label}/{ghp}/file.rs"),
+            "api_key": data_secret,
+            "header": format!("Authorization: Bearer {bearer_tok}"),
+            "nested": { "token": secret, "raw": format!("Authorization: Basic {basic_tok}") }
+        });
+        let body_secret_line = match *label {
+            "bearer" => format!("+Authorization: Bearer {secret}\n"),
+            "basic" => format!("+Authorization: Basic {secret}\n"),
+            "token" => format!("+Authorization: Token {secret}\n"),
+            "private_tag" => format!("+<private>{secret}</private>\n"),
+            "pem" => format!("+{key_pem}\n"),
+            "data_cred" => format!("+API_SECRET={secret}\n"),
+            _ => format!("+const V = \"{secret}\";\n"),
+        };
+        req.body = Some((
+            BodyKind::Diff,
+            format!(
+                "+Authorization: Bearer {bearer_tok}\n\
+                 +Authorization: Basic {basic_tok}\n\
+                 +Authorization: Token {token_tok}\n\
+                 +<private>{priv_secret}</private>\n\
+                 +{key_pem}\n\
+                 {body_secret_line}"
+            ),
+        ));
+        let out = store.publish(req, None).unwrap();
+        published_ids.push(out.item.id);
+    }
+
+    // 1. Scan raw SQLite DB and -wal file bytes: 0 canaries anywhere.
+    for suffix in ["", "-wal"] {
+        let mut p = store.path().as_os_str().to_os_string();
+        p.push(suffix);
+        if let Ok(bytes) = std::fs::read(PathBuf::from(p)) {
+            let raw = String::from_utf8_lossy(&bytes);
+            for (label, secret) in &canaries {
+                assert!(
+                    !raw.contains(secret),
+                    "canary '{label}' leaked into raw bridge.db{suffix}"
+                );
+            }
+        }
+    }
+
+    // 2. Scan pull_list and pull_body outputs: 0 canaries anywhere.
+    let pulled = store.pull_list("s2", &room, None, None, 50, 200.0).unwrap();
+    assert_eq!(pulled.len(), canaries.len());
+    let pulled_json =
+        serde_json::to_string(&pulled.iter().map(|v| &v.item).collect::<Vec<&BridgeItem>>())
+            .unwrap();
+    for (label, secret) in &canaries {
+        assert!(
+            !pulled_json.contains(secret),
+            "canary '{label}' leaked into pull_list"
+        );
+    }
+    for id in &published_ids {
+        let page = store.pull_body("s2", &room, id, 0, 200.0).unwrap().unwrap();
+        for (label, secret) in &canaries {
+            assert!(
+                !page.text.contains(secret),
+                "canary '{label}' leaked into pull_body of {id}"
+            );
+        }
+    }
+
+    // 3. CSR_NO_SECRET_SCRUB=1 rejects every publish and writes 0 extra rows.
+    {
+        let _off = DisabledForTest::set(true);
+        let res = store.publish(
+            make_req(
+                &room,
+                Provider::Claude,
+                "s1",
+                ItemKind::Decision,
+                "Benign summary while scrub is off",
+                "scrub-off-1",
+                201.0,
+            ),
+            None,
+        );
+        assert!(res.is_err());
+    }
+    let after = store.pull_list("s2", &room, None, None, 50, 202.0).unwrap();
+    assert_eq!(after.len(), canaries.len());
+}
+
+#[test]
+fn miss_path_checks_signal_file_only_without_opening_sqlite() {
+    let dir = tempfile::tempdir().unwrap();
+    let keep = dir.path().join("keep");
+    std::fs::create_dir_all(&keep).unwrap();
+    // Plant an unreadable corrupt non-SQLite file at bridge.db: if the miss
+    // path touched SQLite at all, opening would fail or panic.
+    let db_path = default_path(&keep);
+    std::fs::write(&db_path, b"NOT A VALID SQLITE DATABASE").unwrap();
+
+    assert!(!has_addressed_signal(&keep, "host-session"));
+    let mut opened = false;
+    let res: Option<String> = with_addressed_signal(&keep, "host-session", || {
+        opened = true;
+        panic!("miss path must never open bridge.db when signal file is absent");
+    })
+    .unwrap();
+    assert!(res.is_none());
+    assert!(!opened, "SQLite open closure must not run on miss");
+
+    // Once signal file exists, the closure runs.
+    touch_addressed_signal(&keep, "host-session");
+    assert!(has_addressed_signal(&keep, "host-session"));
+    let hit: Option<&str> = with_addressed_signal(&keep, "host-session", || {
+        opened = true;
+        Ok(Some("dispatched"))
+    })
+    .unwrap();
+    assert!(opened);
+    assert_eq!(hit, Some("dispatched"));
+    clear_addressed_signal(&keep, "host-session");
+    assert!(!has_addressed_signal(&keep, "host-session"));
 }

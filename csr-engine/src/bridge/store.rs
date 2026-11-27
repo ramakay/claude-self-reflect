@@ -64,6 +64,20 @@ pub fn has_addressed_signal(keep: &Path, session: &str) -> bool {
     addressed_signal_path(keep, session).is_file()
 }
 
+/// Fast-path gate for mid-turn (`PostToolUse` / `PreInvocation(n > 0)`) and
+/// `Stop` hooks: checks the per-session signal file via a single `stat(2)` and
+/// invokes `open_and_run` (opening `bridge.db`) ONLY when the signal exists.
+pub fn with_addressed_signal<T>(
+    keep: &Path,
+    session: &str,
+    open_and_run: impl FnOnce() -> Result<Option<T>>,
+) -> Result<Option<T>> {
+    if !has_addressed_signal(keep, session) {
+        return Ok(None);
+    }
+    open_and_run()
+}
+
 /// Create `<keep>/bridge-pending/<hash>` with `0700`/`0600` permissions.
 pub fn touch_addressed_signal(keep: &Path, session: &str) {
     let path = addressed_signal_path(keep, session);

@@ -213,18 +213,82 @@ fn consent_step(
     Ok(granted)
 }
 
-/// Step 7's two questions: dreaming, then the pane's model limits.
+/// Step 7's questions: dreaming, the pane's model limits (macOS), and the live bridge.
 pub(super) fn consent_steps(storage: &Storage) -> Result<()> {
     dreaming_consent_step(storage)?;
+    let keep = crate::companion::private::default_root();
+    let is_interactive = interactive();
     if cfg!(target_os = "macos") {
         model_limits_step(
-            &crate::companion::private::default_root(),
+            &keep,
             parse_preset(std::env::var("CSR_MODEL_LIMITS_CONSENT").ok().as_deref()),
-            interactive(),
+            is_interactive,
             &mut ask_yes_default_no,
         );
     }
+    let vendors = dirs::home_dir()
+        .map(|home| crate::bridge::scope::installed_vendors(&home))
+        .unwrap_or_default();
+    bridge_step_with_vendors(
+        &keep,
+        &vendors,
+        parse_preset(std::env::var("CSR_BRIDGE_CONSENT").ok().as_deref()),
+        is_interactive,
+        &mut ask_yes_default_no,
+    );
     Ok(())
+}
+
+/// Asks once whether to turn on the live bridge across agents installed on this machine.
+/// Off unless a person says yes. `curl | sh` passes the installer's answer via
+/// `CSR_BRIDGE_CONSENT`. An answer already on file is kept and never asked again.
+/// Names only the vendors installed on this machine. Never fails setup.
+pub(crate) fn bridge_step_with_vendors(
+    keep: &std::path::Path,
+    vendors: &[crate::bridge::item::Provider],
+    preset: Preset,
+    interactive: bool,
+    ask: &mut dyn FnMut(&str) -> bool,
+) -> Option<bool> {
+    use crate::bridge::scope;
+    eprintln!("      Live bridge across agents (optional)");
+    if let Some(on) = scope::consent_state(keep) {
+        eprintln!(
+            "  Live bridge: {} (answered before). Run `csr-engine companion bridge {}` to change it.",
+            if on { "on" } else { "off" },
+            if on { "off" } else { "on" }
+        );
+        return Some(on);
+    }
+    let disclosure = scope::vendor_disclosure(vendors);
+    let (on, from) = match preset {
+        Preset::Yes => (true, "installer"),
+        Preset::No => (false, "installer"),
+        Preset::Unset if !interactive => {
+            eprintln!(
+                "  Live bridge: off. Run `csr-engine setup` in a terminal or `csr-engine companion bridge on` to turn it on."
+            );
+            return None;
+        }
+        Preset::Unset => {
+            eprintln!(
+                "  The live bridge shares sanitized summaries and opted-in diffs between sessions in the same git repository."
+            );
+            eprintln!("  Agents installed here: {disclosure}.");
+            eprintln!(
+                "  Secrets are scrubbed before writing to local SQLite; CSR_NO_BRIDGE=1 turns it off."
+            );
+            (ask("  Turn on the live bridge? [y/N] "), "setup")
+        }
+    };
+    match scope::set_enabled(keep, on, from, vendors) {
+        Ok(()) if on => eprintln!(
+            "  Live bridge: on ({disclosure}). CSR_NO_BRIDGE=1 or `csr-engine companion bridge off` turns it off."
+        ),
+        Ok(()) => eprintln!("  Live bridge: off."),
+        Err(error) => eprintln!("  Warning: could not record the live bridge answer: {error}"),
+    }
+    Some(on)
 }
 
 /// Asks once whether the pane may show Claude's per-model weekly limits (Fable's share), which
@@ -635,5 +699,68 @@ mod tests {
         assert!(dream_cadence::consent_declined(&storage));
         dream_cadence::record_consent(&storage, true).unwrap();
         assert!(!dream_cadence::consent_declined(&storage));
+    }
+
+    // ── the live bridge question ──
+
+    #[test]
+    fn bridge_is_off_unless_a_person_says_yes() {
+        use crate::bridge::item::Provider;
+        use crate::bridge::scope::{consent_state, is_enabled, SWITCH};
+        let dir = tempfile::tempdir().unwrap();
+        let keep = dir.path().join("csr-companion");
+        let vendors = [Provider::Claude, Provider::Agy];
+        let never = &mut |_: &str| -> bool { panic!("asked") };
+
+        assert_eq!(
+            bridge_step_with_vendors(&keep, &vendors, Preset::Unset, false, never),
+            None
+        );
+        assert!(!keep.join(SWITCH).exists(), "no one asked, nothing written");
+        assert!(!is_enabled(&keep));
+
+        let mut asked = 0usize;
+        let got = bridge_step_with_vendors(&keep, &vendors, Preset::Unset, true, &mut |_| {
+            asked += 1;
+            false
+        });
+        assert_eq!((got, asked), (Some(false), 1));
+        assert!(!is_enabled(&keep));
+        assert_eq!(consent_state(&keep), Some(false));
+        assert_eq!(
+            bridge_step_with_vendors(&keep, &vendors, Preset::Yes, true, never),
+            Some(false),
+            "an existing answer on file is preserved and never asked again"
+        );
+
+        std::fs::remove_file(keep.join(SWITCH)).unwrap();
+        assert_eq!(
+            bridge_step_with_vendors(&keep, &vendors, Preset::Unset, true, &mut |_| true),
+            Some(true)
+        );
+        assert!(is_enabled(&keep));
+        let stored = crate::companion::paths::read_json(&keep.join(SWITCH));
+        assert_eq!(stored["vendors"], json!(["claude", "agy"]));
+        assert_eq!(stored["from"], "setup");
+    }
+
+    #[test]
+    fn bridge_installer_answer_is_recorded_without_asking() {
+        use crate::bridge::item::Provider;
+        use crate::bridge::scope::{is_enabled, SWITCH};
+        let never = &mut |_: &str| -> bool { panic!("asked") };
+        let vendors = [Provider::Claude, Provider::Codex];
+        for (preset, want) in [(Preset::Yes, true), (Preset::No, false)] {
+            let dir = tempfile::tempdir().unwrap();
+            let keep = dir.path().join("csr-companion");
+            assert_eq!(
+                bridge_step_with_vendors(&keep, &vendors, preset, false, never),
+                Some(want)
+            );
+            assert_eq!(is_enabled(&keep), want);
+            let stored = crate::companion::paths::read_json(&keep.join(SWITCH));
+            assert_eq!(stored["from"], "installer");
+            assert_eq!(stored["vendors"], json!(["claude", "codex"]));
+        }
     }
 }

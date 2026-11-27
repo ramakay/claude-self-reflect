@@ -203,13 +203,34 @@ pub fn scrub_bridge_text(text: &str) -> Result<(String, usize), SanitizeError> {
     Ok((cleaned, hits))
 }
 
-/// Sanitize a bridge item summary. Rejects CSR emissions/sentinels, redacts
-/// secrets in place, collapses to one line, and truncates to 240 UTF-8 bytes.
+/// Remove inline backtick spans so prose quoting a sentinel (e.g. `` `[[CSR:BRIDGE]]` ``)
+/// is not misclassified as an unquoted CSR emission.
+fn strip_backtick_spans(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut in_code = false;
+    for ch in raw.chars() {
+        if ch == '`' {
+            in_code = !in_code;
+            out.push(' ');
+        } else if !in_code {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Sanitize a bridge item summary. Rejects CSR emissions and unquoted machine
+/// sentinels, redacts secrets in place, collapses to one line, and truncates
+/// to 240 UTF-8 bytes.
 pub fn sanitize_summary(raw: &str) -> Result<(String, usize), SanitizeError> {
     if redact::scrub_disabled() {
         return Err(SanitizeError::ScrubDisabled);
     }
-    if contains_machine_sentinel(raw) || is_csr_emission(raw) || has_csr_text(raw) {
+    if has_csr_text(raw) {
+        return Err(SanitizeError::ContaminatedSummary);
+    }
+    let unquoted = strip_backtick_spans(raw);
+    if contains_machine_sentinel(&unquoted) || is_csr_emission(&unquoted) {
         return Err(SanitizeError::ContaminatedSummary);
     }
     let (scrubbed, hits) = scrub_bridge_text(raw)?;
