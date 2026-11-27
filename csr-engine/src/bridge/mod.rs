@@ -8,6 +8,7 @@
 
 pub mod claude;
 pub mod cli;
+pub mod codex;
 pub mod item;
 pub mod sanitize;
 pub mod scope;

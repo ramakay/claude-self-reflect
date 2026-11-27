@@ -91,7 +91,7 @@ fn session_id(input: &HookInput) -> Option<&str> {
         .filter(|s| !s.is_empty())
 }
 
-fn relative_to_worktree(file_path: &str, worktree: &str) -> String {
+pub(crate) fn relative_to_worktree(file_path: &str, worktree: &str) -> String {
     let fp = Path::new(file_path);
     let wt = Path::new(worktree);
     if let Ok(rel) = fp.strip_prefix(wt) {
@@ -100,11 +100,35 @@ fn relative_to_worktree(file_path: &str, worktree: &str) -> String {
             return s.into_owned();
         }
     }
-    if let (Ok(cfp), Ok(cwt)) = (fp.canonicalize(), wt.canonicalize()) {
-        if let Ok(rel) = cfp.strip_prefix(&cwt) {
-            let s = rel.to_string_lossy();
-            if !s.is_empty() {
-                return s.into_owned();
+    if let Ok(cwt) = wt.canonicalize() {
+        if let Ok(cfp) = fp.canonicalize() {
+            if let Ok(rel) = cfp.strip_prefix(&cwt) {
+                let s = rel.to_string_lossy();
+                if !s.is_empty() {
+                    return s.into_owned();
+                }
+            }
+        } else {
+            let mut tail = Vec::new();
+            let mut cur = Some(fp);
+            while let Some(p) = cur {
+                if let Ok(canon) = p.canonicalize() {
+                    let mut full = canon;
+                    for comp in tail.into_iter().rev() {
+                        full.push(comp);
+                    }
+                    if let Ok(rel) = full.strip_prefix(&cwt) {
+                        let s = rel.to_string_lossy();
+                        if !s.is_empty() {
+                            return s.into_owned();
+                        }
+                    }
+                    break;
+                }
+                if let Some(name) = p.file_name() {
+                    tail.push(name.to_os_string());
+                }
+                cur = p.parent();
             }
         }
     }

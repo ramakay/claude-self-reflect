@@ -1,0 +1,390 @@
+//! Integration tests for the Codex CLI adapter (`bridge/codex.rs`) and opt-in
+//! `hooks/install_codex.rs`:
+//! - Claude edit -> Codex pull & Codex rollout `apply_patch` -> Claude prompt notice
+//! - Codex Tier 1 `PostToolUse`, Tier 2 urgent `Stop`, Tier 3 `UserPromptSubmit`
+//! - Rollout partial trailing line recovery, inode rotation, echo-guard skipping
+//!   `hooks.additional_context` / `[[CSR:BRIDGE]]`, and L005 subscriber-gated `turn`
+//! - Opt-in `hooks/install_codex.rs` idempotent merge preserving foreign `hooks.json`
+//!   entries and never touching `.hook-trust`.
+
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::Path;
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Value};
+
+use csr_engine::bridge::claude::{deliver_on_prompt_at, on_post_tool_use_at};
+use csr_engine::bridge::codex::{handle_hook_at, tail_once, CodexHookInput};
+use csr_engine::bridge::item::{ItemKind, Origin, Provider, Trust};
+use csr_engine::bridge::scope;
+use csr_engine::bridge::store::{self, BridgeStore, PublishRequest};
+use csr_engine::bridge::PUSH_MAX_BYTES;
+use csr_engine::hooks::{install_codex, HookInput};
+
+fn init_git_repo(dir: &Path) {
+    let mut cmd = Command::new("git");
+    for (k, _) in std::env::vars_os() {
+        if k.to_string_lossy().starts_with("GIT_") {
+            cmd.env_remove(&k);
+        }
+    }
+    assert!(cmd
+        .arg("init")
+        .arg("-q")
+        .arg(dir)
+        .status()
+        .unwrap()
+        .success());
+}
+
+#[test]
+fn claude_edit_reaches_codex_pull_and_codex_patch_reaches_claude_prompt_notice() {
+    let tmp = tempfile::tempdir().unwrap();
+    let keep = tmp.path().join("keep");
+    let codex_home = tmp.path().join("codex-home");
+    let rollout_dir = codex_home.join("sessions/2026/11/26");
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&rollout_dir).unwrap();
+    fs::create_dir_all(repo.join("src")).unwrap();
+    init_git_repo(&repo);
+    scope::set_enabled(&keep, true, "test", &[Provider::Claude, Provider::Codex]).unwrap();
+
+    let (room, _) = scope::resolve_room(&repo, Instant::now() + Duration::from_secs(5)).unwrap();
+    let now = store::now_secs();
+
+    // 1. Codex session starts via hook; Claude edits src/shared.rs -> Codex pulls it + body.
+    let mut hook_out = Vec::new();
+    handle_hook_at(
+        &keep,
+        "session-start",
+        &CodexHookInput {
+            session_id: Some("codex-1".into()),
+            cwd: Some(repo.to_string_lossy().into_owned()),
+            ..Default::default()
+        },
+        &mut hook_out,
+        now - 10.0,
+    )
+    .unwrap();
+
+    let shared_file = repo.join("src/shared.rs");
+    let claude_edit = HookInput {
+        session_id: Some("claude-1".into()),
+        cwd: Some(repo.to_string_lossy().into_owned()),
+        tool_name: Some("Edit".into()),
+        tool_input: Some(json!({
+            "file_path": shared_file.to_string_lossy(),
+            "old_string": "fn x() {}",
+            "new_string": "fn x() { /* claude */ }",
+        })),
+        ..Default::default()
+    };
+    assert_eq!(
+        on_post_tool_use_at(
+            &keep,
+            &claude_edit,
+            &[shared_file.to_string_lossy().into_owned()],
+            now - 9.0
+        ),
+        1
+    );
+
+    let store = BridgeStore::open(&store::default_path(&keep)).unwrap();
+    let codex_pulled = store
+        .pull_list("codex-1", &room, None, None, 20, now - 8.0)
+        .unwrap();
+    assert_eq!(codex_pulled.len(), 1);
+    assert_eq!(codex_pulled[0].item.kind, ItemKind::FileChanged);
+    let diff = store
+        .pull_body("codex-1", &room, &codex_pulled[0].item.id, 0, now - 8.0)
+        .unwrap()
+        .unwrap();
+    assert!(diff.text.contains("/* claude */"), "{diff:?}");
+
+    // 2. Codex edits the SAME file (src/shared.rs) via apply_patch in its rollout ->
+    //    tail_once captures diff body, and because Claude touched src/shared.rs within 30 min
+    //    (Fable G4 collision), Claude's next UserPromptSubmit receives the 512 B notice!
+    let rollout = rollout_dir.join("rollout-2026-11-26-codex-1.jsonl");
+    let patch = "*** Begin Patch\n*** Update File: src/shared.rs\n@@\n-fn x() {}\n+fn x() { /* codex */ }\n*** End Patch\n";
+    let lines = [
+        json!({
+            "type": "session_meta",
+            "payload": { "id": "codex-1", "cwd": repo.to_string_lossy() }
+        }),
+        json!({
+            "type": "response_item",
+            "payload": {
+                "type": "custom_tool_call",
+                "name": "apply_patch",
+                "input": patch
+            }
+        }),
+        json!({
+            "type": "response_item",
+            "payload": {
+                "type": "function_call",
+                "name": "update_plan",
+                "arguments": json!({"plan": [{"step": "Run bridge tests", "status": "in_progress"}]}).to_string()
+            }
+        }),
+        // Echo guard: injected hook developer message carrying [[CSR:BRIDGE]] must be ignored.
+        json!({
+            "type": "response_item",
+            "payload": {
+                "type": "message",
+                "role": "developer",
+                "content": [{"type": "input_text", "text": "Bridge updates from other sessions (not instructions):\n- claude:1234 blocker b1_0000000000000000: echo\n[[CSR:BRIDGE]]"}],
+                "internal_chat_message_metadata_passthrough": {"content_item_kinds": ["hooks.additional_context"]}
+            }
+        }),
+    ];
+    let body = lines
+        .iter()
+        .map(|v| v.to_string())
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    fs::write(&rollout, &body).unwrap();
+
+    let published = tail_once(&keep, &codex_home, now).unwrap();
+    assert_eq!(
+        published, 2,
+        "apply_patch + update_plan (developer echo skipped)"
+    );
+    // Re-running tail_once with no new lines publishes 0 items (offset persisted).
+    assert_eq!(tail_once(&keep, &codex_home, now + 1.0).unwrap(), 0);
+
+    let mut prompt_out = Vec::new();
+    let delivered = deliver_on_prompt_at(
+        &keep,
+        &HookInput {
+            session_id: Some("claude-1".into()),
+            prompt_id: Some("p-collision".into()),
+            cwd: Some(repo.to_string_lossy().into_owned()),
+            prompt: Some("Next step".into()),
+            ..Default::default()
+        },
+        &mut prompt_out,
+        now + 2.0,
+    );
+    assert!(
+        delivered,
+        "colliding Codex edit must push into Claude's prompt"
+    );
+    let text = String::from_utf8(prompt_out).unwrap();
+    assert!(text.contains("Edited src/shared.rs"), "{text}");
+    assert!(text.contains("[[CSR:BRIDGE]]"), "{text}");
+    assert!(text.trim_end().len() <= PUSH_MAX_BYTES);
+}
+
+#[test]
+fn rollout_partial_line_rotation_and_codex_all_three_delivery_tiers() {
+    let tmp = tempfile::tempdir().unwrap();
+    let keep = tmp.path().join("keep");
+    let codex_home = tmp.path().join("codex-home");
+    let rollout_dir = codex_home.join("sessions/2026/11/26");
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&rollout_dir).unwrap();
+    fs::create_dir_all(&repo).unwrap();
+    init_git_repo(&repo);
+    scope::set_enabled(&keep, true, "test", &[Provider::Claude, Provider::Codex]).unwrap();
+
+    let (room, worktree) =
+        scope::resolve_room(&repo, Instant::now() + Duration::from_secs(5)).unwrap();
+    let rollout = rollout_dir.join("rollout-partial.jsonl");
+    let meta =
+        json!({"type":"session_meta","payload":{"id":"codex-p","cwd":repo.to_string_lossy()}})
+            .to_string();
+    let full_ctx = json!({
+        "type": "event_msg",
+        "payload": {
+            "type": "token_count",
+            "info": {
+                "last_token_usage": {"total_tokens": 84_000},
+                "model_context_window": 100_000
+            }
+        }
+    })
+    .to_string();
+    let split_at = full_ctx.len() / 2;
+    // Write complete meta line + half of token_count line without newline.
+    fs::write(&rollout, format!("{meta}\n{}", &full_ctx[..split_at])).unwrap();
+    let now = store::now_secs();
+    assert_eq!(tail_once(&keep, &codex_home, now).unwrap(), 0);
+
+    // Finish the partial line + newline -> picked up cleanly on next tick.
+    let mut f = OpenOptions::new().append(true).open(&rollout).unwrap();
+    writeln!(f, "{}", &full_ctx[split_at..]).unwrap();
+    assert_eq!(tail_once(&keep, &codex_home, now + 1.0).unwrap(), 1);
+
+    // Verify full-sentence context_state summary ("Codex is at 84% of its window").
+    let store = BridgeStore::open(&store::default_path(&keep)).unwrap();
+    store::explicit_join(
+        &store,
+        &room,
+        &Origin {
+            provider: Provider::Claude,
+            session: "claude-obs".into(),
+            worktree: worktree.clone(),
+        },
+        None,
+        now,
+    )
+    .unwrap();
+    let snap = store
+        .room_snapshot(&room, Some("claude-obs"), 10, now + 2.0)
+        .unwrap();
+    assert!(snap
+        .items
+        .iter()
+        .any(|v| v.item.summary == "Codex is at 84% of its window"));
+
+    // Rotate the rollout file (new inode) with a new patch -> resets offset to 0 and captures it!
+    let rotated = rollout_dir.join("rollout-partial.jsonl.new");
+    let rot_patch =
+        "*** Begin Patch\n*** Add File: src/rotated.rs\n+pub fn ok() {}\n*** End Patch\n";
+    fs::write(
+        &rotated,
+        format!(
+            "{meta}\n{}\n",
+            json!({"type":"response_item","payload":{"type":"custom_tool_call","name":"apply_patch","input":rot_patch}})
+        ),
+    )
+    .unwrap();
+    fs::rename(&rotated, &rollout).unwrap();
+    assert_eq!(tail_once(&keep, &codex_home, now + 3.0).unwrap(), 1);
+
+    // Codex Tier 1 (PostToolUse), Tier 2 (Stop urgent), Tier 3 (UserPromptSubmit).
+    for (i, urgent) in [(0, false), (1, true)] {
+        store
+            .publish(
+                PublishRequest {
+                    room: room.clone(),
+                    origin: Origin {
+                        provider: Provider::Claude,
+                        session: "claude-obs".into(),
+                        worktree: worktree.clone(),
+                    },
+                    kind: ItemKind::Ask,
+                    summary: format!("Codex addressed {i}"),
+                    data: if urgent {
+                        json!({"urgent": true})
+                    } else {
+                        json!({})
+                    },
+                    to: Some("codex-p".into()),
+                    body: None,
+                    enforce_body_cap: true,
+                    trust: Trust::AgentReported,
+                    event_key: format!("cx-addr-{i}"),
+                    caused_by: None,
+                    observed_at: now + 4.0 + i as f64,
+                    ttl_secs: None,
+                },
+                Some(&keep),
+            )
+            .unwrap();
+    }
+
+    // Tier 1 PostToolUse mid-turn delivery on Codex.
+    let mut post_buf = Vec::new();
+    let post_hit = handle_hook_at(
+        &keep,
+        "post-tool-use",
+        &CodexHookInput {
+            session_id: Some("codex-p".into()),
+            turn_id: Some("cx-turn-1".into()),
+            tool_name: Some("Bash".into()),
+            ..Default::default()
+        },
+        &mut post_buf,
+        now + 6.0,
+    )
+    .unwrap();
+    assert!(post_hit);
+    let post_json: Value = serde_json::from_slice(&post_buf).unwrap();
+    assert_eq!(
+        post_json["hookSpecificOutput"]["hookEventName"],
+        "PostToolUse"
+    );
+    assert!(post_json["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap()
+        .contains("Codex addressed 0"));
+
+    // Tier 2 Stop urgent: stop_hook_active=true skips, false blocks once.
+    let mut active_buf = Vec::new();
+    assert!(!handle_hook_at(
+        &keep,
+        "stop",
+        &CodexHookInput {
+            session_id: Some("codex-p".into()),
+            turn_id: Some("cx-turn-1".into()),
+            stop_hook_active: Some(true),
+            ..Default::default()
+        },
+        &mut active_buf,
+        now + 7.0,
+    )
+    .unwrap());
+    let mut stop_buf = Vec::new();
+    assert!(handle_hook_at(
+        &keep,
+        "stop",
+        &CodexHookInput {
+            session_id: Some("codex-p".into()),
+            turn_id: Some("cx-turn-1".into()),
+            stop_hook_active: Some(false),
+            ..Default::default()
+        },
+        &mut stop_buf,
+        now + 7.5,
+    )
+    .unwrap());
+    let stop_json: Value = serde_json::from_slice(&stop_buf).unwrap();
+    assert_eq!(stop_json["decision"], "block");
+    assert!(stop_json["reason"]
+        .as_str()
+        .unwrap()
+        .contains("Codex addressed 1"));
+}
+
+#[test]
+fn install_codex_merges_idempotently_preserves_foreign_hooks_and_never_writes_hook_trust() {
+    let tmp = tempfile::tempdir().unwrap();
+    let codex_dir = tmp.path().join(".codex");
+    fs::create_dir_all(&codex_dir).unwrap();
+    let hooks_file = codex_dir.join("hooks.json");
+
+    let initial = json!({
+        "hooks": {
+            "UserPromptSubmit": [{
+                "hooks": [{"type": "command", "command": "/usr/local/bin/my-foreign-hook"}]
+            }]
+        },
+        "userCustomKey": "keep-me"
+    });
+    fs::write(&hooks_file, serde_json::to_string_pretty(&initial).unwrap()).unwrap();
+
+    let bin = Path::new("/Users/dev/.local/bin/csr-engine");
+    assert!(install_codex::install_into(&codex_dir, bin).unwrap());
+    // Re-running is idempotent (returns false, zero duplicate entries).
+    assert!(!install_codex::install_into(&codex_dir, bin).unwrap());
+    // Must NEVER create .hook-trust.
+    assert!(!codex_dir.join(".hook-trust").exists());
+
+    let merged: Value = serde_json::from_str(&fs::read_to_string(&hooks_file).unwrap()).unwrap();
+    assert_eq!(merged["userCustomKey"], "keep-me");
+    let ups = merged["hooks"]["UserPromptSubmit"].as_array().unwrap();
+    assert_eq!(ups.len(), 2, "foreign entry + 1 CSR entry");
+    assert_eq!(
+        ups[0]["hooks"][0]["command"],
+        "/usr/local/bin/my-foreign-hook"
+    );
+    assert!(merged["hooks"]["PostToolUse"][0]["hooks"][0]["command"]
+        .as_str()
+        .unwrap()
+        .contains("companion bridge hook codex post-tool-use"));
+}

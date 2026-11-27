@@ -364,6 +364,12 @@ fn on_start_late(outside: Arc<dyn Outside>) -> Handler {
                     }
                 });
             }
+            // Live bridge Codex rollout tailer (2 s interval; sub-ms no-op when bridge is off).
+            if !cfg!(test) {
+                cx.every(2_000., move |_cx| async move {
+                    let _ = tokio::task::spawn_blocking(crate::bridge::codex::tail_default).await;
+                });
+            }
             if cx.respawn {
                 return Ok(Reply::none()); // the pane is open still
             }

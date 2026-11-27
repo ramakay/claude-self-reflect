@@ -36,6 +36,7 @@
 
 #[path = "uninstall_bridge.rs"]
 mod bridge_clean;
+pub(crate) use bridge_clean::strip_codex_bridge_hooks;
 #[path = "uninstall_residue.rs"]
 mod residue;
 

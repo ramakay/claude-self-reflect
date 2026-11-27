@@ -226,16 +226,25 @@ pub(super) fn consent_steps(storage: &Storage) -> Result<()> {
             &mut ask_yes_default_no,
         );
     }
-    let vendors = dirs::home_dir()
-        .map(|home| crate::bridge::scope::installed_vendors(&home))
+    let home = dirs::home_dir();
+    let vendors = home
+        .as_deref()
+        .map(crate::bridge::scope::installed_vendors)
         .unwrap_or_default();
-    bridge_step_with_vendors(
+    let bridge_on = bridge_step_with_vendors(
         &keep,
         &vendors,
         parse_preset(std::env::var("CSR_BRIDGE_CONSENT").ok().as_deref()),
         is_interactive,
         &mut ask_yes_default_no,
     );
+    if bridge_on == Some(true) {
+        if let (Some(h), Ok(exe)) = (home.as_deref(), std::env::current_exe()) {
+            if crate::hooks::install_codex::install_if_codex_present(h, &exe).unwrap_or(false) {
+                eprintln!("  {}", crate::hooks::install_codex::TRUST_NOTICE);
+            }
+        }
+    }
     Ok(())
 }
 

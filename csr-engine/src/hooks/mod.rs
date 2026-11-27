@@ -11,6 +11,7 @@ pub mod deadline;
 pub mod dream_match;
 pub mod exposure;
 pub mod install;
+pub mod install_codex;
 pub mod intent;
 pub mod learnt;
 pub mod open_items;

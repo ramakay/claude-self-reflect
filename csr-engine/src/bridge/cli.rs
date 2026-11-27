@@ -155,8 +155,10 @@ fn run_status(keep: &std::path::Path, cwd: Option<&std::path::Path>, as_json: bo
 }
 
 fn run_toggle(keep: &std::path::Path, on: bool) -> Result<()> {
-    let vendors = dirs::home_dir()
-        .map(|h| scope::installed_vendors(&h))
+    let home = dirs::home_dir();
+    let vendors = home
+        .as_deref()
+        .map(scope::installed_vendors)
         .unwrap_or_default();
     scope::set_enabled(keep, on, "cli", &vendors)?;
     if on {
@@ -164,6 +166,11 @@ fn run_toggle(keep: &std::path::Path, on: bool) -> Result<()> {
             "Live bridge turned on ({}). CSR_NO_BRIDGE=1 or `csr-engine companion bridge off` disables it.",
             scope::vendor_disclosure(&vendors)
         );
+        if let (Some(h), Ok(exe)) = (home.as_deref(), std::env::current_exe()) {
+            if crate::hooks::install_codex::install_if_codex_present(h, &exe).unwrap_or(false) {
+                println!("  {}", crate::hooks::install_codex::TRUST_NOTICE);
+            }
+        }
     } else {
         println!("Live bridge turned off.");
     }
@@ -231,9 +238,12 @@ fn run_hook(keep: &std::path::Path, provider: &str, event: &str) -> Result<()> {
         }
         return Ok(());
     }
-    let _ = event;
-    if provider.eq_ignore_ascii_case("agy") {
-        println!("{{}}");
+    match provider.to_ascii_lowercase().as_str() {
+        "codex" => super::codex::handle_hook_stdio(keep, event)?,
+        "agy" => {
+            println!("{{}}");
+        }
+        other => bail!("unknown bridge hook provider: {other}"),
     }
     Ok(())
 }
@@ -242,6 +252,16 @@ fn run_tail(keep: &std::path::Path, codex_home: Option<&std::path::Path>) -> Res
     if !scope::is_enabled(keep) {
         return Ok(());
     }
-    let _ = codex_home;
+    let dir = match codex_home {
+        Some(p) => p.to_path_buf(),
+        None => {
+            let Some(home) = dirs::home_dir() else {
+                return Ok(());
+            };
+            crate::hooks::install_codex::codex_home(&home)
+        }
+    };
+    let n = super::codex::tail_once(keep, &dir, store::now_secs())?;
+    println!("{}", json!({ "published": n }));
     Ok(())
 }
