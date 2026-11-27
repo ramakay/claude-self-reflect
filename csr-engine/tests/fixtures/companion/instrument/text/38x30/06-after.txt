@@ -22,9 +22,9 @@ far.
 Story · refreshed 1m ago
 Text parity is ready for review.
 ~ reader.rs · read ⌗8e4e3f27
-+ render/instrument.rs · meta
-⌗7625eed7
-! render/instrument.rs · draw
-unverified
-CTX 65k/1M
- d q l chg t mono i fig b thm q close
+Bridge · 3 agents · 0 for you
+Codex ×2 · idle · 59% left this week
+Claude · context 6% · idle · 48% left
+this week
+Bridge is off · w turns it on
+ v usage g bridge (0) b theme q close

@@ -6,6 +6,7 @@ the star of the pane, as you wanted on
 +2 more · dreamer 14k of 40k · carried
 1 helpful · 2 thought of it
 3 not relevant · 4 ask the agent
+
 What confused the agent
 Misread which pane should change. ·
 turn 4
@@ -21,10 +22,9 @@ Text parity is ready for review.
 ⌗7625eed7
 ! render/instrument.rs · draw
 unverified
-CTX 189k/1M · +6k/turn · ◷ Compacting
-10s of ~45s · 1 by CSR
-7D 52%» · out ~Wed 06:40 · CSR 2.6 pts
-5H 2% · → ~7% at reset · ◷ 59m
-Codex 7D 41%
-5¢ this week
- d q l chg t mono i fig b thm q close
+Bridge · 3 agents · 0 for you
+Codex ×2 · idle · 59% left this week
+Claude · context 19% · Compacting ·
+10s · 48% left this week
+Bridge is off · w turns it on
+ v usage g bridge (0) b theme q close

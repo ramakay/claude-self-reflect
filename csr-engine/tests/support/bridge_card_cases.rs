@@ -1,0 +1,677 @@
+use super::*;
+use csr_engine::bridge::{
+    item::{ItemKind, Origin, Provider, Trust},
+    scope,
+    store::{self, BridgeStore, PublishRequest},
+};
+use csr_engine::companion::render::{kitty, text};
+use std::{
+    path::{Path, PathBuf},
+    process::Command,
+    time::{Duration, Instant},
+};
+
+struct Room {
+    _home: tempfile::TempDir,
+    paths: Paths,
+    repo: PathBuf,
+    store: BridgeStore,
+    room: String,
+    peer: Origin,
+}
+
+impl Room {
+    fn new(peer_present: bool) -> Self {
+        let (home, paths) = state_home("02-running");
+        let file = paths.keep.join("usage/sess-now.json");
+        let mut reading: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        reading["rateLimits"][1]["percentUsed"] = json!(10);
+        write_json(&file, &reading);
+        write_json(&paths.keep.join("model-limits.json"), &json!({"on":true}));
+        write_json(
+            &paths.keep.join("claude-usage.json"),
+            &json!({
+                "at":NOW-60., "scoped":[{"model":"Fable","used":8.,"resets":NOW+86400.,"of_week":4.,"allowance":50.}]
+            }),
+        );
+        let repo = home.path().join("work");
+        let mut git = Command::new("git");
+        for (key, _) in std::env::vars_os().filter(|(k, _)| k.to_string_lossy().starts_with("GIT_"))
+        {
+            git.env_remove(key);
+        }
+        assert!(git
+            .args(["init", "-q"])
+            .arg(&repo)
+            .status()
+            .unwrap()
+            .success());
+        fs::write(paths.keep.join("reader"), "neon").unwrap();
+        write_json(
+            &paths.keep.join("neon/looks/sess-now.json"),
+            &json!({"at":NOW-180., "outcome":"none"}),
+        );
+        write_json(
+            &paths.keep.join("agy-usage.json"),
+            &json!({"at":NOW-840.,"groups":[{"name":"Gemini Models","buckets":[{"window":"weekly","left":0.39,"resets":NOW+86400.}]}]}),
+        );
+        scope::set_enabled(
+            &paths.keep,
+            true,
+            "test",
+            &[Provider::Claude, Provider::Codex],
+        )
+        .unwrap();
+        let (room, worktree) =
+            scope::resolve_room(&repo, Instant::now() + Duration::from_secs(5)).unwrap();
+        let store = BridgeStore::open(&store::default_path(&paths.keep)).unwrap();
+        let host = Origin {
+            provider: Provider::Claude,
+            session: "sess-now".into(),
+            worktree: worktree.clone(),
+        };
+        let peer = Origin {
+            provider: Provider::Codex,
+            session: "0a21f000-fixture-codex".into(),
+            worktree,
+        };
+        store::explicit_join(&store, &room, &host, None, NOW - 12.).unwrap();
+        if peer_present {
+            store::explicit_join(&store, &room, &peer, None, NOW - 12.).unwrap();
+            store
+                .begin_turn(
+                    &room,
+                    &peer,
+                    "earlier",
+                    Some("Check the fixture"),
+                    NOW - 800.,
+                )
+                .unwrap();
+            store
+                .finish_turn(
+                    &room,
+                    &peer,
+                    "earlier",
+                    Some("The fixture is ready. Both themes have readings."),
+                    NOW - 500.,
+                )
+                .unwrap();
+            store
+                .begin_turn(
+                    &room,
+                    &peer,
+                    "active",
+                    Some("Build the Bridge card"),
+                    NOW - 360.,
+                )
+                .unwrap();
+        }
+        Self {
+            _home: home,
+            paths,
+            repo,
+            store,
+            room,
+            peer,
+        }
+    }
+
+    fn earlier_edits(&self) {
+        for (key, at) in [("first edit", NOW - 700.), ("second edit", NOW - 600.)] {
+            self.store
+                .publish_in_turn(
+                    PublishRequest {
+                        room: self.room.clone(),
+                        origin: self.peer.clone(),
+                        kind: ItemKind::FileChanged,
+                        summary: "Edited bridge_card.rs".into(),
+                        data: json!({"path":"render/bridge_card.rs"}),
+                        to: None,
+                        body: Some((
+                            csr_engine::bridge::item::BodyKind::Diff,
+                            "@@ -1 +1 @@\n-previous\n+updated".into(),
+                        )),
+                        enforce_body_cap: true,
+                        trust: Trust::Observed,
+                        event_key: key.into(),
+                        caused_by: None,
+                        observed_at: at,
+                        ttl_secs: None,
+                    },
+                    Some(&self.paths.keep),
+                    "earlier",
+                )
+                .unwrap();
+        }
+    }
+
+    fn publish(&self, kind: ItemKind, summary: &str, addressed: bool, at: f64) {
+        self.store
+            .publish(
+                PublishRequest {
+                    room: self.room.clone(),
+                    origin: self.peer.clone(),
+                    kind,
+                    summary: summary.into(),
+                    data: if kind == ItemKind::ContextState {
+                        json!({"pct":84.0})
+                    } else {
+                        json!({})
+                    },
+                    to: addressed.then(|| "sess-now".into()),
+                    body: None,
+                    enforce_body_cap: true,
+                    trust: Trust::Observed,
+                    event_key: summary.into(),
+                    caused_by: None,
+                    observed_at: at,
+                    ttl_secs: None,
+                },
+                Some(&self.paths.keep),
+            )
+            .unwrap();
+    }
+
+    fn pane(&self, rows: usize, theme: Theme) -> Pane {
+        let mut a = args("main", "sess-now", 35, rows);
+        a.repo = self.repo.clone();
+        let mut pane = Pane::new(self.paths.clone(), &a);
+        pane.theme = theme;
+        pane.pixels = true;
+        pane.enable_cards();
+        pane
+    }
+}
+
+fn words(pane: &Pane) -> String {
+    pane.instrument_metrics
+        .as_ref()
+        .unwrap()
+        .text_runs
+        .iter()
+        .map(|r| r.4.as_str())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[test]
+fn home_and_usage_show_measured_words_in_both_themes_and_heights() {
+    set_cell_override(Some((26, 58)));
+    for mode in ["on", "off", "no peers"] {
+        let room = Room::new(mode != "no peers");
+        if mode == "off" {
+            scope::set_enabled(&room.paths.keep, false, "test", &[]).unwrap();
+        } else if mode == "on" {
+            room.earlier_edits();
+            room.publish(ItemKind::Decision, "Use the Studio build", false, NOW - 9.);
+            room.publish(ItemKind::ContextState, "window report", false, NOW - 6.);
+            room.publish(ItemKind::Ask, "Review the Bridge card?", true, NOW - 3.);
+        }
+        for rows in [24, 30] {
+            for theme in THEMES {
+                let mut pane = room.pane(rows, theme);
+                let out = pane.frame(35, rows, NOW);
+                let home = words(&pane);
+                for required in [
+                    "Bridge",
+                    "Claude",
+                    "Neon",
+                    "90% left this week",
+                    "39% left · 14m old",
+                    "for you",
+                ] {
+                    assert!(
+                        home.contains(required),
+                        "{mode} {rows} {theme:?}: missing {required}: {home}"
+                    );
+                }
+                assert!(
+                    !home.contains("On track") && !home.contains("Self-Reflect this session"),
+                    "{home}"
+                );
+                let footer = out.last().unwrap();
+                assert!(footer.contains("v usage"));
+                let count = if mode == "on" { 1 } else { 0 };
+                assert!(footer.contains(&format!("g bridge ({count})")), "{footer}");
+                assert!(
+                    !home.split_whitespace().any(|word| word == "reader"),
+                    "{home}"
+                );
+                if mode == "on" {
+                    for required in [
+                        "Codex",
+                        "window 84% full",
+                        "1 for you",
+                        "Review the Bridge card?",
+                        "1 window update folded",
+                    ] {
+                        assert!(home.contains(required), "{required}: {home}");
+                    }
+                    pane.key("1");
+                    pane.frame(35, rows, NOW);
+                    assert!(words(&pane).contains("Review the Bridge card?"));
+                    assert!(pane.instrument_metrics.as_ref().unwrap().popup_keys.len() >= 2);
+                    pane.key("escape");
+                } else if mode == "off" {
+                    assert!(
+                        home.contains("Bridge is off · w turns it on") && home.contains("Codex"),
+                        "{home}"
+                    );
+                } else {
+                    assert!(!home.contains("Codex"), "{home}");
+                }
+                pane.key("g");
+                let bridge_out = pane.frame(35, rows, NOW);
+                let bridge_footer = text::plain(bridge_out.last().unwrap());
+                assert!(
+                    bridge_footer.contains("g back") && !bridge_footer.contains("d q"),
+                    "{bridge_footer}"
+                );
+                assert_eq!(
+                    bridge_footer
+                        .split_whitespace()
+                        .filter(|w| *w == "q")
+                        .count(),
+                    1
+                );
+                let bridge = words(&pane);
+                for required in ["Bridge", "Claude", "Neon", "90% left this week", "for you"] {
+                    assert!(bridge.contains(required), "{required}: {bridge}");
+                }
+                if mode == "on" {
+                    for required in [
+                        "working · 6m",
+                        "needs you",
+                        "Build the Bridge card",
+                        "Earlier",
+                        "Waiting on you",
+                        "Edited bridge_card.rs · diff · 2 changes",
+                        "The fixture is ready.",
+                        "window 84% full",
+                    ] {
+                        assert!(bridge.contains(required), "{required}: {bridge}");
+                    }
+                    assert!(
+                        !bridge.contains("window report")
+                            && !bridge.contains("0a21f000 · window")
+                            && !bridge.contains("Now ·"),
+                        "{bridge}"
+                    );
+                    assert!(home.contains("59% left this week"), "{home}");
+                    assert!(
+                        !home
+                            .split_whitespace()
+                            .any(|word| matches!(word, "41%" | "61%")),
+                        "{home}"
+                    );
+                    pane.key("1");
+                    pane.frame(35, rows, NOW);
+                    assert!(words(&pane).contains("Review the Bridge card?"));
+                    pane.key("g");
+                }
+                pane.key("g");
+                pane.frame(35, rows, NOW);
+                pane.key("v");
+                pane.frame(35, rows, NOW);
+                let usage = words(&pane);
+                let dash = pane
+                    .instrument_metrics
+                    .as_ref()
+                    .unwrap()
+                    .dash
+                    .as_ref()
+                    .expect("Usage dashboard");
+                assert!(dash.context_bar.is_some());
+                for name in ["Claude", "Fable", "Codex", "Gemini"] {
+                    assert!(usage.contains(name), "{name}: {usage}");
+                }
+                assert!(
+                    usage.contains("On track.") && usage.contains("Self-Reflect this session"),
+                    "{usage}"
+                );
+                assert!(!usage.contains("for you"));
+                pane.key("v");
+                pane.frame(35, rows, NOW);
+                assert!(words(&pane).contains("for you"));
+            }
+        }
+    }
+    set_cell_override(None);
+}
+
+#[test]
+fn arrival_advances_four_band_frames_without_building_data() {
+    set_cell_override(Some((26, 58)));
+    let room = Room::new(true);
+    let mut pane = room.pane(30, Theme::Dark);
+    pane.frame(35, 30, NOW);
+    let metrics = pane.instrument_metrics.as_ref().unwrap();
+    let card = metrics
+        .cards
+        .iter()
+        .find(|c| c.title == "Bridge overview")
+        .unwrap();
+    let node_row = (card.top + 66.) / metrics.height * 29.;
+    let metrics_height = metrics.height;
+    let baseline = kitty::bands(&pane.placed);
+    room.publish(ItemKind::ContextState, "window", false, NOW + 1.);
+    pane.frame(35, 30, NOW + 1.);
+    assert!(pane.arrival_frame().is_none());
+    let before = kitty::bands(&pane.placed);
+    let builds = pane.data_builds;
+    room.publish(ItemKind::Ask, "Please review", true, NOW + 2.);
+    pane.frame(35, 30, NOW + 2.);
+    for ms in [0, 99, 100] {
+        assert_eq!(
+            pane.arrival_wait(Duration::from_millis(ms)),
+            Some(Duration::from_millis(100 - ms))
+        );
+    }
+    let mut previous = &before;
+    let mut frames = vec![pane.placed.clone()];
+    for _ in 1..4 {
+        assert!(pane.arrival_frame().is_some());
+        frames.push(pane.placed.clone());
+    }
+    for frame in &frames {
+        assert_eq!(frame.len(), baseline.len());
+        let changed: Vec<_> = frame
+            .iter()
+            .zip(previous)
+            .filter(|(a, b)| a.png != b.png)
+            .map(|(p, _)| p.row)
+            .collect();
+        assert!(
+            !changed.is_empty()
+                && changed
+                    .iter()
+                    .all(|&r| (r as f32 + 0.5 - node_row).abs() < 0.5 + 23. / metrics_height * 29.),
+            "{changed:?} vs node row {node_row}"
+        );
+        previous = frame;
+    }
+    assert!(pane.arrival_frame().is_some());
+    assert_eq!(pane.placed.len(), 1, "the completed picture is now visible");
+    assert!(words(&pane).contains("Please review"));
+    assert!(pane.arrival_frame().is_none());
+    assert_eq!(pane.data_builds, builds + 1);
+    pane.pixels = false;
+    room.publish(ItemKind::Task, "Text arrival", true, NOW + 3.);
+    pane.frame(35, 30, NOW + 3.);
+    assert!(pane.arrival_frame().is_none());
+    set_cell_override(None);
+}
+
+#[test]
+fn an_open_claude_turn_shows_its_pending_tool_and_clears_it_when_finished() {
+    use std::io::Write;
+    set_cell_override(Some((26, 58)));
+    let room = Room::new(true);
+    let host = Origin {
+        provider: Provider::Claude,
+        session: "sess-now".into(),
+        worktree: room.peer.worktree.clone(),
+    };
+    room.store
+        .begin_turn(
+            &room.room,
+            &host,
+            "local",
+            Some("Run the local checks"),
+            NOW - 30.,
+        )
+        .unwrap();
+    let file = room
+        .paths
+        .transcript("sess-now")
+        .expect("fixture transcript");
+    let append = |row: Value| {
+        let mut handle = fs::OpenOptions::new().append(true).open(&file).unwrap();
+        writeln!(handle, "{row}").unwrap();
+    };
+    let stamp = chrono::DateTime::from_timestamp(NOW as i64, 0)
+        .unwrap()
+        .to_rfc3339();
+    append(
+        json!({"type":"assistant","sessionId":"sess-now","timestamp":stamp,"message":{
+            "id":"local-active","role":"assistant","content":[{"type":"tool_use","id":"local-call","name":"Bash","input":{}}]
+        }}),
+    );
+    let mut pane = room.pane(30, Theme::Dark);
+    pane.key("g");
+    pane.frame(35, 30, NOW);
+    assert!(words(&pane).contains("Bash · running"), "{}", words(&pane));
+    append(
+        json!({"type":"user","sessionId":"sess-now","timestamp":stamp,"message":{
+            "role":"user","content":[{"type":"tool_result","tool_use_id":"local-call","content":"done"}]
+        }}),
+    );
+    pane.frame(35, 30, NOW + 1.);
+    assert!(!words(&pane).contains("Bash · running"));
+    set_cell_override(None);
+}
+
+#[test]
+fn old_meter_uses_the_muted_ink_and_a_missing_meter_draws_no_number() {
+    set_cell_override(Some((26, 58)));
+    let room = Room::new(true);
+    let file = room.paths.keep.join("agy-usage.json");
+    let mut data: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    data["at"] = json!(NOW - 3660.);
+    write_json(&file, &data);
+    for theme in THEMES {
+        let mut pane = room.pane(24, theme);
+        pane.frame(35, 24, NOW);
+        let metrics = pane.instrument_metrics.as_ref().unwrap();
+        let run = metrics
+            .text_runs
+            .iter()
+            .find(|r| r.4 == "39% left · 61m old")
+            .expect("stale gauge label");
+        let png = image::load_from_memory(&pane.placed[0].png)
+            .unwrap()
+            .to_rgba8();
+        let width = png.width() as f32;
+        let x = |pt: f32| {
+            (metrics.content_left * width
+                + pt * metrics.content_width * width
+                    / csr_engine::companion::render::instrument::LAYOUT_WIDTH) as u32
+        };
+        let y = |pt: f32| (pt * png.height() as f32 / metrics.height) as u32;
+        let expected = theme.tokens().faint;
+        let mut near = 0;
+        for py in y(run.1)..y(run.3) {
+            for px in x(run.0)..x(run.2) {
+                if png
+                    .get_pixel(px, py)
+                    .0
+                    .iter()
+                    .zip(expected)
+                    .take(3)
+                    .all(|(c, d)| c.abs_diff(d) <= 4)
+                {
+                    near += 1;
+                }
+            }
+        }
+        assert!(
+            near > 6,
+            "{theme:?}: stale label must use muted ink: {near} pixels"
+        );
+    }
+    write_json(&file, &json!({}));
+    let mut pane = room.pane(24, Theme::Dark);
+    pane.frame(35, 24, NOW);
+    let words = words(&pane);
+    assert!(
+        words.contains("no reading") && !words.contains("39% left"),
+        "{words}"
+    );
+    set_cell_override(None);
+}
+
+#[test]
+fn sixty_seconds_of_turn_activity_keep_node_bands_quiet_between_events() {
+    set_cell_override(Some((26, 58)));
+    let room = Room::new(true);
+    let mut pane = room.pane(30, Theme::Dark);
+    pane.key("g");
+    let mut shown: Option<kitty::Drawn> = None;
+    let mut transmit = |rows: Vec<String>, pictures: &[kitty::Placement]| {
+        let bands = kitty::bands(pictures);
+        let ids = kitty::picture_ids(shown.as_ref(), 35, 30, &rows, &bands);
+        let changed: Vec<_> = shown
+            .as_ref()
+            .map(|s| {
+                ids.iter()
+                    .zip(&s.ids)
+                    .zip(&bands)
+                    .filter(|((new, old), _)| new != old)
+                    .map(|(_, p)| p.row)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let bytes = kitty::repaint_pictures(shown.as_ref(), 35, 30, &rows, &bands).len();
+        shown = Some(kitty::Drawn {
+            cols: 35,
+            rows: 30,
+            written: rows,
+            placed: bands,
+            ids,
+        });
+        (bytes, changed)
+    };
+    let initial = pane.frame(35, 30, NOW);
+    let initial_bytes = transmit(initial, &pane.placed).0;
+    let m = pane.instrument_metrics.as_ref().unwrap();
+    let top = m.cards.iter().find(|c| c.title == "Bridge").unwrap().top;
+    let center = (top + 66.) / m.height * 29.;
+    let extent = 23. / m.height * 29.;
+    let nodes = |row: usize| (row as f32) < center + extent && row as f32 + 1. > center - extent;
+    let (mut bytes, mut flashes, mut quiet) = (initial_bytes, 0, 0);
+    for sec in 1..=60 {
+        let event = sec % 5 == 0;
+        if event {
+            room.publish(
+                ItemKind::Decision,
+                &format!("Finished check {sec}"),
+                false,
+                NOW + f64::from(sec),
+            );
+        }
+        let rows = pane.frame(35, 30, NOW + f64::from(sec));
+        let (sent, changes) = transmit(rows, &pane.placed);
+        bytes += sent;
+        if event {
+            assert!(
+                changes.iter().any(|&r| nodes(r)),
+                "event {sec} did not flash"
+            );
+            let builds = pane.data_builds;
+            for _ in 1..4 {
+                let rows = pane.arrival_frame().expect("four cached flash frames");
+                let (sent, changes) = transmit(rows, &pane.placed);
+                assert!(
+                    !changes.is_empty() && changes.iter().all(|&r| nodes(r)),
+                    "flash touched {changes:?}"
+                );
+                bytes += sent;
+            }
+            let rows = pane.arrival_frame().expect("restore settled picture");
+            bytes += transmit(rows, &pane.placed).0;
+            assert_eq!(pane.data_builds, builds);
+            flashes += 4;
+        } else {
+            assert!(
+                !changes.iter().any(|&r| nodes(r)),
+                "idle second {sec} resent {changes:?}"
+            );
+            quiet += 1;
+        }
+        assert!(pane.arrival_frame().is_none());
+    }
+    eprintln!("60s terminal stream: {bytes} bytes ({}/s including initial {initial_bytes}), {flashes} flash frames, {quiet} quiet seconds",bytes/60);
+    assert_eq!((flashes, quiet), (48, 48));
+    assert!(bytes < 60 * 100_000);
+    set_cell_override(None);
+}
+
+/// Export through the candidate CLI with precisely the same synthetic home as the word checks.
+#[test]
+fn export_home_and_usage_for_review() {
+    let Some(dir) = std::env::var_os("CSR_BRIDGE_SHOTS").map(PathBuf::from) else {
+        return;
+    };
+    let room = Room::new(true);
+    room.earlier_edits();
+    room.publish(ItemKind::Decision, "Use the Studio build", false, NOW - 9.);
+    room.publish(ItemKind::Task, "Finish the first render", false, NOW - 8.);
+    room.publish(ItemKind::ContextState, "Codex window", false, NOW - 6.);
+    room.publish(ItemKind::Ask, "Review the Bridge card?", true, NOW - 3.);
+    let render = |binary: &Path, page: &str, rows: usize, dest: &Path| {
+        let result = Command::new(binary)
+            .env("HOME", &room.paths.home)
+            .env("CSR_COMPANION_CELL", "26x58")
+            .args(["companion", "pane", "--repo"])
+            .arg(&room.repo)
+            .args([
+                "--sid",
+                "sess-now",
+                "--cols",
+                "35",
+                "--rows",
+                &rows.to_string(),
+                "--now",
+                &NOW.to_string(),
+                "--page",
+                page,
+                "--png",
+            ])
+            .arg(dest)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    };
+    for rows in [24, 30] {
+        for page in ["main", "usage", "bridge"] {
+            render(
+                Path::new(env!("CARGO_BIN_EXE_csr-engine")),
+                page,
+                rows,
+                &dir.join(format!("{page}-35x{rows}")),
+            );
+        }
+        if let Some(base) = std::env::var_os("CSR_BRIDGE_BEFORE") {
+            let old = dir.join(format!("before-35x{rows}"));
+            render(Path::new(&base), "main", rows, &old);
+            for theme in ["dark", "light"] {
+                let read = |dir: &Path| -> Value {
+                    let metrics: Value = serde_json::from_slice(
+                        &fs::read(dir.join(format!("instrument-{theme}.metrics.json"))).unwrap(),
+                    )
+                    .unwrap();
+                    metrics["dash"].clone()
+                };
+                let before = read(&old);
+                let after = read(&dir.join(format!("usage-35x{rows}")));
+                for field in ["headline", "context_head", "csr_row"] {
+                    assert_eq!(before[field], after[field], "{field} at 35x{rows} {theme}");
+                }
+                let labels = |dash: &Value| {
+                    dash["limits"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|v| (&v["code"], &v["name"], &v["line"]))
+                        .map(|x| json!(x))
+                        .collect::<Vec<_>>()
+                };
+                assert_eq!(labels(&before), labels(&after));
+            }
+        }
+    }
+}

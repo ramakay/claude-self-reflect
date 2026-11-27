@@ -111,8 +111,10 @@ pub struct Pane {
     bridge_notice: Option<(String, f64)>,
     /// Active fresh meter handoff offer from the last main frame, ready for `h`.
     bridge_offer: Option<crate::bridge::offer::HandoffOffer>,
-    /// Whether the last frame drew only bridge peers (no Claude subagents) in the T1 agents bar.
-    bridge_only_agents: bool,
+    waiting: Option<usize>,
+    bridge_turn_keys: Vec<usize>,
+    arrival: pane_arrival::Arrival,
+    pub data_builds: usize,
     readers: super::readings::Readers,
     pub answered: Option<(String, String, f64)>,
     /// Column mode's gauge strip: (first column, first row past it); a click there is on no row.
@@ -207,6 +209,42 @@ fn lost_card_first_row(rows: &[String], title: &[String], wrapped: &[String]) ->
 const CODEX_ROLLOUTS: &str = "codex rollouts";
 /// The gate's name for `bridge.db` room changes.
 const BRIDGE_STATE: &str = "bridge state";
+/// Claude's local transcript is already tailed for the pane. Its pending call belongs
+/// to this block only while that same session's turn is open.
+fn attach_running_tool(bridge: &mut super::bridge_view::BridgeSnapshot, sid: &str, tool: &Value) {
+    let (Some(name), Some(at)) = (tool["name"].as_str(), tool["at"].as_f64()) else {
+        return;
+    };
+    let Some(turn) = bridge
+        .turns
+        .iter_mut()
+        .find(|t| t.open && t.origin_session == sid && at >= t.started_at)
+    else {
+        return;
+    };
+    let line = format!("{name} · running");
+    let after_waiting = usize::from(
+        turn.status == super::bridge_view::BridgeTurnStatus::NeedsYou && !turn.steps.is_empty(),
+    );
+    turn.steps.insert(after_waiting, line);
+    if turn.steps.len() > 3 {
+        turn.steps.pop();
+        turn.overflow += 1;
+    }
+    turn.detail
+        .insert(0, json!({"heading":"Running tool", "line":name}));
+    if let Some(node) = bridge
+        .card
+        .nodes
+        .iter_mut()
+        .find(|n| n.lane == super::bridge_view::BridgeLane::Claude)
+    {
+        node.event_id
+            .get_or_insert_with(String::new)
+            .push_str(&format!(";tool:{at}:{name}"));
+    }
+}
+
 impl Pane {
     pub fn new(paths: Paths, args: &PaneArgs) -> Self {
         let sid = args.sid.clone().unwrap_or_default();
@@ -242,9 +280,17 @@ impl Pane {
             session: (!sid.is_empty()).then(|| Session::new(&sid).keeping_rows(persist)),
             sid,
             agent: args.agent.clone(),
-            view: args.page.clone(),
+            view: if matches!(args.page.as_str(), "usage" | "bridge") {
+                "main".into()
+            } else {
+                args.page.clone()
+            },
             theme: super::render::theme::Theme::from_env(),
-            instrument_open: super::render::instrument::Open::default(),
+            instrument_open: super::render::instrument::Open {
+                usage: args.page == "usage",
+                bridge: args.page == "bridge",
+                ..Default::default()
+            },
             instrument_metrics: None,
             composing: args.json,
             composition: None,
@@ -281,7 +327,10 @@ impl Pane {
             bridge_look: std::cell::Cell::new(None),
             bridge_notice: None,
             bridge_offer: None,
-            bridge_only_agents: false,
+            waiting: None,
+            bridge_turn_keys: Vec::new(),
+            arrival: Default::default(),
+            data_builds: 0,
             readers: Default::default(),
             answered: None,
             edge: None,
@@ -451,6 +500,8 @@ impl Pane {
         )
     }
     pub(super) fn build_frame(&mut self, cols: usize, rows: usize, now: f64) -> Vec<String> {
+        self.data_builds += 1;
+        self.arrival.cancel();
         self.placed.clear();
         self.hits.clear();
         let cols = cols.max(1);
@@ -509,7 +560,7 @@ impl Pane {
         let records = &self.dreams.records;
         let root = self.root.to_string_lossy().into_owned();
         let kept = masthead::kept_status(&self.paths, &self.sid, now);
-        let limits = masthead::account_limits(&self.paths, now);
+        let (limits, limits_at) = super::sources::account_limits_with_age(&self.paths, now);
         // The windows the masthead shows: this session's own figures, else the account's.
         let rates = if kept["fields"]["rate_limits"]
             .as_object()
@@ -562,7 +613,8 @@ impl Pane {
             "story": story,
             "claude_fields": kept["fields"],
             "claude_at": kept["at"],
-            "limits": super::claude_quota::with(limits, &self.paths, now, self.persist),
+            "limits_at": limits_at,
+            "limits": super::claude_quota::with_bridge(limits, &self.paths, now, self.persist),
             "forecast": forecast,
             "rings": self.rings,
             "sts": masthead::csr_status_at(&self.paths, now),
@@ -742,13 +794,6 @@ impl Pane {
             };
             bridge.offer_summary = offer.as_ref().map(|o| o.summary.clone());
             self.bridge_offer = offer;
-            let live_agents = composition
-                .agents
-                .agents
-                .iter()
-                .any(|a| super::agents::is_active(a, now));
-            self.bridge_only_agents =
-                !live_agents && super::bridge_view::agents_bar_summary(&bridge).is_some();
             if let Some((msg, until)) = &self.bridge_notice {
                 if now < *until {
                     composition.notice = Some(msg.clone());
@@ -756,15 +801,33 @@ impl Pane {
                     self.bridge_notice = None;
                 }
             }
-            let notice = composition.notice.or_else(|| bridge.offer_summary.clone());
-            composition.notice = super::neon::notice(&self.paths, &self.sid, now, notice);
-            composition.bridge_items = super::bridge_view::popup_items_stub(&bridge.rows);
+            composition.notice = composition.notice.or_else(|| bridge.offer_summary.clone());
+            bridge = bridge.with_card(
+                &self.paths,
+                &self.root,
+                &self.sid,
+                &data,
+                &composition.figure,
+                now,
+            );
+            if let Some(at) = composition.figure["ctx"]["observed_at"].as_f64() {
+                if let Some(node) = bridge.card.nodes.iter_mut().find(|n| {
+                    n.lane == super::bridge_view::BridgeLane::Claude && !n.state.is_empty()
+                }) {
+                    node.state
+                        .push_str(&super::render::bridge_card::reading_age(at, now));
+                }
+            }
+            attach_running_tool(&mut bridge, &self.sid, &s["active_tool"]);
+            self.waiting = bridge.card.waiting;
+            self.bridge_turn_keys = bridge.turns.iter().map(|turn| turn.popup_index).collect();
+            composition.bridge_items = super::bridge_view::popup_items_stub_for(&bridge);
             composition.bridge = bridge;
             if self.composing {
                 self.composition = Some(composition);
                 return vec![];
             }
-            return self.instrument_frame(&composition, cols, rows);
+            return self.bridge_frame(&composition, cols, rows);
         }
         let cards_on = self.pixels && self.cards;
         let cell = super::render::kitty::cell_size();
@@ -1169,7 +1232,7 @@ impl Pane {
             self.reused += 1;
             return kept.rows.clone();
         }
-        let strip = if self.pixels && self.cards && cols < 32 {
+        let strip = if self.pixels && self.cards && cols < 32 && open.usage {
             instrument::strip(composition, cols as u32 * cell.0, self.theme, open.figure)
         } else {
             None
@@ -1181,7 +1244,10 @@ impl Pane {
         // Answer placement follows the rendered rows, including wrapped metadata.
         if let Some((row, act)) = self.acts.iter().next().map(|(r, a)| (*r, a.clone())) {
             if let Some(actual) = semantic.iter().position(|line| {
-                line.starts_with("1 helpful") || line.starts_with("Press 1 to turn dreams")
+                line.starts_with("1 helpful")
+                    || line.starts_with("y helpful")
+                    || line.starts_with("Press 1 to turn dreams")
+                    || line.starts_with("Press y to turn dreams")
             }) {
                 self.acts.remove(&row);
                 self.acts.insert(actual, act);
@@ -1398,7 +1464,7 @@ impl Pane {
                     };
                     let answer = self.acts.values().find(|a| a["dream"].is_string()).cloned();
                     self.acts.clear();
-                    if composition.dream.state == instrument::Batch::Ready {
+                    if metrics.dream > 0. && composition.dream.state == instrument::Batch::Ready {
                         for row in 0..=to_row(metrics.dream + 16.) {
                             self.acts.insert(row, json!({"key":"instrument:dreams"}));
                         }
@@ -1409,11 +1475,7 @@ impl Pane {
                         }
                     }
                     if let Some((start, height)) = metrics.agents_region {
-                        let key = if self.bridge_only_agents {
-                            "instrument:bridge"
-                        } else {
-                            "instrument:agents"
-                        };
+                        let key = "instrument:agents";
                         for row in to_row(start)..=to_row(start + height) {
                             self.acts.insert(row, json!({"key": key}));
                         }
@@ -1674,7 +1736,11 @@ impl Pane {
         // Text content: the dashboard reads as cards from the top; a popup or a page sits right
         // above the keys. Placements already own their rows.
         if self.placed.is_empty() && !out.is_empty() {
-            let dashboard = open.popup.is_none() && !open.threads && !open.changes && !open.bridge;
+            let dashboard = open.popup.is_none()
+                && !open.threads
+                && !open.changes
+                && !open.bridge
+                && !open.usage;
             let moved = text_cards::place(&mut out, rows.saturating_sub(1), dashboard);
             self.acts = text_cards::remap(std::mem::take(&mut self.acts), &moved);
             hits = text_cards::remap(std::mem::take(&mut hits), &moved);
@@ -1709,20 +1775,13 @@ impl Pane {
         if zoom {
             keys.push(("z", "split"));
         }
-        if !composition.dream.queue.is_empty() {
+        if !open.bridge && !open.usage && !composition.dream.queue.is_empty() {
             keys.push(("d", "queue"));
         }
-        let bridge_label = if composition.bridge.unread > 0 {
-            format!("bridge ({})", composition.bridge.unread)
-        } else {
-            "bridge".to_string()
-        };
-        let bridge_short = if composition.bridge.unread > 0 {
-            format!("brg ({})", composition.bridge.unread)
-        } else {
-            "brg".to_string()
-        };
-        if open.bridge {
+        let bridge_label = format!("bridge ({})", composition.bridge.card.for_you);
+        if open.usage {
+            keys.extend([("v", "back"), ("i", "figure")]);
+        } else if open.bridge {
             keys.push(("g", "back"));
             keys.push((
                 "w",
@@ -1735,7 +1794,12 @@ impl Pane {
             if composition.bridge.enabled && !composition.bridge.peers.is_empty() {
                 keys.push(("u", "mute"));
             }
-            if composition.bridge.rows.len() > 3 {
+            if self
+                .instrument_metrics
+                .as_ref()
+                .and_then(|m| m.page_scroll_max)
+                .map_or(composition.bridge.turns.len() > 1, |max| max > 0)
+            {
                 keys.push(("j/k", "scroll"));
             }
         } else if open.threads || open.changes {
@@ -1750,10 +1814,8 @@ impl Pane {
                 // `t` opens the Monologue page, so its key says so.
                 keys.push(("t", "monologue"));
             }
-            keys.push(("i", "figure"));
-            if composition.bridge.enabled || !composition.bridge.peers.is_empty() {
-                keys.push(("g", bridge_label.as_str()));
-            }
+            keys.push(("v", "usage"));
+            keys.push(("g", bridge_label.as_str()));
             // The stack's key shows only when a stack is drawn.
             // From what was drawn, not the raw request: a hidden accordion shows no `e close`.
             let stack_open = self
@@ -1839,59 +1901,23 @@ impl Pane {
         if width(&keys, gap) > usable {
             gap = 1;
         }
-        let shorten = if cols < 44 {
-            [
-                ("changes", "chg"),
-                ("monologue", "mono"),
-                ("figure", "fig"),
-                ("theme", "thm"),
-                ("queue", "q"),
-                ("fig", "fig"),
-                ("scroll", ""),
-                ("back", ""),
-            ]
+        // Keep page names and actions readable. Leave lower-priority shortcuts off a
+        // narrow bar; their keyboard actions still work.
+        let optional: &[&str] = if open.bridge {
+            &["d", "b", "u", "j/k", "q", "z"]
+        } else if keys.iter().any(|(key, _)| *key == "e") {
+            &["d", "i", "l", "t", "q", "b", "z", "v", "g"]
         } else {
-            [
-                ("figure", "fig"),
-                ("theme", "thm"),
-                ("queue", ""),
-                ("fig", ""),
-                ("changes", "chg"),
-                ("monologue", "mono"),
-                ("scroll", ""),
-                ("back", ""),
-            ]
+            &["d", "i", "l", "t", "q", "z", "v", "g"]
         };
-        for (full, short) in shorten {
+        for key in optional {
             if width(&keys, gap) <= usable {
                 break;
             }
-            if let Some((_, label)) = keys.iter_mut().find(|(_, label)| *label == full) {
-                *label = short;
-            }
+            keys.retain(|(k, _)| k != key);
         }
         if width(&keys, gap) > usable {
-            if let Some((_, label)) = keys
-                .iter_mut()
-                .find(|(k, l)| *k == "g" && *l == bridge_label.as_str())
-            {
-                *label = bridge_short.as_str();
-            }
-        }
-        for key in ["o", "l", "t", "i", "d", "z"] {
-            if width(&keys, gap) <= usable {
-                break;
-            }
-            keys.retain(|(k, _)| *k != key);
-        }
-        if width(&keys, gap) > usable {
-            keys = vec![("b", "theme")];
-            if width(&keys, gap) > usable {
-                keys = vec![("b", "thm")];
-            }
-            if width(&keys, gap) > usable {
-                keys = vec![("b", "")];
-            }
+            keys = vec![("b", if usable >= 7 { "theme" } else { "" })];
         }
         let sep = if gap == 1 { " " } else { "  " };
         let body = text::fit(
@@ -2344,6 +2370,7 @@ impl Pane {
                 .copied()
         };
         match key {
+            "g" if card == ObsCard::Bridge => self.close_popup(),
             "escape" | "esc" | "q" => self.close_popup(),
             "c" => {
                 if let Some(text) = self.popup_copy.clone().filter(|_| self.popup_drawn()) {
@@ -2397,279 +2424,6 @@ impl Pane {
             .map(|s| s.kinds.clone())
             .unwrap_or_default()
     }
-    pub fn key(&mut self, key: &str) -> bool {
-        if self.popup_key(key) {
-            return true;
-        }
-        match key {
-            "o" if self.view == "main" => {
-                if let Some(card) = self.first_card() {
-                    self.open_observation(card, 0);
-                }
-                return true;
-            }
-            // e: open the stack's first folded card under it, or close the one open.
-            "e" if self.view == "main" => {
-                let kinds = self.stack_kinds();
-                if self.instrument_open.stack.is_some() {
-                    self.instrument_open.stack = None;
-                } else if let Some(first) = kinds.first() {
-                    self.instrument_open = super::render::instrument::Open {
-                        stack: Some(*first),
-                        ..Default::default()
-                    };
-                }
-                return true;
-            }
-            // n: the next folded card, while one is open.
-            "n" if self.view == "main" && self.instrument_open.stack.is_some() => {
-                let kinds = self.stack_kinds();
-                let here = self.instrument_open.stack;
-                let at = kinds.iter().position(|k| Some(*k) == here);
-                self.instrument_open.stack = at.map_or(kinds.first().copied(), |i| {
-                    kinds.get((i + 1) % kinds.len()).copied()
-                });
-                return true;
-            }
-            _ if key.starts_with("stack:") => {
-                let kind = key["stack:".len()..].parse::<usize>().ok();
-                if self.instrument_open.stack == kind {
-                    self.instrument_open.stack = None;
-                } else if kind.is_some_and(|k| self.stack_kinds().contains(&k)) {
-                    self.instrument_open = super::render::instrument::Open {
-                        stack: kind,
-                        ..Default::default()
-                    };
-                }
-                self.view = "main".into();
-                return true;
-            }
-            "a" if self.view == "main" => {
-                self.instrument_open.stack = None;
-                self.instrument_open.agents = !self.instrument_open.agents;
-                self.instrument_open.changes = false;
-                self.instrument_open.threads = false;
-                self.instrument_open.dreams = false;
-                self.instrument_open.bridge = false;
-                self.instrument_open.scroll = 0;
-                return true;
-            }
-            "g" if self.view == "main" => {
-                self.instrument_open.stack = None;
-                self.instrument_open.bridge = !self.instrument_open.bridge;
-                self.instrument_open.changes = false;
-                self.instrument_open.threads = false;
-                self.instrument_open.dreams = false;
-                self.instrument_open.agents = false;
-                self.instrument_open.scroll = 0;
-                return true;
-            }
-            "w" if self.view == "main" && self.instrument_open.bridge => {
-                if !self.exporting {
-                    let now = super::paths::now();
-                    match super::bridge_view::toggle_bridge(&self.paths.keep, &self.paths.home) {
-                        Ok(on) => {
-                            self.bridge_look.set(None);
-                            self.bridge_notice = Some((
-                                if on {
-                                    "Live bridge turned on.".into()
-                                } else {
-                                    "Live bridge turned off.".into()
-                                },
-                                now + 6.0,
-                            ));
-                        }
-                        Err(e) => {
-                            self.bridge_notice =
-                                Some((format!("Couldn't switch bridge: {e}"), now + 6.0));
-                        }
-                    }
-                }
-                return true;
-            }
-            "u" if self.view == "main" && self.instrument_open.bridge => {
-                if !self.exporting {
-                    let now = super::paths::now();
-                    if let Some(msg) = super::bridge_view::toggle_mute_peer(
-                        &self.paths.keep,
-                        &self.root,
-                        &self.sid,
-                        now,
-                    ) {
-                        self.bridge_look.set(None);
-                        self.bridge_notice = Some((msg, now + 6.0));
-                    }
-                }
-                return true;
-            }
-            "h" if self.view == "main" => {
-                if let Some(offer) = self.bridge_offer.clone().filter(|_| !self.exporting) {
-                    let now = super::paths::now();
-                    if let Some(msg) = super::bridge_view::accept_handoff_offer(
-                        &self.paths.keep,
-                        &self.root,
-                        &self.sid,
-                        &offer,
-                        now,
-                    ) {
-                        self.bridge_look.set(None);
-                        self.bridge_offer = None;
-                        self.bridge_notice = Some((msg, now + 6.0));
-                    }
-                }
-                return true;
-            }
-            "b" => {
-                self.theme.toggle();
-                return true;
-            }
-            "i" => {
-                self.instrument_open.stack = None;
-                self.instrument_open.figure = !self.instrument_open.figure;
-                self.instrument_open.gauge = None;
-                // The figure is the dashboard's: it leaves a page.
-                self.instrument_open.changes = false;
-                self.instrument_open.threads = false;
-                self.instrument_open.bridge = false;
-                self.view = "main".into();
-                return true;
-            }
-            // A tap on one quota circle: the `i` page cut to that circle. Tapping the circle
-            // that is open closes the page, as `i` does.
-            _ if key.starts_with("gauge:") => {
-                let Some(gauge) =
-                    super::render::instrument::Gauge::from_code(&key["gauge:".len()..])
-                else {
-                    return true;
-                };
-                let open = &mut self.instrument_open;
-                open.changes = false;
-                open.threads = false;
-                // The figure page replaces the accordion; closing it never brings one back.
-                open.stack = None;
-                if open.figure && open.gauge == Some(gauge) {
-                    open.figure = false;
-                    open.gauge = None;
-                } else {
-                    open.figure = true;
-                    open.gauge = Some(gauge);
-                }
-                self.view = "main".into();
-                return true;
-            }
-            "l" | "m" => {
-                self.instrument_open.stack = None;
-                self.instrument_open.changes = !self.instrument_open.changes;
-                self.instrument_open.threads = false;
-                self.instrument_open.dreams = false;
-                self.instrument_open.bridge = false;
-                self.instrument_open.scroll = 0;
-                self.instrument_open.agents = false;
-                self.view = "main".into();
-                return true;
-            }
-            "t" | "f" => {
-                self.instrument_open.stack = None;
-                self.instrument_open.threads = !self.instrument_open.threads;
-                self.instrument_open.changes = false;
-                self.instrument_open.dreams = false;
-                self.instrument_open.bridge = false;
-                self.instrument_open.scroll = 0;
-                self.instrument_open.agents = false;
-                self.view = "main".into();
-                return true;
-            }
-            "d" => {
-                self.instrument_open.stack = None;
-                self.instrument_open.dreams = !self.instrument_open.dreams;
-                self.instrument_open.changes = false;
-                self.instrument_open.threads = false;
-                self.instrument_open.bridge = false;
-                self.instrument_open.scroll = 0;
-                self.instrument_open.agents = false;
-                self.view = "main".into();
-                return true;
-            }
-            "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" if self.view == "main" => {
-                let index = key.parse::<usize>().unwrap_or(1) - 1;
-                if self.instrument_open.bridge {
-                    self.open_observation(ObsCard::Bridge, index);
-                    return true;
-                }
-                let answer = self
-                    .acts
-                    .iter()
-                    .find(|(_, a)| a["dream"].is_string())
-                    .map(|(r, a)| (*r, a.clone()));
-                if let Some((row, act)) = answer {
-                    if let Some(span) = array(&act["spans"]).get(index) {
-                        // The middle of the span, so a shared edge cell can't answer for a neighbor.
-                        let col = (num(&span[0]) + num(&span[1])) / 2.;
-                        return self.click(row, col as usize, super::paths::now());
-                    }
-                }
-                if key == "1"
-                    && self
-                        .acts
-                        .values()
-                        .any(|a| a["key"] == "instrument:dreams-on")
-                {
-                    return self.press_dreams_offer();
-                }
-                // With no dream asking for an answer, the number keys open the first card's items.
-                if let Some(card) = self.first_card() {
-                    self.open_observation(card, index);
-                }
-                return true;
-            }
-            "escape" if self.view == "main" => {
-                self.instrument_open = Default::default();
-            }
-            _ => (),
-        }
-        match key {
-            "q" => return false,
-            "d" | "l" => {
-                self.view = if key == "d" { "main" } else { "log" }.into();
-                self.open = Value::Null;
-            }
-            "s" => {
-                let view = match key {
-                    "s" => "summary",
-                    _ => "summary",
-                };
-                self.view = if self.view == view { "main" } else { view }.into();
-                self.open = Value::Null;
-                if self.view == "threads" {
-                    self.threads_top = 0;
-                }
-            }
-            "r" => {
-                self.loaded = 0.;
-                self.hold = None;
-            }
-            "escape" if matches!(self.view.as_str(), "summary" | "threads") => {
-                self.view = "main".into();
-                self.open = Value::Null;
-            }
-            "escape" => {
-                self.open = Value::Null;
-                self.top = 0;
-                self.tall = false;
-            }
-            "m" => self.map_key(),
-            "z" => {
-                self.phone.zoom_key(self.herdr.as_ref());
-            }
-            "j" | "down" => self.scroll(3),
-            "k" | "up" => self.scroll(-3),
-            " " => self.scroll(12),
-            _ => (),
-        }
-        true
-    }
-    /// m: open the Shift Map on the main page at its full size, or fold it again. Nothing
-    /// happens with no map to open, or on another page.
     fn map_key(&mut self) {
         if self.view != "main" || !self.map.shown.is_object() {
             return;
@@ -2764,8 +2518,12 @@ impl Pane {
         }
     }
 }
+#[path = "pane_arrival.rs"]
+mod pane_arrival;
 #[path = "pane_click.rs"]
 mod pane_click;
+#[path = "pane_input.rs"]
+mod pane_input;
 #[cfg(test)]
 #[path = "pane_tests.rs"]
 mod tests;

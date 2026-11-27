@@ -43,9 +43,6 @@ fn snapshot(state: &str, theme: Theme, cols: usize, rows: usize) -> (Value, Vec<
     let mut pane = Pane::new(paths.clone(), &args("main", "sess-now", cols, rows));
     pane.theme = theme;
     pane.pixels = false;
-    if state == "03-agents" {
-        pane.key("i");
-    }
     let text = pane
         .frame(cols, rows, NOW)
         .iter()
@@ -215,8 +212,7 @@ fn text_scale(cols: usize, rows: usize, cell: (u32, u32), layout_height: f32) ->
     (width / 605.).min(available / layout_height)
 }
 /// One state through the real top frame at `cols`x`rows` of `cell` pixels a cell:
-/// (layout height in pt, the performance card's (top, height) when drawn, whether the Context
-/// card drew its dashboard).
+/// (layout height in pt, the performance card's (top, height) when drawn, whether Bridge drew).
 fn frame_layout(
     state: &str,
     theme: Theme,
@@ -230,15 +226,16 @@ fn frame_layout(
     pane.theme = theme;
     pane.pixels = true;
     pane.enable_cards();
-    if state == "03-agents" {
-        pane.key("i");
-    }
     pane.frame(cols, rows, NOW);
     let m = pane
         .instrument_metrics
         .as_ref()
         .expect("the instrument drew");
-    let out = (m.height, m.soak_region, m.dash.is_some());
+    let out = (
+        m.height,
+        m.soak_region,
+        m.cards.iter().any(|c| c.title == "Bridge overview"),
+    );
     csr_engine::companion::render::kitty::set_cell_override(None);
     out
 }
@@ -340,10 +337,10 @@ fn the_owners_pane_keeps_the_full_width_text_scale_with_the_performance_card_on(
 fn the_performance_card_stays_while_a_trial_exists_at_every_pane_size() {
     for theme in [Theme::Dark, Theme::Light] {
         for (cols, rows, cell) in D6_SIZES {
-            let (_, soak, dash) = frame_layout("14-soak", theme, cols, rows, cell);
+            let (_, soak, bridge) = frame_layout("14-soak", theme, cols, rows, cell);
             assert!(
-                dash,
-                "{cols}x{rows}@{cell:?}: the Context card lost its dashboard"
+                bridge,
+                "{cols}x{rows}@{cell:?}: the home screen lost its Bridge card"
             );
             let (_, h) = soak.unwrap_or_else(|| panic!("{cols}x{rows}@{cell:?}: no card"));
             // At least its heading and its headline.
@@ -358,7 +355,7 @@ fn live_keys_keep_one_surface_and_switch_theme_without_restart() {
     let first = pane.theme;
     pane.key("b");
     assert_ne!(pane.theme, first);
-    for key in ["i", "l", "t", "d"] {
+    for key in ["v", "i", "l", "t", "d"] {
         pane.key(key);
         assert_eq!(pane.view, "main");
     }
@@ -374,6 +371,7 @@ fn live_keys_keep_one_surface_and_switch_theme_without_restart() {
     pane.key("escape");
     assert!(
         !pane.instrument_open.figure
+            && !pane.instrument_open.usage
             && !pane.instrument_open.threads
             && !pane.instrument_open.changes
     );
@@ -504,7 +502,7 @@ fn live_context_without_transcript_or_open_dream_is_not_an_empty_session() {
                 .map(|r| text::plain(r))
                 .collect();
             let shown = lines.join("\n");
-            assert!(shown.contains("CTX 140k/1M"), "{shown}");
+            assert!(shown.contains("Bridge"), "{shown}");
             assert!(shown.contains("The last look found nothing."), "{shown}");
             assert!(shown.contains("Story ·"), "{shown}");
             assert!(!shown.contains("Ask about past work.") && !shown.contains("Code changed?"));
@@ -516,15 +514,16 @@ fn live_context_without_transcript_or_open_dream_is_not_an_empty_session() {
                 .unwrap();
             assert_eq!(first_content, 0, "top-anchored, {cols}: {shown}");
             let footer = &lines[29];
-            assert!(
-                footer.contains("b thm") || footer.contains("b theme"),
-                "{footer}"
-            );
+            assert!(footer.contains("b theme"), "{footer}");
+            pane.key("v");
+            let usage = plain_rows(&mut pane, cols, 30).join("\n");
+            assert!(usage.contains("CTX 140k/1M"), "{usage}");
+            pane.key("v");
             pane.pixels = true;
             pane.enable_cards();
             pane.frame(cols, 30, NOW);
-            assert_eq!(pane.placed.len(), 1, "{cols}");
             if cols >= 32 {
+                assert_eq!(pane.placed.len(), 1, "{cols}");
                 let metrics = pane.instrument_metrics.as_ref().expect("whole Instrument");
                 assert!(metrics.dream / metrics.height <= 0.3);
                 assert!(metrics.story_region.is_some());
@@ -532,7 +531,7 @@ fn live_context_without_transcript_or_open_dream_is_not_an_empty_session() {
                 assert!(pane.placed[0].rows <= 29);
             } else {
                 assert!(pane.instrument_metrics.is_none());
-                assert!(pane.placed[0].row + pane.placed[0].rows <= 29);
+                assert!(pane.placed.is_empty());
             }
         }
     }
@@ -648,10 +647,6 @@ fn text_facts_stay_whole_at_60_and_80_columns_and_footer_uses_terminal_height() 
             .filter(|line| {
                 line.starts_with("0.82")
                     || line.starts_with("dreamer ")
-                    || line.starts_with("CTX ")
-                    || line.starts_with("7D ")
-                    || line.starts_with("● CSR:")
-                    || line.starts_with("1 by CSR")
                     || line.starts_with("3 notes kept")
                     || *line == "carried"
                     || line.starts_with("1 helpful")
@@ -678,23 +673,6 @@ fn text_facts_stay_whole_at_60_and_80_columns_and_footer_uses_terminal_height() 
             assert!(lines.iter().all(|line| text::len(line) <= cols
                 && !line.ends_with(" ·")
                 && !line.starts_with("· ")));
-            if let Some(ctx) = lines.iter().position(|line| line.starts_with("CTX ")) {
-                let status = lines.iter().position(|line| line.contains("● CSR:"));
-                if let Some(row) = status {
-                    assert!(row > ctx, "{state}: CSR displaced CTX");
-                }
-                if state == "08b-nothing" {
-                    assert!(
-                        status.is_some_and(|row| lines[row].contains("● CSR: daemon down")),
-                        "{state}: expected daemon down"
-                    );
-                } else {
-                    assert!(
-                        status.is_none_or(|row| !lines[row].contains("daemon down")),
-                        "{state}: running daemon still shows down"
-                    );
-                }
-            }
             assert_eq!(lines.len(), 67);
             assert!(lines[66].contains("q close"));
             let shorter = pane.frame(cols, 45, NOW);
@@ -715,7 +693,7 @@ fn text_facts_stay_whole_at_60_and_80_columns_and_footer_uses_terminal_height() 
                 .cloned()
                 .collect::<Vec<_>>();
             if state == "11-last-time" {
-                // More height adds older history while keeping the recap and quota facts whole.
+                // More height adds older history while keeping the recap and Bridge rows whole.
                 let is_history = |line: &&String| line.contains(" ago · Verify companion history");
                 // Spare height past the last history row holds the starter questions.
                 let mut starters = false;
@@ -723,7 +701,7 @@ fn text_facts_stay_whole_at_60_and_80_columns_and_footer_uses_terminal_height() 
                     .into_iter()
                     .filter(|line| {
                         starters |= line.as_str() == "Try a question";
-                        starters &= !line.starts_with("7D ");
+                        starters &= !line.starts_with("Bridge ·");
                         !starters
                     })
                     .collect::<Vec<_>>();
@@ -750,11 +728,57 @@ fn text_facts_stay_whole_at_60_and_80_columns_and_footer_uses_terminal_height() 
         }
         assert!(!golden.contains("Claude:Misread") && !golden.contains("hook:Check"));
         assert_eq!(golden.contains("Saved ~"), state == "06-after");
+
+        source.key("v");
+        let usage = plain_rows(&mut source, 76, 67);
+        let facts: Vec<_> = usage
+            .iter()
+            .filter(|line| {
+                ["CTX ", "7D ", "5H ", "Codex 7D ", "● CSR:", "CSR cost:"]
+                    .iter()
+                    .any(|prefix| line.starts_with(*prefix))
+            })
+            .flat_map(|line| line.split(" · "))
+            .collect();
+        // The prose accounting summary can wrap. Its words stay whole at either width.
+        let accounting = |rows: &[String]| {
+            rows[..rows.len() - 1]
+                .iter()
+                .skip_while(|line| !line.starts_with("Self-Reflect this session:"))
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let summary = accounting(&usage);
+        let quota_label = if state == "09-api-cost" {
+            "CSR cost:"
+        } else {
+            "7D "
+        };
+        assert!(facts.iter().any(|f| f.starts_with(quota_label)), "{state}");
+        for cols in [60, 80] {
+            let lines = plain_rows(&mut source, cols, 67);
+            for fact in &facts {
+                assert!(
+                    lines
+                        .iter()
+                        .any(|line| line.split(" · ").any(|piece| piece == *fact)),
+                    "{state} at {cols}: split or missing Usage fact {fact:?}: {lines:?}"
+                );
+            }
+            assert_eq!(accounting(&lines), summary, "{state} at {cols}: accounting");
+            if let (Some(ctx), Some(status)) = (
+                lines.iter().position(|line| line.starts_with("CTX ")),
+                lines.iter().position(|line| line.contains("● CSR:")),
+            ) {
+                assert!(status > ctx, "{state}: CSR displaced CTX");
+            }
+        }
     }
 }
 
 #[test]
-fn narrow_pixels_keep_native_text_and_strip_contiguous() {
+fn narrow_home_keeps_native_text_and_usage_keeps_the_pixel_strip() {
     for theme in [Theme::Dark, Theme::Light] {
         let (_home, paths) = state_home("02-running");
         let mut pane = Pane::new(paths, &args("main", "sess-now", 30, 40));
@@ -762,19 +786,24 @@ fn narrow_pixels_keep_native_text_and_strip_contiguous() {
         pane.pixels = true;
         pane.enable_cards();
         let rows = pane.frame(30, 40, NOW);
+        assert!(pane.placed.is_empty(), "narrow home uses native text");
+        assert!(rows
+            .iter()
+            .any(|line| text::plain(line).contains("What if")));
+        assert!(rows.iter().any(|line| text::plain(line).contains("Bridge")));
+        assert!(!rows.iter().any(|line| text::plain(line).contains("CTX ")));
+        pane.key("v");
+        let rows = pane.frame(30, 40, NOW);
         assert_eq!(pane.placed.len(), 1);
         let strip = &pane.placed[0];
         assert!(strip.rows <= 7);
         assert!(strip.row + strip.rows <= 39);
-        assert!(strip.row > 0);
-        assert!(
-            !text::plain(&rows[strip.row - 1]).trim().is_empty(),
-            "blank band before strip"
-        );
-        assert!(rows
-            .iter()
-            .take(strip.row)
-            .any(|line| text::plain(line).contains("What if")));
+        if strip.row > 0 {
+            assert!(
+                !text::plain(&rows[strip.row - 1]).trim().is_empty(),
+                "blank band before Usage strip"
+            );
+        }
         assert!(
             !rows.iter().any(|line| text::plain(line).contains("CTX ")),
             "figure facts were repeated beside the strip"
@@ -841,8 +870,6 @@ fn corrected_states_use_real_feeds_and_empty_queue_never_requests_a_look() {
                 "turns 4, 8",
             ],
         ),
-        ("04-band", vec!["♻ ~1 prompt · 28 calls"]),
-        ("05-compacting", vec!["Compacting · 10s of ~45s"]),
         (
             "06-after",
             vec![
@@ -904,6 +931,18 @@ fn corrected_states_use_real_feeds_and_empty_queue_never_requests_a_look() {
             assert!(detail.contains("You asked to make the question the star"));
             assert!(!detail.contains("at most 30%"));
         }
+    }
+    for (state, phrase) in [
+        ("04-band", "♻ ~1 prompt · 28 calls"),
+        ("05-compacting", "Compacting · 10s of ~45s"),
+    ] {
+        let (_home, paths) = state_home(state);
+        let mut pane = Pane::new(paths, &args("main", "sess-now", 76, 67));
+        pane.pixels = false;
+        assert!(pane.key("v"));
+        let shown = plain_rows(&mut pane, 76, 67).join("\n");
+        assert!(shown.contains(phrase), "{state}: missing {phrase}: {shown}");
+        assert!(!shown.contains("STS") && !shown.contains("♻A"));
     }
 }
 
@@ -1031,6 +1070,7 @@ fn daemon_down_is_only_the_08b_fixture_state() {
         let (_home, paths) = state_home(state);
         let mut pane = Pane::new(paths, &args("main", "sess-now", 76, 67));
         pane.pixels = false;
+        pane.key("v");
         let shown = pane.frame(76, 67, NOW).join("\n");
         let down = shown.contains("daemon down");
         assert_eq!(down, state == "08b-nothing", "{state}: {shown}");
@@ -1044,6 +1084,7 @@ fn expanded_fresh_bars_use_their_own_scale_and_empty_quotas_grow() {
     let mut pane = Pane::new(paths, &args("main", "sess-now", 76, 67));
     pane.pixels = true;
     pane.enable_cards();
+    pane.key("v");
     pane.key("i");
     pane.frame(76, 67, NOW);
     let metrics = pane.instrument_metrics.as_ref().unwrap();
@@ -1063,16 +1104,17 @@ fn expanded_fresh_bars_use_their_own_scale_and_empty_quotas_grow() {
         &json!({"id":"empty"}),
         NOW,
     );
-    // The ring layout of the quotas alone (`--rings`, and the fallback for a card too short for
-    // the dashboard): a new session with no reading draws the dashboard and tells its start
-    // instead (PANE_RULES.md #14).
+    // Explicit rings preserve the compact quota-only card when no context has been measured.
     empty.figure["layout"] = json!("rings");
     let (_, empty_metrics) = instrument::draw(
         &empty,
         44 * 16,
         29 * 34,
         Theme::Dark,
-        Default::default(),
+        instrument::Open {
+            usage: true,
+            ..Default::default()
+        },
         false,
     )
     .unwrap();
@@ -1082,31 +1124,29 @@ fn expanded_fresh_bars_use_their_own_scale_and_empty_quotas_grow() {
         "quotas card height {}: want natural enlarged quota gauges with their labels",
         empty_metrics.figure_region.1
     );
-    let help = empty_metrics.help_region.expect("help card");
+    let (y, h) = empty_metrics.figure_region;
+    assert!(empty_metrics.help_region.is_none());
+    assert!(empty_metrics.last_card_gap_px >= 10.);
     assert!(
-        (empty_metrics.last_card_gap_px - 12.).abs() <= 2.,
-        "last card pad {}: want >= 10pt above keys",
-        empty_metrics.last_card_bottom_pad
-    );
-    assert!(
-        help.0 + help.1 + empty_metrics.last_card_bottom_pad <= empty_metrics.height + 0.5,
-        "help card overruns pixmap: help={help:?} pad={} height={}",
+        y + h + empty_metrics.last_card_bottom_pad <= empty_metrics.height + 0.5,
+        "quota card overruns pixmap: figure=({y}, {h}) pad={} height={}",
         empty_metrics.last_card_bottom_pad,
         empty_metrics.height
     );
 }
 
 #[test]
-fn footer_abbreviates_only_what_must_fit_and_keeps_q_close() {
+fn footer_keeps_the_primary_actions_in_full_words_and_keeps_q_close() {
     let (_home, paths) = state_home("02-running");
     let mut pane = Pane::new(paths, &args("main", "sess-now", 44, 30));
     pane.pixels = false;
     let footer = text::plain(&pane.frame(44, 30, NOW)[29]);
     assert!(footer.contains("q close"), "{footer}");
     assert!(
-        footer.contains("l changes") && footer.contains("t monologue"),
+        footer.contains("g bridge") && !footer.contains("l chg") && !footer.contains("b thm"),
         "{footer}"
     );
+    assert!(footer.contains("v usage"), "{footer}");
     assert!(!footer.contains("q quit"), "{footer}");
     assert!(
         footer.starts_with(' '),
@@ -1122,15 +1162,13 @@ fn footer_abbreviates_only_what_must_fit_and_keeps_q_close() {
         spans.last().unwrap()[1].as_u64().unwrap() <= 43,
         "keys fit cols-2: {spans:?}"
     );
-    for cols in [48, 60] {
+    for cols in [64, 76] {
         let wide = text::plain(&pane.frame(cols, 30, NOW)[29]);
         assert!(
             wide.contains("l changes") && wide.contains("t monologue") && wide.contains("q close"),
             "{wide}"
         );
-        if cols == 60 {
-            assert!(wide.contains("figure") && wide.contains("theme"), "{wide}");
-        }
+        assert!(wide.contains("v usage") && wide.contains("theme"), "{wide}");
     }
 }
 
@@ -1151,6 +1189,7 @@ fn collapsed_context_hugs_exact_group_with_bottom_clearance() {
         pane.pixels = true;
         pane.rings = true;
         pane.enable_cards();
+        pane.key("v");
         pane.frame(cols, rows, NOW);
         let metrics = pane.instrument_metrics.as_ref().unwrap();
         let (cx, cy, r) = metrics.ring_bounds.expect("collapsed ring");
@@ -1180,81 +1219,8 @@ fn collapsed_context_hugs_exact_group_with_bottom_clearance() {
             rows.saturating_sub(1),
             "picture ends one row above keys"
         );
-        assert!((metrics.last_card_gap_px - 12.).abs() <= 2.);
+        assert!(metrics.last_card_gap_px >= 10.);
         let _ = cx;
-    }
-}
-
-#[test]
-fn mid_height_context_uses_side_ring_and_small_gauges() {
-    for state in ["06-after", "07-away"] {
-        for (cols, rows) in [(44, 30), (60, 40)] {
-            for theme in [Theme::Dark, Theme::Light] {
-                let (_home, paths) = state_home(state);
-                let mut pane = Pane::new(paths, &args("main", "sess-now", cols, rows));
-                pane.pixels = true;
-                pane.rings = true;
-                pane.enable_cards();
-                pane.theme = theme;
-                pane.frame(cols, rows, NOW);
-                let metrics = pane.instrument_metrics.as_ref().unwrap();
-                let mid = metrics
-                    .mid_layout
-                    .as_ref()
-                    .unwrap_or_else(|| panic!("{state} {cols}x{rows} {theme:?}: expected mid layout, got ring={:?} fig={:?}", metrics.ring_bounds, metrics.figure_region));
-                assert!(
-                    metrics.ring_bounds.is_none(),
-                    "{state} {cols}x{rows}: mid must not use full scaled ring"
-                );
-                let (fig_y, fig_h) = metrics.figure_region;
-                assert!(
-                    fig_h > 110.5,
-                    "{state} {cols}x{rows}: card {fig_h} should be above strip height"
-                );
-                let (_, _, r) = mid.ring;
-                let expected = mid.radius_inner.clamp(25., mid.radius_max);
-                assert!(
-                    (r - expected).abs() < 0.05,
-                    "{state} {cols}x{rows}: r={r} != clamp(25, {}, 64)={expected}",
-                    mid.radius_inner
-                );
-                assert!(
-                    mid.gauge_r >= 16. - 0.01 && mid.gauge_r <= 30. + 0.01,
-                    "{state}: gauge_r {}",
-                    mid.gauge_r
-                );
-                let (gt, gb) = mid.group;
-                let title_bottom = fig_y + 16. + 18. + 8.; // padding + title line + gap
-                let card_bottom = fig_y + fig_h;
-                let top_band = gt - title_bottom;
-                let bottom_band = (card_bottom - 16.) - gb;
-                assert!(
-                    top_band <= 24. + 0.5 && bottom_band <= 24. + 0.5,
-                    "{state} {cols}x{rows}: empty bands top={top_band} bottom={bottom_band}"
-                );
-                assert!(
-                    gb <= card_bottom - 16. + 0.5,
-                    "{state}: group bottom {gb} vs card {card_bottom}"
-                );
-                let ring_right = mid.ring.0 + mid.ring.2;
-                assert!(
-                    mid.gauges_left >= ring_right + 8. - 0.5,
-                    "{state}: gauges overlap ring: left={} ring_right={ring_right}",
-                    mid.gauges_left
-                );
-                assert!(
-                    mid.gauge_label_y + 2. <= mid.details_y,
-                    "{state}: gauge labels overlap details"
-                );
-                assert!(mid.details_y <= gb + 0.5, "{state}: details below group");
-                let slot = (card_bottom - 16. - title_bottom).max(0.);
-                let group_h = gb - gt;
-                assert!(
-                    group_h >= slot * 0.45 || group_h >= 2. * r - 0.5,
-                    "{state} {cols}x{rows}: mid group underuses card: group_h={group_h} slot={slot}"
-                );
-            }
-        }
     }
 }
 
@@ -1284,14 +1250,28 @@ fn collapsed_ring_formula_holds_for_all_token_fixtures() {
             let (_home, paths) = state_home(state);
             let mut pane = Pane::new(paths, &args("main", "sess-now", cols, rows));
             pane.pixels = true;
+            pane.rings = true;
             pane.enable_cards();
+            pane.key("v");
             pane.frame(cols, rows, NOW);
             let metrics = pane.instrument_metrics.as_ref().unwrap();
-            if let (Some((_, _, r)), Some(avail), Some((gt, gb))) = (
-                metrics.ring_bounds,
-                metrics.ring_formula_avail,
-                metrics.ring_group,
-            ) {
+            if matches!(state, "01-empty" | "11-last-time") {
+                assert!(
+                    metrics.ring_bounds.is_none(),
+                    "{state} has no context reading"
+                );
+                assert!(
+                    !metrics.quota_gauges.is_empty(),
+                    "{state} has quota readings"
+                );
+            } else {
+                let (Some((_, _, r)), Some(avail), Some((gt, gb))) = (
+                    metrics.ring_bounds,
+                    metrics.ring_formula_avail,
+                    metrics.ring_group,
+                ) else {
+                    panic!("{state} {cols}x{rows}: expected the Usage context ring");
+                };
                 let expected = (avail / 2.8).clamp(78., 118.);
                 assert!(
                     (r - expected).abs() < 0.05,
@@ -1309,7 +1289,7 @@ fn collapsed_ring_formula_holds_for_all_token_fixtures() {
 }
 
 #[test]
-fn every_fixture_ends_one_s3_gap_above_the_key_row() {
+fn every_home_fixture_keeps_clearance_above_the_key_row() {
     let mut measurements = Vec::new();
     for state in STATES {
         for (cols, rows) in [(76, 67), (38, 30), (44, 30), (60, 40)] {
@@ -1319,27 +1299,24 @@ fn every_fixture_ends_one_s3_gap_above_the_key_row() {
                 pane.pixels = true;
                 pane.enable_cards();
                 pane.theme = theme;
-                if state == "03-agents" {
-                    pane.key("i");
-                }
                 pane.frame(cols, rows, NOW);
                 let metrics = pane.instrument_metrics.as_ref().unwrap();
                 let placement = &pane.placed[0];
                 let png = image::load_from_memory(&placement.png).unwrap();
-                let (y, h) = metrics
-                    .help_region
-                    .or(metrics.agents_region)
-                    .unwrap_or(metrics.figure_region);
+                let card = metrics.cards.last().expect("last home card");
                 // Convert the actual final card's logical bottom through the encoded PNG's
                 // scale, then measure against the terminal key row's pixel origin.
-                let card_bottom =
-                    placement.row as f32 * 34. + (y + h) * png.height() as f32 / metrics.height;
+                let card_bottom = placement.row as f32 * 34.
+                    + (card.top + card.height) * png.height() as f32 / metrics.height;
                 let key_top = (rows - 1) as f32 * 34.;
                 let gap = key_top - card_bottom;
                 assert!(
-                    (gap - 12.).abs() <= 2.,
+                    gap >= 10.,
                     "{state} {cols}x{rows} {theme:?}: key gap {gap}px"
                 );
+                if metrics.help_region.is_some() {
+                    assert!((gap - 12.).abs() <= 2., "{state}: help fills the pane");
+                }
                 assert!((metrics.last_card_gap_px - gap).abs() <= 0.1);
                 println!("key gap {state} {cols}x{rows} {theme:?}: {gap:.3}px");
                 measurements.push(json!({"state":state,"cols":cols,"rows":rows,"theme":format!("{theme:?}"),"gap_px":gap}));
@@ -1414,7 +1391,11 @@ fn empty_38_column_pane_is_a_complete_instrument() {
         assert_eq!(pane.placed[0].row, 0);
         assert_eq!(pane.placed[0].rows, 29);
         assert!(metrics.help_region.is_some());
-        assert!(metrics.figure_region.1 > 100.);
+        assert_eq!(metrics.figure_region.1, 0.);
+        assert!(metrics
+            .cards
+            .iter()
+            .any(|card| card.title == "Bridge overview" && card.height > 100.));
         assert!(rows
             .iter()
             .take(29)
@@ -1547,6 +1528,7 @@ fn unpriced_narrative_and_unreadable_table_stay_unknown_in_the_actual_pane() {
         assert!(week["figure"].is_null());
         let mut pane = Pane::new(paths, &args("main", "sess-now", 44, 30));
         pane.pixels = false;
+        pane.key("v");
         let shown = pane.frame(44, 30, NOW).join("\n");
         assert!(shown.contains("CSR —"), "{shown}");
         assert!(!shown.contains("CSR 0"), "{shown}");
@@ -1581,6 +1563,7 @@ fn gauge_centres_are_even_and_positive_csr_arcs_have_a_visible_separator() {
                 pane.rings = true;
                 pane.enable_cards();
                 pane.theme = theme;
+                pane.key("v");
                 if state == "03-agents" {
                     pane.key("i");
                 }
@@ -1650,6 +1633,7 @@ fn a_tap_on_each_quota_circle_opens_that_circles_page() {
         pane.pixels = true;
         pane.rings = true;
         pane.enable_cards();
+        pane.key("v");
         pane.frame(cols, rows, NOW);
         let m = pane.instrument_metrics.clone().unwrap();
         let drawn: Vec<_> = m
@@ -1673,6 +1657,7 @@ fn a_tap_on_each_quota_circle_opens_that_circles_page() {
             assert!(pane.click(row, col, NOW));
             assert_eq!(pane.instrument_open.gauge, Some(gauge), "{code}");
             assert!(pane.instrument_open.figure, "{code}");
+            assert!(pane.instrument_open.usage, "{code}");
             let text = pane.frame(cols, rows, NOW).join("\n");
             let png = pane
                 .placed
@@ -1719,6 +1704,7 @@ fn the_outlook_speaks_from_the_first_reading_and_blends_in_a_finished_window() {
         let mut pane = Pane::new(paths.clone(), &args("main", "sess-now", cols, rows));
         pane.pixels = true;
         pane.enable_cards();
+        pane.key("v");
         pane.frame(cols, rows, NOW);
         pane.instrument_metrics.clone().unwrap()
     };
@@ -1767,6 +1753,7 @@ fn real_shaped_fresh_input_varies_and_flat_history_abstains() {
             pane.pixels = true;
             pane.enable_cards();
             pane.theme = theme;
+            pane.key("v");
             if expanded {
                 pane.key("i");
             }
@@ -1792,6 +1779,7 @@ fn real_shaped_fresh_input_varies_and_flat_history_abstains() {
             pane.pixels = true;
             pane.enable_cards();
             pane.theme = theme;
+            pane.key("v");
             if expanded {
                 pane.key("i");
             }
@@ -1814,10 +1802,10 @@ fn narrow_footer_keeps_every_key_labeled() {
         pane.pixels = false;
         let shown = pane.frame(38, 30, NOW);
         let foot = text::plain(&shown[29]);
-        assert!(foot.contains("i fig"), "{state}: {foot}");
+        assert!(foot.contains("v usage"), "{state}: {foot}");
         // `l` and `t` are on the bar only when their page has content; when they are, they
         // are labelled.
-        for (key, label) in [("l", "chg"), ("t", "mono")] {
+        for (key, label) in [("l", "changes"), ("t", "monologue")] {
             let bare = foot.split_whitespace().any(|w| w == key);
             assert_eq!(
                 bare,
@@ -1851,9 +1839,14 @@ fn repository_history_fills_the_last_card_without_expanding_card_gaps() {
             pane.theme = theme;
             pane.frame(cols, rows, NOW);
             let m = pane.instrument_metrics.as_ref().unwrap();
-            assert!((m.figure_region.0 - (16. + m.dream) - 12.).abs() < 0.1);
+            let bridge = m
+                .cards
+                .iter()
+                .find(|card| card.title == "Bridge overview")
+                .unwrap();
+            assert!((bridge.top - (16. + m.dream) - 12.).abs() < 0.1);
             let (help_y, help_h) = m.help_region.unwrap();
-            assert!((help_y - (m.figure_region.0 + m.figure_region.1) - 12.).abs() < 0.1);
+            assert!((help_y - (bridge.top + bridge.height) - 12.).abs() < 0.1);
             assert!(m.history_rows >= 5, "{cols}x{rows}: {}", m.history_rows);
             let slack = help_y + help_h - 16. - m.history_bottom.unwrap();
             assert!(
@@ -1873,6 +1866,7 @@ fn native_weekly_quota_keeps_7d_and_magenta_csr_points() {
             let mut pane = Pane::new(paths, &args("main", "sess-now", 38, 30));
             pane.pixels = false;
             pane.theme = theme;
+            pane.key("v");
             let shown = pane.frame(38, 30, NOW).join("\n");
             let t = theme.tokens();
             let colour = text::fg([t.csr_share[0], t.csr_share[1], t.csr_share[2]]);
@@ -2225,7 +2219,7 @@ fn every_wrapped_row_of_an_observation_opens_it_in_the_text_pane() {
 }
 
 #[test]
-fn l_t_and_i_each_change_the_picture_through_the_keys_the_footer_names() {
+fn l_t_v_and_i_each_change_the_picture_through_the_keys_the_footer_names() {
     use csr_engine::companion::render::kitty;
     for (cols, rows) in [(40, 50), (76, 67)] {
         let (_home, paths) = observed_home();
@@ -2238,18 +2232,12 @@ fn l_t_and_i_each_change_the_picture_through_the_keys_the_footer_names() {
         };
         let closed = shot(&mut pane);
         assert!(!closed.is_empty(), "{cols}x{rows}: a picture");
-        for key in ["l", "t", "i"] {
+        for key in ["l", "t"] {
             pane.key(key);
             let open = shot(&mut pane);
             assert_ne!(open, closed, "{cols}x{rows}: {key} changes the picture");
             let m = pane.instrument_metrics.as_ref().unwrap();
-            match key {
-                "i" if m.dash.is_some() => {
-                    assert!(m.figure_detail_region.is_none(), "{cols}x{rows}")
-                }
-                "i" => assert!(m.figure_detail_region.is_some(), "{cols}x{rows}"),
-                _ => assert!(m.drill_region.is_some(), "{cols}x{rows}: {key} got a card"),
-            }
+            assert!(m.drill_region.is_some(), "{cols}x{rows}: {key} got a card");
             pane.key(key);
             assert_eq!(
                 shot(&mut pane),
@@ -2257,6 +2245,27 @@ fn l_t_and_i_each_change_the_picture_through_the_keys_the_footer_names() {
                 "{cols}x{rows}: {key} again closes it"
             );
         }
+        assert!(pane.key("v"));
+        let usage = shot(&mut pane);
+        assert_ne!(usage, closed, "{cols}x{rows}: v opens Usage");
+        let m = pane.instrument_metrics.as_ref().unwrap();
+        assert_eq!(
+            m.cards.iter().map(|c| c.title).collect::<Vec<_>>(),
+            ["Context"]
+        );
+        assert!(m.dash.is_some(), "{cols}x{rows}: Usage shows the outlook");
+        assert!(pane.key("i"));
+        assert_ne!(shot(&mut pane), usage, "{cols}x{rows}: i expands Usage");
+        let m = pane.instrument_metrics.as_ref().unwrap();
+        assert!(
+            m.figure_detail_region.is_none(),
+            "{cols}x{rows}: chart stays in Context"
+        );
+        assert_eq!(m.fresh_plots.len(), 1, "{cols}x{rows}: i shows the chart");
+        assert!(pane.key("i"));
+        assert_eq!(shot(&mut pane), usage, "{cols}x{rows}: i closes the chart");
+        assert!(pane.key("v"));
+        assert_eq!(shot(&mut pane), closed, "{cols}x{rows}: v returns to Home");
     }
 }
 
@@ -2295,29 +2304,7 @@ fn a_row_the_picture_cut_opens_its_words_in_full_on_click() {
     // Rows with the same words share one popup item, numbered in order of first appearance.
     let mut seen: Vec<(&str, &str)> = vec![];
     for cut in &cuts {
-        // A "CSR handed over" or Self-Reflect row opens what CSR told Claude, not a shortened row.
-        if cut.handed {
-            pane.frame(cols, rows, NOW);
-            let (row, _) = pane
-                .acts
-                .iter()
-                .find(|(_, a)| a["key"] == "observe:4:0")
-                .map(|(r, a)| (*r, a.clone()))
-                .unwrap_or_else(|| panic!("no click target for {cut:?}: {:?}", pane.acts));
-            assert!(pane.click(row, 4, NOW));
-            pane.frame(cols, rows, NOW);
-            pane.key("c");
-            let copied = pane
-                .take_copy()
-                .unwrap_or_else(|| panic!("no popup for {cut:?}"));
-            assert!(
-                copied.starts_with("## Pick up a quiet thread: "),
-                "the Resume prompt: {copied}"
-            );
-            pane.key("escape");
-            pane.frame(cols, rows, NOW);
-            continue;
-        }
+        assert!(!cut.handed, "handoff rows are on Usage: {cut:?}");
         // A Lost and found row opens its thread's handoff popup (`observe:3:<i>`).
         if cut.lost.is_some() {
             pane.frame(cols, rows, NOW);
@@ -3010,8 +2997,8 @@ fn owner_shot(
 /// The sizes the owner's pane takes: 35x30 at the real 26x58 cell, then 44x30 and 60x40.
 const FIT_SIZES: [(usize, usize, (u32, u32)); 3] =
     [(35, 30, (26, 58)), (44, 30, (16, 34)), (60, 40, (16, 34))];
-/// The two dashboard views: closed, and the figure `i` opens.
-const FIT_VIEWS: [&[&str]; 2] = [&[], &["i"]];
+/// The two Home views: closed, and the queue `d` opens.
+const FIT_VIEWS: [&[&str]; 2] = [&[], &["d"]];
 
 /// What a4f80651 drew of the owner's session at each size and view, read off the frames: the text
 /// scale, and each card with the rows of body it kept (0: a title and nothing under it).
@@ -3024,7 +3011,7 @@ const BEFORE_CLOSED_35: Before = (
         ("Should be a skill / memory / tool", 1),
         ("Where the work stands", 5),
         ("CSR performance", 1),
-        ("Context", 1),
+        ("Bridge overview", 1),
     ],
 );
 const BEFORE_FOLDED_35: Before = (
@@ -3035,7 +3022,7 @@ const BEFORE_FOLDED_35: Before = (
         ("Should be a skill / memory / tool", 0),
         ("Where the work stands", 0),
         ("CSR performance", 1),
-        ("Context", 1),
+        ("Bridge overview", 1),
     ],
 );
 /// (scale, cards) before, per `FIT_SIZES` and `FIT_VIEWS`.
@@ -3057,7 +3044,7 @@ fn title_rows(shot: &OwnerShot) -> Vec<(&'static str, usize)> {
 }
 
 /// A card with nothing under its title says nothing: it is not drawn. That covers a card with no
-/// data and a card folded to its title row, in the closed pane and with the figure open.
+/// data and a card folded to its title row, in Home and with the dream queue open.
 #[test]
 fn no_card_is_drawn_with_an_empty_body_at_any_size_in_either_view() {
     for size in FIT_SIZES {
@@ -3140,8 +3127,12 @@ fn text_stays_at_the_width_fit_until_nothing_else_can_go_and_freed_room_is_used(
                     .iter()
                     .any(|(t, n)| was_cards.iter().any(|(w, m)| w == t && *m > 0 && n > m));
                 let more_text = shot.scale > was_scale + 1e-3;
+                let more_dreams = keys == ["d"]
+                    && rows_now
+                        .iter()
+                        .any(|(title, rows)| *title == "Dreams" && *rows >= 2);
                 assert!(
-                    more_rows || more_text,
+                    more_rows || more_text || more_dreams,
                     "{at}: a card was hidden and nothing gained its room: {rows_now:?}"
                 );
             }
@@ -3161,17 +3152,18 @@ fn legend_keys(pane: &Pane, rows: usize) -> Vec<String> {
         .map(|k| k[2].as_str().unwrap().to_owned())
         .collect()
 }
-const DASHBOARD_ONLY: [&str; 6] = [
+const DASHBOARD_ONLY: [&str; 7] = [
     "What confused the agent",
     "Should be a skill",
     "CSR performance",
     "Where the work stands",
     "CTX ",
+    "Bridge ·",
     "1 helpful",
 ];
 
 /// `l` is a Changes page and `t` a Monologue page: each fills the pane with its own rows and
-/// nothing of the dashboard, in the closed pane and with the figure open.
+/// nothing of the dashboard, from Home or expanded Usage.
 #[test]
 fn l_and_t_open_pages_that_differ_from_each_other_and_from_the_dashboard() {
     for size in FIT_SIZES {
@@ -3197,9 +3189,9 @@ fn l_and_t_open_pages_that_differ_from_each_other_and_from_the_dashboard() {
                     page.metrics.height
                 );
             }
-            // The figure view behaves the same: the page does not care whether `i` is open.
+            // The page is the same when opened from expanded Usage.
             for (key, page) in [("l", &changes), ("t", &monologue)] {
-                let in_figure = owner_shot(size, theme, &["i", key]);
+                let in_figure = owner_shot(size, theme, &["v", "i", key]);
                 assert_eq!(in_figure.png, page.png, "{at}: {key} differs with `i` open");
             }
         }
@@ -3245,17 +3237,11 @@ fn each_page_holds_only_its_own_content() {
             // The key or Esc returns to the dashboard.
             pane.key(key);
             let back = plain_rows(&mut pane, cols, rows).join(" ");
-            assert!(
-                back.contains("What confused the agent") || back.contains("CTX"),
-                "{back}"
-            );
+            assert!(back.contains("Bridge ·"), "{back}");
             pane.key(key);
             pane.key("escape");
             let back = plain_rows(&mut pane, cols, rows).join(" ");
-            assert!(
-                back.contains("What confused the agent") || back.contains("CTX"),
-                "{back}"
-            );
+            assert!(back.contains("Bridge ·"), "{back}");
         }
     }
 }
@@ -3289,7 +3275,7 @@ fn j_and_k_scroll_the_monologue_page_through_every_row() {
 /// A key is on the bar only when its page has something to show.
 #[test]
 fn l_and_t_are_on_the_key_bar_only_when_their_page_has_content() {
-    let (cols, rows) = (44, 30);
+    let (cols, rows) = (76, 30);
     let keys_of = |state: &str, strip: bool, press: bool| {
         let (_home, paths) = state_home(state);
         if strip {
@@ -3340,10 +3326,11 @@ fn owner_review_pictures() {
     let tag = std::env::var("CSR_FIX_TAG").unwrap_or_else(|_| "shot".into());
     let dir = std::path::PathBuf::from(dir);
     fs::create_dir_all(&dir).unwrap();
-    let sizes: [(usize, usize, (u32, u32)); 2] = [(35, 30, (26, 58)), (44, 30, (16, 34))];
-    let views: [(&str, &[&str]); 4] = [
+    let sizes = [(35, 30, (26, 58)), (35, 24, (26, 58)), (44, 30, (16, 34))];
+    let views: [(&str, &[&str]); 5] = [
         ("closed", &[]),
-        ("figure", &["i"]),
+        ("usage", &["v"]),
+        ("figure", &["v", "i"]),
         ("l-page", &["l"]),
         ("t-page", &["t"]),
     ];
@@ -3358,30 +3345,25 @@ fn owner_review_pictures() {
     }
 }
 
-/// The owner's pane, 35 columns by 38 rows at the 26x58 cell (the rows a third larger do not leave
-/// the credit row room at 35x30: the fit drops it there after the lists are down to one row), shows
-/// the API credit row in the closed view. The
-/// fixture has credit on record ($29.23 left by ledger), so a missing row is the fit dropping it,
-/// not an absent credit. (The figure view asks for a chart besides: its credit row needs
-/// 1220.7pt of the 1118.3pt the pane has, so the fit drops it there, after the lists and the
-/// performance card have given what they can.)
+/// The owner's Usage page keeps the recorded credit at both the normal and taller pane sizes.
 #[test]
-fn the_api_credit_row_is_drawn_in_the_closed_owner_pane_at_35x38() {
-    let size = (35, 38, (26, 58));
-    for theme in [Theme::Dark, Theme::Light] {
-        let shot = owner_shot(size, theme, &[]);
-        let row = shot
-            .metrics
-            .dash
-            .as_ref()
-            .and_then(|d| d.credit_row.clone());
-        assert!(
-            row.as_deref()
-                .is_some_and(|r| r.starts_with("API credit $29.23 left by ledger")),
-            "35x30 {theme:?}: credit row {row:?}; cards {:?}; scale {}",
-            title_rows(&shot),
-            shot.scale
-        );
+fn the_api_credit_row_is_drawn_on_owner_usage() {
+    for rows in [30, 38] {
+        for theme in [Theme::Dark, Theme::Light] {
+            let shot = owner_shot((35, rows, (26, 58)), theme, &["v"]);
+            let row = shot
+                .metrics
+                .dash
+                .as_ref()
+                .and_then(|d| d.credit_row.clone());
+            assert!(
+                row.as_deref()
+                    .is_some_and(|r| r.starts_with("API credit $29.23 left by ledger")),
+                "35x{rows} {theme:?}: credit row {row:?}; cards {:?}; scale {}",
+                title_rows(&shot),
+                shot.scale
+            );
+        }
     }
 }
 

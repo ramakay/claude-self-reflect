@@ -14,9 +14,6 @@
   "16": {
     "key": "instrument:changes"
   },
-  "19": {
-    "key": "instrument:figure"
-  },
   "2": {
     "key": "instrument:dreams"
   },
@@ -28,18 +25,13 @@
     "keys": [
       [
         1,
-        6,
-        "i"
-      ],
-      [
-        7,
-        12,
-        "b"
-      ],
-      [
         13,
-        20,
-        "q"
+        "g"
+      ],
+      [
+        14,
+        21,
+        "b"
       ]
     ]
   },

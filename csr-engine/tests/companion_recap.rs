@@ -27,14 +27,18 @@ fn empty_cards_stack_at_s3_and_the_final_card_owns_surplus_height() {
                 help_h >= 190.,
                 "final card must own surplus height: {help_h}"
             );
-            let first_gap = m.figure_region.0 - (16. + m.dream);
-            let second_gap = help_y - (m.figure_region.0 + m.figure_region.1);
+            let bridge = m
+                .cards
+                .iter()
+                .find(|c| c.title == "Bridge overview")
+                .unwrap();
+            let first_gap = bridge.top - (16. + m.dream);
+            let second_gap = help_y - (bridge.top + bridge.height);
             assert!(
                 (first_gap - 12.).abs() < 0.1 && (second_gap - 12.).abs() < 0.1,
                 "{first_gap} vs {second_gap}"
             );
-            // The quotas alone keep 154; a new session's card is the dashboard, whose floor is 110.
-            assert!(m.figure_region.1 >= if m.dash.is_some() { 110. } else { 154. });
+            assert!(bridge.height >= 188. && m.dash.is_none());
             assert!((m.last_card_gap_px - 12.).abs() <= 2.);
         }
     }

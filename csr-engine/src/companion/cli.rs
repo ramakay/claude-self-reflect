@@ -144,7 +144,10 @@ pub fn run(args: &CompanionArgs) -> i32 {
                 };
             }
             if !(args.watch || args.frame || args.png.is_some())
-                || !matches!(args.page.as_str(), "main" | "log" | "summary" | "threads")
+                || !matches!(
+                    args.page.as_str(),
+                    "main" | "log" | "summary" | "threads" | "usage" | "bridge"
+                )
             {
                 eprintln!("companion pane: not yet ported");
                 return 2;

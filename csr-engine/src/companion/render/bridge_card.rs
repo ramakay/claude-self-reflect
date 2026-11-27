@@ -1,0 +1,414 @@
+//! The home Bridge card. Positions are in the instrument's layout points.
+use super::instrument::{panel, single, IW, IX, P};
+use super::instrument_gfx::*;
+use super::observation::ObsCard;
+use super::theme::Tokens;
+use crate::companion::bridge_view::{BridgeLane, BridgeRow, BridgeSnapshot};
+use chrono::{Local, TimeZone};
+
+pub(crate) const TITLE: &str = "Bridge overview";
+pub(crate) const NODE_Y: f32 = 66.;
+pub(super) const ROW_TOP: f32 = 188.;
+const ITEM_H: f32 = 25.;
+
+pub(super) fn header(b: &BridgeSnapshot) -> String {
+    let n = b.card.agent_count;
+    format!(
+        "{n} agent{} · {} for you",
+        if n == 1 { "" } else { "s" },
+        b.card.for_you
+    )
+}
+
+/// Only the displayed age and the grey threshold affect cached pictures.
+pub(super) fn quantize_ages(b: &mut BridgeSnapshot) {
+    for g in b.card.nodes.iter_mut().filter_map(|n| n.gauge.as_mut()) {
+        g.age_seconds = match g.age_seconds {
+            age if age <= 600. => 0.,
+            3600. => 3600.,
+            age => (age / 60.).floor() * 60. + 0.01,
+        };
+    }
+}
+
+pub(crate) fn reading_age(at: f64, now: f64) -> String {
+    if now - at > 600. {
+        format!(" · {:.0}m old", ((now - at) / 60.).floor())
+    } else {
+        String::new()
+    }
+}
+
+pub(super) fn deadlines(b: &BridgeSnapshot, context_at: Option<f64>, now: f64, due: &mut Vec<f64>) {
+    let minute = |at: f64| at + 60. * (((now - at).max(0.) / 60.).floor() + 1.);
+    due.extend(
+        b.card
+            .nodes
+            .iter()
+            .filter_map(|n| n.working_since)
+            .map(minute),
+    );
+    for at in context_at
+        .into_iter()
+        .chain(b.context_windows.iter().map(|w| w.observed_at))
+    {
+        due.push(if now - at <= 600. {
+            at + 600.01
+        } else {
+            minute(at)
+        });
+    }
+    for g in b.card.nodes.iter().filter_map(|n| n.gauge) {
+        let at = now - g.age_seconds;
+        due.push(if g.age_seconds <= 600. {
+            at + 600.01
+        } else if g.age_seconds == 3600. {
+            at + 3600.01
+        } else {
+            minute(at)
+        });
+    }
+}
+
+fn footer(b: &BridgeSnapshot) -> String {
+    match b.card.folded_updates {
+        0 => String::new(),
+        n => format!("{n} window update{} folded", if n == 1 { "" } else { "s" }),
+    }
+}
+
+pub(super) fn height(b: &BridgeSnapshot) -> f32 {
+    let list = if b.enabled {
+        2. * 19. + ITEM_H * (1 + b.card.recent.len().max(1)) as f32
+    } else {
+        ITEM_H
+    };
+    ROW_TOP + list + 32.
+}
+
+fn color(lane: BridgeLane, t: &Tokens) -> Rgba {
+    match lane {
+        BridgeLane::Claude => t.dream,
+        BridgeLane::Codex => t.asked,
+        BridgeLane::Neon => t.sky,
+        BridgeLane::Agy => t.mint,
+    }
+}
+
+/// Keep the local session at the middle even when just one side has a peer.
+fn slots(b: &BridgeSnapshot) -> (usize, usize) {
+    let here = b
+        .card
+        .nodes
+        .iter()
+        .position(|n| n.lane == BridgeLane::Claude)
+        .unwrap_or(0);
+    let half = here.max(b.card.nodes.len().saturating_sub(here + 1));
+    (2 * half + 1, half - here)
+}
+
+pub(crate) fn center(b: &BridgeSnapshot, index: usize) -> f32 {
+    let (count, offset) = slots(b);
+    IX + IW * (index as f32 + offset as f32 + 0.5) / count as f32
+}
+
+/// The link the arrival dot travels, in layout coordinates.
+pub(crate) fn route(b: &BridgeSnapshot, row: &BridgeRow, top: f32) -> Option<(f32, f32, f32)> {
+    let from = b
+        .card
+        .nodes
+        .iter()
+        .position(|n| n.sessions.contains(&row.origin_session))
+        .or_else(|| {
+            b.card
+                .nodes
+                .iter()
+                .position(|n| n.name.starts_with(&row.origin_label))
+        })?;
+    let to = b
+        .card
+        .nodes
+        .iter()
+        .position(|n| n.lane == BridgeLane::Claude)?;
+    (from != to).then(|| (center(b, from), center(b, to), top + NODE_Y))
+}
+
+fn name(b: &BridgeSnapshot, index: usize) -> String {
+    let n = &b.card.nodes[index];
+    if b.card.folded_nodes > 0 && index + 1 == b.card.nodes.len() {
+        format!("{} +{}", n.name, b.card.folded_nodes)
+    } else {
+        n.name.clone()
+    }
+}
+
+fn activity(n: &crate::companion::bridge_view::BridgeNode, now: f64) -> String {
+    if let Some(elapsed) = n.compacting_seconds {
+        format!("Compacting · {elapsed}s")
+    } else if let Some(at) = n.working_since {
+        format!("working · {:.0}m", ((now - at).max(0.) / 60.).floor())
+    } else if n.lane == BridgeLane::Neon {
+        String::new()
+    } else {
+        "idle".into()
+    }
+}
+
+pub(super) fn node_lines(b: &BridgeSnapshot, now: f64) -> Vec<String> {
+    let mut lines = Vec::new();
+    for (index, n) in b.card.nodes.iter().enumerate() {
+        let gauge = n
+            .gauge
+            .as_ref()
+            .map(|g| g.label())
+            .unwrap_or_else(|| "no reading".into());
+        let activity = activity(n, now);
+        let name = name(b, index);
+        lines.push(
+            [name.as_str(), &n.state, &activity, &gauge]
+                .into_iter()
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join(" · "),
+        );
+    }
+    lines
+}
+
+pub(super) fn text_rows(b: &BridgeSnapshot, cols: usize, now: f64) -> Vec<String> {
+    let mut lines = vec![format!("Bridge · {}", header(b))];
+    lines.extend(node_lines(b, now));
+    if b.enabled {
+        lines.push(b.card.waiting.and_then(|i| b.rows.get(i)).map_or_else(
+            || "Waiting on you · none".into(),
+            |r| format!("Waiting on you · 1 {}", r.headline),
+        ));
+        lines.push("Recent".into());
+        for &i in &b.card.recent {
+            if let Some(r) = b.rows.get(i) {
+                lines.push(r.headline.to_owned());
+            }
+        }
+        if b.card.recent.is_empty() {
+            lines.push("No recent items".into());
+        }
+        if b.card.folded_updates > 0 {
+            lines.push(footer(b));
+        }
+        lines.push("g all · w off".into());
+    } else {
+        lines.push("Bridge is off · w turns it on".into());
+    }
+    lines
+        .into_iter()
+        .flat_map(|l| super::text::wrap(&l, cols.max(1), 1000))
+        .collect()
+}
+
+pub(super) fn draw_nodes(
+    canvas: &mut Canvas,
+    f: &Fonts,
+    b: &BridgeSnapshot,
+    y: f32,
+    now: f64,
+    t: &Tokens,
+) {
+    let cy = y + NODE_Y;
+    let width = IW / slots(b).0 as f32;
+    if b.card.nodes.len() > 1 {
+        canvas.line(
+            center(b, 0),
+            cy,
+            center(b, b.card.nodes.len() - 1),
+            cy,
+            2.,
+            t.track,
+        );
+    }
+    for (i, n) in b.card.nodes.iter().enumerate() {
+        let x = center(b, i);
+        let ink = color(n.lane, t);
+        let symbol = match n.lane {
+            BridgeLane::Claude => "Cl",
+            BridgeLane::Codex => "Cx",
+            BridgeLane::Neon => "Ne",
+            BridgeLane::Agy => "Ag",
+        };
+        canvas.rrect(x - 16., cy - 16., 32., 32., 8., ink);
+        if n.lane == BridgeLane::Claude || n.working_since.is_some() {
+            canvas.rrect_line(x - 20., cy - 20., 40., 40., 10., ink, 1.5);
+        }
+        canvas.text(f, symbol, x, cy + 5., sans(14., t.bold), t.ground, A::M);
+        let name = name(b, i);
+        let st = sans(14., t.bold);
+        canvas.text(
+            f,
+            &f.fit(&name, st, width - 3.),
+            x,
+            cy + 36.,
+            st,
+            t.ink,
+            A::M,
+        );
+        let st = sans(12., t.regular);
+        canvas.text(
+            f,
+            &f.fit(&n.state, st, width - 3.),
+            x,
+            cy + 52.,
+            st,
+            t.quiet,
+            A::M,
+        );
+        let activity = activity(n, now);
+        if !activity.is_empty() {
+            canvas.text(f, &activity, x, cy + 67., st, t.quiet, A::M);
+        }
+        let bar = (width - 16.).min(90.);
+        canvas.rrect(x - bar / 2., cy + 75., bar, 5., 2.5, t.track);
+        let (word, text_ink) = match &n.gauge {
+            Some(g) => {
+                let fill = bar * (100. - g.percent).clamp(0., 100.) as f32 / 100.;
+                let col = if g.stale() { t.faint } else { ink };
+                if fill > 0. {
+                    canvas.rrect(x - bar / 2., cy + 75., fill, 5., 2.5, col);
+                }
+                (g.label(), if g.stale() { t.faint } else { t.ink })
+            }
+            None => ("no reading".into(), t.quiet),
+        };
+        canvas.text(f, &word, x, cy + 94., st, text_ink, A::M);
+    }
+}
+
+pub(super) fn draw(
+    canvas: &mut Canvas,
+    f: &Fonts,
+    b: &BridgeSnapshot,
+    y: f32,
+    t: &Tokens,
+    now: f64,
+    hits: &mut Vec<(ObsCard, usize, f32)>,
+) {
+    let h = height(b);
+    panel(canvas, y, h, t);
+    canvas.text(f, "Bridge", IX, y + 31., serif(22.5, t.bold), t.ink, A::L);
+    canvas.text(
+        f,
+        &header(b),
+        IX + IW,
+        y + 31.,
+        sans(13.75, t.medium),
+        t.quiet,
+        A::R,
+    );
+    draw_nodes(canvas, f, b, y, now, t);
+    let mut at = y + ROW_TOP;
+    if b.enabled {
+        for (section, indices, empty) in [
+            (
+                "Waiting on you",
+                b.card.waiting.as_slice(),
+                "Nothing waiting",
+            ),
+            ("Recent", b.card.recent.as_slice(), "No recent items"),
+        ] {
+            canvas.line(IX, at, IX + IW, at, 1., t.track);
+            canvas.text(f, section, IX, at + 15., sans(12., t.medium), t.quiet, A::L);
+            at += 19.;
+            if indices.is_empty() {
+                canvas.text(
+                    f,
+                    empty,
+                    IX + 8.,
+                    at + 17.,
+                    sans(13., t.regular),
+                    t.quiet,
+                    A::L,
+                );
+                at += ITEM_H;
+            }
+            for &idx in indices {
+                let Some(row) = b.rows.get(idx) else { continue };
+                let hot = section == "Waiting on you";
+                if hot {
+                    canvas.rrect(IX, at, IW, ITEM_H - 2., 6., al(t.asked, 0.13));
+                }
+                canvas.circle(IX + 9., at + 11., 3., if hot { t.asked } else { t.quiet });
+                let body = row
+                    .headline
+                    .strip_prefix(&row.origin_label)
+                    .and_then(|s| s.strip_prefix(' '))
+                    .unwrap_or(&row.headline);
+                let who = sans(13., t.bold);
+                canvas.text(f, &row.origin_label, IX + 19., at + 16., who, t.ink, A::L);
+                let left = IX + 27. + f.width(&row.origin_label, who);
+                let right = IX + IW - if hot { 32. } else { 8. };
+                let time = Local
+                    .timestamp_opt(row.observed_at as i64, 0)
+                    .single()
+                    .map_or(String::new(), |ts| ts.format("%H:%M").to_string());
+                let clock = sans(12., t.regular);
+                canvas.text(f, &time, right, at + 16., clock, t.quiet, A::R);
+                single(
+                    canvas,
+                    f,
+                    body,
+                    left,
+                    at + 16.,
+                    right - f.width(&time, clock) - left - 9.,
+                    14.,
+                    t.ink,
+                    t,
+                );
+                if hot {
+                    canvas.rrect_line(IX + IW - 24., at + 2., 18., 18., 4., t.track, 1.);
+                    canvas.text(
+                        f,
+                        "1",
+                        IX + IW - 15.,
+                        at + 15.,
+                        sans(12., t.bold),
+                        t.asked,
+                        A::M,
+                    );
+                }
+                hits.push((ObsCard::Bridge, idx, at + 11.));
+                at += ITEM_H;
+            }
+        }
+        canvas.text(
+            f,
+            &footer(b),
+            IX,
+            y + h - P,
+            sans(12., t.regular),
+            t.quiet,
+            A::L,
+        );
+    } else {
+        canvas.line(IX, at, IX + IW, at, 1., t.track);
+        canvas.text(
+            f,
+            "Bridge is off · w turns it on",
+            IX,
+            at + 19.,
+            sans(14., t.regular),
+            t.ink,
+            A::L,
+        );
+    }
+    canvas.text(
+        f,
+        if b.enabled {
+            "g all · w off"
+        } else {
+            "g all · w on"
+        },
+        IX + IW,
+        y + h - P,
+        sans(12., t.medium),
+        t.quiet,
+        A::R,
+    );
+}

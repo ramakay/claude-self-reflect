@@ -1,299 +1,348 @@
-//! Full-pane T0 `"Bridge"` page renderer (picture + text fallback),
-//! registered in `instrument::CARD_REGISTRY` as `titles: &["Bridge"], tier: 0`.
-//!
-//! Draws:
-//! - Empty OFF state (`"Turn on the bridge"`, press `w`) — never displaces
-//!   `"Dreams are off"` on the main hero.
-//! - Empty ON state (peers list + waiting copy).
-//! - Populated state: ≥3 newest rows at 35×30 (with plain verbs/sentences,
-//!   delivery caption under each item, threaded `ask`/`answer` indentation,
-//!   and click/number targets opening `ObsCard::Bridge`).
-
-use super::instrument::{label, panel, single, IW, IX, MONOLOGUE_H, P};
+//! The Bridge page uses the home strip above the room's open and completed turns.
+use super::bridge_card;
+use super::instrument::{panel, single, IW, IX, P};
 use super::instrument_gfx::*;
 use super::observation::ObsCard;
 use super::text;
-use super::theme::{self, Tokens, S2, S3};
-use crate::companion::bridge_view::BridgeSnapshot;
+use super::theme::Tokens;
+use crate::companion::bridge_view::{BridgeSnapshot, BridgeTurnStatus, BridgeTurnView};
+use chrono::{Local, TimeZone};
 
 pub(super) const BRIDGE_TITLE: &str = "Bridge";
-pub(super) const BRIDGE_BAND_H: f32 = 42.;
-pub(super) const BRIDGE_PITCH: f32 = 46.;
-pub(super) const BRIDGE_GAP: f32 = BRIDGE_PITCH - BRIDGE_BAND_H;
-pub(super) const BRIDGE_MIN_ROWS: usize = 3;
+pub(super) const MIN_HEIGHT: f32 = bridge_card::ROW_TOP + 145.;
+const SECTION: f32 = 24.;
+const STEP: f32 = 17.;
 
-/// Compute `(fit_rows, from, scroll_max, footer)` for the Bridge page at `page_h`.
+fn header(b: &BridgeSnapshot) -> String {
+    let mut names = Vec::new();
+    for lane in [
+        crate::companion::bridge_view::BridgeLane::Claude,
+        crate::companion::bridge_view::BridgeLane::Codex,
+        crate::companion::bridge_view::BridgeLane::Neon,
+        crate::companion::bridge_view::BridgeLane::Agy,
+    ] {
+        if let Some(node) = b.card.nodes.iter().find(|n| n.lane == lane) {
+            names.push(node.name.as_str());
+        }
+    }
+    format!("{} · {} for you", names.join(", "), b.card.for_you)
+}
+
+fn section(turn: &BridgeTurnView) -> &'static str {
+    if turn.status == BridgeTurnStatus::NeedsYou {
+        "Waiting on you"
+    } else if turn.open {
+        "Now"
+    } else {
+        "Earlier"
+    }
+}
+
+fn heading(turn: &BridgeTurnView, number: usize) -> String {
+    let who = &turn.origin_label;
+    if turn.known_start {
+        if turn.prompt.is_empty() {
+            format!("{number}. {who} started a turn")
+        } else {
+            format!("{number}. {who} started: {}", turn.prompt)
+        }
+    } else {
+        format!("{number}. {who} update")
+    }
+}
+
+fn status(turn: &BridgeTurnView) -> &'static str {
+    match turn.status {
+        BridgeTurnStatus::Working => "working",
+        BridgeTurnStatus::Done => "done",
+        BridgeTurnStatus::NeedsYou => "needs you",
+        BridgeTurnStatus::Read => "read",
+        BridgeTurnStatus::NotReadYet => "not read yet",
+    }
+}
+
+fn clock(at: f64) -> String {
+    Local
+        .timestamp_opt(at as i64, 0)
+        .single()
+        .map_or_else(String::new, |t| t.format("%H:%M").to_string())
+}
+
+fn details(turn: &BridgeTurnView) -> Vec<String> {
+    let mut lines = turn.steps.clone();
+    if turn.overflow > 0 {
+        if let Some(last) = lines.last_mut() {
+            last.push_str(&format!(" · and {} more", turn.overflow));
+        }
+    }
+    if let Some(reply) = &turn.reply {
+        lines.push(format!(
+            "{reply} · {} {}",
+            turn.files,
+            if turn.files == 1 { "file" } else { "files" }
+        ));
+    } else if !turn.open && turn.files > 0 {
+        lines.push(format!(
+            "{} {} changed",
+            turn.files,
+            if turn.files == 1 { "file" } else { "files" }
+        ));
+    }
+    lines
+}
+
+fn block_height(turn: &BridgeTurnView) -> f32 {
+    52. + STEP * details(turn).len() as f32
+}
+
+fn extra_windows(
+    b: &BridgeSnapshot,
+) -> impl Iterator<Item = &crate::companion::bridge_view::BridgeContextWindow> {
+    b.context_windows.iter().filter(|w| {
+        !b.card.nodes.iter().any(|n| {
+            n.sessions.len() == 1 && n.sessions[0] == w.session && n.state.starts_with("window ")
+        })
+    })
+}
+
+fn window_lines(b: &BridgeSnapshot, now: f64) -> Vec<String> {
+    extra_windows(b)
+        .map(|w| {
+            let sid: String = w.session.chars().take(8).collect();
+            let agent = b
+                .card
+                .nodes
+                .iter()
+                .find(|n| n.sessions.contains(&w.session))
+                .map_or("Session", |n| n.name.split(" ×").next().unwrap_or(&n.name));
+            let stamp = bridge_card::reading_age(w.observed_at, now);
+            format!("{agent} {sid} · window {:.0}%{stamp}", w.percent)
+        })
+        .collect()
+}
+
+fn strip_height(b: &BridgeSnapshot) -> f32 {
+    bridge_card::ROW_TOP + STEP * extra_windows(b).count() as f32
+}
+
+/// Fit whole turns; one key always opens one complete block.
 pub(super) fn bridge_page_plan(
-    bridge: &BridgeSnapshot,
-    page_h: f32,
+    b: &BridgeSnapshot,
+    height: f32,
     scroll: usize,
-    drill_line: f32,
+    line: f32,
 ) -> (usize, usize, usize, String) {
-    if !bridge.enabled || bridge.rows.is_empty() {
+    let turns = &b.turns;
+    if turns.is_empty() || !b.enabled {
         return (0, 0, 0, String::new());
     }
-    let spine = (page_h - P * 2. - MONOLOGUE_H).max(0.);
-    let total = bridge.rows.len();
-    let all = ((spine + BRIDGE_GAP) / BRIDGE_PITCH + 0.001).max(0.) as usize;
-    if total <= all {
-        (total, 0, 0, String::new())
-    } else {
-        let fit = (((spine - drill_line + BRIDGE_GAP) / BRIDGE_PITCH + 0.001).max(0.) as usize)
-            .max(1)
-            .min(total);
-        let max = total - fit;
-        let from = scroll.min(max);
-        let footer = format!(
-            "Showing {}-{} of {total} · j/k scroll",
-            from + 1,
-            from + fit
-        );
-        (fit, from, max, footer)
-    }
-}
-
-fn subtitle(bridge: &BridgeSnapshot) -> String {
-    if !bridge.enabled {
-        return "Bridge is off · press w to turn on".to_string();
-    }
-    let peers: Vec<String> = bridge
-        .peers
-        .iter()
-        .map(|p| {
-            if p.muted {
-                format!("{} (muted)", p.label)
-            } else {
-                p.label.clone()
+    let space = height - strip_height(b) - P;
+    let fit = |from: usize, space: f32| {
+        let mut used = 0.;
+        let mut last = None;
+        let mut count = 0;
+        for turn in &turns[from..] {
+            let group = section(turn);
+            used += block_height(turn) + if last == Some(group) { 0. } else { SECTION };
+            if count > 0 && (used > space || count == 9) {
+                break;
             }
-        })
-        .collect();
-    let who = if peers.is_empty() {
-        "No peers yet".to_string()
-    } else {
-        peers.join(", ")
+            count += 1;
+            last = Some(group);
+        }
+        count
     };
-    if bridge.unread > 0 {
-        format!("{who} · {} unread · w off · u mute", bridge.unread)
-    } else {
-        format!("{who} · w off · u mute")
+    if fit(0, space) == turns.len() {
+        return (turns.len(), 0, 0, String::new());
     }
+    let mut end = turns.len() - 1;
+    while end > 0 && fit(end - 1, space - line) == turns.len() - end + 1 {
+        end -= 1;
+    }
+    let from = scroll.min(end);
+    let count = fit(from, space - line);
+    (
+        count,
+        from,
+        end,
+        format!(
+            "{}–{} of {} · j/k scroll",
+            from + 1,
+            from + count,
+            turns.len()
+        ),
+    )
 }
 
-fn kind_color(kind: &str, t: &Tokens) -> Rgba {
-    match kind {
-        "blocker" => t.risk,
-        "ask" | "waiting_on" => t.amber,
-        "answer" | "decision" => t.mint,
-        "context_state" => t.sky,
-        _ => t.dream,
-    }
-}
-
-/// Draw the full-pane `"Bridge"` card at `y` with height `extra_h`.
-/// Returns the `body_rows` count (always ≥ 1 for `PANE_RULES #6`) and appends
-/// clickable `(ObsCard::Bridge, index, center_y)` entries into `observation_rows`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn draw_bridge_page(
     canvas: &mut Canvas,
     f: &Fonts,
-    bridge: &BridgeSnapshot,
+    b: &BridgeSnapshot,
+    now: f64,
     y: f32,
-    extra_h: f32,
-    page_from: usize,
-    page_rows: usize,
-    page_footer: &str,
-    drill_line: f32,
+    height: f32,
+    from: usize,
+    count: usize,
+    footer: &str,
+    _drill_line: f32,
     t: &Tokens,
-    observation_rows: &mut Vec<(ObsCard, usize, f32)>,
+    hits: &mut Vec<(ObsCard, usize, f32)>,
 ) -> usize {
-    panel(canvas, y, extra_h, t);
-    let title_st = serif(20., t.bold);
-    let head = y + P + f.cap(title_st);
-    canvas.text(f, BRIDGE_TITLE, IX, head, title_st, t.ink, A::L);
-    single(
-        canvas,
+    panel(canvas, y, height, t);
+    canvas.text(
         f,
-        &subtitle(bridge),
+        BRIDGE_TITLE,
         IX,
-        head + 16.,
-        IW,
-        theme::CAPTION_SIZE,
-        t.quiet,
-        t,
+        y + 31.,
+        serif(22.5, t.bold),
+        t.ink,
+        A::L,
     );
-
-    let top = y + P + MONOLOGUE_H;
-    if !bridge.enabled {
-        let cta_y = top + 14.;
-        single(
-            canvas,
-            f,
-            "Turn on the bridge",
-            IX,
-            cta_y,
-            IW,
-            theme::TITLE_SIZE,
-            t.dream,
-            t,
-        );
-        let desc_y = cta_y + theme::TITLE_LINE + S2;
-        single(
-            canvas,
-            f,
-            "Share sanitized edits, blockers, and questions across sessions in this repo.",
-            IX,
-            desc_y,
-            IW,
-            theme::BODY_SIZE,
-            t.ink,
-            t,
-        );
-        let hint_y = desc_y + theme::BODY_LINE + S3;
-        single(
-            canvas,
-            f,
-            "Press w to turn on · g or esc to go back.",
-            IX,
-            hint_y,
-            IW,
-            theme::CAPTION_SIZE,
-            t.quiet,
-            t,
-        );
-        return 3;
+    canvas.text(
+        f,
+        &header(b),
+        IX + IW,
+        y + 31.,
+        sans(13.75, t.medium),
+        t.quiet,
+        A::R,
+    );
+    bridge_card::draw_nodes(canvas, f, b, y, now, t);
+    let mut at = y + bridge_card::ROW_TOP;
+    for window in window_lines(b, now) {
+        canvas.text(f, &window, IX, at + 12., sans(12., t.medium), t.quiet, A::L);
+        at += STEP;
     }
-
-    if bridge.rows.is_empty() {
-        single(
-            canvas,
-            f,
-            "No bridge updates yet in this repo. Edits, blockers, and asks appear here.",
-            IX,
-            top + 14.,
-            IW,
-            11.5,
-            t.ink,
-            t,
-        );
+    if !b.enabled || b.turns.is_empty() {
+        let empty = if b.enabled {
+            "No turns yet in this repository."
+        } else {
+            "Turn on the bridge · w"
+        };
+        single(canvas, f, empty, IX, at + 18., IW, 14., t.ink, t);
         return 1;
     }
-
-    let mut drawn = 0usize;
-    for (slot, (idx, row)) in bridge
-        .rows
-        .iter()
-        .enumerate()
-        .skip(page_from)
-        .take(page_rows)
-        .enumerate()
-    {
-        let band_y = top + slot as f32 * BRIDGE_PITCH;
-        let col = kind_color(&row.kind, t);
-        let indent = if row.threaded_reply { 14. } else { 0. };
-        canvas.rrect(
-            IX - 6. + indent,
-            band_y,
-            IW + 12. - indent,
-            BRIDGE_BAND_H,
-            5.,
-            al(col, 0.10),
-        );
-        canvas.rect(IX - 6. + indent, band_y + 3., 2., BRIDGE_BAND_H - 6., col);
-        let num_prefix = if row.threaded_reply {
-            "↳ ".to_string()
-        } else if idx < 9 {
-            format!("{}. ", idx + 1)
-        } else {
-            String::new()
+    let mut last = None;
+    let mut rows = 0;
+    for (slot, turn) in b.turns.iter().skip(from).take(count).enumerate() {
+        let group = section(turn);
+        if last != Some(group) {
+            canvas.text(f, group, IX, at + 15., sans(13., t.medium), t.quiet, A::L);
+            at += SECTION;
+            last = Some(group);
+        }
+        let h = block_height(turn);
+        canvas.rrect(IX - 3., at, IW + 6., h - 6., 8., al(t.quiet, 0.09));
+        let col = match turn.status {
+            BridgeTurnStatus::NeedsYou | BridgeTurnStatus::NotReadYet => t.amber,
+            BridgeTurnStatus::Working => t.mint,
+            _ => t.quiet,
         };
-        let head_text = format!("{num_prefix}{}", row.headline);
+        canvas.rrect(IX + 4., at + 7., 3., 25., 1.5, col);
+        let tag = status(turn);
+        let chip = sans(12., t.medium);
+        let badge_w = f.width(tag, chip) + 14.;
+        canvas.rrect(IX + IW - badge_w, at + 6., badge_w, 20., 5., al(col, 0.14));
+        canvas.text(f, tag, IX + IW - 7., at + 20., chip, col, A::R);
         single(
             canvas,
             f,
-            &head_text,
-            IX + indent,
-            band_y + 16.,
-            (IW - indent).max(40.),
-            11.5,
+            &heading(turn, slot + 1),
+            IX + 14.,
+            at + 19.,
+            IW - badge_w - 25.,
+            14.,
             t.ink,
             t,
         );
-        single(
-            canvas,
+        canvas.text(
             f,
-            &row.caption,
-            IX + indent,
-            band_y + 33.,
-            (IW - indent).max(40.),
-            9.5,
+            &clock(turn.started_at),
+            IX + 14.,
+            at + 35.,
+            sans(11., t.regular),
             t.quiet,
-            t,
+            A::L,
         );
-        observation_rows.push((ObsCard::Bridge, idx, band_y + BRIDGE_BAND_H / 2.));
-        drawn += 1;
+        for (i, line) in details(turn).iter().enumerate() {
+            single(
+                canvas,
+                f,
+                line,
+                IX + 14.,
+                at + 51. + STEP * i as f32,
+                IW - 24.,
+                12.5,
+                t.ink,
+                t,
+            );
+            rows += 1;
+        }
+        hits.push((ObsCard::Bridge, turn.popup_index, at + h / 2.));
+        at += h;
+        rows += 1;
     }
-
-    if !page_footer.is_empty() {
-        let line_top = y + extra_h - P - drill_line;
-        label(
-            canvas,
-            f,
-            page_footer,
-            IX,
-            line_top + 12.,
-            11.5,
-            t.quiet,
-            t.regular,
-        );
-    }
-
-    drawn.max(1)
+    let hint = if footer.is_empty() {
+        "1–9 open · g back · w off"
+    } else {
+        footer
+    };
+    canvas.text(
+        f,
+        hint,
+        IX + IW,
+        y + height - 7.,
+        sans(11., t.medium),
+        t.quiet,
+        A::R,
+    );
+    rows.max(1)
 }
 
-/// Text-mode fallback rows for the open `"Bridge"` page.
 pub(super) fn bridge_page_text_rows(
-    bridge: &BridgeSnapshot,
+    b: &BridgeSnapshot,
     cols: usize,
     rows: usize,
     scroll: usize,
+    now: f64,
 ) -> Vec<String> {
     let wrap = |s: &str| text::wrap(s, cols.max(1), 1000);
-    let mut out = wrap(&format!("{BRIDGE_TITLE} · {}", subtitle(bridge)));
-    let mut body: Vec<String> = Vec::new();
-    if !bridge.enabled {
-        body.extend(wrap("Turn on the bridge"));
-        body.extend(wrap(
-            "Share sanitized edits, blockers, and questions across sessions in this repo.",
-        ));
-        body.extend(wrap("Press w to turn on · g or esc to go back."));
-    } else if bridge.rows.is_empty() {
-        body.extend(wrap("No bridge updates yet in this repo."));
-    } else {
-        for (idx, row) in bridge.rows.iter().enumerate() {
-            let prefix = if row.threaded_reply {
-                "  ↳ ".to_string()
-            } else if idx < 9 {
-                format!("{}. ", idx + 1)
-            } else {
-                String::new()
-            };
-            body.extend(wrap(&format!("{prefix}{}", row.headline)));
-            body.extend(wrap(&format!("   {}", row.caption)));
-        }
+    let mut out = wrap(&format!("Bridge · {}", header(b)));
+    for node in bridge_card::node_lines(b, now)
+        .into_iter()
+        .chain(window_lines(b, now))
+    {
+        out.extend(wrap(&node));
     }
-    let room = rows.saturating_sub(1 + out.len()).max(1);
-    if body.len() <= room {
-        out.extend(body);
-    } else {
-        let shown = (room - 1).max(1);
-        let from = scroll.min(body.len() - shown);
-        out.extend(body.iter().skip(from).take(shown).cloned());
+    if !b.enabled {
+        out.extend(wrap("Turn on the bridge · w"));
+        return out;
+    }
+    if b.turns.is_empty() {
+        out.extend(wrap("No turns yet in this repository."));
+        return out;
+    }
+    let mut last = None;
+    let start = scroll.min(b.turns.len() - 1);
+    for (i, turn) in b.turns.iter().skip(start).enumerate().take(9) {
+        let group = section(turn);
+        if last != Some(group) {
+            out.extend(wrap(group));
+            last = Some(group);
+        }
+        out.extend(wrap(&heading(turn, i + 1)));
         out.extend(wrap(&format!(
-            "Showing {}-{} of {} · j/k scroll",
-            from + 1,
-            from + shown,
-            body.len()
+            "{} · {}",
+            clock(turn.started_at),
+            status(turn)
         )));
+        for step in details(turn) {
+            out.extend(wrap(&step));
+        }
+        if out.len() >= rows.saturating_sub(1) {
+            break;
+        }
     }
     out
 }

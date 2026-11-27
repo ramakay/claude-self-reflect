@@ -20,13 +20,10 @@ Text parity is ready for review.
 ! render/instrument.rs · draw unverified
 4 of 6 checks passing · 2 waiting · On track
 Combo soak · ends 4:40 PM · 6h 0m left
-API credit $29.23 left by ledger
-about 2 days at this week's pace ($13.5/day)
-
-CTX 192k/1M · +6k/turn · ♻ >15 prompts · 1 by CSR
-7D 52%» · out ~Wed 06:40 · CSR 1.2 pts · 5H 2% · → ~7% at reset · ◷ 59m
-Codex 7D 41%
-5¢ this week
+Bridge · 3 agents · 0 for you
+Codex ×2 · idle · 59% left this week
+Claude · context 19% · idle · 48% left this week
+Bridge is off · w turns it on
 
 
 
@@ -64,4 +61,7 @@ Codex 7D 41%
 
 
 
- d queue  l changes  t monologue  i figure  o details  b theme  q close
+
+
+
+ d queue  l changes  t monologue  v usage  g bridge (0)  b theme  q close

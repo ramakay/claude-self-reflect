@@ -32,7 +32,17 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 /// `limits` (the account's Claude windows) with the newest agy reading under `"agy"`, when there
 /// is one fresh enough to draw. Asks agy again, off the frame, when the reading is due and `ask`
 /// (a pane that keeps nothing, an export, only reads).
-pub fn with(mut limits: Value, paths: &Paths, now: f64, ask: bool) -> Value {
+pub fn with(limits: Value, paths: &Paths, now: f64, ask: bool) -> Value {
+    with_meter(limits, paths, now, ask, false)
+}
+
+pub(super) fn with_meter(
+    mut limits: Value,
+    paths: &Paths,
+    now: f64,
+    ask: bool,
+    retain_old: bool,
+) -> Value {
     if std::env::var_os("CSR_NO_AGY").is_some_and(|v| !v.is_empty() && v != "0") {
         return limits;
     }
@@ -42,11 +52,17 @@ pub fn with(mut limits: Value, paths: &Paths, now: f64, ask: bool) -> Value {
     if ask && at.is_none_or(|at| now - at >= REFRESH || now < at) {
         ask_later(paths, now);
     }
-    if at.is_some_and(|at| now - at < SHOWN_FOR && now >= at - 60.) && kept["groups"].is_array() {
+    if at.is_some_and(|at| now >= at - 60. && (retain_old || now - at < SHOWN_FOR))
+        && kept["groups"].is_array()
+    {
         if !limits.is_object() {
             limits = json!({});
         }
-        limits["agy"] = kept;
+        if at.is_some_and(|at| now - at < SHOWN_FOR) {
+            limits["agy"] = kept;
+        } else {
+            limits["agy_bridge"] = kept;
+        }
     }
     limits
 }

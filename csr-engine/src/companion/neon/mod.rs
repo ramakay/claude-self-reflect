@@ -149,36 +149,3 @@ pub(crate) fn record(paths: &Paths, row: &Value) -> std::io::Result<()> {
     }
     Ok(())
 }
-
-pub(super) fn notice(
-    paths: &Paths,
-    sid: &str,
-    now: f64,
-    existing: Option<String>,
-) -> Option<String> {
-    match (line(paths, sid, now), existing) {
-        (Some(reader), Some(notice)) => Some(format!("{reader}\n{notice}")),
-        (reader, notice) => reader.or(notice),
-    }
-}
-
-fn line(paths: &Paths, sid: &str, now: f64) -> Option<String> {
-    if !selected(paths) {
-        return None;
-    }
-    let row = last(paths, sid);
-    let outcome = row["outcome"].as_str()?;
-    if let Some(why) = outcome
-        .strip_prefix("neon-denied:")
-        .or_else(|| outcome.strip_prefix("neon-error:"))
-    {
-        return Some(format!("Neon paused: {why}"));
-    }
-    let age = ((now - row["at"].as_f64()?).max(0.) / 60.) as u64;
-    let (at, group) = meter(paths);
-    let wk = weekly_left(&group)
-        .filter(|_| at.is_some_and(|at| (0.0..=600.0).contains(&(now - at))))
-        .map(|n| format!(" · {:.0}% wk left", n * 100.))
-        .unwrap_or_default();
-    Some(format!("Read by Neon · {age}m ago{wk}"))
-}

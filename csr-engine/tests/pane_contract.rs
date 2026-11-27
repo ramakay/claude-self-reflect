@@ -1,6 +1,8 @@
 //! The pane contract: every scenario fixture, at every pane size and in both themes, through the
 //! real `Pane::frame`, held to the rules in `src/companion/render/PANE_RULES.md`. A failure names
 //! the rule, the fixture, the size, the need and the limit, and asks for a redo.
+#[path = "support/bridge_card_cases.rs"]
+mod bridge_card_cases;
 #[path = "support/pane_home.rs"]
 mod pane_home;
 use csr_engine::companion::{
@@ -320,6 +322,16 @@ fn seed_bridge_in_home(paths: &Paths, repo_dir: &std::path::Path) {
     store::explicit_join(&store, &room, &codex, None, NOW - 110.).unwrap();
     store::explicit_join(&store, &room, &agy, None, NOW - 100.).unwrap();
 
+    for (origin, prompt) in [
+        (&codex, "Update shared.rs"),
+        (&claude, "Choose transaction mode"),
+        (&agy, "Answer the transaction question"),
+    ] {
+        store
+            .begin_turn(&room, origin, "work", Some(prompt), NOW - 95.)
+            .unwrap();
+    }
+
     // 1. Codex file_changed with diff body.
     store
         .publish(
@@ -371,7 +383,7 @@ fn seed_bridge_in_home(paths: &Paths, repo_dir: &std::path::Path) {
         .publish(
             PublishRequest {
                 room: room.clone(),
-                origin: agy,
+                origin: agy.clone(),
                 kind: ItemKind::Answer,
                 summary: "Yes, IMMEDIATE avoids SQLITE_BUSY upgrades.".into(),
                 data: json!({}),
@@ -388,6 +400,15 @@ fn seed_bridge_in_home(paths: &Paths, repo_dir: &std::path::Path) {
         )
         .unwrap();
 
+    store
+        .finish_turn(
+            &room,
+            &agy,
+            "work",
+            Some("IMMEDIATE avoids lock upgrades. The transaction is safe to replay."),
+            NOW - 40.,
+        )
+        .unwrap();
     // 3. Blocker from Codex.
     store
         .publish(
@@ -487,12 +508,12 @@ const FIXTURES: [Fixture; 37] = [
     Fixture {
         name: "no-breakdown",
         home: no_breakdown,
-        keys: &[],
+        keys: &["v"],
     },
     Fixture {
         name: "window-300k",
         home: window_300k,
-        keys: &[],
+        keys: &["v"],
     },
     Fixture {
         name: "native-warn",
@@ -557,7 +578,7 @@ const FIXTURES: [Fixture; 37] = [
     Fixture {
         name: "window-20k",
         home: window_20k,
-        keys: &[],
+        keys: &["v"],
     },
     Fixture {
         name: "section-then-e",
@@ -577,17 +598,17 @@ const FIXTURES: [Fixture; 37] = [
     Fixture {
         name: "fresh",
         home: fresh,
-        keys: &[],
+        keys: &["v"],
     },
     Fixture {
         name: "fresh-replied",
         home: fresh_replied,
-        keys: &[],
+        keys: &["v"],
     },
     Fixture {
         name: "fresh-prompted",
         home: fresh_prompted,
-        keys: &[],
+        keys: &["v"],
     },
     Fixture {
         name: "bridge-off",
@@ -1253,11 +1274,11 @@ fn a_new_sessions_context_card_tells_its_start_from_real_data_only() {
         for theme in THEMES {
             let what = format!("{}x{} {theme:?}", size.0, size.1);
             // A pane too narrow for the dashboard draws the older layouts for every session.
-            let live = shot(owner_home, &[], *size, theme);
+            let live = shot(owner_home, &["v"], *size, theme);
             if live.metrics.as_ref().is_none_or(|m| m.dash.is_none()) {
                 continue;
             }
-            let s = shot(fresh, &[], *size, theme);
+            let s = shot(fresh, &["v"], *size, theme);
             let d = s
                 .metrics
                 .as_ref()
@@ -1289,7 +1310,7 @@ fn a_new_sessions_context_card_tells_its_start_from_real_data_only() {
                 "fresh {what}: {:?}",
                 d.handed
             );
-            let s = shot(fresh_replied, &[], *size, theme);
+            let s = shot(fresh_replied, &["v"], *size, theme);
             let d = s
                 .metrics
                 .as_ref()
@@ -1304,7 +1325,7 @@ fn a_new_sessions_context_card_tells_its_start_from_real_data_only() {
                 d.card_bottom,
                 d.rows_bottom
             );
-            let s = shot(fresh_prompted, &[], *size, theme);
+            let s = shot(fresh_prompted, &["v"], *size, theme);
             let p = s
                 .metrics
                 .as_ref()
@@ -1317,7 +1338,7 @@ fn a_new_sessions_context_card_tells_its_start_from_real_data_only() {
                 p.card_bottom,
                 p.rows_bottom
             );
-            let s = shot(fresh_replied, &[], *size, theme);
+            let s = shot(fresh_replied, &["v"], *size, theme);
             let d = s.metrics.as_ref().and_then(|m| m.dash.as_ref()).unwrap();
             let row = d.start_row.as_deref().unwrap_or("");
             // The first reply's total is the start's one reading; every part was seen, so none is
@@ -1357,7 +1378,7 @@ fn the_context_bar_spans_the_auto_compact_window_from_settings() {
     .enumerate()
     {
         for size in SIZES {
-            let s = shot(home, &[], size, Theme::Dark);
+            let s = shot(home, &["v"], size, Theme::Dark);
             let Some(d) = s.metrics.as_ref().and_then(|m| m.dash.as_ref()) else {
                 continue;
             };
@@ -1836,7 +1857,7 @@ fn a_long_trial_label_keeps_clear_of_the_card_title_and_keeps_its_sha() {
 }
 
 #[test]
-fn bridge_pane_renders_three_plus_rows_threaded_ask_answer_and_body_popup_at_35x30() {
+fn bridge_page_keeps_edits_asks_replies_and_their_details_in_turns_at_35x30() {
     let git_dir = tempfile::tempdir().unwrap();
     let mut git = std::process::Command::new("git");
     for (k, _) in std::env::vars_os() {
@@ -1894,15 +1915,15 @@ fn bridge_pane_renders_three_plus_rows_threaded_ask_answer_and_body_popup_at_35x
         pane.pixels = true;
         pane.enable_cards();
 
-        // Main view: T1 agents bar carries bridge peers + unread count; T1 notice carries handoff offer.
+        // The home card counts addressed items; the notice still carries the handoff offer.
         let main_out = pane.frame(size.0, size.1, NOW);
         let main_m = pane.instrument_metrics.as_ref().expect("main metrics");
         assert!(
             main_m
                 .text_runs
                 .iter()
-                .any(|r| r.4.contains("Bridge:") && r.4.contains("unread")),
-            "{theme:?}: main T1 agents bar must show Bridge peers + unread: {:?}",
+                .any(|r| r.4.contains("agents ·") && r.4.contains("for you")),
+            "{theme:?}: home Bridge card must show agents and addressed unread: {:?}",
             main_m.text_runs
         );
         assert!(
@@ -1915,11 +1936,11 @@ fn bridge_pane_renders_three_plus_rows_threaded_ask_answer_and_body_popup_at_35x
         );
         let foot = main_out.last().unwrap();
         assert!(
-            foot.contains("g bridge") || foot.contains("g brg"),
+            foot.contains("g bridge"),
             "{theme:?}: footer must include g bridge hint: {foot:?}"
         );
 
-        // Press `g` -> open T0 Bridge section showing >= 3 rows (including threaded ask/answer + captions).
+        // The same conversation appears as turns, with delivery and full detail.
         pane.key("g");
         pane.frame(size.0, size.1, NOW);
         let m = pane.instrument_metrics.as_ref().expect("bridge metrics");
@@ -1933,29 +1954,30 @@ fn bridge_pane_renders_three_plus_rows_threaded_ask_answer_and_body_popup_at_35x
             "{theme:?}: expected >= 3 bridge rows at 35x30, got {}",
             bridge_card.body_rows
         );
-        assert!(
-            m.text_runs
-                .iter()
-                .any(|r| r.4.contains("edited src/shared.rs")),
-            "{theme:?}: expected plain-verb edit row"
-        );
-        assert!(
-            m.text_runs.iter().any(|r| r.4.starts_with("↳ ")),
-            "{theme:?}: expected threaded reply indented with ↳"
-        );
-        assert!(
-            m.text_runs
-                .iter()
-                .any(|r| r.4.contains("waits for") || r.4.contains("asked")),
-            "{theme:?}: expected delivery caption under rows"
-        );
+        let shown: Vec<_> = m.text_runs.iter().map(|r| r.4.as_str()).collect();
+        for word in [
+            "Edited shared.rs",
+            "asked",
+            "answered",
+            "not read yet",
+            "IMMEDIATE avoids lock upgrades.",
+            "Earlier",
+        ] {
+            assert!(shown.iter().any(|s| s.contains(word)), "{word}: {shown:?}");
+        }
+        let key = shown
+            .iter()
+            .find(|s| s.contains("Update shared.rs"))
+            .and_then(|s| s.split('.').next())
+            .unwrap()
+            .to_string();
         assert!(
             overlaps(&m.text_runs, "bridge-35x30").is_empty(),
             "{theme:?}: unexpected overlaps"
         );
 
-        // Open item with diff body (4th row = index 3: blocker=0, ask=1, answer=2, edit=3) -> ObsCard::Bridge popup pulls diff on demand!
-        pane.key("4");
+        // The owning turn opens its diff on demand.
+        pane.key(&key);
         pane.frame(size.0, size.1, NOW);
         let pm = pane.instrument_metrics.as_ref().expect("popup metrics");
         assert!(

@@ -145,6 +145,16 @@ fn the_contract_cards_say_what_the_herdr_text_pane_says() {
         .map(|r| (r.label.as_str(), r.text.as_str()))
         .collect();
     assert_eq!(texts, [("Weekly", "7%"), ("Codex 7D", "22%")]);
+    let all = text_rows(
+        &c,
+        400,
+        80,
+        Open {
+            usage: true,
+            ..Open::default()
+        },
+    )
+    .join("\n");
     assert!(all.contains("7D 7%"), "{all}");
     assert!(all.contains("Codex 7D 22%"), "{all}");
 }

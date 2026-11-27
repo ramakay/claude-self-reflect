@@ -103,8 +103,8 @@ struct Scenario {
     sid: &'static str,
     steps: &'static [Step],
 }
-const SCENARIOS: [Scenario; 16] = [
-    // The base view: Context card, dreamer rows, the two observation lists.
+const SCENARIOS: [Scenario; 18] = [
+    // Home: Bridge, dreamer rows, the two observation lists.
     Scenario {
         name: "base-looks",
         home: full_looks,
@@ -134,6 +134,18 @@ const SCENARIOS: [Scenario; 16] = [
         home: rich_now,
         sid: "sess-now",
         steps: &[],
+    },
+    Scenario {
+        name: "usage-running",
+        home: || state_home("02-running"),
+        sid: "sess-now",
+        steps: &[Step::Key("v")],
+    },
+    Scenario {
+        name: "usage-fresh",
+        home: || state_home("15-fresh-start"),
+        sid: "sess-now",
+        steps: &[Step::Key("v")],
     },
     // The observation popups: the one with the most items, and one with a single item.
     Scenario {
@@ -203,13 +215,13 @@ const SCENARIOS: [Scenario; 16] = [
         name: "handed-told",
         home: handed_home,
         sid: "sess-now",
-        steps: &[Step::Click("observe:4:")],
+        steps: &[Step::Key("v"), Step::Click("observe:4:")],
     },
     Scenario {
         name: "handed-open",
         home: handed_home,
         sid: "sess-now",
-        steps: &[Step::OpenHanded],
+        steps: &[Step::Key("v"), Step::OpenHanded],
     },
 ];
 
@@ -386,13 +398,16 @@ fn the_popups_keep_every_key_and_row_inside_the_frame_at_every_size() {
     );
 }
 
-/// The base view's rows at the live pane and the short one: every run stays inside its card's
+/// Home and Usage rows at the live pane and the short one: every run stays inside its card's
 /// column and above the frame's bottom, and the dreamer, list and Context rows are the new size.
 #[test]
 fn the_rows_of_the_base_view_are_a_third_bigger_and_stay_inside_the_frame() {
     use csr_engine::companion::render::theme::{ROW_BODY_SIZE, ROW_CAPTION_SIZE, ROW_TITLE_SIZE};
     let mut named = std::collections::BTreeSet::new();
-    for s in SCENARIOS.iter().filter(|s| s.name.starts_with("base-")) {
+    for s in SCENARIOS
+        .iter()
+        .filter(|s| s.name.starts_with("base-") || s.name.starts_with("usage-"))
+    {
         for size in [(35, 30), (35, 24), (50, 40)] {
             let (_, m) = frame(s, size).unwrap_or_else(|| panic!("{} {size:?}: no frame", s.name));
             let what = format!("{} {}x{}", s.name, size.0, size.1);
@@ -526,6 +541,8 @@ fn the_handed_popup_keeps_every_pill_and_row_inside_the_frame_and_scrolls() {
     pane.pixels = true;
     pane.enable_cards();
     pane.frame(30, 30, NOW);
+    assert!(pane.key("v"));
+    pane.frame(30, 30, NOW);
     assert!(pane.open_handed());
     let lines = pane.frame(30, 30, NOW);
     set_cell_override(None);
@@ -560,17 +577,23 @@ fn j_and_k_scroll_the_handed_popup_and_the_last_page_has_no_more_hint() {
     pane.theme = Theme::Dark;
     pane.pixels = true;
     pane.enable_cards();
+    assert!(pane.key("v"));
     pane.frame(35, 30, NOW);
     let row = pane
         .acts
         .iter()
         .find(|(_, a)| a["key"] == "observe:4:0")
         .map(|(r, _)| *r)
-        .expect("the CSR handed over row is on the base view");
+        .expect("the CSR handed over row is on Usage");
     // the tap target of the row is the popup's own act
     assert_eq!(pane.click_target(row, 4)["act"], json!("observe:4:0"));
     pane.click(row, 4, NOW);
     pane.frame(35, 30, NOW);
+    assert!(pane.key("c"));
+    let copy = pane
+        .take_copy()
+        .expect("the handed-over text can be copied");
+    assert!(copy.starts_with("## Pick up a quiet thread: "), "{copy}");
     let words = |p: &Pane| -> Vec<String> {
         p.instrument_metrics
             .as_ref()
@@ -621,13 +644,14 @@ fn a_scroll_of_the_handed_popup_redraws_an_idle_pane() {
     pane.theme = Theme::Dark;
     pane.pixels = true;
     pane.enable_cards();
+    assert!(pane.key("v"));
     pane.frame(35, 30, NOW);
     let row = pane
         .acts
         .iter()
         .find(|(_, a)| a["key"] == "observe:4:0")
         .map(|(r, _)| *r)
-        .expect("the CSR handed over row is on the base view");
+        .expect("the CSR handed over row is on Usage");
     pane.click(row, 4, NOW);
     pane.frame(35, 30, NOW);
     let before = pane.ui_mark();
@@ -645,6 +669,7 @@ fn j_and_k_reach_every_row_of_the_text_popup() {
     let (_home, paths) = handed_home();
     let mut pane = Pane::new(paths, &args("main", "sess-now", 30, 12));
     assert!(!pane.pixels);
+    assert!(pane.key("v"));
     pane.frame(30, 12, NOW);
     assert!(pane.open_handed(), "the popup opens");
     let text = |p: &mut Pane| p.frame(30, 12, NOW).join("\n");
@@ -674,6 +699,7 @@ fn the_resume_pill_answers_as_the_key_does() {
     pane.theme = Theme::Dark;
     pane.pixels = true;
     pane.enable_cards();
+    assert!(pane.key("v"));
     pane.frame(35, 30, NOW);
     let row = pane
         .acts

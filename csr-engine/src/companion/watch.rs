@@ -705,6 +705,7 @@ pub fn watch(paths: Paths, args: &PaneArgs) -> anyhow::Result<()> {
     let mut absence = dormant::Absence::default();
     // Every rest, wake and stay-awake decision, for finding out why a pane is not asleep.
     let mut journal = sleep_log::Journal::new(&paths.keep, sid);
+    let traffic = sleep_log::FrameJournal::new(&paths.keep, sid);
     sleep_log::prune(&paths.keep);
     let mut transcript_looked = Instant::now();
     let mut tail = dormant::Tail::default();
@@ -986,9 +987,12 @@ pub fn watch(paths: Paths, args: &PaneArgs) -> anyhow::Result<()> {
             pressed |= pane.map_wait(now).1;
             // A compaction ended: draw it now.
             pressed |= pane.compaction_gone();
+            let tick = !pressed && pane.arrival_wait(last.elapsed()) == Some(Duration::ZERO);
             if (boundary.failures > 0 && (boundary.ready(now) || pressed))
                 || (boundary.failures == 0
-                    && (pressed || (last.elapsed() >= Duration::from_secs(1) && pane.due(now))))
+                    && (pressed
+                        || tick
+                        || (last.elapsed() >= Duration::from_secs(1) && pane.due(now))))
             {
                 let (cols, rows) = terminal::size().unwrap_or((60, 30));
                 // A draw a wake earned is told from the clock's and the gate's own, so a test of
@@ -1001,31 +1005,41 @@ pub fn watch(paths: Paths, args: &PaneArgs) -> anyhow::Result<()> {
                     "due"
                 };
                 let frame = boundary.run(&paths, now, || {
+                    if tick
+                        && drawn
+                            .as_ref()
+                            .is_some_and(|d| d.cols == cols as usize && d.rows == rows as usize)
+                    {
+                        if let Some(frame) = pane.arrival_frame() {
+                            return frame;
+                        }
+                    }
                     pane.frame(cols as usize, rows as usize, now)
                 });
                 // This draw is a full repaint already, and it clears `pressed`.
                 recover_terminal(&epoch, &mut restored, &mut drawn, || terminal.resume())?;
+                let mut output = Vec::new();
                 if let Some(written) = frame {
                     if drawn.is_none() {
-                        print!("\x1b]0;CSR\x07\x1b[?25l\x1b]11;rgb:fb/fb/f9\x1b\\");
+                        write!(output, "\x1b]0;CSR\x07\x1b[?25l\x1b]11;rgb:fb/fb/f9\x1b\\")?;
                     }
                     // Only on a full repaint: any byte, even an unchanged mode, makes herdr place every picture again.
                     if terminal.raw && drawn.is_none() {
                         terminal::enable_raw_mode()?;
-                        execute!(io::stdout(), EnableMouseCapture)?;
+                        crossterm::queue!(output, EnableMouseCapture)?;
                     }
                     if cut.0 != pane.placed {
                         cut = (pane.placed.clone(), kitty::bands(&pane.placed));
                     }
-                    print!(
-                        "{}",
+                    output.extend_from_slice(
                         kitty::repaint_pictures(
                             drawn.as_ref(),
                             cols as usize,
                             rows as usize,
                             &written,
-                            &cut.1
+                            &cut.1,
                         )
+                        .as_bytes(),
                     );
                     let ids = kitty::picture_ids(
                         drawn.as_ref(),
@@ -1043,7 +1057,7 @@ pub fn watch(paths: Paths, args: &PaneArgs) -> anyhow::Result<()> {
                     });
                 } else {
                     drawn = None;
-                    print!("{}", boundary.card(cols as usize, now));
+                    output.extend_from_slice(boundary.card(cols as usize, now).as_bytes());
                 }
                 if let Some(error) = &reload_error {
                     let card = Boundary {
@@ -1051,10 +1065,21 @@ pub fn watch(paths: Paths, args: &PaneArgs) -> anyhow::Result<()> {
                         due: now,
                         failures: 0,
                     };
-                    print!("{}", card.card(cols as usize, now));
+                    output.extend_from_slice(card.card(cols as usize, now).as_bytes());
                     drawn = None;
                 }
-                io::stdout().flush()?;
+                let mut stdout = io::stdout().lock();
+                stdout.write_all(&output)?;
+                stdout.flush()?;
+                drop(stdout);
+                traffic.record(
+                    if tick || pane.arrival_wait(Duration::ZERO).is_some() {
+                        "bridge_flash"
+                    } else {
+                        why
+                    },
+                    output.len(),
+                );
                 if let Some(log) = &frame_log {
                     if let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(log)
                     {
@@ -1073,6 +1098,9 @@ pub fn watch(paths: Paths, args: &PaneArgs) -> anyhow::Result<()> {
                 at.saturating_duration_since(Instant::now())
                     .clamp(Duration::from_millis(5), Duration::from_millis(200))
             });
+            let wait = pane
+                .arrival_wait(last.elapsed())
+                .map_or(wait, |next| wait.min(next));
             // A scroll that woke a resting pane comes first, once the first frame is on screen.
             let replaying = drawn.is_some() && !replay.is_empty();
             let input = if replaying {

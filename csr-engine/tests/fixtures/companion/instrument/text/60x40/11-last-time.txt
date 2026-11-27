@@ -33,8 +33,8 @@ Earlier here
 → 1d ago · Verify companion history case 23
 1d ago · Verify companion history case 24
 ✓ 1d ago · Verify companion history case 25
-→ 1d ago · Verify companion history case 26
-7D 52%» · out ~Wed 06:40 · CSR 0 pts · 5H 3%
-→ ~10% at reset · Codex 7D 41%
-$0 this week
- i figure  b theme  q close
+Bridge · 3 agents · 0 for you
+Codex ×2 · idle · 59% left this week
+Claude · idle · 48% left this week
+Bridge is off · w turns it on
+ v usage  g bridge (0)  b theme  q close

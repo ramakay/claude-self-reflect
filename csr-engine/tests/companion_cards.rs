@@ -197,7 +197,7 @@ fn a_session_with_less_to_say_drops_missing_facts_without_empty_cards() {
 }
 
 #[test]
-fn the_main_frame_replaces_the_old_pill_with_one_live_figure() {
+fn usage_opens_the_live_figure_from_the_home_frame() {
     utc();
     let (_home, paths) = rich_home();
     let mut cards = pane(&paths, "main", "sess-now", true);
@@ -208,6 +208,8 @@ fn the_main_frame_replaces_the_old_pill_with_one_live_figure() {
     assert_eq!(cards.placed.len(), 1);
     assert_eq!(cards.placed[0].row, 0);
     assert!(cards.pill.is_none());
+    cards.key("v");
+    cards.frame(46, 67, NOW);
     let row = *cards
         .acts
         .iter()

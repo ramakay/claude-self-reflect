@@ -87,6 +87,7 @@ pub struct Session {
     dirty: bool,
     looked: f64,
     main_id: Option<String>,
+    active_tools: active_tools::ActiveTools,
     measuring: Option<usize>,
     pub data: Value,
     pub file_order: Vec<String>,
@@ -147,6 +148,7 @@ impl Session {
             dirty: true,
             looked: 0.,
             main_id: None,
+            active_tools: active_tools::ActiveTools::default(),
             measuring: None,
             replies: BTreeMap::new(),
             tally: super::breakdown::Tally::default(),
@@ -176,6 +178,7 @@ impl Session {
                 "summaries": [],
                 "started": 0.,
                 "turn_end": 0.,
+                "active_tool": null,
                 "messages": 0,
                 "model": null,
                 "breakdown": null,
@@ -262,6 +265,9 @@ impl Session {
             self.data["messages"] = json!(self.data["messages"].as_u64().unwrap_or(0) + 1);
         }
         let side = e["isSidechain"] == true;
+        if !side && self.active_tools.observe(&e, kind, when) {
+            self.data["active_tool"] = self.active_tools.latest();
+        }
         if kind == "ai-title" && e["aiTitle"].is_string() {
             self.data["title"] = e["aiTitle"].clone();
         }
@@ -634,6 +640,9 @@ impl Session {
         s
     }
 }
+
+#[path = "session/active_tools.rs"]
+mod active_tools;
 pub fn message_text(message: &Value) -> String {
     if let Some(s) = message["content"].as_str() {
         return s.to_owned();

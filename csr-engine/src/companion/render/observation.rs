@@ -714,7 +714,7 @@ fn items(f: &Fonts, text: &str, st: St, w: f32, max: usize) -> Vec<String> {
 pub fn cta_keys(d: Option<&Detail>) -> Vec<(&'static str, &'static str)> {
     match d.map(|d| d.card) {
         Some(ObsCard::Handed) => vec![("r", "Resume"), ("c", "copy"), ("esc", "close")],
-        Some(ObsCard::Bridge) => vec![("c", "copy"), ("esc", "close")],
+        Some(ObsCard::Bridge) => vec![("c", "copy"), ("g", "back"), ("esc", "close")],
         Some(ObsCard::Lost) => vec![
             ("c", "copy draft"),
             ("s", "enter"),

@@ -35,6 +35,8 @@ pub struct BridgeNode {
     pub name: String,
     pub state: String,
     pub gauge: Option<BridgeGauge>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compacting_seconds: Option<u64>,
     pub sessions: Vec<String>,
     #[serde(default)]
     pub working_since: Option<f64>,
@@ -53,6 +55,7 @@ impl BridgeNode {
             name,
             state: state.into(),
             gauge: None,
+            compacting_seconds: None,
             sessions,
             working_since: None,
             event_id: None,
@@ -80,12 +83,13 @@ impl BridgeGauge {
     }
 
     pub fn label(self) -> String {
-        let mut label = format!("{:.0}%", self.percent);
+        let left = (100. - self.percent).clamp(0., 100.);
         if self.age_seconds > 600. {
             let minutes = (self.age_seconds / 60.).floor();
-            label.push_str(&format!(" · {minutes:.0}m old"));
+            format!("{left:.0}% left · {minutes:.0}m old")
+        } else {
+            format!("{left:.0}% left this week")
         }
-        label
     }
 }
 
@@ -287,6 +291,8 @@ impl BridgeSnapshot {
                         node.sessions.push(viewer_sid.to_owned());
                     }
                     node.state = claude_state(&figure["ctx"]);
+                    node.compacting_seconds =
+                        figure["compacting"]["elapsed"].as_f64().map(|s| s as u64);
                     claude
                 }
                 BridgeLane::Codex => codex,
@@ -370,8 +376,8 @@ mod tests {
     fn bridge_gauge_labels_old_readings_and_greys_after_an_hour() {
         let now = 10_000.;
         let read = |at| BridgeGauge::from_reading(Some(39.), &json!(at), now).unwrap();
-        assert_eq!(read(now - 600.).label(), "39%");
-        assert_eq!(read(now - 840.).label(), "39% · 14m old");
+        assert_eq!(read(now - 600.).label(), "61% left this week");
+        assert_eq!(read(now - 840.).label(), "61% left · 14m old");
         assert!(!read(now - 3_600.).stale());
         assert!(read(now - 3_660.).stale());
         assert!(BridgeGauge::from_reading(None, &json!(now), now).is_none());
@@ -446,12 +452,12 @@ mod tests {
         assert_eq!(claude_state(&figure["ctx"]), "context 18%");
         assert_eq!(
             claude_week(&data, &figure, now).unwrap().label(),
-            "33% · 61m old"
+            "67% left · 61m old"
         );
         data["claude_fields"]["rate_limits"] = json!({"seven_day": {"used_percentage": 33.}});
         assert_eq!(
             claude_week(&data, &figure, now).unwrap().label(),
-            "33% · 14m old"
+            "67% left · 14m old"
         );
     }
 
@@ -463,7 +469,7 @@ mod tests {
             "name": "Gemini Models", "buckets": [{"window": "weekly", "left": 0.61}]
         }]}});
         let gauge = gemini_week(&limits, now).unwrap();
-        assert_eq!(gauge.label(), "39% · 61m old");
+        assert_eq!(gauge.label(), "61% left · 61m old");
         assert!(gauge.stale());
         assert_eq!(
             neon_state(

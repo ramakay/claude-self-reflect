@@ -51,7 +51,15 @@ const ENDPOINT: &str = "https://api.anthropic.com/api/oauth/usage?skip_spend=1";
 /// weekly rows under `"scoped"`, when they are fresh enough to draw. `ask` is false for a pane
 /// that keeps nothing (a `--png`, `--json` or `--frame` export): it reads, never fetches.
 pub fn with(limits: Value, paths: &Paths, now: f64, ask: bool) -> Value {
-    let mut limits = super::agy::with(limits, paths, now, ask);
+    with_model_limits(super::agy::with(limits, paths, now, ask), paths, now, ask)
+}
+
+pub(super) fn with_bridge(limits: Value, paths: &Paths, now: f64, ask: bool) -> Value {
+    let limits = super::agy::with_meter(limits, paths, now, ask, true);
+    with_model_limits(limits, paths, now, ask)
+}
+
+fn with_model_limits(mut limits: Value, paths: &Paths, now: f64, ask: bool) -> Value {
     if !on(&paths.keep) {
         return limits;
     }

@@ -629,7 +629,7 @@ fn every_drawn_circle_has_its_own_tap_and_its_swatch_sits_in_its_caption() {
     for theme in [Theme::Dark, Theme::Light] {
         let t = theme.tokens();
         let (width, avail) = (1210_u32, 1800_u32);
-        let (pm, m) = draw(&c, width, avail, theme, Open::default(), false).expect("draws");
+        let (pm, m) = draw(&c, width, avail, theme, usage(false), false).expect("draws");
         let codes: Vec<_> = m.quota_gauges.iter().map(|g| g.code.as_str()).collect();
         assert_eq!(codes, vec!["5H", "7D", "cache", "Codex 7D"], "{theme:?}");
         let taps: Vec<_> = m.quota_gauges.iter().map(|g| g.tap.expect("tap")).collect();
@@ -699,7 +699,7 @@ fn a_forecast_is_a_line_under_the_circles_and_no_forecast_is_no_line() {
         let t = theme.tokens();
         let (width, avail) = (1210_u32, 2000_u32);
         let band_of = |c: &Composition| {
-            let (pm, m) = draw(c, width, avail, theme, Open::default(), false).expect("draws");
+            let (pm, m) = draw(c, width, avail, theme, usage(false), false).expect("draws");
             let scale = (width as f32 / W).min(avail as f32 / m.height);
             let left = (width as f32 - (W * scale).round().min(width as f32)) / 2.;
             (pm, m, scale, left as u32, (W * scale) as u32)
@@ -756,23 +756,21 @@ fn a_forecast_is_a_line_under_the_circles_and_no_forecast_is_no_line() {
 #[test]
 fn the_forecast_line_stays_under_the_circles_when_the_figure_is_short() {
     let c = forecast_composition("→ ~74% at reset", false);
-    for open in [
-        Open::default(),
-        Open {
-            figure: true,
-            ..Open::default()
-        },
-    ] {
+    for open in [usage(false), usage(true)] {
         let frames = figure_sweep(&c, open);
         assert!(frames.len() > 30, "{} frames drawn", frames.len());
-        for (top, h, m) in &frames {
+        for frame in &frames {
+            let SweptFigure {
+                top,
+                height: h,
+                ring,
+                canvas: m,
+                ..
+            } = frame;
             // A full ring on a card with no spare room keeps the ring: the line takes only
             // room that is spare there (see `figure`). Every other card shows it.
             let spare = h - collapsed_context_layout(&c.figure, *h).2;
-            if m.ring_bounds.is_some()
-                && m.fresh_plots.is_empty()
-                && spare < notes_h(&c.figure) + S2
-            {
+            if *ring && m.fresh_plots.is_empty() && spare < notes_h(&c.figure) + S2 {
                 continue;
             }
             assert_eq!(
@@ -797,13 +795,7 @@ fn the_dashboard_reads_top_to_bottom_in_words_at_every_size_and_theme() {
     let c = dash_composition("ok");
     for theme in [Theme::Dark, Theme::Light] {
         for (w, h) in DASH_SIZES {
-            for open in [
-                Open::default(),
-                Open {
-                    figure: true,
-                    ..Open::default()
-                },
-            ] {
+            for open in [usage(false), usage(true)] {
                 let at = format!("{theme:?} {w}x{h} figure={}", open.figure);
                 let (_, m) = draw(&c, w, h, theme, open, false).expect("draws");
                 let d = m
@@ -870,10 +862,7 @@ fn the_dashboard_reads_top_to_bottom_in_words_at_every_size_and_theme() {
         }
     }
     // A 44-column pane tall enough for it, expanded: the chart is under the rows.
-    let open = Open {
-        figure: true,
-        ..Open::default()
-    };
+    let open = usage(true);
     let (_, m) = draw(
         &c,
         DASH_SIZES[1].0,
@@ -892,13 +881,7 @@ fn every_bar_segment_has_a_labelled_swatch_row_and_est_is_said_once() {
     let c = dash_composition("ok");
     for theme in [Theme::Dark, Theme::Light] {
         for (w, h) in DASH_SIZES {
-            for open in [
-                Open::default(),
-                Open {
-                    figure: true,
-                    ..Open::default()
-                },
-            ] {
+            for open in [usage(false), usage(true)] {
                 let at = format!("{theme:?} {w}x{h} figure={}", open.figure);
                 let (_, m) = draw(&c, w, h, theme, open, false).expect("draws");
                 let d = m.dash.expect("dashboard");
@@ -930,7 +913,7 @@ fn every_bar_segment_has_a_labelled_swatch_row_and_est_is_said_once() {
     let mut after = dash_composition("ok");
     after.figure["breakdown"]["floor_name"] = json!("Summary + setup");
     for (w, h) in DASH_SIZES {
-        let (_, m) = draw(&after, w, h, Theme::Dark, Open::default(), false).unwrap();
+        let (_, m) = draw(&after, w, h, Theme::Dark, usage(false), false).unwrap();
         let d = m.dash.unwrap();
         assert_eq!(d.segments[0].name, "Summary + setup", "{w}x{h}");
         assert_eq!(
@@ -943,11 +926,11 @@ fn every_bar_segment_has_a_labelled_swatch_row_and_est_is_said_once() {
     // draws one segment and says nothing of estimates.
     let mut quiet = dash_composition("ok");
     quiet.figure["breakdown"]["caption"] = Value::Null;
-    let (_, m) = draw(&quiet, 704, 1700, Theme::Dark, Open::default(), false).unwrap();
+    let (_, m) = draw(&quiet, 704, 1700, Theme::Dark, usage(false), false).unwrap();
     let d = m.dash.unwrap();
     assert!(d.turn.is_none() && d.est_marks == 1);
     quiet.figure["breakdown"] = Value::Null;
-    let (_, m) = draw(&quiet, 704, 1700, Theme::Dark, Open::default(), false).unwrap();
+    let (_, m) = draw(&quiet, 704, 1700, Theme::Dark, usage(false), false).unwrap();
     let d = m.dash.unwrap();
     assert_eq!(d.segments.len(), 1);
     assert_eq!(d.segments[0].name, "In use");
@@ -967,7 +950,7 @@ fn the_headline_is_in_the_colour_of_its_state() {
             let t = theme.tokens();
             let c = dash_composition(sev);
             let (w, h) = (704_u32, 1020_u32);
-            let (pm, m) = draw(&c, w, h, theme, Open::default(), false).expect("draws");
+            let (pm, m) = draw(&c, w, h, theme, usage(false), false).expect("draws");
             let scale = (w as f32 / W).min(h as f32 / m.height);
             let left = ((w as f32 - (W * scale).round().min(w as f32)) / 2.) as u32;
             let top = m.figure_region.0 + P;
@@ -1007,7 +990,7 @@ fn the_csr_row_drops_each_part_that_has_no_data() {
         let mut c = dash_composition("ok");
         c.csr_cost.share = Some(0.4);
         edit(&mut c);
-        let (_, m) = draw(&c, 960, 1700, Theme::Dark, Open::default(), false).unwrap();
+        let (_, m) = draw(&c, 960, 1700, Theme::Dark, usage(false), false).unwrap();
         m.dash.unwrap().csr_row
     };
     let all = row(&|_| {}).expect("a row");
@@ -1086,7 +1069,7 @@ fn every_admin_key_state_fits_its_credit_row_inside_the_card_at_every_size() {
             (Theme::Dark, DASH_SIZES[2]),
             (Theme::Light, DASH_SIZES[0]),
         ] {
-            let (d, m) = dash_of(&c, size, theme, Open::default());
+            let (d, m) = dash_of(&c, size, theme, usage(false));
             assert_eq!(
                 d.credit_row.as_deref(),
                 Some(row.as_str()),
@@ -1099,7 +1082,7 @@ fn every_admin_key_state_fits_its_credit_row_inside_the_card_at_every_size() {
             );
         }
         if let Some(dir) = &png {
-            let (pm, _) = draw(&c, 704, 1020, Theme::Dark, Open::default(), false).expect("draws");
+            let (pm, _) = draw(&c, 704, 1020, Theme::Dark, usage(false), false).expect("draws");
             save(&format!("{}/{name}.png", dir.to_string_lossy()), &pm);
         }
     }
@@ -1111,7 +1094,7 @@ fn the_api_credit_row_sits_under_the_limit_bars_and_says_it_is_by_ledger() {
     c.credit = Some(credit_of(188.25, 21.75, 0, 0.));
     for theme in [Theme::Dark, Theme::Light] {
         for size in DASH_SIZES {
-            let (d, m) = dash_of(&c, size, theme, Open::default());
+            let (d, m) = dash_of(&c, size, theme, usage(false));
             assert_eq!(
                 d.credit_row.as_deref(),
                 Some("API credit $188.25 left by ledger \u{b7} about 61 days at this week's pace ($3.11/day)"),
@@ -1125,7 +1108,7 @@ fn the_api_credit_row_sits_under_the_limit_bars_and_says_it_is_by_ledger() {
     }
     // Running workers: the days count from the credit after their caps, and the caps are said.
     c.credit = Some(credit_of(29.23, 94.63, 2, 12.));
-    let (d, _) = dash_of(&c, DASH_SIZES[1], Theme::Dark, Open::default());
+    let (d, _) = dash_of(&c, DASH_SIZES[1], Theme::Dark, usage(false));
     let row = d.credit_row.unwrap();
     assert!(
         row.contains("about 1 day at") && row.ends_with("up to $12.00 still running"),
@@ -1138,7 +1121,7 @@ fn credit_under_three_days_takes_the_headline_unless_a_limit_warning_is_more_sev
     let headline = |sev: &str, credit: crate::companion::api_credit::Credit| {
         let mut c = dash_composition(sev);
         c.credit = Some(credit);
-        dash_of(&c, DASH_SIZES[1], Theme::Dark, Open::default())
+        dash_of(&c, DASH_SIZES[1], Theme::Dark, usage(false))
             .0
             .headline
             .unwrap()
@@ -1173,14 +1156,14 @@ fn credit_under_three_days_takes_the_headline_unless_a_limit_warning_is_more_sev
 fn no_credit_on_record_no_row_and_no_spend_in_a_week_no_days_figure() {
     let c = dash_composition("ok");
     assert_eq!(
-        dash_of(&c, DASH_SIZES[1], Theme::Dark, Open::default())
+        dash_of(&c, DASH_SIZES[1], Theme::Dark, usage(false))
             .0
             .credit_row,
         None
     );
     let mut idle = dash_composition("ok");
     idle.credit = Some(credit_of(29.23, 0., 0, 0.));
-    let (d, _) = dash_of(&idle, DASH_SIZES[1], Theme::Dark, Open::default());
+    let (d, _) = dash_of(&idle, DASH_SIZES[1], Theme::Dark, usage(false));
     assert_eq!(
         d.credit_row.as_deref(),
         Some("API credit $29.23 left by ledger \u{b7} no spend in 7 days")
@@ -1201,7 +1184,7 @@ fn csr_this_session_is_a_ring_to_each_measured_value_with_its_words_under_it() {
     for theme in [Theme::Dark, Theme::Light] {
         for size in DASH_SIZES {
             let at = format!("{theme:?} {size:?}");
-            let (d, m) = dash_of(&c, size, theme, Open::default());
+            let (d, m) = dash_of(&c, size, theme, usage(false));
             let rings: Vec<_> = d
                 .csr_rings
                 .iter()
@@ -1254,11 +1237,11 @@ fn a_value_with_no_measure_gets_no_ring_and_no_values_no_heading() {
     let mut c = dash_composition("ok");
     c.tally = Value::Null;
     c.csr_cost.share = None;
-    let (d, _) = dash_of(&c, DASH_SIZES[1], Theme::Dark, Open::default());
+    let (d, _) = dash_of(&c, DASH_SIZES[1], Theme::Dark, usage(false));
     assert_eq!(d.csr_rings.len(), 1, "only the recalls were measured");
     assert_eq!(d.csr_rings[0].label, "4 recalls used");
     c.figure["asks"] = json!(0);
-    let (d, _) = dash_of(&c, DASH_SIZES[1], Theme::Dark, Open::default());
+    let (d, _) = dash_of(&c, DASH_SIZES[1], Theme::Dark, usage(false));
     assert!(d.csr_rings.is_empty() && d.csr_row.is_none());
 }
 
@@ -1327,7 +1310,7 @@ fn the_waiting_memory_trend_line_fits_the_card_whole() {
 }
 
 #[test]
-fn the_performance_card_sits_right_above_the_context_card_at_every_size_and_theme() {
+fn the_performance_card_sits_right_above_bridge_at_every_size_and_theme() {
     let mut c = dash_composition("ok");
     for theme in [Theme::Dark, Theme::Light] {
         for size in DASH_SIZES {
@@ -1337,16 +1320,17 @@ fn the_performance_card_sits_right_above_the_context_card_at_every_size_and_them
             c.soak = Some(soak_card(5));
             let (_, m) = draw(&c, size.0, size.1, theme, Open::default(), false).unwrap();
             let (top, h) = m.soak_region.expect("the card is drawn");
-            let (fig_top, fig_h) = m.figure_region;
+            let bridge = m
+                .cards
+                .iter()
+                .find(|c| c.title == "Bridge overview")
+                .expect("Bridge");
             assert!(
-                (top + h + S3 - fig_top).abs() < 0.01,
-                "{theme:?} {size:?}: {top}+{h} vs {fig_top}"
+                (top + h + S3 - bridge.top).abs() < 0.01,
+                "{theme:?} {size:?}: performance ({top}, {h}) vs Bridge {bridge:?}"
             );
-            assert!(fig_top + fig_h <= m.height + 0.01);
-            assert!(
-                m.dash.is_some(),
-                "the Context card still draws its dashboard"
-            );
+            assert!(bridge.top + bridge.height <= m.height + 0.01);
+            assert!(m.dash.is_none());
             // At least its heading and its headline; the checks come with room.
             assert!(h >= 80., "{theme:?} {size:?}: {h}pt");
         }
@@ -1362,14 +1346,18 @@ fn the_performance_card_sits_right_above_the_context_card_at_every_size_and_them
 #[test]
 fn a_short_pane_drops_the_card_rows_then_its_clock_and_keeps_the_headline() {
     let card_h = |card: crate::companion::live_eval::Card, h: u32| {
-        let mut c = dash_composition("ok");
+        let mut c = drill_composition(1, 1, false);
+        // The trial accompanies active work, so the fresh-session help card is absent.
+        c.empty_session = false;
         c.soak = Some(card);
         let (_, m) = draw(&c, 704, h, Theme::Dark, Open::default(), false).unwrap();
-        m.soak_region.expect("the card stays").1
+        m.soak_region
+            .unwrap_or_else(|| panic!("{h}px: the card stays beside {:?}", m.cards))
+            .1
     };
     // The taller the pane, the more of the card: rows, then clock and bar, then the headline.
-    let heights: Vec<f32> = [900, 1100, 1250, 1400, 1500, 1600, 1800]
-        .into_iter()
+    let heights: Vec<f32> = (900..=1800)
+        .step_by(30)
         .map(|h| card_h(soak_card(5), h))
         .collect();
     assert!(heights.windows(2).all(|w| w[0] <= w[1]), "{heights:?}");

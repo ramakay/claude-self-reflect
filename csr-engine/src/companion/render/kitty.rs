@@ -102,13 +102,17 @@ pub const DELETE_ALL: &str = "\x1b_Ga=d,d=A\x1b\\";
 pub fn bands(pictures: &[Placement]) -> Vec<Placement> {
     let mut out = vec![];
     for p in pictures {
+        if p.rows < 2 {
+            out.push(p.clone());
+            continue;
+        }
         let Ok(img) = image::load_from_memory_with_format(&p.png, image::ImageFormat::Png) else {
             out.push(p.clone());
             continue;
         };
         let img = img.to_rgba8();
         let (width, height) = img.dimensions();
-        if p.rows < 2 || height < p.rows as u32 {
+        if height < p.rows as u32 {
             out.push(p.clone());
             continue;
         }

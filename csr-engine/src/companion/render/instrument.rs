@@ -260,6 +260,7 @@ pub struct Open {
     pub threads: bool,
     pub dreams: bool,
     pub bridge: bool,
+    pub usage: bool,
     /// An observation item shown in full over the pane.
     pub popup: Option<PopupAt>,
     /// The stacked card open under the stack row, as a `STACKABLE` index.
@@ -724,6 +725,20 @@ impl Composition {
                 .map(|a| agents::stalled(a, self.now).to_string()),
         );
         out.extend(agent_lines(self));
+        out.extend(
+            self.bridge
+                .context_windows
+                .iter()
+                .map(|w| super::bridge_card::reading_age(w.observed_at, self.now)),
+        );
+        out.extend(
+            self.bridge
+                .card
+                .nodes
+                .iter()
+                .filter_map(|n| n.working_since)
+                .map(|at| format!("{:.0}", ((self.now - at).max(0.) / 60.).floor())),
+        );
         out
     }
     /// A hash of everything `draw`, `strip` and the text rows consume. Raw `now` is not in it: the
@@ -744,6 +759,7 @@ impl Composition {
         let mut cut = self.clone();
         cut.now = 0.;
         cut.clocks = Clocks::default();
+        super::bridge_card::quantize_ages(&mut cut.bridge);
         if let Some(cache) = cut.figure["cache"].as_object_mut() {
             for key in ["left", "ttl"] {
                 if let Some(n) = cache.get(key).and_then(Value::as_f64) {
@@ -775,6 +791,12 @@ impl Composition {
         let now = self.now;
         let minute = |at: f64| at + 60. * (((now - at).max(0.) / 60.).floor() + 1.);
         let mut due: Vec<f64> = vec![];
+        super::bridge_card::deadlines(
+            &self.bridge,
+            self.figure["ctx"]["observed_at"].as_f64(),
+            now,
+            &mut due,
+        );
         if open.threads {
             for at in self.river.iter().filter_map(|row| row.when) {
                 due.push(if now - at < 3600. {
@@ -1107,6 +1129,11 @@ pub const CARD_REGISTRY: &[CardSpec] = &[
     },
     CardSpec {
         titles: &[CHANGES],
+        tier: 0,
+        stack: None,
+    },
+    CardSpec {
+        titles: &[super::bridge_card::TITLE],
         tier: 0,
         stack: None,
     },
@@ -1722,6 +1749,9 @@ fn changes_note(c: &Composition) -> String {
     }
 }
 const NO_THREADS: &str = "No threads yet: the session has said nothing out loud.";
+#[path = "usage_page.rs"]
+mod usage_page;
+
 /// The figure's text rows: the closed pane's facts, or with `i` open one fact to a row.
 pub fn figure_text_rows(
     c: &Composition,
@@ -1844,9 +1874,12 @@ fn assemble(
     let mut pitch_insert = None;
     let cap = rows * 3 / 10;
     let wrap = |s: &str| text::wrap(s, cols.max(1), 1000);
+    if open.usage {
+        return (usage_page::rows(c, cols, open, show_figure), false);
+    }
     if open.bridge {
         return (
-            super::bridge_section::bridge_page_text_rows(&c.bridge, cols, rows, open.scroll),
+            super::bridge_section::bridge_page_text_rows(&c.bridge, cols, rows, open.scroll, c.now),
             false,
         );
     }
@@ -1864,7 +1897,11 @@ fn assemble(
     }
     if c.dream.state == Batch::Ready {
         hero.extend(fact_rows(
-            "1 helpful · 2 thought of it · 3 not relevant · 4 ask the agent",
+            if c.bridge.card.waiting.is_some() {
+                "y helpful · 2 thought of it · 3 not relevant · 4 ask the agent"
+            } else {
+                "1 helpful · 2 thought of it · 3 not relevant · 4 ask the agent"
+            },
             cols,
         ));
     }
@@ -1909,7 +1946,14 @@ fn assemble(
     }
     let obs_end = out.len();
     if c.offer {
-        out.extend(wrap("Press 1 to turn dreams on in all your sessions."));
+        out.extend(wrap(&format!(
+            "Press {} to turn dreams on in all your sessions.",
+            if c.bridge.card.waiting.is_some() {
+                "y"
+            } else {
+                "1"
+            }
+        )));
     }
     if c.dream.state != Batch::Ready {
         let status = status_line(c);
@@ -1992,43 +2036,15 @@ fn assemble(
             out.extend(wrap(warning));
         }
     }
-    if let Some(credit) = &c.credit {
-        out.extend(fact_rows(&credit.row(), cols));
+    let card = super::bridge_card::text_rows(&c.bridge, cols, c.now);
+    // Reserve the bottom of the home text view for the same tier-0 card as the picture.
+    let room = rows.saturating_sub(1 + card.len());
+    if !open.agents && !open.dreams && out.len() > room {
+        out.truncate(room);
+        history_insert = history_insert.filter(|&i| i <= room);
+        pitch_insert = pitch_insert.filter(|&i| i <= room);
     }
-    if show_figure {
-        out.extend(fig_lines);
-    } else {
-        let mut extra = vec![];
-        if let Some(q) = array(&c.figure["quotas"])
-            .iter()
-            .find(|q| q["code"] == "7D" && q["used"].is_number())
-        {
-            extra.push(quota_caption(c, q));
-        } else {
-            extra.push(format!("CSR cost: {}", c.csr_cost.api_line()));
-        }
-        if let Some(n) = c.codex_week["percent"].as_f64() {
-            extra.push(format!("Codex 7D {n:.0}%"));
-        }
-        if let Some((line, _)) = csr_status(&c.figure) {
-            extra.push(format!("● {line}"));
-        }
-        if c.figure["cache"]["cold"] == true {
-            let line = string(&c.figure["cache"]["long"]);
-            if let Some(line) = line.strip_prefix("COLD · ") {
-                extra.push(line.into());
-            }
-        }
-        if let Some(alternate) = array(&c.figure["payback"]["forms"])
-            .get(1)
-            .and_then(Value::as_str)
-        {
-            extra.push(alternate.strip_prefix("♻ ").unwrap_or(alternate).into());
-        }
-        if !extra.is_empty() {
-            out.extend(fact_rows(&extra.join(" · "), cols));
-        }
-    }
+    out.extend(card);
     let active: Vec<_> = c
         .agents
         .agents
@@ -3406,7 +3422,7 @@ pub fn draw(
     f.used.borrow_mut().clear();
     let t = theme.tokens();
     // `l`, `t`, and `g` open a page: one card (Changes, Monologue, or Bridge) over the whole pane.
-    let page = open.threads || open.changes || open.bridge;
+    let page = open.threads || open.changes || open.bridge || open.usage;
     let ratio = width as f32 / (W * S);
     let raw_h = available_height as f32 / (S * ratio);
     let maxh = raw_h.max(800.);
@@ -3578,9 +3594,7 @@ pub fn draw(
         question.len().saturating_sub(2) as f32 * question_line_height
             + meta_rows.len().saturating_sub(1) as f32 * theme::row_caption_line()
     };
-    let bridge_bar = crate::companion::bridge_view::agents_bar_summary(&c.bridge);
-    let active = !page
-        && (c.agents.agents.iter().any(|a| agents::is_active(a, c.now)) || bridge_bar.is_some());
+    let active = !page && c.agents.agents.iter().any(|a| agents::is_active(a, c.now));
     let agents_h = if active {
         P * 2. + theme::BODY_LINE
     } else {
@@ -3673,14 +3687,17 @@ pub fn draw(
     let (notice_full_h, notice_lean_h) = (notice_height(&notice_full), notice_height(&notice_lean));
     let notice_gap = if notice.is_some() { S3 } else { 0. };
     let ctx_missing = c.figure["ctx"]["tokens"].as_f64().is_none_or(|n| n <= 0.);
-    let mut dash = if page { None } else { dash_plan(f, c, t) };
+    let mut dash = open.usage.then(|| dash_plan(f, c, t)).flatten();
     // A new session with no reading yet: its dashboard has no chart to open, so `i` keeps the
     // figure's facts card under it, as it does for the quotas alone.
     let no_reading = dash.as_ref().is_some_and(|plan| plan.ctx.is_none());
     // No reading and no start to tell: the card is the quotas alone, as rings.
     let quotas_only = ctx_missing && dash.is_none();
     // The figure card's smallest height: its one-row gauge strip (or the quotas row).
-    let figure_floor: f32 = if page {
+    let home_card_h = super::bridge_card::height(&c.bridge);
+    let figure_floor: f32 = if !page {
+        home_card_h
+    } else if !open.usage {
         0.
     } else if quotas_only {
         154.
@@ -3689,7 +3706,9 @@ pub fn draw(
     };
     // A closed pane keeps the Context card tall enough for the small circles, their notes line and
     // the caption; a card an open section squeezed below that is the strip.
-    let figure_closed_floor: f32 = if page {
+    let figure_closed_floor: f32 = if !page {
+        home_card_h
+    } else if !open.usage {
         0.
     } else if let Some(plan) = &dash {
         figure_floor.max(dash_compact_h(plan))
@@ -3699,7 +3718,8 @@ pub fn draw(
         figure_floor.max(mid_min_h(&c.figure))
     };
     // `i` adds a card of the figure's facts, one to a line, under the figure.
-    let fig_detail_all: Vec<String> = if open.figure && !page && (dash.is_none() || no_reading) {
+    let fig_detail_all: Vec<String> = if open.figure && open.usage && (dash.is_none() || no_reading)
+    {
         figure_detail_lines(c, open.gauge)
             .iter()
             .flat_map(|line| f.wrap(line, sans(11.5, t.regular), IW))
@@ -3813,7 +3833,9 @@ pub fn draw(
     let section_open = want > 0. || figure_wants_chart;
     // The figure card: the height it is laid out at for each choice of dashboard parts.
     let figure_target_with = |credit: bool, compact: bool, lean: u8| -> f32 {
-        if quotas_only {
+        if !page {
+            home_card_h
+        } else if quotas_only {
             empty_quota_height(c)
         } else if let Some(plan) = &dash {
             dash_heights_with(plan, true, credit, compact, lean).4
@@ -3855,16 +3877,6 @@ pub fn draw(
     };
     // `open_bit` is the open accordion card's fold bit (0 with none): the stack row stays drawn
     // while it is open, listing it, so its close control never disappears.
-    // The least Context card height at which the collapsed ring layout fits (none: only a
-    // dashboard or a layout that is not the ring, which the card may share a pane with).
-    let ring_min_h: f32 = if page || quotas_only || narrow || dash.is_some() {
-        0.
-    } else {
-        (0..500)
-            .map(|i| 100. + i as f32)
-            .find(|h| collapsed_context_fits(&c.figure, *h))
-            .unwrap_or(0.)
-    };
     let need = |step: &FitStep, open_bit: u8, lean: bool| {
         let accordion = open_bit != 0;
         let notice_h = if lean || accordion || section_open {
@@ -3888,13 +3900,6 @@ pub fn draw(
             } else {
                 figure_floor_with(step.credit, step.compact, step.level())
             };
-        // The Lost and found card never costs the Context card its collapsed ring: with the card,
-        // the figure keeps the height at which that layout fits.
-        let figure = if step.fold & FOLD_LOST == 0 && !c.open_lost.is_empty() && !accordion {
-            figure.max(ring_min_h)
-        } else {
-            figure
-        };
         (top_with(
             observed_with(step.cap, step.fold),
             step_story_h(step),
@@ -4031,7 +4036,6 @@ pub fn draw(
         squeeze,
         least: section_least,
     } = fit;
-    let keep_level = u8::from(keep_lean) + u8::from(keep_bare);
     // The bare hero, the last room a pane has: a question keeps two lines and the meta rows one.
     let hero_h = if keep_bare {
         hero_h - hero_lean_cut
@@ -4062,11 +4066,6 @@ pub fn draw(
         0.
     } else {
         STACK_H + S3
-    };
-    let figure_target = if accordion {
-        figure_floor_with(keep_credit, rings_compact, keep_level)
-    } else {
-        figure_target_with(keep_credit, rings_compact, keep_level)
     };
     if let Some(plan) = dash.as_mut() {
         plan.fit(DashFit {
@@ -4099,12 +4098,7 @@ pub fn draw(
             (M + if open.threads {
                 P * 2. + MONOLOGUE_H + (PAGE_MIN_ROWS as f32 * ROW_PITCH - ROW_GAP) + DRILL_LINE
             } else if open.bridge {
-                P * 2.
-                    + MONOLOGUE_H
-                    + (super::bridge_section::BRIDGE_MIN_ROWS as f32
-                        * super::bridge_section::BRIDGE_PITCH
-                        - super::bridge_section::BRIDGE_GAP)
-                    + DRILL_LINE
+                super::bridge_section::MIN_HEIGHT + DRILL_LINE
             } else {
                 P * 2. + MONOLOGUE_H + DRILL_MIN_LINES as f32 * DRILL_LINE
             }) / (1. - S3 / available_height as f32),
@@ -4124,7 +4118,7 @@ pub fn draw(
             available
         }
     };
-    let figure_pref = closed_figure_h.min(figure_target).max(figure_floor);
+    let figure_pref = closed_figure_h.min(figure_richest).max(figure_floor);
     let mut room = maxh - key_gap - top_for(observed_full_h, story_h) - tail_base - figure_pref;
     if squeeze {
         room += figure_pref - figure_floor;
@@ -4138,15 +4132,6 @@ pub fn draw(
             drill_least
         } else {
             drill_want.min(drill_least.max(space - detail_least))
-        }
-    } else {
-        0.
-    };
-    let detail_given = if detail_want > 0. {
-        if section_least {
-            detail_least
-        } else {
-            detail_want.min(detail_least.max(space - drill_given))
         }
     } else {
         0.
@@ -4211,15 +4196,22 @@ pub fn draw(
         clip(&drill_lines, open.scroll, drill_given, drill_want)
     };
     let thread_bands = if open.threads { page_rows } else { 0 };
-    let extra_h = if page {
+    let extra_h = if open.usage {
+        0.
+    } else if page {
         page_h
     } else if drill_rows.is_empty() {
         0.
     } else {
         line_card(drill_rows.len())
     };
-    let fig_detail_lines = if open.figure && !page {
-        clip(&fig_detail_all, 0, detail_given, detail_want)
+    let fig_detail_lines = if open.figure && open.usage {
+        clip(
+            &fig_detail_all,
+            0,
+            detail_want.min(page_h * 0.45),
+            detail_want,
+        )
     } else {
         vec![]
     };
@@ -4236,34 +4228,24 @@ pub fn draw(
         };
     let top_core = top_for(observed_h, story_card_h) + extra_h + if extra_h > 0. { S3 } else { 0. };
     let card_gap = S3;
-    let (figure_h, help_h) = if page {
-        (0., 0.)
-    } else if ctx_missing && empty_help > 0. {
-        let available = maxh - top_core - tail_core - key_gap;
-        let capped = if quotas_only {
-            empty_quota_height(c)
+    let (figure_h, help_h) = if open.usage {
+        let room = page_h - fig_detail_h - if fig_detail_h > 0. { S3 } else { 0. };
+        let height = if dash.is_none() && !quotas_only {
+            room
         } else {
-            figure_target
+            room.min(figure_richest.max(figure_closed_floor))
         };
-        let figure_h = available.min(capped).max(figure_floor);
-        // Cards always stack from the top. The final card owns surplus height.
-        (figure_h, empty_help + (available - figure_h).max(0.))
+        (height, 0.)
+    } else if page {
+        (0., 0.)
     } else {
-        // Past the last fit step (`clipped`) this can go below zero; never draw a negative card.
-        let room = (maxh - top_core - tail_core - key_gap).max(0.);
-        // A new session's card hugs its content: with nothing below it to take the surplus, a
-        // taller card would be a hollow tail (PANE_RULES.md #14). The live card is not capped:
-        // its chart takes what is spare.
-        let hug = dash
-            .as_ref()
-            .is_some_and(|plan| plan.start.is_some() && !figure_wants_chart);
         (
-            if hug {
-                room.min(figure_target.max(figure_floor))
+            home_card_h,
+            if empty_help > 0. {
+                (maxh - top_core - tail_core - key_gap - home_card_h).max(0.) + empty_help
             } else {
-                room
+                0.
             },
-            empty_help,
         )
     };
     let height = maxh;
@@ -4410,7 +4392,14 @@ pub fn draw(
             answer_y = Some(b);
             let mut x = IX;
             for (label, answer) in [
-                ("1 ✓ helpful", "helpful"),
+                (
+                    if c.bridge.card.waiting.is_some() {
+                        "y ✓ helpful"
+                    } else {
+                        "1 ✓ helpful"
+                    },
+                    "helpful",
+                ),
                 ("2 \u{e1c2} thought of it", "thought_of_it"),
                 ("3 ✗ not relevant", "not_relevant"),
                 ("4 → ask the agent", "ask_claude"),
@@ -4436,7 +4425,12 @@ pub fn draw(
             let b = cursor + f.cap(hcap);
             let mut x = IX;
             x += canvas.text(f, "Press", x, b, hcap, t.quiet, A::L) + ICON_GAP;
-            let key_w = f.width("1", hcap);
+            let key = if c.bridge.card.waiting.is_some() {
+                "y"
+            } else {
+                "1"
+            };
+            let key_w = f.width(key, hcap);
             canvas.rrect(
                 x - S1,
                 b - f.cap(hcap) - S1 / 2.,
@@ -4445,7 +4439,7 @@ pub fn draw(
                 S1,
                 t.chip,
             );
-            canvas.text(f, "1", x, b, hcap, t.dream, A::L);
+            canvas.text(f, key, x, b, hcap, t.dream, A::L);
             x += key_w + ICON_GAP;
             x += canvas.text(
                 f,
@@ -4842,6 +4836,7 @@ pub fn draw(
             &mut canvas,
             f,
             &c.bridge,
+            c.now,
             y,
             extra_h,
             page_from,
@@ -5057,10 +5052,26 @@ pub fn draw(
     let figure_draw_h = figure_h;
     let figure_layout_h = figure_h;
     if !page {
+        super::bridge_card::draw(
+            &mut canvas,
+            f,
+            &c.bridge,
+            y,
+            t,
+            c.now,
+            &mut observation_rows,
+        );
+        cards.push(CardRegion::new(
+            super::bridge_card::TITLE,
+            y,
+            figure_h,
+            1 + c.bridge.card.recent.len(),
+        ));
+    } else if open.usage {
         cards.push(CardRegion::new("Context", y, figure_h, 1));
     }
-    let figure_region = (y, figure_draw_h);
-    let fig_info = if page {
+    let figure_region = (y, if open.usage { figure_draw_h } else { 0. });
+    let fig_info = if !open.usage {
         None
     } else {
         figure(
@@ -5075,14 +5086,14 @@ pub fn draw(
             figure_wants_chart || (open.figure && figure_h >= FIGURE_EXPANDED_BASE),
             narrow,
             DashFit {
-                credit: keep_credit,
-                compact_rings: rings_compact,
-                lean: keep_lean,
-                bare: keep_bare,
+                credit: true,
+                compact_rings: false,
+                lean: false,
+                bare: false,
             },
         )
     };
-    if let Some(d) = canvas.dash.as_ref().filter(|_| !page) {
+    if let Some(d) = canvas.dash.as_ref() {
         if d.rows_bottom > d.card_bottom + 0.5 {
             overdrawn.push(("Context", d.rows_bottom, d.card_bottom));
         }
@@ -5095,7 +5106,7 @@ pub fn draw(
         mid_layout = mid;
     }
     y += figure_draw_h;
-    let mut figure_bottom = if page { y - card_gap } else { y };
+    let mut figure_bottom = if page && !open.usage { y - card_gap } else { y };
     let figure_detail_region = (fig_detail_h > 0.).then_some((y + card_gap, fig_detail_h));
     if fig_detail_h > 0. {
         y += card_gap;
@@ -5126,66 +5137,45 @@ pub fn draw(
         panel(&mut canvas, y, agents_draw_h, t);
         let mut x = IX;
         canvas.cut_title = "Agent in flight";
-        let has_live_agents = c.agents.agents.iter().any(|a| agents::is_active(a, c.now));
-        if has_live_agents {
-            for a in c
-                .agents
-                .agents
-                .iter()
-                .filter(|a| agents::is_active(a, c.now))
-                .take(10)
-            {
-                let is_stalled = agents::stalled(a, c.now);
-                canvas.icon(
-                    f,
-                    Icon::Bot,
-                    x,
-                    y + P + f.cap(body),
-                    14.,
-                    11.5,
-                    if is_stalled { t.amber } else { t.mint },
-                );
-                x += S5;
-            }
-            let (base_words, warns) = agents_bar(&c.agents.agents, c.now);
-            let combined = match &bridge_bar {
-                Some(b) => format!("{base_words} · {b}"),
-                None => base_words,
-            };
-            let (words, ink) = if warns {
-                (
-                    format!("{} {combined}", Icon::TriangleAlert.glyph()),
-                    t.amber,
-                )
-            } else {
-                (combined, t.quiet)
-            };
-            single(
-                &mut canvas,
+        for a in c
+            .agents
+            .agents
+            .iter()
+            .filter(|a| agents::is_active(a, c.now))
+            .take(10)
+        {
+            let is_stalled = agents::stalled(a, c.now);
+            canvas.icon(
                 f,
-                &words,
-                x + S2,
+                Icon::Bot,
+                x,
                 y + P + f.cap(body),
-                W - x - 40.,
+                14.,
                 11.5,
-                ink,
-                t,
+                if is_stalled { t.amber } else { t.mint },
             );
-        } else if let Some(b) = &bridge_bar {
-            canvas.icon(f, Icon::Bot, x, y + P + f.cap(body), 14., 11.5, t.mint);
             x += S5;
-            single(
-                &mut canvas,
-                f,
-                b,
-                x + S2,
-                y + P + f.cap(body),
-                W - x - 40.,
-                11.5,
-                t.ink,
-                t,
-            );
         }
+        let (combined, warns) = agents_bar(&c.agents.agents, c.now);
+        let (words, ink) = if warns {
+            (
+                format!("{} {combined}", Icon::TriangleAlert.glyph()),
+                t.amber,
+            )
+        } else {
+            (combined, t.quiet)
+        };
+        single(
+            &mut canvas,
+            f,
+            &words,
+            x + S2,
+            y + P + f.cap(body),
+            W - x - 40.,
+            11.5,
+            ink,
+            t,
+        );
         canvas.cut_title = recording;
         y += agents_draw_h;
         if help_h > 0. {
@@ -7725,6 +7715,9 @@ fn draw_context_mid(
 mod text_strip;
 pub use text_strip::{acts, strip};
 
+#[cfg(test)]
+#[path = "figure_geometry_tests.rs"]
+mod figure_geometry_tests;
 #[path = "limits_chart.rs"]
 mod limits_chart;
 #[cfg(test)]

@@ -153,8 +153,12 @@ impl UsageFolder {
 
 /// The account's rate-limit windows, from the newest usage file of any session.
 pub fn account_limits(paths: &Paths, now: f64) -> Value {
+    account_limits_with_age(paths, now).0
+}
+
+pub(super) fn account_limits_with_age(paths: &Paths, now: f64) -> (Value, Option<f64>) {
     let Ok(mut cache) = USAGE_FOLDERS.lock() else {
-        return json!({});
+        return (json!({}), None);
     };
     let dir = paths.keep.join(super::usage::FOLDER);
     let folder = cache.entry(dir.clone()).or_default();
@@ -174,7 +178,8 @@ pub fn account_limits(paths: &Paths, now: f64) -> Value {
             best = Some((hit.2, path, &hit.3));
         }
     }
-    best.map(|(_, _, v)| v.clone()).unwrap_or(json!({}))
+    best.map(|(at, _, v)| (v.clone(), Some(at)))
+        .unwrap_or_else(|| (json!({}), None))
 }
 
 #[cfg(test)]

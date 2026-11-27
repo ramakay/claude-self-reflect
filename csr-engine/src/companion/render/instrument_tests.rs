@@ -163,27 +163,51 @@ fn forecast_composition(text: &str, out: bool) -> Composition {
     c
 }
 
-/// Every pane height a terminal can give, as frames whose figure card is a full card (tall
-/// enough for the mid layout; a shorter one is the strip, which has no notes line and no caption):
-/// the figure's top and height, and the frame's metrics.
-fn figure_sweep(c: &Composition, open: Open) -> Vec<(f32, f32, Metrics)> {
-    let closed = !open.figure;
-    let mut out = vec![];
-    for width in [560_u32, 704] {
-        for avail in (600..=1400).step_by(12) {
-            let Some((_, m)) = draw(c, width, avail, Theme::Dark, open, false) else {
-                continue;
-            };
-            let (top, h) = m.figure_region;
-            if h >= mid_min_h(&c.figure) - MID_MIN_SLOP {
-                out.push((top, h, m));
-            } else {
-                // Only an open section squeezes the card to a strip; a closed pane never.
-                assert!(!closed, "closed pane {width}x{avail}: figure card {h:.1}pt");
-            }
-        }
+struct SweptFigure {
+    top: f32,
+    height: f32,
+    ring: bool,
+    mid: bool,
+    canvas: Canvas,
+}
+
+/// Sweep card heights directly. Usage has room for the full rings on its own page, so drawing
+/// through the pane alone would miss the compact ring renderer.
+fn figure_sweep(c: &Composition, open: Open) -> Vec<SweptFigure> {
+    let top = 16.;
+    let t = Theme::Dark.tokens();
+    let fonts = fonts().expect("instrument fonts");
+    let least = mid_min_h(&c.figure).ceil() as u32;
+    let mut frames = Vec::new();
+    for height in (least..=500).step_by(4) {
+        let height = height as f32;
+        let mut canvas = Canvas::dry();
+        let (_, ring, _, _, mid) = figure(
+            &mut canvas,
+            &fonts,
+            c,
+            top,
+            height,
+            t,
+            open.figure,
+            false,
+            DashFit {
+                credit: true,
+                compact_rings: false,
+                lean: false,
+                bare: false,
+            },
+        )
+        .expect("the figures draw");
+        frames.push(SweptFigure {
+            top,
+            height,
+            ring: ring.is_some(),
+            mid: mid.is_some(),
+            canvas,
+        });
     }
-    out
+    frames
 }
 
 /// A figure the dashboard draws: windows with their outlook, a breakdown, CSR's tallies.
@@ -234,6 +258,14 @@ fn credit_of(
 fn dash_of(c: &Composition, size: (u32, u32), theme: Theme, open: Open) -> (Dash, Metrics) {
     let (_, m) = draw(c, size.0, size.1, theme, open, false).expect("draws");
     (m.dash.clone().expect("a dashboard"), m)
+}
+
+fn usage(expanded: bool) -> Open {
+    Open {
+        usage: true,
+        figure: expanded,
+        ..Open::default()
+    }
 }
 
 fn soak_card(rows: usize) -> crate::companion::live_eval::Card {
@@ -422,13 +454,7 @@ fn drill_keys() -> [(&'static str, Open); 3] {
                 ..Open::default()
             },
         ),
-        (
-            "i",
-            Open {
-                figure: true,
-                ..Open::default()
-            },
-        ),
+        ("i", usage(true)),
     ]
 }
 
