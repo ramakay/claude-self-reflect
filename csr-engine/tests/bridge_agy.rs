@@ -260,6 +260,22 @@ fn camel_case_post_tool_use_stop_subagent_skip_and_subscriber_gated_turn() {
     let file_a = repo.join("src/a.rs");
     let file_b = repo.join("src/b.rs");
 
+    // Enroll a peer in the room so agy's PostToolUse/Stop auto-capture is active.
+    let pre_store = BridgeStore::open(&store::default_path(&keep)).unwrap();
+    store::explicit_join(
+        &pre_store,
+        &room,
+        &Origin {
+            provider: Provider::Claude,
+            session: "claude-peer".into(),
+            worktree: worktree.clone(),
+        },
+        None,
+        now,
+    )
+    .unwrap();
+    drop(pre_store);
+
     // 1. Subagent PostToolUse is completely skipped.
     let mut sub_out = Vec::new();
     handle_hook_at(

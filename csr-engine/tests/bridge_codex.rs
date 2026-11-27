@@ -212,14 +212,6 @@ fn rollout_partial_line_rotation_and_codex_all_three_delivery_tiers() {
     // Write complete meta line + half of token_count line without newline.
     fs::write(&rollout, format!("{meta}\n{}", &full_ctx[..split_at])).unwrap();
     let now = store::now_secs();
-    assert_eq!(tail_once(&keep, &codex_home, now).unwrap(), 0);
-
-    // Finish the partial line + newline -> picked up cleanly on next tick.
-    let mut f = OpenOptions::new().append(true).open(&rollout).unwrap();
-    writeln!(f, "{}", &full_ctx[split_at..]).unwrap();
-    assert_eq!(tail_once(&keep, &codex_home, now + 1.0).unwrap(), 1);
-
-    // Verify full-sentence context_state summary ("Codex is at 84% of its window").
     let store = BridgeStore::open(&store::default_path(&keep)).unwrap();
     store::explicit_join(
         &store,
@@ -233,6 +225,14 @@ fn rollout_partial_line_rotation_and_codex_all_three_delivery_tiers() {
         now,
     )
     .unwrap();
+    assert_eq!(tail_once(&keep, &codex_home, now).unwrap(), 0);
+
+    // Finish the partial line + newline -> picked up cleanly on next tick.
+    let mut f = OpenOptions::new().append(true).open(&rollout).unwrap();
+    writeln!(f, "{}", &full_ctx[split_at..]).unwrap();
+    assert_eq!(tail_once(&keep, &codex_home, now + 1.0).unwrap(), 1);
+
+    // Verify full-sentence context_state summary ("Codex is at 84% of its window").
     let snap = store
         .room_snapshot(&room, Some("claude-obs"), 10, now + 2.0)
         .unwrap();
@@ -438,7 +438,8 @@ fn stale_codex_rollout_never_enrolls_and_pidless_session_expires_after_idle_wind
         json!({"type": "response_item", "payload": {"type": "custom_tool_call", "name": "apply_patch", "input": patch}}),
     );
     fs::write(&fresh_rollout, fresh_body).unwrap();
-    assert_eq!(tail_once(&keep, &codex_home, now).unwrap(), 1);
+    // Solo room: tail_once enrolls codex-fresh without storing solo items.
+    assert_eq!(tail_once(&keep, &codex_home, now).unwrap(), 0);
 
     let snap_now = store.room_snapshot(&room, None, 10, now).unwrap();
     assert_eq!(snap_now.peers.len(), 1);

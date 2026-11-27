@@ -307,6 +307,12 @@ pub fn on_post_tool_use_at(
     ) {
         return 0;
     }
+    if !store
+        .has_other_active_peer(&room, sid, now)
+        .unwrap_or(false)
+    {
+        return 0;
+    }
 
     let tool_name = input.tool_name.as_deref().unwrap_or("Edit");
     let mut published = 0usize;
@@ -598,6 +604,16 @@ pub fn on_stop_episode_at(keep: &Path, input: &HookInput, cwd: &Path, now: f64) 
         return 0;
     }
 
+    let has_peer = store
+        .has_other_active_peer(&room, sid, now)
+        .unwrap_or(false);
+    let has_turn_sub = store
+        .has_subscriber(sid, ItemKind::Turn, now)
+        .unwrap_or(false);
+    if !has_peer && !has_turn_sub {
+        return 0;
+    }
+
     let project = crate::search::cross_project::resolve_project_from_cwd(&cwd.to_string_lossy())
         .unwrap_or_else(|| "unknown".to_string());
     let Ok(episode) = crate::hooks::stop::extract_episode_from_file(
@@ -612,82 +628,28 @@ pub fn on_stop_episode_at(keep: &Path, input: &HookInput, cwd: &Path, now: f64) 
     let turn_key = read_turn_key(keep, sid, input, now);
     let mut count = 0usize;
 
-    if let Some(blocker) = episode
-        .blockers
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        let h = &blake3::hash(blocker.as_bytes()).to_hex()[..8];
-        let req = PublishRequest {
-            room: room.clone(),
-            origin: origin.clone(),
-            kind: ItemKind::Blocker,
-            summary: blocker.to_string(),
-            data: json!({
-                "turn_id": turn_key,
-                "errors": episode.error_signatures.iter().take(3).collect::<Vec<_>>(),
-            }),
-            to: None,
-            body: None,
-            enforce_body_cap: false,
-            trust: Trust::Observed,
-            event_key: format!("claude:stop:blocker:{h}"),
-            caused_by: None,
-            observed_at: now,
-            ttl_secs: None,
-        };
-        if store.publish(req, Some(keep)).is_ok() {
-            count += 1;
-        }
-    }
-
-    if let Some(plan) = episode
-        .approved_plan
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        let h = &blake3::hash(plan.as_bytes()).to_hex()[..8];
-        let req = PublishRequest {
-            room: room.clone(),
-            origin: origin.clone(),
-            kind: ItemKind::Decision,
-            summary: format!("Plan: {plan}"),
-            data: json!({ "turn_id": turn_key }),
-            to: None,
-            body: None,
-            enforce_body_cap: false,
-            trust: Trust::Observed,
-            event_key: format!("claude:stop:plan:{h}"),
-            caused_by: None,
-            observed_at: now,
-            ttl_secs: None,
-        };
-        if store.publish(req, Some(keep)).is_ok() {
-            count += 1;
-        }
-    }
-
-    if let Some(open_todo) = episode
-        .todos
-        .iter()
-        .find(|t| matches!(t.status.as_str(), "in_progress" | "pending"))
-    {
-        let text = open_todo.content.trim();
-        if !text.is_empty() {
-            let h = &blake3::hash(text.as_bytes()).to_hex()[..8];
+    if has_peer {
+        if let Some(blocker) = episode
+            .blockers
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let h = &blake3::hash(blocker.as_bytes()).to_hex()[..8];
             let req = PublishRequest {
                 room: room.clone(),
                 origin: origin.clone(),
-                kind: ItemKind::Task,
-                summary: text.to_string(),
-                data: json!({ "turn_id": turn_key, "status": open_todo.status }),
+                kind: ItemKind::Blocker,
+                summary: blocker.to_string(),
+                data: json!({
+                    "turn_id": turn_key,
+                    "errors": episode.error_signatures.iter().take(3).collect::<Vec<_>>(),
+                }),
                 to: None,
                 body: None,
                 enforce_body_cap: false,
                 trust: Trust::Observed,
-                event_key: format!("claude:stop:task:{h}"),
+                event_key: format!("claude:stop:blocker:{h}"),
                 caused_by: None,
                 observed_at: now,
                 ttl_secs: None,
@@ -696,13 +658,66 @@ pub fn on_stop_episode_at(keep: &Path, input: &HookInput, cwd: &Path, now: f64) 
                 count += 1;
             }
         }
+
+        if let Some(plan) = episode
+            .approved_plan
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let h = &blake3::hash(plan.as_bytes()).to_hex()[..8];
+            let req = PublishRequest {
+                room: room.clone(),
+                origin: origin.clone(),
+                kind: ItemKind::Decision,
+                summary: format!("Plan: {plan}"),
+                data: json!({ "turn_id": turn_key }),
+                to: None,
+                body: None,
+                enforce_body_cap: false,
+                trust: Trust::Observed,
+                event_key: format!("claude:stop:plan:{h}"),
+                caused_by: None,
+                observed_at: now,
+                ttl_secs: None,
+            };
+            if store.publish(req, Some(keep)).is_ok() {
+                count += 1;
+            }
+        }
+
+        if let Some(open_todo) = episode
+            .todos
+            .iter()
+            .find(|t| matches!(t.status.as_str(), "in_progress" | "pending"))
+        {
+            let text = open_todo.content.trim();
+            if !text.is_empty() {
+                let h = &blake3::hash(text.as_bytes()).to_hex()[..8];
+                let req = PublishRequest {
+                    room: room.clone(),
+                    origin: origin.clone(),
+                    kind: ItemKind::Task,
+                    summary: text.to_string(),
+                    data: json!({ "turn_id": turn_key, "status": open_todo.status }),
+                    to: None,
+                    body: None,
+                    enforce_body_cap: false,
+                    trust: Trust::Observed,
+                    event_key: format!("claude:stop:task:{h}"),
+                    caused_by: None,
+                    observed_at: now,
+                    ttl_secs: None,
+                };
+                if store.publish(req, Some(keep)).is_ok() {
+                    count += 1;
+                }
+            }
+        }
     }
 
     // L005: capture `turn` reply ONLY when an active subscriber exists.
-    if store
-        .has_subscriber(sid, ItemKind::Turn, now)
-        .unwrap_or(false)
-    {
+    if has_turn_sub {
         let rel_files: Vec<String> = episode
             .files_modified
             .iter()

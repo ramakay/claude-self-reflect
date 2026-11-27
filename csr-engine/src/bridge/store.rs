@@ -1305,6 +1305,27 @@ impl BridgeStore {
         })
     }
 
+    /// True when at least one other active session (not left, and either PID-bound
+    /// or seen within `PIDLESS_IDLE_SECS`) is enrolled in `room`.
+    pub fn has_other_active_peer(&self, room: &str, self_session: &str, now: f64) -> Result<bool> {
+        let cutoff = now - PIDLESS_IDLE_SECS;
+        self.with_conn(|conn| {
+            let exists: Option<i64> = conn
+                .query_row(
+                    "SELECT 1 FROM bridge_sessions
+                     WHERE room = ?1
+                       AND session != ?2
+                       AND left_at IS NULL
+                       AND (agent_pid IS NOT NULL OR last_seen >= ?3)
+                     LIMIT 1",
+                    params![room, self_session, cutoff],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            Ok(exists.is_some())
+        })
+    }
+
     /// List all active rooms and session counts (for CLI status).
     pub fn summary_stats(&self, now: f64) -> Result<(usize, usize, usize)> {
         self.with_conn(|conn| {

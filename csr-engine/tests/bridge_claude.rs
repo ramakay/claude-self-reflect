@@ -653,3 +653,81 @@ fn outside_worktree_paths_are_not_published_and_origin_worktree_never_slash() {
     );
     assert!(bad.is_err(), "origin.worktree='/' must be rejected");
 }
+
+#[test]
+fn solo_room_stores_zero_items_and_bodies_until_second_peer_joins() {
+    let tmp = tempfile::tempdir().unwrap();
+    let keep = tmp.path().join("keep");
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(repo.join("src")).unwrap();
+    init_git_repo(&repo);
+    scope::set_enabled(&keep, true, "test", &[Provider::Claude, Provider::Agy]).unwrap();
+
+    let (room, real_wt) =
+        scope::resolve_room(&repo, Instant::now() + Duration::from_secs(5)).unwrap();
+    let now = store::now_secs();
+    let inside = repo.join("src/solo.rs");
+    let edit_in = HookInput {
+        session_id: Some("claude-solo".into()),
+        cwd: Some(repo.to_string_lossy().into_owned()),
+        tool_name: Some("Edit".into()),
+        tool_input: Some(json!({
+            "file_path": inside.to_string_lossy(),
+            "old_string": "fn old() {}",
+            "new_string": "fn new() {}",
+        })),
+        ..Default::default()
+    };
+
+    // Solo room (no other active peer): enrolls session, stores 0 items and 0 bodies.
+    assert_eq!(
+        on_post_tool_use_at(
+            &keep,
+            &edit_in,
+            &[inside.to_string_lossy().into_owned()],
+            now + 1.0,
+        ),
+        0
+    );
+    let conn = Connection::open(store::default_path(&keep)).unwrap();
+    let item_count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM bridge_items", [], |r| r.get(0))
+        .unwrap();
+    let body_count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM bridge_bodies", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(item_count, 0, "solo room must write 0 bridge_items");
+    assert_eq!(body_count, 0, "solo room must write 0 bridge_bodies");
+
+    // Once a second peer joins the room, capture starts immediately.
+    let store = BridgeStore::open(&store::default_path(&keep)).unwrap();
+    store::explicit_join(
+        &store,
+        &room,
+        &Origin {
+            provider: Provider::Agy,
+            session: "agy-joiner".into(),
+            worktree: real_wt,
+        },
+        None,
+        now + 2.0,
+    )
+    .unwrap();
+    assert_eq!(
+        on_post_tool_use_at(
+            &keep,
+            &edit_in,
+            &[inside.to_string_lossy().into_owned()],
+            now + 3.0,
+        ),
+        1
+    );
+    let item_count_after: i64 = conn
+        .query_row("SELECT COUNT(*) FROM bridge_items", [], |r| r.get(0))
+        .unwrap();
+    let body_count_after: i64 = conn
+        .query_row("SELECT COUNT(*) FROM bridge_bodies", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(item_count_after, 1);
+    assert_eq!(body_count_after, 1);
+}

@@ -364,6 +364,7 @@ pub fn tail_once(keep: &Path, codex_dir: &Path, now: f64) -> Result<usize> {
             ) {
                 continue;
             }
+            let has_peer = store.has_other_active_peer(room, sid, now).unwrap_or(false);
 
             // Capture user prompt text for subscriber-gated `turn` items.
             if rec_type == "response_item"
@@ -401,23 +402,25 @@ pub fn tail_once(keep: &Path, codex_dir: &Path, now: f64) -> Result<usize> {
                         if !recent_files.contains(&rel) {
                             recent_files.push(rel.clone());
                         }
-                        let req = PublishRequest {
-                            room: room.clone(),
-                            origin: origin.clone(),
-                            kind: ItemKind::FileChanged,
-                            summary: format!("Edited {rel}"),
-                            data: json!({ "path": rel, "tool": "apply_patch" }),
-                            to: None,
-                            body: Some((BodyKind::Diff, body_text.clone())),
-                            enforce_body_cap: false,
-                            trust: Trust::Observed,
-                            event_key: format!("codex:patch:{line_offset}:{idx}:{rel}"),
-                            caused_by: None,
-                            observed_at: now,
-                            ttl_secs: None,
-                        };
-                        if store.publish(req, Some(keep)).is_ok_and(|o| o.created) {
-                            total_published += 1;
+                        if has_peer {
+                            let req = PublishRequest {
+                                room: room.clone(),
+                                origin: origin.clone(),
+                                kind: ItemKind::FileChanged,
+                                summary: format!("Edited {rel}"),
+                                data: json!({ "path": rel, "tool": "apply_patch" }),
+                                to: None,
+                                body: Some((BodyKind::Diff, body_text.clone())),
+                                enforce_body_cap: false,
+                                trust: Trust::Observed,
+                                event_key: format!("codex:patch:{line_offset}:{idx}:{rel}"),
+                                caused_by: None,
+                                observed_at: now,
+                                ttl_secs: None,
+                            };
+                            if store.publish(req, Some(keep)).is_ok_and(|o| o.created) {
+                                total_published += 1;
+                            }
                         }
                     }
                     recent_tools.push(TurnToolBrief {
@@ -428,7 +431,8 @@ pub fn tail_once(keep: &Path, codex_dir: &Path, now: f64) -> Result<usize> {
             }
 
             // 2. `update_plan` -> task item.
-            let is_plan = rec_type == "response_item"
+            let is_plan = has_peer
+                && rec_type == "response_item"
                 && payload["type"] == "function_call"
                 && payload["name"].as_str() == Some("update_plan");
             if is_plan {
@@ -468,7 +472,7 @@ pub fn tail_once(keep: &Path, codex_dir: &Path, now: f64) -> Result<usize> {
             }
 
             // 3. `token_count` -> amber/red context_state advisory (full sentence).
-            if rec_type == "event_msg" && payload["type"] == "token_count" {
+            if has_peer && rec_type == "event_msg" && payload["type"] == "token_count" {
                 let used = payload["info"]["last_token_usage"]["total_tokens"].as_f64();
                 let win = payload["info"]["model_context_window"].as_f64();
                 if let (Some(u), Some(w)) = (used, win) {

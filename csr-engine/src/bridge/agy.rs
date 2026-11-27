@@ -366,6 +366,12 @@ fn handle_post_tool_use(
     ) {
         return;
     }
+    if !store
+        .has_other_active_peer(&room, sid, now)
+        .unwrap_or(false)
+    {
+        return;
+    }
 
     let call_key = tc
         .id
@@ -525,7 +531,10 @@ fn handle_stop(keep: &Path, sid: &str, input: &AgyHookInput, agent: Option<(u32,
         let u = r.to_ascii_uppercase();
         u.contains("ERROR") || u.contains("FAIL")
     });
-    if let Some(r) = reason.filter(|_| had_error) {
+    let has_peer = store
+        .has_other_active_peer(&room, sid, now)
+        .unwrap_or(false);
+    if let Some(r) = reason.filter(|_| has_peer && had_error) {
         let req = PublishRequest {
             room: room.clone(),
             origin: origin.clone(),
