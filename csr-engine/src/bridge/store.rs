@@ -93,6 +93,30 @@ pub fn clear_addressed_signal(keep: &Path, session: &str) {
     let _ = std::fs::remove_file(addressed_signal_path(keep, session));
 }
 
+/// Fast per-session enrolled marker file checked via a single `stat(2)` on
+/// mid-turn `PreInvocation(n > 0)` so running agy sessions enroll once on any
+/// invocation and keep subsequent miss paths free of SQLite I/O.
+pub fn enrolled_marker_path(keep: &Path, session: &str) -> PathBuf {
+    let hash = blake3::hash(session.as_bytes()).to_hex();
+    keep.join("bridge-enrolled").join(&hash[..16])
+}
+
+/// True when `session` already has a local enrolled marker (single `stat(2)`).
+pub fn has_enrolled_marker(keep: &Path, session: &str) -> bool {
+    enrolled_marker_path(keep, session).is_file()
+}
+
+/// Create `<keep>/bridge-enrolled/<hash>` with `0700`/`0600` permissions.
+pub fn touch_enrolled_marker(keep: &Path, session: &str) {
+    let path = enrolled_marker_path(keep, session);
+    let _ = private::write_atomic(&path, "1", keep);
+}
+
+/// Remove `<keep>/bridge-enrolled/<hash>` when a session leaves the bridge.
+pub fn clear_enrolled_marker(keep: &Path, session: &str) {
+    let _ = std::fs::remove_file(enrolled_marker_path(keep, session));
+}
+
 /// True when `err` is SQLite lock contention (`SQLITE_BUSY` / `SQLITE_LOCKED`).
 pub fn is_busy_error(err: &anyhow::Error) -> bool {
     err.chain().any(|cause| {
@@ -469,7 +493,21 @@ impl BridgeStore {
                     rec.muted_until,
                 ],
             )?;
-            Ok(())
+            let active: Option<i64> = conn
+                .query_row(
+                    "SELECT 1 FROM bridge_sessions WHERE session = ?1 AND left_at IS NULL",
+                    params![rec.session],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            Ok(active.is_some())
+        })
+        .map(|active| {
+            if active {
+                if let Some(keep) = self.path.parent() {
+                    touch_enrolled_marker(keep, &rec.session);
+                }
+            }
         })
     }
 
@@ -537,7 +575,11 @@ impl BridgeStore {
             )?;
             tx.commit()?;
             Ok(())
-        })
+        })?;
+        if let Some(keep) = self.path.parent() {
+            clear_enrolled_marker(keep, session);
+        }
+        Ok(())
     }
 
     /// Mute deliveries to `session` until `until` (or indefinitely if `None`).

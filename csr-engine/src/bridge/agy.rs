@@ -219,9 +219,27 @@ fn handle_pre_invocation(
 ) -> Result<bool> {
     let inv = input.invocation_num.unwrap_or(0);
 
-    // Tier 1 (mid-turn, invocationNum > 0): addressed items ONLY, guarded by fast
-    // per-session signal file (one stat(2), zero SQLite opens on miss).
+    // Tier 1 (mid-turn, invocationNum > 0): enroll once if this conversation
+    // started before bridge was turned on (or on a long single turn), guarded by
+    // a per-session marker file so steady-state misses stay 1-stat SQLite-free.
     if inv > 0 {
+        if !store::has_enrolled_marker(keep, sid) {
+            if let Some((room, worktree, _)) = resolve_stdin_room(input) {
+                if let Ok(store) = BridgeStore::open_for_hook(&store::default_path(keep)) {
+                    let origin = Origin {
+                        provider: Provider::Agy,
+                        session: sid.to_string(),
+                        worktree,
+                    };
+                    if matches!(
+                        store::ensure_enrolled(&store, &room, &origin, agent, now),
+                        Ok(true)
+                    ) {
+                        store::touch_enrolled_marker(keep, sid);
+                    }
+                }
+            }
+        }
         let turn_key = read_turn_key(keep, sid, &Default::default(), now);
         let delivered = store::with_addressed_signal(keep, sid, || {
             let store = BridgeStore::open_for_hook(&store::default_path(keep))?;

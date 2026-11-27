@@ -232,6 +232,7 @@ fn run_leave(keep: &std::path::Path, session: &str) -> Result<()> {
         store.mark_session_left(session, store::now_secs())?;
     }
     store::clear_addressed_signal(keep, session);
+    store::clear_enrolled_marker(keep, session);
     println!("{}", json!({ "left": true, "session": session }));
     Ok(())
 }

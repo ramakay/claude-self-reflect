@@ -572,3 +572,113 @@ fn setup_agy_leaves_foreign_csr_bridge_key_and_mcp_server_untouched() {
     assert_eq!(fs::read_to_string(&hooks_path).unwrap(), foreign_hooks);
     assert_eq!(fs::read_to_string(&mcp_path).unwrap(), foreign_mcp);
 }
+
+#[test]
+fn agy_enrolls_mid_turn_on_nonzero_invocation_and_keeps_miss_path_sqlite_free() {
+    let tmp = tempfile::tempdir().unwrap();
+    let keep = tmp.path().join("keep");
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    init_git_repo(&repo);
+    scope::set_enabled(&keep, true, "test", &[Provider::Agy, Provider::Claude]).unwrap();
+    let (room, _) = scope::resolve_room(&repo, Instant::now() + Duration::from_secs(5)).unwrap();
+    let now = store::now_secs();
+
+    // First hook this conversation ever sees is mid-turn invocationNum = 5 (never saw 0).
+    assert!(!store::has_enrolled_marker(&keep, "agy-mid"));
+    let mut out1 = Vec::new();
+    assert!(!handle_hook_at(
+        &keep,
+        "pre-invocation",
+        &AgyHookInput {
+            conversation_id: Some("agy-mid".into()),
+            cwd: Some(repo.to_string_lossy().into_owned()),
+            invocation_num: Some(5),
+            ..Default::default()
+        },
+        &mut out1,
+        now,
+    )
+    .unwrap());
+    assert!(store::has_enrolled_marker(&keep, "agy-mid"));
+
+    let store = BridgeStore::open(&store::default_path(&keep)).unwrap();
+    let sess = store
+        .session_by_id("agy-mid")
+        .unwrap()
+        .expect("agy session must enroll on mid-turn PreInvocation");
+    assert_eq!(sess.provider, Provider::Agy);
+    assert_eq!(sess.room, room);
+
+    // Peer sends an addressed item; next mid-turn invocationNum = 6 delivers it.
+    let claude = Origin {
+        provider: Provider::Claude,
+        session: "claude-peer".into(),
+        worktree: repo.to_string_lossy().into_owned(),
+    };
+    store::explicit_join(&store, &room, &claude, None, now).unwrap();
+    store
+        .publish(
+            PublishRequest {
+                room: room.clone(),
+                origin: claude,
+                kind: ItemKind::Ask,
+                summary: "Mid-turn hello to late-enrolled agy".into(),
+                data: json!({}),
+                to: Some("agy-mid".into()),
+                body: None,
+                enforce_body_cap: false,
+                trust: Trust::AgentReported,
+                event_key: "mid-enroll-ask".into(),
+                caused_by: None,
+                observed_at: now + 1.0,
+                ttl_secs: None,
+            },
+            Some(&keep),
+        )
+        .unwrap();
+
+    let mut out2 = Vec::new();
+    assert!(handle_hook_at(
+        &keep,
+        "pre-invocation",
+        &AgyHookInput {
+            conversation_id: Some("agy-mid".into()),
+            cwd: Some(repo.to_string_lossy().into_owned()),
+            invocation_num: Some(6),
+            ..Default::default()
+        },
+        &mut out2,
+        now + 2.0,
+    )
+    .unwrap());
+    assert!(String::from_utf8(out2)
+        .unwrap()
+        .contains("Mid-turn hello to late-enrolled agy"));
+
+    // Subsequent miss with an active EXCLUSIVE DB lock stays 1-stat SQLite-free.
+    store::clear_addressed_signal(&keep, "agy-mid");
+    let lock_conn = rusqlite::Connection::open(store::default_path(&keep)).unwrap();
+    lock_conn.execute_batch("BEGIN EXCLUSIVE").unwrap();
+    let t0 = Instant::now();
+    let mut out3 = Vec::new();
+    assert!(!handle_hook_at(
+        &keep,
+        "pre-invocation",
+        &AgyHookInput {
+            conversation_id: Some("agy-mid".into()),
+            cwd: Some(repo.to_string_lossy().into_owned()),
+            invocation_num: Some(7),
+            ..Default::default()
+        },
+        &mut out3,
+        now + 3.0,
+    )
+    .unwrap());
+    let elapsed = t0.elapsed();
+    lock_conn.execute_batch("ROLLBACK").unwrap();
+    assert!(
+        elapsed < Duration::from_millis(5),
+        "steady-state miss must not open SQLite (took {elapsed:?})"
+    );
+}
