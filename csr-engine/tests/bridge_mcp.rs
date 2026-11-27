@@ -177,6 +177,17 @@ async fn two_bound_sessions_publish_pull_page_ack_mute_and_reject_unbound_or_imp
 
     let (room, worktree) =
         scope::resolve_room(&repo, std::time::Instant::now() + Duration::from_secs(5)).unwrap();
+    struct ChildGuard(std::process::Child);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let child_b = ChildGuard(Command::new("sleep").arg("60").spawn().unwrap());
+    let proc_a = scope::proc_info(std::process::id()).expect("self proc_info");
+    let proc_b = scope::proc_info(child_b.0.id()).expect("child proc_info");
+
     let bridge_store = BridgeStore::open(&store::default_path(&keep)).unwrap();
     let now = store::now_secs();
     store::explicit_join(
@@ -187,7 +198,7 @@ async fn two_bound_sessions_publish_pull_page_ack_mute_and_reject_unbound_or_imp
             session: "claude-a".into(),
             worktree: worktree.clone(),
         },
-        Some((11_001, 500_000)),
+        Some((proc_a.pid, proc_a.started_at_us)),
         now,
     )
     .unwrap();
@@ -199,22 +210,22 @@ async fn two_bound_sessions_publish_pull_page_ack_mute_and_reject_unbound_or_imp
             session: "agy-b".into(),
             worktree,
         },
-        Some((11_002, 600_000)),
+        Some((proc_b.pid, proc_b.started_at_us)),
         now,
     )
     .unwrap();
     drop(bridge_store);
 
     let chain_a = vec![ProcInfo {
-        pid: 11_001,
+        pid: proc_a.pid,
         ppid: 1,
-        started_at_us: 500_000,
+        started_at_us: proc_a.started_at_us,
         comm: "claude".into(),
     }];
     let chain_b = vec![ProcInfo {
-        pid: 11_002,
+        pid: proc_b.pid,
         ppid: 1,
-        started_at_us: 600_000,
+        started_at_us: proc_b.started_at_us,
         comm: "agy".into(),
     }];
     let chain_unbound = vec![ProcInfo {

@@ -64,6 +64,7 @@ fn enroll(
     worktree: &Path,
     now: f64,
 ) {
+    let live = scope::proc_info(std::process::id());
     store
         .upsert_session(
             &SessionRecord {
@@ -71,8 +72,8 @@ fn enroll(
                 provider,
                 room: room.to_string(),
                 worktree: worktree.to_string_lossy().into_owned(),
-                agent_pid: Some(std::process::id()),
-                agent_started_at: Some(1_700_000_000),
+                agent_pid: live.as_ref().map(|i| i.pid),
+                agent_started_at: live.as_ref().map(|i| i.started_at_us),
                 last_seen: now,
                 muted_until: None,
                 left_at: None,

@@ -185,6 +185,10 @@ pub fn proc_info(pid: u32) -> Option<ProcInfo> {
         return None;
     }
     let info = unsafe { info.assume_init() };
+    // BSD SZOMB == 5: process already exited and is awaiting parent wait().
+    if info.pbi_status == 5 {
+        return None;
+    }
     let started_at_us = (info.pbi_start_tvsec as i64)
         .saturating_mul(1_000_000)
         .saturating_add(info.pbi_start_tvusec as i64);
@@ -241,6 +245,9 @@ pub fn proc_info(pid: u32) -> Option<ProcInfo> {
     let comm = stat[open + 1..close].to_string();
     let rest: Vec<&str> = stat[close + 2..].split_whitespace().collect();
     // After ')': index 0 is state, index 1 is ppid, index 19 is starttime (field 22).
+    if matches!(rest.first().copied(), Some("Z" | "X" | "x")) {
+        return None;
+    }
     let ppid: u32 = rest.get(1)?.parse().ok()?;
     let started_at_us: i64 = rest.get(19)?.parse().ok()?;
     Some(ProcInfo {
@@ -254,6 +261,24 @@ pub fn proc_info(pid: u32) -> Option<ProcInfo> {
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub fn proc_info(_pid: u32) -> Option<ProcInfo> {
     None
+}
+
+/// True when `pid` is currently alive with the exact recorded process start time.
+/// Returns `false` if the process exited, its PID was reused by a newer process,
+/// or no start time was recorded to verify identity.
+pub fn is_agent_process_alive(pid: u32, started_at_us: Option<i64>) -> bool {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        let Some(expected) = started_at_us else {
+            return false;
+        };
+        proc_info(pid).is_some_and(|info| info.started_at_us == expected)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (pid, started_at_us);
+        true
+    }
 }
 
 /// Walk the process tree starting at `start_pid` upward (nearest-first).

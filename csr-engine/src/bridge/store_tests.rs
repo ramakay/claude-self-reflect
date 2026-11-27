@@ -704,7 +704,24 @@ fn mid_turn_addressed_delivery_cap_fast_signal_and_stop_urgent_guards() {
 
 #[test]
 fn second_session_in_same_checkout_cannot_pull_firsts_addressed_item_or_impersonate() {
-    use crate::bridge::scope::{bind_mcp_with, BindResult, ProcInfo};
+    use crate::bridge::scope::{bind_mcp_with, proc_info, BindResult, ProcInfo};
+
+    struct ChildGuard(std::process::Child);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let child_b = ChildGuard(
+        std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap(),
+    );
+    let proc_a = proc_info(std::process::id()).expect("self proc_info");
+    let proc_b = proc_info(child_b.0.id()).expect("child proc_info");
 
     let (_dir, keep, store) = test_store();
     let room = room_id("/repo/.git");
@@ -715,8 +732,8 @@ fn second_session_in_same_checkout_cannot_pull_firsts_addressed_item_or_imperson
                 provider: Provider::Codex,
                 room: room.clone(),
                 worktree: "/repo".into(),
-                agent_pid: Some(1001),
-                agent_started_at: Some(50_000),
+                agent_pid: Some(proc_a.pid),
+                agent_started_at: Some(proc_a.started_at_us),
                 last_seen: 100.0,
                 muted_until: None,
                 left_at: None,
@@ -731,8 +748,8 @@ fn second_session_in_same_checkout_cannot_pull_firsts_addressed_item_or_imperson
                 provider: Provider::Codex,
                 room: room.clone(),
                 worktree: "/repo".into(),
-                agent_pid: Some(1002),
-                agent_started_at: Some(60_000),
+                agent_pid: Some(proc_b.pid),
+                agent_started_at: Some(proc_b.started_at_us),
                 last_seen: 100.0,
                 muted_until: None,
                 left_at: None,
@@ -759,9 +776,9 @@ fn second_session_in_same_checkout_cannot_pull_firsts_addressed_item_or_imperson
 
     // sess-b binds ONLY as sess-b, never as sess-a.
     let chain_b = vec![ProcInfo {
-        pid: 1002,
+        pid: proc_b.pid,
         ppid: 1,
-        started_at_us: 60_000,
+        started_at_us: proc_b.started_at_us,
         comm: "codex".into(),
     }];
     match bind_mcp_with(&store, &chain_b, None, None, None, 102.0) {
@@ -1297,5 +1314,243 @@ fn answer_addressed_to_asker_delivers_despite_asker_in_chain() {
     assert_eq!(
         bcast.recipients, 0,
         "unaddressed broadcast must still skip sessions in its chain"
+    );
+}
+
+#[test]
+fn dead_pid_bound_session_is_reaped_from_peers_publish_and_status() {
+    use crate::bridge::scope::{self, proc_info};
+
+    struct ChildGuard(Option<std::process::Child>);
+    impl ChildGuard {
+        fn spawn() -> (Self, (u32, i64)) {
+            let child = std::process::Command::new("sleep")
+                .arg("60")
+                .spawn()
+                .expect("spawn sleep");
+            let info = proc_info(child.id()).expect("child proc_info");
+            (Self(Some(child)), (info.pid, info.started_at_us))
+        }
+        fn kill_and_wait(&mut self) {
+            if let Some(mut c) = self.0.take() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+        }
+    }
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            self.kill_and_wait();
+        }
+    }
+
+    let (dir, keep, store) = test_store();
+    scope::set_enabled(&keep, true, "test", &[Provider::Claude, Provider::Agy]).unwrap();
+    let room = room_id("/tmp/repo-f10/.git");
+    let now = 900_000.0;
+    let host_proc = proc_info(std::process::id()).expect("self proc_info");
+
+    explicit_join(
+        &store,
+        &room,
+        &Origin {
+            provider: Provider::Claude,
+            session: "host".into(),
+            worktree: "/tmp/repo-f10".into(),
+        },
+        Some((host_proc.pid, host_proc.started_at_us)),
+        now,
+    )
+    .unwrap();
+
+    // 1. Enroll peer bound to a real child PID, seed a pending addressed item,
+    //    then kill the child: has_other_active_peer reaps it and marks left_at.
+    let (mut child1, agent1) = ChildGuard::spawn();
+    explicit_join(
+        &store,
+        &room,
+        &Origin {
+            provider: Provider::Agy,
+            session: "dead-peer-1".into(),
+            worktree: "/tmp/repo-f10".into(),
+        },
+        Some(agent1),
+        now,
+    )
+    .unwrap();
+
+    assert!(store
+        .has_other_active_peer(&room, "host", now + 1.0)
+        .unwrap());
+    let mut seed = make_req(
+        &room,
+        Provider::Claude,
+        "host",
+        ItemKind::Ask,
+        "Pending ask before child exits",
+        "f10-seed-1",
+        now + 1.0,
+    );
+    seed.to = Some("dead-peer-1".into());
+    let seeded = store.publish(seed, Some(&keep)).unwrap();
+    assert_eq!(seeded.recipients, 1);
+    assert!(has_addressed_signal(&keep, "dead-peer-1"));
+    assert!(has_enrolled_marker(&keep, "dead-peer-1"));
+    assert_eq!(store.summary_stats(now + 2.0).unwrap().0, 2);
+    assert_eq!(store.summary_stats(now + 2.0).unwrap().2, 1);
+
+    child1.kill_and_wait();
+
+    assert!(
+        !store
+            .has_other_active_peer(&room, "host", now + 5.0)
+            .unwrap(),
+        "killed child peer must not count as active"
+    );
+    let reaped1 = store.session_by_id("dead-peer-1").unwrap().unwrap();
+    assert!(reaped1.left_at.is_some(), "dead peer must have left_at set");
+    assert!(!has_addressed_signal(&keep, "dead-peer-1"));
+    assert!(!has_enrolled_marker(&keep, "dead-peer-1"));
+
+    // New publish gets 0 rows for the dead peer, and status counts it out (0 pending).
+    let after = store
+        .publish(
+            make_req(
+                &room,
+                Provider::Claude,
+                "host",
+                ItemKind::FileChanged,
+                "Edit after dead peer exited",
+                "f10-after-1",
+                now + 6.0,
+            ),
+            Some(&keep),
+        )
+        .unwrap();
+    assert_eq!(after.recipients, 0);
+    let (sessions, _items, pending) = store.summary_stats(now + 6.0).unwrap();
+    assert_eq!(sessions, 1, "status must count only the live host");
+    assert_eq!(pending, 0, "dead peer pending inbox rows must be cleared");
+    let snap = store.room_snapshot(&room, None, 10, now + 6.0).unwrap();
+    assert_eq!(snap.peers.len(), 1);
+    assert_eq!(snap.peers[0].session, "host");
+
+    // 2. Direct publish fan-out reaps a dead child on its own (0 inbox rows, left_at set).
+    let (mut child2, agent2) = ChildGuard::spawn();
+    explicit_join(
+        &store,
+        &room,
+        &Origin {
+            provider: Provider::Codex,
+            session: "dead-peer-2".into(),
+            worktree: "/tmp/repo-f10".into(),
+        },
+        Some(agent2),
+        now + 7.0,
+    )
+    .unwrap();
+    child2.kill_and_wait();
+
+    let pub2 = store
+        .publish(
+            make_req(
+                &room,
+                Provider::Claude,
+                "host",
+                ItemKind::Decision,
+                "Direct publish reaps dead child",
+                "f10-direct-pub",
+                now + 8.0,
+            ),
+            Some(&keep),
+        )
+        .unwrap();
+    assert_eq!(pub2.recipients, 0);
+    assert!(
+        store
+            .session_by_id("dead-peer-2")
+            .unwrap()
+            .unwrap()
+            .left_at
+            .is_some(),
+        "publish fan-out must set left_at on dead peer"
+    );
+
+    // 3. Status (summary_stats) reaps both a dead child and a reused-PID start-time mismatch.
+    let (mut child3, agent3) = ChildGuard::spawn();
+    explicit_join(
+        &store,
+        &room,
+        &Origin {
+            provider: Provider::Agy,
+            session: "dead-peer-3".into(),
+            worktree: "/tmp/repo-f10".into(),
+        },
+        Some(agent3),
+        now + 9.0,
+    )
+    .unwrap();
+    explicit_join(
+        &store,
+        &room,
+        &Origin {
+            provider: Provider::Agy,
+            session: "reused-pid-peer".into(),
+            worktree: "/tmp/repo-f10".into(),
+        },
+        Some((host_proc.pid, host_proc.started_at_us - 1)),
+        now + 9.0,
+    )
+    .unwrap();
+    child3.kill_and_wait();
+
+    let (sessions3, _, _) = store.summary_stats(now + 10.0).unwrap();
+    assert_eq!(
+        sessions3, 1,
+        "status must exclude dead and mismatched-start-time peers"
+    );
+    assert!(store
+        .session_by_id("dead-peer-3")
+        .unwrap()
+        .unwrap()
+        .left_at
+        .is_some());
+    assert!(store
+        .session_by_id("reused-pid-peer")
+        .unwrap()
+        .unwrap()
+        .left_at
+        .is_some());
+
+    // 4. Daemon relay timer (codex::tail_once with no rollouts) also reaps dead peers.
+    let (mut child4, agent4) = ChildGuard::spawn();
+    explicit_join(
+        &store,
+        &room,
+        &Origin {
+            provider: Provider::Agy,
+            session: "dead-peer-4".into(),
+            worktree: "/tmp/repo-f10".into(),
+        },
+        Some(agent4),
+        now + 11.0,
+    )
+    .unwrap();
+    child4.kill_and_wait();
+
+    let empty_codex = dir.path().join("empty-codex");
+    std::fs::create_dir_all(&empty_codex).unwrap();
+    assert_eq!(
+        crate::bridge::codex::tail_once(&keep, &empty_codex, now + 12.0).unwrap(),
+        0
+    );
+    assert!(
+        store
+            .session_by_id("dead-peer-4")
+            .unwrap()
+            .unwrap()
+            .left_at
+            .is_some(),
+        "relay timer must reap dead PID-bound sessions even with no Codex rollouts"
     );
 }

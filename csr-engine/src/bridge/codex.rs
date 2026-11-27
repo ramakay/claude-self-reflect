@@ -186,38 +186,54 @@ fn is_injected_bridge_record(val: &Value) -> bool {
 }
 
 /// Run one incremental tail pass over recent Codex rollouts using the default
-/// `<keep>` and `$CODEX_HOME` (used by the 2 s relay timer).
+/// `<keep>` and `$CODEX_HOME` (used by the 2 s relay timer), and reap any dead
+/// PID-bound bridge sessions.
 pub fn tail_default() -> usize {
     let keep = private::default_root();
     if !scope::is_enabled(&keep) {
         return 0;
     }
-    let Some(home) = dirs::home_dir() else {
-        return 0;
-    };
-    let codex_dir = install_codex::codex_home(&home);
-    if !codex_dir.is_dir() {
-        return 0;
+    let now = store::now_secs();
+    let codex_dir = dirs::home_dir().map(|h| install_codex::codex_home(&h));
+    match codex_dir {
+        Some(dir) if dir.is_dir() => tail_once(&keep, &dir, now).unwrap_or(0),
+        _ => {
+            let db_path = store::default_path(&keep);
+            if db_path.is_file() {
+                if let Ok(store) = BridgeStore::open_for_hook(&db_path) {
+                    let _ = store.reap_dead_sessions(None, now);
+                }
+            }
+            0
+        }
     }
-    tail_once(&keep, &codex_dir, store::now_secs()).unwrap_or(0)
 }
 
 /// Tail active Codex rollouts under `<codex_dir>/sessions/**/rollout-*.jsonl`,
 /// persisting newly extracted items and advancing `bridge_offsets` ONLY after
-/// each file's items commit. Returns the number of newly published items.
+/// each file's items commit. Also reaps dead PID-bound sessions when `bridge.db`
+/// already exists. Returns the number of newly published items.
 pub fn tail_once(keep: &Path, codex_dir: &Path, now: f64) -> Result<usize> {
     if !scope::is_enabled(keep) {
         return Ok(0);
     }
+    let db_path = store::default_path(keep);
     let sessions_dir = codex_dir.join("sessions");
-    if !sessions_dir.is_dir() {
-        return Ok(0);
-    }
-    let files = collect_recent_rollouts(&sessions_dir, now - TAIL_MAX_AGE_SECS);
+    let files = if sessions_dir.is_dir() {
+        collect_recent_rollouts(&sessions_dir, now - TAIL_MAX_AGE_SECS)
+    } else {
+        Vec::new()
+    };
     if files.is_empty() {
+        if db_path.is_file() {
+            if let Ok(store) = BridgeStore::open_for_hook(&db_path) {
+                let _ = store.reap_dead_sessions(None, now);
+            }
+        }
         return Ok(0);
     }
-    let store = BridgeStore::open_for_hook(&store::default_path(keep))?;
+    let store = BridgeStore::open_for_hook(&db_path)?;
+    let _ = store.reap_dead_sessions(None, now);
     let mut total_published = 0usize;
     let mut remaining_budget = TAIL_READ_BUDGET_BYTES;
 

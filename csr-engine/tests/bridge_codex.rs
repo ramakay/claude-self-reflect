@@ -465,7 +465,7 @@ fn stale_codex_rollout_never_enrolls_and_pidless_session_expires_after_idle_wind
         &store,
         &room,
         &claude_origin,
-        Some((std::process::id(), 1_700_000_000)),
+        scope::proc_info(std::process::id()).map(|i| (i.pid, i.started_at_us)),
         now,
     )
     .unwrap();

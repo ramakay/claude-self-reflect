@@ -21,6 +21,7 @@ use super::item::{
     Provider, Trust,
 };
 use super::sanitize::{sanitize_body, sanitize_data, sanitize_summary};
+use super::scope;
 use super::{
     DEFAULT_TTL_SECS, MAX_CHAIN_LEN, MAX_TOTAL_BODY_BYTES, PULL_PAGE_BYTES, PUSH_MAX_ITEMS, SCHEMA,
 };
@@ -589,9 +590,35 @@ impl BridgeStore {
             Ok(())
         })?;
         if let Some(keep) = self.path.parent() {
+            clear_addressed_signal(keep, session);
             clear_enrolled_marker(keep, session);
         }
         Ok(())
+    }
+
+    fn clear_reaped_markers(&self, reaped: &[String]) {
+        if !reaped.is_empty() {
+            if let Some(keep) = self.path.parent() {
+                for sid in reaped {
+                    clear_addressed_signal(keep, sid);
+                    clear_enrolled_marker(keep, sid);
+                }
+            }
+        }
+    }
+
+    /// Reap PID-bound sessions whose OS process exited or whose PID was reused
+    /// (different `agent_started_at`), marking `left_at` and clearing pending
+    /// inbox rows. Performs zero SQLite writes when all sessions are alive.
+    pub fn reap_dead_sessions(&self, room: Option<&str>, now: f64) -> Result<usize> {
+        let (reaped, persisted) =
+            self.with_conn(|conn| reap_dead_sessions_conn(conn, room, now))?;
+        if persisted {
+            self.clear_reaped_markers(&reaped);
+            Ok(reaped.len())
+        } else {
+            Ok(0)
+        }
     }
 
     /// Mute deliveries to `session` until `until` (or indefinitely if `None`).
@@ -661,7 +688,7 @@ impl BridgeStore {
         let expires_at = req.observed_at + ttl;
         let id = item_id(&req.room, &req.origin.session, req.kind, &req.event_key);
 
-        let (outcome, wake_sids, addressed_sids) = self.with_conn(|conn| {
+        let (outcome, wake_sids, addressed_sids, reaped) = self.with_conn(|conn| {
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
 
             // Idempotent retry: return existing item if already committed.
@@ -674,6 +701,7 @@ impl BridgeStore {
                         recipients: 0,
                         redacted_secrets: total_hits,
                     },
+                    Vec::new(),
                     Vec::new(),
                     Vec::new(),
                 ));
@@ -725,6 +753,10 @@ impl BridgeStore {
             };
             item.validate()?;
 
+            // Reap dead PID-bound sessions in this room before fan-out so exited
+            // peers get left_at set, their stale inbox rows cleared, and 0 new rows.
+            let reaped = reap_dead_sessions_tx(&tx, Some(&item.room), req.observed_at)?;
+
             // Fan out inbox rows atomically to enrolled, active, unmuted peers in the same room.
             // For stream-only kinds (`turn`), if no active subscriber exists, write ZERO rows
             // (no bridge_items row, no bridge_bodies row, no wake).
@@ -740,6 +772,7 @@ impl BridgeStore {
                     },
                     Vec::new(),
                     Vec::new(),
+                    reaped,
                 ));
             }
 
@@ -809,9 +842,11 @@ impl BridgeStore {
                 },
                 wake_sids,
                 addressed_sids,
+                reaped,
             ))
         })?;
 
+        self.clear_reaped_markers(&reaped);
         if let Some(keep) = keep_for_wake {
             for sid in &addressed_sids {
                 touch_addressed_signal(keep, sid);
@@ -1170,7 +1205,8 @@ impl BridgeStore {
         limit: usize,
         now: f64,
     ) -> Result<RoomSnapshot> {
-        self.with_conn(|conn| {
+        let (snap, reaped, persisted) = self.with_conn(|conn| {
+            let (dead, persisted) = reap_dead_sessions_conn(conn, Some(room), now)?;
             let pidless_cutoff = now - PIDLESS_IDLE_SECS;
             let mut peer_stmt = conn.prepare(
                 "SELECT session, provider, room, worktree, agent_pid, agent_started_at, last_seen, muted_until, left_at
@@ -1180,9 +1216,12 @@ impl BridgeStore {
                    AND (agent_pid IS NOT NULL OR last_seen >= ?2)
                  ORDER BY last_seen DESC",
             )?;
-            let peers = peer_stmt
+            let mut peers = peer_stmt
                 .query_map(params![room, pidless_cutoff], row_to_session)?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
+            if !persisted && !dead.is_empty() {
+                peers.retain(|p| !dead.contains(&p.session));
+            }
 
             let unread_count = if let Some(viewer) = viewer_session {
                 let n: i64 = conn.query_row(
@@ -1221,17 +1260,26 @@ impl BridgeStore {
                 let deliveries = load_deliveries(conn, &item.id, now)?;
                 items.push(ItemView { item, deliveries });
             }
-            Ok(RoomSnapshot {
-                peers,
-                unread_count,
-                items,
-            })
-        })
+            Ok((
+                RoomSnapshot {
+                    peers,
+                    unread_count,
+                    items,
+                },
+                dead,
+                persisted,
+            ))
+        })?;
+        if persisted {
+            self.clear_reaped_markers(&reaped);
+        }
+        Ok(snap)
     }
 
     /// Cheap fingerprint of `bridge.db` changes for the pane's redraw gate.
     pub fn room_fingerprint(&self, room: &str, now: f64) -> Result<u64> {
-        self.with_conn(|conn| {
+        let (fp, reaped, persisted) = self.with_conn(|conn| {
+            let (dead, persisted) = reap_dead_sessions_conn(conn, Some(room), now)?;
             use std::hash::{Hash, Hasher};
             let mut h = std::collections::hash_map::DefaultHasher::new();
             let (max_seq, count): (i64, i64) = conn.query_row(
@@ -1249,7 +1297,7 @@ impl BridgeStore {
                 |r| Ok((r.get(0)?, r.get::<_, Option<i64>>(1)?.unwrap_or(0))),
             )?;
             let pidless_cutoff = now - PIDLESS_IDLE_SECS;
-            let peer_count: i64 = conn.query_row(
+            let mut peer_count: i64 = conn.query_row(
                 "SELECT COUNT(*) FROM bridge_sessions
                  WHERE room = ?1
                    AND left_at IS NULL
@@ -1257,9 +1305,16 @@ impl BridgeStore {
                 params![room, pidless_cutoff],
                 |r| r.get(0),
             )?;
+            if !persisted && !dead.is_empty() {
+                peer_count = (peer_count - dead.len() as i64).max(0);
+            }
             (max_seq, count, inbox_sig, peer_count).hash(&mut h);
-            Ok(h.finish())
-        })
+            Ok((h.finish(), dead, persisted))
+        })?;
+        if persisted {
+            self.clear_reaped_markers(&reaped);
+        }
+        Ok(fp)
     }
 
     /// Read saved `(inode, offset)` for a tailed file (Codex rollouts).
@@ -1305,38 +1360,53 @@ impl BridgeStore {
         })
     }
 
-    /// True when at least one other active session (not left, and either PID-bound
-    /// or seen within `PIDLESS_IDLE_SECS`) is enrolled in `room`.
+    /// True when at least one other active session (not left, and either alive
+    /// with its recorded PID + start time or PID-less within `PIDLESS_IDLE_SECS`)
+    /// is enrolled in `room`.
     pub fn has_other_active_peer(&self, room: &str, self_session: &str, now: f64) -> Result<bool> {
         let cutoff = now - PIDLESS_IDLE_SECS;
-        self.with_conn(|conn| {
-            let exists: Option<i64> = conn
-                .query_row(
-                    "SELECT 1 FROM bridge_sessions
-                     WHERE room = ?1
-                       AND session != ?2
-                       AND left_at IS NULL
-                       AND (agent_pid IS NOT NULL OR last_seen >= ?3)
-                     LIMIT 1",
-                    params![room, self_session, cutoff],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            Ok(exists.is_some())
-        })
+        let (has_peer, reaped, persisted) = self.with_conn(|conn| {
+            let (dead, persisted) = reap_dead_sessions_conn(conn, Some(room), now)?;
+            let mut stmt = conn.prepare(
+                "SELECT session FROM bridge_sessions
+                 WHERE room = ?1
+                   AND session != ?2
+                   AND left_at IS NULL
+                   AND (agent_pid IS NOT NULL OR last_seen >= ?3)",
+            )?;
+            let rows = stmt
+                .query_map(params![room, self_session, cutoff], |r| {
+                    r.get::<_, String>(0)
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let found = if persisted || dead.is_empty() {
+                !rows.is_empty()
+            } else {
+                rows.iter().any(|s| !dead.contains(s))
+            };
+            Ok((found, dead, persisted))
+        })?;
+        if persisted {
+            self.clear_reaped_markers(&reaped);
+        }
+        Ok(has_peer)
     }
 
     /// List all active rooms and session counts (for CLI status).
     pub fn summary_stats(&self, now: f64) -> Result<(usize, usize, usize)> {
-        self.with_conn(|conn| {
+        let (stats, reaped, persisted) = self.with_conn(|conn| {
+            let (dead, persisted) = reap_dead_sessions_conn(conn, None, now)?;
             let pidless_cutoff = now - PIDLESS_IDLE_SECS;
-            let sessions: i64 = conn.query_row(
+            let mut sessions: i64 = conn.query_row(
                 "SELECT COUNT(*) FROM bridge_sessions
                  WHERE left_at IS NULL
                    AND (agent_pid IS NOT NULL OR last_seen >= ?1)",
                 params![pidless_cutoff],
                 |r| r.get(0),
             )?;
+            if !persisted && !dead.is_empty() {
+                sessions = (sessions - dead.len() as i64).max(0);
+            }
             let items: i64 = conn.query_row(
                 "SELECT COUNT(*) FROM bridge_items WHERE expires_at > ?1",
                 params![now],
@@ -1349,8 +1419,102 @@ impl BridgeStore {
                 params![now],
                 |r| r.get(0),
             )?;
-            Ok((sessions as usize, items as usize, pending as usize))
-        })
+            Ok((
+                (sessions as usize, items as usize, pending as usize),
+                dead,
+                persisted,
+            ))
+        })?;
+        if persisted {
+            self.clear_reaped_markers(&reaped);
+        }
+        Ok(stats)
+    }
+}
+
+fn collect_dead_pid_sessions(conn: &Connection, room: Option<&str>) -> Result<Vec<String>> {
+    let rows: Vec<(String, i64, Option<i64>)> = match room {
+        Some(r) => {
+            let mut stmt = conn.prepare(
+                "SELECT session, agent_pid, agent_started_at FROM bridge_sessions
+                 WHERE left_at IS NULL AND agent_pid IS NOT NULL AND room = ?1",
+            )?;
+            let out = stmt
+                .query_map(params![r], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            out
+        }
+        None => {
+            let mut stmt = conn.prepare(
+                "SELECT session, agent_pid, agent_started_at FROM bridge_sessions
+                 WHERE left_at IS NULL AND agent_pid IS NOT NULL",
+            )?;
+            let out = stmt
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            out
+        }
+    };
+    let mut dead = Vec::new();
+    for (session, pid_raw, started_at) in rows {
+        let alive = u32::try_from(pid_raw)
+            .ok()
+            .is_some_and(|pid| scope::is_agent_process_alive(pid, started_at));
+        if !alive {
+            dead.push(session);
+        }
+    }
+    Ok(dead)
+}
+
+fn mark_sessions_left_tx(tx: &Connection, sessions: &[String], now: f64) -> Result<()> {
+    for session in sessions {
+        tx.execute(
+            "UPDATE bridge_sessions SET left_at = ?2 WHERE session = ?1 AND left_at IS NULL",
+            params![session, now],
+        )?;
+        tx.execute(
+            "UPDATE bridge_inbox SET state = 'acked', acked_at = ?2
+             WHERE recipient = ?1 AND state != 'acked'",
+            params![session, now],
+        )?;
+    }
+    Ok(())
+}
+
+fn reap_dead_sessions_tx(tx: &Connection, room: Option<&str>, now: f64) -> Result<Vec<String>> {
+    let dead = collect_dead_pid_sessions(tx, room)?;
+    if !dead.is_empty() {
+        mark_sessions_left_tx(tx, &dead, now)?;
+    }
+    Ok(dead)
+}
+
+fn reap_dead_sessions_conn(
+    conn: &mut Connection,
+    room: Option<&str>,
+    now: f64,
+) -> Result<(Vec<String>, bool)> {
+    let dead = collect_dead_pid_sessions(conn, room)?;
+    if dead.is_empty() {
+        return Ok((dead, true));
+    }
+    match conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) {
+        Ok(tx) => {
+            mark_sessions_left_tx(&tx, &dead, now)?;
+            tx.commit()?;
+            Ok((dead, true))
+        }
+        Err(e) => {
+            let err: anyhow::Error = e.into();
+            if is_busy_error(&err) {
+                Ok((dead, false))
+            } else {
+                Err(err)
+            }
+        }
     }
 }
 

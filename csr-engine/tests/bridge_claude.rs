@@ -451,7 +451,7 @@ fn thousand_run_latency_miss_path_and_hit_path_under_25ms_p99() {
     let (room, worktree) =
         scope::resolve_room(&repo, Instant::now() + Duration::from_secs(5)).unwrap();
     let store = BridgeStore::open(&store::default_path(&keep)).unwrap();
-    let live_pid = Some((std::process::id(), 1_700_000_000));
+    let live_pid = scope::proc_info(std::process::id()).map(|i| (i.pid, i.started_at_us));
     store::explicit_join(
         &store,
         &room,
