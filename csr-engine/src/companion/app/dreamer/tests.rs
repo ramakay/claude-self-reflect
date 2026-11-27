@@ -540,3 +540,5 @@ mod dream_fork_tests;
 
 #[path = "tests/switch_tests.rs"]
 mod switch_tests;
+
+mod neon_tests;

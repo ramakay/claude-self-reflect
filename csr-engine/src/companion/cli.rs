@@ -23,7 +23,7 @@ pub enum CompanionCmd {
         #[command(subcommand)]
         command: PluginCmd,
     },
-    /// Local multi-agent live bridge (Claude Code, Codex, agy).
+    Reader(super::neon::ReaderArgs),
     Bridge(crate::bridge::cli::BridgeArgs),
 }
 
@@ -149,7 +149,6 @@ pub fn run(args: &CompanionArgs) -> i32 {
                 eprintln!("companion pane: not yet ported");
                 return 2;
             }
-            // A watching pane lives long and draws in bursts: give freed frames back.
             if args.watch {
                 crate::malloc_role::prepare_burst_process(crate::malloc_role::Role::Pane);
                 // What woke a resting pane: taken here, before any thread, exactly once.
@@ -205,6 +204,7 @@ pub fn run(args: &CompanionArgs) -> i32 {
             println!("{}", serde_json::to_string(&out)?);
             Ok(())
         }),
+        CompanionCmd::Reader(args) => super::neon::run(args),
         CompanionCmd::Private { command } => run_private(command),
         CompanionCmd::Serve(args) => {
             crate::malloc_role::prepare_burst_process(crate::malloc_role::Role::Relay);

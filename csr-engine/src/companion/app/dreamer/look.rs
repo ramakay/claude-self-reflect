@@ -124,6 +124,7 @@ async fn lease(cx: &Ctx, step: Step, busy: bool) -> bool {
 /// the model of the step that started the look.
 #[derive(Clone, Debug)]
 pub struct Spent {
+    pub neon: bool,
     pub usage: Value,
     pub model: Option<String>,
 }
@@ -134,6 +135,9 @@ fn spent_fields(spent: Option<&Spent>) -> Map<String, Value> {
         return fields;
     };
     let mut usage = Map::new();
+    if spent.neon {
+        fields.insert("reader".into(), json!("neon"));
+    }
     for name in [
         "input_tokens",
         "output_tokens",
@@ -377,12 +381,13 @@ async fn look(
         own_chapter(soonish(agent, base)).await?;
         return Ok(());
     }
-    if !can_afford(&pace, last_step) {
+    let outside = out(cx);
+    let neon = outside.neon();
+    if neon.is_none() && !can_afford(&pace, last_step) {
         let chapter = own_chapter(soonish(agent, base)).await?;
         let extra = more(cx, &pace, last_step, began, &reason, trigger);
         return look_came_to(cx, tenure, "budget", &chapter, base, 0., None, extra).await;
     }
-    let outside = out(cx);
     let full = (outside.brief(&cwd, &session, cx.clock.now()).await).unwrap_or_default();
     // The brief carries the agents as a machine envelope. It is read for who is running and which
     // of the claimed runs reported, and kept out of what the dreamer reads as CSR's memory: the
@@ -424,14 +429,22 @@ async fn look(
     // lease, a compaction): money spent is spent. Owed past the share, it holds back every look
     // after it. A fork that threw may have been paid for and says nothing of what: it is charged
     // as the guess.
-    let prompt = dream_prompt(
-        &brief,
-        &seen,
-        &known,
-        &asked,
-        &agents_text(envelope.as_ref(), &reported),
-        &threads,
-    );
+    let agents = agents_text(envelope.as_ref(), &reported);
+    let prompt = if neon.is_some() {
+        use crate::companion::neon::clean;
+        let list = |xs: &[String]| xs.iter().map(|s| clean(s)).collect::<Vec<_>>();
+        let threads: Vec<_> = threads.iter().map(|(k, v)| (clean(k), clean(v))).collect();
+        dream_prompt(
+            &clean(&brief),
+            &list(&seen),
+            &list(&known),
+            &list(&asked),
+            &clean(&agents),
+            &threads,
+        )
+    } else {
+        dream_prompt(&brief, &seen, &known, &asked, &agents, &threads)
+    };
     (outside.keep())(
         cwd.clone(),
         json!({"kind":"looking","session":session,
@@ -443,21 +456,39 @@ async fn look(
         return Ok(());
     }
     trace.forked = true;
-    let reply = match cx
-        .host
-        .call("model.fork", vec![json!({ "prompt": prompt })])
-        .await
-    {
-        Ok(reply) => reply,
-        Err(error) => {
-            trace.threw = true;
-            let charge = |current: PaceRow| PaceRow {
-                looks: current.looks + 1.,
-                dreamer: current.dreamer + guess(&current, last_step),
-                ..current
-            };
-            change_pace(cx, charge, None).await?;
-            return Err(error);
+    let reply = if let Some(seat) = &neon {
+        match seat.read(&session, &prompt, cx.clock.now() / 1000.).await {
+            Ok(value) => value,
+            Err(outcome) => {
+                trace.threw = outcome.starts_with("neon-error:");
+                trace.forked = trace.threw;
+                let chapter = own_chapter(soonish(agent, base)).await?;
+                let mut extra = more(cx, &pace, last_step, began, &reason, trigger);
+                extra.insert("reader".into(), json!("neon"));
+                extra.insert("model".into(), json!(crate::companion::neon::MODEL));
+                if trace.threw {
+                    extra.insert("tokens".into(), Value::Null);
+                }
+                return look_came_to(cx, tenure, outcome, &chapter, base, 0., None, extra).await;
+            }
+        }
+    } else {
+        match cx
+            .host
+            .call("model.fork", vec![json!({ "prompt": prompt })])
+            .await
+        {
+            Ok(reply) => reply,
+            Err(error) => {
+                trace.threw = true;
+                let charge = |current: PaceRow| PaceRow {
+                    looks: current.looks + 1.,
+                    dreamer: current.dreamer + guess(&current, last_step),
+                    ..current
+                };
+                change_pace(cx, charge, None).await?;
+                return Err(error);
+            }
         }
     };
     let has_usage = !reply["usage"].is_null();
@@ -472,7 +503,9 @@ async fn look(
         last_look: if used != 0. { used } else { current.last_look },
         ..current
     };
-    pace = change_pace(cx, pay, None).await?;
+    if neon.is_none() {
+        pace = change_pace(cx, pay, None).await?;
+    }
     if !tenure.owns().await {
         return Ok(());
     }
@@ -481,11 +514,16 @@ async fn look(
         reason = reply["reason"].as_str().map(str::to_string);
     }
     let spent = if has_usage {
-        let model = match model {
-            Some(model) => Some(model),
-            None => session_model(cx).await,
+        let model = if neon.is_some() {
+            Some(crate::companion::neon::MODEL.into())
+        } else {
+            match model {
+                Some(model) => Some(model),
+                None => session_model(cx).await,
+            }
         };
         Some(Spent {
+            neon: neon.is_some(),
             usage: reply["usage"].clone(),
             model,
         })

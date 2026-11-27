@@ -161,7 +161,13 @@ pub fn handle_hook_at(
     writer: &mut impl Write,
     now: f64,
 ) -> Result<bool> {
-    if !scope::is_enabled(keep) || is_subagent(input) {
+    if !scope::is_enabled(keep)
+        || is_subagent(input)
+        || input
+            .cwd
+            .as_deref()
+            .is_some_and(|cwd| Path::new(cwd).starts_with(keep.join("neon/work")))
+    {
         write_empty(writer);
         return Ok(false);
     }

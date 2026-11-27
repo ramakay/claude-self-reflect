@@ -1,0 +1,152 @@
+//! Opt-in reader for the Claude companion relay.
+use super::{
+    paths::{folders, now, read_json, Paths},
+    private,
+};
+use serde_json::{json, Value};
+use std::{collections::BTreeSet, path::PathBuf};
+
+mod seat;
+mod view;
+pub(crate) use view::clean;
+pub const MODEL: &str = "gemini-4-neon-high";
+
+#[derive(Debug, clap::Args)]
+pub struct ReaderArgs {
+    #[arg(value_enum, default_value = "status")]
+    action: Action,
+}
+
+#[derive(Clone, Copy, Debug, clap::ValueEnum)]
+enum Action {
+    Host,
+    Neon,
+    Status,
+}
+
+fn selected(paths: &Paths) -> bool {
+    std::env::var("CSR_NO_NEON").as_deref() != Ok("1")
+        && std::env::var_os("CSR_READER")
+            .map(|s| s.to_string_lossy().into_owned())
+            .or_else(|| std::fs::read_to_string(paths.keep.join("reader")).ok())
+            .is_some_and(|s| s.trim() == "neon")
+}
+
+fn meter(paths: &Paths) -> (Option<f64>, Value) {
+    let reading = read_json(&paths.keep.join(super::agy::FILE));
+    let group = super::array(&reading["groups"])
+        .iter()
+        .find(|g| g["name"] == "Gemini Models")
+        .cloned()
+        .unwrap_or(Value::Null);
+    (reading["at"].as_f64(), group)
+}
+
+fn weekly_left(group: &Value) -> Option<f64> {
+    super::array(&group["buckets"])
+        .iter()
+        .find(|b| b["window"] == "weekly")
+        .and_then(|b| b["left"].as_f64())
+        .filter(|n| (0.0..=1.0).contains(n))
+}
+
+pub fn run(args: &ReaderArgs) -> anyhow::Result<()> {
+    let paths = Paths::from_env();
+    if let Some(word) = match args.action {
+        Action::Host => Some("host"),
+        Action::Neon => Some("neon"),
+        Action::Status => None,
+    } {
+        private::write_atomic(&paths.keep.join("reader"), word, &paths.keep)?;
+    }
+    let (at, group) = meter(&paths);
+    let ids: BTreeSet<_> = ["neon/sessions", "neon/looks"]
+        .into_iter()
+        .flat_map(|dir| folders(&paths.keep.join(dir)))
+        .filter(|p| p.extension().is_some_and(|e| e == "json"))
+        .filter_map(|p| p.file_stem()?.to_str().map(str::to_owned))
+        .collect();
+    let sessions: Vec<_> = ids
+        .iter()
+        .filter_map(|sid| {
+            let state = read_json(&paths.kept_file("neon/sessions", sid)?);
+            Some(json!({"session":sid,"thread":state["thread"]["id"],"last_look":last(&paths,sid)}))
+        })
+        .collect();
+    let latest = sessions
+        .iter()
+        .map(|s| &s["last_look"])
+        .filter(|look| look["at"].is_number())
+        .max_by(|a, b| super::num(&a["at"]).total_cmp(&super::num(&b["at"])));
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&json!({"reader":if selected(&paths) {"neon"} else {"host"},
+        "gemini_meter":group,"weekly_left":weekly_left(&group),"meter_age_seconds":at.map(|v| now()-v),"last_neon_look":latest,"sessions":sessions}))?
+    );
+    Ok(())
+}
+
+#[derive(Clone)]
+pub struct Seat {
+    pub paths: Paths,
+    pub binary: PathBuf,
+}
+
+impl Seat {
+    pub fn selected(paths: Paths) -> Option<Self> {
+        selected(&paths).then(|| {
+            let binary = super::agy::binary(&paths.home).unwrap_or_else(|| PathBuf::from("agy"));
+            Self { paths, binary }
+        })
+    }
+}
+
+fn last(paths: &Paths, sid: &str) -> Value {
+    paths
+        .kept_file("neon/looks", sid)
+        .map_or(Value::Null, |p| read_json(&p))
+}
+
+pub(crate) fn record(paths: &Paths, row: &Value) -> std::io::Result<()> {
+    if let Some(p) = row["session"]
+        .as_str()
+        .and_then(|s| paths.kept_file("neon/looks", s))
+    {
+        let receipt = json!({"at":row["at"],"session":row["session"],"outcome":row["outcome"],"tokens":row["tokens"],"usage":row["usage"]});
+        private::write_atomic(&p, &receipt.to_string(), &paths.keep)?;
+    }
+    Ok(())
+}
+
+pub(super) fn notice(
+    paths: &Paths,
+    sid: &str,
+    now: f64,
+    existing: Option<String>,
+) -> Option<String> {
+    match (line(paths, sid, now), existing) {
+        (Some(reader), Some(notice)) => Some(format!("{reader}\n{notice}")),
+        (reader, notice) => reader.or(notice),
+    }
+}
+
+fn line(paths: &Paths, sid: &str, now: f64) -> Option<String> {
+    if !selected(paths) {
+        return None;
+    }
+    let row = last(paths, sid);
+    let outcome = row["outcome"].as_str()?;
+    if let Some(why) = outcome
+        .strip_prefix("neon-denied:")
+        .or_else(|| outcome.strip_prefix("neon-error:"))
+    {
+        return Some(format!("Neon paused: {why}"));
+    }
+    let age = ((now - row["at"].as_f64()?).max(0.) / 60.) as u64;
+    let (at, group) = meter(paths);
+    let wk = weekly_left(&group)
+        .filter(|_| at.is_some_and(|at| (0.0..=600.0).contains(&(now - at))))
+        .map(|n| format!(" · {:.0}% wk left", n * 100.))
+        .unwrap_or_default();
+    Some(format!("Read by Neon · {age}m ago{wk}"))
+}

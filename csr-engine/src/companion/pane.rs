@@ -756,11 +756,8 @@ impl Pane {
                     self.bridge_notice = None;
                 }
             }
-            if composition.notice.is_none() {
-                if let Some(summary) = bridge.offer_summary.as_ref() {
-                    composition.notice = Some(summary.clone());
-                }
-            }
+            let notice = composition.notice.or_else(|| bridge.offer_summary.clone());
+            composition.notice = super::neon::notice(&self.paths, &self.sid, now, notice);
             composition.bridge_items = super::bridge_view::popup_items_stub(&bridge.rows);
             composition.bridge = bridge;
             if self.composing {

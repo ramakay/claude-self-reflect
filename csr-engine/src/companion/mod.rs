@@ -37,6 +37,7 @@ pub mod lostmain;
 pub mod masthead;
 pub mod memo;
 pub mod native_warn;
+pub mod neon;
 pub mod note;
 pub mod pages;
 pub mod pane;

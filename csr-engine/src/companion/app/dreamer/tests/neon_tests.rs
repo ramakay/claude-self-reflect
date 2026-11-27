@@ -1,0 +1,187 @@
+use super::*;
+use crate::companion::{neon::Seat, paths::Paths};
+use std::{fs, io::Write, os::unix::fs::PermissionsExt};
+
+struct Trial {
+    r: Rig,
+    seat: Seat,
+    canary: String,
+}
+
+impl Trial {
+    fn new(enabled: bool) -> Self {
+        let r = rig(replies(&[dream_reply()]));
+        let paths = Paths::new(r.fx.dir.path().to_path_buf());
+        fs::create_dir_all(paths.projects.join("repo")).unwrap();
+        fs::create_dir_all(&paths.keep).unwrap();
+        if enabled {
+            fs::write(paths.keep.join("reader"), "neon").unwrap();
+        }
+        let binary = paths.home.join("stand-in");
+        fs::write(
+            &binary,
+            include_str!("../../../../../tests/fixtures/companion/neon-agy.sh"),
+        )
+        .unwrap();
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
+        let seat = Seat {
+            paths: paths.clone(),
+            binary,
+        };
+        *r.out.reader.lock().unwrap() = Seat::selected(paths).map(|_| seat.clone());
+        let canary = format!("ghp_{}", "a".repeat(36));
+        let trial = Self { r, seat, canary };
+        trial.append(json!({"type":"user","message":{"content":"Before the boundary"}}));
+        trial.append(json!({"type":"system","subtype":"compact_boundary"}));
+        trial.append(
+            json!({"type":"user","isCompactSummary":true,"message":{"content":"Kept summary"}}),
+        );
+        trial.append(
+            json!({"type":"user","message":{"content":format!("Initial request {}",trial.canary)}}),
+        );
+        trial.append(json!({"type":"assistant","message":{"content":[
+            {"type":"thinking","thinking":"PRIVATE THOUGHT"},{"type":"image","source":{"data":"IMAGE DATA"}},
+            {"type":"text","text":"[[CSR:BRIDGE]] bridge body"},{"type":"tool_use","id":"x","name":"csr_bridge_pull","input":{}},
+            {"type":"tool_use","id":"y","name":"Read","input":{"file_path":"demo.txt"}}
+        ]}}));
+        trial.append(json!({"type":"user","message":{"content":[
+            {"type":"tool_result","tool_use_id":"x","content":"CSR PAYLOAD"},
+            {"type":"tool_result","tool_use_id":"y","content":format!("Tool receipt {}",trial.canary)}
+        ]}}));
+        trial.meter(0.41, 0.);
+        trial
+    }
+
+    fn append(&self, row: Value) {
+        let mut file = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(
+                self.seat
+                    .paths
+                    .projects
+                    .join("repo")
+                    .join(format!("{SID}.jsonl")),
+            )
+            .unwrap();
+        writeln!(file, "{row}").unwrap();
+    }
+
+    fn meter(&self, left: f64, age: f64) {
+        let now = self.r.cx().clock.now() / 1000.;
+        fs::write(self.seat.paths.keep.join("agy-usage.json"),json!({"at":now-age,"groups":[{"name":"Gemini Models","buckets":[{"window":"weekly","left":left}]}]}).to_string()).unwrap();
+    }
+
+    fn output(&self, name: &str) -> String {
+        fs::read_to_string(self.seat.paths.keep.join("neon").join(name)).unwrap_or_default()
+    }
+
+    async fn look(&self) {
+        let cx = self.r.cx();
+        let outside: Arc<dyn outside::Outside> = self.r.out.clone();
+        install(&cx, &outside);
+        look::dream(&cx, 100., 6., None, look::Trigger::Main)
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn host_selection_starts_zero_agy_children() {
+    let t = Trial::new(false);
+    t.r.go(12).await;
+    assert!(t.r.band_has(NOTES_READ).await);
+    assert_eq!(t.r.forks().len(), 1);
+    assert_eq!(t.output("calls").lines().count(), 0);
+}
+
+#[tokio::test]
+async fn neon_stdin_reaches_cards_without_a_claude_fork_or_charge() {
+    let t = Trial::new(true);
+    t.look().await;
+    assert!(t.r.forks().is_empty());
+    assert_eq!(t.output("calls").lines().count(), 1);
+    let input = t.output("stdin");
+    for wanted in [
+        "Initial request",
+        "Kept summary",
+        "Tool receipt",
+        "demo.txt",
+    ] {
+        assert!(input.contains(wanted), "{wanted}");
+    }
+    for absent in [
+        t.canary.as_str(),
+        "Before the boundary",
+        "PRIVATE THOUGHT",
+        "IMAGE DATA",
+        "CSR PAYLOAD",
+        "bridge body",
+    ] {
+        assert!(!input.contains(absent), "{absent}");
+    }
+    let args = t.output("argv");
+    assert!(!args.contains("Initial request") && !args.contains("One session reading"));
+    assert_eq!(t.output("child-env").trim(), "1 1");
+    let record = t.r.looks().pop().unwrap();
+    assert_eq!(record["reader"], "neon");
+    assert_eq!(record["model"], crate::companion::neon::MODEL);
+    assert_eq!(record["same_page"]["line"], "You asked for a test.");
+    assert_eq!(record["confusing_claude"][0]["line"], "A missed request");
+    assert_eq!(record["tokens"], 19);
+    let cards = crate::companion::same_page::card(
+        &json!({"dream_records":[record]}),
+        &json!({"id":SID}),
+        vec![],
+    );
+    assert!(cards[0]["line"]
+        .as_str()
+        .unwrap()
+        .contains("You asked for a test."));
+    assert_eq!(pace::pace_of(&t.r.cx()).dreamer, 0.);
+}
+
+#[tokio::test]
+async fn denied_looks_record_the_reason_and_start_neither_reader() {
+    for (left, age, reason) in [
+        (0.2, 0., "Gemini ≥80% used"),
+        (0.41, 601., "stale meter"),
+        (0.41, 0., "rate limit"),
+    ] {
+        let t = Trial::new(true);
+        t.meter(left, age);
+        if reason == "rate limit" {
+            let path = t.seat.paths.kept_file("neon/sessions", SID).unwrap();
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(
+                path,
+                json!({"started":t.r.cx().clock.now()/1000.-179.,"thread":null}).to_string(),
+            )
+            .unwrap();
+        }
+        t.look().await;
+        assert!(t.r.forks().is_empty());
+        assert!(t.output("calls").is_empty());
+        assert_eq!(
+            t.r.looks().pop().unwrap()["outcome"],
+            format!("neon-denied:{reason}")
+        );
+    }
+}
+
+#[tokio::test]
+async fn warm_resume_sends_delta_and_cold_rotation_seeds_chapter() {
+    let t = Trial::new(true);
+    let now = t.r.cx().clock.now() / 1000.;
+    t.seat.read(SID, "Look", now).await.unwrap();
+    t.append(json!({"type":"user","message":{"content":"Follow-up request"}}));
+    let reply = t.seat.read(SID, "Look", now + 180.).await.unwrap();
+    assert_eq!(reply["usage"]["cache_read_input_tokens"], 20);
+    assert!(t.output("argv").contains("--resume\ntrial-thread"));
+    assert!(t.output("stdin").contains("Follow-up request"));
+    assert!(!t.output("stdin").contains("Initial request"));
+    t.seat.read(SID, "Look", now + 480.).await.unwrap();
+    assert!(!t.output("argv").contains("--resume"));
+    assert!(t.output("stdin").contains("Initial request"));
+    assert!(t.output("stdin").contains("Follow-up request"));
+}

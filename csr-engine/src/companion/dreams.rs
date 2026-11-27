@@ -24,7 +24,11 @@ pub fn keep(paths: &Paths, record: &Value) -> std::io::Result<()> {
         &paths.keep.join("dreams.jsonl"),
         &(private::dumps_record(record) + "\n"),
         &paths.keep,
-    )
+    )?;
+    if record["reader"] == "neon" && matches!(record["kind"].as_str(), Some("look" | "dream")) {
+        super::neon::record(paths, record)?;
+    }
+    Ok(())
 }
 #[derive(Default)]
 struct DreamIndex {

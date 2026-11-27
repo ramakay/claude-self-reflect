@@ -35,6 +35,9 @@ const LEASES: &str = "dreamer-lease";
 // async_trait marks each boxed-future method `#[must_use]`; clippy 1.99 flags that as doubled.
 #[allow(clippy::double_must_use)]
 pub trait Outside: Send + Sync {
+    fn neon(&self) -> Option<crate::companion::neon::Seat> {
+        None
+    }
     /// One lease step for `session`: whether this copy holds the lease afterwards (`lease`).
     async fn lease(&self, session: &str, step: Step, busy: bool, now: f64) -> bool;
 
@@ -121,6 +124,10 @@ fn root() -> String {
 
 #[async_trait]
 impl Outside for Here {
+    fn neon(&self) -> Option<crate::companion::neon::Seat> {
+        // This relay is the Claude Code plugin. Codex and agy use their own adapters.
+        crate::companion::neon::Seat::selected(Paths::from_env())
+    }
     async fn lease(&self, session: &str, step: Step, busy: bool, now: f64) -> bool {
         let paths = Paths::from_env();
         if paths.home.as_os_str().is_empty() {
@@ -260,6 +267,7 @@ pub mod fake {
     }
 
     pub struct Fake {
+        pub reader: Mutex<Option<crate::companion::neon::Seat>>,
         keep: Keep,
         pub root: Mutex<String>,
         /// The lease files, by session: what the removed `lease.py` read and wrote.
@@ -284,6 +292,7 @@ pub mod fake {
     impl Fake {
         pub fn new(keep: Keep, brief: &str) -> Self {
             Self {
+                reader: Mutex::default(),
                 keep,
                 root: Mutex::new(ROOT.to_string()),
                 files: Mutex::default(),
@@ -329,6 +338,9 @@ pub mod fake {
 
     #[async_trait]
     impl Outside for Fake {
+        fn neon(&self) -> Option<crate::companion::neon::Seat> {
+            self.reader.lock().unwrap().clone()
+        }
         async fn lease(&self, session: &str, step: Step, busy: bool, now: f64) -> bool {
             let paths = Paths::new(HOME.into());
             let root = self.root.lock().unwrap().clone();

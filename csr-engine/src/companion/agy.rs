@@ -52,7 +52,7 @@ pub fn with(mut limits: Value, paths: &Paths, now: f64, ask: bool) -> Value {
 }
 
 /// The agy binary to run, if this home has an Antigravity login and the binary is found.
-fn binary(home: &Path) -> Option<PathBuf> {
+pub(super) fn binary(home: &Path) -> Option<PathBuf> {
     if !home.join(".gemini/antigravity-cli").is_dir() {
         return None;
     }

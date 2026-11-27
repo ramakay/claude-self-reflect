@@ -163,7 +163,7 @@ fn dreamer_log(path: &Path) -> std::rc::Rc<DreamerLog> {
         let mut log = DreamerLog::default();
         for r in log_lines(path) {
             match string(&r["kind"]) {
-                "look" | "dream" => log.lines.push(DreamerLine {
+                "look" | "dream" if r["reader"] != "neon" => log.lines.push(DreamerLine {
                     at: float_of(&r["at"]),
                     called: called_model(&r),
                     tokens: look_tokens(&r),
