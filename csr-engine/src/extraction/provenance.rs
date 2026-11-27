@@ -73,7 +73,7 @@ pub const AGENT_PROMPT_SIGNATURES: [&str; 4] = [
 /// sidebar) ...", "CSR's dreamer asked this while you worked yesterday, but ..."), which a
 /// substring match took for the emission (Codex review r2, #6 and #7). They are matched by
 /// their emitted grammar instead: [`strip_csr_forwards`].
-const EMISSION_HEADERS: [&str; 17] = [
+const EMISSION_HEADERS: [&str; 18] = [
     contamination::MEMORY_MANIFEST_HEADER,
     contamination::CONTINUUM_HEADER,
     contamination::PICKUP_HEADER,
@@ -85,6 +85,7 @@ const EMISSION_HEADERS: [&str; 17] = [
     contamination::RECENT_SESSIONS_HEADER_PREFIX,
     contamination::RELEVANT_CONTEXT_HEADER_PREFIX,
     contamination::PAST_CONTEXT_HEADER_PREFIX,
+    contamination::BRIDGE_HEADER,
     OPEN_BLOCK_HEADER,
     "You are CSR Episode Analyst",
     "You are summarizing a coding session",
@@ -164,12 +165,19 @@ pub const LESSONS_SENTINEL: &str = "[[CSR:LESSONS]]";
 /// is quoted, bulleted or re-pasted, and never becomes evidence for the next one.
 pub const LEARNT_SENTINEL: &str = "[[CSR:LEARNT]]";
 
+/// Carried by every CSR live bridge turn-boundary injection block, inside its
+/// 512-byte budget. Same contract as [`RECAP_SENTINEL`]: scanned across the
+/// FULL normalized text so an injected peer item can never be re-published or
+/// re-imported as new user or assistant observations.
+pub const BRIDGE_SENTINEL: &str = "[[CSR:BRIDGE]]";
+
 /// Every machine-owned sentinel whose presence rejects the text outright.
-pub(crate) const MACHINE_SENTINELS: [&str; 5] = [
+pub(crate) const MACHINE_SENTINELS: [&str; 6] = [
     RECAP_SENTINEL,
     DREAM_SENTINEL,
     LESSONS_SENTINEL,
     LEARNT_SENTINEL,
+    BRIDGE_SENTINEL,
     crate::transcript::receipt::SENTINEL,
 ];
 

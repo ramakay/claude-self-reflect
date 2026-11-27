@@ -466,6 +466,17 @@ pub fn engine_outputs() -> Vec<Output> {
         ),
     ));
 
+    out.push(output(
+        "bridge-item",
+        "bridge_item",
+        R::BridgeItem,
+        format!(
+            "{}\n- codex:01a21ac7 decision b1_0123456789abcdef: Use bridge.db WAL with 10 ms hook timeout\n{}",
+            crate::import::contamination::BRIDGE_HEADER,
+            crate::extraction::provenance::BRIDGE_SENTINEL,
+        ),
+    ));
+
     // Tier-0 blocks: CONTINUUM with and without NEXT/TODOS, anchors with and
     // without names, and the recap-backed form.
     let tier0 = |ep: &crate::hooks::stop::Episode, verdicts: &[(String, AnchorVerdict)]| {

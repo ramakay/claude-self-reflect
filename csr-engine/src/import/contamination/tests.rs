@@ -451,6 +451,37 @@ fn learnt_line_is_labelled_and_stripped_and_quoting_it_is_not_emitting_it() {
 }
 
 #[test]
+fn bridge_block_is_labelled_and_stripped_and_quoting_it_is_not_emitting_it() {
+    let block = format!(
+        "{}\n- claude:e8804001 decision b1_0123456789abcdef: Freeze 8 item kinds\n- agy:ad6a4337 blocker b1_fedcba9876543210: Waiting on probe receipt\n[[CSR:BRIDGE]]",
+        BRIDGE_HEADER
+    );
+    assert_eq!(reasons(&block), [ContaminationReason::BridgeItem]);
+    assert_eq!(
+        strip_hits(&format!("before\n{block}\nafter")),
+        "before\nafter"
+    );
+    // Zero-width noise and confusable brackets inside the sentinel still match.
+    let noisy = format!(
+        "{}\n- codex:01a21ac7 task b1_0123456789abcdef: Check rollout tail\n［［CSR:\u{200b}BRIDGE］］",
+        BRIDGE_HEADER
+    );
+    assert_eq!(reasons(&noisy), [ContaminationReason::BridgeItem]);
+    // Quoting it, mentioning [[CSR:BRIDGE]] in ordinary text, or an incomplete block stays unlabeled.
+    for text in [
+        format!("```\n{block}\n```"),
+        format!("> {block}"),
+        format!("    {block}"),
+        "Why does the token [[CSR:BRIDGE]] exist in provenance.rs?".to_string(),
+        "Let's discuss `[[CSR:BRIDGE]]` and how echo guards work.".to_string(),
+        format!("{BRIDGE_HEADER}\n[[CSR:BRIDGE]]"),
+        format!("{BRIDGE_HEADER}\n- not a real peer row\n[[CSR:BRIDGE]]"),
+    ] {
+        assert_unlabeled(&text);
+    }
+}
+
+#[test]
 fn a_bom_counts_only_at_byte_zero_and_crlf_lines_are_one_line() {
     assert_eq!(reasons(&format!("\u{feff}{DEGRADED}")).len(), 1);
     assert_unlabeled(&format!("x\n\u{feff}{DEGRADED}"));
