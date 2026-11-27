@@ -737,8 +737,7 @@ impl Pane {
             let mut bridge =
                 super::bridge_view::load_snapshot(&self.paths.keep, &self.root, &self.sid, now);
             let offer = if bridge.enabled {
-                let limits = super::contract::limits(&composition);
-                crate::bridge::offer::evaluate_handoff_offer(&limits, now)
+                super::bridge_view::evaluate_pane_offer(&composition, now)
             } else {
                 None
             };

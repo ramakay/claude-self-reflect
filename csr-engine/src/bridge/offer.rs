@@ -42,6 +42,8 @@ pub struct HandoffOffer {
     pub target_provider: Provider,
     pub target_label: String,
     pub target_used_pct: f64,
+    pub task: Option<String>,
+    pub action: String,
     pub summary: String,
 }
 
@@ -68,10 +70,42 @@ fn target_lane(l: &Limit) -> Option<(Provider, &'static str)> {
     None
 }
 
+fn clean_task_label(task: Option<&str>) -> Option<String> {
+    let raw = task?;
+    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let trimmed = collapsed
+        .trim_matches(|c: char| matches!(c, '.' | ':' | ';' | '!' | '-' | '—' | '"'))
+        .trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    const MAX_CHARS: usize = 48;
+    if trimmed.chars().count() <= MAX_CHARS {
+        return Some(trimmed.to_string());
+    }
+    let cut: String = trimmed.chars().take(MAX_CHARS - 1).collect();
+    let base = cut
+        .rfind(' ')
+        .filter(|&i| i >= 16)
+        .map(|i| cut[..i].trim_end())
+        .unwrap_or(cut.trim_end());
+    Some(format!("{base}…"))
+}
+
 /// Evaluate current pane `Limit` readings at `now` and return at most one
-/// meter handoff offer. Returns `None` if Fable is below 90%, no target lane
-/// is below 75%, or either reading is missing/older than 600 s.
+/// meter handoff offer (using the generic task wording when no task is known).
 pub fn evaluate_handoff_offer(limits: &[Limit], now: f64) -> Option<HandoffOffer> {
+    evaluate_handoff_offer_for_task(limits, None, now)
+}
+
+/// Evaluate current pane `Limit` readings at `now` with an optional current
+/// session task label. Returns `None` if Fable is below 90%, no target lane
+/// is below 75%, or either reading is missing/older than 600 s.
+pub fn evaluate_handoff_offer_for_task(
+    limits: &[Limit],
+    current_task: Option<&str>,
+    now: f64,
+) -> Option<HandoffOffer> {
     let source = limits
         .iter()
         .find(|l| is_fable_weekly(l) && l.used >= SOURCE_HIGH_PCT && is_fresh(l.at, now))?;
@@ -87,9 +121,18 @@ pub fn evaluate_handoff_offer(limits: &[Limit], now: f64) -> Option<HandoffOffer
 
     let src_pct = source.used.round().clamp(0.0, 100.0) as i64;
     let left_pct = (100.0 - target_limit.used).round().clamp(0.0, 100.0) as i64;
-    let summary = format!(
-        "Fable weekly at {src_pct}% · {target_label} has {left_pct}% left · press h to hand off"
-    );
+    let lane_short = match target_provider {
+        Provider::Agy => "agy",
+        Provider::Codex => "Codex",
+        Provider::Claude => "Claude",
+    };
+    let task = clean_task_label(current_task);
+    let action = match &task {
+        Some(t) => format!("Send {t} to {lane_short}"),
+        None => format!("Send this session's task to {lane_short}"),
+    };
+    let summary =
+        format!("Fable weekly at {src_pct}% · {target_label} has {left_pct}% left · {action} (h)");
 
     Some(HandoffOffer {
         source_label: "Fable weekly".into(),
@@ -97,6 +140,8 @@ pub fn evaluate_handoff_offer(limits: &[Limit], now: f64) -> Option<HandoffOffer
         target_provider,
         target_label: target_label.into(),
         target_used_pct: target_limit.used,
+        task,
+        action,
         summary,
     })
 }
@@ -184,8 +229,8 @@ pub fn publish_handoff_offer(
     let src_pct = offer.source_used_pct.round().clamp(0.0, 100.0) as i64;
     let left_pct = (100.0 - offer.target_used_pct).round().clamp(0.0, 100.0) as i64;
     let summary = format!(
-        "Hand off next task to {} ({src_pct}% Fable weekly used, {left_pct}% left there)",
-        offer.target_label
+        "{} ({src_pct}% Fable weekly used, {left_pct}% left on {})",
+        offer.action, offer.target_label
     );
     let bucket = (now / 600.0).floor() as i64;
     store.publish(
@@ -196,6 +241,8 @@ pub fn publish_handoff_offer(
             summary,
             data: json!({
                 "handoff": true,
+                "task": offer.task,
+                "action": offer.action,
                 "source": offer.source_label,
                 "source_used_pct": src_pct,
                 "target_provider": offer.target_provider.as_str(),
@@ -276,7 +323,21 @@ mod tests {
         assert_eq!(offer.target_label, "agy Gemini");
         assert!(offer.summary.contains("100%"), "{}", offer.summary);
         assert!(offer.summary.contains("85% left"), "{}", offer.summary);
-        assert!(offer.summary.contains("press h"), "{}", offer.summary);
+        assert!(
+            offer.summary.contains("Send this session's task to agy"),
+            "{}",
+            offer.summary
+        );
+
+        // When current task is known, offer names it verbatim: "Send <task> to <lane>".
+        let named = evaluate_handoff_offer_for_task(&limits, Some("Lane 6 E2E suite"), NOW)
+            .expect("expected named handoff offer");
+        assert_eq!(named.action, "Send Lane 6 E2E suite to agy");
+        assert!(
+            named.summary.contains("Send Lane 6 E2E suite to agy"),
+            "{}",
+            named.summary
+        );
 
         // When only Codex has headroom, offer picks Codex.
         let codex_only = vec![
@@ -287,6 +348,11 @@ mod tests {
         let offer2 = evaluate_handoff_offer(&codex_only, NOW).expect("expected Codex offer");
         assert_eq!(offer2.target_provider, Provider::Codex);
         assert_eq!(offer2.target_label, "Codex");
+        assert!(
+            offer2.summary.contains("Send this session's task to Codex"),
+            "{}",
+            offer2.summary
+        );
     }
 
     #[test]

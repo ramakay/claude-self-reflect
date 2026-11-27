@@ -518,6 +518,45 @@ pub fn toggle_mute_peer(keep: &Path, repo: &Path, viewer_sid: &str, now: f64) ->
     })
 }
 
+/// Evaluate the pane's meter handoff offer, naming the session's current task
+/// when known (newest open shift / story / thread) or falling back to
+/// `"Send this session's task to <lane>"`.
+pub fn evaluate_pane_offer(
+    composition: &super::render::instrument::Composition,
+    now: f64,
+) -> Option<HandoffOffer> {
+    let limits = super::contract::limits(composition);
+    let task = current_task_from_composition(composition);
+    offer::evaluate_handoff_offer_for_task(&limits, task.as_deref(), now)
+}
+
+fn current_task_from_composition(c: &super::render::instrument::Composition) -> Option<String> {
+    if let Some(title) = c
+        .shifts
+        .first()
+        .and_then(|s| s["title"].as_str().or_else(|| s["line"].as_str()))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(title.to_string());
+    }
+    if let Some(story) = c
+        .story
+        .split(['.', '\n'])
+        .next()
+        .map(str::trim)
+        .filter(|s| s.len() >= 6)
+    {
+        return Some(story.to_string());
+    }
+    c.open_lost
+        .first()
+        .and_then(|t| t["title"].as_str().or_else(|| t["line"].as_str()))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
 /// Publish an accepted meter handoff offer into `bridge.db` (`h` key).
 /// Never presses Enter or triggers an unprompted turn.
 pub fn accept_handoff_offer(

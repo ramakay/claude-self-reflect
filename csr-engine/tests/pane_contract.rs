@@ -1906,10 +1906,10 @@ fn bridge_pane_renders_three_plus_rows_threaded_ask_answer_and_body_popup_at_35x
             main_m.text_runs
         );
         assert!(
-            main_m
-                .text_runs
-                .iter()
-                .any(|r| r.4.contains("Fable weekly at 100%") || r.4.contains("press h")),
+            main_m.text_runs.iter().any(|r| {
+                r.4.contains("Fable weekly at 100%")
+                    || (r.4.contains("Send ") && r.4.contains(" to agy"))
+            }),
             "{theme:?}: main T1 notice must show fresh meter handoff offer: {:?}",
             main_m.text_runs
         );
