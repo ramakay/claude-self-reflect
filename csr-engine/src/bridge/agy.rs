@@ -1,0 +1,565 @@
+//! Antigravity (`agy` 1.5.18+) hook adapter for the CSR live bridge.
+//!
+//! Reads camelCase hook JSON on stdin (`conversationId`, `cwd`, `invocationNum`,
+//! `toolCall`, `terminationReason`, `fullyIdle`) and ALWAYS emits valid JSON on
+//! stdout (`{"injectSteps":[{"systemMessage":{"systemMessage":"..."}}]}` when
+//! injecting, or `{}` when nothing is injected).
+//!
+//! Critical Probe 1 & L006 invariants enforced here:
+//! - Room resolution ALWAYS uses stdin `cwd` (never `std::env::current_dir()`,
+//!   because agy runs hooks from `.agents/` or `~/.gemini/config/`).
+//! - `invocationNum` is 0-indexed:
+//!   - `invocationNum == 0`: enrolls/refreshes `(agy_pid, started_at_us)` + git
+//!     room, stores the turn key, captures subscriber-gated `turn` prompt when
+//!     subscribed, and delivers Tier 3 push (≤ 2 items, ≤ 512 B, addressed +
+//!     eligible broadcasts).
+//!   - `invocationNum > 0`: Tier 1 mid-turn delivery ONLY for items addressed
+//!     `to` this session — checks `<keep>/bridge-pending/<hash>` via one
+//!     `stat(2)` first (zero SQLite opens on miss), emits ≤ 1 item/invocation,
+//!     ≤ 3/turn, ≤ 512 B, and NEVER delivers broadcasts mid-turn.
+//! - Marks `pushed` ONLY AFTER stdout flush succeeds (crash/broken-pipe safe).
+//! - `PostToolUse`: captures `edit_file` (unified diff ≤ 64 KiB), `write_file`
+//!   (file body ≤ 64 KiB), and `run_command` (best-effort `bash_writes`,
+//!   `body = None` — never fabricates diffs).
+//! - `Stop`: updates liveness, publishes `blocker` on error `terminationReason`,
+//!   and captures subscriber-gated `turn` complete item when subscribed.
+//! - Subagents (`isSubagent == true` or non-empty `parentConversationId`) and
+//!   disabled/kill-switched states emit `{}` without opening `bridge.db`.
+
+use std::io::{Read, Write};
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use anyhow::Result;
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+use super::claude::{read_turn_key, relative_to_worktree, write_turn_key};
+use super::item::{
+    format_turn_body, truncate_utf8, turn_summary_from_prompt, BodyKind, ItemKind, Origin,
+    Provider, Trust,
+};
+use super::scope;
+use super::store::{self, BridgeStore, PublishRequest};
+use super::MAX_BODY_BYTES;
+use crate::hooks::bash_writes::bash_writes;
+
+const ROOM_BUDGET: Duration = Duration::from_millis(150);
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AgyToolCall {
+    pub id: Option<String>,
+    pub name: Option<String>,
+    pub args: Option<Value>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AgyHookInput {
+    pub conversation_id: Option<String>,
+    pub cwd: Option<String>,
+    pub invocation_num: Option<u64>,
+    pub initial_num_steps: Option<u64>,
+    pub tool_call: Option<AgyToolCall>,
+    pub termination_reason: Option<String>,
+    pub fully_idle: Option<bool>,
+    pub is_subagent: Option<bool>,
+    pub parent_conversation_id: Option<String>,
+    pub prompt: Option<String>,
+    pub user_message: Option<String>,
+    pub response: Option<String>,
+    pub assistant_message: Option<String>,
+}
+
+fn is_subagent(input: &AgyHookInput) -> bool {
+    input.is_subagent == Some(true)
+        || input
+            .parent_conversation_id
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+}
+
+fn write_empty(writer: &mut impl Write) {
+    let _ = writer.write_all(b"{}\n");
+    let _ = writer.flush();
+}
+
+fn write_inject_steps(writer: &mut impl Write, block: &str) -> bool {
+    let payload = json!({
+        "injectSteps": [
+            {
+                "systemMessage": {
+                    "systemMessage": block,
+                }
+            }
+        ]
+    });
+    let line = format!("{payload}\n");
+    writer.write_all(line.as_bytes()).is_ok() && writer.flush().is_ok()
+}
+
+fn build_single_edit_diff(rel_path: &str, target: &str, replacement: &str) -> Option<String> {
+    if target.is_empty() && replacement.is_empty() {
+        return None;
+    }
+    let mut out = format!("--- {rel_path}\n+++ {rel_path}\n");
+    for line in target.lines() {
+        out.push('-');
+        out.push_str(line);
+        out.push('\n');
+        if out.len() >= MAX_BODY_BYTES {
+            return Some(truncate_utf8(&out, MAX_BODY_BYTES).to_string());
+        }
+    }
+    for line in replacement.lines() {
+        out.push('+');
+        out.push_str(line);
+        out.push('\n');
+        if out.len() >= MAX_BODY_BYTES {
+            return Some(truncate_utf8(&out, MAX_BODY_BYTES).to_string());
+        }
+    }
+    Some(truncate_utf8(&out, MAX_BODY_BYTES).to_string())
+}
+
+fn resolve_stdin_room(input: &AgyHookInput) -> Option<(String, String, String)> {
+    let cwd = input
+        .cwd
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let (room, worktree) = scope::resolve_room(Path::new(cwd), Instant::now() + ROOM_BUDGET)?;
+    Some((room, worktree, cwd.to_string()))
+}
+
+/// Entrypoint for `csr-engine companion bridge hook agy <event>` reading stdin.
+/// Always prints valid JSON (`{}` or `{"injectSteps": ...}`) to stdout.
+pub fn handle_hook_stdio(keep: &Path, event: &str) -> Result<()> {
+    let stdout = std::io::stdout();
+    let mut lock = stdout.lock();
+    if !scope::is_enabled(keep) {
+        write_empty(&mut lock);
+        return Ok(());
+    }
+    let mut raw = String::new();
+    let _ = std::io::stdin().read_to_string(&mut raw);
+    let input: AgyHookInput = serde_json::from_str(&raw).unwrap_or_default();
+    if handle_hook_at(keep, event, &input, &mut lock, store::now_secs()).is_err() {
+        write_empty(&mut lock);
+    }
+    Ok(())
+}
+
+/// Injectable core of [`handle_hook_stdio`] for deterministic tests.
+/// Returns `Ok(true)` when a `[[CSR:BRIDGE]]` block was flushed to `writer`,
+/// `Ok(false)` when `{}` was written (or skipped).
+pub fn handle_hook_at(
+    keep: &Path,
+    event: &str,
+    input: &AgyHookInput,
+    writer: &mut impl Write,
+    now: f64,
+) -> Result<bool> {
+    if !scope::is_enabled(keep) || is_subagent(input) {
+        write_empty(writer);
+        return Ok(false);
+    }
+    let Some(sid) = input
+        .conversation_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        write_empty(writer);
+        return Ok(false);
+    };
+    let agent = scope::agent_process_for_hook(Provider::Agy);
+
+    match event {
+        "session-start" => {
+            if let Some((room, worktree, _)) = resolve_stdin_room(input) {
+                if let Ok(store) = BridgeStore::open_for_hook(&store::default_path(keep)) {
+                    let origin = Origin {
+                        provider: Provider::Agy,
+                        session: sid.to_string(),
+                        worktree,
+                    };
+                    let _ = store::ensure_enrolled(&store, &room, &origin, agent, now);
+                }
+            }
+            write_empty(writer);
+            Ok(false)
+        }
+        "pre-invocation" => handle_pre_invocation(keep, sid, input, agent, writer, now),
+        "post-tool-use" => {
+            handle_post_tool_use(keep, sid, input, agent, now);
+            write_empty(writer);
+            Ok(false)
+        }
+        "stop" => {
+            handle_stop(keep, sid, input, agent, now);
+            write_empty(writer);
+            Ok(false)
+        }
+        _ => {
+            write_empty(writer);
+            Ok(false)
+        }
+    }
+}
+
+fn handle_pre_invocation(
+    keep: &Path,
+    sid: &str,
+    input: &AgyHookInput,
+    agent: Option<(u32, i64)>,
+    writer: &mut impl Write,
+    now: f64,
+) -> Result<bool> {
+    let inv = input.invocation_num.unwrap_or(0);
+
+    // Tier 1 (mid-turn, invocationNum > 0): addressed items ONLY, guarded by fast
+    // per-session signal file (one stat(2), zero SQLite opens on miss).
+    if inv > 0 {
+        let turn_key = read_turn_key(keep, sid, &Default::default(), now);
+        let delivered = store::with_addressed_signal(keep, sid, || {
+            let store = BridgeStore::open_for_hook(&store::default_path(keep))?;
+            let Some((block, item_id)) = store.prepare_mid_turn_push(sid, &turn_key, now)? else {
+                if !store.has_pending_addressed(sid, now).unwrap_or(true) {
+                    store::clear_addressed_signal(keep, sid);
+                }
+                return Ok(None);
+            };
+            if !write_inject_steps(writer, &block) {
+                return Ok(None);
+            }
+            let _ = store.mark_mid_turn_pushed(sid, &turn_key, &item_id, Some(keep), now);
+            Ok(Some(item_id))
+        })?;
+        if delivered.is_none() {
+            write_empty(writer);
+            return Ok(false);
+        }
+        return Ok(true);
+    }
+
+    // Tier 3 (turn start, invocationNum == 0): start a fresh turn key, enroll/refresh
+    // from stdin `cwd`, capture subscriber-gated `turn` prompt if subscribed, and
+    // deliver ≤ 2 items / ≤ 512 B (addressed first, then eligible broadcasts).
+    let steps = input.initial_num_steps.unwrap_or(0);
+    let turn_key = format!("agy:{sid}:s{steps}:{}", (now * 1000.0) as u64);
+    write_turn_key(keep, sid, &turn_key);
+
+    let Ok(store) = BridgeStore::open_for_hook(&store::default_path(keep)) else {
+        write_empty(writer);
+        return Ok(false);
+    };
+
+    if let Some((room, worktree, _)) = resolve_stdin_room(input) {
+        let origin = Origin {
+            provider: Provider::Agy,
+            session: sid.to_string(),
+            worktree: worktree.clone(),
+        };
+        if matches!(
+            store::ensure_enrolled(&store, &room, &origin, agent, now),
+            Ok(true)
+        ) && store
+            .has_subscriber(sid, ItemKind::Turn, now)
+            .unwrap_or(false)
+        {
+            if let Some(prompt_text) = input
+                .prompt
+                .as_deref()
+                .or(input.user_message.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let summary = turn_summary_from_prompt(prompt_text, "agy turn");
+                let body = format_turn_body(Some(prompt_text), None, &[]);
+                let req = PublishRequest {
+                    room: room.clone(),
+                    origin,
+                    kind: ItemKind::Turn,
+                    summary,
+                    data: json!({
+                        "turn_id": turn_key,
+                        "phase": "prompt",
+                    }),
+                    to: None,
+                    body: Some((BodyKind::Transcript, body)),
+                    enforce_body_cap: false,
+                    trust: Trust::Observed,
+                    event_key: format!("turn:{turn_key}:prompt"),
+                    caused_by: None,
+                    observed_at: now,
+                    ttl_secs: None,
+                };
+                let _ = store.publish(req, Some(keep));
+            }
+        }
+    }
+
+    let Some((block, ids)) = store.prepare_push(sid, now)? else {
+        write_empty(writer);
+        return Ok(false);
+    };
+    if !write_inject_steps(writer, &block) {
+        return Ok(false);
+    }
+    let _ = store.mark_pushed(sid, &ids, now);
+    if !store.has_pending_addressed(sid, now).unwrap_or(true) {
+        store::clear_addressed_signal(keep, sid);
+    }
+    Ok(true)
+}
+
+fn handle_post_tool_use(
+    keep: &Path,
+    sid: &str,
+    input: &AgyHookInput,
+    agent: Option<(u32, i64)>,
+    now: f64,
+) {
+    let Some(tc) = input.tool_call.as_ref() else {
+        return;
+    };
+    let Some(tool_name) = tc.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+        return;
+    };
+    let Some(args) = tc.args.as_ref() else {
+        return;
+    };
+    let Some((room, worktree, cwd_str)) = resolve_stdin_room(input) else {
+        return;
+    };
+    let Ok(store) = BridgeStore::open_for_hook(&store::default_path(keep)) else {
+        return;
+    };
+    let origin = Origin {
+        provider: Provider::Agy,
+        session: sid.to_string(),
+        worktree: worktree.clone(),
+    };
+    if !matches!(
+        store::ensure_enrolled(&store, &room, &origin, agent, now),
+        Ok(true)
+    ) {
+        return;
+    }
+
+    let call_key = tc
+        .id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("{}", (now * 1_000_000.0) as u64));
+
+    match tool_name {
+        "edit_file" => {
+            let Some(raw_path) = args
+                .get("Path")
+                .or_else(|| args.get("path"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return;
+            };
+            let rel = relative_to_worktree(raw_path, &worktree);
+            let _ = store.record_touched_file(sid, &rel, now);
+            let target = args
+                .get("Target")
+                .or_else(|| args.get("old_string"))
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let replacement = args
+                .get("Replacement")
+                .or_else(|| args.get("new_string"))
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let body =
+                build_single_edit_diff(&rel, target, replacement).map(|d| (BodyKind::Diff, d));
+            let req = PublishRequest {
+                room,
+                origin,
+                kind: ItemKind::FileChanged,
+                summary: format!("Edited {rel}"),
+                data: json!({ "path": rel, "tool": "edit_file" }),
+                to: None,
+                body,
+                enforce_body_cap: false,
+                trust: Trust::Observed,
+                event_key: format!("agy:post:edit_file:{call_key}:{rel}"),
+                caused_by: None,
+                observed_at: now,
+                ttl_secs: None,
+            };
+            let _ = store.publish(req, Some(keep));
+        }
+        "write_file" => {
+            let Some(raw_path) = args
+                .get("Path")
+                .or_else(|| args.get("path"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return;
+            };
+            let rel = relative_to_worktree(raw_path, &worktree);
+            let _ = store.record_touched_file(sid, &rel, now);
+            let body = args
+                .get("Content")
+                .or_else(|| args.get("content"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(|c| (BodyKind::File, truncate_utf8(c, MAX_BODY_BYTES).to_string()));
+            let req = PublishRequest {
+                room,
+                origin,
+                kind: ItemKind::FileChanged,
+                summary: format!("Wrote {rel}"),
+                data: json!({ "path": rel, "tool": "write_file" }),
+                to: None,
+                body,
+                enforce_body_cap: false,
+                trust: Trust::Observed,
+                event_key: format!("agy:post:write_file:{call_key}:{rel}"),
+                caused_by: None,
+                observed_at: now,
+                ttl_secs: None,
+            };
+            let _ = store.publish(req, Some(keep));
+        }
+        "run_command" => {
+            let Some(cmd) = args
+                .get("CommandLine")
+                .or_else(|| args.get("command"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return;
+            };
+            let written = bash_writes(cmd, Path::new(&cwd_str));
+            for (idx, path) in written.into_iter().enumerate() {
+                let raw = path.to_string_lossy();
+                let rel = relative_to_worktree(&raw, &worktree);
+                let _ = store.record_touched_file(sid, &rel, now);
+                // Shell commands NEVER fabricate a diff body (`body = None`).
+                let req = PublishRequest {
+                    room: room.clone(),
+                    origin: origin.clone(),
+                    kind: ItemKind::FileChanged,
+                    summary: format!("Edited {rel}"),
+                    data: json!({ "path": rel, "tool": "run_command" }),
+                    to: None,
+                    body: None,
+                    enforce_body_cap: false,
+                    trust: Trust::Observed,
+                    event_key: format!("agy:post:run_command:{call_key}:{idx}:{rel}"),
+                    caused_by: None,
+                    observed_at: now,
+                    ttl_secs: None,
+                };
+                let _ = store.publish(req, Some(keep));
+            }
+        }
+        _ => {}
+    }
+}
+
+fn handle_stop(keep: &Path, sid: &str, input: &AgyHookInput, agent: Option<(u32, i64)>, now: f64) {
+    let Some((room, worktree, _)) = resolve_stdin_room(input) else {
+        return;
+    };
+    let Ok(store) = BridgeStore::open_for_hook(&store::default_path(keep)) else {
+        return;
+    };
+    let origin = Origin {
+        provider: Provider::Agy,
+        session: sid.to_string(),
+        worktree,
+    };
+    if !matches!(
+        store::ensure_enrolled(&store, &room, &origin, agent, now),
+        Ok(true)
+    ) {
+        return;
+    }
+
+    let turn_key = read_turn_key(keep, sid, &Default::default(), now);
+    let reason = input
+        .termination_reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let had_error = reason.is_some_and(|r| {
+        let u = r.to_ascii_uppercase();
+        u.contains("ERROR") || u.contains("FAIL")
+    });
+    if let Some(r) = reason.filter(|_| had_error) {
+        let req = PublishRequest {
+            room: room.clone(),
+            origin: origin.clone(),
+            kind: ItemKind::Blocker,
+            summary: format!("agy stopped with {r}"),
+            data: json!({ "termination_reason": r }),
+            to: None,
+            body: None,
+            enforce_body_cap: false,
+            trust: Trust::Observed,
+            event_key: format!("agy:stop:err:{turn_key}:{r}"),
+            caused_by: None,
+            observed_at: now,
+            ttl_secs: None,
+        };
+        let _ = store.publish(req, Some(keep));
+    }
+
+    // L005: capture `turn` complete item ONLY when an active subscriber exists.
+    if store
+        .has_subscriber(sid, ItemKind::Turn, now)
+        .unwrap_or(false)
+    {
+        let reply = input
+            .response
+            .as_deref()
+            .or(input.assistant_message.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let prompt = input
+            .prompt
+            .as_deref()
+            .or(input.user_message.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let summary_src = prompt.or(reply).unwrap_or("agy turn");
+        let summary = turn_summary_from_prompt(summary_src, "agy turn");
+        let body = format_turn_body(prompt, reply, &[]);
+        let req = PublishRequest {
+            room,
+            origin,
+            kind: ItemKind::Turn,
+            summary,
+            data: json!({
+                "turn_id": turn_key,
+                "phase": "complete",
+                "had_error": had_error,
+                "fully_idle": input.fully_idle.unwrap_or(true),
+            }),
+            to: None,
+            body: Some((BodyKind::Transcript, body)),
+            enforce_body_cap: false,
+            trust: Trust::Observed,
+            event_key: format!("turn:{turn_key}:complete"),
+            caused_by: None,
+            observed_at: now,
+            ttl_secs: None,
+        };
+        let _ = store.publish(req, Some(keep));
+    }
+}

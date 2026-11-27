@@ -170,6 +170,11 @@ fn run_toggle(keep: &std::path::Path, on: bool) -> Result<()> {
             if crate::hooks::install_codex::install_if_codex_present(h, &exe).unwrap_or(false) {
                 println!("  {}", crate::hooks::install_codex::TRUST_NOTICE);
             }
+            if super::setup_agy::install_if_agy_present(h, &exe)
+                .is_ok_and(|rep| rep.hooks_changed || rep.mcp_changed)
+            {
+                println!("  Antigravity (agy) bridge hooks and MCP server registered.");
+            }
         }
     } else {
         println!("Live bridge turned off.");
@@ -240,9 +245,7 @@ fn run_hook(keep: &std::path::Path, provider: &str, event: &str) -> Result<()> {
     }
     match provider.to_ascii_lowercase().as_str() {
         "codex" => super::codex::handle_hook_stdio(keep, event)?,
-        "agy" => {
-            println!("{{}}");
-        }
+        "agy" => super::agy::handle_hook_stdio(keep, event)?,
         other => bail!("unknown bridge hook provider: {other}"),
     }
     Ok(())

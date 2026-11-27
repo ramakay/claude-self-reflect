@@ -6,12 +6,14 @@
 //! the `[[CSR:BRIDGE]]` echo guard registered in `extraction::provenance` and
 //! `import::contamination`.
 
+pub mod agy;
 pub mod claude;
 pub mod cli;
 pub mod codex;
 pub mod item;
 pub mod sanitize;
 pub mod scope;
+pub mod setup_agy;
 pub mod store;
 
 /// Frozen schema version string for all live bridge items.

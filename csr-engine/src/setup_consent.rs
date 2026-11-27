@@ -243,6 +243,11 @@ pub(super) fn consent_steps(storage: &Storage) -> Result<()> {
             if crate::hooks::install_codex::install_if_codex_present(h, &exe).unwrap_or(false) {
                 eprintln!("  {}", crate::hooks::install_codex::TRUST_NOTICE);
             }
+            if crate::bridge::setup_agy::install_if_agy_present(h, &exe)
+                .is_ok_and(|rep| rep.hooks_changed || rep.mcp_changed)
+            {
+                eprintln!("  Antigravity (agy) bridge hooks and MCP server registered.");
+            }
         }
     }
     Ok(())
