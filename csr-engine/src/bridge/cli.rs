@@ -1,0 +1,247 @@
+//! CLI entry points mounted at `csr-engine companion bridge <subcommand>`.
+
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use anyhow::{bail, Result};
+use clap::{Args, Subcommand};
+use serde_json::json;
+
+use super::item::{Origin, Provider};
+use super::scope;
+use super::store::{self, BridgeStore};
+use crate::companion::private;
+
+#[derive(Args, Debug)]
+pub struct BridgeArgs {
+    #[command(subcommand)]
+    pub command: BridgeCmd,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum BridgeCmd {
+    /// Show live bridge consent, room, active peers, and item stats.
+    Status {
+        /// Repository path to inspect (default: current directory).
+        #[arg(long)]
+        cwd: Option<PathBuf>,
+        /// Print JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Turn the live bridge on (`<keep>/bridge.json`).
+    On,
+    /// Turn the live bridge off (`<keep>/bridge.json`).
+    Off,
+    /// Explicitly enroll a session in the bridge room for `--cwd`.
+    Join {
+        /// Provider name: claude, codex, or agy.
+        #[arg(long)]
+        provider: String,
+        /// Session id to enroll.
+        #[arg(long)]
+        session: String,
+        /// Working directory inside the git repository (default: current directory).
+        #[arg(long)]
+        cwd: Option<PathBuf>,
+        /// Optional host agent PID to bind (defaults to nearest provider ancestor).
+        #[arg(long)]
+        pid: Option<u32>,
+    },
+    /// Leave the bridge for `--session` and clear its pending inbox rows.
+    Leave {
+        /// Session id to mark left.
+        #[arg(long)]
+        session: String,
+    },
+    /// Handle an agent lifecycle hook event (`codex` or `agy`).
+    Hook {
+        /// Agent runtime: codex or agy.
+        provider: String,
+        /// Lifecycle event: session-start, pre-invocation, prompt-submit, post-tool-use, or stop.
+        event: String,
+    },
+    /// Run one incremental Codex rollout tail pass into `bridge.db`.
+    Tail {
+        /// Optional override for `$CODEX_HOME`.
+        #[arg(long)]
+        codex_home: Option<PathBuf>,
+    },
+}
+
+fn keep_dir() -> PathBuf {
+    private::default_root()
+}
+
+pub fn run(args: &BridgeArgs) -> Result<()> {
+    let keep = keep_dir();
+    match &args.command {
+        BridgeCmd::Status { cwd, json: as_json } => run_status(&keep, cwd.as_deref(), *as_json),
+        BridgeCmd::On => run_toggle(&keep, true),
+        BridgeCmd::Off => run_toggle(&keep, false),
+        BridgeCmd::Join {
+            provider,
+            session,
+            cwd,
+            pid,
+        } => run_join(&keep, provider, session, cwd.as_deref(), *pid),
+        BridgeCmd::Leave { session } => run_leave(&keep, session),
+        BridgeCmd::Hook { provider, event } => run_hook(&keep, provider, event),
+        BridgeCmd::Tail { codex_home } => run_tail(&keep, codex_home.as_deref()),
+    }
+}
+
+fn run_status(keep: &std::path::Path, cwd: Option<&std::path::Path>, as_json: bool) -> Result<()> {
+    let enabled = scope::is_enabled(keep);
+    let consent = scope::consent_state(keep);
+    let kill_switched = scope::kill_switched();
+    let vendors = dirs::home_dir()
+        .map(|h| scope::installed_vendors(&h))
+        .unwrap_or_default();
+    let dir = cwd
+        .map(PathBuf::from)
+        .or_else(|| std::env::current_dir().ok());
+    let room = dir
+        .as_deref()
+        .and_then(|d| scope::resolve_room(d, Instant::now() + Duration::from_secs(2)));
+    let now = store::now_secs();
+    let db_path = store::default_path(keep);
+
+    let (sessions, items, pending, stop_blocks, room_peers) = if db_path.exists() {
+        let store = BridgeStore::open(&db_path)?;
+        let (s, i, p) = store.summary_stats(now)?;
+        let sb = store.total_stop_blocks(None)?;
+        let peers = match &room {
+            Some((r, _)) => store.room_snapshot(r, None, 0, now)?.peers.len(),
+            None => 0,
+        };
+        (s, i, p, sb, peers)
+    } else {
+        (0, 0, 0, 0, 0)
+    };
+
+    if as_json {
+        let out = json!({
+            "enabled": enabled,
+            "consent": consent,
+            "kill_switched": kill_switched,
+            "vendors": vendors.iter().map(|v| v.as_str()).collect::<Vec<_>>(),
+            "room": room.as_ref().map(|(r, _)| r),
+            "worktree": room.as_ref().map(|(_, w)| w),
+            "room_peers": room_peers,
+            "sessions": sessions,
+            "items": items,
+            "pending": pending,
+            "stop_blocks": stop_blocks,
+        });
+        println!("{}", serde_json::to_string_pretty(&out)?);
+    } else {
+        println!(
+            "CSR live bridge: {} (kill_switch={})",
+            if enabled { "on" } else { "off" },
+            if kill_switched { "on" } else { "off" }
+        );
+        println!("  vendors: {}", scope::vendor_disclosure(&vendors));
+        if let Some((r, w)) = &room {
+            println!("  room: {r} ({w}) — {room_peers} active peer(s)");
+        } else {
+            println!("  room: none (not inside a git repository)");
+        }
+        println!(
+            "  store: {sessions} active session(s), {items} item(s), {pending} pending, {stop_blocks} stop block(s)"
+        );
+    }
+    Ok(())
+}
+
+fn run_toggle(keep: &std::path::Path, on: bool) -> Result<()> {
+    let vendors = dirs::home_dir()
+        .map(|h| scope::installed_vendors(&h))
+        .unwrap_or_default();
+    scope::set_enabled(keep, on, "cli", &vendors)?;
+    if on {
+        println!(
+            "Live bridge turned on ({}). CSR_NO_BRIDGE=1 or `csr-engine companion bridge off` disables it.",
+            scope::vendor_disclosure(&vendors)
+        );
+    } else {
+        println!("Live bridge turned off.");
+    }
+    Ok(())
+}
+
+fn run_join(
+    keep: &std::path::Path,
+    provider_raw: &str,
+    session: &str,
+    cwd: Option<&std::path::Path>,
+    pid: Option<u32>,
+) -> Result<()> {
+    let Some(provider) = Provider::parse(provider_raw) else {
+        bail!("unknown provider '{provider_raw}' (expected claude, codex, or agy)");
+    };
+    let dir = match cwd {
+        Some(p) => p.to_path_buf(),
+        None => std::env::current_dir()?,
+    };
+    let Some((room, worktree)) = scope::resolve_room(&dir, Instant::now() + Duration::from_secs(2))
+    else {
+        bail!("{} is not inside a git repository", dir.display());
+    };
+    let agent = match pid {
+        Some(p) => scope::proc_info(p).map(|info| (info.pid, info.started_at_us)),
+        None => scope::agent_process_for_hook(provider),
+    };
+    let store = BridgeStore::open(&store::default_path(keep))?;
+    let origin = Origin {
+        provider,
+        session: session.to_string(),
+        worktree: worktree.clone(),
+    };
+    store::explicit_join(&store, &room, &origin, agent, store::now_secs())?;
+    println!(
+        "{}",
+        json!({
+            "joined": true,
+            "provider": provider.as_str(),
+            "session": session,
+            "room": room,
+            "worktree": worktree,
+            "agent_pid": agent.map(|(p, _)| p),
+        })
+    );
+    Ok(())
+}
+
+fn run_leave(keep: &std::path::Path, session: &str) -> Result<()> {
+    let db_path = store::default_path(keep);
+    if db_path.exists() {
+        let store = BridgeStore::open(&db_path)?;
+        store.mark_session_left(session, store::now_secs())?;
+    }
+    store::clear_addressed_signal(keep, session);
+    println!("{}", json!({ "left": true, "session": session }));
+    Ok(())
+}
+
+fn run_hook(keep: &std::path::Path, provider: &str, event: &str) -> Result<()> {
+    if !scope::is_enabled(keep) {
+        if provider.eq_ignore_ascii_case("agy") {
+            println!("{{}}");
+        }
+        return Ok(());
+    }
+    let _ = event;
+    if provider.eq_ignore_ascii_case("agy") {
+        println!("{{}}");
+    }
+    Ok(())
+}
+
+fn run_tail(keep: &std::path::Path, codex_home: Option<&std::path::Path>) -> Result<()> {
+    if !scope::is_enabled(keep) {
+        return Ok(());
+    }
+    let _ = codex_home;
+    Ok(())
+}

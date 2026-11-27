@@ -23,6 +23,8 @@ pub enum CompanionCmd {
         #[command(subcommand)]
         command: PluginCmd,
     },
+    /// Local multi-agent live bridge (Claude Code, Codex, agy).
+    Bridge(crate::bridge::cli::BridgeArgs),
 }
 
 #[derive(Subcommand, Debug)]
@@ -212,6 +214,7 @@ pub fn run(args: &CompanionArgs) -> i32 {
             command: PluginCmd::Install,
         } => return crate::setup::relay_install_command(),
         CompanionCmd::Plugin { command } => run_plugin(command),
+        CompanionCmd::Bridge(args) => crate::bridge::cli::run(args),
     };
     match result {
         Ok(()) => 0,

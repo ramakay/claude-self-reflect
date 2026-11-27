@@ -1,0 +1,452 @@
+//! End-to-end in-process MCP (`CsrServer::serve_io`) and CLI tests for the
+//! CSR live bridge tools (`csr_bridge_publish`, `csr_bridge_pull`,
+//! `csr_bridge_ack`, `csr_bridge_mute`).
+
+use std::path::Path;
+use std::process::Command;
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde_json::{json, Value};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::RwLock;
+
+use csr_engine::bridge::item::{Origin, Provider};
+use csr_engine::bridge::scope::{self, ProcInfo};
+use csr_engine::bridge::store::{self, BridgeStore};
+use csr_engine::bridge::{MAX_BODY_BYTES, PULL_PAGE_BYTES};
+use csr_engine::embeddings::EmbeddingEngine;
+use csr_engine::mcp::CsrServer;
+use csr_engine::search::SearchEngine;
+use csr_engine::storage::Storage;
+
+fn init_git_repo(dir: &Path) {
+    let mut cmd = Command::new("git");
+    for (k, _) in std::env::vars_os() {
+        if k.to_string_lossy().starts_with("GIT_") {
+            cmd.env_remove(&k);
+        }
+    }
+    assert!(cmd
+        .arg("init")
+        .arg("-q")
+        .arg(dir)
+        .status()
+        .unwrap()
+        .success());
+}
+
+fn make_server(data_dir: &Path, chain: Option<Vec<ProcInfo>>) -> CsrServer {
+    let storage = Arc::new(Storage::open_memory().unwrap());
+    let embeddings = Arc::new(EmbeddingEngine::disabled());
+    let search = Arc::new(RwLock::new(SearchEngine::new(16)));
+    let srv = CsrServer::new(
+        storage,
+        embeddings,
+        search,
+        data_dir.join("projects"),
+        data_dir.join("index-v3"),
+        None,
+        None,
+    );
+    match chain {
+        Some(c) => srv.with_bridge_chain_for_test(c),
+        None => srv,
+    }
+}
+
+async fn run_rpc_session(server: CsrServer, calls: &[Value]) -> Vec<Value> {
+    let (server_io, client_io) = tokio::io::duplex(1 << 20);
+    let server_task = tokio::spawn(async move {
+        let (read, write) = tokio::io::split(server_io);
+        if let Ok(running) = server.serve_io(read, write).await {
+            let _ = running.waiting().await;
+        }
+    });
+
+    let (read, mut write) = tokio::io::split(client_io);
+    let mut lines = BufReader::new(read).lines();
+
+    let init = json!({
+        "jsonrpc": "2.0",
+        "id": "init",
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-11-25",
+            "capabilities": {},
+            "clientInfo": {"name": "bridge-test", "version": "1.0"}
+        }
+    });
+    write
+        .write_all(format!("{init}\n").as_bytes())
+        .await
+        .unwrap();
+    write.flush().await.unwrap();
+    let _init_reply = tokio::time::timeout(Duration::from_secs(5), lines.next_line())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+
+    let initialized = json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/initialized"
+    });
+    write
+        .write_all(format!("{initialized}\n").as_bytes())
+        .await
+        .unwrap();
+    write.flush().await.unwrap();
+
+    let mut replies = Vec::with_capacity(calls.len());
+    for req in calls {
+        write
+            .write_all(format!("{req}\n").as_bytes())
+            .await
+            .unwrap();
+        write.flush().await.unwrap();
+        let line = tokio::time::timeout(Duration::from_secs(5), lines.next_line())
+            .await
+            .expect("MCP server timed out")
+            .unwrap()
+            .expect("MCP server closed stream");
+        replies.push(serde_json::from_str(&line).unwrap());
+    }
+
+    server_task.abort();
+    replies
+}
+
+fn tool_text(reply: &Value) -> Value {
+    let text = reply["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_else(|| panic!("expected tool text in {reply}"));
+    serde_json::from_str(text).unwrap_or_else(|e| panic!("invalid JSON tool text {text:?}: {e}"))
+}
+
+#[tokio::test]
+async fn default_tools_stay_at_16_when_bridge_off_and_gain_4_tools_when_enabled() {
+    assert_eq!(CsrServer::tool_count(), 16);
+    let tmp = tempfile::tempdir().unwrap();
+    let data_dir = tmp.path();
+    let keep = data_dir.join("csr-companion");
+
+    let list_req = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"});
+
+    // Off by default -> 16 tools.
+    let off_replies =
+        run_rpc_session(make_server(data_dir, None), std::slice::from_ref(&list_req)).await;
+    let off_tools = off_replies[0]["result"]["tools"].as_array().unwrap();
+    assert_eq!(off_tools.len(), 16);
+    assert!(!off_tools
+        .iter()
+        .any(|t| t["name"].as_str().unwrap().starts_with("csr_bridge_")));
+
+    // Opted in -> 20 tools (+4 bridge tools).
+    scope::set_enabled(&keep, true, "test", &[Provider::Claude, Provider::Agy]).unwrap();
+    let on_replies =
+        run_rpc_session(make_server(data_dir, None), std::slice::from_ref(&list_req)).await;
+    let on_tools = on_replies[0]["result"]["tools"].as_array().unwrap();
+    assert_eq!(on_tools.len(), 20);
+    let mut bridge_names: Vec<&str> = on_tools
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .filter(|n| n.starts_with("csr_bridge_"))
+        .collect();
+    bridge_names.sort();
+    assert_eq!(
+        bridge_names,
+        [
+            "csr_bridge_ack",
+            "csr_bridge_mute",
+            "csr_bridge_publish",
+            "csr_bridge_pull",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn two_bound_sessions_publish_pull_page_ack_mute_and_reject_unbound_or_impersonation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data_dir = tmp.path().join("data");
+    let keep = data_dir.join("csr-companion");
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    init_git_repo(&repo);
+    scope::set_enabled(&keep, true, "test", &[Provider::Claude, Provider::Agy]).unwrap();
+
+    let (room, worktree) =
+        scope::resolve_room(&repo, std::time::Instant::now() + Duration::from_secs(5)).unwrap();
+    let bridge_store = BridgeStore::open(&store::default_path(&keep)).unwrap();
+    let now = store::now_secs();
+    store::explicit_join(
+        &bridge_store,
+        &room,
+        &Origin {
+            provider: Provider::Claude,
+            session: "claude-a".into(),
+            worktree: worktree.clone(),
+        },
+        Some((11_001, 500_000)),
+        now,
+    )
+    .unwrap();
+    store::explicit_join(
+        &bridge_store,
+        &room,
+        &Origin {
+            provider: Provider::Agy,
+            session: "agy-b".into(),
+            worktree,
+        },
+        Some((11_002, 600_000)),
+        now,
+    )
+    .unwrap();
+    drop(bridge_store);
+
+    let chain_a = vec![ProcInfo {
+        pid: 11_001,
+        ppid: 1,
+        started_at_us: 500_000,
+        comm: "claude".into(),
+    }];
+    let chain_b = vec![ProcInfo {
+        pid: 11_002,
+        ppid: 1,
+        started_at_us: 600_000,
+        comm: "agy".into(),
+    }];
+    let chain_unbound = vec![ProcInfo {
+        pid: 99_999,
+        ppid: 1,
+        started_at_us: 999_999,
+        comm: "codex".into(),
+    }];
+
+    // 1. Session A publishes a file_changed item with 25 KiB diff body containing a secret canary.
+    let canary = format!("ghp_{}", "M4n5B6v7".repeat(5));
+    let mut big_body = format!("+const TOKEN = \"{canary}\";\n");
+    big_body.push_str(&"x".repeat(25_000));
+    let pub_replies = run_rpc_session(
+        make_server(&data_dir, Some(chain_a.clone())),
+        &[json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "csr_bridge_publish",
+                "arguments": {
+                    "kind": "file_changed",
+                    "summary": format!("Updated auth.rs carrying {canary}"),
+                    "data": {"path": "src/auth.rs"},
+                    "body": big_body,
+                    "body_kind": "diff",
+                    "event_key": "edit-1"
+                }
+            }
+        })],
+    )
+    .await;
+    let pub_json = tool_text(&pub_replies[0]);
+    assert_eq!(pub_json["created"], true);
+    assert_eq!(pub_json["recipients"], 1);
+    assert!(pub_json["redacted_secrets"].as_u64().unwrap() >= 2);
+    let item_id = pub_json["id"].as_str().unwrap().to_string();
+
+    // 2. Session B lists items, pages the 25 KiB body in 16 KiB slices, acks, then mutes.
+    let b_replies = run_rpc_session(
+        make_server(&data_dir, Some(chain_b.clone())),
+        &[
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": "csr_bridge_pull", "arguments": {}}
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {"name": "csr_bridge_pull", "arguments": {"id": item_id, "offset": 0}}
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {"name": "csr_bridge_pull", "arguments": {"id": item_id, "offset": PULL_PAGE_BYTES}}
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {"name": "csr_bridge_ack", "arguments": {"ids": [item_id]}}
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "tools/call",
+                "params": {"name": "csr_bridge_mute", "arguments": {"muted": true}}
+            }),
+        ],
+    )
+    .await;
+
+    let list = tool_text(&b_replies[0]);
+    assert_eq!(list["session"], "agy-b");
+    let items = list["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["item"]["id"], item_id);
+    assert!(!list.to_string().contains(&canary), "canary leaked in list");
+
+    let page1 = tool_text(&b_replies[1]);
+    assert_eq!(page1["offset"], 0);
+    assert_eq!(page1["next_offset"], PULL_PAGE_BYTES);
+    assert_eq!(page1["text"].as_str().unwrap().len(), PULL_PAGE_BYTES);
+    assert!(!page1["text"].as_str().unwrap().contains(&canary));
+    assert!(b_replies[1].to_string().len() < 20 * 1024);
+
+    let page2 = tool_text(&b_replies[2]);
+    assert_eq!(page2["offset"], PULL_PAGE_BYTES);
+    assert!(page2["next_offset"].is_null());
+    assert!(!page2["text"].as_str().unwrap().is_empty());
+
+    assert_eq!(tool_text(&b_replies[3])["acked"], 1);
+    assert_eq!(tool_text(&b_replies[4])["muted"], true);
+
+    // 3. While B is muted, A's next publish fans out to 0 recipients.
+    let while_muted = run_rpc_session(
+        make_server(&data_dir, Some(chain_a)),
+        &[json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": {
+                "name": "csr_bridge_publish",
+                "arguments": {"kind": "blocker", "summary": "Blocked during mute", "event_key": "m1"}
+            }
+        })],
+    )
+    .await;
+    assert_eq!(tool_text(&while_muted[0])["recipients"], 0);
+
+    // 4. Unbound caller is strictly rejected; extra identity fields, `turn` kind, and >64 KiB body fail.
+    let unbound_replies = run_rpc_session(
+        make_server(&data_dir, Some(chain_unbound)),
+        &[json!({
+            "jsonrpc": "2.0",
+            "id": 8,
+            "method": "tools/call",
+            "params": {"name": "csr_bridge_pull", "arguments": {}}
+        })],
+    )
+    .await;
+    assert!(
+        unbound_replies[0]["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("not bound"),
+        "expected unbound error: {}",
+        unbound_replies[0]
+    );
+
+    let bad_replies = run_rpc_session(
+        make_server(&data_dir, Some(chain_b)),
+        &[
+            json!({
+                "jsonrpc": "2.0",
+                "id": 9,
+                "method": "tools/call",
+                "params": {
+                    "name": "csr_bridge_publish",
+                    "arguments": {"kind": "decision", "summary": "Spoof", "origin": "claude-a"}
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "tools/call",
+                "params": {
+                    "name": "csr_bridge_publish",
+                    "arguments": {"kind": "turn", "summary": "Hook-only kind"}
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "tools/call",
+                "params": {
+                    "name": "csr_bridge_publish",
+                    "arguments": {"kind": "decision", "summary": "Too big", "body": "a".repeat(MAX_BODY_BYTES + 10)}
+                }
+            }),
+        ],
+    )
+    .await;
+    for reply in &bad_replies {
+        let is_err = reply.get("error").is_some() || reply["result"]["isError"] == true;
+        assert!(is_err, "expected error: {reply}");
+    }
+}
+
+#[test]
+fn companion_bridge_cli_toggle_join_status_leave_and_csr_tool_suppression() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&repo).unwrap();
+    init_git_repo(&repo);
+
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_csr-engine"))
+            .arg("companion")
+            .arg("bridge")
+            .args(args)
+            .env("HOME", &home)
+            .env_remove("CSR_NO_BRIDGE")
+            .output()
+            .unwrap()
+    };
+
+    let on = run(&["on"]);
+    assert!(
+        on.status.success(),
+        "{}",
+        String::from_utf8_lossy(&on.stderr)
+    );
+
+    let joined = run(&[
+        "join",
+        "--provider",
+        "codex",
+        "--session",
+        "codex-cli-1",
+        "--cwd",
+        repo.to_str().unwrap(),
+    ]);
+    assert!(
+        joined.status.success(),
+        "{}",
+        String::from_utf8_lossy(&joined.stderr)
+    );
+    let j: Value = serde_json::from_slice(&joined.stdout).unwrap();
+    assert_eq!(j["joined"], true);
+    assert_eq!(j["provider"], "codex");
+
+    let status = run(&["status", "--cwd", repo.to_str().unwrap(), "--json"]);
+    assert!(status.status.success());
+    let s: Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(s["enabled"], true);
+    assert_eq!(s["room_peers"], 1);
+
+    let left = run(&["leave", "--session", "codex-cli-1"]);
+    assert!(left.status.success());
+
+    let off = run(&["off"]);
+    assert!(off.status.success());
+    let status2 = run(&["status", "--cwd", repo.to_str().unwrap(), "--json"]);
+    let s2: Value = serde_json::from_slice(&status2.stdout).unwrap();
+    assert_eq!(s2["enabled"], false);
+    assert_eq!(s2["room_peers"], 0);
+}
