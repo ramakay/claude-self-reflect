@@ -14,6 +14,7 @@ pub(crate) fn observe_key(key: &str) -> Option<(ObsCard, usize)> {
         1 => ObsCard::ShouldBe,
         3 => ObsCard::Lost,
         4 => ObsCard::Handed,
+        5 => ObsCard::Bridge,
         _ => ObsCard::More,
     };
     Some((card, index.parse().ok()?))

@@ -68,7 +68,12 @@ pub struct View {
 impl View {
     /// The words of the whole popup, one block per section: what `c` copies and the text pane shows.
     pub fn plain(&self) -> String {
-        let mut out = format!("{TITLE}\n{}\n{}\n", self.kicker, self.caption);
+        self.plain_titled(TITLE)
+    }
+
+    /// [`Self::plain`] with a custom top title (reused by `ObsCard::Bridge`).
+    pub fn plain_titled(&self, title: &str) -> String {
+        let mut out = format!("{title}\n{}\n{}\n", self.kicker, self.caption);
         for s in &self.sections {
             out.push('\n');
             out.push_str(&s.heading);

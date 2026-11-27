@@ -282,7 +282,142 @@ fn fresh_prompted() -> (tempfile::TempDir, Paths) {
     state_home("17-fresh-prompted")
 }
 
-const FIXTURES: [Fixture; 34] = [
+fn seed_bridge_in_home(paths: &Paths, repo_dir: &std::path::Path) {
+    use csr_engine::bridge::item::{BodyKind, ItemKind, Origin, Provider, Trust};
+    use csr_engine::bridge::scope;
+    use csr_engine::bridge::store::{self, BridgeStore, PublishRequest};
+    use std::time::{Duration, Instant};
+
+    scope::set_enabled(
+        &paths.keep,
+        true,
+        "test",
+        &[Provider::Claude, Provider::Codex, Provider::Agy],
+    )
+    .unwrap();
+    let Some((room, worktree)) =
+        scope::resolve_room(repo_dir, Instant::now() + Duration::from_secs(5))
+    else {
+        return;
+    };
+    let store = BridgeStore::open(&store::default_path(&paths.keep)).unwrap();
+    let claude = Origin {
+        provider: Provider::Claude,
+        session: "sess-now".into(),
+        worktree: worktree.clone(),
+    };
+    let codex = Origin {
+        provider: Provider::Codex,
+        session: "codex-peer".into(),
+        worktree: worktree.clone(),
+    };
+    let agy = Origin {
+        provider: Provider::Agy,
+        session: "agy-peer".into(),
+        worktree,
+    };
+    store::explicit_join(&store, &room, &claude, None, NOW - 120.).unwrap();
+    store::explicit_join(&store, &room, &codex, None, NOW - 110.).unwrap();
+    store::explicit_join(&store, &room, &agy, None, NOW - 100.).unwrap();
+
+    // 1. Codex file_changed with diff body.
+    store
+        .publish(
+            PublishRequest {
+                room: room.clone(),
+                origin: codex.clone(),
+                kind: ItemKind::FileChanged,
+                summary: "Edited src/shared.rs".into(),
+                data: json!({"path": "src/shared.rs"}),
+                to: None,
+                body: Some((
+                    BodyKind::Diff,
+                    "--- src/shared.rs\n+++ src/shared.rs\n-fn a() {}\n+fn a() { /* fixed */ }\n"
+                        .into(),
+                )),
+                enforce_body_cap: true,
+                trust: Trust::Observed,
+                event_key: "pane-bridge-1".into(),
+                caused_by: None,
+                observed_at: NOW - 90.,
+                ttl_secs: None,
+            },
+            Some(&paths.keep),
+        )
+        .unwrap();
+
+    // 2. Threaded ask + answer via `caused_by`.
+    let ask = store
+        .publish(
+            PublishRequest {
+                room: room.clone(),
+                origin: claude,
+                kind: ItemKind::Ask,
+                summary: "Should we use IMMEDIATE transactions?".into(),
+                data: json!({}),
+                to: Some("agy-peer".into()),
+                body: None,
+                enforce_body_cap: true,
+                trust: Trust::AgentReported,
+                event_key: "pane-bridge-2".into(),
+                caused_by: None,
+                observed_at: NOW - 70.,
+                ttl_secs: None,
+            },
+            Some(&paths.keep),
+        )
+        .unwrap();
+    store
+        .publish(
+            PublishRequest {
+                room: room.clone(),
+                origin: agy,
+                kind: ItemKind::Answer,
+                summary: "Yes, IMMEDIATE avoids SQLITE_BUSY upgrades.".into(),
+                data: json!({}),
+                to: Some("sess-now".into()),
+                body: None,
+                enforce_body_cap: true,
+                trust: Trust::AgentReported,
+                event_key: "pane-bridge-3".into(),
+                caused_by: Some(ask.item.id),
+                observed_at: NOW - 50.,
+                ttl_secs: None,
+            },
+            Some(&paths.keep),
+        )
+        .unwrap();
+
+    // 3. Blocker from Codex.
+    store
+        .publish(
+            PublishRequest {
+                room,
+                origin: codex,
+                kind: ItemKind::Blocker,
+                summary: "Waiting on Studio slot for release build".into(),
+                data: json!({}),
+                to: None,
+                body: None,
+                enforce_body_cap: true,
+                trust: Trust::AgentReported,
+                event_key: "pane-bridge-4".into(),
+                caused_by: None,
+                observed_at: NOW - 20.,
+                ttl_secs: None,
+            },
+            Some(&paths.keep),
+        )
+        .unwrap();
+}
+
+fn bridge_seeded() -> (tempfile::TempDir, Paths) {
+    let (home, paths) = owner_home();
+    seed_bridge_in_home(&paths, &repo());
+    (home, paths)
+}
+
+const FIXTURES: [Fixture; 37] = [
     // A session with open Lost and found threads: the card of rule 10.
     Fixture {
         name: "lost-threads",
@@ -452,6 +587,21 @@ const FIXTURES: [Fixture; 34] = [
     Fixture {
         name: "fresh-prompted",
         home: fresh_prompted,
+        keys: &[],
+    },
+    Fixture {
+        name: "bridge-off",
+        home: owner_home,
+        keys: &["g"],
+    },
+    Fixture {
+        name: "bridge-open",
+        home: bridge_seeded,
+        keys: &["g"],
+    },
+    Fixture {
+        name: "bridge-main",
+        home: bridge_seeded,
         keys: &[],
     },
 ];
@@ -1683,4 +1833,137 @@ fn a_long_trial_label_keeps_clear_of_the_card_title_and_keeps_its_sha() {
             .filter(|r| r.4.contains("ac9c24c3"))
             .collect::<Vec<_>>()
     );
+}
+
+#[test]
+fn bridge_pane_renders_three_plus_rows_threaded_ask_answer_and_body_popup_at_35x30() {
+    let git_dir = tempfile::tempdir().unwrap();
+    let mut git = std::process::Command::new("git");
+    for (k, _) in std::env::vars_os() {
+        if k.to_string_lossy().starts_with("GIT_") {
+            git.env_remove(&k);
+        }
+    }
+    assert!(git
+        .args(["init", "-q"])
+        .arg(git_dir.path())
+        .status()
+        .unwrap()
+        .success());
+
+    let (_home, paths) = owner_home();
+    seed_bridge_in_home(&paths, git_dir.path());
+    // Seed fresh Fable 100% + agy Gemini 15% used for meter handoff offer.
+    fs::write(paths.keep.join("model-limits.json"), r#"{"on": true}"#).unwrap();
+    fs::write(
+        paths.keep.join("claude-usage.json"),
+        json!({
+            "at": NOW - 60.,
+            "scoped": [{
+                "model": "Fable",
+                "used": 100.0,
+                "resets": NOW + 86400.,
+                "of_week": 50.0,
+                "allowance": 50.0
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        paths.keep.join("agy-usage.json"),
+        json!({
+            "at": NOW - 60.,
+            "groups": [{
+                "name": "Gemini Models",
+                "models": ["Gemini 4 Neon"],
+                "buckets": [{"window": "weekly", "left": 0.85, "resets": NOW + 86400.}]
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let size = (35, 30, (26, 58));
+    set_cell_override(Some(size.2));
+    for theme in THEMES {
+        let mut a = args("main", "sess-now", size.0, size.1);
+        a.repo = git_dir.path().to_path_buf();
+        let mut pane = Pane::new(paths.clone(), &a);
+        pane.theme = theme;
+        pane.pixels = true;
+        pane.enable_cards();
+
+        // Main view: T1 agents bar carries bridge peers + unread count; T1 notice carries handoff offer.
+        let main_out = pane.frame(size.0, size.1, NOW);
+        let main_m = pane.instrument_metrics.as_ref().expect("main metrics");
+        assert!(
+            main_m
+                .text_runs
+                .iter()
+                .any(|r| r.4.contains("Bridge:") && r.4.contains("unread")),
+            "{theme:?}: main T1 agents bar must show Bridge peers + unread: {:?}",
+            main_m.text_runs
+        );
+        assert!(
+            main_m
+                .text_runs
+                .iter()
+                .any(|r| r.4.contains("Fable weekly at 100%") || r.4.contains("press h")),
+            "{theme:?}: main T1 notice must show fresh meter handoff offer: {:?}",
+            main_m.text_runs
+        );
+        let foot = main_out.last().unwrap();
+        assert!(
+            foot.contains("g bridge") || foot.contains("g brg"),
+            "{theme:?}: footer must include g bridge hint: {foot:?}"
+        );
+
+        // Press `g` -> open T0 Bridge section showing >= 3 rows (including threaded ask/answer + captions).
+        pane.key("g");
+        pane.frame(size.0, size.1, NOW);
+        let m = pane.instrument_metrics.as_ref().expect("bridge metrics");
+        let bridge_card = m
+            .cards
+            .iter()
+            .find(|c| c.title == "Bridge")
+            .expect("Bridge card drawn");
+        assert!(
+            bridge_card.body_rows >= 3,
+            "{theme:?}: expected >= 3 bridge rows at 35x30, got {}",
+            bridge_card.body_rows
+        );
+        assert!(
+            m.text_runs
+                .iter()
+                .any(|r| r.4.contains("edited src/shared.rs")),
+            "{theme:?}: expected plain-verb edit row"
+        );
+        assert!(
+            m.text_runs.iter().any(|r| r.4.starts_with("↳ ")),
+            "{theme:?}: expected threaded reply indented with ↳"
+        );
+        assert!(
+            m.text_runs
+                .iter()
+                .any(|r| r.4.contains("waits for") || r.4.contains("asked")),
+            "{theme:?}: expected delivery caption under rows"
+        );
+        assert!(
+            overlaps(&m.text_runs, "bridge-35x30").is_empty(),
+            "{theme:?}: unexpected overlaps"
+        );
+
+        // Open item with diff body (4th row = index 3: blocker=0, ask=1, answer=2, edit=3) -> ObsCard::Bridge popup pulls diff on demand!
+        pane.key("4");
+        pane.frame(size.0, size.1, NOW);
+        let pm = pane.instrument_metrics.as_ref().expect("popup metrics");
+        assert!(
+            pm.text_runs.iter().any(|r| r.4.contains("/* fixed */")),
+            "{theme:?}: Bridge popup must pull full diff body on demand: {:?}",
+            pm.text_runs
+        );
+        pane.key("escape");
+    }
+    set_cell_override(None);
 }

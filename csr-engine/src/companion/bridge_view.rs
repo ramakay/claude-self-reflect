@@ -1,0 +1,550 @@
+//! Live bridge view-model for the companion pane.
+//!
+//! Reads `<keep>/bridge.json` and `<keep>/bridge.db` off-hot-path (10 ms hook
+//! busy-wait, zero SQLite opens when bridge is off) and projects:
+//! - Active room peers and unread count (for the T1 `agents` bar and `g bridge` hint)
+//! - Threaded item rows (`ask` paired with `answer` via `caused_by`) rendered in
+//!   plain English verbs/sentences with delivery captions under each item
+//! - On-demand full body fetch for `ObsCard::Bridge` popups (`read_body_for_pane`)
+//! - Pane actions: `w` (toggle on/off), `u` (mute/unmute peer), `h` (accept meter
+//!   handoff offer by publishing an addressed `task` — never auto-Enter).
+
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+use crate::bridge::item::{BodyKind, ItemKind, Origin, Provider};
+use crate::bridge::offer::{self, HandoffOffer};
+use crate::bridge::scope;
+use crate::bridge::store::{self, BridgeStore, InboxState, ItemView, SessionRecord};
+
+const ROOM_BUDGET: Duration = Duration::from_millis(80);
+const DEFAULT_MUTE_SECS: f64 = 3600.0;
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BridgePeerView {
+    pub session: String,
+    pub provider: String,
+    pub label: String,
+    pub muted: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BridgeRow {
+    pub id: String,
+    pub room: String,
+    pub origin_session: String,
+    pub origin_label: String,
+    pub kind: String,
+    pub headline: String,
+    pub caption: String,
+    pub threaded_reply: bool,
+    pub has_body: bool,
+    pub body_kind: Option<String>,
+    pub body_bytes: usize,
+    pub observed_at: f64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct BridgeSnapshot {
+    pub enabled: bool,
+    pub room: Option<String>,
+    pub peers: Vec<BridgePeerView>,
+    pub unread: usize,
+    pub rows: Vec<BridgeRow>,
+    pub offer_summary: Option<String>,
+}
+
+pub fn provider_display(provider: Provider) -> &'static str {
+    match provider {
+        Provider::Claude => "Claude",
+        Provider::Codex => "Codex",
+        Provider::Agy => "agy",
+    }
+}
+
+fn short_age(observed_at: f64, now: f64) -> String {
+    let ago = (now - observed_at).max(0.0);
+    if ago < 60.0 {
+        "just now".into()
+    } else if ago < 3600.0 {
+        format!("{}m ago", (ago / 60.0).floor() as i64)
+    } else {
+        format!("{}h ago", (ago / 3600.0).floor() as i64)
+    }
+}
+
+fn peer_label_for(session: &str, peer_map: &HashMap<&str, &SessionRecord>) -> String {
+    if let Some(p) = peer_map.get(session) {
+        provider_display(p.provider).to_string()
+    } else {
+        let short: String = session.chars().take(8).collect();
+        short
+    }
+}
+
+fn format_headline(view: &ItemView, peer_map: &HashMap<&str, &SessionRecord>) -> String {
+    let item = &view.item;
+    let who = provider_display(item.origin.provider);
+    let summary = item.summary.trim();
+    match item.kind {
+        ItemKind::FileChanged => {
+            if let Some(rest) = summary.strip_prefix("Edited ") {
+                format!("{who} edited {rest}")
+            } else if let Some(rest) = summary.strip_prefix("Wrote ") {
+                format!("{who} wrote {rest}")
+            } else {
+                format!("{who} updated {summary}")
+            }
+        }
+        ItemKind::Ask => {
+            if let Some(to) = item.to.as_deref() {
+                let target = peer_label_for(to, peer_map);
+                format!("{who} asked {target}: {summary}")
+            } else {
+                format!("{who} asked: {summary}")
+            }
+        }
+        ItemKind::Answer => format!("{who} answered: {summary}"),
+        ItemKind::Blocker => format!("{who} hit a blocker: {summary}"),
+        ItemKind::Decision => format!("{who} decided: {summary}"),
+        ItemKind::Task => {
+            if summary.starts_with("Hand off ") {
+                summary.to_string()
+            } else {
+                format!("{who} task: {summary}")
+            }
+        }
+        ItemKind::WaitingOn => format!("{who} is waiting: {summary}"),
+        ItemKind::ContextState => summary.to_string(),
+        ItemKind::Turn => format!("{who} turn: {summary}"),
+    }
+}
+
+fn format_caption(view: &ItemView, peer_map: &HashMap<&str, &SessionRecord>, now: f64) -> String {
+    let item = &view.item;
+    let body_tag = match item.body.as_ref().map(|b| b.kind) {
+        Some(BodyKind::Diff) => " · diff",
+        Some(BodyKind::File) => " · file",
+        Some(BodyKind::ToolOutput | BodyKind::Transcript) => " · details",
+        None => "",
+    };
+
+    if let Some(to) = item.to.as_deref() {
+        let target = peer_label_for(to, peer_map);
+        let delivery = view.deliveries.iter().find(|d| d.recipient == to);
+        let base = if delivery.is_some_and(|d| d.recipient_muted) {
+            format!("{target} muted")
+        } else {
+            match delivery.map(|d| d.state) {
+                Some(InboxState::Acked) => {
+                    let when = delivery
+                        .and_then(|d| d.acked_at)
+                        .map(|t| short_age(t, now))
+                        .unwrap_or_else(|| "just now".into());
+                    format!("{target} read {when}")
+                }
+                Some(InboxState::Pulled) => format!("{target} pulled"),
+                Some(InboxState::Pushed) => format!("sent to {target}"),
+                Some(InboxState::Pending) | None => {
+                    if item.kind == ItemKind::Ask {
+                        format!("asked {target}, waiting")
+                    } else {
+                        format!("waits for {target}'s next turn")
+                    }
+                }
+            }
+        };
+        return format!("{base}{body_tag}");
+    }
+
+    if view.deliveries.is_empty() {
+        return format!("recorded {}{body_tag}", short_age(item.observed_at, now));
+    }
+
+    if view.deliveries.iter().all(|d| d.recipient_muted) {
+        return format!("muted{body_tag}");
+    }
+
+    if let Some(acked) = view
+        .deliveries
+        .iter()
+        .find(|d| d.state == InboxState::Acked)
+    {
+        let who = peer_label_for(&acked.recipient, peer_map);
+        let when = acked
+            .acked_at
+            .map(|t| short_age(t, now))
+            .unwrap_or_else(|| "just now".into());
+        return format!("{who} read {when}{body_tag}");
+    }
+
+    if let Some(pulled) = view
+        .deliveries
+        .iter()
+        .find(|d| d.state == InboxState::Pulled)
+    {
+        let who = peer_label_for(&pulled.recipient, peer_map);
+        return format!("{who} pulled{body_tag}");
+    }
+
+    if let Some(pushed) = view
+        .deliveries
+        .iter()
+        .find(|d| d.state == InboxState::Pushed)
+    {
+        let who = peer_label_for(&pushed.recipient, peer_map);
+        return format!("sent to {who}{body_tag}");
+    }
+
+    if let Some(pending) = view
+        .deliveries
+        .iter()
+        .find(|d| d.state == InboxState::Pending)
+    {
+        let who = peer_label_for(&pending.recipient, peer_map);
+        return format!("waits for {who}'s next turn{body_tag}");
+    }
+
+    format!("recorded {}{body_tag}", short_age(item.observed_at, now))
+}
+
+/// Order newest-first, pairing any `answer` whose `caused_by` references an `ask`
+/// in this snapshot directly beneath that `ask` as a threaded reply.
+fn build_threaded_rows(
+    items: &[ItemView],
+    peer_map: &HashMap<&str, &SessionRecord>,
+    now: f64,
+) -> Vec<BridgeRow> {
+    let ask_ids: HashSet<&str> = items
+        .iter()
+        .filter(|v| v.item.kind == ItemKind::Ask)
+        .map(|v| v.item.id.as_str())
+        .collect();
+
+    let mut replies_by_ask: HashMap<&str, Vec<&ItemView>> = HashMap::new();
+    let mut attached_reply_ids: HashSet<&str> = HashSet::new();
+    for v in items {
+        if v.item.kind == ItemKind::Answer {
+            if let Some(parent) = v.item.caused_by.as_deref().filter(|p| ask_ids.contains(p)) {
+                replies_by_ask.entry(parent).or_default().push(v);
+                attached_reply_ids.insert(v.item.id.as_str());
+            }
+        }
+    }
+    // Replies under an ask read chronologically (oldest reply first).
+    for list in replies_by_ask.values_mut() {
+        list.sort_by_key(|v| v.item.seq);
+    }
+
+    let make_row = |v: &ItemView, threaded_reply: bool| BridgeRow {
+        id: v.item.id.clone(),
+        room: v.item.room.clone(),
+        origin_session: v.item.origin.session.clone(),
+        origin_label: provider_display(v.item.origin.provider).to_string(),
+        kind: v.item.kind.as_str().to_string(),
+        headline: format_headline(v, peer_map),
+        caption: format_caption(v, peer_map, now),
+        threaded_reply,
+        has_body: v.item.body.is_some(),
+        body_kind: v.item.body.as_ref().map(|b| b.kind.as_str().to_string()),
+        body_bytes: v.item.body.as_ref().map_or(0, |b| b.bytes),
+        observed_at: v.item.observed_at,
+    };
+
+    let mut rows = Vec::with_capacity(items.len());
+    for v in items {
+        if attached_reply_ids.contains(v.item.id.as_str()) {
+            continue;
+        }
+        rows.push(make_row(v, false));
+        if let Some(replies) = replies_by_ask.get(v.item.id.as_str()) {
+            for r in replies {
+                rows.push(make_row(r, true));
+            }
+        }
+    }
+    rows
+}
+
+/// Read the room's current live bridge snapshot for the companion pane.
+/// When the bridge is off, never opens `bridge.db`.
+pub fn load_snapshot(keep: &Path, repo: &Path, viewer_sid: &str, now: f64) -> BridgeSnapshot {
+    if !scope::is_enabled(keep) {
+        return BridgeSnapshot::default();
+    }
+    let Some((room, _)) = scope::resolve_room(repo, Instant::now() + ROOM_BUDGET) else {
+        return BridgeSnapshot {
+            enabled: true,
+            ..Default::default()
+        };
+    };
+    let db_path = store::default_path(keep);
+    if !db_path.exists() {
+        return BridgeSnapshot {
+            enabled: true,
+            room: Some(room),
+            ..Default::default()
+        };
+    }
+    let Ok(store) = BridgeStore::open_for_hook(&db_path) else {
+        return BridgeSnapshot {
+            enabled: true,
+            room: Some(room),
+            ..Default::default()
+        };
+    };
+    let viewer = (!viewer_sid.trim().is_empty()).then_some(viewer_sid);
+    let Ok(snap) = store.room_snapshot(&room, viewer, 40, now) else {
+        return BridgeSnapshot {
+            enabled: true,
+            room: Some(room),
+            ..Default::default()
+        };
+    };
+    let peer_map: HashMap<&str, &SessionRecord> =
+        snap.peers.iter().map(|p| (p.session.as_str(), p)).collect();
+    let peers = snap
+        .peers
+        .iter()
+        .map(|p| BridgePeerView {
+            session: p.session.clone(),
+            provider: p.provider.as_str().to_string(),
+            label: provider_display(p.provider).to_string(),
+            muted: p.muted_until.is_some_and(|u| u > now),
+        })
+        .collect();
+    let rows = build_threaded_rows(&snap.items, &peer_map, now);
+    BridgeSnapshot {
+        enabled: true,
+        room: Some(room),
+        peers,
+        unread: snap.unread_count,
+        rows,
+        offer_summary: None,
+    }
+}
+
+/// Cheap fingerprint for `companion/gate.rs` so the pane redraws when bridge state changes.
+pub fn bridge_fingerprint(keep: &Path, repo: &Path, now: f64) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let enabled = scope::is_enabled(keep);
+    if !enabled {
+        return 0;
+    }
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    enabled.hash(&mut h);
+    if let Some((room, _)) = scope::resolve_room(repo, Instant::now() + ROOM_BUDGET) {
+        let db_path = store::default_path(keep);
+        if db_path.exists() {
+            if let Ok(fp) = BridgeStore::open_for_hook(&db_path)
+                .and_then(|store| store.room_fingerprint(&room, now))
+            {
+                fp.hash(&mut h);
+            }
+        }
+    }
+    h.finish()
+}
+
+/// Compact text summary for the main view's T1 `agents` bar when bridge peers or
+/// unread items are present. Never goes into hero meta.
+pub fn agents_bar_summary(bridge: &BridgeSnapshot) -> Option<String> {
+    if !bridge.enabled || (bridge.peers.is_empty() && bridge.unread == 0) {
+        return None;
+    }
+    let mut names: Vec<String> = Vec::new();
+    for p in &bridge.peers {
+        let tag = if p.muted {
+            format!("{} (muted)", p.label)
+        } else {
+            p.label.clone()
+        };
+        if !names.contains(&tag) {
+            names.push(tag);
+        }
+    }
+    let peer_str = if names.is_empty() {
+        "active".to_string()
+    } else {
+        names.join(", ")
+    };
+    if bridge.unread > 0 {
+        Some(format!("Bridge: {peer_str} · {} unread · g", bridge.unread))
+    } else {
+        Some(format!("Bridge: {peer_str} · g"))
+    }
+}
+
+/// Convert rows into lightweight JSON items for `Composition::bridge_items`
+/// (bodies are NOT loaded until the operator opens the popup).
+pub fn popup_items_stub(rows: &[BridgeRow]) -> Vec<Value> {
+    rows.iter()
+        .map(|r| {
+            json!({
+                "id": r.id,
+                "room": r.room,
+                "origin_label": r.origin_label,
+                "origin_session": r.origin_session,
+                "kind": r.kind,
+                "headline": r.headline,
+                "caption": r.caption,
+                "has_body": r.has_body,
+                "body_kind": r.body_kind,
+                "body_bytes": r.body_bytes,
+            })
+        })
+        .collect()
+}
+
+/// Enrich the open popup's bridge item with its full body pulled on demand from `bridge.db`.
+pub fn hydrate_popup_items(keep: &Path, items: &[Value], open_id: &str, now: f64) -> Vec<Value> {
+    let mut out = items.to_vec();
+    let Some(item) = out.iter_mut().find(|v| v["id"] == open_id) else {
+        return out;
+    };
+    if item["has_body"] != true || item["body_text"].is_string() {
+        return out;
+    }
+    let room = item["room"].as_str().unwrap_or("");
+    if room.is_empty() {
+        return out;
+    }
+    let db_path = store::default_path(keep);
+    if let Ok(Some((kind, text))) = BridgeStore::open_for_hook(&db_path)
+        .and_then(|store| store.read_body_for_pane(room, open_id, now))
+    {
+        item["body_kind"] = json!(kind.as_str());
+        item["body_text"] = json!(text);
+    }
+    out
+}
+
+/// Build the scrollable `handed::View` for an `ObsCard::Bridge` popup.
+pub fn popup_view(item: &Value) -> super::handed::View {
+    use super::handed::{Look, Row, Section, View};
+    let origin = item["origin_label"].as_str().unwrap_or("Peer");
+    let kind = item["kind"].as_str().unwrap_or("update").replace('_', " ");
+    let caption = item["caption"].as_str().unwrap_or("");
+    let headline = item["headline"].as_str().unwrap_or("");
+
+    let mut sections = vec![Section {
+        heading: format!("{origin} · {kind}"),
+        meta: caption.to_string(),
+        look: Look::Plain,
+        rows: vec![Row {
+            label: None,
+            text: headline.to_string(),
+        }],
+    }];
+
+    if let Some(body) = item["body_text"].as_str().filter(|s| !s.is_empty()) {
+        let heading = match item["body_kind"].as_str() {
+            Some("diff") => "Diff".to_string(),
+            Some("file") => "File".to_string(),
+            Some("transcript") => "Turn".to_string(),
+            _ => "Details".to_string(),
+        };
+        let rows: Vec<Row> = body
+            .lines()
+            .take(400)
+            .map(|l| Row {
+                label: None,
+                text: l.to_string(),
+            })
+            .collect();
+        sections.push(Section {
+            heading,
+            meta: format!("{} bytes", body.len()),
+            look: Look::Quiet,
+            rows,
+        });
+    } else if item["has_body"] == true {
+        sections.push(Section {
+            heading: "Body".to_string(),
+            meta: String::new(),
+            look: Look::Quiet,
+            rows: vec![Row {
+                label: None,
+                text: "Body no longer stored (expired or pruned).".to_string(),
+            }],
+        });
+    }
+
+    View {
+        kicker: format!("From {origin} · {kind}"),
+        caption: "Shared locally across sessions in this repository.",
+        sections,
+    }
+}
+
+/// Toggle the live bridge on/off from the pane (`w` key).
+pub fn toggle_bridge(keep: &Path, home: &Path) -> Result<bool, String> {
+    let next = !scope::is_enabled(keep);
+    let vendors = scope::installed_vendors(home);
+    scope::set_enabled(keep, next, "pane", &vendors).map_err(|e| format!("{e}"))?;
+    Ok(next)
+}
+
+/// Mute or unmute the first non-self peer in this repo's room (`u` key).
+pub fn toggle_mute_peer(keep: &Path, repo: &Path, viewer_sid: &str, now: f64) -> Option<String> {
+    if !scope::is_enabled(keep) {
+        return None;
+    }
+    let (room, _) = scope::resolve_room(repo, Instant::now() + ROOM_BUDGET)?;
+    let store = BridgeStore::open(&store::default_path(keep)).ok()?;
+    let snap = store.room_snapshot(&room, Some(viewer_sid), 0, now).ok()?;
+    let target = snap
+        .peers
+        .iter()
+        .find(|p| p.session != viewer_sid)
+        .or_else(|| snap.peers.first())?;
+    let is_muted = target.muted_until.is_some_and(|u| u > now);
+    let next_until = if is_muted {
+        None
+    } else {
+        Some(now + DEFAULT_MUTE_SECS)
+    };
+    store.mute_session(&target.session, next_until, now).ok()?;
+    let who = provider_display(target.provider);
+    Some(if is_muted {
+        format!("Unmuted {who}.")
+    } else {
+        format!("Muted {who} for 1h.")
+    })
+}
+
+/// Publish an accepted meter handoff offer into `bridge.db` (`h` key).
+/// Never presses Enter or triggers an unprompted turn.
+pub fn accept_handoff_offer(
+    keep: &Path,
+    repo: &Path,
+    viewer_sid: &str,
+    offer: &HandoffOffer,
+    now: f64,
+) -> Option<String> {
+    if !scope::is_enabled(keep) {
+        return None;
+    }
+    let (room, worktree) = scope::resolve_room(repo, Instant::now() + ROOM_BUDGET)?;
+    let store = BridgeStore::open(&store::default_path(keep)).ok()?;
+    let sid = if viewer_sid.trim().is_empty() {
+        "pane"
+    } else {
+        viewer_sid
+    };
+    let origin = Origin {
+        provider: Provider::Claude,
+        session: sid.to_string(),
+        worktree,
+    };
+    let _ = store::ensure_enrolled(&store, &room, &origin, None, now);
+    offer::publish_handoff_offer(&store, Some(keep), &room, &origin, offer, now).ok()?;
+    Some(format!(
+        "Handed off to {} via the bridge.",
+        offer.target_label
+    ))
+}

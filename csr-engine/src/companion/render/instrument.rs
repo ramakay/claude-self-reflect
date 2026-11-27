@@ -217,6 +217,10 @@ pub struct Composition {
     pub soak: Option<crate::companion::live_eval::Card>,
     /// The API credit left by the api-lanes ledger, when it keeps one.
     pub credit: Option<crate::companion::api_credit::Credit>,
+    /// Live bridge snapshot for this repo (empty/disabled when bridge is off).
+    pub bridge: crate::companion::bridge_view::BridgeSnapshot,
+    /// Lightweight JSON items backing `ObsCard::Bridge` popups.
+    pub bridge_items: Vec<Value>,
     pub now: f64,
 }
 /// The layout width in pt that the pictures' x positions are measured in.
@@ -255,6 +259,7 @@ pub struct Open {
     pub changes: bool,
     pub threads: bool,
     pub dreams: bool,
+    pub bridge: bool,
     /// An observation item shown in full over the pane.
     pub popup: Option<PopupAt>,
     /// The stacked card open under the stack row, as a `STACKABLE` index.
@@ -264,7 +269,7 @@ pub struct Open {
 const MONOLOGUE: &str = "Monologue";
 const MONOLOGUE_SUB: &str = "the session thinking out loud";
 /// Room the Monologue heading and subtitle take above the first row, in layout points.
-const MONOLOGUE_H: f32 = 42.;
+pub(super) const MONOLOGUE_H: f32 = 42.;
 /// A timeline row's band height and the distance from one band to the next.
 const ROW_BAND: f32 = 29.;
 const ROW_PITCH: f32 = 33.;
@@ -672,6 +677,8 @@ impl Composition {
             clocks,
             soak: serde_json::from_value(data["soak"].clone()).ok(),
             credit: serde_json::from_value(data["api_credit"].clone()).ok(),
+            bridge: Default::default(),
+            bridge_items: vec![],
             now,
         }
     }
@@ -683,6 +690,7 @@ impl Composition {
             ObsCard::More => &self.more,
             ObsCard::Lost => &self.lost,
             ObsCard::Handed => &self.handed,
+            ObsCard::Bridge => &self.bridge_items,
         }
     }
     /// The popup's content for `at`, or `None` when that item is no longer on its card.
@@ -1099,6 +1107,11 @@ pub const CARD_REGISTRY: &[CardSpec] = &[
     },
     CardSpec {
         titles: &[CHANGES],
+        tier: 0,
+        stack: None,
+    },
+    CardSpec {
+        titles: &[super::bridge_section::BRIDGE_TITLE],
         tier: 0,
         stack: None,
     },
@@ -1831,6 +1844,12 @@ fn assemble(
     let mut pitch_insert = None;
     let cap = rows * 3 / 10;
     let wrap = |s: &str| text::wrap(s, cols.max(1), 1000);
+    if open.bridge {
+        return (
+            super::bridge_section::bridge_page_text_rows(&c.bridge, cols, rows, open.scroll),
+            false,
+        );
+    }
     if open.threads || open.changes {
         return (page_text_rows(c, cols, rows, open), false);
     }
@@ -3328,6 +3347,7 @@ pub struct Metrics {
     /// Every row drawn with a trailing "…", with its words in full: the click targets that open
     /// the popup.
     pub cuts: Vec<Cut>,
+    pub notice_region: Option<(f32, f32)>,
     pub agents_region: Option<(f32, f32)>,
     /// Top and height of the card an open `l`, `t`, `d` or `a` draws, in layout pt.
     pub drill_region: Option<(f32, f32)>,
@@ -3385,9 +3405,8 @@ pub fn draw(
     let f = &*fonts;
     f.used.borrow_mut().clear();
     let t = theme.tokens();
-    // `l` and `t` open a page: one card, the Changes or the Monologue, over the whole pane, and
-    // none of the dashboard's cards.
-    let page = open.threads || open.changes;
+    // `l`, `t`, and `g` open a page: one card (Changes, Monologue, or Bridge) over the whole pane.
+    let page = open.threads || open.changes || open.bridge;
     let ratio = width as f32 / (W * S);
     let raw_h = available_height as f32 / (S * ratio);
     let maxh = raw_h.max(800.);
@@ -3559,7 +3578,9 @@ pub fn draw(
         question.len().saturating_sub(2) as f32 * question_line_height
             + meta_rows.len().saturating_sub(1) as f32 * theme::row_caption_line()
     };
-    let active = !page && c.agents.agents.iter().any(|a| agents::is_active(a, c.now));
+    let bridge_bar = crate::companion::bridge_view::agents_bar_summary(&c.bridge);
+    let active = !page
+        && (c.agents.agents.iter().any(|a| agents::is_active(a, c.now)) || bridge_bar.is_some());
     let agents_h = if active {
         P * 2. + theme::BODY_LINE
     } else {
@@ -4077,6 +4098,13 @@ pub fn draw(
         maxh.max(
             (M + if open.threads {
                 P * 2. + MONOLOGUE_H + (PAGE_MIN_ROWS as f32 * ROW_PITCH - ROW_GAP) + DRILL_LINE
+            } else if open.bridge {
+                P * 2.
+                    + MONOLOGUE_H
+                    + (super::bridge_section::BRIDGE_MIN_ROWS as f32
+                        * super::bridge_section::BRIDGE_PITCH
+                        - super::bridge_section::BRIDGE_GAP)
+                    + DRILL_LINE
             } else {
                 P * 2. + MONOLOGUE_H + DRILL_MIN_LINES as f32 * DRILL_LINE
             }) / (1. - S3 / available_height as f32),
@@ -4164,6 +4192,8 @@ pub fn draw(
             let from = open.scroll.min(max);
             (fit, from, max, scroll_footer(from, fit, total))
         }
+    } else if open.bridge {
+        super::bridge_section::bridge_page_plan(&c.bridge, page_h, open.scroll, DRILL_LINE)
     } else {
         (0, 0, 0, String::new())
     };
@@ -4676,6 +4706,7 @@ pub fn draw(
         y += h + card_gap;
     }
     canvas.cut_title = recording;
+    let notice_region = notice.is_some().then_some((y, notice_h));
     if notice.is_some() {
         cards.push(CardRegion::new("notice", y, notice_h, notice_lines.len()));
         panel(&mut canvas, y, notice_h, t);
@@ -4806,7 +4837,28 @@ pub fn draw(
         y += story_h + card_gap;
     }
     let drill_region = (extra_h > 0.).then_some((y, extra_h));
-    if extra_h > 0. {
+    if extra_h > 0. && open.bridge {
+        let body_rows = super::bridge_section::draw_bridge_page(
+            &mut canvas,
+            f,
+            &c.bridge,
+            y,
+            extra_h,
+            page_from,
+            page_rows,
+            &page_footer,
+            DRILL_LINE,
+            t,
+            &mut observation_rows,
+        );
+        cards.push(CardRegion::new(
+            super::bridge_section::BRIDGE_TITLE,
+            y,
+            extra_h,
+            body_rows,
+        ));
+        y += extra_h + card_gap;
+    } else if extra_h > 0. {
         cards.push(CardRegion::new(
             if open.threads {
                 MONOLOGUE
@@ -5074,42 +5126,66 @@ pub fn draw(
         panel(&mut canvas, y, agents_draw_h, t);
         let mut x = IX;
         canvas.cut_title = "Agent in flight";
-        for a in c
-            .agents
-            .agents
-            .iter()
-            .filter(|a| agents::is_active(a, c.now))
-            .take(10)
-        {
-            let is_stalled = agents::stalled(a, c.now);
-            canvas.icon(
+        let has_live_agents = c.agents.agents.iter().any(|a| agents::is_active(a, c.now));
+        if has_live_agents {
+            for a in c
+                .agents
+                .agents
+                .iter()
+                .filter(|a| agents::is_active(a, c.now))
+                .take(10)
+            {
+                let is_stalled = agents::stalled(a, c.now);
+                canvas.icon(
+                    f,
+                    Icon::Bot,
+                    x,
+                    y + P + f.cap(body),
+                    14.,
+                    11.5,
+                    if is_stalled { t.amber } else { t.mint },
+                );
+                x += S5;
+            }
+            let (base_words, warns) = agents_bar(&c.agents.agents, c.now);
+            let combined = match &bridge_bar {
+                Some(b) => format!("{base_words} · {b}"),
+                None => base_words,
+            };
+            let (words, ink) = if warns {
+                (
+                    format!("{} {combined}", Icon::TriangleAlert.glyph()),
+                    t.amber,
+                )
+            } else {
+                (combined, t.quiet)
+            };
+            single(
+                &mut canvas,
                 f,
-                Icon::Bot,
-                x,
+                &words,
+                x + S2,
                 y + P + f.cap(body),
-                14.,
+                W - x - 40.,
                 11.5,
-                if is_stalled { t.amber } else { t.mint },
+                ink,
+                t,
             );
+        } else if let Some(b) = &bridge_bar {
+            canvas.icon(f, Icon::Bot, x, y + P + f.cap(body), 14., 11.5, t.mint);
             x += S5;
+            single(
+                &mut canvas,
+                f,
+                b,
+                x + S2,
+                y + P + f.cap(body),
+                W - x - 40.,
+                11.5,
+                t.ink,
+                t,
+            );
         }
-        let (words, warns) = agents_bar(&c.agents.agents, c.now);
-        let (words, ink) = if warns {
-            (format!("{} {words}", Icon::TriangleAlert.glyph()), t.amber)
-        } else {
-            (words, t.quiet)
-        };
-        single(
-            &mut canvas,
-            f,
-            &words,
-            x + S2,
-            y + P + f.cap(body),
-            W - x - 40.,
-            11.5,
-            ink,
-            t,
-        );
         canvas.cut_title = recording;
         y += agents_draw_h;
         if help_h > 0. {
@@ -5372,6 +5448,7 @@ pub fn draw(
             popup_scroll_max,
             page_scroll_max: page.then_some(page_scroll_max),
             cuts: canvas.cuts.clone(),
+            notice_region,
             agents_region,
             drill_region,
             figure_detail_region,
@@ -7644,138 +7721,9 @@ fn draw_context_mid(
     (None, None, None, None, Some(mid))
 }
 
-/// Click rows are derived from the same live composition used by both renderers.
-pub fn acts(c: &Composition, cols: usize) -> BTreeMap<usize, Value> {
-    let mut out = BTreeMap::new();
-    if c.dream.state == Batch::Ready {
-        let send = crate::companion::send::closed_send(
-            &format!(
-                "Self-Reflect's dreamer asked this while you worked, quoted: “{}” Its reasoning:",
-                crate::companion::send::straight(string(&c.dream.top["line"]))
-            ),
-            &format!(
-                "{}. {}",
-                string(&c.dream.top["title"]),
-                string(&c.dream.top["text"])
-            ),
-            700,
-        );
-        let row = text::wrap(&format!("☾ {}", c.question()), cols.max(1), 1000).len()
-            + usize::from(!meta(c).is_empty());
-        out.insert(row,json!({"key":format!("dream:{}",string(&c.dream.top["id"])),"dream":c.dream.top["id"],"send":send,
-            "spans":[[0,cols/4,"helpful"],[cols/4,cols/2,"thought_of_it"],[cols/2,cols*3/4,"not_relevant"],[cols*3/4,cols,"ask_claude"]]}));
-    } else if c.offer {
-        let row = text::wrap(&format!("☾ {}", c.question()), cols.max(1), 1000).len()
-            + usize::from(!meta(c).is_empty());
-        out.insert(
-            row,
-            json!({
-                "key": "instrument:dreams-on",
-                "spans": [[0, cols.min(18), "dreams-on"]],
-            }),
-        );
-    }
-    out
-}
-
-/// A's bottom instrument strip at the terminal's actual width. Body text stays in native cells.
-pub fn strip(
-    data: &Composition,
-    width: u32,
-    theme: Theme,
-    expanded: bool,
-) -> Option<tiny_skia::Pixmap> {
-    let w = width as f32 / S;
-    if w < 220. {
-        return None;
-    }
-    let fonts = fonts()?;
-    let f = &*fonts;
-    let t = theme.tokens();
-    let g = &data.figure;
-    let h = 118.;
-    let mut c = Canvas::new(w, h);
-    c.pm.fill(tiny_skia::Color::from_rgba8(
-        t.ground[0],
-        t.ground[1],
-        t.ground[2],
-        t.ground[3],
-    ));
-    c.glass(
-        0.,
-        0.,
-        w,
-        h,
-        16.,
-        lin(
-            0.,
-            0.,
-            0.,
-            h,
-            &[(t.linear_at[0], t.glass[0]), (t.linear_at[1], t.glass[1])],
-        ),
-    );
-    let ctx = g["ctx"]["tokens"].as_f64().filter(|n| *n > 0.);
-    if let (Some(n), Some(size)) = (ctx, g["ctx"]["size"].as_f64().filter(|n| *n > 0.)) {
-        if let Some(heights) = fresh_bar_heights(&data.requests).filter(|_| expanded) {
-            let bw = 48. / heights.len() as f32;
-            for (i, height) in heights.iter().enumerate() {
-                let bar = height * 28.;
-                c.rect(12. + i as f32 * bw, 58. - bar, bw * 0.7, bar, t.fresh);
-            }
-        } else {
-            let mut segs = vec![(0., (n / size).clamp(0., 1.) as f32, t.mint)];
-            if let (Some(low), Some(high)) = (g["band"]["low"].as_f64(), g["band"]["high"].as_f64())
-            {
-                segs.push(((low / size) as f32, (high / size) as f32, t.band));
-            }
-            c.ring(36., 45., 24., t.ring, t.track, &segs);
-        }
-        c.text(f, &short(n), 36., 49., serif(14., t.medium), t.ink, A::M);
-        c.text(
-            f,
-            &format!("of {}", short(size)),
-            36.,
-            if expanded { 95. } else { 65. },
-            sans(8., t.regular),
-            t.quiet,
-            A::M,
-        );
-        if let Some(trend) = g["trend"].as_f64() {
-            c.text(
-                f,
-                &format!(
-                    "{}{}/turn",
-                    if trend >= 0. { "+" } else { "−" },
-                    short(trend.abs())
-                ),
-                76.,
-                18.,
-                sans(9., t.regular),
-                t.quiet,
-                A::L,
-            );
-        }
-    }
-    if let Some(n) = data.tally["by_csr"].as_u64().filter(|n| *n > 0) {
-        c.text(
-            f,
-            &format!("{n} by CSR"),
-            w - 10.,
-            18.,
-            sans(9., t.medium),
-            t.ink,
-            A::R,
-        );
-    }
-    let pay = payback(g);
-    if !pay.is_empty() {
-        let st = sans(10., t.medium);
-        c.text(f, &f.fit(&pay, st, w - 86.), 76., 37., st, t.mint, A::L);
-    }
-    quota_row(&mut c, f, data, 76., w - 86., 65., 16., 93., 8., false, t);
-    Some(c.pm)
-}
+#[path = "text_strip.rs"]
+mod text_strip;
+pub use text_strip::{acts, strip};
 
 #[path = "limits_chart.rs"]
 mod limits_chart;

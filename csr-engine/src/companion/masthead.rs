@@ -475,6 +475,9 @@ pub fn gauges(
             g[key] = limits[key].clone();
         }
     }
+    if limits["scoped_at"].is_number() {
+        g["scoped_at"] = limits["scoped_at"].clone();
+    }
     g
 }
 /// A usage file as `usage::measure` writes it.

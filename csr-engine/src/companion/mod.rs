@@ -4,6 +4,7 @@ pub mod agy;
 pub mod api_credit;
 pub mod app;
 pub mod breakdown;
+pub mod bridge_view;
 pub mod brief;
 pub mod card;
 pub mod carry;
