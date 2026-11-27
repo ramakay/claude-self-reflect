@@ -1,5 +1,6 @@
 pub mod api;
 pub mod binary_identity;
+pub mod bridge;
 pub mod claude_sessions;
 pub mod codemap;
 pub mod companion;

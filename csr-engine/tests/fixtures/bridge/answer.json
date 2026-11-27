@@ -1,0 +1,23 @@
+{
+  "schema": "csr.bridge.item.v1",
+  "id": "b1_8899aabbccddeeff",
+  "seq": 8,
+  "room": "r_112233445566",
+  "origin": {
+    "provider": "agy",
+    "session": "773b9079-f07d-412a-b07b-dde86dee9131",
+    "worktree": "/Users/dev/claude-self-reflect/.testbed/bridge-neon"
+  },
+  "kind": "answer",
+  "summary": "Probed on agy 1.5.18: invocationNum starts at 0 and increments to 1 after a tool call",
+  "data": {
+    "topic": "agy-hooks"
+  },
+  "to": "e8804001-d74f-4f6f-b26c-076834a921a4",
+  "body": null,
+  "trust": "agent_reported",
+  "chain": ["773b9079-f07d-412a-b07b-dde86dee9131"],
+  "caused_by": "b1_778899aabbccddee",
+  "observed_at": 1795730070.0,
+  "expires_at": 1795816470.0
+}

@@ -1,0 +1,27 @@
+{
+  "schema": "csr.bridge.item.v1",
+  "id": "b1_99aabbccddeeff00",
+  "seq": 9,
+  "room": "r_112233445566",
+  "origin": {
+    "provider": "claude",
+    "session": "e8804001-d74f-4f6f-b26c-076834a921a4",
+    "worktree": "/Users/dev/claude-self-reflect"
+  },
+  "kind": "file_changed",
+  "summary": "Updated bridge sanitizer rules in csr-engine/src/bridge/sanitize.rs",
+  "data": {
+    "path": "csr-engine/src/bridge/sanitize.rs",
+    "op": "edit"
+  },
+  "to": null,
+  "body": {
+    "kind": "diff",
+    "bytes": 5321
+  },
+  "trust": "observed",
+  "chain": ["e8804001-d74f-4f6f-b26c-076834a921a4"],
+  "caused_by": null,
+  "observed_at": 1795730080.0,
+  "expires_at": 1795816480.0
+}

@@ -1,0 +1,24 @@
+{
+  "schema": "csr.bridge.item.v1",
+  "id": "b1_2233445566778899",
+  "seq": 2,
+  "room": "r_112233445566",
+  "origin": {
+    "provider": "agy",
+    "session": "773b9079-f07d-412a-b07b-dde86dee9131",
+    "worktree": "/Users/dev/claude-self-reflect/.testbed/bridge-neon"
+  },
+  "kind": "file_changed",
+  "summary": "Edited csr-engine/src/bridge/item.rs",
+  "data": {
+    "path": "csr-engine/src/bridge/item.rs",
+    "op": "edit"
+  },
+  "to": null,
+  "body": null,
+  "trust": "observed",
+  "chain": ["773b9079-f07d-412a-b07b-dde86dee9131"],
+  "caused_by": null,
+  "observed_at": 1795730010.5,
+  "expires_at": 1795816410.5
+}

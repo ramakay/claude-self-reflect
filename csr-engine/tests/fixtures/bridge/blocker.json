@@ -1,0 +1,24 @@
+{
+  "schema": "csr.bridge.item.v1",
+  "id": "b1_33445566778899aa",
+  "seq": 3,
+  "room": "r_112233445566",
+  "origin": {
+    "provider": "codex",
+    "session": "01a21ac7-366e-7fe1-bce5-240b5afdf110",
+    "worktree": "/Users/dev/claude-self-reflect"
+  },
+  "kind": "blocker",
+  "summary": "Codex hook trust prompt must be accepted before hooks run",
+  "data": {
+    "signature": "codex-hook-trust-unapproved",
+    "status": "open"
+  },
+  "to": null,
+  "body": null,
+  "trust": "agent_reported",
+  "chain": ["01a21ac7-366e-7fe1-bce5-240b5afdf110"],
+  "caused_by": null,
+  "observed_at": 1795730020.0,
+  "expires_at": 1795816420.0
+}

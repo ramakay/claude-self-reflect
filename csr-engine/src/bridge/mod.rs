@@ -1,0 +1,42 @@
+//! CSR live bridge (`csr.bridge.item.v1`): local multi-agent event bus across
+//! Claude Code, Codex CLI, and Antigravity (`agy`).
+//!
+//! Opt-in, default off (`<keep>/bridge.json`), kill switch `CSR_NO_BRIDGE=1`.
+//! All items pass through the fail-closed sanitizer (`sanitize.rs`) and carry
+//! the `[[CSR:BRIDGE]]` echo guard registered in `extraction::provenance` and
+//! `import::contamination`.
+
+pub mod item;
+pub mod sanitize;
+pub mod scope;
+pub mod store;
+
+/// Frozen schema version string for all live bridge items.
+pub const SCHEMA: &str = "csr.bridge.item.v1";
+
+/// Default expiry window for published items (24 hours).
+pub const DEFAULT_TTL_SECS: f64 = 86_400.0;
+
+/// Maximum UTF-8 byte length of a single-line item summary.
+pub const MAX_SUMMARY_BYTES: usize = 240;
+
+/// Maximum UTF-8 byte length of an optional item body (64 KiB).
+pub const MAX_BODY_BYTES: usize = 64 * 1024;
+
+/// Maximum total stored body bytes in `bridge.db` before oldest-first pruning (64 MiB).
+pub const MAX_TOTAL_BODY_BYTES: usize = 64 * 1024 * 1024;
+
+/// Maximum provenance hop chain length (anti-echo guard).
+pub const MAX_CHAIN_LEN: usize = 3;
+
+/// Maximum items injected per turn-boundary hook push.
+pub const PUSH_MAX_ITEMS: usize = 2;
+
+/// Maximum UTF-8 byte length of a turn-boundary hook push block (including header and sentinel).
+pub const PUSH_MAX_BYTES: usize = 512;
+
+/// Per-item summary ceiling when two items share one 512-byte push block.
+pub const PUSH_TWO_SUMMARY_BYTES: usize = 176;
+
+/// Page size for `csr_bridge_pull(id, offset)` body reads (fits inside 20 KiB MCP cap).
+pub const PULL_PAGE_BYTES: usize = 16 * 1024;

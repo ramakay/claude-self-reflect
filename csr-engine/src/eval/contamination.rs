@@ -466,15 +466,32 @@ pub fn engine_outputs() -> Vec<Output> {
         ),
     ));
 
+    let bridge_sample = crate::bridge::item::BridgeItem {
+        schema: crate::bridge::SCHEMA.to_string(),
+        id: "b1_0123456789abcdef".to_string(),
+        seq: 1,
+        room: "r_0123456789ab".to_string(),
+        origin: crate::bridge::item::Origin {
+            provider: crate::bridge::item::Provider::Codex,
+            session: "01a21ac7-ffff".to_string(),
+            worktree: "/Users/dev/demo".to_string(),
+        },
+        kind: crate::bridge::item::ItemKind::Decision,
+        summary: "Use bridge.db WAL with 10 ms hook timeout".to_string(),
+        data: serde_json::json!({}),
+        to: None,
+        body: None,
+        trust: crate::bridge::item::Trust::Observed,
+        chain: vec!["01a21ac7-ffff".to_string()],
+        caused_by: None,
+        observed_at: 1_795_730_000.0,
+        expires_at: 1_795_816_400.0,
+    };
     out.push(output(
         "bridge-item",
         "bridge_item",
         R::BridgeItem,
-        format!(
-            "{}\n- codex:01a21ac7 decision b1_0123456789abcdef: Use bridge.db WAL with 10 ms hook timeout\n{}",
-            crate::import::contamination::BRIDGE_HEADER,
-            crate::extraction::provenance::BRIDGE_SENTINEL,
-        ),
+        crate::bridge::item::format_injection(&[bridge_sample]).expect("bridge item formats"),
     ));
 
     // Tier-0 blocks: CONTINUUM with and without NEXT/TODOS, anchors with and
