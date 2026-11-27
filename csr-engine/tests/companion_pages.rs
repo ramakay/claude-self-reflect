@@ -107,7 +107,7 @@ fn a_click_on_context_opens_the_figure_and_a_second_click_folds_it() {
     assert!(pane.instrument_open.figure);
     assert_eq!(pane.view, "main");
     pane.frame(100, 40, NOW);
-    pane.click(row, 0, NOW);
+    pane.click(pane.act_row("instrument:figure").unwrap(), 0, NOW);
     assert!(!pane.instrument_open.figure);
 }
 

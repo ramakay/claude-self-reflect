@@ -122,6 +122,12 @@ pub fn send_text(agent: Option<&str>, text: &str) -> bool {
     agent.is_some_and(|a| herdr(&["pane", "send-text", a, &one_line(text, 4000)]).is_some())
 }
 pub fn claude_in_front(agent: &str) -> bool {
+    agent_in_front(agent, |exe| {
+        Path::new(exe).file_name().is_some_and(|s| s == "claude")
+    })
+}
+
+fn agent_in_front(agent: &str, matches_executable: impl Fn(&str) -> bool) -> bool {
     let Some(info) = herdr(&["pane", "process-info", "--pane", agent])
         .and_then(|s| serde_json::from_str::<Value>(&s).ok())
     else {
@@ -132,14 +138,34 @@ pub fn claude_in_front(agent: &str) -> bool {
         .iter()
         .find(|r| r["pid"] == p["foreground_process_group_id"])
         .is_some_and(|r| {
-            [&r["argv0"], &r["argv"][0]].iter().any(|v| {
-                Path::new(string(v))
-                    .file_name()
-                    .is_some_and(|s| s == "claude")
-            })
+            [&r["argv0"], &r["argv"][0]]
+                .iter()
+                .any(|v| matches_executable(string(v)))
         })
 }
 pub fn send_draft(agent: Option<&str>, text: &str, named: Option<&str>) -> bool {
+    send_draft_to(agent, text, named, claude_in_front)
+}
+
+pub(super) fn send_bridge_draft(
+    agent: &str,
+    text: &str,
+    named: Option<&str>,
+    provider: crate::bridge::item::Provider,
+) -> bool {
+    send_draft_to(Some(agent), text, named, |agent| {
+        agent_in_front(agent, |exe| {
+            crate::bridge::scope::provider_of_comm(exe) == Some(provider)
+        })
+    })
+}
+
+fn send_draft_to(
+    agent: Option<&str>,
+    text: &str,
+    named: Option<&str>,
+    in_front: impl FnOnce(&str) -> bool,
+) -> bool {
     let Some(agent) = agent.filter(|a| Some(*a) == named) else {
         return false;
     };
@@ -147,7 +173,7 @@ pub fn send_draft(agent: Option<&str>, text: &str, named: Option<&str>) -> bool 
         .split('\n')
         .map(|s| s.chars().filter(|c| !control(*c)).collect())
         .collect();
-    if lines.iter().any(|s| s.chars().count() > 4000) || !claude_in_front(agent) {
+    if lines.iter().any(|s| s.chars().count() > 4000) || !in_front(agent) {
         return false;
     }
     for (i, line) in lines.iter().enumerate() {

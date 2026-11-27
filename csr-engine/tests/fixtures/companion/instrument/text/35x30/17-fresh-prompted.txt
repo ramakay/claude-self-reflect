@@ -6,7 +6,7 @@ Cut off before Claude finished
 answering: “wait, hold that”
 The last look found nothing. 0 of 1
 looks end this way.
-Bridge · 3 agents · 0 for you
+Bridge · 3 agents · 0 for Claude
 Codex ×2 · idle · 59% left this
 week
 Claude · idle · 48% left this week
@@ -27,4 +27,4 @@ Bridge is off · w turns it on
 
 
 
- v usage g bridge (0) b theme
+ v usage g bridge (0) q close

@@ -930,7 +930,7 @@ fn disabling_pixels_keeps_text_strips_even_in_kitty() {
     let actual = String::from_utf8(out.stdout).unwrap();
     assert!(!actual.contains("\x1b_G"));
     assert!(actual.contains("What if a frame failed"));
-    assert!(actual.contains("Bridge ·") && actual.contains("v usage"));
+    assert!(actual.contains("Claude left") && actual.contains("v usage"));
     assert_eq!(actual, golden(fixture().join("main-46x30.txt"), &actual));
 }
 

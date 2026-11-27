@@ -235,7 +235,7 @@ fn codex_week_is_part_of_the_figure_and_never_sends_a_prompt() {
     pane.click(row, 0, NOW);
     assert!(pane.instrument_open.figure);
     draw(&mut pane, NOW);
-    pane.click(row, 0, NOW);
+    pane.click(row_of(&pane, "instrument:figure"), 0, NOW);
     assert!(!pane.instrument_open.figure);
     assert!(pane.sent.is_null());
 }

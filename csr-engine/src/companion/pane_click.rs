@@ -37,23 +37,22 @@ impl Pane {
     }
     pub fn click(&mut self, row: usize, col: usize, now: f64) -> bool {
         let act = self.acts.get(&row).cloned();
+        if let Some(legend) = act.as_ref().filter(|a| a["key"] == "legend") {
+            if let Some(key) = array(&legend["keys"])
+                .iter()
+                .find(|span| num(&span[0]) <= col as f64 && (col as f64) < num(&span[1]))
+                .and_then(|span| span[2].as_str())
+            {
+                // Only a deliberate keyboard q closes the pane.
+                return key == "q" || self.key(key);
+            }
+        }
         if self.popup.is_some() {
-            // The popup's footer keys answer; any other click closes it.
-            let pressed = act.as_ref().filter(|a| a["key"] == "legend").and_then(|a| {
-                array(&a["keys"])
-                    .iter()
-                    .find(|s| num(&s[0]) <= col as f64 && (col as f64) < num(&s[1]))
-                    .and_then(|s| s[2].as_str().map(str::to_owned))
-            });
-            return match pressed.as_deref() {
-                Some("c" | "s" | "r" | "x" | "tab" | "b") => {
-                    self.key(pressed.as_deref().unwrap_or(""))
-                }
-                _ => {
-                    self.close_popup();
-                    true
-                }
-            };
+            self.close_popup();
+            return true;
+        }
+        if act.as_ref().is_some_and(|a| a["key"] == "legend") {
+            return true;
         }
         // On a phone's narrow column a tap anywhere but the legend and the masthead (the i
         // page) fills the screen.
@@ -121,39 +120,6 @@ impl Pane {
                 "handoff" => "h",
                 _ => "escape",
             });
-        }
-        if act["key"] == "legend" {
-            if let Some(span) = array(&act["keys"])
-                .iter()
-                .find(|s| num(&s[0]) <= col as f64 && (col as f64) < num(&s[1]))
-            {
-                // Closing requires a deliberate keyboard q, never a stray mouse click.
-                if span[2] == "q" {
-                    return true;
-                }
-                if matches!(
-                    string(&span[2]),
-                    "d" | "l"
-                        | "r"
-                        | "s"
-                        | "f"
-                        | "t"
-                        | "i"
-                        | "b"
-                        | "q"
-                        | "z"
-                        | "e"
-                        | "n"
-                        | "g"
-                        | "w"
-                        | "u"
-                        | "h"
-                ) {
-                    return self.key(string(&span[2]));
-                }
-                return true;
-            }
-            return true;
         }
         if let Some(h) = act["heart"].as_array() {
             if col as f64 >= num(&h[0]) && (col as f64) < num(&h[1]) {

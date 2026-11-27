@@ -1,85 +1,159 @@
-//! Four dot frames over the previous picture, then the already-built arrival frame.
-use super::super::bridge_view::BridgeSnapshot;
+//! Four cached flash frames and a one-second cooldown shared by the whole pane.
+use super::super::bridge_view::{BridgeLane, BridgeRow, BridgeSnapshot};
 use super::super::render::{
-    bridge_card,
-    instrument::Composition,
-    kitty::{bands, Placement},
-    theme::Theme,
+    bridge_card, instrument::Composition, kitty::Placement, raster, theme::Theme,
 };
 use super::Pane;
 use std::time::Duration;
-use tiny_skia::{FillRule, Paint, PathBuilder, Pixmap, Transform};
+use tiny_skia::{FillRule, Paint, PathBuilder, Pixmap, Stroke, Transform};
 
-const PERIOD: Duration = Duration::from_millis(100);
+const PERIOD: f64 = 0.1;
+const COOLDOWN: f64 = 1.;
 
 struct Scene {
     bridge: BridgeSnapshot,
     top: f32,
     height: f32,
     size: (usize, usize),
+    cell: (u32, u32),
     theme: Theme,
     page: bool,
     left: f32,
     width: f32,
 }
 
+impl Scene {
+    fn shows_nodes(&self) -> bool {
+        self.page || !bridge_card::compact(&self.bridge)
+    }
+}
+
+#[derive(Default)]
+struct Events {
+    incoming: Option<BridgeRow>,
+    lanes: Vec<BridgeLane>,
+}
+
+impl Events {
+    fn is_empty(&self) -> bool {
+        self.incoming.is_none() && self.lanes.is_empty()
+    }
+
+    fn observe(&mut self, scene: &Scene, bridge: &BridgeSnapshot) {
+        let item = |b: &BridgeSnapshot| b.card.arrival.and_then(|i| b.rows.get(i).cloned());
+        let previous = item(&scene.bridge);
+        if let Some(row) = item(bridge).filter(|r| {
+            previous
+                .as_ref()
+                .is_none_or(|p| p.id != r.id && p.observed_at <= r.observed_at)
+        }) {
+            self.incoming = Some(row);
+        }
+        let joining = !scene.shows_nodes();
+        for node in &bridge.card.nodes {
+            let old = scene.bridge.card.nodes.iter().find(|n| n.lane == node.lane);
+            let appeared = joining
+                && node.lane != BridgeLane::Neon
+                && old.is_none_or(|n| node.sessions.iter().any(|sid| !n.sessions.contains(sid)));
+            let active = node.event_id.is_some()
+                && old.and_then(|n| n.event_id.as_ref()) != node.event_id.as_ref();
+            if (appeared || active) && !self.lanes.contains(&node.lane) {
+                self.lanes.push(node.lane);
+            }
+        }
+    }
+}
+
 struct Flight {
-    pictures: Vec<Placement>,
+    base: Vec<Placement>,
     rows: Vec<String>,
+    overlays: Vec<Placement>,
     path: Option<(f32, f32)>,
     rings: Vec<f32>,
     y: f32,
     radius: f32,
     color: [u8; 4],
-    cell_height: u32,
+    cell: (u32, u32),
     next: usize,
+    next_at: f64,
 }
 
 impl Flight {
-    fn frame(&mut self) -> Option<Vec<Placement>> {
-        const STOPS: [f32; 4] = [0.18, 0.41, 0.64, 0.87];
-        let stop = *STOPS.get(self.next)?;
-        let x = self.path.map(|(from, to)| from + (to - from) * stop);
-        let strength = [0.40, 1., 0.75, 0.35][self.next];
-        self.next += 1;
-        let mut pictures = self.pictures.clone();
-        for band in &mut pictures {
-            let local_y = self.y - (band.row as u32 * self.cell_height) as f32;
-            let extent = if self.rings.is_empty() {
-                self.radius
-            } else {
-                self.radius * 3.75
-            };
-            if local_y + extent < 0. || local_y - extent > self.cell_height as f32 {
-                continue;
-            }
-            let image = image::load_from_memory_with_format(&band.png, image::ImageFormat::Png)
-                .ok()?
-                .to_rgba8();
-            let size = tiny_skia::IntSize::from_wh(image.width(), image.height())?;
-            let mut pixels = Pixmap::from_vec(image.into_raw(), size)?;
+    fn sprite(
+        &self,
+        x: f32,
+        extent: f32,
+        draw: impl FnOnce(&mut Pixmap, f32, f32),
+    ) -> Option<Placement> {
+        // Start and end on cell boundaries so Kitty places each sprite at the same scale as
+        // the picture. Its transparent pixels keep the cached band underneath visible.
+        let picture = self.base.first()?;
+        let (cw, ch) = (self.cell.0 as f32, self.cell.1 as f32);
+        let col = ((x - extent) / cw).floor().max(0.) as usize;
+        let row = ((self.y - extent) / ch).floor().max(0.) as usize;
+        let cols = (((x + extent) / cw).ceil() as usize)
+            .min(picture.cols)
+            .saturating_sub(col);
+        let rows = (((self.y + extent) / ch).ceil() as usize)
+            .min(picture.rows)
+            .saturating_sub(row);
+        let mut pixels = Pixmap::new(cols as u32 * self.cell.0, rows as u32 * self.cell.1)?;
+        draw(&mut pixels, x - col as f32 * cw, self.y - row as f32 * ch);
+        Some(Placement {
+            row: picture.row + row,
+            col: picture.col + col,
+            cols,
+            rows,
+            png: raster::png(&pixels).ok()?.into(),
+        })
+    }
 
-            let mut paint = Paint::default();
-            let [r, g, b, a] = self.color;
-            paint.set_color_rgba8(r, g, b, a);
-            if let Some(x) = x {
-                let dot = PathBuilder::from_circle(x, local_y, self.radius)?;
-                pixels.fill_path(&dot, &paint, FillRule::Winding, Transform::identity(), None);
-            }
-            paint.set_color_rgba8(r, g, b, (f32::from(a) * strength) as u8);
-            let stroke = tiny_skia::Stroke {
-                width: (self.radius * 0.55).max(1.),
-                ..Default::default()
-            };
-            for x in &self.rings {
-                let ring = PathBuilder::from_circle(*x, local_y, self.radius * 3.4)?;
-                pixels.stroke_path(&ring, &paint, &stroke, Transform::identity(), None);
-            }
-            band.png = crate::companion::render::raster::png_owned(pixels)
-                .ok()?
-                .into();
+    fn advance(&mut self, now: f64) -> bool {
+        if now < self.next_at {
+            return true;
         }
-        Some(pictures)
+        const STOPS: [f32; 4] = [0.18, 0.41, 0.64, 0.87];
+        let Some(&stop) = STOPS.get(self.next) else {
+            return false;
+        };
+        let strength = [0.40, 1., 0.75, 0.35][self.next];
+        let [r, g, b, a] = self.color;
+        let rings = self.rings.iter().filter_map(|&x| {
+            self.sprite(x, self.radius * 3.75 + 1., |pixels, x, y| {
+                let mut paint = Paint::default();
+                paint.set_color_rgba8(r, g, b, (f32::from(a) * strength) as u8);
+                let stroke = Stroke {
+                    width: (self.radius * 0.55).max(1.),
+                    ..Default::default()
+                };
+                if let Some(ring) = PathBuilder::from_circle(x, y, self.radius * 3.4) {
+                    pixels.stroke_path(&ring, &paint, &stroke, Transform::identity(), None);
+                }
+            })
+        });
+        let dot = self.path.and_then(|(from, to)| {
+            self.sprite(
+                from + (to - from) * stop,
+                self.radius + 1.,
+                |pixels, x, y| {
+                    let mut paint = Paint::default();
+                    paint.set_color_rgba8(r, g, b, a);
+                    if let Some(dot) = PathBuilder::from_circle(x, y, self.radius) {
+                        pixels.fill_path(
+                            &dot,
+                            &paint,
+                            FillRule::Winding,
+                            Transform::identity(),
+                            None,
+                        );
+                    }
+                },
+            )
+        });
+        self.overlays = rings.chain(dot).collect();
+        self.next += 1;
+        self.next_at = now + PERIOD;
+        true
     }
 }
 
@@ -87,11 +161,15 @@ impl Flight {
 pub(super) struct Arrival {
     scene: Option<Scene>,
     flight: Option<Flight>,
+    pending: Events,
+    ready_at: f64,
+    drew_bridge: bool,
 }
 
 impl Arrival {
-    pub(super) fn cancel(&mut self) {
+    fn clear_view(&mut self) {
         self.flight = None;
+        self.pending = Events::default();
     }
 }
 
@@ -106,25 +184,143 @@ impl Pane {
             && self.popup.is_none()
     }
 
-    /// Time until the next cached frame, measured from the last display.
-    pub fn arrival_wait(&self, elapsed: Duration) -> Option<Duration> {
+    pub(super) fn build_arrival_frame(
+        &mut self,
+        cols: usize,
+        rows: usize,
+        now: f64,
+    ) -> Vec<String> {
+        self.arrival.drew_bridge = false;
+        let drawn = self.build_frame(cols, rows, now);
+        if !self.arrival.drew_bridge {
+            self.arrival.clear_view();
+            self.arrival.scene = None;
+        }
+        drawn
+    }
+
+    /// A folded event still has a deadline when the ordinary one-second draw gate is asleep.
+    pub fn arrival_wait(&self, now: f64) -> Option<Duration> {
+        let at = if let Some(flight) = &self.arrival.flight {
+            flight.next_at
+        } else if !self.arrival.pending.is_empty() {
+            self.arrival.ready_at
+        } else {
+            return None;
+        };
+        Some(Duration::from_secs_f64((at - now).max(0.)))
+    }
+
+    pub fn arrival_overlays(&self) -> &[Placement] {
         self.arrival
             .flight
             .as_ref()
-            .map(|_| PERIOD.saturating_sub(elapsed))
+            .map_or(&[], |f| f.overlays.as_slice())
     }
 
-    /// A clock tick only touches image bands. The destination and its key row are in the normal frame cache.
-    pub fn arrival_frame(&mut self) -> Option<Vec<String>> {
+    pub fn bridge_bands(&self) -> bool {
+        self.arrival.scene.is_some()
+    }
+
+    pub(crate) fn arrival_shown(&mut self, now: f64) {
+        if let Some(flight) = &mut self.arrival.flight {
+            flight.next_at = now + PERIOD;
+            if flight.next == 1 {
+                self.arrival.ready_at = now + COOLDOWN;
+            }
+        }
+    }
+
+    /// Animation ticks use the cached pictures and keep the already-rendered destination.
+    pub fn arrival_frame(&mut self, now: f64) -> Option<Vec<String>> {
+        if self.arrival.flight.is_none() {
+            let scene = self.arrival.scene.take()?;
+            self.start_flash(&scene, now);
+            self.arrival.scene = Some(scene);
+        }
         let flight = self.arrival.flight.as_mut()?;
-        if let Some(picture) = flight.frame() {
-            self.placed = picture;
+        if flight.advance(now) {
+            self.placed.clone_from(&flight.base);
             return Some(flight.rows.clone());
         }
-        self.arrival.cancel();
+        self.arrival.flight = None;
         let landed = self.instrument_kept.as_ref()?;
-        self.placed = landed.placed.clone();
+        self.placed.clone_from(&landed.placed);
         Some(landed.rows.clone())
+    }
+
+    fn start_flash(&mut self, scene: &Scene, now: f64) {
+        if self.arrival.flight.is_some()
+            || now < self.arrival.ready_at
+            || self.arrival.pending.is_empty()
+            || !scene.shows_nodes()
+        {
+            return;
+        }
+        let events = std::mem::take(&mut self.arrival.pending);
+        let Some(kept) = &self.instrument_kept else {
+            return;
+        };
+        let Some(picture) = kept.placed.first() else {
+            return;
+        };
+        let pixel_width = (picture.cols as u32 * scene.cell.0) as f32;
+        let scale = scene.width * pixel_width / super::super::render::instrument::LAYOUT_WIDTH;
+        let x = |pt| scene.left * pixel_width + pt * scale;
+        let path = events
+            .incoming
+            .as_ref()
+            .and_then(|r| bridge_card::route(&scene.bridge, r, scene.top))
+            .map(|(from, to, _)| (x(from), x(to)));
+        let rings: Vec<_> = scene
+            .bridge
+            .card
+            .nodes
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| events.lanes.contains(&n.lane))
+            .map(|(i, _)| x(bridge_card::center(&scene.bridge, i)))
+            .collect();
+        if path.is_none() && rings.is_empty() {
+            return;
+        }
+        self.arrival.ready_at = now + COOLDOWN;
+        self.arrival.flight = Some(Flight {
+            base: kept.placed.clone(),
+            rows: kept.rows.clone(),
+            overlays: Vec::new(),
+            path,
+            rings,
+            y: (scene.top + bridge_card::NODE_Y) / scene.height
+                * (picture.rows as u32 * scene.cell.1) as f32,
+            radius: 6. * scale,
+            color: self.theme.tokens().asked,
+            cell: scene.cell,
+            next: 0,
+            next_at: now,
+        });
+    }
+
+    fn current_scene(
+        &self,
+        bridge: BridgeSnapshot,
+        size: (usize, usize),
+        page: bool,
+    ) -> Option<Scene> {
+        let m = self.instrument_metrics.as_ref()?;
+        let title = if page { "Bridge" } else { bridge_card::TITLE };
+        let card = m.cards.iter().find(|r| r.title == title)?;
+        Some(Scene {
+            bridge,
+            top: card.top,
+            height: m.height,
+            size,
+            cell: super::super::render::kitty::cell_size(),
+            theme: self.theme,
+            page,
+            left: m.content_left,
+            width: m.content_width,
+        })
     }
 
     pub(super) fn bridge_frame(
@@ -135,118 +331,56 @@ impl Pane {
     ) -> Vec<String> {
         let size = (cols, rows);
         let page = self.instrument_open.bridge;
+        let now = c.now;
         let eligible = (self.home_card_visible() || (page && self.popup.is_none()))
             && self.pixels
             && self.cards
             && cols >= 32
             && c.bridge.enabled;
-        let title = if page { "Bridge" } else { bridge_card::TITLE };
-        let old = self.arrival.scene.take();
-        let incoming = c.bridge.card.arrival.and_then(|i| c.bridge.rows.get(i));
-        let mut flight = None;
-        if let Some(mut scene) =
-            old.filter(|s| eligible && s.size == size && s.theme == self.theme && s.page == page)
-        {
-            let previous = scene
-                .bridge
-                .card
-                .arrival
-                .and_then(|i| scene.bridge.rows.get(i));
-            let incoming = incoming.filter(|r| {
-                previous.is_none_or(|p| p.id != r.id && p.observed_at <= r.observed_at)
-            });
-            let changed: Vec<_> = c
-                .bridge
-                .card
-                .nodes
-                .iter()
-                .enumerate()
-                .filter(|(_, n)| {
-                    n.event_id.is_some()
-                        && scene
-                            .bridge
-                            .card
-                            .nodes
-                            .iter()
-                            .find(|old| old.lane == n.lane)
-                            .and_then(|old| old.event_id.as_ref())
-                            != n.event_id.as_ref()
-                })
-                .map(|(i, _)| i)
-                .collect();
-            if incoming.is_some() || !changed.is_empty() {
-                // A sender may join and post between gate draws. Its node is visible immediately,
-                // while the old item rows stay in place until the fourth frame lands.
-                if scene.bridge.card.nodes.iter().map(|n| n.lane).ne(c
+        let shows_nodes = page || !bridge_card::compact(&c.bridge);
+        let cell = super::super::render::kitty::cell_size();
+        self.arrival.drew_bridge = true;
+        let old = self.arrival.scene.take().filter(|s| {
+            eligible && s.size == size && s.theme == self.theme && s.page == page && s.cell == cell
+        });
+        if let Some(scene) = old.filter(|_| shows_nodes) {
+            self.arrival.pending.observe(&scene, &c.bridge);
+            if self.arrival.flight.is_none()
+                && now >= self.arrival.ready_at
+                && !self.arrival.pending.is_empty()
+            {
+                let same_lanes = scene.bridge.card.nodes.iter().map(|n| n.lane).eq(c
                     .bridge
                     .card
                     .nodes
                     .iter()
-                    .map(|n| n.lane))
-                {
+                    .map(|n| n.lane));
+                if scene.shows_nodes() && same_lanes {
+                    self.start_flash(&scene, now);
+                } else if self.arrival.pending.incoming.is_some() {
+                    // A peer can join and send an item before the next draw. Show the new
+                    // roster immediately and hold the item until the dot reaches its destination.
                     let mut held = c.clone();
-                    held.bridge = scene.bridge.clone();
+                    held.bridge = scene.bridge;
                     held.bridge.card.nodes.clone_from(&c.bridge.card.nodes);
                     held.bridge.card.agent_count = c.bridge.card.agent_count;
                     held.bridge.card.folded_nodes = c.bridge.card.folded_nodes;
                     self.instrument_frame(&held, cols, rows);
-                    if let Some(m) = &self.instrument_metrics {
-                        if let Some(region) = m.cards.iter().find(|r| r.title == title) {
-                            scene.height = m.height;
-                            scene.left = m.content_left;
-                            scene.width = m.content_width;
-                            scene.top = region.top;
-                        }
-                    }
-                    scene.bridge = held.bridge;
-                }
-                let route = incoming.and_then(|r| bridge_card::route(&scene.bridge, r, scene.top));
-                if route.is_some() || !changed.is_empty() {
-                    if let Some(kept) = &self.instrument_kept {
-                        if let Some(picture) = kept.placed.first() {
-                            let (cw, ch) = super::super::render::kitty::cell_size();
-                            let width = (cols as u32 * cw) as f32;
-                            let scale = scene.width * width
-                                / super::super::render::instrument::LAYOUT_WIDTH;
-                            let x = |pt| scene.left * width + pt * scale;
-                            flight = Some(Flight {
-                                pictures: bands(&kept.placed),
-                                rows: kept.rows.clone(),
-                                path: route.map(|(from, to, _)| (x(from), x(to))),
-                                rings: changed
-                                    .iter()
-                                    .map(|&i| x(bridge_card::center(&c.bridge, i)))
-                                    .collect(),
-                                y: (scene.top + bridge_card::NODE_Y) / scene.height
-                                    * (picture.rows as u32 * ch) as f32,
-                                radius: 6. * scale,
-                                color: self.theme.tokens().asked,
-                                cell_height: ch,
-                                next: 0,
-                            });
-                        }
+                    if let Some(scene) = self.current_scene(held.bridge, size, page) {
+                        self.start_flash(&scene, now);
                     }
                 }
             }
+        } else {
+            self.arrival.clear_view();
         }
         let drawn = self.instrument_frame(c, cols, rows);
-        if eligible {
-            if let Some(m) = &self.instrument_metrics {
-                if let Some(card) = m.cards.iter().find(|region| region.title == title) {
-                    self.arrival.scene = Some(Scene {
-                        bridge: c.bridge.clone(),
-                        top: card.top,
-                        height: m.height,
-                        size,
-                        theme: self.theme,
-                        page,
-                        left: m.content_left,
-                        width: m.content_width,
-                    });
-                }
-            }
+        self.arrival.scene = eligible
+            .then(|| self.current_scene(c.bridge.clone(), size, page))
+            .flatten();
+        if self.arrival.scene.is_none() {
+            self.arrival.clear_view();
         }
-        self.arrival.flight = flight;
-        self.arrival_frame().unwrap_or(drawn)
+        self.arrival_frame(now).unwrap_or(drawn)
     }
 }

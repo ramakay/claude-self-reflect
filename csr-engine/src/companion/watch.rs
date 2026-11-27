@@ -681,7 +681,7 @@ pub fn watch(paths: Paths, args: &PaneArgs) -> anyhow::Result<()> {
     }));
     let mut drawn = None;
     // The pane's pictures and the bands last cut from them.
-    let mut cut: (Vec<kitty::Placement>, Vec<kitty::Placement>) = (vec![], vec![]);
+    let mut cut = kitty::BandCache::default();
     let mut boundary = Boundary::default();
     let mut pressed = true;
     let mut last = Instant::now();
@@ -987,7 +987,7 @@ pub fn watch(paths: Paths, args: &PaneArgs) -> anyhow::Result<()> {
             pressed |= pane.map_wait(now).1;
             // A compaction ended: draw it now.
             pressed |= pane.compaction_gone();
-            let tick = !pressed && pane.arrival_wait(last.elapsed()) == Some(Duration::ZERO);
+            let tick = !pressed && pane.arrival_wait(now) == Some(Duration::ZERO);
             if (boundary.failures > 0 && (boundary.ready(now) || pressed))
                 || (boundary.failures == 0
                     && (pressed
@@ -1010,7 +1010,7 @@ pub fn watch(paths: Paths, args: &PaneArgs) -> anyhow::Result<()> {
                             .as_ref()
                             .is_some_and(|d| d.cols == cols as usize && d.rows == rows as usize)
                     {
-                        if let Some(frame) = pane.arrival_frame() {
+                        if let Some(frame) = pane.arrival_frame(now) {
                             return frame;
                         }
                     }
@@ -1028,33 +1028,17 @@ pub fn watch(paths: Paths, args: &PaneArgs) -> anyhow::Result<()> {
                         terminal::enable_raw_mode()?;
                         crossterm::queue!(output, EnableMouseCapture)?;
                     }
-                    if cut.0 != pane.placed {
-                        cut = (pane.placed.clone(), kitty::bands(&pane.placed));
-                    }
-                    output.extend_from_slice(
-                        kitty::repaint_pictures(
-                            drawn.as_ref(),
-                            cols as usize,
-                            rows as usize,
-                            &written,
-                            &cut.1,
-                        )
-                        .as_bytes(),
-                    );
-                    let ids = kitty::picture_ids(
+                    let base = cut.update(&pane.placed, pane.bridge_bands());
+                    let (paint, next) = kitty::repaint_layered(
                         drawn.as_ref(),
                         cols as usize,
                         rows as usize,
-                        &written,
-                        &cut.1,
-                    );
-                    drawn = Some(Drawn {
-                        cols: cols as usize,
-                        rows: rows as usize,
                         written,
-                        placed: cut.1.clone(),
-                        ids,
-                    });
+                        base,
+                        pane.arrival_overlays(),
+                    );
+                    output.extend_from_slice(paint.as_bytes());
+                    drawn = Some(next);
                 } else {
                     drawn = None;
                     output.extend_from_slice(boundary.card(cols as usize, now).as_bytes());
@@ -1072,8 +1056,11 @@ pub fn watch(paths: Paths, args: &PaneArgs) -> anyhow::Result<()> {
                 stdout.write_all(&output)?;
                 stdout.flush()?;
                 drop(stdout);
+                if !output.is_empty() {
+                    pane.arrival_shown(paths::now());
+                }
                 traffic.record(
-                    if tick || pane.arrival_wait(Duration::ZERO).is_some() {
+                    if tick || !pane.arrival_overlays().is_empty() {
                         "bridge_flash"
                     } else {
                         why
@@ -1099,7 +1086,7 @@ pub fn watch(paths: Paths, args: &PaneArgs) -> anyhow::Result<()> {
                     .clamp(Duration::from_millis(5), Duration::from_millis(200))
             });
             let wait = pane
-                .arrival_wait(last.elapsed())
+                .arrival_wait(paths::now())
                 .map_or(wait, |next| wait.min(next));
             // A scroll that woke a resting pane comes first, once the first frame is on screen.
             let replaying = drawn.is_some() && !replay.is_empty();

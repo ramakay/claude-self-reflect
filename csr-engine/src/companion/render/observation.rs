@@ -6,6 +6,7 @@
 use super::instrument::{evidence_receipt, should_be_kind, CW, M, P};
 use super::instrument_gfx::*;
 use super::theme::{self, Tokens, S2, S3};
+use crate::bridge::item::{short_sid, Provider};
 use crate::companion::string;
 use serde_json::Value;
 use std::collections::BTreeSet;
@@ -207,6 +208,7 @@ pub struct Detail {
     pub note: Option<Note>,
     /// What `s` types into Claude's prompt, unsent. Empty when the popup has no such key.
     pub send: String,
+    pub bridge_recipient: Option<Provider>,
     /// A Lost and found thread's editorial view: summary, session numbers, where CSR keeps it.
     pub lost: Option<crate::companion::handoff::View>,
     /// What CSR told Claude, sectioned, and the row it is scrolled to.
@@ -345,6 +347,29 @@ fn send_text(card: ObsCard, item: &Value, explain: &str) -> String {
     }
 }
 
+pub(crate) fn bridge_draft(item: &Value) -> Option<(Provider, String)> {
+    let recipient = Provider::parse(item["recipient"].as_str()?)?;
+    let id = item["id"].as_str()?;
+    let provider = item["provider"].as_str()?;
+    let session = short_sid(item["session"].as_str()?);
+    let summary = item["summary"].as_str()?.trim_end();
+    let stop = if summary.ends_with(['.', '?', '!']) {
+        ""
+    } else {
+        "."
+    };
+    Some((recipient, format!("Bridge item {id} from {provider} {session}: {summary}{stop} Answer it with csr_bridge_publish.")))
+}
+
+fn bridge_action_keys(provider: Provider) -> [(&'static str, &'static str); 2] {
+    let send = match provider {
+        Provider::Claude => "send to Claude",
+        Provider::Codex => "send to Codex",
+        Provider::Agy => "send to agy",
+    };
+    [("s", send), ("x", "dismiss")]
+}
+
 /// The popup's content for `items[at.index]` of `at.card`, or `None` when there is no such item.
 pub fn detail(items: &[Value], at: PopupAt) -> Option<Detail> {
     let item = items.get(at.index)?;
@@ -363,6 +388,10 @@ pub fn detail(items: &[Value], at: PopupAt) -> Option<Detail> {
         .then(|| crate::companion::handed::draft(item).unwrap_or_default());
     let bridge_view =
         (at.card == ObsCard::Bridge).then(|| crate::companion::bridge_view::popup_view(item));
+    let bridge = bridge_view
+        .as_ref()
+        .and_then(|_| bridge_draft(&item["prompt_item"]));
+    let bridge_recipient = bridge.as_ref().map(|(provider, _)| *provider);
     let copy = match at.card {
         ObsCard::Lost => handoff.clone().unwrap_or_default(),
         ObsCard::Handed => resume.clone().unwrap_or_default(),
@@ -389,6 +418,7 @@ pub fn detail(items: &[Value], at: PopupAt) -> Option<Detail> {
     };
     let send = handoff
         .or(resume)
+        .or(bridge.map(|(_, draft)| draft))
         .unwrap_or_else(|| send_text(at.card, item, &explain));
     let handed = if at.card == ObsCard::Handed {
         Some((crate::companion::handed::view_of(item), at.scroll))
@@ -415,6 +445,7 @@ pub fn detail(items: &[Value], at: PopupAt) -> Option<Detail> {
         copied: at.copied,
         note: at.note,
         send,
+        bridge_recipient,
         lost: lost_view,
         handed,
     })
@@ -512,8 +543,12 @@ pub fn footer_keys(d: Option<&Detail>) -> Vec<(&'static str, &'static str)> {
             ("esc", "close"),
         ];
     }
-    if d.is_some_and(|d| d.card == ObsCard::Bridge) {
-        return vec![("c", "copy"), ("j/k", "scroll"), ("esc", "close")];
+    if let Some(bridge) = d.filter(|d| d.card == ObsCard::Bridge) {
+        let mut keys = bridge
+            .bridge_recipient
+            .map_or_else(Vec::new, |p| bridge_action_keys(p).to_vec());
+        keys.extend([("c", "copy"), ("j/k", "scroll"), ("esc", "close")]);
+        return keys;
     }
     if d.is_some_and(|d| d.same_page) {
         return vec![
@@ -714,7 +749,13 @@ fn items(f: &Fonts, text: &str, st: St, w: f32, max: usize) -> Vec<String> {
 pub fn cta_keys(d: Option<&Detail>) -> Vec<(&'static str, &'static str)> {
     match d.map(|d| d.card) {
         Some(ObsCard::Handed) => vec![("r", "Resume"), ("c", "copy"), ("esc", "close")],
-        Some(ObsCard::Bridge) => vec![("c", "copy"), ("g", "back"), ("esc", "close")],
+        Some(ObsCard::Bridge) => {
+            let mut keys = d
+                .and_then(|d| d.bridge_recipient)
+                .map_or_else(Vec::new, |p| bridge_action_keys(p).to_vec());
+            keys.extend([("c", "copy"), ("g", "back"), ("esc", "close")]);
+            keys
+        }
         Some(ObsCard::Lost) => vec![
             ("c", "copy draft"),
             ("s", "enter"),

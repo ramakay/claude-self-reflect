@@ -39,6 +39,8 @@ pub struct BridgePeerView {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct BridgeRow {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_item: Option<Value>,
     pub id: String,
     pub room: String,
     pub origin_session: String,
@@ -55,6 +57,8 @@ pub struct BridgeRow {
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct BridgeSnapshot {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_notice: Option<String>,
     pub enabled: bool,
     pub room: Option<String>,
     pub peers: Vec<BridgePeerView>,
@@ -227,6 +231,7 @@ fn format_caption(view: &ItemView, peer_map: &HashMap<&str, &SessionRecord>, now
 /// in this snapshot directly beneath that `ask` as a threaded reply.
 fn build_threaded_rows(
     items: &[ItemView],
+    viewer: &str,
     peer_map: &HashMap<&str, &SessionRecord>,
     now: f64,
 ) -> Vec<BridgeRow> {
@@ -252,6 +257,7 @@ fn build_threaded_rows(
     }
 
     let make_row = |v: &ItemView, threaded_reply: bool| BridgeRow {
+        prompt_item: prompt_item(v, viewer, peer_map),
         id: v.item.id.clone(),
         room: v.item.room.clone(),
         origin_session: v.item.origin.session.clone(),
@@ -328,9 +334,10 @@ pub fn load_snapshot(keep: &Path, repo: &Path, viewer_sid: &str, now: f64) -> Br
             muted: p.muted_until.is_some_and(|u| u > now),
         })
         .collect();
-    let rows = build_threaded_rows(&snap.items, &peer_map, now);
+    let rows = build_threaded_rows(&snap.items, viewer_sid, &peer_map, now);
     let turns = turns::build(
         &card_items.turns,
+        &card_items.attention,
         &snap.items,
         viewer_sid,
         &peer_map,
@@ -351,6 +358,7 @@ pub fn load_snapshot(keep: &Path, repo: &Path, viewer_sid: &str, now: f64) -> Br
         .collect();
     let card = BridgeCardSnapshot::from_room(viewer_sid, &snap.peers, card_items, &rows, now);
     BridgeSnapshot {
+        action_notice: None,
         enabled: true,
         room: Some(room),
         peers,
@@ -421,6 +429,7 @@ pub fn popup_items_stub(rows: &[BridgeRow]) -> Vec<Value> {
         .map(|r| {
             json!({
                 "id": r.id,
+                "prompt_item": r.prompt_item,
                 "room": r.room,
                 "origin_label": r.origin_label,
                 "origin_session": r.origin_session,
@@ -441,6 +450,8 @@ pub fn popup_items_stub_for(bridge: &BridgeSnapshot) -> Vec<Value> {
     out.extend(bridge.turns.iter().map(|turn| {
         json!({
             "id": turn.id,
+            "prompt_item": turn.prompt_item,
+            "primary_action": turn.status.waiting(),
             "room": bridge.room,
             "origin_label": turn.origin_label,
             "origin_session": turn.origin_session,
@@ -451,6 +462,36 @@ pub fn popup_items_stub_for(bridge: &BridgeSnapshot) -> Vec<Value> {
         })
     }));
     out
+}
+
+fn prompt_item(
+    item: &ItemView,
+    viewer: &str,
+    peers: &HashMap<&str, &SessionRecord>,
+) -> Option<Value> {
+    let i = &item.item;
+    (i.to.as_deref() == Some(viewer) && i.origin.session != viewer
+        && matches!(i.kind, ItemKind::Ask | ItemKind::Blocker | ItemKind::Decision | ItemKind::Task)).then(|| json!({
+            "id": i.id,
+            "provider": provider_display(i.origin.provider),
+            "session": i.origin.session,
+            "summary": i.summary,
+            "recipient": provider_display(peers.get(viewer).map_or(Provider::Claude, |p| p.provider)),
+        }))
+}
+
+/// Both pointer and keyboard opens acknowledge only this pane's deliveries.
+pub(super) fn mark_opened(keep: &Path, viewer: &str, ids: &[String]) {
+    if !viewer.is_empty() && !ids.is_empty() && scope::is_enabled(keep) {
+        let now = super::paths::now();
+        if let Ok(db) = BridgeStore::open_for_hook(&store::default_path(keep)) {
+            if db.ack(viewer, ids, now).is_ok()
+                && matches!(db.has_pending_addressed(viewer, now), Ok(false))
+            {
+                store::clear_addressed_signal(keep, viewer);
+            }
+        }
+    }
 }
 
 /// Enrich the open popup's bridge item with its full body pulled on demand from `bridge.db`.

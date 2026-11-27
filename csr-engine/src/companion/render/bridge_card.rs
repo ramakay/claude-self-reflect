@@ -10,19 +10,36 @@ pub(crate) const TITLE: &str = "Bridge overview";
 pub(crate) const NODE_Y: f32 = 66.;
 pub(super) const ROW_TOP: f32 = 188.;
 const ITEM_H: f32 = 25.;
+const LANES: [&str; 3] = ["Claude", "Codex", "Gemini"];
+
+pub(crate) fn compact(b: &BridgeSnapshot) -> bool {
+    b.card.nodes.iter().all(|n| match n.lane {
+        BridgeLane::Neon => true,
+        lane => lane == b.card.viewer_lane() && n.sessions.len() <= 1,
+    })
+}
+
+const SOLO_NOTE: &str = "No other agents here · g bridge";
 
 pub(super) fn header(b: &BridgeSnapshot) -> String {
     let n = b.card.agent_count;
     format!(
-        "{n} agent{} · {} for you",
+        "{n} agent{} · {} for {}",
         if n == 1 { "" } else { "s" },
-        b.card.for_you
+        b.card.for_you,
+        super::super::bridge_view::provider_display(b.card.viewer())
     )
 }
 
 /// Only the displayed age and the grey threshold affect cached pictures.
 pub(super) fn quantize_ages(b: &mut BridgeSnapshot) {
-    for g in b.card.nodes.iter_mut().filter_map(|n| n.gauge.as_mut()) {
+    for g in b
+        .card
+        .nodes
+        .iter_mut()
+        .filter_map(|n| n.gauge.as_mut())
+        .chain(b.card.weekly.iter_mut().flatten())
+    {
         g.age_seconds = match g.age_seconds {
             age if age <= 600. => 0.,
             3600. => 3600.,
@@ -58,7 +75,14 @@ pub(super) fn deadlines(b: &BridgeSnapshot, context_at: Option<f64>, now: f64, d
             minute(at)
         });
     }
-    for g in b.card.nodes.iter().filter_map(|n| n.gauge) {
+    due.extend(b.card.waiting_deadline);
+    for g in b
+        .card
+        .nodes
+        .iter()
+        .filter_map(|n| n.gauge)
+        .chain(b.card.weekly.into_iter().flatten())
+    {
         let at = now - g.age_seconds;
         due.push(if g.age_seconds <= 600. {
             at + 600.01
@@ -78,12 +102,23 @@ fn footer(b: &BridgeSnapshot) -> String {
 }
 
 pub(super) fn height(b: &BridgeSnapshot) -> f32 {
+    if compact(b) {
+        return 72.;
+    }
     let list = if b.enabled {
-        2. * 19. + ITEM_H * (1 + b.card.recent.len().max(1)) as f32
+        [b.card.waiting.as_slice(), &b.card.recent]
+            .iter()
+            .filter(|s| !s.is_empty())
+            .map(|s| 19. + ITEM_H * s.len() as f32)
+            .sum()
     } else {
         ITEM_H
     };
-    ROW_TOP + list + 32.
+    if b.enabled && list == 0. {
+        ROW_TOP
+    } else {
+        ROW_TOP + list + 32.
+    }
 }
 
 fn color(lane: BridgeLane, t: &Tokens) -> Rgba {
@@ -101,7 +136,7 @@ fn slots(b: &BridgeSnapshot) -> (usize, usize) {
         .card
         .nodes
         .iter()
-        .position(|n| n.lane == BridgeLane::Claude)
+        .position(|n| n.lane == b.card.viewer_lane())
         .unwrap_or(0);
     let half = here.max(b.card.nodes.len().saturating_sub(here + 1));
     (2 * half + 1, half - here)
@@ -129,7 +164,7 @@ pub(crate) fn route(b: &BridgeSnapshot, row: &BridgeRow, top: f32) -> Option<(f3
         .card
         .nodes
         .iter()
-        .position(|n| n.lane == BridgeLane::Claude)?;
+        .position(|n| n.lane == b.card.viewer_lane())?;
     (from != to).then(|| (center(b, from), center(b, to), top + NODE_Y))
 }
 
@@ -176,26 +211,70 @@ pub(super) fn node_lines(b: &BridgeSnapshot, now: f64) -> Vec<String> {
 }
 
 pub(super) fn text_rows(b: &BridgeSnapshot, cols: usize, now: f64) -> Vec<String> {
+    if compact(b) {
+        let width = cols.saturating_sub(2) / 3;
+        let mut labels = Vec::new();
+        let mut values = Vec::new();
+        for (name, gauge) in LANES.into_iter().zip(b.card.weekly) {
+            let value = gauge.map_or_else(
+                || if width >= 10 { "no reading" } else { "no data" }.into(),
+                |g| {
+                    let left = (100. - g.percent).clamp(0., 100.);
+                    if g.age_seconds > 600. {
+                        let age = (g.age_seconds / 60.).floor();
+                        let long = format!("{left:.0}% {age:.0}m old");
+                        if long.len() <= width {
+                            long
+                        } else {
+                            format!("{left:.0}% {age:.0}m")
+                        }
+                    } else if width < 11 {
+                        format!("{left:.0}% left")
+                    } else {
+                        format!("{left:.0}%")
+                    }
+                },
+            );
+            let label = if width >= 11 {
+                format!("{name} left")
+            } else {
+                name.to_owned()
+            };
+            labels.push(format!("{label:<width$}"));
+            values.push(format!("{value:<width$}"));
+        }
+        let note = if !b.enabled && cols >= 49 {
+            format!("{SOLO_NOTE} · Bridge off · w on")
+        } else if cols < SOLO_NOTE.chars().count() {
+            "Solo · g bridge".into()
+        } else {
+            SOLO_NOTE.into()
+        };
+        return [labels.join(" "), values.join(" "), note]
+            .iter()
+            .map(|line| super::text::fit(line.trim_end(), cols))
+            .collect();
+    }
     let mut lines = vec![format!("Bridge · {}", header(b))];
     lines.extend(node_lines(b, now));
     if b.enabled {
-        lines.push(b.card.waiting.and_then(|i| b.rows.get(i)).map_or_else(
-            || "Waiting on you · none".into(),
-            |r| format!("Waiting on you · 1 {}", r.headline),
-        ));
-        lines.push("Recent".into());
+        if let Some(r) = b.card.waiting.and_then(|i| b.rows.get(i)) {
+            lines.push(format!("{} · 1 {}", b.card.addressed_heading(), r.headline));
+        }
+        if !b.card.recent.is_empty() {
+            lines.push("Recent".into());
+        }
         for &i in &b.card.recent {
             if let Some(r) = b.rows.get(i) {
                 lines.push(r.headline.to_owned());
             }
         }
-        if b.card.recent.is_empty() {
-            lines.push("No recent items".into());
+        if b.card.waiting.is_some() || !b.card.recent.is_empty() {
+            if b.card.folded_updates > 0 {
+                lines.push(footer(b));
+            }
+            lines.push("g all · w off".into());
         }
-        if b.card.folded_updates > 0 {
-            lines.push(footer(b));
-        }
-        lines.push("g all · w off".into());
     } else {
         lines.push("Bridge is off · w turns it on".into());
     }
@@ -203,6 +282,34 @@ pub(super) fn text_rows(b: &BridgeSnapshot, cols: usize, now: f64) -> Vec<String
         .into_iter()
         .flat_map(|l| super::text::wrap(&l, cols.max(1), 1000))
         .collect()
+}
+
+/// Bind the text fallback to the same popup indices as the picture. A wrapped
+/// headline is one target on every row it occupies.
+pub(crate) fn home_text_hits(
+    b: &BridgeSnapshot,
+    cols: usize,
+    lines: &[String],
+) -> Vec<(usize, usize)> {
+    if compact(b) || !b.enabled {
+        return Vec::new();
+    }
+    let mut hits = Vec::new();
+    for &index in b.card.waiting.iter().chain(&b.card.recent) {
+        let Some(row) = b.rows.get(index) else {
+            continue;
+        };
+        let title = if Some(index) == b.card.waiting {
+            format!("{} · 1 {}", b.card.addressed_heading(), row.headline)
+        } else {
+            row.headline.clone()
+        };
+        let wrap = super::text::wrap(&title, cols.max(1), 1000);
+        if let Some(start) = lines.windows(wrap.len()).rposition(|lines| lines == wrap) {
+            hits.extend((start..start + wrap.len()).map(|row| (row, index)));
+        }
+    }
+    hits
 }
 
 pub(super) fn draw_nodes(
@@ -235,7 +342,7 @@ pub(super) fn draw_nodes(
             BridgeLane::Agy => "Ag",
         };
         canvas.rrect(x - 16., cy - 16., 32., 32., 8., ink);
-        if n.lane == BridgeLane::Claude || n.working_since.is_some() {
+        if n.lane == b.card.viewer_lane() || n.working_since.is_some() {
             canvas.rrect_line(x - 20., cy - 20., 40., 40., 10., ink, 1.5);
         }
         canvas.text(f, symbol, x, cy + 5., sans(14., t.bold), t.ground, A::M);
@@ -251,33 +358,38 @@ pub(super) fn draw_nodes(
             A::M,
         );
         let st = sans(12., t.regular);
-        canvas.text(
-            f,
-            &f.fit(&n.state, st, width - 3.),
-            x,
-            cy + 52.,
-            st,
-            t.quiet,
-            A::M,
-        );
         let activity = activity(n, now);
-        if !activity.is_empty() {
-            canvas.text(f, &activity, x, cy + 67., st, t.quiet, A::M);
+        let mut baseline = cy + 52.;
+        for line in [n.state.as_str(), &activity]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+        {
+            canvas.text(
+                f,
+                &f.fit(line, st, width - 3.),
+                x,
+                baseline,
+                st,
+                t.quiet,
+                A::M,
+            );
+            baseline += 15.;
         }
         let bar = (width - 16.).min(90.);
-        canvas.rrect(x - bar / 2., cy + 75., bar, 5., 2.5, t.track);
+        let bar_y = baseline - 7.;
+        canvas.rrect(x - bar / 2., bar_y, bar, 5., 2.5, t.track);
         let (word, text_ink) = match &n.gauge {
             Some(g) => {
                 let fill = bar * (100. - g.percent).clamp(0., 100.) as f32 / 100.;
                 let col = if g.stale() { t.faint } else { ink };
                 if fill > 0. {
-                    canvas.rrect(x - bar / 2., cy + 75., fill, 5., 2.5, col);
+                    canvas.rrect(x - bar / 2., bar_y, fill, 5., 2.5, col);
                 }
                 (g.label(), if g.stale() { t.faint } else { t.ink })
             }
             None => ("no reading".into(), t.quiet),
         };
-        canvas.text(f, &word, x, cy + 94., st, text_ink, A::M);
+        canvas.text(f, &word, x, bar_y + 19., st, text_ink, A::M);
     }
 }
 
@@ -292,6 +404,64 @@ pub(super) fn draw(
 ) {
     let h = height(b);
     panel(canvas, y, h, t);
+    if compact(b) {
+        let width = IW / 3.;
+        for (i, (name, gauge)) in LANES.into_iter().zip(b.card.weekly).enumerate() {
+            let x = IX + i as f32 * width;
+            let bar = width - 14.;
+            let ink = [t.dream, t.asked, t.sky][i];
+            canvas.rrect(x, y + 13., bar, 4., 2., t.track);
+            let mut text_ink = t.quiet;
+            let value = gauge.map_or_else(
+                || "no reading".into(),
+                |g| {
+                    text_ink = if g.stale() { t.faint } else { t.ink };
+                    let left = (100. - g.percent).clamp(0., 100.);
+                    if left > 0. {
+                        canvas.rrect(
+                            x,
+                            y + 13.,
+                            bar * left as f32 / 100.,
+                            4.,
+                            2.,
+                            if g.stale() { t.faint } else { ink },
+                        );
+                    }
+                    format!("{left:.0}% left{}", reading_age(0., g.age_seconds))
+                },
+            );
+            canvas.text(
+                f,
+                &format!("{name} {value}"),
+                x,
+                y + 35.,
+                sans(13., t.medium),
+                text_ink,
+                A::L,
+            );
+        }
+        canvas.text(
+            f,
+            SOLO_NOTE,
+            IX,
+            y + 59.,
+            sans(13., t.regular),
+            t.quiet,
+            A::L,
+        );
+        if !b.enabled {
+            canvas.text(
+                f,
+                "Bridge is off · w turns it on",
+                IX + IW,
+                y + 59.,
+                sans(13., t.regular),
+                t.quiet,
+                A::R,
+            );
+        }
+        return;
+    }
     canvas.text(f, "Bridge", IX, y + 31., serif(22.5, t.bold), t.ink, A::L);
     canvas.text(
         f,
@@ -305,32 +475,22 @@ pub(super) fn draw(
     draw_nodes(canvas, f, b, y, now, t);
     let mut at = y + ROW_TOP;
     if b.enabled {
-        for (section, indices, empty) in [
-            (
-                "Waiting on you",
-                b.card.waiting.as_slice(),
-                "Nothing waiting",
-            ),
-            ("Recent", b.card.recent.as_slice(), "No recent items"),
+        if b.card.waiting.is_none() && b.card.recent.is_empty() {
+            return;
+        }
+        for (section, indices) in [
+            (b.card.addressed_heading(), b.card.waiting.as_slice()),
+            ("Recent", b.card.recent.as_slice()),
         ] {
+            if indices.is_empty() {
+                continue;
+            }
             canvas.line(IX, at, IX + IW, at, 1., t.track);
             canvas.text(f, section, IX, at + 15., sans(12., t.medium), t.quiet, A::L);
             at += 19.;
-            if indices.is_empty() {
-                canvas.text(
-                    f,
-                    empty,
-                    IX + 8.,
-                    at + 17.,
-                    sans(13., t.regular),
-                    t.quiet,
-                    A::L,
-                );
-                at += ITEM_H;
-            }
             for &idx in indices {
                 let Some(row) = b.rows.get(idx) else { continue };
-                let hot = section == "Waiting on you";
+                let hot = section == b.card.addressed_heading();
                 if hot {
                     canvas.rrect(IX, at, IW, ITEM_H - 2., 6., al(t.asked, 0.13));
                 }

@@ -1,9 +1,10 @@
 //! The instrument states, through the real top frame and a rich private HOME.
-#[path = "support/exec_script.rs"]
-mod exec_script;
+#[path = "support/fake_herdr.rs"]
+mod fake_herdr;
 #[path = "support/pane_home.rs"]
 mod pane_home;
 use csr_engine::companion::{cli::PaneArgs, pane::Pane, paths::Paths};
+use fake_herdr::FakeHerdr;
 use pane_home::*;
 use serde_json::Value;
 use std::{fs, path::PathBuf, time::Duration};
@@ -454,7 +455,7 @@ fn text_fallback_rows_fit_narrow_terminals() {
 }
 
 #[test]
-fn theme_key_keeps_a_visible_click_target_even_when_it_is_the_only_key() {
+fn close_key_keeps_a_visible_click_target_even_when_it_is_the_only_key() {
     let (_home, paths) = state_home("02-running");
     let mut pane = Pane::new(paths, &args("main", "sess-now", 44, 30));
     pane.pixels = false;
@@ -462,11 +463,11 @@ fn theme_key_keeps_a_visible_click_target_even_when_it_is_the_only_key() {
         let lines = pane.frame(cols, 30, NOW);
         let footer = text::plain(&lines[29]);
         assert!(
-            footer.contains('b') && text::len(&footer) <= cols,
+            footer.contains('q') && text::len(&footer) <= cols,
             "{cols}: {footer}"
         );
         let keys = pane.acts[&29]["keys"].as_array().unwrap();
-        assert!(keys.iter().any(|span| span[2] == "b"), "{cols}: {keys:?}");
+        assert!(keys.iter().any(|span| span[2] == "q"), "{cols}: {keys:?}");
     }
 }
 
@@ -514,7 +515,7 @@ fn live_context_without_transcript_or_open_dream_is_not_an_empty_session() {
                 .unwrap();
             assert_eq!(first_content, 0, "top-anchored, {cols}: {shown}");
             let footer = &lines[29];
-            assert!(footer.contains("b theme"), "{footer}");
+            assert!(footer.contains("q close"), "{footer}");
             pane.key("v");
             let usage = plain_rows(&mut pane, cols, 30).join("\n");
             assert!(usage.contains("CTX 140k/1M"), "{usage}");
@@ -701,7 +702,8 @@ fn text_facts_stay_whole_at_60_and_80_columns_and_footer_uses_terminal_height() 
                     .into_iter()
                     .filter(|line| {
                         starters |= line.as_str() == "Try a question";
-                        starters &= !line.starts_with("Bridge ·");
+                        starters &=
+                            !(line.starts_with("Bridge ·") || line.starts_with("Claude left"));
                         !starters
                     })
                     .collect::<Vec<_>>();
@@ -2356,46 +2358,6 @@ fn a_row_the_picture_cut_opens_its_words_in_full_on_click() {
     }
 }
 
-/// A herdr that logs every call and answers `process-info` with a foreground process named
-/// `argv0`. HERDR_BIN_PATH is process-wide, so the tests that use it take turns.
-struct FakeHerdr {
-    dir: tempfile::TempDir,
-    _turn: std::sync::MutexGuard<'static, ()>,
-}
-impl FakeHerdr {
-    fn new(argv0: &str) -> Self {
-        static TURNS: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let turn = TURNS.lock().unwrap_or_else(|e| e.into_inner());
-        let dir = tempfile::tempdir().unwrap();
-        let (log, who) = (dir.path().join("log"), dir.path().join("argv0"));
-        fs::write(&who, argv0).unwrap();
-        let script = dir.path().join("herdr");
-        exec_script::write_executable(
-            &script,
-            format!(
-                "#!/bin/sh\necho \"$@\" >> {log}\ncase \"$2\" in\nprocess-info)\n  who=$(cat {who})\n  printf '{{\"result\":{{\"process_info\":{{\"foreground_process_group_id\":7,\"foreground_processes\":[{{\"pid\":7,\"argv0\":\"%s\",\"argv\":[\"%s\"]}}]}}}}}}' \"$who\" \"$who\"\n  ;;\nesac\n",
-                log = log.display(),
-                who = who.display()
-            ),
-        );
-        std::env::set_var("HERDR_BIN_PATH", &script);
-        std::env::remove_var("HERDR_PANE_ID");
-        Self { dir, _turn: turn }
-    }
-    /// Every call herdr got, one per line, in order.
-    fn calls(&self) -> Vec<String> {
-        fs::read_to_string(self.dir.path().join("log"))
-            .unwrap_or_default()
-            .lines()
-            .map(str::to_owned)
-            .collect()
-    }
-}
-impl Drop for FakeHerdr {
-    fn drop(&mut self) {
-        std::env::remove_var("HERDR_BIN_PATH");
-    }
-}
 fn agent_args(cols: usize, rows: usize) -> PaneArgs {
     let mut a = args("main", "sess-now", cols, rows);
     a.agent = Some("fake-agent".into());
@@ -3143,7 +3105,6 @@ fn text_stays_at_the_width_fit_until_nothing_else_can_go_and_freed_room_is_used(
 fn card_titles(shot: &OwnerShot) -> Vec<&'static str> {
     shot.metrics.cards.iter().map(|c| c.title).collect()
 }
-/// The keys the key bar offers, left to right.
 fn legend_keys(pane: &Pane, rows: usize) -> Vec<String> {
     pane.acts[&(rows - 1)]["keys"]
         .as_array()
@@ -3152,12 +3113,13 @@ fn legend_keys(pane: &Pane, rows: usize) -> Vec<String> {
         .map(|k| k[2].as_str().unwrap().to_owned())
         .collect()
 }
-const DASHBOARD_ONLY: [&str; 7] = [
+const DASHBOARD_ONLY: [&str; 8] = [
     "What confused the agent",
     "Should be a skill",
     "CSR performance",
     "Where the work stands",
     "CTX ",
+    "Claude left",
     "Bridge ·",
     "1 helpful",
 ];
@@ -3237,11 +3199,17 @@ fn each_page_holds_only_its_own_content() {
             // The key or Esc returns to the dashboard.
             pane.key(key);
             let back = plain_rows(&mut pane, cols, rows).join(" ");
-            assert!(back.contains("Bridge ·"), "{back}");
+            assert!(
+                back.contains("Bridge ·") || back.contains("Claude left"),
+                "{back}"
+            );
             pane.key(key);
             pane.key("escape");
             let back = plain_rows(&mut pane, cols, rows).join(" ");
-            assert!(back.contains("Bridge ·"), "{back}");
+            assert!(
+                back.contains("Bridge ·") || back.contains("Claude left"),
+                "{back}"
+            );
         }
     }
 }

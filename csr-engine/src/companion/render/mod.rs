@@ -1,5 +1,5 @@
 pub(crate) mod bridge_card;
-mod bridge_section;
+pub(crate) mod bridge_section;
 mod bufpool;
 pub mod cards;
 pub mod instrument;

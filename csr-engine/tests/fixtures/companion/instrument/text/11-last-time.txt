@@ -60,7 +60,7 @@ Try a question
 What did we decide about this repo? Find a decision and its source session.
 What was unfinished last time? Recover the next steps from earlier work.
 Why did we change this file? Follow the conversation behind the code.
-Bridge · 3 agents · 0 for you
+Bridge · 3 agents · 0 for Claude
 Codex ×2 · idle · 59% left this week
 Claude · idle · 48% left this week
 Bridge is off · w turns it on

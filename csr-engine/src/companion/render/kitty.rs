@@ -1,4 +1,8 @@
 use base64::{engine::general_purpose::STANDARD, Engine};
+use image::{
+    codecs::png::{CompressionType, FilterType, PngEncoder},
+    ImageEncoder, RgbaImage,
+};
 use std::sync::Arc;
 
 pub fn pixels_enabled() -> bool {
@@ -61,10 +65,10 @@ pub struct Placement {
     pub png: Arc<[u8]>,
 }
 pub fn kitty(png: &[u8], row: usize, col: usize, cols: usize, rows: usize) -> String {
-    transmit(png, row, col, cols, rows, None)
+    transmit(png, row, col, cols, rows, None, -1)
 }
 /// `kitty` under image id `id`: sent again under the same id, a picture replaces the old one in
-/// place, with no delete first. `z=-1` keeps it under the text: Warp paints a picture at z 0 or
+/// place, with no delete first. Negative z keeps it under the text: Warp paints a picture at z 0 or
 /// above in a layer of its own, and that layer takes the click, so a tap on a card never arrives.
 fn transmit(
     png: &[u8],
@@ -73,6 +77,7 @@ fn transmit(
     cols: usize,
     rows: usize,
     id: Option<usize>,
+    z: i32,
 ) -> String {
     let mut out = format!("\x1b[{};{}H", row + 1, col + 1);
     let id = id.map(|id| format!("i={id},")).unwrap_or_default();
@@ -82,7 +87,7 @@ fn transmit(
     for (index, chunk) in chunks.enumerate() {
         let more = usize::from(index + 1 < count);
         let ctrl = if index == 0 {
-            format!("a=T,f=100,q=2,C=1,{id}c={cols},r={rows},z=-1,m={more}")
+            format!("a=T,f=100,q=2,C=1,{id}c={cols},r={rows},z={z},m={more}")
         } else {
             format!("m={more}")
         };
@@ -135,6 +140,114 @@ pub fn bands(pictures: &[Placement]) -> Vec<Placement> {
     }
     out
 }
+
+/// Bridge labels change in one part of a row. Cut that picture across columns too, and
+/// keep the unchanged PNGs so only changed tiles are compressed and sent again.
+#[derive(Default)]
+pub struct BandCache {
+    pictures: Vec<Placement>,
+    bridge: bool,
+    pixels: Option<RgbaImage>,
+    placed: Vec<Placement>,
+}
+
+impl BandCache {
+    pub fn update(&mut self, pictures: &[Placement], bridge: bool) -> &[Placement] {
+        if self.pictures == pictures && self.bridge == bridge {
+            return &self.placed;
+        }
+        let cut = match (bridge, pictures) {
+            (true, [picture]) => bridge_tiles(picture, self.pixels.as_ref(), &self.placed),
+            _ => None,
+        };
+        if let Some((pixels, placed)) = cut {
+            self.pixels = Some(pixels);
+            self.placed = placed;
+        } else {
+            self.pixels = None;
+            self.placed = bands(pictures);
+        }
+        self.pictures = pictures.to_vec();
+        self.bridge = bridge;
+        &self.placed
+    }
+}
+
+fn bridge_tiles(
+    picture: &Placement,
+    old: Option<&RgbaImage>,
+    placed: &[Placement],
+) -> Option<(RgbaImage, Vec<Placement>)> {
+    const TILE_COLS: usize = 7;
+    let pixels = image::load_from_memory_with_format(&picture.png, image::ImageFormat::Png)
+        .ok()?
+        .into_rgba8();
+    let (width, height) = pixels.dimensions();
+    let old = old.filter(|old| old.dimensions() == (width, height));
+    if picture.cols == 0
+        || picture.rows == 0
+        || (width as usize) < picture.cols
+        || (height as usize) < picture.rows
+    {
+        return None;
+    }
+    let edge = |pos, cells, extent| (u64::from(extent) * pos as u64 / cells as u64) as u32;
+    let mut tiles = Vec::new();
+    for row in 0..picture.rows {
+        let top = edge(row, picture.rows, height);
+        let bottom = edge(row + 1, picture.rows, height);
+        for col in (0..picture.cols).step_by(TILE_COLS) {
+            let cols = TILE_COLS.min(picture.cols - col);
+            let left = edge(col, picture.cols, width);
+            let right = edge(col + cols, picture.cols, width);
+            let unchanged = placed.get(tiles.len()).filter(|old_tile| {
+                old_tile.row == picture.row + row
+                    && old_tile.col == picture.col + col
+                    && old_tile.cols == cols
+                    && old_tile.rows == 1
+                    && old.is_some_and(|old| tile_unchanged(old, &pixels, left..right, top..bottom))
+            });
+            if let Some(unchanged) = unchanged {
+                tiles.push(unchanged.clone());
+                continue;
+            }
+            let tile = image::imageops::crop_imm(&pixels, left, top, right - left, bottom - top)
+                .to_image();
+            let mut png = Vec::new();
+            PngEncoder::new_with_quality(&mut png, CompressionType::Default, FilterType::Adaptive)
+                .write_image(
+                    &tile,
+                    tile.width(),
+                    tile.height(),
+                    image::ExtendedColorType::Rgba8,
+                )
+                .ok()?;
+            tiles.push(Placement {
+                row: picture.row + row,
+                col: picture.col + col,
+                cols,
+                rows: 1,
+                png: Arc::from(png),
+            });
+        }
+    }
+    Some((pixels, tiles))
+}
+
+fn tile_unchanged(
+    old: &RgbaImage,
+    new: &RgbaImage,
+    x: std::ops::Range<u32>,
+    mut y: std::ops::Range<u32>,
+) -> bool {
+    let stride = 4 * new.width() as usize;
+    y.all(|row| {
+        let start = stride * row as usize;
+        let bytes = start + 4 * x.start as usize..start + 4 * x.end as usize;
+        old.as_raw()[bytes.clone()] == new.as_raw()[bytes]
+    })
+}
+
 #[derive(Clone)]
 pub struct Drawn {
     pub cols: usize,
@@ -206,6 +319,44 @@ pub fn repaint_pictures(
     written: &[String],
     placed: &[Placement],
 ) -> String {
+    let ids = picture_ids(drawn, cols, rows, written, placed);
+    repaint_frame(drawn, cols, rows, written, placed, &ids, 0)
+}
+
+/// Keep the base at z -2 even with no sprites, so a flash only updates the z -1 sprite slots.
+pub fn repaint_layered(
+    drawn: Option<&Drawn>,
+    cols: usize,
+    rows: usize,
+    written: Vec<String>,
+    base: &[Placement],
+    overlays: &[Placement],
+) -> (String, Drawn) {
+    let mut placed = base.to_vec();
+    placed.extend_from_slice(overlays);
+    let ids = picture_ids(drawn, cols, rows, &written, &placed);
+    let output = repaint_frame(drawn, cols, rows, &written, &placed, &ids, base.len());
+    (
+        output,
+        Drawn {
+            cols,
+            rows,
+            written,
+            placed,
+            ids,
+        },
+    )
+}
+
+fn repaint_frame(
+    drawn: Option<&Drawn>,
+    cols: usize,
+    rows: usize,
+    written: &[String],
+    placed: &[Placement],
+    ids: &[usize],
+    overlay_start: usize,
+) -> String {
     let same = same_size(drawn, cols, rows);
     let mut out = SYNC_ON.to_owned();
     let start = out.len();
@@ -222,7 +373,6 @@ pub fn repaint_pictures(
         same.and_then(|d| d.ids.get(i).copied())
             .unwrap_or(first_id(i))
     };
-    let ids = picture_ids(drawn, cols, rows, written, placed);
     for (i, line) in written.iter().enumerate() {
         if same.and_then(|d| d.written.get(i)) != Some(line) {
             out.push_str(&format!("\x1b[{};1H\x1b[0m\x1b[2K{line}", i + 1));
@@ -238,6 +388,7 @@ pub fn repaint_pictures(
                 p.cols,
                 p.rows,
                 Some(ids[i]),
+                if i < overlay_start { -2 } else { -1 },
             ));
         }
     }
@@ -369,6 +520,48 @@ mod picture_tests {
         }
     }
     #[test]
+    fn the_bridge_replaces_only_the_tile_with_changed_pixels() {
+        let mut picture = Placement {
+            row: 0,
+            col: 0,
+            cols: 8,
+            rows: 3,
+            png: solid(16, 6, |i| i as u8, 3),
+        };
+        let mut cache = BandCache::default();
+        let start = cache.update(std::slice::from_ref(&picture), true).to_vec();
+        let (_, drawn) = repaint_layered(None, 8, 4, vec![String::new(); 4], &start, &[]);
+        let mut next = image::load_from_memory(&picture.png).unwrap().into_rgba8();
+        let pixel = next.get_pixel_mut(15, 2);
+        pixel.0[0] = !pixel.0[0];
+        let mut png = std::io::Cursor::new(Vec::new());
+        next.write_to(&mut png, image::ImageFormat::Png).unwrap();
+        picture.png = Arc::from(png.into_inner());
+        let finish = cache.update(&[picture], true);
+        assert_eq!(finish.len(), 6);
+        let changed: Vec<_> = start
+            .iter()
+            .zip(finish)
+            .filter(|(before, after)| !Arc::ptr_eq(&before.png, &after.png))
+            .map(|(_, after)| (after.row, after.col))
+            .collect();
+        assert_eq!(changed, [(1, 7)]);
+        for tile in finish {
+            let pixels = image::load_from_memory(&tile.png).unwrap().into_rgba8();
+            let crop = image::imageops::crop_imm(
+                &next,
+                tile.col as u32 * 2,
+                tile.row as u32 * 2,
+                tile.cols as u32 * 2,
+                2,
+            );
+            assert_eq!(pixels, crop.to_image());
+        }
+        let (output, _) = repaint_layered(Some(&drawn), 8, 4, drawn.written.clone(), finish, &[]);
+        assert_eq!(output.matches("a=T").count(), 1);
+        assert_eq!(output.matches("a=d").count(), 1);
+    }
+    #[test]
     fn every_picture_sits_under_the_text_so_a_tap_on_it_arrives() {
         let png = vec![0u8; 5000];
         let sent = kitty(&png, 2, 1, 4, 3);
@@ -377,7 +570,7 @@ mod picture_tests {
             first.starts_with("a=T,") && first.contains(",z=-1,"),
             "{first:.60}"
         );
-        assert!(transmit(&png, 0, 0, 1, 1, Some(7)).contains(",i=7,c=1,r=1,z=-1,"));
+        assert!(transmit(&png, 0, 0, 1, 1, Some(7), -1).contains(",i=7,c=1,r=1,z=-1,"));
     }
     #[test]
     fn only_the_band_that_changed_is_sent_again_and_its_old_id_goes_only_after_it() {

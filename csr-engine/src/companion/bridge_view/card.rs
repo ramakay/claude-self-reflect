@@ -19,6 +19,14 @@ pub enum BridgeLane {
 }
 
 impl BridgeLane {
+    fn for_provider(provider: Provider) -> Self {
+        match provider {
+            Provider::Claude => Self::Claude,
+            Provider::Codex => Self::Codex,
+            Provider::Agy => Self::Agy,
+        }
+    }
+
     fn name(self) -> &'static str {
         match self {
             Self::Claude => "Claude",
@@ -95,6 +103,13 @@ impl BridgeGauge {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct BridgeCardSnapshot {
+    #[serde(default)]
+    pub viewer_provider: Option<Provider>,
+    /// Weekly readings stay available even for lanes with no session in this room.
+    #[serde(default)]
+    pub weekly: [Option<BridgeGauge>; 3],
+    #[serde(default)]
+    pub waiting_deadline: Option<f64>,
     pub nodes: Vec<BridgeNode>,
     pub agent_count: usize,
     pub for_you: usize,
@@ -108,6 +123,9 @@ pub struct BridgeCardSnapshot {
 impl Default for BridgeCardSnapshot {
     fn default() -> Self {
         Self {
+            weekly: [None; 3],
+            viewer_provider: None,
+            waiting_deadline: None,
             nodes: vec![BridgeNode::new(BridgeLane::Claude, "", vec![])],
             agent_count: 1,
             for_you: 0,
@@ -121,6 +139,22 @@ impl Default for BridgeCardSnapshot {
 }
 
 impl BridgeCardSnapshot {
+    pub fn viewer(&self) -> Provider {
+        self.viewer_provider.unwrap_or(Provider::Claude)
+    }
+
+    pub(crate) fn viewer_lane(&self) -> BridgeLane {
+        BridgeLane::for_provider(self.viewer())
+    }
+
+    pub fn addressed_heading(&self) -> &'static str {
+        match self.viewer() {
+            Provider::Claude => "For Claude",
+            Provider::Codex => "For Codex",
+            Provider::Agy => "For agy",
+        }
+    }
+
     pub(super) fn from_room(
         viewer_sid: &str,
         peers: &[SessionRecord],
@@ -130,26 +164,30 @@ impl BridgeCardSnapshot {
     ) -> Self {
         let index = |id: &str| rows.iter().position(|r| r.id == id);
         let mut card = Self {
-            for_you: items.for_you,
+            viewer_provider: peers
+                .iter()
+                .find(|p| p.session == viewer_sid)
+                .map(|p| p.provider),
+            for_you: items.attention.waiting.len(),
+            waiting_deadline: items.attention.next_change,
             folded_updates: items.folded_updates,
-            waiting: items.waiting.as_deref().and_then(index),
+            waiting: items.attention.waiting.first().and_then(|id| index(id)),
             recent: items.recent.iter().filter_map(|id| index(id)).collect(),
             arrival: items.arrival.as_deref().and_then(index),
             ..Self::default()
         };
-        if !viewer_sid.is_empty() {
-            card.nodes[0].sessions.push(viewer_sid.to_owned());
-        }
-        for (provider, lane) in [
-            (Provider::Codex, BridgeLane::Codex),
-            (Provider::Agy, BridgeLane::Agy),
-        ] {
-            let sessions: Vec<_> = peers
+        card.nodes.clear();
+        for provider in [Provider::Claude, Provider::Codex, Provider::Agy] {
+            let mut sessions: Vec<_> = peers
                 .iter()
-                .filter(|p| p.provider == provider && p.session != viewer_sid)
+                .filter(|p| p.provider == provider)
                 .map(|p| p.session.clone())
                 .collect();
-            if sessions.is_empty() {
+            if provider == card.viewer() {
+                if !viewer_sid.is_empty() && !sessions.iter().any(|s| s == viewer_sid) {
+                    sessions.push(viewer_sid.to_owned());
+                }
+            } else if sessions.is_empty() {
                 continue;
             }
             let newest = sessions
@@ -160,7 +198,11 @@ impl BridgeCardSnapshot {
             let state = newest.map_or_else(String::new, |(_, percent)| {
                 format!("window {percent:.0}% full")
             });
-            card.nodes.push(BridgeNode::new(lane, state, sessions));
+            card.nodes.push(BridgeNode::new(
+                BridgeLane::for_provider(provider),
+                state,
+                sessions,
+            ));
         }
         for node in &mut card.nodes {
             let activity: Vec<_> = node
@@ -284,15 +326,19 @@ impl BridgeSnapshot {
         let week = &data["codex"]["week"];
         let codex = BridgeGauge::from_reading(week["percent"].as_f64(), &week["at"], now);
         let gemini = gemini_week(&data["limits"], now);
+        self.card.weekly = [claude, codex, gemini];
+        let viewer_is_claude = self.card.viewer() == Provider::Claude;
         for node in &mut self.card.nodes {
             node.gauge = match node.lane {
                 BridgeLane::Claude => {
-                    if node.sessions.is_empty() && !viewer_sid.is_empty() {
+                    if viewer_is_claude && node.sessions.is_empty() && !viewer_sid.is_empty() {
                         node.sessions.push(viewer_sid.to_owned());
                     }
-                    node.state = claude_state(&figure["ctx"]);
-                    node.compacting_seconds =
-                        figure["compacting"]["elapsed"].as_f64().map(|s| s as u64);
+                    if viewer_is_claude {
+                        node.state = claude_state(&figure["ctx"]);
+                        node.compacting_seconds =
+                            figure["compacting"]["elapsed"].as_f64().map(|s| s as u64);
+                    }
                     claude
                 }
                 BridgeLane::Codex => codex,

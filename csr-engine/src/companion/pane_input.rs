@@ -1,12 +1,53 @@
 use super::*;
 use crate::companion::{bridge_view, paths, render};
 
+#[derive(Default)]
+pub(super) struct BridgeActions {
+    targets: BTreeMap<String, (Value, bool)>,
+    opened: Option<Value>,
+}
+
+impl BridgeActions {
+    pub(super) fn refresh(&mut self, items: &[Value]) {
+        self.targets.clear();
+        for item in items.iter().filter(|item| item["prompt_item"].is_object()) {
+            self.targets.insert(
+                string(&item["id"]).to_owned(),
+                (item["prompt_item"].clone(), item["primary_action"] == true),
+            );
+        }
+    }
+
+    pub(super) fn open(&mut self, id: &str) -> Option<String> {
+        self.opened = self.targets.get(id).map(|(item, _)| item.clone());
+        self.opened
+            .as_ref()
+            .and_then(|item| item["id"].as_str())
+            .or_else(|| id.starts_with("b1_").then_some(id))
+            .map(str::to_owned)
+    }
+
+    pub(super) fn restore(&self, items: &mut [Value], id: &str) {
+        if let (Some(target), Some(item)) =
+            (&self.opened, items.iter_mut().find(|item| item["id"] == id))
+        {
+            // Keep the item actionable after opening it acknowledges the delivery.
+            item["prompt_item"] = target.clone();
+        }
+    }
+}
+
 impl Pane {
     pub fn key(&mut self, key: &str) -> bool {
+        let key = if key == "j/k" { "j" } else { key };
         if self.popup_key(key) {
             return true;
         }
         match key {
+            "s" | "x" if self.view == "main" && self.instrument_open.bridge => {
+                self.bridge_action(key, false);
+                return true;
+            }
             "o" if self.view == "main" => {
                 if let Some(card) = self.first_card() {
                     self.open_observation(card, 0);
@@ -310,6 +351,139 @@ impl Pane {
             "j" | "down" => self.scroll(3),
             "k" | "up" => self.scroll(-3),
             " " => self.scroll(12),
+            _ => (),
+        }
+        true
+    }
+
+    fn first_visible_bridge_block(&self) -> Option<usize> {
+        match &self.instrument_metrics {
+            Some(metrics) => metrics
+                .observation_rows
+                .iter()
+                .find_map(|(card, index, _)| (*card == ObsCard::Bridge).then_some(*index)),
+            None => self
+                .hits
+                .values()
+                .find_map(|(card, index)| (*card == ObsCard::Bridge).then_some(*index)),
+        }
+    }
+
+    fn bridge_action(&mut self, key: &str, from_popup: bool) {
+        if self.exporting || !crate::bridge::scope::is_enabled(&self.paths.keep) {
+            return;
+        }
+        let page_item = (!from_popup)
+            .then(|| self.first_visible_bridge_block())
+            .flatten()
+            .and_then(|index| self.obs_lines[ObsCard::Bridge as usize].get(index));
+        let target = if from_popup {
+            self.bridge_actions.opened.as_ref()
+        } else {
+            page_item
+                .and_then(|id| self.bridge_actions.targets.get(id))
+                .and_then(|(item, waiting)| waiting.then_some(item))
+        };
+        let Some(target) = target else {
+            return;
+        };
+        if key == "x" {
+            if let Some(id) = target["id"].as_str() {
+                bridge_view::mark_opened(&self.paths.keep, &self.sid, &[id.to_owned()]);
+                self.bridge_look.set(None);
+                if from_popup {
+                    self.close_popup();
+                } else if let Some((_, waiting)) =
+                    page_item.and_then(|id| self.bridge_actions.targets.get_mut(id))
+                {
+                    *waiting = false;
+                    self.bridge_notice = Some(("Bridge item dismissed.".into(), paths::now() + 6.));
+                }
+            }
+            return;
+        }
+        let Some((provider, prompt)) = observation::bridge_draft(target) else {
+            return;
+        };
+        let note = match send::agent_pane(self.agent.as_deref()) {
+            None => ("No agent pane to type into.", false),
+            Some(agent)
+                if send::send_bridge_draft(&agent, &prompt, self.agent.as_deref(), provider) =>
+            {
+                send::focus_back();
+                (
+                    "Draft is in the agent's prompt. Press Enter there to send.",
+                    true,
+                )
+            }
+            Some(_) => ("The agent is not at its prompt. Nothing was typed.", false),
+        };
+        if from_popup {
+            if let Some(popup) = self.popup.as_mut() {
+                popup.copied = false;
+                popup.note = Some(note);
+            }
+        } else {
+            self.bridge_notice = Some((note.0.into(), paths::now() + 6.));
+        }
+    }
+
+    /// Keys while the popup is up. It is modal: nothing else on the pane answers until it closes.
+    pub(super) fn popup_key(&mut self, key: &str) -> bool {
+        let Some(popup) = self.popup.clone() else {
+            return false;
+        };
+        let (card, at) = (popup.card, self.popup_place(&popup).unwrap_or(0));
+        let walk = self.walk((card, at));
+        let step = |by: isize| {
+            let here = walk.iter().position(|w| *w == (card, at)).unwrap_or(0);
+            walk.get((here as isize + by).rem_euclid(walk.len().max(1) as isize) as usize)
+                .copied()
+        };
+        match key {
+            "s" | "x" if card == ObsCard::Bridge => self.bridge_action(key, true),
+            "g" if card == ObsCard::Bridge => self.close_popup(),
+            "escape" | "esc" | "q" => self.close_popup(),
+            "c" => {
+                if let Some(text) = self.popup_copy.clone().filter(|_| self.popup_drawn()) {
+                    self.copy_out = Some(text);
+                    if let Some(popup) = self.popup.as_mut() {
+                        popup.copied = true;
+                        popup.note = None;
+                    }
+                }
+            }
+            "s" => self.send_popup(),
+            // Resume: the same text `s` types, for the popup that has this key.
+            "r" if card == ObsCard::Handed => self.send_popup(),
+            "j" | "down" if matches!(card, ObsCard::Handed | ObsCard::Bridge) => {
+                self.scroll_popup(1)
+            }
+            "k" | "up" if matches!(card, ObsCard::Handed | ObsCard::Bridge) => {
+                self.scroll_popup(-1)
+            }
+            "x" if card != ObsCard::Handed => self.dismiss_popup(),
+            "n" | "right" | "tab" | "p" | "left" | "shift+tab"
+                if matches!(card, ObsCard::Handed | ObsCard::Bridge) => {}
+            "j" | "down" | "n" | "right" | "tab" => {
+                if let Some((card, to)) = step(1) {
+                    self.open_observation(card, to);
+                }
+            }
+            "k" | "up" | "p" | "left" | "shift+tab" => {
+                if let Some((card, to)) = step(-1) {
+                    self.open_observation(card, to);
+                }
+            }
+            "b" => self.theme.toggle(),
+            digit
+                if !matches!(card, ObsCard::Handed | ObsCard::Bridge)
+                    && digit.len() == 1
+                    && ('1'..='9').contains(&digit.chars().next().unwrap_or(' ')) =>
+            {
+                let to = digit.parse::<usize>().unwrap_or(1) - 1;
+                self.open_observation(card, to);
+            }
             _ => (),
         }
         true

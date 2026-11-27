@@ -1345,10 +1345,24 @@ fn the_performance_card_sits_right_above_bridge_at_every_size_and_theme() {
 
 #[test]
 fn a_short_pane_drops_the_card_rows_then_its_clock_and_keeps_the_headline() {
+    use crate::companion::bridge_view::{BridgeLane, BridgeNode};
+
     let card_h = |card: crate::companion::live_eval::Card, h: u32| {
         let mut c = drill_composition(1, 1, false);
         // The trial accompanies active work, so the fresh-session help card is absent.
         c.empty_session = false;
+        // Exercise the same constrained layout with the full node strip beside the trial.
+        c.bridge.card.nodes.push(BridgeNode {
+            lane: BridgeLane::Codex,
+            name: "Codex".into(),
+            state: String::new(),
+            gauge: None,
+            compacting_seconds: None,
+            sessions: vec!["codex-peer".into()],
+            working_since: None,
+            event_id: None,
+        });
+        c.bridge.card.agent_count = 2;
         c.soak = Some(card);
         let (_, m) = draw(&c, 704, h, Theme::Dark, Open::default(), false).unwrap();
         m.soak_region

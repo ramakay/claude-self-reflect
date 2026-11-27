@@ -5,14 +5,24 @@ use super::{
 };
 use anyhow::Context;
 use rusqlite::{params, OpenFlags};
-use std::{collections::HashMap, path::Path};
+use std::{
+    collections::{HashMap, HashSet},
+    path::Path,
+};
+
+#[derive(Default)]
+pub(crate) struct PaneAttention {
+    /// Addressed, actionable unread items, newest first, independent of the history limit.
+    pub waiting: Vec<String>,
+    pub earlier: HashSet<String>,
+    pub next_change: Option<f64>,
+}
 
 #[derive(Default)]
 pub(crate) struct PaneRoomItems {
-    pub for_you: usize,
+    pub attention: PaneAttention,
     pub folded_updates: usize,
     pub context_percent: HashMap<String, (f64, f64)>,
-    pub waiting: Option<String>,
     pub recent: Vec<String>,
     pub arrival: Option<String>,
     pub turns: Vec<PaneTurn>,
@@ -95,9 +105,9 @@ impl BridgeStore {
                 peers.retain(|p| !dead.contains(&p.session));
             }
 
-            let (unread_count, for_you) = if let Some(viewer) = viewer {
-                let (all, addressed): (i64, i64) = read.query_row(
-                    "SELECT COUNT(*), COALESCE(SUM(i.to_session = ?1), 0)
+            let unread_count = if let Some(viewer) = viewer {
+                let all: i64 = read.query_row(
+                    "SELECT COUNT(*)
                      FROM bridge_inbox b
                      JOIN bridge_items i ON i.id = b.item_id
                      WHERE b.recipient = ?1
@@ -107,18 +117,15 @@ impl BridgeStore {
                        AND (i.kind != 'turn' OR (?4 != 0 AND json_extract(i.data, '$.channel') = 'peer_reply'))
                        AND b.state != 'acked'",
                     params![viewer, room, now, for_pane],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
+                    |r| r.get(0),
                 )?;
-                (
-                    usize::try_from(all).unwrap_or(0),
-                    usize::try_from(addressed).unwrap_or(0),
-                )
+                usize::try_from(all).unwrap_or(0)
             } else {
-                (0, 0)
+                0
             };
             let mut items = room_items(&read, room, now, limit, for_pane)?;
             let card = if for_pane {
-                let mut card = pane_items(&read, room, viewer, now, for_you, &mut items)?;
+                let mut card = pane_items(&read, room, viewer, now, &peers, &mut items)?;
                 (card.turns, card.activity) = super::turns::room_turns(&read, room, viewer, &peers, now)?;
                 card
             } else {
@@ -176,22 +183,43 @@ fn pane_items(
     room: &str,
     viewer: Option<&str>,
     now: f64,
-    for_you: usize,
+    peers: &[SessionRecord],
     items: &mut Vec<ItemView>,
 ) -> Result<PaneRoomItems> {
     // Subscriber transcripts stay private. The separate hook-observed final
     // reply may participate as an ordinary peer item.
-    let waiting: Option<String> = conn
-        .query_row(
-            "SELECT i.id FROM bridge_items i
+    let mut attention = PaneAttention::default();
+    let mut requests = conn.prepare(
+        "SELECT i.id, i.origin_session, i.observed_at, b.state != 'acked' FROM bridge_items i
          JOIN bridge_inbox b ON b.item_id = i.id AND b.recipient = i.to_session
          WHERE i.room = ?1 AND i.expires_at > ?2 AND i.to_session = ?3
-           AND i.kind IN ('ask', 'task') AND b.state != 'acked'
-         ORDER BY i.seq DESC LIMIT 1",
-            params![room, now, viewer],
-            |r| r.get(0),
-        )
-        .optional()?;
+           AND i.origin_session != ?3 AND i.kind IN ('ask','task','decision','blocker')
+           AND i.id NOT IN (SELECT caused_by FROM bridge_items
+               WHERE room = ?1 AND origin_session = ?3 AND kind = 'answer' AND caused_by IS NOT NULL)
+         ORDER BY i.seq DESC",
+    )?;
+    for request in requests.query_map(params![room, now, viewer], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, f64>(2)?,
+            r.get::<_, bool>(3)?,
+        ))
+    })? {
+        let (id, sender, at, unread) = request?;
+        let deadline = at + 7200.;
+        let live = peers.iter().any(|p| p.session == sender);
+        if !live && now >= deadline {
+            attention.earlier.insert(id);
+        } else if unread {
+            attention.waiting.push(id);
+            if !live {
+                attention.next_change =
+                    Some(attention.next_change.map_or(deadline, |d| d.min(deadline)));
+            }
+        }
+    }
+    let waiting = attention.waiting.first();
     let arrival: Option<String> = conn
         .query_row(
             "SELECT id FROM bridge_items
@@ -206,15 +234,20 @@ fn pane_items(
         "SELECT id FROM bridge_items
          WHERE room = ?1 AND expires_at > ?2 AND kind != 'context_state'
            AND (kind != 'turn' OR json_extract(data, '$.channel') = 'peer_reply')
-           AND id IS NOT ?3
-         ORDER BY seq DESC LIMIT 2",
+           AND id IS NOT ?3 AND origin_session IS NOT ?4
+           AND (to_session IS NULL OR to_session = ?4)
+         ORDER BY seq DESC",
     )?;
     let recent: Vec<String> = recent_stmt
-        .query_map(params![room, now, waiting], |r| r.get(0))?
+        .query_map(params![room, now, waiting, viewer], |r| {
+            r.get::<_, String>(0)
+        })?
+        .filter(|id| !id.as_ref().is_ok_and(|id| attention.earlier.contains(id)))
+        .take(2)
         .collect::<rusqlite::Result<_>>()?;
 
     // Keep the Bridge page's window. Add any older card items so both use the same popup indices.
-    for id in waiting.iter().chain(&recent).chain(&arrival) {
+    for id in waiting.into_iter().chain(&recent).chain(&arrival) {
         if !items.iter().any(|v| &v.item.id == id) {
             if let Some(item) = load_item_by_id(conn, id)? {
                 let deliveries = load_deliveries(conn, id, now)?;
@@ -253,10 +286,9 @@ fn pane_items(
         }
     }
     Ok(PaneRoomItems {
-        for_you,
+        attention,
         folded_updates: usize::try_from(folded_updates).unwrap_or(0),
         context_percent,
-        waiting,
         recent,
         arrival,
         ..PaneRoomItems::default()

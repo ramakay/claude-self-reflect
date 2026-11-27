@@ -22,7 +22,7 @@ What changed in the last session? Review the
 session's evidenced work.
 Which approach did we reject? Retrieve
 alternatives and their reasons.
-Bridge · 3 agents · 0 for you
+Bridge · 3 agents · 0 for Claude
 Codex ×2 · idle · 59% left this week
 Claude · idle · 48% left this week
 Bridge is off · w turns it on

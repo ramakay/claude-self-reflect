@@ -112,6 +112,7 @@ pub struct Pane {
     /// Active fresh meter handoff offer from the last main frame, ready for `h`.
     bridge_offer: Option<crate::bridge::offer::HandoffOffer>,
     waiting: Option<usize>,
+    bridge_actions: pane_input::BridgeActions,
     bridge_turn_keys: Vec<usize>,
     arrival: pane_arrival::Arrival,
     pub data_builds: usize,
@@ -223,9 +224,7 @@ fn attach_running_tool(bridge: &mut super::bridge_view::BridgeSnapshot, sid: &st
         return;
     };
     let line = format!("{name} · running");
-    let after_waiting = usize::from(
-        turn.status == super::bridge_view::BridgeTurnStatus::NeedsYou && !turn.steps.is_empty(),
-    );
+    let after_waiting = usize::from(turn.status.waiting() && !turn.steps.is_empty());
     turn.steps.insert(after_waiting, line);
     if turn.steps.len() > 3 {
         turn.steps.pop();
@@ -328,6 +327,7 @@ impl Pane {
             bridge_notice: None,
             bridge_offer: None,
             waiting: None,
+            bridge_actions: Default::default(),
             bridge_turn_keys: Vec::new(),
             arrival: Default::default(),
             data_builds: 0,
@@ -384,7 +384,7 @@ impl Pane {
         // Looked at first, so a change made while the frame reads is seen by the next check.
         let mut snapshot = self.look(now);
         let found = self.session.as_ref().and_then(|s| s.path.clone());
-        let out = self.build_frame(cols, rows, now);
+        let out = self.build_arrival_frame(cols, rows, now);
         // What the frame holds of Codex is what its last scan read, which can be older than the
         // files now (a scan waits two seconds): the gate keeps asking until a scan catches up.
         snapshot = snapshot.including(CODEX_ROLLOUTS, self.codex.scanned());
@@ -495,13 +495,12 @@ impl Pane {
                 &self.folds,
                 (self.top, self.threads_top, self.summary_top, self.tall),
                 (self.phone.zoomed, self.hold.is_some(), self.loaded),
-                &self.offer_notice,
+                (&self.offer_notice, &self.bridge_notice),
             )
         )
     }
     pub(super) fn build_frame(&mut self, cols: usize, rows: usize, now: f64) -> Vec<String> {
         self.data_builds += 1;
-        self.arrival.cancel();
         self.placed.clear();
         self.hits.clear();
         let cols = cols.max(1);
@@ -792,11 +791,14 @@ impl Pane {
             } else {
                 None
             };
-            bridge.offer_summary = offer.as_ref().map(|o| o.summary.clone());
+            bridge.offer_summary = offer
+                .as_ref()
+                .map(|o| format!("Handoff needs you · {}", o.summary));
             self.bridge_offer = offer;
             if let Some((msg, until)) = &self.bridge_notice {
                 if now < *until {
                     composition.notice = Some(msg.clone());
+                    bridge.action_notice = Some(msg.clone());
                 } else {
                     self.bridge_notice = None;
                 }
@@ -819,7 +821,10 @@ impl Pane {
                 }
             }
             attach_running_tool(&mut bridge, &self.sid, &s["active_tool"]);
-            self.waiting = bridge.card.waiting;
+            self.waiting = bridge
+                .card
+                .waiting
+                .filter(|_| !super::render::bridge_card::compact(&bridge));
             self.bridge_turn_keys = bridge.turns.iter().map(|turn| turn.popup_index).collect();
             composition.bridge_items = super::bridge_view::popup_items_stub_for(&bridge);
             composition.bridge = bridge;
@@ -1074,6 +1079,7 @@ impl Pane {
     ) -> Vec<String> {
         use super::render::{instrument, raster, text, text_cards};
         self.instrument_metrics = None;
+        self.bridge_actions.refresh(&composition.bridge_items);
         self.obs_lines = [
             ObsCard::Confusing,
             ObsCard::ShouldBe,
@@ -1156,6 +1162,8 @@ impl Pane {
                         &popup.line,
                         c.now,
                     );
+                    self.bridge_actions
+                        .restore(&mut c.bridge_items, &popup.line);
                     c
                 };
                 &with_bridge
@@ -1269,6 +1277,25 @@ impl Pane {
         // Picture rows of each Lost and found thread: its place in `lost`, then top and bottom.
         let mut lost_spans: Vec<(usize, f32, f32)> = vec![];
         let mut hits: BTreeMap<usize, (ObsCard, usize)> = BTreeMap::new();
+        if open.popup.is_none() && (!self.pixels || !self.cards || cols < 32) {
+            let bridge_hits = if open.bridge {
+                super::render::bridge_section::page_text_hits(
+                    &composition.bridge,
+                    cols,
+                    open.scroll,
+                    &semantic,
+                )
+            } else if self.home_card_visible() {
+                super::render::bridge_card::home_text_hits(&composition.bridge, cols, &semantic)
+            } else {
+                Vec::new()
+            };
+            hits.extend(
+                bridge_hits
+                    .into_iter()
+                    .map(|(row, index)| (row, (ObsCard::Bridge, index))),
+            );
+        }
         for (card, should) in [(ObsCard::Confusing, false), (ObsCard::ShouldBe, true)] {
             let items = composition.items(card);
             // The card's title opens its first item.
@@ -1733,14 +1760,12 @@ impl Pane {
         }
         out.truncate(rows.saturating_sub(1));
         out = out.into_iter().map(|line| text::safe_line(&line)).collect();
-        // Text content: the dashboard reads as cards from the top; a popup or a page sits right
-        // above the keys. Placements already own their rows.
         if self.placed.is_empty() && !out.is_empty() {
             let dashboard = open.popup.is_none()
                 && !open.threads
                 && !open.changes
                 && !open.bridge
-                && !open.usage;
+                && (!open.usage || open.figure);
             let moved = text_cards::place(&mut out, rows.saturating_sub(1), dashboard);
             self.acts = text_cards::remap(std::mem::take(&mut self.acts), &moved);
             hits = text_cards::remap(std::mem::take(&mut hits), &moved);
@@ -1847,78 +1872,7 @@ impl Pane {
             keys = observation::footer_keys(detail.as_ref());
             keys.push(("b", "theme"));
         }
-        // Same left inset as the cards (1 cell); fit labels into cols-2. Keep q close.
-        let inset = if cols > 2 { 1usize } else { 0 };
-        let usable = cols.saturating_sub(inset.saturating_mul(2)).max(1);
-        let width = |keys: &[(&str, &str)], gap: usize| {
-            keys.iter()
-                .map(|(key, label)| key.len() + usize::from(!label.is_empty()) + label.len())
-                .sum::<usize>()
-                + keys.len().saturating_sub(1) * gap
-        };
-        if open.popup.is_some() {
-            // The popup's own keys come first: theme goes, then the labels shorten.
-            if width(&keys, 1) > usable {
-                keys.retain(|(k, _)| *k != "b");
-            }
-            // A Lost and found popup keeps "copy draft" whole and gives up the rest first.
-            let lost = open.popup.is_some_and(|p| p.card == ObsCard::Lost);
-            let handed = open
-                .popup
-                .is_some_and(|p| matches!(p.card, ObsCard::Handed | ObsCard::Bridge));
-            let order: &[(&str, &str)] = if handed {
-                &[("scroll", ""), ("close", ""), ("resume", "resume")]
-            } else if lost {
-                &[
-                    ("enter in Claude Code", "enter in Claude"),
-                    ("close", ""),
-                    ("next", ""),
-                    ("enter in Claude", "enter"),
-                    ("copy draft", "copy"),
-                ]
-            } else {
-                &[
-                    ("copy draft", "copy"),
-                    ("dismiss", "hide"),
-                    ("close", ""),
-                    ("next", ""),
-                ]
-            };
-            for &(full, short) in order {
-                if width(&keys, 1) <= usable {
-                    break;
-                }
-                if let Some((_, label)) = keys.iter_mut().find(|(_, label)| *label == full) {
-                    *label = short;
-                }
-            }
-        }
-        // "o details" is the optional key: it goes before the gap tightens or any label shortens.
-        if width(&keys, 2) > usable {
-            keys.retain(|(k, _)| *k != "o");
-        }
-        let mut gap = 2usize;
-        if width(&keys, gap) > usable {
-            gap = 1;
-        }
-        // Keep page names and actions readable. Leave lower-priority shortcuts off a
-        // narrow bar; their keyboard actions still work.
-        let optional: &[&str] = if open.bridge {
-            &["d", "b", "u", "j/k", "q", "z"]
-        } else if keys.iter().any(|(key, _)| *key == "e") {
-            &["d", "i", "l", "t", "q", "b", "z", "v", "g"]
-        } else {
-            &["d", "i", "l", "t", "q", "z", "v", "g"]
-        };
-        for key in optional {
-            if width(&keys, gap) <= usable {
-                break;
-            }
-            keys.retain(|(k, _)| k != key);
-        }
-        if width(&keys, gap) > usable {
-            keys = vec![("b", if usable >= 7 { "theme" } else { "" })];
-        }
+        let (keys, inset, usable, gap) = super::pane_keys::fit_instrument_keys(keys, open, cols);
         let sep = if gap == 1 { " " } else { "  " };
         let body = text::fit(
             &keys
@@ -2041,10 +1995,13 @@ impl Pane {
         let Some(line) = self.obs_lines[card as usize].get(index) else {
             return false;
         };
+        if card == ObsCard::Bridge {
+            if let Some(item) = self.bridge_actions.open(line) {
+                super::bridge_view::mark_opened(&self.paths.keep, &self.sid, &[item]);
+            }
+        }
         if card == ObsCard::Lost {
-            // Opened again, it reads the conversation again: a live session has grown. What `c`
-            // and `s` would use is the draft of the read before, so none is left until the next
-            // frame has drawn this popup.
+            // Reload the handoff and draft from the live session on each open.
             self.handoff_done.remove(line);
             self.handoff_gen += 1;
             if self.handoff_wait.as_ref().is_some_and(|(k, _)| k == line) {
@@ -2356,65 +2313,6 @@ impl Pane {
         // A key that comes before the next frame must not find it either.
         self.obs_lines[popup.card as usize].retain(|l| *l != popup.line);
         self.close_popup();
-    }
-    /// Keys while the popup is up. It is modal: nothing else on the pane answers until it closes.
-    fn popup_key(&mut self, key: &str) -> bool {
-        let Some(popup) = self.popup.clone() else {
-            return false;
-        };
-        let (card, at) = (popup.card, self.popup_place(&popup).unwrap_or(0));
-        let walk = self.walk((card, at));
-        let step = |by: isize| {
-            let here = walk.iter().position(|w| *w == (card, at)).unwrap_or(0);
-            walk.get((here as isize + by).rem_euclid(walk.len().max(1) as isize) as usize)
-                .copied()
-        };
-        match key {
-            "g" if card == ObsCard::Bridge => self.close_popup(),
-            "escape" | "esc" | "q" => self.close_popup(),
-            "c" => {
-                if let Some(text) = self.popup_copy.clone().filter(|_| self.popup_drawn()) {
-                    self.copy_out = Some(text);
-                    if let Some(popup) = self.popup.as_mut() {
-                        popup.copied = true;
-                        popup.note = None;
-                    }
-                }
-            }
-            "s" => self.send_popup(),
-            // Resume: the same text `s` types, for the popup that has this key.
-            "r" if card == ObsCard::Handed => self.send_popup(),
-            "j" | "down" if matches!(card, ObsCard::Handed | ObsCard::Bridge) => {
-                self.scroll_popup(1)
-            }
-            "k" | "up" if matches!(card, ObsCard::Handed | ObsCard::Bridge) => {
-                self.scroll_popup(-1)
-            }
-            "x" if !matches!(card, ObsCard::Handed | ObsCard::Bridge) => self.dismiss_popup(),
-            "n" | "right" | "tab" | "p" | "left" | "shift+tab"
-                if matches!(card, ObsCard::Handed | ObsCard::Bridge) => {}
-            "j" | "down" | "n" | "right" | "tab" => {
-                if let Some((card, to)) = step(1) {
-                    self.open_observation(card, to);
-                }
-            }
-            "k" | "up" | "p" | "left" | "shift+tab" => {
-                if let Some((card, to)) = step(-1) {
-                    self.open_observation(card, to);
-                }
-            }
-            "b" => self.theme.toggle(),
-            digit
-                if !matches!(card, ObsCard::Handed | ObsCard::Bridge)
-                    && digit.len() == 1
-                    && ('1'..='9').contains(&digit.chars().next().unwrap_or(' ')) =>
-            {
-                let to = digit.parse::<usize>().unwrap_or(1) - 1;
-                self.open_observation(card, to);
-            }
-            _ => (),
-        }
-        true
     }
     /// The cards the last picture folded into its stack row, as `STACKABLE` indexes.
     fn stack_kinds(&self) -> Vec<usize> {

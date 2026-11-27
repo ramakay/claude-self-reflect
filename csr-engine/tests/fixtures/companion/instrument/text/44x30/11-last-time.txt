@@ -23,7 +23,7 @@ Earlier here
 13h ago · Verify companion history case 12
 ✓ 14h ago · Verify companion history case 13
 → 15h ago · Verify companion history case 14
-Bridge · 3 agents · 0 for you
+Bridge · 3 agents · 0 for Claude
 Codex ×2 · idle · 59% left this week
 Claude · idle · 48% left this week
 Bridge is off · w turns it on

@@ -6,9 +6,9 @@
 [48;2;18;20;23m[38;2;242;244;246m~ csr-engine/src/companion/reader.rs · read ⌗8e4e3f27                                               [0m
 [48;2;18;20;23m[38;2;242;244;246m+ csr-engine/src/companion/pane.rs · frame unverified                                               [0m
 [48;2;18;20;23m[38;2;242;244;246m! unverified                                                                                        [0m
-[48;2;18;20;23m[38;2;242;244;246mBridge · 1 agent · 0 for you                                                                        [0m
-[48;2;18;20;23m[38;2;242;244;246mClaude · context 16% · idle · 66% left this week                                                    [0m
-[48;2;18;20;23m[38;2;242;244;246mBridge is off · w turns it on                                                                       [0m
+[48;2;18;20;23m[38;2;242;244;246mClaude left                      Codex left                       Gemini left                       [0m
+[48;2;18;20;23m[38;2;242;244;246m66%                              no reading                       no reading                        [0m
+[48;2;18;20;23m[38;2;242;244;246mNo other agents here · g bridge · Bridge off · w on                                                 [0m
 [48;2;18;20;23m[38;2;242;244;246m                                                                                                    [0m
 [48;2;18;20;23m[38;2;242;244;246m                                                                                                    [0m
 [48;2;18;20;23m[38;2;242;244;246m                                                                                                    [0m

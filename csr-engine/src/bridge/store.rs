@@ -1219,7 +1219,7 @@ impl BridgeStore {
             let mut count = 0usize;
             for id in item_ids {
                 count += tx.execute(
-                    "UPDATE bridge_inbox SET state = 'acked', acked_at = ?3
+                    "UPDATE bridge_inbox SET state = 'acked', acked_at = COALESCE(acked_at, ?3)
                      WHERE recipient = ?1 AND item_id = ?2",
                     params![recipient, id, now],
                 )?;
@@ -1911,7 +1911,7 @@ mod delivery;
 
 #[path = "store_room.rs"]
 mod room;
-pub(crate) use room::{read_room_peers, PaneRoomItems};
+pub(crate) use room::{read_room_peers, PaneAttention, PaneRoomItems};
 
 #[path = "store_turns.rs"]
 mod turns;

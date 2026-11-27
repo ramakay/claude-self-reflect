@@ -9,7 +9,7 @@
 [48;2;18;20;23m[38;2;242;244;246m~ reader.rs · read ⌗8e4e3f27                                                                        [0m
 [48;2;18;20;23m[38;2;242;244;246m- Catch a failing frame without losing the terminal. - Keep the heartbeat independent of the        [0m
 [48;2;18;20;23m[38;2;242;244;246mrenderer. - Retry after a short backoff.                                                            [0m
-[48;2;18;20;23m[38;2;242;244;246mBridge · 3 agents · 0 for you                                                                       [0m
+[48;2;18;20;23m[38;2;242;244;246mBridge · 3 agents · 0 for Claude                                                                    [0m
 [48;2;18;20;23m[38;2;242;244;246mCodex ×2 · idle · 59% left this week                                                                [0m
 [48;2;18;20;23m[38;2;242;244;246mClaude · context 8% · idle · 38% left this week                                                     [0m
 [48;2;18;20;23m[38;2;242;244;246mBridge is off · w turns it on                                                                       [0m

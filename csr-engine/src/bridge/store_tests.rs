@@ -54,9 +54,9 @@ fn pane_context_updates_never_count_as_unread_or_hide_older_tasks() {
         .pane_room_snapshot(&room, Some("viewer"), 5, now + 21.)
         .unwrap();
     assert_eq!(room_rows.unread_count, 4);
-    assert_eq!(card.for_you, 4);
+    assert_eq!(card.attention.waiting.len(), 4);
     assert_eq!(card.folded_updates, 17);
-    assert_eq!(card.waiting.as_ref(), tasks.last());
+    assert_eq!(card.attention.waiting.first(), tasks.last());
     assert_eq!(card.arrival.as_ref(), tasks.last());
     assert_eq!(card.recent, [tasks[2].clone(), tasks[1].clone()]);
     assert_eq!(card.context_percent["working"], (now + 20., 70.));
@@ -73,8 +73,8 @@ fn pane_context_updates_never_count_as_unread_or_hide_older_tasks() {
         .pane_room_snapshot(&room, Some("viewer"), 5, now + 22.)
         .unwrap();
     assert_eq!(room_rows.unread_count, 3);
-    assert_eq!(card.for_you, 3);
-    assert_eq!(card.waiting.as_ref(), Some(&tasks[2]));
+    assert_eq!(card.attention.waiting.len(), 3);
+    assert_eq!(card.attention.waiting.first(), Some(&tasks[2]));
     assert_eq!(card.arrival.as_ref(), tasks.last());
 }
 

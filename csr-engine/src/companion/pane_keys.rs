@@ -6,6 +6,115 @@ use serde_json::{json, Value};
 use super::render::observation::ObsCard;
 use super::render::text::*;
 
+pub(super) fn fit_instrument_keys<'a>(
+    mut keys: Vec<(&'a str, &'a str)>,
+    open: super::render::instrument::Open,
+    cols: usize,
+) -> (Vec<(&'a str, &'a str)>, usize, usize, usize) {
+    // Same left inset as the cards (1 cell); fit labels into cols-2. Keep q close.
+    let home =
+        !open.usage && !open.bridge && !open.changes && !open.threads && open.popup.is_none();
+    let primary: Vec<_> = keys
+        .iter()
+        .filter(|(k, _)| matches!(*k, "v" | "g" | "e" | "q"))
+        .collect();
+    let packed = primary
+        .iter()
+        .map(|(k, label)| k.len() + 1 + label.len())
+        .sum::<usize>()
+        + primary.len().saturating_sub(1);
+    let use_edges =
+        home && ((cols >= packed && cols.saturating_sub(2) < packed) || (7..9).contains(&cols));
+    let inset = usize::from(cols > 2 && !use_edges);
+    let usable = cols.saturating_sub(inset.saturating_mul(2)).max(1);
+    let width = |keys: &[(&str, &str)], gap: usize| {
+        keys.iter()
+            .map(|(key, label)| key.len() + usize::from(!label.is_empty()) + label.len())
+            .sum::<usize>()
+            + keys.len().saturating_sub(1) * gap
+    };
+    if open.popup.is_some() {
+        // The popup's own keys come first: theme goes, then the labels shorten.
+        if width(&keys, 1) > usable {
+            keys.retain(|(k, _)| *k != "b");
+        }
+        // A Lost and found popup keeps "copy draft" whole and gives up the rest first.
+        let lost = open.popup.is_some_and(|p| p.card == ObsCard::Lost);
+        let handed = open
+            .popup
+            .is_some_and(|p| matches!(p.card, ObsCard::Handed | ObsCard::Bridge));
+        let bridge_actions = open.popup.is_some_and(|p| p.card == ObsCard::Bridge)
+            && keys.iter().any(|(key, _)| *key == "s");
+        if bridge_actions {
+            for optional in ["j/k", "c"] {
+                if width(&keys, 1) <= usable {
+                    break;
+                }
+                keys.retain(|(key, _)| *key != optional);
+            }
+        }
+        let order: &[(&str, &str)] = if handed {
+            &[("scroll", ""), ("close", ""), ("resume", "resume")]
+        } else if lost {
+            &[
+                ("enter in Claude Code", "enter in Claude"),
+                ("close", ""),
+                ("next", ""),
+                ("enter in Claude", "enter"),
+                ("copy draft", "copy"),
+            ]
+        } else {
+            &[
+                ("copy draft", "copy"),
+                ("dismiss", "hide"),
+                ("close", ""),
+                ("next", ""),
+            ]
+        };
+        for &(full, short) in order {
+            if width(&keys, 1) <= usable {
+                break;
+            }
+            if let Some((_, label)) = keys.iter_mut().find(|(_, label)| *label == full) {
+                *label = short;
+            }
+        }
+    }
+    // "o details" is the optional key: it goes before the gap tightens or any label shortens.
+    if width(&keys, 2) > usable {
+        keys.retain(|(k, _)| *k != "o");
+    }
+    let mut gap = 2usize;
+    if width(&keys, gap) > usable {
+        gap = 1;
+    }
+    // Keep page names and actions readable. Leave lower-priority shortcuts off a
+    // narrow bar; their keyboard actions still work.
+    let optional: &[&str] = if !home && open.popup.is_some() {
+        &["b"]
+    } else if open.bridge {
+        &["d", "b", "u", "j/k", "z"]
+    } else if keys.iter().any(|(key, _)| *key == "e") {
+        &["d", "i", "l", "t", "b", "z", "n", "v", "g", "e"]
+    } else {
+        &["d", "i", "l", "t", "b", "z", "v", "g"]
+    };
+    for key in optional {
+        if width(&keys, gap) <= usable {
+            break;
+        }
+        keys.retain(|(k, _)| k != key);
+    }
+    if width(&keys, gap) > usable {
+        keys = if open.popup.is_some() {
+            vec![("esc", "close")]
+        } else {
+            vec![("q", if usable >= 7 { "close" } else { "" })]
+        };
+    }
+    (keys, inset, usable, gap)
+}
+
 /// The card and place an `observe:<card>:<index>` act names.
 pub(crate) fn observe_key(key: &str) -> Option<(ObsCard, usize)> {
     let (card, index) = key.strip_prefix("observe:")?.split_once(':')?;

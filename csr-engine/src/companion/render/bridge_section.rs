@@ -25,12 +25,17 @@ fn header(b: &BridgeSnapshot) -> String {
             names.push(node.name.as_str());
         }
     }
-    format!("{} · {} for you", names.join(", "), b.card.for_you)
+    format!(
+        "{} · {} for {}",
+        names.join(", "),
+        b.card.for_you,
+        super::super::bridge_view::provider_display(b.card.viewer())
+    )
 }
 
-fn section(turn: &BridgeTurnView) -> &'static str {
-    if turn.status == BridgeTurnStatus::NeedsYou {
-        "Waiting on you"
+fn section(turn: &BridgeTurnView, b: &BridgeSnapshot) -> &'static str {
+    if turn.status.waiting() {
+        b.card.addressed_heading()
     } else if turn.open {
         "Now"
     } else {
@@ -51,13 +56,41 @@ fn heading(turn: &BridgeTurnView, number: usize) -> String {
     }
 }
 
-fn status(turn: &BridgeTurnView) -> &'static str {
+pub(crate) fn page_text_hits(
+    b: &BridgeSnapshot,
+    cols: usize,
+    scroll: usize,
+    lines: &[String],
+) -> Vec<(usize, usize)> {
+    let mut hits = Vec::new();
+    for (slot, turn) in b
+        .turns
+        .iter()
+        .skip(scroll.min(b.turns.len().saturating_sub(1)))
+        .take(9)
+        .enumerate()
+    {
+        let title = text::wrap(&heading(turn, slot + 1), cols.max(1), 1000);
+        if let Some(start) = lines.windows(title.len()).position(|lines| lines == title) {
+            hits.extend((start..start + title.len()).map(|row| (row, turn.popup_index)));
+        }
+    }
+    hits
+}
+
+fn status(turn: &BridgeTurnView, b: &BridgeSnapshot) -> &'static str {
     match turn.status {
         BridgeTurnStatus::Working => "working",
         BridgeTurnStatus::Done => "done",
         BridgeTurnStatus::NeedsYou => "needs you",
+        BridgeTurnStatus::AgentTurn => match b.card.viewer() {
+            crate::bridge::item::Provider::Claude => "Claude's turn",
+            crate::bridge::item::Provider::Codex => "Codex's turn",
+            crate::bridge::item::Provider::Agy => "agy's turn",
+        },
         BridgeTurnStatus::Read => "read",
         BridgeTurnStatus::NotReadYet => "not read yet",
+        BridgeTurnStatus::NotAnswered => "not answered",
     }
 }
 
@@ -142,7 +175,7 @@ pub(super) fn bridge_page_plan(
         let mut last = None;
         let mut count = 0;
         for turn in &turns[from..] {
-            let group = section(turn);
+            let group = section(turn, b);
             used += block_height(turn) + if last == Some(group) { 0. } else { SECTION };
             if count > 0 && (used > space || count == 9) {
                 break;
@@ -226,7 +259,7 @@ pub(super) fn draw_bridge_page(
     let mut last = None;
     let mut rows = 0;
     for (slot, turn) in b.turns.iter().skip(from).take(count).enumerate() {
-        let group = section(turn);
+        let group = section(turn, b);
         if last != Some(group) {
             canvas.text(f, group, IX, at + 15., sans(13., t.medium), t.quiet, A::L);
             at += SECTION;
@@ -240,7 +273,7 @@ pub(super) fn draw_bridge_page(
             _ => t.quiet,
         };
         canvas.rrect(IX + 4., at + 7., 3., 25., 1.5, col);
-        let tag = status(turn);
+        let tag = status(turn, b);
         let chip = sans(12., t.medium);
         let badge_w = f.width(tag, chip) + 14.;
         canvas.rrect(IX + IW - badge_w, at + 6., badge_w, 20., 5., al(col, 0.14));
@@ -288,9 +321,17 @@ pub(super) fn draw_bridge_page(
     } else {
         footer
     };
+    let hint = if b.turns.get(from).is_some_and(|t| t.status.waiting()) {
+        format!(
+            "s send to {} · x dismiss · {hint}",
+            super::super::bridge_view::provider_display(b.card.viewer())
+        )
+    } else {
+        hint.into()
+    };
     canvas.text(
         f,
-        hint,
+        b.action_notice.as_deref().unwrap_or(&hint),
         IX + IW,
         y + height - 7.,
         sans(11., t.medium),
@@ -309,6 +350,9 @@ pub(super) fn bridge_page_text_rows(
 ) -> Vec<String> {
     let wrap = |s: &str| text::wrap(s, cols.max(1), 1000);
     let mut out = wrap(&format!("Bridge · {}", header(b)));
+    if let Some(notice) = &b.action_notice {
+        out.extend(wrap(notice));
+    }
     for node in bridge_card::node_lines(b, now)
         .into_iter()
         .chain(window_lines(b, now))
@@ -326,7 +370,7 @@ pub(super) fn bridge_page_text_rows(
     let mut last = None;
     let start = scroll.min(b.turns.len() - 1);
     for (i, turn) in b.turns.iter().skip(start).enumerate().take(9) {
-        let group = section(turn);
+        let group = section(turn, b);
         if last != Some(group) {
             out.extend(wrap(group));
             last = Some(group);
@@ -335,7 +379,7 @@ pub(super) fn bridge_page_text_rows(
         out.extend(wrap(&format!(
             "{} · {}",
             clock(turn.started_at),
-            status(turn)
+            status(turn, b)
         )));
         for step in details(turn) {
             out.extend(wrap(&step));

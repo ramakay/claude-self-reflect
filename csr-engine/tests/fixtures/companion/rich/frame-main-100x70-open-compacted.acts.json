@@ -1,29 +1,23 @@
 {
-  "60": {
+  "0": {
     "key": "instrument:figure"
   },
-  "61": {
+  "1": {
     "key": "instrument:figure"
   },
-  "62": {
+  "2": {
     "key": "instrument:figure"
   },
-  "63": {
+  "3": {
     "key": "instrument:figure"
   },
-  "64": {
+  "4": {
     "key": "instrument:figure"
   },
-  "65": {
+  "5": {
     "key": "instrument:figure"
   },
-  "66": {
-    "key": "instrument:figure"
-  },
-  "67": {
-    "key": "instrument:figure"
-  },
-  "68": {
+  "6": {
     "key": "instrument:figure"
   },
   "69": {
@@ -50,5 +44,11 @@
         "q"
       ]
     ]
+  },
+  "7": {
+    "key": "instrument:figure"
+  },
+  "8": {
+    "key": "instrument:figure"
   }
 }

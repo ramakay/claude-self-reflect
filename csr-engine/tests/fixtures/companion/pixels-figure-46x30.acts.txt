@@ -1,9 +1,9 @@
-21	{"key":"instrument:figure"}
-22	{"key":"instrument:figure"}
-23	{"key":"instrument:figure"}
-24	{"key":"instrument:figure"}
-25	{"key":"instrument:figure"}
-26	{"key":"instrument:figure"}
-27	{"key":"instrument:figure"}
-28	{"key":"instrument:figure"}
+0	{"key":"instrument:figure"}
+1	{"key":"instrument:figure"}
+2	{"key":"instrument:figure"}
+3	{"key":"instrument:figure"}
+4	{"key":"instrument:figure"}
+5	{"key":"instrument:figure"}
+6	{"key":"instrument:figure"}
+7	{"key":"instrument:figure"}
 29	{"key":"legend","keys":[[1,7,"v"],[9,17,"i"],[19,26,"b"],[28,35,"q"]]}

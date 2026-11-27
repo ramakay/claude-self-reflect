@@ -4,7 +4,7 @@
 [48;2;18;20;23m[38;2;242;244;246mLast asked before it ended: “Run the importer [0m
 [48;2;18;20;23m[38;2;242;244;246mtests”                                        [0m
 [48;2;18;20;23m[38;2;242;244;246mNo open what-if yet.                          [0m
-[48;2;18;20;23m[38;2;242;244;246mBridge · 3 agents · 0 for you                 [0m
+[48;2;18;20;23m[38;2;242;244;246mBridge · 3 agents · 0 for Claude              [0m
 [48;2;18;20;23m[38;2;242;244;246mCodex ×2 · idle · 59% left this week          [0m
 [48;2;18;20;23m[38;2;242;244;246mClaude · context 2% · idle · 38% left this    [0m
 [48;2;18;20;23m[38;2;242;244;246mweek                                          [0m

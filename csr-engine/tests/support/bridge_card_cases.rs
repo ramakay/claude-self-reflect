@@ -11,6 +11,13 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[path = "bridge_action_cases.rs"]
+mod bridge_action_cases;
+#[path = "bridge_flash_cases.rs"]
+mod bridge_flash_cases;
+#[path = "bridge_legend_cases.rs"]
+mod bridge_legend_cases;
+
 struct Room {
     _home: tempfile::TempDir,
     paths: Paths,
@@ -146,11 +153,22 @@ impl Room {
     }
 
     fn publish(&self, kind: ItemKind, summary: &str, addressed: bool, at: f64) {
+        self.publish_from(&self.peer, kind, summary, addressed, at);
+    }
+
+    fn publish_from(
+        &self,
+        origin: &Origin,
+        kind: ItemKind,
+        summary: &str,
+        addressed: bool,
+        at: f64,
+    ) {
         self.store
             .publish(
                 PublishRequest {
                     room: self.room.clone(),
-                    origin: self.peer.clone(),
+                    origin: origin.clone(),
                     kind,
                     summary: summary.into(),
                     data: if kind == ItemKind::ContextState {
@@ -183,6 +201,9 @@ impl Room {
     }
 }
 
+#[path = "bridge_card_round4.rs"]
+mod round4;
+
 fn words(pane: &Pane) -> String {
     pane.instrument_metrics
         .as_ref()
@@ -198,28 +219,38 @@ fn words(pane: &Pane) -> String {
 fn home_and_usage_show_measured_words_in_both_themes_and_heights() {
     set_cell_override(Some((26, 58)));
     for mode in ["on", "off", "no peers"] {
-        let room = Room::new(mode != "no peers");
-        if mode == "off" {
-            scope::set_enabled(&room.paths.keep, false, "test", &[]).unwrap();
-        } else if mode == "on" {
-            room.earlier_edits();
-            room.publish(ItemKind::Decision, "Use the Studio build", false, NOW - 9.);
-            room.publish(ItemKind::ContextState, "window report", false, NOW - 6.);
-            room.publish(ItemKind::Ask, "Review the Bridge card?", true, NOW - 3.);
-        }
         for rows in [24, 30] {
             for theme in THEMES {
+                let room = Room::new(mode != "no peers");
+                if mode == "off" {
+                    scope::set_enabled(&room.paths.keep, false, "test", &[]).unwrap();
+                } else if mode == "on" {
+                    room.earlier_edits();
+                    room.publish(ItemKind::Decision, "Use the Studio build", false, NOW - 9.);
+                    room.publish(ItemKind::ContextState, "window report", false, NOW - 6.);
+                    room.publish(ItemKind::Ask, "Review the Bridge card?", true, NOW - 3.);
+                }
                 let mut pane = room.pane(rows, theme);
                 let out = pane.frame(35, rows, NOW);
                 let home = words(&pane);
-                for required in [
-                    "Bridge",
-                    "Claude",
-                    "Neon",
-                    "90% left this week",
-                    "39% left · 14m old",
-                    "for you",
-                ] {
+                let required = if mode == "no peers" {
+                    &[
+                        "Claude 90% left",
+                        "Codex 59% left",
+                        "Gemini 39% left · 14m old",
+                        "No other agents here · g bridge",
+                    ][..]
+                } else {
+                    &[
+                        "Bridge",
+                        "Claude",
+                        "Neon",
+                        "90% left this week",
+                        "39% left · 14m old",
+                        "for Claude",
+                    ]
+                };
+                for &required in required {
                     assert!(
                         home.contains(required),
                         "{mode} {rows} {theme:?}: missing {required}: {home}"
@@ -241,24 +272,24 @@ fn home_and_usage_show_measured_words_in_both_themes_and_heights() {
                     for required in [
                         "Codex",
                         "window 84% full",
-                        "1 for you",
+                        "1 for Claude",
                         "Review the Bridge card?",
                         "1 window update folded",
                     ] {
                         assert!(home.contains(required), "{required}: {home}");
                     }
-                    pane.key("1");
-                    pane.frame(35, rows, NOW);
-                    assert!(words(&pane).contains("Review the Bridge card?"));
-                    assert!(pane.instrument_metrics.as_ref().unwrap().popup_keys.len() >= 2);
-                    pane.key("escape");
                 } else if mode == "off" {
                     assert!(
                         home.contains("Bridge is off · w turns it on") && home.contains("Codex"),
                         "{home}"
                     );
                 } else {
-                    assert!(!home.contains("Codex"), "{home}");
+                    assert!(
+                        !home.contains("For Claude")
+                            && !home.contains("Recent")
+                            && !home.contains("Neon"),
+                        "{home}"
+                    );
                 }
                 pane.key("g");
                 let bridge_out = pane.frame(35, rows, NOW);
@@ -275,16 +306,22 @@ fn home_and_usage_show_measured_words_in_both_themes_and_heights() {
                     1
                 );
                 let bridge = words(&pane);
-                for required in ["Bridge", "Claude", "Neon", "90% left this week", "for you"] {
+                for required in [
+                    "Bridge",
+                    "Claude",
+                    "Neon",
+                    "90% left this week",
+                    "for Claude",
+                ] {
                     assert!(bridge.contains(required), "{required}: {bridge}");
                 }
                 if mode == "on" {
                     for required in [
                         "working · 6m",
-                        "needs you",
+                        "Claude's turn",
                         "Build the Bridge card",
                         "Earlier",
-                        "Waiting on you",
+                        "For Claude",
                         "Edited bridge_card.rs · diff · 2 changes",
                         "The fixture is ready.",
                         "window 84% full",
@@ -292,7 +329,8 @@ fn home_and_usage_show_measured_words_in_both_themes_and_heights() {
                         assert!(bridge.contains(required), "{required}: {bridge}");
                     }
                     assert!(
-                        !bridge.contains("window report")
+                        !bridge.contains("needs you")
+                            && !bridge.contains("window report")
                             && !bridge.contains("0a21f000 · window")
                             && !bridge.contains("Now ·"),
                         "{bridge}"
@@ -329,10 +367,14 @@ fn home_and_usage_show_measured_words_in_both_themes_and_heights() {
                     usage.contains("On track.") && usage.contains("Self-Reflect this session"),
                     "{usage}"
                 );
-                assert!(!usage.contains("for you"));
+                assert!(!usage.contains("for Claude"));
                 pane.key("v");
                 pane.frame(35, rows, NOW);
-                assert!(words(&pane).contains("for you"));
+                assert!(words(&pane).contains(if mode == "no peers" {
+                    "No other agents here"
+                } else {
+                    "0 for Claude"
+                }));
             }
         }
     }
@@ -345,6 +387,9 @@ fn arrival_advances_four_band_frames_without_building_data() {
     let room = Room::new(true);
     let mut pane = room.pane(30, Theme::Dark);
     pane.frame(35, 30, NOW);
+    room.publish(ItemKind::ContextState, "window", false, NOW + 1.);
+    pane.frame(35, 30, NOW + 1.);
+    assert!(pane.arrival_frame(NOW + 1.).is_none());
     let metrics = pane.instrument_metrics.as_ref().unwrap();
     let card = metrics
         .cards
@@ -353,52 +398,48 @@ fn arrival_advances_four_band_frames_without_building_data() {
         .unwrap();
     let node_row = (card.top + 66.) / metrics.height * 29.;
     let metrics_height = metrics.height;
-    let baseline = kitty::bands(&pane.placed);
-    room.publish(ItemKind::ContextState, "window", false, NOW + 1.);
-    pane.frame(35, 30, NOW + 1.);
-    assert!(pane.arrival_frame().is_none());
-    let before = kitty::bands(&pane.placed);
+    let before = pane.placed.clone();
     let builds = pane.data_builds;
     room.publish(ItemKind::Ask, "Please review", true, NOW + 2.);
-    pane.frame(35, 30, NOW + 2.);
-    for ms in [0, 99, 100] {
-        assert_eq!(
-            pane.arrival_wait(Duration::from_millis(ms)),
-            Some(Duration::from_millis(100 - ms))
-        );
-    }
-    let mut previous = &before;
-    let mut frames = vec![pane.placed.clone()];
-    for _ in 1..4 {
-        assert!(pane.arrival_frame().is_some());
-        frames.push(pane.placed.clone());
-    }
-    for frame in &frames {
-        assert_eq!(frame.len(), baseline.len());
-        let changed: Vec<_> = frame
-            .iter()
-            .zip(previous)
-            .filter(|(a, b)| a.png != b.png)
-            .map(|(p, _)| p.row)
-            .collect();
+    let mut at = NOW + 2.;
+    pane.frame(35, 30, at);
+    let mut previous = vec![];
+    for frame in 0..4 {
+        if frame > 0 {
+            at += 0.1;
+            assert!(pane.arrival_frame(at).is_some());
+        }
+        assert_eq!(pane.placed, before);
+        let overlays = pane.arrival_overlays();
+        let changed: Vec<_> = overlays.iter().map(|p| (p.row, p.row + p.rows)).collect();
         assert!(
-            !changed.is_empty()
-                && changed
-                    .iter()
-                    .all(|&r| (r as f32 + 0.5 - node_row).abs() < 0.5 + 23. / metrics_height * 29.),
+            !overlays.is_empty()
+                && overlays != previous
+                && changed.iter().all(|&(start, end)| {
+                    let extent = 24. / metrics_height * 29.;
+                    start as f32 >= (node_row - extent).floor()
+                        && end as f32 <= (node_row + extent).ceil()
+                }),
             "{changed:?} vs node row {node_row}"
         );
-        previous = frame;
+        previous = overlays.to_vec();
+        for (elapsed, remaining) in [(0., 100.), (0.099, 1.), (0.1, 0.)] {
+            let wait = pane.arrival_wait(at + elapsed).unwrap().as_secs_f64() * 1000.;
+            assert!((wait - remaining).abs() < 0.001);
+        }
     }
-    assert!(pane.arrival_frame().is_some());
+    at += 0.1;
+    assert!(pane.arrival_frame(at).is_some());
+    assert!(pane.arrival_overlays().is_empty());
+    assert_ne!(pane.placed, before);
     assert_eq!(pane.placed.len(), 1, "the completed picture is now visible");
     assert!(words(&pane).contains("Please review"));
-    assert!(pane.arrival_frame().is_none());
+    assert!(pane.arrival_frame(at).is_none());
     assert_eq!(pane.data_builds, builds + 1);
     pane.pixels = false;
     room.publish(ItemKind::Task, "Text arrival", true, NOW + 3.);
     pane.frame(35, 30, NOW + 3.);
-    assert!(pane.arrival_frame().is_none());
+    assert!(pane.arrival_frame(NOW + 3.).is_none());
     set_cell_override(None);
 }
 
@@ -510,75 +551,81 @@ fn old_meter_uses_the_muted_ink_and_a_missing_meter_draws_no_number() {
     set_cell_override(None);
 }
 
-#[test]
-fn sixty_seconds_of_turn_activity_keep_node_bands_quiet_between_events() {
-    set_cell_override(Some((26, 58)));
+fn turn_activity_traffic(interval: i32, bridge_page: bool) {
     let room = Room::new(true);
     let mut pane = room.pane(30, Theme::Dark);
-    pane.key("g");
+    if bridge_page {
+        pane.key("g");
+    }
     let mut shown: Option<kitty::Drawn> = None;
-    let mut transmit = |rows: Vec<String>, pictures: &[kitty::Placement]| {
-        let bands = kitty::bands(pictures);
-        let ids = kitty::picture_ids(shown.as_ref(), 35, 30, &rows, &bands);
+    let mut cut = kitty::BandCache::default();
+    let mut transmit = |rows: Vec<String>, pane: &Pane| {
+        let base = cut.update(&pane.placed, pane.bridge_bands());
+        let (stream, next) =
+            kitty::repaint_layered(shown.as_ref(), 35, 30, rows, base, pane.arrival_overlays());
         let changed: Vec<_> = shown
             .as_ref()
             .map(|s| {
-                ids.iter()
+                next.ids
+                    .iter()
                     .zip(&s.ids)
-                    .zip(&bands)
+                    .zip(base)
                     .filter(|((new, old), _)| new != old)
                     .map(|(_, p)| p.row)
                     .collect()
             })
             .unwrap_or_default();
-        let bytes = kitty::repaint_pictures(shown.as_ref(), 35, 30, &rows, &bands).len();
-        shown = Some(kitty::Drawn {
-            cols: 35,
-            rows: 30,
-            written: rows,
-            placed: bands,
-            ids,
-        });
-        (bytes, changed)
+        let overlay_uploads = stream.matches(",z=-1,").count();
+        shown = Some(next);
+        (stream.len(), changed, overlay_uploads)
     };
     let initial = pane.frame(35, 30, NOW);
-    let initial_bytes = transmit(initial, &pane.placed).0;
+    let initial_bytes = transmit(initial, &pane).0;
     let m = pane.instrument_metrics.as_ref().unwrap();
-    let top = m.cards.iter().find(|c| c.title == "Bridge").unwrap().top;
+    let title = if bridge_page {
+        "Bridge"
+    } else {
+        "Bridge overview"
+    };
+    let top = m.cards.iter().find(|c| c.title == title).unwrap().top;
     let center = (top + 66.) / m.height * 29.;
     let extent = 23. / m.height * 29.;
     let nodes = |row: usize| (row as f32) < center + extent && row as f32 + 1. > center - extent;
     let (mut bytes, mut flashes, mut quiet) = (initial_bytes, 0, 0);
+    let mut flash_bytes = 0;
     for sec in 1..=60 {
-        let event = sec % 5 == 0;
+        let event = sec % interval == 0;
+        let mut at = NOW + f64::from(sec);
         if event {
             room.publish(
                 ItemKind::Decision,
                 &format!("Finished check {sec}"),
                 false,
-                NOW + f64::from(sec),
+                at,
             );
         }
-        let rows = pane.frame(35, 30, NOW + f64::from(sec));
-        let (sent, changes) = transmit(rows, &pane.placed);
+        let rows = pane.frame(35, 30, at);
+        let (sent, changes, overlays) = transmit(rows, &pane);
         bytes += sent;
         if event {
-            assert!(
-                changes.iter().any(|&r| nodes(r)),
-                "event {sec} did not flash"
-            );
+            flash_bytes += sent;
+            assert!(overlays > 0, "event {sec} did not flash");
+            assert!(changes.is_empty(), "flash resent base rows {changes:?}");
             let builds = pane.data_builds;
             for _ in 1..4 {
-                let rows = pane.arrival_frame().expect("four cached flash frames");
-                let (sent, changes) = transmit(rows, &pane.placed);
+                at += 0.1;
+                let rows = pane.arrival_frame(at).expect("four cached flash frames");
+                let (sent, changes, overlays) = transmit(rows, &pane);
                 assert!(
-                    !changes.is_empty() && changes.iter().all(|&r| nodes(r)),
-                    "flash touched {changes:?}"
+                    overlays > 0 && changes.is_empty(),
+                    "flash resent base rows {changes:?}"
                 );
                 bytes += sent;
+                flash_bytes += sent;
             }
-            let rows = pane.arrival_frame().expect("restore settled picture");
-            bytes += transmit(rows, &pane.placed).0;
+            at += 0.1;
+            let rows = pane.arrival_frame(at).expect("restore settled picture");
+            bytes += transmit(rows, &pane).0;
             assert_eq!(pane.data_builds, builds);
             flashes += 4;
         } else {
@@ -588,11 +635,19 @@ fn sixty_seconds_of_turn_activity_keep_node_bands_quiet_between_events() {
             );
             quiet += 1;
         }
-        assert!(pane.arrival_frame().is_none());
+        assert!(pane.arrival_frame(at).is_none());
     }
-    eprintln!("60s terminal stream: {bytes} bytes ({}/s including initial {initial_bytes}), {flashes} flash frames, {quiet} quiet seconds",bytes/60);
-    assert_eq!((flashes, quiet), (48, 48));
+    eprintln!("{title}, 60s at one event per {interval}s: {bytes} bytes ({}/s including initial {initial_bytes}), {flashes} flash frames ({flash_bytes} bytes), {quiet} quiet seconds", bytes / 60);
+    assert_eq!((flashes, quiet), (4 * (60 / interval), 60 - 60 / interval));
     assert!(bytes < 60 * 100_000);
+}
+
+#[test]
+fn sixty_seconds_of_turn_activity_keep_node_bands_quiet_between_events() {
+    set_cell_override(Some((26, 58)));
+    turn_activity_traffic(5, true);
+    turn_activity_traffic(1, true);
+    turn_activity_traffic(1, false);
     set_cell_override(None);
 }
 

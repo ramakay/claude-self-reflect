@@ -5,7 +5,7 @@ use serde_json::{json, Value};
 
 use crate::bridge::{
     item::ItemKind,
-    store::{InboxState, ItemView, PaneTurn, SessionRecord},
+    store::{InboxState, ItemView, PaneAttention, PaneTurn, SessionRecord},
 };
 
 use super::{format_headline, provider_display, short_age};
@@ -16,12 +16,16 @@ pub enum BridgeTurnStatus {
     #[default]
     Done,
     NeedsYou,
+    AgentTurn,
     Read,
     NotReadYet,
+    NotAnswered,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct BridgeTurnView {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_item: Option<Value>,
     pub id: String,
     pub origin_session: String,
     pub origin_label: String,
@@ -47,6 +51,7 @@ pub struct BridgeContextWindow {
 
 pub(super) fn build(
     turns: &[PaneTurn],
+    attention: &PaneAttention,
     items: &[ItemView],
     viewer: &str,
     peers: &HashMap<&str, &SessionRecord>,
@@ -74,6 +79,7 @@ pub(super) fn build(
         fill_steps(
             &mut view,
             &turn.items,
+            attention,
             viewer,
             peers,
             turn.running_tool.as_deref(),
@@ -117,17 +123,21 @@ pub(super) fn build(
             started_at: item.item.observed_at,
             ..BridgeTurnView::default()
         };
-        fill_steps(&mut turn, &group, viewer, peers, None, now);
+        fill_steps(&mut turn, &group, attention, viewer, peers, None, now);
         out.push(turn);
     }
     out.sort_by(|a, b| {
-        (b.status == BridgeTurnStatus::NeedsYou)
-            .cmp(&(a.status == BridgeTurnStatus::NeedsYou))
+        b.status
+            .waiting()
+            .cmp(&a.status.waiting())
             .then_with(|| b.open.cmp(&a.open))
             .then_with(|| b.started_at.total_cmp(&a.started_at))
     });
     for (index, turn) in out.iter_mut().enumerate() {
         turn.popup_index = row_count + index;
+        if turn.origin_session == viewer {
+            turn.origin_label = "You".to_owned();
+        }
     }
     out
 }
@@ -162,19 +172,38 @@ fn priority(kind: ItemKind) -> bool {
     )
 }
 
-fn needs_you(item: &ItemView, viewer: &str) -> bool {
-    item.item.kind != ItemKind::Answer
-        && priority(item.item.kind)
-        && item.item.to.as_deref() == Some(viewer)
-        && item
-            .deliveries
-            .iter()
-            .any(|d| d.recipient == viewer && d.state != InboxState::Acked)
+impl BridgeTurnStatus {
+    pub(crate) fn waiting(self) -> bool {
+        matches!(self, Self::NeedsYou | Self::AgentTurn)
+    }
+}
+
+fn for_person(v: &ItemView) -> bool {
+    let i = &v.item;
+    let names_person = |text: &str| {
+        text.split(|c: char| !c.is_alphanumeric()).any(|word| {
+            ["owner", "human", "operator"]
+                .iter()
+                .any(|name| word.eq_ignore_ascii_case(name))
+        })
+    };
+    i.kind == ItemKind::Blocker
+        || (i.kind == ItemKind::Ask
+            && (names_person(&i.summary)
+                || i.data.as_object().is_some_and(|fields| {
+                    fields.iter().any(|(key, value)| {
+                        (names_person(key)
+                            && (value.as_bool() == Some(true)
+                                || value.as_str().is_some_and(|s| !s.is_empty())))
+                            || value.as_str().is_some_and(names_person)
+                    })
+                })))
 }
 
 fn fill_steps(
     turn: &mut BridgeTurnView,
     items: &[ItemView],
+    attention: &PaneAttention,
     viewer: &str,
     peers: &HashMap<&str, &SessionRecord>,
     running_tool: Option<&str>,
@@ -184,8 +213,13 @@ fn fill_steps(
         .iter()
         .filter(|v| v.item.kind == ItemKind::Ask && v.item.origin.session == viewer)
         .collect();
-    turn.status = if items.iter().any(|v| needs_you(v, viewer)) {
+    let needs_you = |v: &ItemView| attention.waiting.contains(&v.item.id);
+    turn.status = if items.iter().any(|v| needs_you(v) && for_person(v)) {
         BridgeTurnStatus::NeedsYou
+    } else if items.iter().any(needs_you) {
+        BridgeTurnStatus::AgentTurn
+    } else if items.iter().any(|v| attention.earlier.contains(&v.item.id)) {
+        BridgeTurnStatus::NotAnswered
     } else if !own_asks.is_empty() {
         if own_asks.iter().all(|v| {
             v.deliveries.iter().any(|d| {
@@ -214,7 +248,16 @@ fn fill_steps(
         .count();
     turn.files = counts.len() + unlabelled;
     let mut rows: Vec<_> = items.iter().collect();
-    rows.sort_by_key(|v| (!needs_you(v, viewer), !priority(v.item.kind)));
+    rows.sort_by_key(|v| {
+        (
+            !needs_you(v),
+            !(needs_you(v) && for_person(v)),
+            !priority(v.item.kind),
+        )
+    });
+    turn.prompt_item = rows
+        .iter()
+        .find_map(|v| super::prompt_item(v, viewer, peers));
     let mut seen = HashSet::new();
     let mut all_steps = Vec::new();
     if let Some(tool) = running_tool.filter(|_| turn.open) {
@@ -352,8 +395,12 @@ mod tests {
                 items: vec![],
             },
         ];
-        let rows = build(&ledgers, &[], "you", &HashMap::new(), 7, 8.);
-        assert_eq!(rows[0].status, BridgeTurnStatus::NeedsYou);
+        let attention = PaneAttention {
+            waiting: vec!["item-3".into()],
+            ..Default::default()
+        };
+        let rows = build(&ledgers, &attention, &[], "you", &HashMap::new(), 7, 8.);
+        assert_eq!(rows[0].status, BridgeTurnStatus::AgentTurn);
         assert_eq!(rows[0].files, 1);
         assert_eq!(
             rows[0].steps,
@@ -377,11 +424,48 @@ mod tests {
             "Window updated",
             json!({"pct": 75}),
         );
-        let rows = build(&[], &[old, noise], "you", &HashMap::new(), 3, 5.);
+        let rows = build(
+            &[],
+            &PaneAttention::default(),
+            &[old, noise],
+            "you",
+            &HashMap::new(),
+            3,
+            5.,
+        );
         assert_eq!(rows.len(), 1);
         assert!(!rows[0].known_start);
         assert!(!rows[0].open);
         assert!(rows[0].prompt.is_empty());
         assert_eq!(rows[0].steps, ["Codex decided: Use the verified result"]);
+    }
+
+    #[test]
+    fn only_blockers_and_requests_naming_a_person_need_the_operator() {
+        for (kind, summary, data, expected) in [
+            (ItemKind::Ask, "Check the build", json!({}), false),
+            (ItemKind::Task, "Ready for review", json!({}), false),
+            (ItemKind::Blocker, "Waiting for approval", json!({}), true),
+            (
+                ItemKind::Ask,
+                "Ask the owner to pick a date",
+                json!({}),
+                true,
+            ),
+            (
+                ItemKind::Ask,
+                "Pick a release date",
+                json!({"for":"owner"}),
+                true,
+            ),
+            (
+                ItemKind::Ask,
+                "Check tomorrow",
+                json!({"needs_owner":false}),
+                false,
+            ),
+        ] {
+            assert_eq!(for_person(&item(1, kind, summary, data)), expected);
+        }
     }
 }

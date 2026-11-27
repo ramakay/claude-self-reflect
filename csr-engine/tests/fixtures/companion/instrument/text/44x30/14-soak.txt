@@ -22,7 +22,7 @@ Text parity is ready for review.
 ! render/instrument.rs · draw unverified
 4 of 6 checks passing · 2 waiting · On track
 Combo soak · ends 4:40 PM · 6h 0m left
-Bridge · 3 agents · 0 for you
+Bridge · 3 agents · 0 for Claude
 Codex ×2 · idle · 59% left this week
 Claude · context 19% · idle · 48% left this
 week

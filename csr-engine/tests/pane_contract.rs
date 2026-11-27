@@ -1922,7 +1922,7 @@ fn bridge_page_keeps_edits_asks_replies_and_their_details_in_turns_at_35x30() {
             main_m
                 .text_runs
                 .iter()
-                .any(|r| r.4.contains("agents ·") && r.4.contains("for you")),
+                .any(|r| r.4.contains("agents ·") && r.4.contains("for Claude")),
             "{theme:?}: home Bridge card must show agents and addressed unread: {:?}",
             main_m.text_runs
         );
@@ -1934,6 +1934,10 @@ fn bridge_page_keeps_edits_asks_replies_and_their_details_in_turns_at_35x30() {
             "{theme:?}: main T1 notice must show fresh meter handoff offer: {:?}",
             main_m.text_runs
         );
+        assert!(main_m
+            .text_runs
+            .iter()
+            .any(|r| r.4.contains("Handoff needs you")));
         let foot = main_out.last().unwrap();
         assert!(
             foot.contains("g bridge"),
