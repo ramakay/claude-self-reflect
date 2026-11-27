@@ -438,6 +438,8 @@ impl BridgeStore {
         conn.busy_timeout(busy)?;
         enable_wal(&conn, busy)?;
         conn.execute_batch(SCHEMA_SQL)?;
+        conn.execute_batch(turns::SCHEMA_SQL)?;
+        conn.execute_batch(turn_tools::SCHEMA_SQL)?;
         let has_wt_col: bool = conn
             .prepare("PRAGMA table_info(bridge_items)")?
             .query_map([], |r| r.get::<_, String>(1))?
@@ -672,6 +674,28 @@ impl BridgeStore {
         req: PublishRequest,
         keep_for_wake: Option<&Path>,
     ) -> Result<PublishOutcome> {
+        self.publish_with_turn(req, keep_for_wake, None, false)
+    }
+
+    pub fn publish_in_turn(
+        &self,
+        req: PublishRequest,
+        keep_for_wake: Option<&Path>,
+        turn_key: &str,
+    ) -> Result<PublishOutcome> {
+        self.publish_with_turn(req, keep_for_wake, Some(turn_key), false)
+    }
+
+    fn publish_with_turn(
+        &self,
+        req: PublishRequest,
+        keep_for_wake: Option<&Path>,
+        turn_key: Option<&str>,
+        peer_reply: bool,
+    ) -> Result<PublishOutcome> {
+        if !peer_reply && req.kind == ItemKind::Turn && req.data["channel"] == "peer_reply" {
+            bail!("peer replies must use the hook-observed reply channel");
+        }
         let (summary, sum_hits) = sanitize_summary(&req.summary)?;
         let (data, data_hits) = sanitize_data(&req.data)?;
         let mut total_hits = sum_hits + data_hits;
@@ -760,7 +784,11 @@ impl BridgeStore {
             // Fan out inbox rows atomically to enrolled, active, unmuted peers in the same room.
             // For stream-only kinds (`turn`), if no active subscriber exists, write ZERO rows
             // (no bridge_items row, no bridge_bodies row, no wake).
-            let recipients = select_fanout_recipients(&tx, &item, req.observed_at)?;
+            let recipients = if peer_reply {
+                select_peer_recipients(&tx, &item, req.observed_at)?
+            } else {
+                select_fanout_recipients(&tx, &item, req.observed_at)?
+            };
             if item.kind.is_stream_only() && recipients.is_empty() {
                 tx.commit()?;
                 return Ok((
@@ -804,6 +832,7 @@ impl BridgeStore {
                 ],
             )?;
             item.seq = tx.last_insert_rowid();
+            turns::link_item(&tx, &item, turn_key, peer_reply)?;
 
             if let Some((_, ref body_text)) = clean_body {
                 tx.execute(
@@ -1027,7 +1056,7 @@ impl BridgeStore {
             let mut filtered: Vec<BridgeItem> = all
                 .into_iter()
                 .filter(|item| {
-                    if item.kind.is_stream_only() {
+                    if item.kind.is_stream_only() && !item.is_peer_reply() {
                         let explicit_self = item.origin.session == recipient
                             && kinds.is_some_and(|ks| ks.contains(&item.kind));
                         return explicit_self
@@ -1095,7 +1124,7 @@ impl BridgeStore {
             if item.room != room || item.expires_at <= now {
                 return Ok(None);
             }
-            if item.kind.is_stream_only() && item.origin.session != recipient {
+            if item.kind.is_stream_only() && !item.is_peer_reply() && item.origin.session != recipient {
                 let sub_kinds: Option<String> = conn
                     .query_row(
                         "SELECT kinds FROM bridge_subscriptions
@@ -1160,7 +1189,10 @@ impl BridgeStore {
             let Some(item) = load_item_by_id(conn, item_id)? else {
                 return Ok(None);
             };
-            if item.room != room || item.expires_at <= now {
+            if item.room != room
+                || item.expires_at <= now
+                || (item.kind.is_stream_only() && !item.is_peer_reply())
+            {
                 return Ok(None);
             }
             let Some(meta) = item.body else {
@@ -1197,85 +1229,6 @@ impl BridgeStore {
         })
     }
 
-    /// Read room state (active peers, unread count for `viewer_session`, newest items).
-    pub fn room_snapshot(
-        &self,
-        room: &str,
-        viewer_session: Option<&str>,
-        limit: usize,
-        now: f64,
-    ) -> Result<RoomSnapshot> {
-        let (snap, reaped, persisted) = self.with_conn(|conn| {
-            let (dead, persisted) = reap_dead_sessions_conn(conn, Some(room), now)?;
-            let pidless_cutoff = now - PIDLESS_IDLE_SECS;
-            let mut peer_stmt = conn.prepare(
-                "SELECT session, provider, room, worktree, agent_pid, agent_started_at, last_seen, muted_until, left_at
-                 FROM bridge_sessions
-                 WHERE room = ?1
-                   AND left_at IS NULL
-                   AND (agent_pid IS NOT NULL OR last_seen >= ?2)
-                 ORDER BY last_seen DESC",
-            )?;
-            let mut peers = peer_stmt
-                .query_map(params![room, pidless_cutoff], row_to_session)?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            if !persisted && !dead.is_empty() {
-                peers.retain(|p| !dead.contains(&p.session));
-            }
-
-            let unread_count = if let Some(viewer) = viewer_session {
-                let n: i64 = conn.query_row(
-                    "SELECT COUNT(*)
-                     FROM bridge_inbox b
-                     JOIN bridge_items i ON i.id = b.item_id
-                     WHERE b.recipient = ?1
-                       AND i.room = ?2
-                       AND i.expires_at > ?3
-                       AND i.kind != 'turn'
-                       AND b.state != 'acked'",
-                    params![viewer, room, now],
-                    |r| r.get(0),
-                )?;
-                usize::try_from(n).unwrap_or(0)
-            } else {
-                0
-            };
-
-            let mut item_stmt = conn.prepare(
-                "SELECT seq, id, room, origin_session, origin_provider, kind,
-                        summary, data, to_session, trust, chain, caused_by,
-                        body_kind, body_bytes, observed_at, expires_at,
-                        COALESCE(NULLIF(origin_worktree, ''), (SELECT s.worktree FROM bridge_sessions s WHERE s.session = bridge_items.origin_session), '')
-                 FROM bridge_items
-                 WHERE room = ?1 AND expires_at > ?2 AND kind != 'turn'
-                 ORDER BY seq DESC
-                 LIMIT ?3",
-            )?;
-            let raw_items = item_stmt
-                .query_map(params![room, now, limit as i64], row_to_item)?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-
-            let mut items = Vec::with_capacity(raw_items.len());
-            for item in raw_items {
-                let deliveries = load_deliveries(conn, &item.id, now)?;
-                items.push(ItemView { item, deliveries });
-            }
-            Ok((
-                RoomSnapshot {
-                    peers,
-                    unread_count,
-                    items,
-                },
-                dead,
-                persisted,
-            ))
-        })?;
-        if persisted {
-            self.clear_reaped_markers(&reaped);
-        }
-        Ok(snap)
-    }
-
     /// Cheap fingerprint of `bridge.db` changes for the pane's redraw gate.
     pub fn room_fingerprint(&self, room: &str, now: f64) -> Result<u64> {
         let (fp, reaped, persisted) = self.with_conn(|conn| {
@@ -1284,7 +1237,8 @@ impl BridgeStore {
             let mut h = std::collections::hash_map::DefaultHasher::new();
             let (max_seq, count): (i64, i64) = conn.query_row(
                 "SELECT COALESCE(MAX(seq), 0), COUNT(*) FROM bridge_items
-                 WHERE room = ?1 AND expires_at > ?2 AND kind != 'turn'",
+                 WHERE room = ?1 AND expires_at > ?2
+                   AND (kind != 'turn' OR json_extract(data, '$.channel') = 'peer_reply')",
                 params![room, now],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )?;
@@ -1292,7 +1246,8 @@ impl BridgeStore {
                 "SELECT COUNT(*), SUM(CASE WHEN state='acked' THEN 1 ELSE 0 END)
                  FROM bridge_inbox b
                  JOIN bridge_items i ON i.id = b.item_id
-                 WHERE i.room = ?1 AND i.kind != 'turn'",
+                 WHERE i.room = ?1
+                   AND (i.kind != 'turn' OR json_extract(i.data, '$.channel') = 'peer_reply')",
                 params![room],
                 |r| Ok((r.get(0)?, r.get::<_, Option<i64>>(1)?.unwrap_or(0))),
             )?;
@@ -1308,7 +1263,8 @@ impl BridgeStore {
             if !persisted && !dead.is_empty() {
                 peer_count = (peer_count - dead.len() as i64).max(0);
             }
-            (max_seq, count, inbox_sig, peer_count).hash(&mut h);
+            let turn_sig = turns::room_turn_fingerprint(conn, room)?;
+            (max_seq, count, inbox_sig, peer_count, turn_sig).hash(&mut h);
             Ok((h.finish(), dead, persisted))
         })?;
         if persisted {
@@ -1608,6 +1564,10 @@ fn select_fanout_recipients(conn: &Connection, item: &BridgeItem, now: f64) -> R
         return Ok(out);
     }
 
+    select_peer_recipients(conn, item, now)
+}
+
+fn select_peer_recipients(conn: &Connection, item: &BridgeItem, now: f64) -> Result<Vec<String>> {
     let pidless_cutoff = now - PIDLESS_IDLE_SECS;
     let mut stmt = conn.prepare(
         "SELECT session, muted_until FROM bridge_sessions
@@ -1659,6 +1619,7 @@ fn has_pending_addressed_conn(conn: &Connection, recipient: &str, now: f64) -> R
 }
 
 fn prune_tx(tx: &Connection, now: f64) -> Result<()> {
+    turns::prune(tx, now)?;
     tx.execute(
         "DELETE FROM bridge_turn_guards WHERE updated_at <= ?1",
         params![now - DEFAULT_TTL_SECS],
@@ -1947,6 +1908,17 @@ pub fn explicit_join(
 
 #[path = "store_delivery.rs"]
 mod delivery;
+
+#[path = "store_room.rs"]
+mod room;
+pub(crate) use room::{read_room_peers, PaneRoomItems};
+
+#[path = "store_turns.rs"]
+mod turns;
+pub(crate) use turns::{PaneTurn, TurnActivity};
+
+#[path = "store_turn_tools.rs"]
+mod turn_tools;
 
 #[cfg(test)]
 #[path = "store_tests.rs"]

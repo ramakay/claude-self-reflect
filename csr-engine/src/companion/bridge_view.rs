@@ -1,8 +1,8 @@
 //! Live bridge view-model for the companion pane.
 //!
-//! Reads `<keep>/bridge.json` and `<keep>/bridge.db` off-hot-path (10 ms hook
-//! busy-wait, zero SQLite opens when bridge is off) and projects:
-//! - Active room peers and unread count (for the T1 `agents` bar and `g bridge` hint)
+//! Reads `<keep>/bridge.json` and `<keep>/bridge.db` off the hook path. When
+//! bridge is off the home card can still read liveness from the session table.
+//! - Active room peers, usage and unread count for the home card and `g bridge` hint
 //! - Threaded item rows (`ask` paired with `answer` via `caused_by`) rendered in
 //!   plain English verbs/sentences with delivery captions under each item
 //! - On-demand full body fetch for `ObsCard::Bridge` popups (`read_body_for_pane`)
@@ -23,6 +23,11 @@ use crate::bridge::store::{self, BridgeStore, InboxState, ItemView, SessionRecor
 
 const ROOM_BUDGET: Duration = Duration::from_millis(80);
 const DEFAULT_MUTE_SECS: f64 = 3600.0;
+
+mod card;
+pub use card::{BridgeCardSnapshot, BridgeGauge, BridgeLane, BridgeNode};
+mod turns;
+pub use turns::{BridgeContextWindow, BridgeTurnStatus, BridgeTurnView};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct BridgePeerView {
@@ -56,6 +61,12 @@ pub struct BridgeSnapshot {
     pub unread: usize,
     pub rows: Vec<BridgeRow>,
     pub offer_summary: Option<String>,
+    #[serde(default)]
+    pub card: BridgeCardSnapshot,
+    #[serde(default)]
+    pub turns: Vec<BridgeTurnView>,
+    #[serde(default)]
+    pub context_windows: Vec<BridgeContextWindow>,
 }
 
 pub fn provider_display(provider: Provider) -> &'static str {
@@ -298,7 +309,7 @@ pub fn load_snapshot(keep: &Path, repo: &Path, viewer_sid: &str, now: f64) -> Br
         };
     };
     let viewer = (!viewer_sid.trim().is_empty()).then_some(viewer_sid);
-    let Ok(snap) = store.room_snapshot(&room, viewer, 40, now) else {
+    let Ok((snap, card_items)) = store.pane_room_snapshot(&room, viewer, 40, now) else {
         return BridgeSnapshot {
             enabled: true,
             room: Some(room),
@@ -318,6 +329,27 @@ pub fn load_snapshot(keep: &Path, repo: &Path, viewer_sid: &str, now: f64) -> Br
         })
         .collect();
     let rows = build_threaded_rows(&snap.items, &peer_map, now);
+    let turns = turns::build(
+        &card_items.turns,
+        &snap.items,
+        viewer_sid,
+        &peer_map,
+        rows.len(),
+        now,
+    );
+    let context_windows = snap
+        .peers
+        .iter()
+        .filter_map(|peer| {
+            let &(observed_at, percent) = card_items.context_percent.get(&peer.session)?;
+            Some(BridgeContextWindow {
+                session: peer.session.clone(),
+                percent,
+                observed_at,
+            })
+        })
+        .collect();
+    let card = BridgeCardSnapshot::from_room(viewer_sid, &snap.peers, card_items, &rows, now);
     BridgeSnapshot {
         enabled: true,
         room: Some(room),
@@ -325,6 +357,9 @@ pub fn load_snapshot(keep: &Path, repo: &Path, viewer_sid: &str, now: f64) -> Br
         unread: snap.unread_count,
         rows,
         offer_summary: None,
+        card,
+        turns,
+        context_windows,
     }
 }
 
@@ -400,12 +435,50 @@ pub fn popup_items_stub(rows: &[BridgeRow]) -> Vec<Value> {
         .collect()
 }
 
+/// Keep home row indices stable while appending Bridge page turn popups.
+pub fn popup_items_stub_for(bridge: &BridgeSnapshot) -> Vec<Value> {
+    let mut out = popup_items_stub(&bridge.rows);
+    out.extend(bridge.turns.iter().map(|turn| {
+        json!({
+            "id": turn.id,
+            "room": bridge.room,
+            "origin_label": turn.origin_label,
+            "origin_session": turn.origin_session,
+            "kind": "turn",
+            "headline": turn.prompt,
+            "caption": format!("{} files", turn.files),
+            "turn_detail": turn.detail,
+        })
+    }));
+    out
+}
+
 /// Enrich the open popup's bridge item with its full body pulled on demand from `bridge.db`.
 pub fn hydrate_popup_items(keep: &Path, items: &[Value], open_id: &str, now: f64) -> Vec<Value> {
     let mut out = items.to_vec();
     let Some(item) = out.iter_mut().find(|v| v["id"] == open_id) else {
         return out;
     };
+    if item["turn_detail"].is_array() {
+        let room = item["room"].as_str().unwrap_or("").to_owned();
+        let Ok(store) = BridgeStore::open_for_hook(&store::default_path(keep)) else {
+            return out;
+        };
+        if let Some(details) = item["turn_detail"].as_array_mut() {
+            for detail in details
+                .iter_mut()
+                .filter(|v| v["body_kind"].is_string())
+                .take(16)
+            {
+                if let Some(id) = detail["id"].as_str() {
+                    if let Ok(Some((_, text))) = store.read_body_for_pane(&room, id, now) {
+                        detail["body_text"] = json!(text);
+                    }
+                }
+            }
+        }
+        return out;
+    }
     if item["has_body"] != true || item["body_text"].is_string() {
         return out;
     }
@@ -440,6 +513,40 @@ pub fn popup_view(item: &Value) -> super::handed::View {
             text: headline.to_string(),
         }],
     }];
+    if let Some(details) = item["turn_detail"].as_array() {
+        for detail in details {
+            let head = detail["heading"].as_str().unwrap_or("Update");
+            let line = detail["line"].as_str().unwrap_or("");
+            let body = detail["body_text"].as_str();
+            let text = body.unwrap_or(line);
+            let rows = text
+                .lines()
+                .take(400)
+                .map(|line| Row {
+                    label: None,
+                    text: line.to_owned(),
+                })
+                .collect();
+            sections.push(Section {
+                heading: head.to_owned(),
+                meta: if body.is_some() {
+                    line.to_owned()
+                } else {
+                    String::new()
+                },
+                look: if matches!(
+                    detail["body_kind"].as_str(),
+                    Some("diff" | "file" | "tool_output")
+                ) && body.is_some()
+                {
+                    Look::Code
+                } else {
+                    Look::Plain
+                },
+                rows,
+            });
+        }
+    }
 
     if let Some(body) = item["body_text"].as_str().filter(|s| !s.is_empty()) {
         let (heading, look) = match item["body_kind"].as_str() {

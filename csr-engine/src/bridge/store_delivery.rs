@@ -233,6 +233,7 @@ impl BridgeStore {
 
             let mut filtered: Vec<BridgeItem> = all
                 .into_iter()
+                .filter(|item| !item.is_peer_reply())
                 .filter(|item| subscription_matches(&kinds, item.kind))
                 .filter(|item| !item.chain.iter().any(|h| h == subscriber_session))
                 .take(limit)

@@ -4,8 +4,8 @@
 //!    Reads `$CODEX_HOME/sessions/**/rollout-*.jsonl` incrementally using
 //!    `bridge_offsets` (inode + offset), advancing the offset ONLY after commit,
 //!    recovering cleanly from rotation/truncation and partial trailing lines,
-//!    extracting `apply_patch` (diff body ≤ 64 KiB), `update_plan`, `token_count`
-//!    context-state edges, and (ONLY when a subscriber exists) `turn` items.
+//!    extracting completed edits and replies, `update_plan`, `token_count`
+//!    context-state edges, and subscriber-only full turn transcripts.
 //!    Skips subagents and skips injected `hooks.additional_context` / `[[CSR:BRIDGE]]`
 //!    messages (echo guard).
 //! 2. Codex lifecycle hook handlers (`companion bridge hook codex <event>`):
@@ -36,6 +36,9 @@ use super::MAX_BODY_BYTES;
 use crate::companion::private;
 use crate::extraction::provenance::BRIDGE_SENTINEL;
 use crate::hooks::install_codex;
+
+#[path = "codex_events.rs"]
+mod events;
 
 const ROOM_BUDGET: Duration = Duration::from_millis(150);
 /// Enroll and tail rollouts written within the last 10 minutes only (prevents
@@ -89,6 +92,7 @@ pub fn parse_apply_patch_paths(patch: &str) -> Vec<String> {
 struct RolloutMeta {
     session_id: Option<String>,
     cwd: Option<String>,
+    completed_edits: bool,
     subagent: bool,
 }
 
@@ -129,6 +133,7 @@ fn read_rollout_meta(path: &Path) -> RolloutMeta {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
+            meta.completed_edits = events::has_completed_edits(&p["cli_version"]);
             if p["source"]
                 .as_str()
                 .is_some_and(|s| s.to_ascii_lowercase().contains("subagent"))
@@ -280,6 +285,7 @@ pub fn tail_once(keep: &Path, codex_dir: &Path, now: f64) -> Result<usize> {
         let mut recent_tools: Vec<TurnToolBrief> = Vec::new();
         let mut had_error = false;
         let mut cached_room: Option<(String, String)> = None;
+        let mut turn_hint: Option<String> = None;
 
         while remaining_budget > 0 {
             raw_buf.clear();
@@ -313,9 +319,15 @@ pub fn tail_once(keep: &Path, codex_dir: &Path, now: f64) -> Result<usize> {
 
             let rec_type = val["type"].as_str().unwrap_or("");
             let payload = &val["payload"];
+            if rec_type == "turn_context"
+                || (rec_type == "event_msg" && payload["type"] == "task_started")
+            {
+                turn_hint = payload["turn_id"].as_str().map(str::to_owned).or(turn_hint);
+            }
 
             match rec_type {
                 "session_meta" => {
+                    header.completed_edits = events::has_completed_edits(&payload["cli_version"]);
                     if let Some(id) = payload["id"]
                         .as_str()
                         .or_else(|| payload["session_id"].as_str())
@@ -381,6 +393,7 @@ pub fn tail_once(keep: &Path, codex_dir: &Path, now: f64) -> Result<usize> {
                 continue;
             }
             let has_peer = store.has_other_active_peer(room, sid, now).unwrap_or(false);
+            let live = events::Room::new(&store, keep, room, &origin, now, has_peer);
 
             // Capture user prompt text for subscriber-gated `turn` items.
             if rec_type == "response_item"
@@ -388,15 +401,19 @@ pub fn tail_once(keep: &Path, codex_dir: &Path, now: f64) -> Result<usize> {
                 && payload["role"] == "user"
             {
                 if let Some(text) = extract_message_text(&payload["content"]) {
+                    live.prompt(&text, &val, turn_hint.as_deref())?;
                     last_user_prompt = Some(text);
                     recent_files.clear();
                     recent_tools.clear();
                     had_error = false;
                 }
+            } else if rec_type == "response_item" {
+                live.tool(&val, turn_hint.as_deref())?;
             }
 
             // 1. `apply_patch` (custom_tool_call / function_call) -> file_changed with diff body.
-            let is_patch_call = rec_type == "response_item"
+            let is_patch_call = !header.completed_edits
+                && rec_type == "response_item"
                 && matches!(
                     payload["type"].as_str(),
                     Some("custom_tool_call" | "function_call")
@@ -444,6 +461,10 @@ pub fn tail_once(keep: &Path, codex_dir: &Path, now: f64) -> Result<usize> {
                         detail: touched.join(", "),
                     });
                 }
+            }
+
+            if rec_type == "event_msg" {
+                total_published += live.capture(&val, &mut recent_files, &mut recent_tools)?;
             }
 
             // 2. `update_plan` -> task item.

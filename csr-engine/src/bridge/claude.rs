@@ -71,13 +71,38 @@ pub fn read_turn_key(keep: &Path, session: &str, input: &HookInput, now: f64) ->
     {
         return pid.to_string();
     }
-    if let Ok(saved) = std::fs::read_to_string(turn_key_path(keep, session)) {
-        let trimmed = saved.trim();
-        if !trimmed.is_empty() {
-            return trimmed.to_string();
+    if input.bridge_stop_at.is_none() {
+        if let Some(saved) = saved_turn_key(keep, session) {
+            return saved;
         }
     }
     format!("turn:{}", (now / 300.0).floor() as i64)
+}
+
+/// Save the prompt key alongside a detached Stop, before a newer prompt can
+/// replace it. The Stop's own timestamp also fences transcript fallback.
+pub(crate) fn stop_input_with_turn(
+    keep: &Path,
+    input: &HookInput,
+    blocked: bool,
+) -> Option<HookInput> {
+    if !scope::is_enabled(keep) {
+        return None;
+    }
+    let sid = session_id(input)?;
+    let mut saved = input.clone();
+    saved.bridge_stop_at = Some(store::now_secs());
+    saved.bridge_stop_blocked = blocked;
+    if saved.prompt_id.is_none() {
+        saved.prompt_id = saved_turn_key(keep, sid);
+    }
+    Some(saved)
+}
+
+fn saved_turn_key(keep: &Path, sid: &str) -> Option<String> {
+    let key = std::fs::read_to_string(turn_key_path(keep, sid)).ok()?;
+    let key = key.trim();
+    (!key.is_empty()).then(|| key.to_owned())
 }
 
 fn session_id(input: &HookInput) -> Option<&str> {
@@ -512,6 +537,9 @@ pub fn deliver_on_prompt_at(
             store::ensure_enrolled(&store, &room, &origin, agent, now),
             Ok(true)
         );
+        if enrolled {
+            let _ = store.begin_turn(&room, &origin, &turn_key, input.prompt.as_deref(), now);
+        }
 
         // L005: capture `turn` prompt ONLY when an active subscriber exists.
         if enrolled
@@ -576,14 +604,7 @@ pub fn on_stop_episode_at(keep: &Path, input: &HookInput, cwd: &Path, now: f64) 
     let Some(sid) = session_id(input) else {
         return 0;
     };
-    if !scope::is_enabled(keep) {
-        return 0;
-    }
-    let Some(tp) = input.transcript_path.as_deref() else {
-        return 0;
-    };
-    let transcript_path = Path::new(tp);
-    if !transcript_path.is_file() {
+    if input.bridge_stop_blocked || !scope::is_enabled(keep) {
         return 0;
     }
     let Some((room, worktree)) = scope::resolve_room(cwd, Instant::now() + ROOM_BUDGET) else {
@@ -603,6 +624,9 @@ pub fn on_stop_episode_at(keep: &Path, input: &HookInput, cwd: &Path, now: f64) 
     ) {
         return 0;
     }
+    let stopped_at = input.bridge_stop_at.unwrap_or(now);
+    let turn_key = read_turn_key(keep, sid, input, stopped_at);
+    let transcript = input.transcript_path.as_deref().map(Path::new);
 
     let has_peer = store
         .has_other_active_peer(&room, sid, now)
@@ -611,9 +635,34 @@ pub fn on_stop_episode_at(keep: &Path, input: &HookInput, cwd: &Path, now: f64) 
         .has_subscriber(sid, ItemKind::Turn, now)
         .unwrap_or(false);
     if !has_peer && !has_turn_sub {
+        let _ = store.finish_turn(&room, &origin, &turn_key, None, stopped_at);
         return 0;
     }
 
+    let reply = input
+        .last_assistant_message
+        .as_deref()
+        .filter(|s| !s.trim().is_empty());
+    let from_transcript = if reply.is_none() {
+        transcript.and_then(|path| turn_text::last_reply(path, input.bridge_stop_at))
+    } else {
+        None
+    };
+    let _ = store.finish_turn(
+        &room,
+        &origin,
+        &turn_key,
+        reply.or(from_transcript.as_deref()),
+        stopped_at,
+    );
+    if input.bridge_stop_at.is_some()
+        && saved_turn_key(keep, sid).is_some_and(|current| current != turn_key)
+    {
+        return 0;
+    }
+    let Some(transcript_path) = transcript.filter(|path| path.is_file()) else {
+        return 0;
+    };
     let project = crate::search::cross_project::resolve_project_from_cwd(&cwd.to_string_lossy())
         .unwrap_or_else(|| "unknown".to_string());
     let Ok(episode) = crate::hooks::stop::extract_episode_from_file(
@@ -624,8 +673,12 @@ pub fn on_stop_episode_at(keep: &Path, input: &HookInput, cwd: &Path, now: f64) 
     ) else {
         return 0;
     };
+    if input.bridge_stop_at.is_some()
+        && saved_turn_key(keep, sid).is_some_and(|current| current != turn_key)
+    {
+        return 0;
+    }
 
-    let turn_key = read_turn_key(keep, sid, input, now);
     let mut count = 0usize;
 
     if has_peer {
@@ -781,3 +834,6 @@ pub fn on_stop_episode_at(keep: &Path, input: &HookInput, cwd: &Path, now: f64) 
 
     count
 }
+
+#[path = "claude_turn_text.rs"]
+mod turn_text;

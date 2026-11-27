@@ -20,6 +20,165 @@ fn enroll(store: &BridgeStore, provider: Provider, session: &str, room: &str, no
     explicit_join(store, room, &origin, None, now).unwrap();
 }
 
+#[test]
+fn pane_context_updates_never_count_as_unread_or_hide_older_tasks() {
+    use crate::bridge::store::read_room_peers;
+
+    let (_dir, keep, store) = test_store();
+    let room = room_id("/repo");
+    let now = 1_800_000_000.;
+    enroll(&store, Provider::Claude, "viewer", &room, now);
+    enroll(&store, Provider::Codex, "working", &room, now);
+    enroll(&store, Provider::Agy, "idle", &room, now - 600.);
+    let emit = |kind, i, at| {
+        let mut req = make_req(
+            &room,
+            Provider::Codex,
+            "working",
+            kind,
+            &format!("Bridge item {i}"),
+            &format!("event:{i}"),
+            at,
+        );
+        req.to = Some("viewer".into());
+        if kind == ItemKind::ContextState {
+            req.data = json!({"pct": i + 50, "sev": "amber"});
+        }
+        store.publish(req, None).unwrap().item.id
+    };
+    let tasks: Vec<_> = (0..4).map(|i| emit(ItemKind::Task, i, now)).collect();
+    for i in 4..21 {
+        emit(ItemKind::ContextState, i, now + f64::from(i));
+    }
+    let (room_rows, card) = store
+        .pane_room_snapshot(&room, Some("viewer"), 5, now + 21.)
+        .unwrap();
+    assert_eq!(room_rows.unread_count, 4);
+    assert_eq!(card.for_you, 4);
+    assert_eq!(card.folded_updates, 17);
+    assert_eq!(card.waiting.as_ref(), tasks.last());
+    assert_eq!(card.arrival.as_ref(), tasks.last());
+    assert_eq!(card.recent, [tasks[2].clone(), tasks[1].clone()]);
+    assert_eq!(card.context_percent["working"], (now + 20., 70.));
+    assert!(room_rows.items.iter().any(|view| view.item.id == tasks[3]));
+    assert!(room_rows.peers.iter().all(|p| p.session != "idle"));
+    let off_peers = read_room_peers(&default_path(&keep), &room, now + 1.).unwrap();
+    assert!(off_peers.iter().all(|p| p.session != "idle"));
+    assert_eq!(off_peers.len(), 2);
+
+    store
+        .ack("viewer", std::slice::from_ref(&tasks[3]), now + 22.)
+        .unwrap();
+    let (room_rows, card) = store
+        .pane_room_snapshot(&room, Some("viewer"), 5, now + 22.)
+        .unwrap();
+    assert_eq!(room_rows.unread_count, 3);
+    assert_eq!(card.for_you, 3);
+    assert_eq!(card.waiting.as_ref(), Some(&tasks[2]));
+    assert_eq!(card.arrival.as_ref(), tasks.last());
+}
+
+#[test]
+fn room_turns_sanitize_prompts_track_real_boundaries_and_keep_subscriber_transcripts_private() {
+    let (_dir, _, store) = test_store();
+    let room = room_id("/repo/.git");
+    let now = 1_800_000_000.;
+    enroll(&store, Provider::Codex, "worker", &room, now);
+    enroll(&store, Provider::Claude, "viewer", &room, now);
+    enroll(&store, Provider::Agy, "subscriber", &room, now);
+    store.subscribe("subscriber", "worker", "turn", 0).unwrap();
+    let worker = Origin {
+        provider: Provider::Codex,
+        session: "worker".to_owned(),
+        worktree: "/repo".to_owned(),
+    };
+    store
+        .begin_turn(
+            &room,
+            &worker,
+            "turn-1",
+            Some("Fix the pane <private>hidden\nmore hidden</private>\nLater line"),
+            now,
+        )
+        .unwrap();
+    let mut edit = make_req(
+        &room,
+        Provider::Codex,
+        "worker",
+        ItemKind::FileChanged,
+        "Edited pane.rs",
+        "edit",
+        now + 1.,
+    );
+    edit.data = json!({"path": "pane.rs"});
+    store.publish_in_turn(edit, None, "turn-1").unwrap();
+    let (_, pane) = store
+        .pane_room_snapshot(&room, Some("viewer"), 10, now + 2.)
+        .unwrap();
+    assert_eq!(pane.activity["worker"].working_since, Some(now));
+    assert_eq!(pane.turns[0].started_at, Some(now));
+    assert_eq!(
+        pane.turns[0].prompt.as_deref(),
+        Some("Fix the pane [private redacted]")
+    );
+    assert_eq!(pane.turns[0].items.len(), 1);
+    let previous_event = pane.activity["worker"].event_id.clone();
+
+    let mut transcript = make_req(
+        &room,
+        Provider::Codex,
+        "worker",
+        ItemKind::Turn,
+        "Private stream",
+        "private",
+        now + 2.,
+    );
+    transcript.body = Some((
+        BodyKind::Transcript,
+        "Full private subscriber transcript".to_owned(),
+    ));
+    let mut forged = transcript.clone();
+    forged.data = json!({"channel": "peer_reply"});
+    assert!(store.publish(forged, None).is_err());
+    let stream_id = store.publish(transcript, None).unwrap().item.id;
+    store
+        .finish_turn(
+            &room,
+            &worker,
+            "turn-1",
+            Some("Fixed the pane. Full final reply."),
+            now + 3.,
+        )
+        .unwrap();
+    assert!(!store
+        .record_turn_reply(&room, &worker, "turn-1", "Fixed the pane.", now + 3.)
+        .unwrap());
+    assert_eq!(store.open_turn_key(&room, "worker").unwrap(), None);
+    assert!(store
+        .pull_body("viewer", &room, &stream_id, 0, now + 4.)
+        .unwrap()
+        .is_none());
+    assert!(store
+        .read_body_for_pane(&room, &stream_id, now + 4.)
+        .unwrap()
+        .is_none());
+    let (_, pane) = store
+        .pane_room_snapshot(&room, Some("viewer"), 10, now + 4.)
+        .unwrap();
+    assert_eq!(pane.activity["worker"].working_since, None);
+    assert_ne!(pane.activity["worker"].event_id, previous_event);
+    assert_eq!(pane.turns[0].ended_at, Some(now + 3.));
+    let reply = &pane.turns[0].items[0].item;
+    assert!(reply.is_peer_reply());
+    assert_eq!(reply.summary, "Fixed the pane.");
+    assert!(pane.turns[0].items.iter().all(|v| v.item.id != stream_id));
+    let body = store
+        .pull_body("viewer", &room, &reply.id, 0, now + 4.)
+        .unwrap()
+        .unwrap();
+    assert_eq!(body.text, "Fixed the pane. Full final reply.");
+}
+
 fn make_req(
     room: &str,
     provider: Provider,

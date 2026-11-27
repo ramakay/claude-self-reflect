@@ -247,6 +247,22 @@ fn handle_pre_invocation(
             }
         }
         let turn_key = read_turn_key(keep, sid, &Default::default(), now);
+        if let Some(tool) = input
+            .tool_call
+            .as_ref()
+            .and_then(|call| call.name.as_deref())
+        {
+            if let Some((room, worktree, _)) = resolve_stdin_room(input) {
+                if let Ok(store) = BridgeStore::open_for_hook(&store::default_path(keep)) {
+                    let origin = Origin {
+                        provider: Provider::Agy,
+                        session: sid.into(),
+                        worktree,
+                    };
+                    let _ = store.record_turn_tool(&room, &origin, &turn_key, Some(tool), now);
+                }
+            }
+        }
         let delivered = store::with_addressed_signal(keep, sid, || {
             let store = BridgeStore::open_for_hook(&store::default_path(keep))?;
             let Some((block, item_id)) = store.prepare_mid_turn_push(sid, &turn_key, now)? else {
@@ -286,12 +302,18 @@ fn handle_pre_invocation(
             session: sid.to_string(),
             worktree: worktree.clone(),
         };
-        if matches!(
+        let enrolled = matches!(
             store::ensure_enrolled(&store, &room, &origin, agent, now),
             Ok(true)
-        ) && store
-            .has_subscriber(sid, ItemKind::Turn, now)
-            .unwrap_or(false)
+        );
+        let prompt = input.prompt.as_deref().or(input.user_message.as_deref());
+        if enrolled {
+            let _ = store.begin_turn(&room, &origin, &turn_key, prompt, now);
+        }
+        if enrolled
+            && store
+                .has_subscriber(sid, ItemKind::Turn, now)
+                .unwrap_or(false)
         {
             if let Some(prompt_text) = input
                 .prompt
@@ -352,9 +374,6 @@ fn handle_post_tool_use(
     let Some(tool_name) = tc.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
         return;
     };
-    let Some(args) = tc.args.as_ref() else {
-        return;
-    };
     let Some((room, worktree, cwd_str)) = resolve_stdin_room(input) else {
         return;
     };
@@ -372,6 +391,11 @@ fn handle_post_tool_use(
     ) {
         return;
     }
+    let turn_key = read_turn_key(keep, sid, &Default::default(), now);
+    let _ = store.record_turn_tool(&room, &origin, &turn_key, None, now);
+    let Some(args) = tc.args.as_ref() else {
+        return;
+    };
     if !store
         .has_other_active_peer(&room, sid, now)
         .unwrap_or(false)
@@ -528,6 +552,12 @@ fn handle_stop(keep: &Path, sid: &str, input: &AgyHookInput, agent: Option<(u32,
     }
 
     let turn_key = read_turn_key(keep, sid, &Default::default(), now);
+    let reply = input
+        .response
+        .as_deref()
+        .or(input.assistant_message.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     let reason = input
         .termination_reason
         .as_deref()
@@ -558,18 +588,13 @@ fn handle_stop(keep: &Path, sid: &str, input: &AgyHookInput, agent: Option<(u32,
         };
         let _ = store.publish(req, Some(keep));
     }
+    let _ = store.finish_turn(&room, &origin, &turn_key, reply, now);
 
     // L005: capture `turn` complete item ONLY when an active subscriber exists.
     if store
         .has_subscriber(sid, ItemKind::Turn, now)
         .unwrap_or(false)
     {
-        let reply = input
-            .response
-            .as_deref()
-            .or(input.assistant_message.as_deref())
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
         let prompt = input
             .prompt
             .as_deref()

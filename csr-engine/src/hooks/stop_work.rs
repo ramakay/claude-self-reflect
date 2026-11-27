@@ -287,8 +287,15 @@ pub fn detach_stop(
     let started = Instant::now();
     // Tier 2 urgent Stop bridge delivery: single signal-file stat on miss;
     // never blocks when stop_hook_active is true.
-    crate::bridge::claude::deliver_stop_urgent(db_path, input);
-    let handoff = detach_stop_with(db_path, projects_dir, input, &DetachedSpawner);
+    let bridge_blocked = crate::bridge::claude::deliver_stop_urgent(db_path, input);
+    let keep = crate::bridge::claude::keep_for_db(db_path);
+    let saved = crate::bridge::claude::stop_input_with_turn(&keep, input, bridge_blocked);
+    let handoff = detach_stop_with(
+        db_path,
+        projects_dir,
+        saved.as_ref().unwrap_or(input),
+        &DetachedSpawner,
+    );
     if handoff == Handoff::Detached {
         let project = input
             .cwd

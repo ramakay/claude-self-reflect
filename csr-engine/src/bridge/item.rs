@@ -290,6 +290,12 @@ pub fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
 }
 
 impl BridgeItem {
+    /// Hook-observed final text shared with room peers. Ordinary turn-stream
+    /// rows can contain a full prompt and tool outputs and stay subscriber-only.
+    pub(crate) fn is_peer_reply(&self) -> bool {
+        self.kind == ItemKind::Turn && self.data["channel"] == "peer_reply"
+    }
+
     /// Validate every frozen invariant of `csr.bridge.item.v1`.
     pub fn validate(&self) -> Result<()> {
         if self.schema != SCHEMA {

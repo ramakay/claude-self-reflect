@@ -20,7 +20,7 @@ use csr_engine::bridge::codex::{handle_hook_at, tail_once, CodexHookInput};
 use csr_engine::bridge::item::{ItemKind, Origin, Provider, Trust};
 use csr_engine::bridge::scope;
 use csr_engine::bridge::store::{self, BridgeStore, PublishRequest};
-use csr_engine::bridge::PUSH_MAX_BYTES;
+use csr_engine::bridge::{MAX_BODY_BYTES, PUSH_MAX_BYTES};
 use csr_engine::hooks::{install_codex, HookInput};
 
 fn init_git_repo(dir: &Path) {
@@ -177,6 +177,204 @@ fn claude_edit_reaches_codex_pull_and_codex_patch_reaches_claude_prompt_notice()
     assert!(text.contains("Edited src/shared.rs"), "{text}");
     assert!(text.contains("[[CSR:BRIDGE]]"), "{text}");
     assert!(text.trim_end().len() <= PUSH_MAX_BYTES);
+}
+
+#[test]
+fn structured_codex_edits_and_final_reply_reach_unsubscribed_peers_once() {
+    let tmp = tempfile::tempdir().unwrap();
+    let keep = tmp.path().join("keep");
+    let codex_home = tmp.path().join("codex-home");
+    let rollout_dir = codex_home.join("sessions");
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&rollout_dir).unwrap();
+    fs::create_dir_all(repo.join("src")).unwrap();
+    init_git_repo(&repo);
+    scope::set_enabled(&keep, true, "test", &[Provider::Claude, Provider::Codex]).unwrap();
+    let (room, worktree) =
+        scope::resolve_room(&repo, Instant::now() + Duration::from_secs(5)).unwrap();
+    let now = store::now_secs();
+    let store = BridgeStore::open(&store::default_path(&keep)).unwrap();
+    for session in ["peer", "subscriber"] {
+        store::explicit_join(
+            &store,
+            &room,
+            &Origin {
+                provider: Provider::Claude,
+                session: session.into(),
+                worktree: worktree.clone(),
+            },
+            None,
+            now,
+        )
+        .unwrap();
+    }
+    let secret = format!("ghp_{}", "a".repeat(36));
+    let fixture = include_str!("fixtures/companion/codex-0.170-bridge.jsonl")
+        .replace("<REPO>", &repo.to_string_lossy())
+        .replace("<SYNTHETIC_SECRET>", &secret);
+    let rows: Vec<String> = fixture
+        .lines()
+        .map(|line| {
+            let mut row: Value = serde_json::from_str(line).unwrap();
+            let payload = &mut row["payload"];
+            for (field, value) in [
+                ("started_at", now.floor()),
+                ("completed_at", now.floor()),
+                ("started_at_ms", (now * 1000.).floor()),
+                ("completed_at_ms", (now * 1000.).floor()),
+            ] {
+                if let Some(time) = payload.get_mut(field) {
+                    *time = json!(value);
+                }
+            }
+            if let Some(item) = payload
+                .get_mut("item")
+                .filter(|item| item["id"] == "edit-1")
+            {
+                let path = repo.join("src/shared.rs");
+                let field = &mut item["changes"][path.to_str().unwrap()]["unified_diff"];
+                *field = json!(format!(
+                    "{}+{}",
+                    field.as_str().unwrap(),
+                    "格".repeat(MAX_BODY_BYTES / 2)
+                ));
+            }
+            row.to_string()
+        })
+        .collect();
+
+    let rollout = rollout_dir.join("rollout-modern.jsonl");
+    fs::write(&rollout, rows[..2].join("\n") + "\n").unwrap();
+    assert_eq!(tail_once(&keep, &codex_home, now).unwrap(), 0);
+    assert_eq!(
+        store
+            .open_turn_key(&room, "codex-modern")
+            .unwrap()
+            .as_deref(),
+        Some("modern-turn")
+    );
+    let running = || {
+        let conn = rusqlite::Connection::open(store.path()).unwrap();
+        conn.query_row::<Option<String>, _, _>(
+            "SELECT running_tool FROM bridge_turns WHERE session = 'codex-modern' AND key = 'modern-turn'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap()
+    };
+    let mut file = OpenOptions::new().append(true).open(&rollout).unwrap();
+    writeln!(file, "{}", rows[2..6].join("\n")).unwrap();
+    assert_eq!(tail_once(&keep, &codex_home, now + 1.).unwrap(), 0);
+    assert_eq!(running().as_deref(), Some("apply_patch"));
+    let result = |call_id: &str| json!({"type":"response_item","payload":{"type":"custom_tool_call_output","call_id":call_id,"output":"finished"}});
+    writeln!(file, "{}", result("unrelated-call")).unwrap();
+    assert_eq!(tail_once(&keep, &codex_home, now + 2.).unwrap(), 0);
+    assert_eq!(running().as_deref(), Some("apply_patch"));
+    writeln!(file, "{}", result("call-2")).unwrap();
+    assert_eq!(tail_once(&keep, &codex_home, now + 3.).unwrap(), 0);
+    assert_eq!(running().as_deref(), Some("exec"));
+    store.set_offset(rollout.to_str().unwrap(), 0, 0).unwrap();
+    assert_eq!(tail_once(&keep, &codex_home, now + 4.).unwrap(), 0);
+    assert_eq!(
+        running().as_deref(),
+        Some("exec"),
+        "replay leaves the later call closed"
+    );
+    writeln!(file, "{}", result("call-1")).unwrap();
+    assert_eq!(tail_once(&keep, &codex_home, now + 5.).unwrap(), 0);
+    assert_eq!(running(), None);
+    let open = json!({"type":"response_item","payload":{"type":"function_call","call_id":"call-3","name":"view_image","arguments":"{}"}});
+    writeln!(file, "{open}").unwrap();
+    assert_eq!(tail_once(&keep, &codex_home, now + 6.).unwrap(), 0);
+    assert_eq!(running().as_deref(), Some("view_image"));
+    writeln!(file, "{}", rows[6..].join("\n")).unwrap();
+    assert_eq!(tail_once(&keep, &codex_home, now + 7.).unwrap(), 3);
+    assert_eq!(store.open_turn_key(&room, "codex-modern").unwrap(), None);
+    assert_eq!(running(), None, "turn end clears even unfinished calls");
+
+    let shared = store
+        .pull_list("peer", &room, None, None, 20, now + 2.)
+        .unwrap();
+    assert_eq!(shared.len(), 3, "{shared:#?}");
+    let files: Vec<_> = shared
+        .iter()
+        .filter(|v| v.item.kind == ItemKind::FileChanged)
+        .collect();
+    assert_eq!(files.len(), 2);
+    for (file, path, kind, diff) in [
+        (
+            files[0],
+            "src/shared.rs",
+            "update",
+            "+fn x() { /* update */ }",
+        ),
+        (files[1], "src/new.rs", "add", "+fn added() {}"),
+    ] {
+        assert_eq!(file.item.data["path"], path);
+        assert_eq!(file.item.data["type"], kind);
+        let body = store
+            .pull_body("peer", &room, &file.item.id, 0, now + 2.)
+            .unwrap()
+            .unwrap();
+        assert!(body.text.contains(diff));
+        assert!(body.total_bytes <= MAX_BODY_BYTES);
+    }
+    let reply = shared
+        .iter()
+        .find(|v| v.item.kind == ItemKind::Turn)
+        .expect("room-visible reply");
+    assert_eq!(reply.item.summary, "The synthetic change is ready.");
+    let body = store
+        .pull_body("peer", &room, &reply.item.id, 0, now + 2.)
+        .unwrap()
+        .unwrap();
+    assert!(body
+        .text
+        .contains("A second sentence stays in the full reply."));
+    assert!(!body.text.contains(&secret));
+    assert!(
+        !body.text.contains("Private prompt detail")
+            && !body.text.contains("Synthetic progress note.")
+    );
+    assert_eq!(tail_once(&keep, &codex_home, now + 3.).unwrap(), 0);
+    store.set_offset(rollout.to_str().unwrap(), 0, 0).unwrap();
+    assert_eq!(tail_once(&keep, &codex_home, now + 4.).unwrap(), 0);
+
+    store
+        .subscribe("subscriber", "codex-modern", "turn", 0)
+        .unwrap();
+    store.set_offset(rollout.to_str().unwrap(), 0, 0).unwrap();
+    assert_eq!(
+        tail_once(&keep, &codex_home, now + 5.).unwrap(),
+        1,
+        "subscriber gets its own transcript"
+    );
+    let private_items = store
+        .pull_list(
+            "subscriber",
+            &room,
+            None,
+            Some(&[ItemKind::Turn]),
+            20,
+            now + 6.,
+        )
+        .unwrap();
+    assert_eq!(private_items.len(), 2);
+    let transcript = private_items
+        .iter()
+        .find(|v| v.item.id != reply.item.id)
+        .unwrap();
+    let body = store
+        .pull_body("subscriber", &room, &transcript.item.id, 0, now + 6.)
+        .unwrap()
+        .unwrap();
+    assert!(body
+        .text
+        .contains("Private prompt detail for subscribers only."));
+    assert!(store
+        .pull_body("peer", &room, &transcript.item.id, 0, now + 6.)
+        .unwrap()
+        .is_none());
 }
 
 #[test]
