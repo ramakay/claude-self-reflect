@@ -698,3 +698,112 @@ fn agy_enrolls_mid_turn_on_nonzero_invocation_and_keeps_miss_path_sqlite_free() 
         "steady-state miss must not open SQLite (took {elapsed:?})"
     );
 }
+
+#[test]
+fn agy_session_enrolled_via_bridge_join_receives_addressed_item_on_next_pre_invocation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(home.join(".gemini/config")).unwrap();
+    fs::create_dir_all(home.join(".gemini/antigravity-cli")).unwrap();
+    fs::create_dir_all(&repo).unwrap();
+    init_git_repo(&repo);
+
+    // 1. `bridge on` reminds already-running agy sessions to restart (and names `bridge join`).
+    let on_out = Command::new(bin())
+        .args(["companion", "bridge", "on"])
+        .env("HOME", &home)
+        .env_remove("CSR_NO_BRIDGE")
+        .output()
+        .unwrap();
+    assert!(on_out.status.success());
+    let on_stdout = String::from_utf8_lossy(&on_out.stdout);
+    assert!(
+        on_stdout.contains("must restart"),
+        "expected agy restart notice in `bridge on` output: {on_stdout}"
+    );
+    assert!(
+        on_stdout.contains("bridge join --provider agy"),
+        "expected manual join hint in `bridge on` output: {on_stdout}"
+    );
+
+    // 2. Manual enrollment path via `csr-engine companion bridge join --provider agy`.
+    let join_out = Command::new(bin())
+        .args([
+            "companion",
+            "bridge",
+            "join",
+            "--provider",
+            "agy",
+            "--session",
+            "agy-manual-join",
+            "--cwd",
+            &repo.to_string_lossy(),
+        ])
+        .env("HOME", &home)
+        .env_remove("CSR_NO_BRIDGE")
+        .output()
+        .unwrap();
+    assert!(
+        join_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&join_out.stderr)
+    );
+    let join_val: Value = serde_json::from_slice(&join_out.stdout).unwrap();
+    assert_eq!(join_val["joined"], true);
+    assert_eq!(join_val["provider"], "agy");
+
+    // 3. Peer publishes an addressed item to the manually joined agy session;
+    //    it is delivered at the session's very next PreInvocation.
+    let keep = home.join(".claude-self-reflect/csr-companion");
+    let (room, worktree) =
+        scope::resolve_room(&repo, Instant::now() + Duration::from_secs(5)).unwrap();
+    let now = store::now_secs();
+    let store = BridgeStore::open(&store::default_path(&keep)).unwrap();
+    let lead = Origin {
+        provider: Provider::Claude,
+        session: "claude-lead".into(),
+        worktree,
+    };
+    store::explicit_join(&store, &room, &lead, None, now).unwrap();
+    store
+        .publish(
+            PublishRequest {
+                room,
+                origin: lead,
+                kind: ItemKind::Ask,
+                summary: "Delivered to manually joined agy session".into(),
+                data: json!({}),
+                to: Some("agy-manual-join".into()),
+                body: None,
+                enforce_body_cap: false,
+                trust: Trust::AgentReported,
+                event_key: "manual-join-ask".into(),
+                caused_by: None,
+                observed_at: now + 1.0,
+                ttl_secs: None,
+            },
+            Some(&keep),
+        )
+        .unwrap();
+
+    let mut hook_out = Vec::new();
+    assert!(handle_hook_at(
+        &keep,
+        "pre-invocation",
+        &AgyHookInput {
+            conversation_id: Some("agy-manual-join".into()),
+            cwd: Some(repo.to_string_lossy().into_owned()),
+            invocation_num: Some(1),
+            ..Default::default()
+        },
+        &mut hook_out,
+        now + 2.0,
+    )
+    .unwrap());
+    let text = String::from_utf8(hook_out).unwrap();
+    assert!(
+        text.contains("Delivered to manually joined agy session"),
+        "{text}"
+    );
+}

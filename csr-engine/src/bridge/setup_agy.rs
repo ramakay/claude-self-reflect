@@ -22,6 +22,10 @@ pub const AGY_HOOK_KEY: &str = "csr-bridge";
 /// MCP server name registered in `~/.gemini/config/mcp_config.json`.
 pub const AGY_MCP_NAME: &str = "claude-self-reflect";
 
+/// Operator notice printed after `setup` or `companion bridge on` when agy is
+/// installed: agy snapshots global `hooks.json` at process start.
+pub const AGY_RESTART_NOTICE: &str = "Antigravity (agy) bridge hooks and MCP server registered. Already-running agy sessions must restart to load the new hooks (or run `csr-engine companion bridge join --provider agy --session <id> --cwd <repo>` to enroll manually).";
+
 /// Result of running [`install_into`] or [`install_if_agy_present`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct InstallReport {

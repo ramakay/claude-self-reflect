@@ -170,10 +170,12 @@ fn run_toggle(keep: &std::path::Path, on: bool) -> Result<()> {
             if crate::hooks::install_codex::install_if_codex_present(h, &exe).unwrap_or(false) {
                 println!("  {}", crate::hooks::install_codex::TRUST_NOTICE);
             }
-            if super::setup_agy::install_if_agy_present(h, &exe)
-                .is_ok_and(|rep| rep.hooks_changed || rep.mcp_changed)
+            if super::setup_agy::install_if_agy_present(h, &exe).is_ok()
+                && (vendors.contains(&Provider::Agy)
+                    || h.join(".gemini/config").is_dir()
+                    || h.join(".gemini/antigravity-cli").is_dir())
             {
-                println!("  Antigravity (agy) bridge hooks and MCP server registered.");
+                println!("  {}", super::setup_agy::AGY_RESTART_NOTICE);
             }
         }
     } else {
