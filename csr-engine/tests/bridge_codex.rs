@@ -388,3 +388,87 @@ fn install_codex_merges_idempotently_preserves_foreign_hooks_and_never_writes_ho
         .unwrap()
         .contains("companion bridge hook codex post-tool-use"));
 }
+
+#[test]
+fn stale_codex_rollout_never_enrolls_and_pidless_session_expires_after_idle_window() {
+    use std::time::SystemTime;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let keep = tmp.path().join("keep");
+    let codex_home = tmp.path().join("codex-home");
+    let rollout_dir = codex_home.join("sessions/2026/11/26");
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&rollout_dir).unwrap();
+    fs::create_dir_all(repo.join("src")).unwrap();
+    init_git_repo(&repo);
+    scope::set_enabled(&keep, true, "test", &[Provider::Codex, Provider::Claude]).unwrap();
+
+    let (room, _) = scope::resolve_room(&repo, Instant::now() + Duration::from_secs(5)).unwrap();
+    let now = store::now_secs();
+
+    // 1. Stale rollout written 15 minutes ago (> 10 min window): must NOT enroll.
+    let stale_rollout = rollout_dir.join("rollout-2026-11-26-stale.jsonl");
+    let patch = "*** Begin Patch\n*** Update File: src/old.rs\n@@\n-a\n+b\n*** End Patch\n";
+    let stale_body = format!(
+        "{}\n{}\n",
+        json!({"type": "session_meta", "payload": {"id": "codex-stale", "cwd": repo.to_string_lossy()}}),
+        json!({"type": "response_item", "payload": {"type": "custom_tool_call", "name": "apply_patch", "input": patch}}),
+    );
+    fs::write(&stale_rollout, stale_body).unwrap();
+    let old_time = SystemTime::now() - Duration::from_secs(900);
+    OpenOptions::new()
+        .write(true)
+        .open(&stale_rollout)
+        .unwrap()
+        .set_modified(old_time)
+        .unwrap();
+
+    assert_eq!(tail_once(&keep, &codex_home, now).unwrap(), 0);
+    let store = BridgeStore::open(&store::default_path(&keep)).unwrap();
+    assert!(
+        store.session_by_id("codex-stale").unwrap().is_none(),
+        "rollout older than 10 min must not enroll a phantom peer"
+    );
+
+    // 2. Fresh rollout written now enrolls, then ages out once past last_seen + 10 min.
+    let fresh_rollout = rollout_dir.join("rollout-2026-11-26-fresh.jsonl");
+    let fresh_body = format!(
+        "{}\n{}\n",
+        json!({"type": "session_meta", "payload": {"id": "codex-fresh", "cwd": repo.to_string_lossy()}}),
+        json!({"type": "response_item", "payload": {"type": "custom_tool_call", "name": "apply_patch", "input": patch}}),
+    );
+    fs::write(&fresh_rollout, fresh_body).unwrap();
+    assert_eq!(tail_once(&keep, &codex_home, now).unwrap(), 1);
+
+    let snap_now = store.room_snapshot(&room, None, 10, now).unwrap();
+    assert_eq!(snap_now.peers.len(), 1);
+    assert_eq!(snap_now.peers[0].session, "codex-fresh");
+    assert_eq!(store.summary_stats(now).unwrap().0, 1);
+
+    // Past the 10 min idle window, the pid-less rollout session is no longer active.
+    let later = now + store::PIDLESS_IDLE_SECS + 10.0;
+    let snap_later = store.room_snapshot(&room, None, 10, later).unwrap();
+    assert!(
+        snap_later.peers.is_empty(),
+        "pid-less session must not count as active past last_seen + idle window"
+    );
+    assert_eq!(store.summary_stats(later).unwrap().0, 0);
+
+    // A PID-bound session remains active past the pid-less idle window.
+    let claude_origin = Origin {
+        provider: Provider::Claude,
+        session: "claude-pid".into(),
+        worktree: repo.to_string_lossy().into_owned(),
+    };
+    store::explicit_join(
+        &store,
+        &room,
+        &claude_origin,
+        Some((std::process::id(), 1_700_000_000)),
+        now,
+    )
+    .unwrap();
+    let snap_with_pid = store.room_snapshot(&room, None, 10, later).unwrap();
+    assert_eq!(snap_with_pid.peers.len(), 1);
+    assert_eq!(snap_with_pid.peers[0].session, "claude-pid");
+}

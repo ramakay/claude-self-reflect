@@ -38,6 +38,10 @@ pub const HOOK_BUSY: Duration = Duration::from_millis(10);
 /// Window for matching `file_changed` push collisions (30 minutes, Fable G4).
 const FILE_COLLISION_WINDOW_SECS: f64 = 1_800.0;
 
+/// Idle window after which a PID-less session (e.g. rollout-only Codex peer) is
+/// no longer counted as an active peer.
+pub const PIDLESS_IDLE_SECS: f64 = 600.0;
+
 /// Current Unix timestamp in seconds.
 pub fn now_secs() -> f64 {
     SystemTime::now()
@@ -1110,14 +1114,17 @@ impl BridgeStore {
         now: f64,
     ) -> Result<RoomSnapshot> {
         self.with_conn(|conn| {
+            let pidless_cutoff = now - PIDLESS_IDLE_SECS;
             let mut peer_stmt = conn.prepare(
                 "SELECT session, provider, room, worktree, agent_pid, agent_started_at, last_seen, muted_until, left_at
                  FROM bridge_sessions
-                 WHERE room = ?1 AND left_at IS NULL
+                 WHERE room = ?1
+                   AND left_at IS NULL
+                   AND (agent_pid IS NOT NULL OR last_seen >= ?2)
                  ORDER BY last_seen DESC",
             )?;
             let peers = peer_stmt
-                .query_map(params![room], row_to_session)?
+                .query_map(params![room, pidless_cutoff], row_to_session)?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
 
             let unread_count = if let Some(viewer) = viewer_session {
@@ -1183,9 +1190,13 @@ impl BridgeStore {
                 params![room],
                 |r| Ok((r.get(0)?, r.get::<_, Option<i64>>(1)?.unwrap_or(0))),
             )?;
+            let pidless_cutoff = now - PIDLESS_IDLE_SECS;
             let peer_count: i64 = conn.query_row(
-                "SELECT COUNT(*) FROM bridge_sessions WHERE room = ?1 AND left_at IS NULL",
-                params![room],
+                "SELECT COUNT(*) FROM bridge_sessions
+                 WHERE room = ?1
+                   AND left_at IS NULL
+                   AND (agent_pid IS NOT NULL OR last_seen >= ?2)",
+                params![room, pidless_cutoff],
                 |r| r.get(0),
             )?;
             (max_seq, count, inbox_sig, peer_count).hash(&mut h);
@@ -1239,9 +1250,12 @@ impl BridgeStore {
     /// List all active rooms and session counts (for CLI status).
     pub fn summary_stats(&self, now: f64) -> Result<(usize, usize, usize)> {
         self.with_conn(|conn| {
+            let pidless_cutoff = now - PIDLESS_IDLE_SECS;
             let sessions: i64 = conn.query_row(
-                "SELECT COUNT(*) FROM bridge_sessions WHERE left_at IS NULL",
-                [],
+                "SELECT COUNT(*) FROM bridge_sessions
+                 WHERE left_at IS NULL
+                   AND (agent_pid IS NOT NULL OR last_seen >= ?1)",
+                params![pidless_cutoff],
                 |r| r.get(0),
             )?;
             let items: i64 = conn.query_row(
@@ -1351,12 +1365,15 @@ fn select_fanout_recipients(conn: &Connection, item: &BridgeItem, now: f64) -> R
         return Ok(out);
     }
 
+    let pidless_cutoff = now - PIDLESS_IDLE_SECS;
     let mut stmt = conn.prepare(
         "SELECT session, muted_until FROM bridge_sessions
-         WHERE room = ?1 AND left_at IS NULL",
+         WHERE room = ?1
+           AND left_at IS NULL
+           AND (agent_pid IS NOT NULL OR last_seen >= ?2)",
     )?;
     let rows = stmt
-        .query_map(params![item.room], |r| {
+        .query_map(params![item.room, pidless_cutoff], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, Option<f64>>(1)?))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;

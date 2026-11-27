@@ -38,7 +38,9 @@ use crate::extraction::provenance::BRIDGE_SENTINEL;
 use crate::hooks::install_codex;
 
 const ROOM_BUDGET: Duration = Duration::from_millis(150);
-const TAIL_MAX_AGE_SECS: f64 = 86_400.0;
+/// Enroll and tail rollouts written within the last 10 minutes only (prevents
+/// phantom peers from stale historical rollouts).
+const TAIL_MAX_AGE_SECS: f64 = 600.0;
 const TAIL_READ_BUDGET_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_ROLLOUT_LINE_BYTES: usize = 2 * 1024 * 1024;
 
@@ -226,6 +228,7 @@ pub fn tail_once(keep: &Path, codex_dir: &Path, now: f64) -> Result<usize> {
         let path_key = path.to_string_lossy().into_owned();
         let inode = file_meta.ino();
         let file_len = file_meta.len();
+        let file_mtime = file_meta.mtime() as f64 + file_meta.mtime_nsec() as f64 / 1e9;
         let saved = store.get_offset(&path_key)?;
         let start_offset = match saved {
             Some((old_ino, old_off)) if old_ino == inode && file_len >= old_off => old_off,
@@ -356,7 +359,7 @@ pub fn tail_once(keep: &Path, codex_dir: &Path, now: f64) -> Result<usize> {
                 worktree: worktree.clone(),
             };
             if !matches!(
-                store::ensure_enrolled(&store, room, &origin, None, now),
+                store::ensure_enrolled(&store, room, &origin, None, file_mtime.min(now)),
                 Ok(true)
             ) {
                 continue;
