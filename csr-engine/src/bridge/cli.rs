@@ -202,7 +202,7 @@ fn run_join(
     };
     let agent = match pid {
         Some(p) => scope::proc_info(p).map(|info| (info.pid, info.started_at_us)),
-        None => scope::agent_process_for_hook(provider),
+        None => scope::agent_process_for_join(provider),
     };
     let store = BridgeStore::open(&store::default_path(keep))?;
     let origin = Origin {

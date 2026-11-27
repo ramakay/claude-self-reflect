@@ -197,10 +197,30 @@ pub fn proc_info(pid: u32) -> Option<ProcInfo> {
         String::from_utf8_lossy(&bytes).into_owned()
     };
     let name = read_c(&info.pbi_name);
-    let comm = if name.is_empty() {
-        read_c(&info.pbi_comm)
+    let bsd_comm = read_c(&info.pbi_comm);
+    let mut path_buf = [0u8; 4096];
+    let path_len = unsafe {
+        libc::proc_pidpath(
+            pid as libc::c_int,
+            path_buf.as_mut_ptr().cast(),
+            path_buf.len() as u32,
+        )
+    };
+    let pid_path = if path_len > 0 {
+        String::from_utf8_lossy(&path_buf[..path_len as usize]).into_owned()
     } else {
+        String::new()
+    };
+    let comm = if provider_of_comm(&bsd_comm).is_some() {
+        bsd_comm
+    } else if provider_of_comm(&name).is_some() {
         name
+    } else if provider_of_comm(&pid_path).is_some() {
+        pid_path
+    } else if !name.is_empty() {
+        name
+    } else {
+        bsd_comm
     };
     Some(ProcInfo {
         pid,
@@ -267,37 +287,80 @@ pub fn current_ppid() -> u32 {
     }
 }
 
-/// Infer agent provider from a process's command basename.
+/// Infer agent provider from a process's command name or executable path.
 pub fn provider_of_comm(comm: &str) -> Option<Provider> {
-    let base = Path::new(comm)
+    let trimmed = comm.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let base = Path::new(trimmed)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(trimmed)
+        .to_ascii_lowercase();
+    if base == "claude" || base.starts_with("claude-") {
+        return Some(Provider::Claude);
+    }
+    if base == "codex" || (base.starts_with("codex-") && !base.contains("host")) {
+        return Some(Provider::Codex);
+    }
+    if base == "agy" || base.starts_with("agy-") {
+        return Some(Provider::Agy);
+    }
+    // macOS symlink targets for versioned Claude Code binaries
+    // (e.g. ~/.local/share/claude/versions/2.1.332).
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("/claude/versions/") || lower.contains("/claude-code/") {
+        return Some(Provider::Claude);
+    }
+    None
+}
+
+fn is_shell_wrapper(comm: &str) -> bool {
+    let base = Path::new(comm.trim())
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or(comm)
+        .trim_start_matches('-')
         .to_ascii_lowercase();
-    if base == "claude" || base.starts_with("claude-") {
-        Some(Provider::Claude)
-    } else if base == "codex" || base.starts_with("codex-") {
-        Some(Provider::Codex)
-    } else if base == "agy" || base.starts_with("agy-") {
-        Some(Provider::Agy)
-    } else {
-        None
-    }
+    matches!(
+        base.as_str(),
+        "sh" | "zsh" | "bash" | "dash" | "fish" | "ksh" | "csh" | "tcsh" | "env"
+    )
 }
 
-/// Find the nearest ancestor process matching `provider`, or fall back to the
-/// direct parent when running under a test harness.
+/// Find the nearest ancestor process matching `provider` by name/path for hooks.
+/// Never binds a short-lived parent shell wrapper.
 pub fn agent_process_for_hook(provider: Provider) -> Option<(u32, i64)> {
     let chain = ancestor_chain(current_ppid());
     agent_process_from_chain(&chain, provider)
 }
 
-pub fn agent_process_from_chain(chain: &[ProcInfo], provider: Provider) -> Option<(u32, i64)> {
+/// Find the nearest ancestor process matching `provider` strictly by name/path
+/// for explicit `bridge join`. Never falls back to an unrelated parent process
+/// or shell wrapper.
+pub fn agent_process_for_join(provider: Provider) -> Option<(u32, i64)> {
+    let chain = ancestor_chain(current_ppid());
+    agent_process_from_chain_strict(&chain, provider)
+}
+
+pub fn agent_process_from_chain_strict(
+    chain: &[ProcInfo],
+    provider: Provider,
+) -> Option<(u32, i64)> {
     chain
         .iter()
         .find(|p| provider_of_comm(&p.comm) == Some(provider))
-        .or_else(|| chain.first())
         .map(|p| (p.pid, p.started_at_us))
+}
+
+pub fn agent_process_from_chain(chain: &[ProcInfo], provider: Provider) -> Option<(u32, i64)> {
+    agent_process_from_chain_strict(chain, provider).or_else(|| {
+        chain
+            .iter()
+            .find(|p| !is_shell_wrapper(&p.comm))
+            .map(|p| (p.pid, p.started_at_us))
+    })
 }
 
 /// A verified bound caller identity for an MCP server process.
@@ -742,5 +805,89 @@ mod tests {
         assert_eq!(info.pid, me);
         assert!(info.started_at_us > 0);
         assert!(!info.comm.is_empty());
+    }
+
+    #[test]
+    fn bridge_join_walks_past_shell_to_provider_and_never_binds_zsh() {
+        let chain_versioned_claude = vec![
+            ProcInfo {
+                pid: 78863,
+                ppid: 99055,
+                started_at_us: 100,
+                comm: "zsh".into(),
+            },
+            ProcInfo {
+                pid: 99055,
+                ppid: 71788,
+                started_at_us: 50,
+                comm: "/Users/owner/.local/share/claude/versions/2.1.332".into(),
+            },
+        ];
+        assert_eq!(
+            agent_process_from_chain_strict(&chain_versioned_claude, Provider::Claude),
+            Some((99055, 50))
+        );
+        assert_eq!(
+            agent_process_from_chain(&chain_versioned_claude, Provider::Claude),
+            Some((99055, 50))
+        );
+
+        let chain_shell_only = vec![
+            ProcInfo {
+                pid: 78863,
+                ppid: 100,
+                started_at_us: 100,
+                comm: "zsh".into(),
+            },
+            ProcInfo {
+                pid: 100,
+                ppid: 1,
+                started_at_us: 10,
+                comm: "login".into(),
+            },
+        ];
+        assert_eq!(
+            agent_process_from_chain_strict(&chain_shell_only, Provider::Claude),
+            None,
+            "bridge join must never bind a parent shell or non-provider ancestor"
+        );
+
+        let chain_agy = vec![
+            ProcInfo {
+                pid: 51231,
+                ppid: 73866,
+                started_at_us: 200,
+                comm: "zsh".into(),
+            },
+            ProcInfo {
+                pid: 73866,
+                ppid: 1,
+                started_at_us: 10,
+                comm: "agy".into(),
+            },
+        ];
+        assert_eq!(
+            agent_process_from_chain_strict(&chain_agy, Provider::Agy),
+            Some((73866, 10))
+        );
+
+        let chain_codex = vec![
+            ProcInfo {
+                pid: 12000,
+                ppid: 8262,
+                started_at_us: 300,
+                comm: "bash".into(),
+            },
+            ProcInfo {
+                pid: 8262,
+                ppid: 7887,
+                started_at_us: 20,
+                comm: "codex".into(),
+            },
+        ];
+        assert_eq!(
+            agent_process_from_chain_strict(&chain_codex, Provider::Codex),
+            Some((8262, 20))
+        );
     }
 }
