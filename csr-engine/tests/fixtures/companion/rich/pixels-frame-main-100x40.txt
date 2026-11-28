@@ -1,5 +1,6 @@
 [48;2;18;20;23m[38;2;242;244;246m☾ What if a frame failed while the agent was busy?                                                  [0m
 [48;2;18;20;23m[38;2;242;244;246m1 helpful · 2 thought of it · 3 not relevant · 4 ask the agent                                      [0m
+[48;2;18;20;23m[38;2;242;244;246mpowered by Claude                                                                                   [0m
 [48;2;18;20;23m[38;2;242;244;246m                                                                                                    [0m
 [48;2;18;20;23m[38;2;242;244;246m[1mLost and found[22m                                                                                      [0m
 [48;2;18;20;23m[38;2;242;244;246mInstall the queue dashboard after the retry limit is set.                                           [0m
@@ -12,7 +13,6 @@
 [48;2;18;20;23m[38;2;242;244;246mClaude · context 8% · idle · 38% left this week                                                     [0m
 [48;2;18;20;23m[38;2;242;244;246mBridge is off · w turns it on                                                                       [0m
 [48;2;18;20;23m[38;2;242;244;246m3 in flight · 1 stalled                                                                             [0m
-[48;2;18;20;23m[38;2;242;244;246m                                                                                                    [0m
 [48;2;18;20;23m[38;2;242;244;246m                                                                                                    [0m
 [48;2;18;20;23m[38;2;242;244;246m                                                                                                    [0m
 [48;2;18;20;23m[38;2;242;244;246m                                                                                                    [0m

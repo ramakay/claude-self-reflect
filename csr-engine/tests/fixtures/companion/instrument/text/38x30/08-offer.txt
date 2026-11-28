@@ -1,5 +1,6 @@
 ☾ Turn dreams on.
 dreamer 9k of 40k
+powered by Claude
 
 Lost and found
 Cut off before Claude finished
@@ -24,7 +25,6 @@ Codex ×2 · idle · 59% left this week
 Claude · context 19% · idle · 48% left
 this week
 Bridge is off · w turns it on
-
 
 
  v usage g bridge (0) b theme q close

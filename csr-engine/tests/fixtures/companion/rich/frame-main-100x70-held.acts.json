@@ -2,7 +2,10 @@
   "0": {
     "key": "instrument:dreams"
   },
-  "13": {
+  "10": {
+    "key": "instrument:changes"
+  },
+  "14": {
     "key": "instrument:agents"
   },
   "2": {
@@ -32,7 +35,7 @@
       ]
     ]
   },
-  "5": {
+  "6": {
     "key": "observe:3:0"
   },
   "69": {
@@ -75,10 +78,7 @@
       ]
     ]
   },
-  "7": {
+  "8": {
     "key": "instrument:threads"
-  },
-  "9": {
-    "key": "instrument:changes"
   }
 }

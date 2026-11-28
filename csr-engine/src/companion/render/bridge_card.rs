@@ -355,15 +355,17 @@ pub(super) fn draw_nodes(
         canvas.text(f, symbol, x, cy + 5., sans(14., t.bold), t.ground, A::M);
         let name = name(b, i);
         let st = sans(14., t.bold);
-        canvas.text(
-            f,
-            &f.fit(&name, st, width - 3.),
-            x,
-            cy + 36.,
-            st,
-            t.ink,
-            A::M,
+        let name = f.fit(&name, st, width - 25.);
+        let left = x - (f.width(&name, st) - 22.) / 2.;
+        super::vendor_marks::before(
+            canvas,
+            n.lane.into(),
+            left,
+            cy + 36. - f.cap(st) / 2.,
+            18.,
+            t,
         );
+        canvas.text(f, &name, left, cy + 36., st, t.ink, A::L);
         let st = sans(12., t.regular);
         let activity = activity(n, now);
         let mut baseline = cy + 52.;
@@ -437,12 +439,23 @@ pub(super) fn draw(
                     format!("{left:.0}% left{}", reading_age(0., g.age_seconds))
                 },
             );
+            let lane = [BridgeLane::Claude, BridgeLane::Codex, BridgeLane::Neon][i];
+            let st = sans(13., t.medium);
+            let left = x + 20.;
+            super::vendor_marks::before(
+                canvas,
+                lane.into(),
+                left,
+                y + 35. - f.cap(st) / 2.,
+                16.,
+                t,
+            );
             canvas.text(
                 f,
                 &format!("{name} {value}"),
-                x,
+                left,
                 y + 35.,
-                sans(13., t.medium),
+                st,
                 text_ink,
                 A::L,
             );

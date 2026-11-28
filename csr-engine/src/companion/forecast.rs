@@ -17,6 +17,28 @@ use std::{
 /// The history file under the pane's keep.
 pub const FILE: &str = "usage-history.jsonl";
 
+/// Use this session's windows when available, otherwise the account reading.
+pub(super) fn pane_outlook(
+    keep: &Path,
+    kept: &Value,
+    limits: &Value,
+    now: f64,
+    persist: bool,
+) -> Value {
+    let session = &kept["fields"]["rate_limits"];
+    if persist {
+        if let Some(at) = kept["at"].as_f64() {
+            record(keep, at, session);
+        }
+    }
+    let rates = if session.as_object().is_some_and(|v| !v.is_empty()) {
+        session
+    } else {
+        limits
+    };
+    outlook(keep, rates, (now / 60.).floor() * 60.)
+}
+
 /// The least readings of the current window a forecast stands on.
 pub const MIN_SAMPLES: usize = 6;
 /// The least share of the window those readings must span.

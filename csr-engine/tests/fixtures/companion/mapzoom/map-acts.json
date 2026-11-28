@@ -18,19 +18,19 @@
   "folded-100x40": {
     "0": "instrument:dreams",
     "1": "dream:newest",
-    "3": "instrument:threads",
-    "5": "instrument:changes",
+    "4": "instrument:threads",
     "6": "instrument:changes",
-    "7": "instrument:changes"
+    "7": "instrument:changes",
+    "8": "instrument:changes"
   },
   "folded-46x30": {
     "0": "instrument:dreams",
     "1": "instrument:dreams",
-    "11": "instrument:changes",
+    "10": "instrument:changes",
+    "12": "instrument:changes",
     "2": "dream:newest",
-    "5": "instrument:threads",
-    "7": "instrument:changes",
-    "9": "instrument:changes"
+    "6": "instrument:threads",
+    "8": "instrument:changes"
   },
   "inherited-100x40": {
     "28": "instrument:dreams",
@@ -51,19 +51,19 @@
   "landed-100x40": {
     "0": "instrument:dreams",
     "1": "dream:newest",
-    "3": "instrument:threads",
-    "5": "instrument:changes",
+    "4": "instrument:threads",
     "6": "instrument:changes",
-    "7": "instrument:changes"
+    "7": "instrument:changes",
+    "8": "instrument:changes"
   },
   "landed-46x30": {
     "0": "instrument:dreams",
     "1": "instrument:dreams",
-    "11": "instrument:changes",
+    "10": "instrument:changes",
+    "12": "instrument:changes",
     "2": "dream:newest",
-    "5": "instrument:threads",
-    "7": "instrument:changes",
-    "9": "instrument:changes"
+    "6": "instrument:threads",
+    "8": "instrument:changes"
   },
   "note-100x40": {
     "0": "view:info",
@@ -194,18 +194,18 @@
   "shut-100x40": {
     "0": "instrument:dreams",
     "1": "dream:newest",
-    "3": "instrument:threads",
-    "5": "instrument:changes",
+    "4": "instrument:threads",
     "6": "instrument:changes",
-    "7": "instrument:changes"
+    "7": "instrument:changes",
+    "8": "instrument:changes"
   },
   "shut-46x30": {
     "0": "instrument:dreams",
     "1": "instrument:dreams",
-    "11": "instrument:changes",
+    "10": "instrument:changes",
+    "12": "instrument:changes",
     "2": "dream:newest",
-    "5": "instrument:threads",
-    "7": "instrument:changes",
-    "9": "instrument:changes"
+    "6": "instrument:threads",
+    "8": "instrument:changes"
   }
 }

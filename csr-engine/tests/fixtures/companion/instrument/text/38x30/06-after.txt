@@ -6,6 +6,7 @@ the star of the pane, as you wanted on
 +2 more · dreamer 14k of 40k · carried
 1 helpful · 2 thought of it
 3 not relevant · 4 ask the agent
+powered by Claude
 What confused the agent
 Misread which pane should change. ·
 turn 4
@@ -21,7 +22,6 @@ Compacted. 2 by CSR. Saved ~118k so
 far.
 Story · refreshed 1m ago
 Text parity is ready for review.
-~ reader.rs · read ⌗8e4e3f27
 Bridge · 3 agents · 0 for Claude
 Codex ×2 · idle · 59% left this week
 Claude · context 6% · idle · 48% left

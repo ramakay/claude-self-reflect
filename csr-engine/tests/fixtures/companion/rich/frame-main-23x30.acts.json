@@ -11,13 +11,16 @@
   "11": {
     "key": "observe:3:0"
   },
-  "16": {
+  "12": {
+    "key": "observe:3:0"
+  },
+  "17": {
     "key": "instrument:changes"
   },
   "2": {
     "key": "instrument:dreams"
   },
-  "27": {
+  "28": {
     "key": "instrument:agents"
   },
   "29": {
@@ -61,8 +64,5 @@
         "ask_claude"
       ]
     ]
-  },
-  "9": {
-    "key": "observe:3:0"
   }
 }

@@ -38,6 +38,18 @@ pub(super) fn selected(paths: &Paths) -> bool {
             .is_some_and(|s| s.trim() == "neon")
 }
 
+/// A quiet look made no reader attempt. It leaves the last attempt's result in force.
+pub(super) fn pane_reader(paths: &Paths, sid: &str, records: &[Value]) -> Value {
+    let outcome = records.iter().rev().find_map(|row| {
+        let outcome = row["outcome"].as_str()?;
+        (row["session"] == sid
+            && row["kind"] == "look"
+            && !matches!(outcome, "quiet" | "started" | "dreaming"))
+        .then_some(outcome)
+    });
+    json!({"neon": selected(paths), "denied": outcome.is_some_and(|s| s.starts_with("neon-denied"))})
+}
+
 fn meter(paths: &Paths) -> (Option<f64>, Value) {
     let reading = read_json(&paths.keep.join(super::agy::FILE));
     let group = super::array(&reading["groups"])

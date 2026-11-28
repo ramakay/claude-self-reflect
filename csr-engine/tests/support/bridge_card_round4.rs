@@ -93,7 +93,7 @@ fn solo_live_and_off_home_render_the_right_words_at_both_sizes_and_themes() {
                         assert!(home.contains(label), "{label}: {home}");
                     }
                     for label in ["Cl ", "Neon", "For Claude", "Recent", "for Claude"] {
-                        assert!(!home.contains(label), "{label}: {home}");
+                        assert!(!home_bridge_words(&pane).contains(label), "{label}: {home}");
                     }
                     let metrics = pane.instrument_metrics.as_ref().unwrap();
                     let card = metrics

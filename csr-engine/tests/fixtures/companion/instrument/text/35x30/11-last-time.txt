@@ -1,5 +1,6 @@
 ☾ The dreamer looks as you work.
 dreamer 0 of 40k
+powered by Claude
 It asks a what-if from your past
 sessions.
 Last time here · 1h ago
@@ -21,7 +22,6 @@ Earlier here
 ✓ 8h ago · Verify companion histor…
 → 9h ago · Verify companion histor…
 10h ago · Verify companion history…
-✓ 11h ago · Verify companion histo…
 Bridge · 3 agents · 0 for Claude
 Codex ×2 · idle · 59% left this
 week

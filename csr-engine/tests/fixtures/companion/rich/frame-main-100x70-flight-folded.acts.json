@@ -29,11 +29,8 @@
       ]
     ]
   },
-  "4": {
+  "5": {
     "key": "observe:3:0"
-  },
-  "6": {
-    "key": "instrument:threads"
   },
   "69": {
     "key": "legend",
@@ -70,7 +67,10 @@
       ]
     ]
   },
-  "8": {
+  "7": {
+    "key": "instrument:threads"
+  },
+  "9": {
     "key": "instrument:changes"
   }
 }

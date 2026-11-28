@@ -1,6 +1,7 @@
 [48;2;18;20;23m[38;2;242;244;246m☾ What if the export queue paged its output?                                                        [0m
 [48;2;18;20;23m[38;2;242;244;246m+1 more                                                                                             [0m
 [48;2;18;20;23m[38;2;242;244;246m1 helpful · 2 thought of it · 3 not relevant · 4 ask the agent                                      [0m
+[48;2;18;20;23m[38;2;242;244;246mpowered by Claude                                                                                   [0m
 [48;2;18;20;23m[38;2;242;244;246m                                                                                                    [0m
 [48;2;18;20;23m[38;2;242;244;246m[1mLost and found[22m                                                                                      [0m
 [48;2;18;20;23m[38;2;242;244;246mInstall the queue dashboard after the retry limit is set.                                           [0m
@@ -12,7 +13,6 @@
 [48;2;18;20;23m[38;2;242;244;246m38%                              59%                              no reading                        [0m
 [48;2;18;20;23m[38;2;242;244;246mNo other agents here · g bridge · Bridge off · w on                                                 [0m
 [48;2;18;20;23m[38;2;242;244;246m3 in flight · 1 stalled                                                                             [0m
-[48;2;18;20;23m[38;2;242;244;246m                                                                                                    [0m
 [48;2;18;20;23m[38;2;242;244;246m                                                                                                    [0m
 [48;2;18;20;23m[38;2;242;244;246m                                                                                                    [0m
 [48;2;18;20;23m[38;2;242;244;246m                                                                                                    [0m

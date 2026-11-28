@@ -203,6 +203,23 @@ impl Room {
 
 #[path = "bridge_card_round4.rs"]
 mod round4;
+#[path = "bridge_card_round6.rs"]
+mod round6;
+
+fn home_bridge_words(pane: &Pane) -> String {
+    let m = pane.instrument_metrics.as_ref().unwrap();
+    let card = m
+        .cards
+        .iter()
+        .find(|c| c.title == "Bridge overview")
+        .unwrap();
+    m.text_runs
+        .iter()
+        .filter(|r| r.1 >= card.top && r.3 <= card.top + card.height)
+        .map(|r| r.4.as_str())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
 
 fn words(pane: &Pane) -> String {
     pane.instrument_metrics
@@ -287,7 +304,7 @@ fn home_and_usage_show_measured_words_in_both_themes_and_heights() {
                     assert!(
                         !home.contains("For Claude")
                             && !home.contains("Recent")
-                            && !home.contains("Neon"),
+                            && !home_bridge_words(&pane).contains("Neon"),
                         "{home}"
                     );
                 }

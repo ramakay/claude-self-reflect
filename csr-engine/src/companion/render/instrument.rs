@@ -25,6 +25,8 @@ pub enum Batch {
 }
 #[derive(Clone, Debug)]
 pub struct DreamCard {
+    pub reader: &'static str,
+    pub reader_status: &'static str,
     pub state: Batch,
     pub allowance: (usize, usize),
     pub handed: usize,
@@ -610,6 +612,19 @@ impl Composition {
             codex_week: data["codex"]["week"].clone(),
             csr_cost: InstrumentCost::from_week(&data["value"]),
             dream: DreamCard {
+                reader: if data["reader"]["neon"] == true {
+                    "Neon"
+                } else {
+                    "Claude"
+                },
+                reader_status: match (
+                    data["reader"]["denied"] == true,
+                    data["reader"]["neon"] == true,
+                ) {
+                    (true, true) => " · rate limited",
+                    (true, false) => " · Neon rate limited",
+                    _ => "",
+                },
                 state,
                 handed: array(&data["dreams"])
                     .iter()
@@ -1915,6 +1930,10 @@ fn assemble(
         }
     }
     out.extend(hero);
+    out.extend(wrap(&format!(
+        "powered by {}{}",
+        c.dream.reader, c.dream.reader_status
+    )));
     for (title, items, should) in [
         (CONFUSED_TITLE, &c.confusing, false),
         (SHOULD_BE_TITLE, &c.should_be, true),
@@ -3464,7 +3483,6 @@ pub fn draw(
                 S3 + shifts as f32 * theme::CAPTION_LINE
             }
     };
-    let htitle = serif(theme::row_title_size(), t.bold);
     let hcap = sans(theme::row_caption_size(), t.regular);
     // The dreamer card. A question takes the big serif; every other state is two rows: the title
     // with the state in words, and one meta row of the token ring, the budget and the status.
@@ -4270,56 +4288,7 @@ pub fn draw(
             },
         ));
         panel(&mut canvas, y, hero_h, t);
-        let title_y = y + P + f.cap(htitle);
-        let title_text = crate::companion::contract::dreamer_title(c);
-        label(
-            &mut canvas,
-            f,
-            title_text,
-            IX,
-            title_y,
-            theme::row_title_size(),
-            t.ink,
-            t.bold,
-        );
-        if compact_hero {
-            // The state in words, on the title row, in the dreamer's colour.
-            let tag = crate::companion::contract::dreamer_tag(c).unwrap_or("Looks as you work");
-            let said = &format!(" · {tag}");
-            let x = IX + f.width(title_text, htitle);
-            single(
-                &mut canvas,
-                f,
-                said,
-                x,
-                title_y,
-                W - M - P - 24. - S2 - x,
-                theme::row_body_size(),
-                t.dream,
-                t,
-            );
-        }
-        if c.dream.carried {
-            label(
-                &mut canvas,
-                f,
-                "CARRIED",
-                IX + f.width("The dreamer asks", htitle) + S3,
-                title_y,
-                theme::row_caption_size(),
-                t.dream,
-                t.medium,
-            );
-        }
-        canvas.icon(
-            f,
-            if c.offer { Icon::Moon } else { Icon::MoonStar },
-            W - M - P - 24.,
-            title_y,
-            24.,
-            theme::row_title_size(),
-            t.dream,
-        );
+        super::dreamer_heading::draw(&mut canvas, f, c, y, t, compact_hero);
         let mut cursor = y + P + theme::row_title_line() + S2;
         for line in &question {
             canvas.text(f, line, IX, cursor + f.cap(qs), qs, t.ink, A::L);

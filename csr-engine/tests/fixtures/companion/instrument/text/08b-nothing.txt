@@ -1,5 +1,6 @@
 ☾ The dreamer looks as you work.
 dreamer 14k of 40k
+powered by Claude
 
 Lost and found
 Cut off before Claude finished answering: “wait, hold that”
@@ -15,7 +16,6 @@ Bridge · 3 agents · 0 for Claude
 Codex ×2 · idle · 59% left this week
 Claude · context 19% · idle · 48% left this week
 Bridge is off · w turns it on
-
 
 
 

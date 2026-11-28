@@ -5,6 +5,12 @@ use super::text::Rgb;
 /// The pane's paper, and the paper of a note.
 /// The 8-bit Claude's clay, in both themes.
 pub const SPRITE_CLAY: [u8; 4] = [217, 119, 87, 255];
+pub const CODEX_BLACK: [u8; 4] = [17, 17, 17, 255];
+pub const CODEX_WHITE: [u8; 4] = [245, 245, 245, 255];
+pub const AGY_BLUE: [u8; 4] = [49, 134, 255, 255];
+pub const AGY_GREEN: [u8; 4] = [0, 185, 92, 255];
+pub const AGY_YELLOW: [u8; 4] = [251, 188, 4, 255];
+pub const AGY_RED: [u8; 4] = [252, 65, 61, 255];
 pub const PAPER: Rgb = [251, 251, 249];
 pub const NOTE: Rgb = [250, 249, 244];
 pub const HAIRLINE: Rgb = [226, 225, 219];

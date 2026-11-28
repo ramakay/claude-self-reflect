@@ -560,21 +560,8 @@ impl Pane {
         let root = self.root.to_string_lossy().into_owned();
         let kept = masthead::kept_status(&self.paths, &self.sid, now);
         let (limits, limits_at) = super::sources::account_limits_with_age(&self.paths, now);
-        // The windows the masthead shows: this session's own figures, else the account's.
-        let rates = if kept["fields"]["rate_limits"]
-            .as_object()
-            .is_some_and(|v| !v.is_empty())
-        {
-            &kept["fields"]["rate_limits"]
-        } else {
-            &limits
-        };
-        if self.persist {
-            if let Some(at) = kept["at"].as_f64() {
-                super::forecast::record(&self.paths.keep, at, &kept["fields"]["rate_limits"]);
-            }
-        }
-        let forecast = super::forecast::outlook(&self.paths.keep, rates, (now / 60.).floor() * 60.);
+        let forecast =
+            super::forecast::pane_outlook(&self.paths.keep, &kept, &limits, now, self.persist);
         let story = self
             .db
             .as_ref()
@@ -606,6 +593,7 @@ impl Pane {
             "dreams": self.dreams.dreams(&root),
             "chapter": dreams::last_chapter(records, &root, &self.sid),
             "look": dreams::last_look(records, &root),
+            "reader": super::neon::pane_reader(&self.paths, &self.sid, records),
             "dream_records": records,
             "look_stamps": self.dreams.look_stamps(),
             "dreams_on": dreams::dreams_on_in(&settings),

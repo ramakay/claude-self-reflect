@@ -3,6 +3,7 @@ of the pane, as you wanted on 10-09?
 0.82 · pane redesign · ⌗6ca2a4d5 10-09 · +2 more · dreamer 14k of 40k
 carried
 1 helpful · 2 thought of it · 3 not relevant · 4 ask the agent
+powered by Claude
 
 What confused the agent
 Misread which pane should change. · turn 4
@@ -24,7 +25,6 @@ Bridge · 3 agents · 0 for Claude
 Codex ×2 · idle · 59% left this week
 Claude · context 6% · idle · 48% left this week
 Bridge is off · w turns it on
-
 
 
 

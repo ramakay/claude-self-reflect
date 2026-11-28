@@ -1,5 +1,6 @@
 ☾ The dreamer looks as you work.
 dreamer 0 of 40k
+powered by Claude
 
 Lost and found
 Cut off before Claude finished
@@ -12,7 +13,6 @@ week
 Claude · context 3% · idle · 48%
 left this week
 Bridge is off · w turns it on
-
 
 
 
