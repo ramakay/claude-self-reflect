@@ -17,6 +17,7 @@ mod guard;
 pub mod item;
 mod launch;
 pub mod offer;
+mod recipe;
 mod run_cli;
 mod run_state;
 pub(crate) mod runs;

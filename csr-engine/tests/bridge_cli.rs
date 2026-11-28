@@ -374,3 +374,203 @@ fn denied_result_beats_success() {
         "{output}"
     );
 }
+
+#[test]
+#[ignore = "run on the Studio with stub signing, transport and launch services"]
+fn studio_recipe_checks_before_install_and_sets_mode_after_signing() {
+    use sha2::{Digest, Sha256};
+    let hex = |data: &[u8]| -> String {
+        Sha256::digest(data)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    };
+    let f = Fixture::new();
+    let config = format!(
+        r#"
+[recipes.install]
+from_builder="test"
+artifact="release_dir"
+verify_sha256="from-report"
+verify_embedded_sha=true
+backup_dir="{root}/backups"
+backup_name="old-{{tip8}}"
+codesign_identity="Fixture Identity"
+codesign_id="example.fixture"
+mode="0755"
+target="{root}/installed"
+restart=["launchctl","kickstart","gui/{{uid}}/fixture"]
+wait_reload={{process="nonexistent-fixture-pane",timeout_secs=1}}
+"#,
+        root = f.root.display()
+    );
+    let invalid = config.replace("kickstart", "--dangerously-skip-permissions");
+    fs::write(f.keep.join("bridge.toml"), format!("{}{invalid}", f.policy)).unwrap();
+    f.refuse(&["config", "check"], 2, "recipes.install.restart");
+    assert!(!f.start("neon", &f.repo).status.success());
+    fs::write(f.keep.join("bridge.toml"), format!("{}{config}", f.policy)).unwrap();
+    script(
+        &f.root.join("scp"),
+        "test \"$1\" = --\ncp \"$HOME/artifact\" \"$3\"\necho scp >> \"$HOME/steps\"",
+    );
+    script(
+        &f.root.join("codesign"),
+        "for file do :; done\nchmod 0700 \"$file\"\necho sign >> \"$HOME/steps\"",
+    );
+    script(
+        &f.root.join("launchctl"),
+        "test \"$(stat -f '%Lp' \"$HOME/installed\")\" = 755\necho restart >> \"$HOME/steps\"",
+    );
+    let tip = ok(Command::new("git")
+        .arg("-C")
+        .arg(&f.repo)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .unwrap())
+    .trim()
+    .to_string();
+    let reports = f.keep.join("bridge-releases");
+    fs::create_dir_all(&reports).unwrap();
+    let report = |sha: &str| {
+        fs::write(
+            reports.join(&tip),
+            serde_json::json!({"tip":tip,"sha":sha,"path":"~/build/artifact","builder":"builder"})
+                .to_string(),
+        )
+        .unwrap()
+    };
+    fs::write(f.root.join("installed"), "previous").unwrap();
+    fs::write(f.root.join("artifact"), "wrong").unwrap();
+    report(&"0".repeat(64));
+    f.call(&["recipe", "install", "--dry-run"]);
+    assert!(!f.root.join("steps").exists());
+    let failed = f.cli().args(["recipe", "install"]).output().unwrap();
+    assert!(
+        !failed.status.success()
+            && String::from_utf8_lossy(&failed.stderr).contains("verify_sha256")
+    );
+    report(&hex(b"wrong"));
+    let failed = f.cli().args(["recipe", "install"]).output().unwrap();
+    assert!(
+        !failed.status.success()
+            && String::from_utf8_lossy(&failed.stderr).contains("verify_embedded_sha")
+    );
+    assert_eq!(
+        fs::read_to_string(f.root.join("installed")).unwrap(),
+        "previous"
+    );
+    let artifact = format!("binary with embedded {tip}");
+    fs::write(f.root.join("artifact"), &artifact).unwrap();
+    report(&hex(artifact.as_bytes()));
+    f.call(&["recipe", "install"]);
+    assert_eq!(
+        fs::read_to_string(f.root.join("installed")).unwrap(),
+        artifact
+    );
+    assert_eq!(
+        fs::read_to_string(f.root.join(format!("backups/old-{}", &tip[..8]))).unwrap(),
+        "previous"
+    );
+    assert!(fs::read_to_string(f.root.join("steps"))
+        .unwrap()
+        .ends_with("sign\nsign\nrestart\n"));
+}
+
+#[test]
+fn builder_round_trip_checks_hook_and_clean_release() {
+    let f = Fixture::new();
+    let remote = f.root.join("builder-volume");
+    let handed = remote.join("handed");
+    fs::create_dir(&remote).unwrap();
+    ok(Command::new("git")
+        .args(["clone", "-q"])
+        .arg(&f.repo)
+        .arg(&handed)
+        .output()
+        .unwrap());
+    for (k, v) in [("user.name", "Builder"), ("user.email", "builder@invalid")] {
+        ok(Command::new("git")
+            .arg("-C")
+            .arg(&handed)
+            .args(["config", k, v])
+            .output()
+            .unwrap());
+    }
+    script(
+        &handed.join(".git/hooks/pre-commit"),
+        "echo hook >> \"$HOME/events\"",
+    );
+    fs::create_dir(f.root.join(".cargo")).unwrap();
+    fs::write(f.root.join(".cargo/env"), "").unwrap();
+    script(
+        &f.root.join("ssh"),
+        "for last do :; done\nexec /bin/sh -ec \"$last\"",
+    );
+    script(&f.root.join("sync"),"if test -d \"$HOME/builder-volume/repo/.git\"; then git -C \"$HOME/builder-volume/repo\" fetch \"$1\" HEAD && git -C \"$HOME/builder-volume/repo\" merge --ff-only FETCH_HEAD; else git clone -q \"$1\" \"$HOME/builder-volume/repo\"; fi\necho sync >> \"$HOME/events\"");
+    script(&f.root.join("slot"),"echo slot >> \"$HOME/events\"\nexport PATH=\"$HOME:$PATH\" CARGO_TARGET_DIR=\"$HOME/target\"\nexec \"$@\"");
+    script(&f.root.join("cargo"),"printf '%s\\n' \"$@\" > \"$HOME/cargo.argv\"\nmkdir -p \"$CARGO_TARGET_DIR/release\"\ngit rev-parse HEAD > \"$CARGO_TARGET_DIR/release/csr-engine\"");
+    let policy = f
+        .policy
+        .replace("~/build/handed", handed.to_str().unwrap())
+        .replace("~/build", remote.to_str().unwrap())
+        .replace(
+            "sync=[\"/usr/bin/true\"]",
+            &format!("sync=[\"{}/sync\",\"{{worktree}}\"]", f.root.display()),
+        )
+        .replace(
+            "slot=[\"true\"]",
+            &format!("slot=[\"{}/slot\"]", f.root.display()),
+        );
+    fs::write(f.keep.join("bridge.toml"), policy).unwrap();
+    let id = f.id("astra", &f.repo);
+    assert_eq!(f.wait(&id)["state"], "done");
+    let worker = || {
+        let mut c = f.cli();
+        c.env("CSR_BRIDGE_RUN", &id)
+            .env("GIT_SSH_COMMAND", f.root.join("ssh"))
+            .env("GIT_SSH_VARIANT", "ssh");
+        c
+    };
+    ok(worker()
+        .args(["build", "--", "cargo", "test", "two words"])
+        .output()
+        .unwrap());
+    assert_eq!(
+        fs::read_to_string(f.root.join("cargo.argv")).unwrap(),
+        "test\ntwo words\n"
+    );
+    fs::write(f.repo.join("some file"), "payload\n").unwrap();
+    fs::write(f.root.join("message"), "feat: fixture builder commit\n").unwrap();
+    ok(worker()
+        .args(["commit", "--message"])
+        .arg(f.root.join("message"))
+        .arg("some file")
+        .output()
+        .unwrap());
+    assert_eq!(
+        ok(Command::new("git")
+            .arg("-C")
+            .arg(&f.repo)
+            .args(["show", "HEAD:some file"])
+            .output()
+            .unwrap()),
+        "payload\n"
+    );
+    assert!(fs::read_to_string(f.root.join("events"))
+        .unwrap()
+        .contains("hook\n"));
+    let report: Value = serde_json::from_str(
+        ok(worker().arg("release").output().unwrap())
+            .lines()
+            .last()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(report["sha"].as_str().unwrap().len(), 64);
+    assert!(Path::new(report["path"].as_str().unwrap()).is_file());
+    fs::write(f.repo.join("some file"), "dirty").unwrap();
+    let refused = worker().arg("release").output().unwrap();
+    assert!(
+        !refused.status.success() && String::from_utf8_lossy(&refused.stderr).contains("clean tip")
+    );
+}

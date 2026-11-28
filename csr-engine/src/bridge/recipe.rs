@@ -1,0 +1,189 @@
+use super::{builder::Report, config, gates, run_state as state, schema::Recipe};
+use anyhow::{bail, ensure, Context, Result};
+use std::{
+    collections::BTreeSet,
+    fs,
+    io::Read,
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+    process::Command,
+    time::{Duration, Instant},
+};
+
+fn digest(path: &Path) -> Result<String> {
+    crate::format::file_sha256(path).with_context(|| format!("hash {}", path.display()))
+}
+fn pane_processes(pattern: &str) -> Result<BTreeSet<u32>> {
+    let lines = gates::output(Command::new("ps").args(["-axo", "pid=,command="]))?;
+    let mut ids = BTreeSet::new();
+    let mut wanted = pattern.split_whitespace();
+    let exe = wanted.next().context("empty reload process")?;
+    let suffix: Vec<_> = wanted.collect();
+    for line in lines.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(pid) = parts.next() else { continue };
+        let Some(path) = parts.next() else { continue };
+        if Path::new(path).file_name().is_some_and(|n| n == exe)
+            && parts.take(suffix.len()).eq(suffix.iter().copied())
+        {
+            ids.insert(pid.parse()?);
+        }
+    }
+    Ok(ids)
+}
+fn verify(file: &Path, report: &Report, embedded: bool) -> Result<()> {
+    ensure!(
+        digest(file)? == report.sha,
+        "verify_sha256: artifact digest mismatch"
+    );
+    if embedded {
+        let mut f = fs::File::open(file)?;
+        let mut block = [0; 65536];
+        let mut tail = Vec::new();
+        loop {
+            let n = f.read(&mut block)?;
+            if n == 0 {
+                bail!(
+                    "verify_embedded_sha: artifact does not contain {}",
+                    report.tip
+                );
+            }
+            tail.extend_from_slice(&block[..n]);
+            if memchr::memmem::find(&tail, report.tip.as_bytes()).is_some() {
+                break;
+            }
+            let keep = report.tip.len().saturating_sub(1);
+            tail.drain(..tail.len().saturating_sub(keep));
+        }
+    }
+    Ok(())
+}
+fn backup(source: &Path, dest: &Path) -> Result<()> {
+    if !source.try_exists()? {
+        return Ok(());
+    }
+    ensure!(
+        source.is_file() && !source.is_symlink(),
+        "backup: invalid existing target"
+    );
+    let parent = dest.parent().context("backup has no parent")?;
+    fs::create_dir_all(parent)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    std::io::copy(&mut fs::File::open(source)?, tmp.as_file_mut())?;
+    tmp.as_file()
+        .set_permissions(fs::metadata(source)?.permissions())?;
+    tmp.as_file().sync_all()?;
+    if dest.try_exists()? {
+        ensure!(
+            digest(dest)? == digest(source)?,
+            "backup: name already used"
+        );
+    } else {
+        tmp.persist_noclobber(dest)?;
+    }
+    Ok(())
+}
+
+fn install(r: &Recipe, report: &Report, host: &str, label: &str, dry: bool) -> Result<()> {
+    state::valid_name(label)?;
+    ensure!(
+        report.tip.len() == 40 && report.tip.bytes().all(|b| b.is_ascii_hexdigit()),
+        "invalid release tip"
+    );
+    let backup_name = r
+        .backup_name
+        .replace("{label}", label)
+        .replace("{tip8}", &report.tip[..8]);
+    state::valid_name(&backup_name)?;
+    let target = PathBuf::from(&r.target);
+    let dest = Path::new(&r.backup_dir).join(backup_name);
+    let source = format!("{host}:{}", report.path.trim_start_matches("~/"));
+    let restart: Vec<_> = r
+        .restart
+        .iter()
+        .map(|s| s.replace("{uid}", &unsafe { libc::getuid() }.to_string()))
+        .collect();
+    ensure!(!restart.is_empty(), "restart: missing command");
+    println!("{} {source} -> {}\nverify sha256 {} and embedded tip {}\nbackup {}\ncodesign {} ({})\nchmod 0755 and rename\nrestart {:?}\nwait for {}",if dry{"dry-run scp"}else{"scp"},target.display(),report.sha,report.tip,dest.display(),r.codesign_identity,r.codesign_id,restart,r.wait_reload.process);
+    if dry {
+        return Ok(());
+    }
+    let parent = target.parent().context("target has no parent")?;
+    let staged = tempfile::NamedTempFile::new_in(parent).context("stage artifact beside target")?;
+    gates::output(Command::new("scp").args(["--", &source]).arg(staged.path())).context("scp")?;
+    verify(staged.path(), report, r.verify_embedded_sha)?;
+    backup(&target, &dest)?;
+    gates::output(
+        Command::new("codesign")
+            .args([
+                "--force",
+                "--sign",
+                &r.codesign_identity,
+                "--identifier",
+                &r.codesign_id,
+            ])
+            .arg(staged.path()),
+    )
+    .context("codesign")?;
+    gates::output(
+        Command::new("codesign")
+            .args(["--verify", "--strict"])
+            .arg(staged.path()),
+    )
+    .context("verify codesign")?;
+    fs::set_permissions(staged.path(), fs::Permissions::from_mode(0o755)).context("chmod 0755")?;
+    let before = pane_processes(&r.wait_reload.process)?;
+    staged.as_file().sync_all()?;
+    staged.persist(&target).context("atomic install")?;
+    gates::output(Command::new(&restart[0]).args(&restart[1..])).context("restart")?;
+    let deadline = Instant::now() + Duration::from_secs(r.wait_reload.timeout_secs);
+    while !before.is_empty() {
+        let now = pane_processes(&r.wait_reload.process)?;
+        if before.is_disjoint(&now) && now.len() >= before.len() {
+            break;
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "wait_reload: timed out waiting for {} panes",
+            before.len()
+        );
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    Ok(())
+}
+pub fn run(
+    keep: &Path,
+    name: &str,
+    tip: Option<&str>,
+    label: Option<&str>,
+    dry: bool,
+) -> Result<()> {
+    ensure!(
+        std::env::var_os("CSR_BRIDGE_RUN").is_none(),
+        "recipe requires the lead"
+    );
+    let repo = config::repo_root(&std::env::current_dir()?)?;
+    let c = config::load(keep, &repo)?.config;
+    let r = c.recipes.get(name).context("unknown owner recipe")?;
+    let raw = tip.unwrap_or("HEAD");
+    ensure!(
+        raw == "HEAD"
+            || (raw.len() >= 7 && raw.len() <= 40 && raw.bytes().all(|b| b.is_ascii_hexdigit())),
+        "expected a commit SHA"
+    );
+    let tip = state::git(
+        &repo,
+        &["rev-parse", "--verify", &format!("{raw}^{{commit}}")],
+    )?;
+    let report: Report = serde_json::from_slice(
+        &fs::read(keep.join("bridge-releases").join(&tip))
+            .context("read clean-tip release report")?,
+    )?;
+    let b = &c.builders[&r.from_builder];
+    ensure!(
+        report.tip == tip && report.builder == b.host,
+        "release report has a different tip or builder"
+    );
+    let host = if dry { &b.host } else { gates::host(b)? };
+    install(r, &report, host, label.unwrap_or(name), dry)
+}

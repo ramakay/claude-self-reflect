@@ -20,6 +20,16 @@ pub struct BridgeArgs {
 
 #[derive(Subcommand, Debug)]
 pub enum BridgeCmd {
+    /// Verify and install a reported release using an owner's recipe.
+    Recipe {
+        name: String,
+        #[arg(long)]
+        tip: Option<String>,
+        #[arg(long)]
+        label: Option<String>,
+        #[arg(long)]
+        dry_run: bool,
+    },
     #[command(flatten)]
     Worker(super::builder::Commands),
     #[command(flatten)]
@@ -94,6 +104,12 @@ fn keep_dir() -> PathBuf {
 pub fn run(args: &BridgeArgs) -> Result<()> {
     let keep = keep_dir();
     match &args.command {
+        BridgeCmd::Recipe {
+            name,
+            tip,
+            label,
+            dry_run,
+        } => super::recipe::run(&keep, name, tip.as_deref(), label.as_deref(), *dry_run),
         BridgeCmd::Worker(cmd) => super::builder::run(&keep, cmd),
         BridgeCmd::Runs(cmd) => super::run_cli::run(&keep, cmd),
         BridgeCmd::Config {

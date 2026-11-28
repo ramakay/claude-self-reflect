@@ -221,7 +221,7 @@ pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 /// Lower-case hex sha256 of a file, streamed; `None` when it cannot be read.
-fn file_sha256(path: &std::path::Path) -> Option<String> {
+pub(crate) fn file_sha256(path: &std::path::Path) -> Option<String> {
     use sha2::{Digest, Sha256};
     use std::io::Read;
     let mut file = std::fs::File::open(path).ok()?;
