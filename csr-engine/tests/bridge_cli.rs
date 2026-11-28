@@ -7,6 +7,185 @@ use std::{
     time::{Duration, Instant},
 };
 use tempfile::TempDir;
+#[test]
+fn verification_binds_the_installed_bytes_to_a_clean_commit_and_owner_exceptions() {
+    let f = Fixture::new();
+    for path in ["csr-engine/fixture", "installer/tests/fixture.test.js"] {
+        let file = f.repo.join(path);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, "fixture").unwrap();
+    }
+    ok(Command::new("git")
+        .arg("-C")
+        .arg(&f.repo)
+        .args(["add", "csr-engine", "installer"])
+        .output()
+        .unwrap());
+    ok(Command::new("git")
+        .arg("-C")
+        .arg(&f.repo)
+        .args([
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@invalid",
+            "commit",
+            "-qm",
+            "inputs",
+        ])
+        .output()
+        .unwrap());
+    let tip = ok(Command::new("git")
+        .arg("-C")
+        .arg(&f.repo)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .unwrap())
+    .trim()
+    .to_owned();
+    let remote = f.root.join("builder-volume");
+    fs::create_dir(&remote).unwrap();
+    ok(Command::new("git")
+        .args(["clone", "-q", "--bare"])
+        .arg(&f.repo)
+        .arg(remote.join("handed"))
+        .output()
+        .unwrap());
+    fs::write(
+        f.repo.join("csr-engine/unsynced"),
+        "must not reach verification",
+    )
+    .unwrap();
+    fs::create_dir_all(f.root.join(".cargo")).unwrap();
+    fs::write(f.root.join(".cargo/env"), "").unwrap();
+    script(
+        &f.root.join("ssh"),
+        r#"for last do :; done
+case "$last" in "df -Pk "*) echo 'volume 100000000 0 80000000 0 /';; *) exec /bin/sh -ec "$last";; esac"#,
+    );
+    script(
+        &f.root.join("slot"),
+        r#"export PATH="$HOME:$PATH" FIXTURE_ROOT="$HOME" CARGO_TARGET_DIR="$HOME/target"
+exec "$@""#,
+    );
+    script(
+        &f.root.join("node"),
+        r#"test "$HOME" != "$FIXTURE_ROOT"
+test -d "$HOME" && test -f installer/tests/fixture.test.js
+test "$1" = --test"#,
+    );
+    script(
+        &f.root.join("cargo"),
+        r#"test -f fixture && test ! -e unsynced
+test "$(git rev-parse --abbrev-ref HEAD)" = HEAD
+echo "$*" >> "$HOME/commands"
+case "$1" in
+test)
+  echo 'running 1 test'
+  if test -f "$HOME/failing"; then
+    echo "test $(cat "$HOME/failing") ... FAILED"
+    echo 'test result: FAILED. 0 passed; 1 failed; 0 ignored'
+    exit 101
+  fi
+  echo 'test fixture ... ok'
+  echo 'test result: ok. 1 passed; 0 failed; 0 ignored';;
+build) mkdir -p "$CARGO_TARGET_DIR/release"; git rev-parse HEAD > "$CARGO_TARGET_DIR/release/csr-engine";;
+esac"#,
+    );
+    script(&f.root.join("scp"), r#"cp "${2#*:}" "$3""#);
+    script(&f.root.join("codesign"), "exit 0");
+    script(
+        &f.root.join("launchctl"),
+        r#"echo restart >> "$HOME/restarts""#,
+    );
+    script(
+        &f.root.join("ps"),
+        r#"if test "$1" = -axo; then exit 0; else exec /bin/ps "$@"; fi"#,
+    );
+    let recipe = format!(
+        r#"
+[recipes.install-csr-engine]
+from_builder="test"
+artifact="release_dir"
+verify_sha256="from-report"
+verify_embedded_sha=true
+known_red=["approved_test"]
+backup_dir="{root}/backups"
+backup_name="before-{{label}}"
+codesign_identity="Fixture"
+codesign_id="example.fixture"
+mode="0755"
+target="{root}/installed"
+restart=["launchctl","kickstart","fixture"]
+wait_reload={{process="fixture-pane",timeout_secs=5}}
+"#,
+        root = f.root.display()
+    );
+    let policy = f
+        .policy
+        .replace("~/build", remote.to_str().unwrap())
+        .replace(
+            "slot=[\"true\"]",
+            &format!("slot=[\"{}/slot\"]", f.root.display()),
+        );
+    fs::write(f.keep.join("bridge.toml"), format!("{policy}{recipe}")).unwrap();
+    let installed = f.root.join("installed");
+    fs::write(&installed, "old").unwrap();
+    let install = ["recipe", "install-csr-engine"];
+    let refuse = |reason: &str| {
+        let o = f.cli().args(install).output().unwrap();
+        assert!(
+            !o.status.success() && String::from_utf8_lossy(&o.stderr).contains(reason),
+            "{o:?}"
+        );
+        assert_eq!(fs::read_to_string(&installed).unwrap(), "old");
+        assert!(!f.root.join("restarts").exists());
+    };
+    refuse("missing verification stamp");
+    let stamp = f.keep.join("bridge-verifications").join(&tip);
+    let green = f.call(&["verify"]);
+    assert!(green.contains(&format!("verified {} sha256", &tip[..8])));
+    let saved = fs::read(&stamp).unwrap();
+    let mut data: Value = serde_json::from_slice(&saved).unwrap();
+    assert_eq!(data["steps"].as_array().unwrap().len(), 5);
+    assert_eq!(
+        fs::metadata(&stamp).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let artifact = PathBuf::from(data["artifact"]["path"].as_str().unwrap());
+    data["tip"] = serde_json::json!("another commit");
+    fs::write(&stamp, data.to_string()).unwrap();
+    refuse("another commit");
+    fs::write(&stamp, &saved).unwrap();
+    fs::write(artifact, "wrong bytes").unwrap();
+    refuse("digest mismatch");
+    fs::write(f.root.join("failing"), "approved_test_extra").unwrap();
+    let failed = f.cli().arg("verify").output().unwrap();
+    assert!(
+        !failed.status.success()
+            && String::from_utf8_lossy(&failed.stdout)
+                .contains("unexpected failed test approved_test_extra")
+    );
+    refuse("unexpected failed test approved_test_extra");
+    fs::remove_file(f.root.join("failing")).unwrap();
+    f.call(&["verify", "--tip", &tip]);
+    f.call(&install);
+    assert_eq!(fs::read_to_string(&installed).unwrap().trim(), tip);
+    fs::write(f.root.join("failing"), "approved_test").unwrap();
+    f.call(&["verify"]);
+    assert!(f
+        .call(&["recipe", "install-csr-engine", "--label", "allowed"])
+        .contains("allowed known red approved_test"));
+    let commands = fs::read_to_string(f.root.join("commands")).unwrap();
+    for step in [
+        "fmt --check",
+        "clippy --release --lib --tests --locked -- -D warnings",
+        "test --release --locked --no-fail-fast",
+        "build --release --locked",
+    ] {
+        assert!(commands.lines().any(|s| s == step), "{commands}");
+    }
+}
 
 fn ok(o: Output) -> String {
     assert!(

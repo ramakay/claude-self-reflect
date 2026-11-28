@@ -146,23 +146,9 @@ impl<'a> Remote<'a> {
         )
     }
     fn slot(&self, dir: &str, script: &str) -> Result<Command> {
-        let mut args = vec!["env".into()];
-        for (k, v) in &self.b.slot_env {
-            ensure!(
-                k.bytes()
-                    .all(|b| b.is_ascii_uppercase() || b == b'_' || b.is_ascii_digit()),
-                "invalid slot environment key"
-            );
-            args.push(quote(&format!("{k}={v}")));
-        }
-        args.extend(
-            self.b
-                .slot
-                .iter()
-                .map(|s| remote_path(&launch::expand(s, self.r))),
-        );
-        args.extend(["sh".into(), "-ec".into(), quote(script)]);
-        Ok(gates::ssh(self.host,&format!(". \"$HOME/.cargo/env\" && export PATH=\"/opt/homebrew/bin:$HOME/.local/bin:$PATH\" && cd {} && exec {}",remote_path(dir),args.join(" "))))
+        slot(self.b, self.host, dir, script, |s| {
+            launch::expand(s, self.r)
+        })
     }
     fn build(&self, cmd: &[String], c: &Config) -> Result<()> {
         ensure!(
@@ -367,7 +353,27 @@ impl<'a> Remote<'a> {
         Ok(())
     }
 }
-#[derive(Serialize, Deserialize)]
+pub(super) fn slot(
+    b: &Builder,
+    host: &str,
+    dir: &str,
+    script: &str,
+    expand: impl Fn(&str) -> String,
+) -> Result<Command> {
+    let mut args = vec!["env".into()];
+    for (k, v) in &b.slot_env {
+        ensure!(
+            k.bytes()
+                .all(|b| b.is_ascii_uppercase() || b == b'_' || b.is_ascii_digit()),
+            "invalid slot environment key"
+        );
+        args.push(quote(&format!("{k}={v}")));
+    }
+    args.extend(b.slot.iter().map(|s| remote_path(&expand(s))));
+    args.extend(["sh".into(), "-ec".into(), quote(script)]);
+    Ok(gates::ssh(host,&format!(". \"$HOME/.cargo/env\" && export PATH=\"/opt/homebrew/bin:$HOME/.local/bin:$PATH\" && cd {} && exec {}",remote_path(dir),args.join(" "))))
+}
+#[derive(Serialize, Deserialize, Clone)]
 pub struct Report {
     pub tip: String,
     pub sha: String,

@@ -20,6 +20,11 @@ pub struct BridgeArgs {
 
 #[derive(Subcommand, Debug)]
 pub enum BridgeCmd {
+    /// Verify an exact commit in a fresh Studio worktree and stamp its artifact.
+    Verify {
+        #[arg(long)]
+        tip: Option<String>,
+    },
     /// Verify and install a reported release using an owner's recipe.
     Recipe {
         name: String,
@@ -104,6 +109,7 @@ fn keep_dir() -> PathBuf {
 pub fn run(args: &BridgeArgs) -> Result<()> {
     let keep = keep_dir();
     match &args.command {
+        BridgeCmd::Verify { tip } => super::verify::run(&keep, tip.as_deref()),
         BridgeCmd::Recipe {
             name,
             tip,

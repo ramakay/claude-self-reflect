@@ -27,6 +27,7 @@ pub mod schema;
 pub mod scope;
 pub mod setup_agy;
 pub mod store;
+mod verify;
 
 /// Frozen schema version string for all live bridge items.
 pub const SCHEMA: &str = "csr.bridge.item.v1";

@@ -235,24 +235,20 @@ pub fn run(
         std::env::var_os("CSR_BRIDGE_RUN").is_none(),
         "recipe requires the lead"
     );
-    let repo = config::repo_root(&std::env::current_dir()?)?;
+    let cwd = std::env::current_dir()?;
+    let repo = config::repo_root(&cwd)?;
     let c = config::load(keep, &repo)?.config;
     let r = c.recipes.get(name).context("unknown owner recipe")?;
-    let raw = tip.unwrap_or("HEAD");
-    ensure!(
-        raw == "HEAD"
-            || (raw.len() >= 7 && raw.len() <= 40 && raw.bytes().all(|b| b.is_ascii_hexdigit())),
-        "expected a commit SHA"
-    );
-    let tip = state::git(
-        &repo,
-        &["rev-parse", "--verify", &format!("{raw}^{{commit}}")],
-    )?;
-    let report: Report = serde_json::from_slice(
-        &fs::read(keep.join("bridge-releases").join(&tip))
-            .context("read clean-tip release report")?,
-    )?;
+    let tip = super::verify::resolve_tip(&cwd, tip)?;
     let b = &c.builders[&r.from_builder];
+    let report: Report = if name == "install-csr-engine" {
+        super::verify::for_install(keep, &tip, &b.host, &r.known_red)?
+    } else {
+        serde_json::from_slice(
+            &fs::read(keep.join("bridge-releases").join(&tip))
+                .context("read clean-tip release report")?,
+        )?
+    };
     ensure!(
         report.tip == tip && report.builder == b.host,
         "release report has a different tip or builder"

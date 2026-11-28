@@ -156,6 +156,8 @@ impl Grants {
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Recipe {
+    #[serde(default)]
+    pub known_red: Vec<String>,
     pub from_builder: String,
     pub artifact: String,
     pub verify_sha256: String,
