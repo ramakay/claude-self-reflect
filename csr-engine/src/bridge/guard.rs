@@ -172,12 +172,15 @@ pub fn reason(s: &Safety, line: &str) -> Option<String> {
     inspect(s, line, 0).err().map(|e| e.to_string())
 }
 pub fn hook(keep: &Path, provider: &str) {
+    if provider == "codex" && std::env::var_os("CSR_BRIDGE_RUN").is_none() {
+        return;
+    }
     let check = (|| -> Result<()> {
         let e: Value = serde_json::from_reader(std::io::stdin())?;
         let id = std::env::var("CSR_BRIDGE_RUN").context("missing run context")?;
         let r = state::read(keep, &id)?;
         let c = config::load(keep, &config::repo_root(&r.worktree)?)?.config;
-        let line = if provider == "claude" {
+        let line = if matches!(provider, "claude" | "codex") {
             e.pointer("/tool_input/command")
         } else {
             e.pointer("/toolCall/args/CommandLine")
@@ -190,7 +193,10 @@ pub fn hook(keep: &Path, provider: &str) {
         Ok(()) => ("ask", String::new()),
         Err(e) => ("deny", format!("bridge guard: {e:#}")),
     };
-    let value = if provider == "claude" {
+    if provider == "codex" && decision != "deny" {
+        return;
+    }
+    let value = if matches!(provider, "claude" | "codex") {
         json!({"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":decision,"permissionDecisionReason":reason}})
     } else if decision == "deny" {
         json!({"decision":decision,"reason":reason})

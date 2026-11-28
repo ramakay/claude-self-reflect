@@ -17,7 +17,8 @@ use serde_json::{json, Value};
 use crate::shell::shell_quote;
 
 /// One-line user notice printed when Codex hooks are installed (never automates trust).
-pub const TRUST_NOTICE: &str = "Codex will ask once to trust the CSR bridge hook at its next start; approve it there (or use `csr-engine companion bridge join`).";
+pub const TRUST_NOTICE: &str =
+    "Codex will ask once to trust the new CSR PreToolUse hook at its next start.";
 
 /// Resolve `$CODEX_HOME`, else `<home>/.codex`.
 pub fn codex_home(home: &Path) -> PathBuf {
@@ -58,9 +59,6 @@ pub fn merge_codex_hooks(doc: &mut Value, binary: &Path) -> bool {
     if !doc.is_object() {
         *doc = json!({});
     }
-    // Strip any older CSR bridge hook commands first so re-running is idempotent.
-    crate::uninstall::strip_codex_bridge_hooks(doc);
-
     let root = doc.as_object_mut().expect("object ensured");
     let hooks_val = root.entry("hooks").or_insert_with(|| json!({}));
     if !hooks_val.is_object() {
@@ -69,23 +67,101 @@ pub fn merge_codex_hooks(doc: &mut Value, binary: &Path) -> bool {
     let hooks = hooks_val.as_object_mut().expect("hooks object");
     let bin = quoted_binary(binary);
 
-    let specs: [(&str, &str, Option<&str>); 4] = [
+    let specs = [
         ("SessionStart", "session-start", None),
         ("UserPromptSubmit", "prompt-submit", None),
         ("PostToolUse", "post-tool-use", Some(".*")),
         ("Stop", "stop", None),
+        ("PreToolUse", "pre-tool-use", Some("Bash")),
     ];
     for (event_name, sub_arg, matcher) in specs {
         let arr_val = hooks.entry(event_name).or_insert_with(|| json!([]));
         if !arr_val.is_array() {
             *arr_val = json!([]);
         }
-        arr_val
-            .as_array_mut()
-            .expect("event array")
-            .push(csr_bridge_entry(&bin, sub_arg, matcher));
+        let groups = arr_val.as_array_mut().expect("event array");
+        let entry = csr_bridge_entry(&bin, sub_arg, matcher);
+        let suffix = format!(" companion bridge hook codex {sub_arg}");
+        let mut found = false;
+        for group in groups.iter_mut() {
+            if group["matcher"] != entry["matcher"] {
+                continue;
+            }
+            for handler in group["hooks"].as_array_mut().into_iter().flatten() {
+                if handler["command"].as_str().is_some_and(|cmd| {
+                    cmd.ends_with(&suffix) && crate::uninstall::is_csr_bridge_hook_command(cmd)
+                }) {
+                    // Keep existing group and handler indices, which are part of the trust key.
+                    handler["command"] = entry["hooks"][0]["command"].clone();
+                    found = true;
+                }
+            }
+        }
+        if !found {
+            groups.push(entry);
+        }
     }
     *doc != before
+}
+
+/// Codex 0.170 hashes sorted JSON for the normalized TOML hook declaration.
+/// The state key contains the source path and both zero-based list indices.
+pub(crate) fn guard_trusted(dir: &Path, binary: &Path) -> Result<()> {
+    use anyhow::{bail, ensure};
+    use sha2::{Digest, Sha256};
+    let path = dir.join("hooks.json");
+    let hooks: Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+    let canonical = binary.canonicalize()?;
+    let expected = csr_bridge_entry(&quoted_binary(&canonical), "pre-tool-use", Some("Bash"));
+    let installed = csr_bridge_entry(&quoted_binary(binary), "pre-tool-use", Some("Bash"));
+    let groups = hooks["hooks"]["PreToolUse"]
+        .as_array()
+        .context("missing PreToolUse")?;
+    let config: toml::Value = toml::from_str(&std::fs::read_to_string(dir.join("config.toml"))?)?;
+    ensure!(
+        config
+            .get("features")
+            .and_then(|f| f.get("hooks"))
+            .and_then(toml::Value::as_bool)
+            != Some(false),
+        "Codex hooks disabled"
+    );
+    let states = config.get("hooks").and_then(|h| h.get("state"));
+    for (i, group) in groups.iter().enumerate() {
+        if group["matcher"] != expected["matcher"] {
+            continue;
+        }
+        for (j, handler) in group["hooks"].as_array().into_iter().flatten().enumerate() {
+            if handler != &expected["hooks"][0] && handler != &installed["hooks"][0] {
+                continue;
+            }
+            let mut normalized = handler.clone();
+            normalized["async"] = json!(false);
+            normalized["timeout"] = json!(600);
+            let mut identity =
+                json!({"event_name":"pre_tool_use","matcher":"Bash","hooks":[normalized]});
+            identity.sort_all_objects();
+            let digest: String = Sha256::digest(serde_json::to_vec(&identity)?)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            let hash = format!("sha256:{digest}");
+            let key = format!("{}:pre_tool_use:{i}:{j}", path.display());
+            if let Some(state) = states.and_then(|s| s.get(&key)) {
+                if state.get("enabled").and_then(toml::Value::as_bool) != Some(false)
+                    && state.get("trusted_hash").and_then(toml::Value::as_str)
+                        == Some(hash.as_str())
+                {
+                    return Ok(());
+                }
+            }
+        }
+    }
+    bail!(
+        "missing, modified or untrusted CSR PreToolUse hook for {} in {}",
+        binary.display(),
+        path.display()
+    )
 }
 
 /// Install or refresh CSR's bridge hooks in `<codex_dir>/hooks.json`.

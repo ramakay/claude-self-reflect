@@ -69,6 +69,21 @@ fn model(l: &Lane) -> Result<String> {
     );
     Ok(m)
 }
+fn unguarded(lane: &Lane) -> Result<bool> {
+    if lane.provider != Provider::Codex {
+        return Ok(false);
+    }
+    let home = dirs::home_dir().context("missing home for Codex hook check")?;
+    let dir = crate::hooks::install_codex::codex_home(&home);
+    let result = crate::hooks::install_codex::guard_trusted(&dir, &std::env::current_exe()?);
+    if lane.allow_unguarded {
+        return Ok(result.is_err());
+    }
+    result.context(
+        "Codex PreToolUse guard unavailable: install the CSR bridge hook and trust it in Codex",
+    )?;
+    Ok(false)
+}
 pub fn create(
     keep: &Path,
     w: &Path,
@@ -84,6 +99,7 @@ pub fn create(
     let root = config::repo_root(source)?;
     let c = config::load(keep, &root)?.config;
     let l = c.lanes.get(lane).context("unknown lane")?;
+    let unguarded = unguarded(l)?;
     let text = fs::read_to_string(brief)?;
     let kit = &c.kits[&l.kit];
     let rules = fs::read_to_string(&kit.rules)?;
@@ -149,6 +165,7 @@ pub fn create(
         detail: String::new(),
         last_item: String::new(),
         grants: Vec::new(),
+        unguarded,
         before: vec![],
         after: vec![],
         attempt: 0,
@@ -568,6 +585,7 @@ pub fn supervise(keep: &Path, id: &str, message: Option<String>) -> Result<()> {
     let root = config::repo_root(&r.worktree)?;
     let c = config::load(keep, &root)?.config;
     let lane = c.lanes.get(&r.lane).context("lane removed")?;
+    r.unguarded = unguarded(lane)?;
     let mut holder = state::holder(&r.worktree)?;
     let global = state::lock(&state::registry(keep).join("start.lock"))?;
     fs2::FileExt::lock_exclusive(&global)?;

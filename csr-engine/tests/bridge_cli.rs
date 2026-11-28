@@ -129,6 +129,7 @@ kickoff="{root}/kit"
             policy.push_str(&format!(
                 r#"[lanes.{name}]
 provider="{provider}"
+allow_unguarded={unguarded}
 binary="{root}/{provider}"
 model="test-model"
 args={args}
@@ -140,6 +141,7 @@ max_live=3
 grants.command=["git -C {{worktree}} status"]
 "#,
                 root = root.display(),
+                unguarded = provider == "codex",
                 args = if provider == "codex" {
                     r#"["-c","agents.enabled=false","--json"]"#
                 } else {
@@ -163,6 +165,7 @@ grants.command=["git -C {{worktree}} status"]
             .env("HOME", &self.root)
             .env("PATH", format!("{}:/usr/bin:/bin", self.root.display()))
             .env_remove("CSR_BRIDGE_RUN")
+            .env("CODEX_HOME", self.root.join(".codex"))
             .env_remove("CSR_NO_BRIDGE")
             .env("HERDR_PANE_ID", "inherited-pane")
             .env("HERDR_TAB_ID", "inherited-tab")
@@ -293,6 +296,109 @@ fn agy_checks_only_its_linked_tree_and_rechecks_the_run_directory() {
         assert!(String::from_utf8_lossy(&denied.stderr).contains(env.to_str().unwrap()));
         fs::remove_file(env).unwrap();
     }
+}
+
+#[test]
+fn codex_guard_checks_trust_and_only_denies_commands_inside_a_worker() {
+    use sha2::{Digest, Sha256};
+    use std::{io::Write, process::Stdio};
+    let f = Fixture::new();
+    let dir = f.root.join(".codex");
+    let bin = Path::new(env!("CARGO_BIN_EXE_csr-engine"))
+        .canonicalize()
+        .unwrap();
+    fs::write(
+        f.keep.join("bridge.toml"),
+        f.policy
+            .replace("allow_unguarded=true", "allow_unguarded=false"),
+    )
+    .unwrap();
+    let refuses = || {
+        let output = f.start("astra", &f.repo);
+        assert!(!output.status.success());
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("Codex PreToolUse guard unavailable")
+        );
+    };
+    refuses();
+    csr_engine::hooks::install_codex::install_into(&dir, &bin).unwrap();
+    let key = format!("{}:pre_tool_use:0:0", dir.join("hooks.json").display());
+    let trust = |hash: &str, enabled: bool| {
+        fs::write(
+            dir.join("config.toml"),
+            format!("[hooks.state.{key:?}]\ntrusted_hash={hash:?}\nenabled={enabled}\n"),
+        )
+        .unwrap()
+    };
+    trust("sha256:stale", true);
+    refuses();
+    let hooks: Value = serde_json::from_slice(&fs::read(dir.join("hooks.json")).unwrap()).unwrap();
+    let cmd = &hooks["hooks"]["PreToolUse"][0]["hooks"][0]["command"];
+    let identity = format!(
+        r#"{{"event_name":"pre_tool_use","hooks":[{{"async":false,"command":{cmd},"timeout":600,"type":"command"}}],"matcher":"Bash"}}"#
+    );
+    let digest: String = Sha256::digest(identity.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let hash = format!("sha256:{digest}");
+    trust(&hash, false);
+    refuses();
+    trust(&hash, true);
+    let run = f.id("astra", &f.repo);
+    assert_eq!(f.wait(&run)["unguarded"], false);
+    for inside in [true, false] {
+        for (line, denied) in [
+            ("git push origin main", true),
+            ("bash -lc 'true && git push origin x'", true),
+            ("gh pr create", true),
+            ("pkill -f x", true),
+            ("cargo test", false),
+        ] {
+            let mut cmd = f.cli();
+            if inside {
+                cmd.env("CSR_BRIDGE_RUN", &run);
+            }
+            let mut child = cmd
+                .args(["hook", "codex", "pre-tool-use"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let event = serde_json::json!({"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":line}});
+            let input = child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(event.to_string().as_bytes());
+            // Outside a worker the hook can already have exited without reading stdin.
+            if inside {
+                input.unwrap();
+            }
+            let text = ok(child.wait_with_output().unwrap());
+            if inside && denied {
+                let v: Value = serde_json::from_str(&text).unwrap();
+                assert_eq!(v["hookSpecificOutput"]["hookEventName"], "PreToolUse");
+                assert_eq!(v["hookSpecificOutput"]["permissionDecision"], "deny");
+                assert!(v["hookSpecificOutput"]["permissionDecisionReason"]
+                    .as_str()
+                    .unwrap()
+                    .contains("bridge guard"));
+            } else {
+                assert!(text.is_empty(), "{line}");
+            }
+        }
+    }
+    trust("sha256:stale", true);
+    fs::write(f.keep.join("bridge.toml"), &f.policy).unwrap();
+    let unguarded = f.id("astra", &f.repo);
+    assert_eq!(f.wait(&unguarded)["unguarded"], true);
+    let rows: Value = serde_json::from_str(&f.call(&["ps", "--json"])).unwrap();
+    assert!(rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r["run"] == unguarded && r["unguarded"] == true));
 }
 
 #[test]

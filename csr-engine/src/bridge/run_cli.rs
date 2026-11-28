@@ -210,7 +210,7 @@ pub fn run(keep: &Path, cmd: &Commands) -> Result<()> {
                     .detail
                     .strip_prefix("observed Codex command: ")
                     .map(|old| format!("observed: {old}"));
-                let row = json!({"lane":r.lane,"run":r.id,"lead":r.lead,"worker":r.provider,"pid":r.pid,"live":state::alive(&r),"state":observed(&r),"reason":reason.as_deref().unwrap_or(&r.detail),"age_secs":(super::store::now_secs()-r.created) as u64,"last_item":r.last_item,"before":r.before,"after":r.after});
+                let row = json!({"lane":r.lane,"run":r.id,"lead":r.lead,"worker":r.provider,"pid":r.pid,"live":state::alive(&r),"state":observed(&r),"unguarded":r.unguarded,"reason":reason.as_deref().unwrap_or(&r.detail),"age_secs":(super::store::now_secs()-r.created) as u64,"last_item":r.last_item,"before":r.before,"after":r.after});
                 if !as_json {
                     println!(
                         "{} {} pid={} {} ({}s) lead={} {} {}",

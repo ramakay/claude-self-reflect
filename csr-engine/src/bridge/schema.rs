@@ -114,6 +114,8 @@ pub enum Model {
 #[serde(deny_unknown_fields)]
 pub struct Lane {
     pub provider: Provider,
+    #[serde(default)]
+    pub allow_unguarded: bool,
     pub binary: String,
     pub model: Model,
     pub effort: Option<String>,

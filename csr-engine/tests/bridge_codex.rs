@@ -558,6 +558,10 @@ fn install_codex_merges_idempotently_preserves_foreign_hooks_and_never_writes_ho
 
     let initial = json!({
         "hooks": {
+            "SessionStart": [
+                {"hooks":[{"type":"command","command":"/Users/dev/.local/bin/csr-engine companion bridge hook codex session-start"}]},
+                {"hooks":[{"type":"command","command":"foreign start"}]}
+            ],
             "UserPromptSubmit": [{
                 "hooks": [{"type": "command", "command": "/usr/local/bin/my-foreign-hook"}]
             }]
@@ -574,6 +578,28 @@ fn install_codex_merges_idempotently_preserves_foreign_hooks_and_never_writes_ho
     assert!(!codex_dir.join(".hook-trust").exists());
 
     let merged: Value = serde_json::from_str(&fs::read_to_string(&hooks_file).unwrap()).unwrap();
+    assert_eq!(
+        merged["hooks"]["SessionStart"],
+        initial["hooks"]["SessionStart"]
+    );
+    for (name, arg) in [
+        ("SessionStart", "session-start"),
+        ("UserPromptSubmit", "prompt-submit"),
+        ("PostToolUse", "post-tool-use"),
+        ("Stop", "stop"),
+        ("PreToolUse", "pre-tool-use"),
+    ] {
+        let expected = format!("{} companion bridge hook codex {arg}", bin.display());
+        let commands = merged["hooks"][name]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|g| g["hooks"].as_array().unwrap())
+            .filter(|h| h["command"] == expected)
+            .count();
+        assert_eq!(commands, 1, "{name}");
+    }
+    assert!(!codex_dir.join("config.toml").exists());
     assert_eq!(merged["userCustomKey"], "keep-me");
     let ups = merged["hooks"]["UserPromptSubmit"].as_array().unwrap();
     assert_eq!(ups.len(), 2, "foreign entry + 1 CSR entry");

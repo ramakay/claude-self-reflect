@@ -41,6 +41,8 @@ pub struct Run {
     pub detail: String,
     pub last_item: String,
     pub grants: Vec<String>,
+    #[serde(default)]
+    pub unguarded: bool,
     pub before: Vec<Reading>,
     pub after: Vec<Reading>,
     pub attempt: u32,
