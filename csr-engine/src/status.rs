@@ -708,7 +708,7 @@ mod aux_unimported;
 mod daemon_block;
 #[path = "status/import_ratio.rs"]
 mod import_ratio;
-use daemon_block::gather_daemon;
+use daemon_block::gather_daemon_at;
 pub use daemon_block::DaemonStatus;
 
 /// How far back the compact line counts dreams. A dream older than this is
@@ -1225,6 +1225,7 @@ pub fn handle(
         scope_for(compact, swiftbar),
         crate::binary_identity::default_run_dir().as_deref(),
         crate::hooks::install::default_settings_path().as_deref(),
+        dirs::home_dir().as_deref(),
     )?;
 
     if swiftbar {
@@ -1279,6 +1280,7 @@ fn gather_status(db_path: &Path, projects_dir: &Path, deep: bool) -> Result<Stat
         Scope::Full,
         crate::binary_identity::default_run_dir().as_deref(),
         crate::hooks::install::default_settings_path().as_deref(),
+        dirs::home_dir().as_deref(),
     )
 }
 
@@ -1299,9 +1301,8 @@ enum Scope {
 }
 
 /// [`gather_status`] with the amount gathered switchable (`--compact` passes
-/// [`Scope::Compact`]) and the process registry's run directory and Claude
-/// Code settings file passed in, so a test reads its own and never the
-/// installation's.
+/// [`Scope::Compact`]) and the process registry's run directory, Claude Code
+/// settings file, and daemon home passed in, so a test reads its own.
 fn gather_status_with(
     db_path: &Path,
     projects_dir: &Path,
@@ -1309,6 +1310,7 @@ fn gather_status_with(
     scope: Scope,
     run_dir: Option<&Path>,
     settings: Option<&Path>,
+    home: Option<&Path>,
 ) -> Result<StatusReport> {
     let now = chrono::Utc::now();
     let dreaming = dream_state::read_active_marker(now).map(|marker| DreamingView {
@@ -1369,7 +1371,7 @@ fn gather_status_with(
             aux: AuxStatus::default(),
             memory_registry: MemoryRegistryStatus::default(),
             dream: DreamStatus::default(),
-            daemon: gather_daemon(dirs::home_dir().as_deref(), scope == Scope::Full),
+            daemon: gather_daemon_at(home, scope == Scope::Full, now),
             dream_threads: DreamThreadStatus::default(),
             trained_rerank: empty_trained_rerank_status(),
             backfill: BackfillStatus::default(),
@@ -1550,7 +1552,7 @@ fn gather_status_with(
         aux,
         memory_registry,
         dream,
-        daemon: gather_daemon(dirs::home_dir().as_deref(), !compact),
+        daemon: gather_daemon_at(home, !compact, now),
         dream_threads,
         trained_rerank,
         backfill,
@@ -2693,16 +2695,7 @@ mod provenance_tests;
 /// installation's `~/.claude-self-reflect/run` (whose dead-pid records
 /// `stale_processes` deletes).
 #[cfg(test)]
-fn test_run_dir(db_path: &Path) -> std::path::PathBuf {
-    db_path.with_file_name("status-test-run")
-}
-
-/// The Claude Code settings file a status test reads: beside its database,
-/// never the installation's `~/.claude/settings.json`.
-#[cfg(test)]
-fn test_settings(db_path: &Path) -> std::path::PathBuf {
-    db_path.with_file_name("status-test-settings.json")
-}
+use compact_tests::{test_run_dir, test_settings};
 
 #[cfg(test)]
 mod tests {
@@ -2718,6 +2711,7 @@ mod tests {
             Scope::Full,
             Some(&test_run_dir(db_path)),
             Some(&test_settings(db_path)),
+            db_path.parent(),
         )
     }
 
