@@ -195,6 +195,37 @@ pub fn dream_prompt(
     agents: &str,
     threads: &[(String, String)],
 ) -> String {
+    [
+        what_if_prompt(brief, seen, known, asked, agents),
+        "\n\n## Two optional session observations\nAfter dream/explain (also after dream: none), append these two labelled JSON arrays:\n".into(),
+        reading_sections(threads, false),
+    ]
+    .concat()
+}
+
+fn reading_sections(threads: &[(String, String)], split: bool) -> String {
+    [
+        super::prompt::observations(split).as_str(),
+        &super::prompt::threads_block(threads),
+        super::prompt::READING,
+    ]
+    .concat()
+}
+
+pub fn reading_prompt(threads: &[(String, String)]) -> String {
+    format!(
+        "Read the session transcript. Never reproduce secrets, credentials, environment values or personal data. Give these two labelled JSON arrays:\n{}",
+        reading_sections(threads, true)
+    )
+}
+
+pub fn what_if_prompt(
+    brief: &str,
+    seen: &[String],
+    known: &[String],
+    asked: &[String],
+    agents: &str,
+) -> String {
     let brief = js_trim(brief);
     let brief = if brief.is_empty() {
         "(CSR has nothing on file near this session.)"
@@ -220,9 +251,6 @@ pub fn dream_prompt(
         BODY_4,
         &listed(known),
         BODY_5,
-        super::prompt::OBSERVATIONS,
-        &super::prompt::threads_block(threads),
-        super::prompt::READING,
     ]
     .concat()
 }

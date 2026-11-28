@@ -201,11 +201,13 @@ pub const BODY_5: &str = concat!(
 );
 
 /// Optional observations share the same fork and remain independent of the what-if.
-pub const OBSERVATIONS: &str = r#"
-
-## Two optional session observations
-After dream/explain (also after dream: none), append these two labelled JSON arrays:
-confusing_claude: [{"line":"A short account of the misread","evidence":"Turn 12: exact short quote","explain":"One plain sentence: what happened","next":"One concrete action the person can take"}]
+pub fn observations(split: bool) -> String {
+    let grounding = if split {
+        "past-session receipts"
+    } else {
+        "the what-if's past-session receipt"
+    };
+    [r#"confusing_claude: [{"line":"A short account of the misread","evidence":"Turn 12: exact short quote","explain":"One plain sentence: what happened","next":"One concrete action the person can take"}]
 should_be: [{"kind":"skill","line":"The repeated ask that belongs here","evidence":"Turns 4 and 12: short quotes","explain":"One plain sentence: why it belongs there","next":"One concrete action the person can take"}]
 
 Confusing Claude: at most two places in THIS session where Claude misread the person,
@@ -216,9 +218,10 @@ Each line is one short sentence (160 characters maximum). explain and next are o
 one plain sentence each (200 characters maximum); omit either rather than guess. Each evidence cites the
 actual turn(s), or quotes the actual session words (240 characters maximum). Never
 invent a turn number or quote. These observations use the current session, independently
-of the what-if's past-session receipt. Empty means []; never fill a quota. If there is
+of "#, grounding, r#". Empty means []; never fill a quota. If there is
 no evidence, emit []. No additional request.
-"#;
+"#].concat()
+}
 
 /// The threads block: asked only when the session has threads gone quiet, so a session with none
 /// reads the prompt it always did. `retire.rs` checks every quote before a thread moves.

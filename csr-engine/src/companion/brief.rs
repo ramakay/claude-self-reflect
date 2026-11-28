@@ -98,28 +98,40 @@ pub fn voice_and_lines(
 ) -> (BTreeMap<String, usize>, Vec<Past>) {
     let (counts, lines) = past_lines(&paths.home.join(".claude/history.jsonl"), sid);
     let now = db.embeddings(sid, None);
-    if now.is_empty() {
+    if lines.is_empty()
+        || !now
+            .iter()
+            .any(|v| v.len() == crate::embeddings::EmbeddingEngine::dimension())
+    {
         return (counts, vec![]);
     }
+    let texts: Vec<_> = lines.iter().map(|line| line.text.as_str()).collect();
+    let Ok(vectors) = db.line_vectors(paths, &texts) else {
+        tracing::warn!("companion could not embed past lines");
+        return (counts, vec![]);
+    };
     let mut near = vec![];
-    for mut line in lines {
-        let prefix: String = line.text.chars().take(50).collect();
-        let vectors = db.embeddings(&line.session, Some(&prefix));
-        if let Some(vector) = vectors.first() {
-            let score = now
-                .iter()
-                .map(|other| vector.iter().zip(other).map(|(a, b)| a * b).sum())
-                .max_by(f64::total_cmp)
-                .unwrap_or(0.);
-            if score >= 0.4 {
-                line.score = score;
-                line.project = Path::new(line.project.trim_end_matches('/'))
-                    .file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .into_owned();
-                near.push(line);
-            }
+    for (mut line, vector) in lines.into_iter().zip(vectors) {
+        let score = now
+            .iter()
+            .filter(|other| other.len() == vector.len())
+            .map(|other| {
+                vector
+                    .iter()
+                    .zip(other)
+                    .map(|(a, b)| f64::from(*a) * b)
+                    .sum()
+            })
+            .max_by(f64::total_cmp)
+            .unwrap_or(0.);
+        if score >= 0.4 {
+            line.score = score;
+            line.project = Path::new(line.project.trim_end_matches('/'))
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned();
+            near.push(line);
         }
     }
     (counts, select_lines(near, at))

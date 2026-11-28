@@ -109,7 +109,7 @@ async fn host_selection_starts_zero_agy_children() {
 }
 
 #[tokio::test]
-async fn neon_stdin_reaches_cards_without_a_claude_fork_or_charge() {
+async fn budget_blocks_the_dream_fork_but_neon_still_reads() {
     let t = Trial::new(true);
     t.look().await;
     assert!(t.r.forks().is_empty());
@@ -130,6 +130,8 @@ async fn neon_stdin_reaches_cards_without_a_claude_fork_or_charge() {
         "IMAGE DATA",
         "CSR PAYLOAD",
         "bridge body",
+        "dream:",
+        "## How to dream",
     ] {
         assert!(!input.contains(absent), "{absent}");
     }
@@ -138,6 +140,7 @@ async fn neon_stdin_reaches_cards_without_a_claude_fork_or_charge() {
     assert_eq!(t.output("child-env").trim(), "1 1");
     let record = t.r.looks().pop().unwrap();
     assert_eq!(record["reader"], "neon");
+    assert_eq!(record["dreamer_outcome"], "budget");
     assert_eq!(record["model"], crate::companion::neon::MODEL);
     assert_eq!(record["same_page"]["line"], "You asked for a test.");
     assert_eq!(record["confusing_claude"][0]["line"], "A missed request");
@@ -153,6 +156,37 @@ async fn neon_stdin_reaches_cards_without_a_claude_fork_or_charge() {
         .unwrap()
         .contains("You asked for a test."));
     assert_eq!(pace::pace_of(&t.r.cx()).dreamer, 0.);
+}
+
+#[tokio::test]
+async fn neon_reads_and_the_host_fork_alone_can_offer_a_dream() {
+    let t = Trial::new(true);
+    t.r.put(SID, "pace", json!({"session":SID, "claude":500_000}));
+    t.look().await;
+    assert_eq!(t.output("calls").lines().count(), 1);
+    assert!(!t.output("stdin").contains("dream:"));
+    let forks = t.r.forks();
+    assert_eq!(forks.len(), 1);
+    assert!(forks[0].contains("## How to dream"));
+    for section in [
+        "same_page:",
+        "confusing_claude:",
+        "should_be:",
+        "threads_done:",
+    ] {
+        assert!(!forks[0].contains(section));
+    }
+    let record = t.r.dreams().pop().unwrap();
+    assert_eq!(record["reader"], "neon");
+    assert_eq!(record["dreamer"], "claude");
+    assert_eq!(record["tokens"], 19);
+    assert_eq!(record["dreamer_tokens"], num(LOOK));
+    assert_eq!(record["same_page"]["line"], "You asked for a test.");
+    assert_eq!(record["line"], DREAM_LINE);
+    assert_eq!(t.r.row(SID, "view")["note"]["line"], DREAM_LINE);
+    let pace = pace::pace_of(&t.r.cx());
+    assert_eq!(pace.dreamer, LOOK);
+    assert_eq!(pace.looks, 1.);
 }
 
 #[tokio::test]

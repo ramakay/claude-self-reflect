@@ -106,9 +106,9 @@ pub fn run(args: &ReaderArgs) -> anyhow::Result<()> {
 }
 
 fn probe(paths: Paths, session: &str) -> anyhow::Result<()> {
-    use super::app::dreamer::text::{dream_prompt, parse_sections};
+    use super::app::dreamer::text::{parse_sections, reading_prompt};
     let seat = Seat::selected(paths).ok_or_else(|| anyhow::anyhow!("Neon reader is off"))?;
-    let prompt = dream_prompt("", &[], &[], &[], "", &[]);
+    let prompt = reading_prompt(&[]);
     let reply = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
