@@ -1,0 +1,398 @@
+use super::{
+    config,
+    gates::{self, quote, remote_path},
+    launch,
+    run_state::{self as state, Run},
+    schema::{Builder, Config, Gate},
+};
+use crate::companion::private;
+use anyhow::{bail, ensure, Context, Result};
+use clap::Subcommand;
+use serde::{Deserialize, Serialize};
+use std::{
+    fs,
+    io::Write,
+    path::{Component, Path, PathBuf},
+    process::{Command, Stdio},
+    time::{Duration, Instant},
+};
+
+#[derive(Debug, Subcommand)]
+pub enum Commands {
+    /// Ask the lead a numbered question and wait up to four minutes.
+    Ask { slug: String, file: PathBuf },
+    /// Send an outbox note to the lead.
+    Note { slug: String, file: PathBuf },
+    /// Sync and stream a build command in the configured builder slot.
+    Build {
+        #[arg(last = true, required = true)]
+        command: Vec<String>,
+    },
+    /// Commit selected paths through the builder pre-commit hook and fast-forward.
+    Commit {
+        #[arg(long)]
+        message: PathBuf,
+        #[arg(required = true)]
+        files: Vec<PathBuf>,
+    },
+    /// Build the worker's clean tip and record the artifact and SHA-256.
+    Release,
+}
+fn post(keep: &Path, id: &str, slug: &str, file: &Path, ask: bool) -> Result<()> {
+    state::valid_name(slug)?;
+    let text = state::input(file)?;
+    let answer = state::update(keep, id, |r| {
+        let out = r.directory.join("outbox");
+        let n = fs::read_dir(out)?
+            .filter_map(|e| {
+                e.ok()?
+                    .file_name()
+                    .to_str()?
+                    .split_once('-')?
+                    .0
+                    .parse::<usize>()
+                    .ok()
+            })
+            .max()
+            .unwrap_or(0)
+            + 1;
+        ensure!(n <= 999, "outbox numbers exhausted");
+        state::write(r, &format!("outbox/{n:03}-{slug}.md"), &text)?;
+        if !ask && slug == "ready-for-review" {
+            state::write(r, "outbox/ready-for-review.md", &text)?;
+        }
+        r.last_item = state::emit(
+            keep,
+            r,
+            if ask {
+                super::item::ItemKind::Ask
+            } else {
+                super::item::ItemKind::Decision
+            },
+            &text,
+            true,
+        )?;
+        if ask {
+            r.state = "waiting on lead".into();
+        }
+        Ok(r.directory.join(format!("inbox/{n:03}-answer.md")))
+    })?;
+    if ask {
+        let deadline = Instant::now() + Duration::from_secs(240);
+        while Instant::now() < deadline {
+            if answer.try_exists()? {
+                print!("{}", fs::read_to_string(answer)?);
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        bail!("answer pending at {}", answer.display());
+    }
+    Ok(())
+}
+
+struct Remote<'a> {
+    host: &'a str,
+    b: &'a Builder,
+    r: &'a Run,
+    name: String,
+    root: String,
+}
+fn status(cmd: &mut Command) -> Result<()> {
+    let code = cmd.status()?;
+    ensure!(code.success(), "{:?} exited {code}", cmd.get_program());
+    Ok(())
+}
+impl<'a> Remote<'a> {
+    fn open(c: &'a Config, r: &'a Run, keep: &Path) -> Result<Self> {
+        let lane = c.lanes.get(&r.lane).context("lane was removed")?;
+        let b = &c.builders[&lane.builder];
+        let names: Vec<_> = c
+            .gates
+            .iter()
+            .filter(|(_, g)| matches!(g,Gate::BuilderFree{builder,..} if builder==&lane.builder))
+            .map(|(n, _)| n.clone())
+            .collect();
+        gates::passed(&gates::readings(c, keep, &names, &r.label, "now")?)?;
+        let host = gates::host(b)?;
+        let name = r
+            .worktree
+            .file_name()
+            .and_then(|n| n.to_str())
+            .context("invalid worktree name")?
+            .to_owned();
+        state::valid_name(&name)?;
+        let root = format!("{}/{}", b.remote_root.trim_end_matches('/'), name);
+        Ok(Self {
+            host,
+            b,
+            r,
+            name,
+            root,
+        })
+    }
+    fn sync(&self) -> Result<()> {
+        let a: Vec<_> = self
+            .b
+            .sync
+            .iter()
+            .map(|s| launch::expand(s, self.r))
+            .collect();
+        status(
+            Command::new(&a[0])
+                .args(&a[1..])
+                .env("STUDIO_REQUIRED", "1")
+                .env("STUDIO_HOST", self.host),
+        )
+    }
+    fn slot(&self, dir: &str, script: &str) -> Result<Command> {
+        let mut args = vec!["env".into()];
+        for (k, v) in &self.b.slot_env {
+            ensure!(
+                k.bytes()
+                    .all(|b| b.is_ascii_uppercase() || b == b'_' || b.is_ascii_digit()),
+                "invalid slot environment key"
+            );
+            args.push(quote(&format!("{k}={v}")));
+        }
+        args.extend(
+            self.b
+                .slot
+                .iter()
+                .map(|s| remote_path(&launch::expand(s, self.r))),
+        );
+        args.extend(["sh".into(), "-ec".into(), quote(script)]);
+        Ok(gates::ssh(self.host,&format!(". \"$HOME/.cargo/env\" && export PATH=\"/opt/homebrew/bin:$HOME/.local/bin:$PATH\" && cd {} && exec {}",remote_path(dir),args.join(" "))))
+    }
+    fn build(&self, cmd: &[String], c: &Config) -> Result<()> {
+        ensure!(
+            !cmd.is_empty() && !cmd.iter().any(|a| config::forbidden(&c.safety, a)),
+            "forbidden build argument"
+        );
+        ensure!(
+            matches!(cmd[0].as_str(), "cargo" | "node" | "npm"),
+            "expected cargo, node or npm build command"
+        );
+        self.sync()?;
+        let dir = if cmd[0] == "cargo" && self.r.worktree.join("csr-engine/Cargo.toml").exists() {
+            format!("{}/csr-engine", self.root)
+        } else {
+            self.root.clone()
+        };
+        let script = cmd.iter().map(|s| quote(s)).collect::<Vec<_>>().join(" ");
+        status(&mut self.slot(&dir, &script)?)
+    }
+    fn commit(&self, msg: &str, files: &[PathBuf]) -> Result<()> {
+        ensure!(!msg.trim().is_empty(), "empty commit message");
+        let w = &self.r.worktree;
+        ensure!(
+            state::git(w, &["diff", "--cached", "--name-only"])?.is_empty(),
+            "commit requires an empty local index"
+        );
+        let mut existing = Vec::new();
+        let mut removed = Vec::new();
+        for f in files {
+            ensure!(
+                f.components()
+                    .all(|p| matches!(p,Component::Normal(s) if !s.eq_ignore_ascii_case(".git")))
+                    && !f.starts_with(".csr")
+                    && !f.starts_with(".agents"),
+                "invalid commit path {}",
+                f.display()
+            );
+            let raw = f.to_str().context("non-UTF8 commit path")?;
+            ensure!(
+                !raw.starts_with(['-', ':']) && !raw.contains(['\n', '\r']),
+                "invalid git path"
+            );
+            let path = w.join(f);
+            if path.try_exists()? {
+                ensure!(
+                    path.is_file() && !path.is_symlink() && path.canonicalize()?.starts_with(w),
+                    "unsupported file {}",
+                    path.display()
+                );
+                existing.push(raw)
+            } else {
+                state::git(w, &["ls-files", "--error-unmatch", "--", raw])?;
+                removed.push(raw)
+            }
+        }
+        let base = state::git(w, &["rev-parse", "HEAD"])?;
+        let prefix = launch::expand(&self.b.commit_branch_prefix, self.r);
+        state::valid_name(&prefix)?;
+        let repo = remote_path(&self.b.commit_repo);
+        let dest = format!(
+            "{}:{}",
+            self.host,
+            self.b.commit_repo.trim_start_matches("~/")
+        );
+        let mut n = 1;
+        let branch = loop {
+            let candidate = format!("{prefix}{n}");
+            let mut git = Command::new("git");
+            git.arg("-C")
+                .arg(w)
+                .args(["ls-remote", "--heads", &dest, &candidate]);
+            if gates::output(&mut git)?.is_empty() {
+                break candidate;
+            }
+            n += 1;
+        };
+        // Empty expected old value makes concurrent creation of the same ref fail.
+        state::git(
+            w,
+            &[
+                "push",
+                &format!("--force-with-lease=refs/heads/{branch}:"),
+                &dest,
+                &format!("HEAD:refs/heads/{branch}"),
+            ],
+        )?;
+        let remote = format!("{}/{}-commit-{n}", self.b.remote_root, self.name);
+        let dir = remote_path(&remote);
+        gates::output(&mut gates::ssh(
+            self.host,
+            &format!("git -C {repo} worktree add {dir} {}", quote(&branch)),
+        ))?;
+        if !existing.is_empty() {
+            let mut tar = Command::new("tar")
+                .arg("-C")
+                .arg(w)
+                .args(["-cf", "-", "--"])
+                .args(&existing)
+                .stdout(Stdio::piped())
+                .spawn()?;
+            let copy = gates::ssh(self.host, &format!("tar -xf - -C {dir}"))
+                .stdin(tar.stdout.take().unwrap())
+                .status();
+            ensure!(
+                tar.wait()?.success() && copy?.success(),
+                "file transfer failed"
+            );
+        }
+        let words = |names: &[&str]| names.iter().map(|p| quote(p)).collect::<Vec<_>>().join(" ");
+        let mut script = String::from("set -eu\n");
+        if !removed.is_empty() {
+            script.push_str(&format!("git rm -- {}\n", words(&removed)));
+        }
+        if !existing.is_empty() {
+            script.push_str(&format!("git add -- {}\n", words(&existing)));
+        }
+        script.push_str("git diff --cached --check\ntest -x \"$(git rev-parse --git-path hooks/pre-commit)\"\ngit commit -F -");
+        let mut child = self.slot(&remote, &script)?.stdin(Stdio::piped()).spawn()?;
+        child.stdin.take().unwrap().write_all(msg.as_bytes())?;
+        ensure!(child.wait()?.success(), "commit failed in {remote}");
+        state::git(w, &["fetch", &dest, &branch])?;
+        let tip = state::git(w, &["rev-parse", "FETCH_HEAD"])?;
+        ensure!(
+            state::git(w, &["rev-parse", &format!("{tip}^")])? == base
+                && state::git(w, &["rev-parse", "HEAD"])? == base,
+            "commit base changed"
+        );
+        let changed = state::git(
+            w,
+            &["diff", "--no-renames", "--name-only", "-z", &base, &tip],
+        )?;
+        for p in changed.split('\0').filter(|p| !p.is_empty()) {
+            ensure!(
+                existing.contains(&p) || removed.contains(&p),
+                "unexpected path in builder commit: {p}"
+            );
+            if existing.contains(&p) {
+                let object = state::git(w, &["rev-parse", &format!("{tip}:{p}")])?;
+                ensure!(
+                    state::git(w, &["hash-object", "--no-filters", "--", p])? == object,
+                    "local and remote differ: {p}"
+                );
+            } else {
+                ensure!(!w.join(p).try_exists()?, "deleted path reappeared: {p}");
+            }
+        }
+        let paths: Vec<_> = files.iter().map(|f| f.to_str().unwrap()).collect();
+        let mut args = vec!["restore", "--staged", "--source", &tip, "--"];
+        args.extend(paths);
+        state::git(w, &args)?;
+        state::git(w, &["merge", "--ff-only", &tip])?;
+        gates::output(&mut gates::ssh(
+            self.host,
+            &format!(
+                "git -C {repo} worktree remove {dir} && git -C {repo} branch -d {}",
+                quote(&branch)
+            ),
+        ))?;
+        println!("{tip}");
+        Ok(())
+    }
+    fn release(&self, keep: &Path) -> Result<()> {
+        let w = &self.r.worktree;
+        ensure!(
+            state::git(w, &["status", "--porcelain"])?.is_empty(),
+            "release requires a clean tip"
+        );
+        let tip = state::git(w, &["rev-parse", "HEAD"])?;
+        self.sync()?;
+        let path = launch::expand(&self.b.release_dir, self.r).replace("{tip12}", &tip[..12]);
+        let dest = remote_path(&path);
+        let dir = if w.join("csr-engine/Cargo.toml").exists() {
+            format!("{}/csr-engine", self.root)
+        } else {
+            self.root.clone()
+        };
+        let script=format!("set -eu\ntest \"$(git rev-parse HEAD)\" = {}\ntest -z \"$(git status --porcelain)\"\ncargo build --release --locked\nmkdir -p \"$(dirname {dest})\"\ncp \"$CARGO_TARGET_DIR/release/csr-engine\" {dest}\nshasum -a 256 {dest}",quote(&tip));
+        let out = gates::output(&mut self.slot(&dir, &script)?)?;
+        let sha = out
+            .lines()
+            .last()
+            .and_then(|l| l.split_whitespace().next())
+            .context("missing sha256")?;
+        ensure!(
+            sha.len() == 64 && sha.bytes().all(|b| b.is_ascii_hexdigit()),
+            "invalid release digest"
+        );
+        let report = Report {
+            tip,
+            sha: sha.into(),
+            path,
+            builder: self.b.host.clone(),
+        };
+        let root = keep.join("bridge-releases");
+        private::write_atomic(
+            &root.join(&report.tip),
+            &serde_json::to_string(&report)?,
+            &root,
+        )?;
+        println!("{}", serde_json::to_string(&report)?);
+        Ok(())
+    }
+}
+#[derive(Serialize, Deserialize)]
+pub struct Report {
+    pub tip: String,
+    pub sha: String,
+    pub path: String,
+    pub builder: String,
+}
+pub fn run(keep: &Path, cmd: &Commands) -> Result<()> {
+    let id = std::env::var("CSR_BRIDGE_RUN").context("agent commands require CSR_BRIDGE_RUN")?;
+    let r = state::read(keep, &id)?;
+    ensure!(super::scope::is_enabled(keep), "bridge disabled");
+    match cmd {
+        Commands::Ask { slug, file } => post(keep, &id, slug, file, true),
+        Commands::Note { slug, file } => post(keep, &id, slug, file, false),
+        _ => {
+            let c = config::load(keep, &config::repo_root(&r.worktree)?)?.config;
+            let builder = Remote::open(&c, &r, keep)?;
+            let guard = state::lock(&state::control(keep, &id)?.join("builder.lock"))?;
+            fs2::FileExt::lock_exclusive(&guard)?;
+            match cmd {
+                Commands::Build { command } => builder.build(command, &c),
+                Commands::Commit { message, files } => {
+                    builder.commit(&state::input(message)?, files)
+                }
+                Commands::Release => builder.release(keep),
+                _ => unreachable!(),
+            }
+        }
+    }
+}

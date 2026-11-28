@@ -7,6 +7,7 @@
 //! `import::contamination`.
 
 pub mod agy;
+mod builder;
 pub mod claude;
 pub mod cli;
 pub mod codex;

@@ -21,6 +21,8 @@ pub struct BridgeArgs {
 #[derive(Subcommand, Debug)]
 pub enum BridgeCmd {
     #[command(flatten)]
+    Worker(super::builder::Commands),
+    #[command(flatten)]
     Runs(super::run_cli::Commands),
     /// Inspect the effective bridge configuration.
     Config {
@@ -92,6 +94,7 @@ fn keep_dir() -> PathBuf {
 pub fn run(args: &BridgeArgs) -> Result<()> {
     let keep = keep_dir();
     match &args.command {
+        BridgeCmd::Worker(cmd) => super::builder::run(&keep, cmd),
         BridgeCmd::Runs(cmd) => super::run_cli::run(&keep, cmd),
         BridgeCmd::Config {
             command: ConfigCmd::Check { repo },
