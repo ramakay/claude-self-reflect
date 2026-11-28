@@ -58,6 +58,35 @@ fn verify(file: &Path, report: &Report, embedded: bool) -> Result<()> {
     }
     Ok(())
 }
+
+// A watching pane replaces its image with exec, preserving its PID. lsof
+// matches the installed file's inode, including after an atomic replacement.
+fn panes_loaded(target: &Path, pids: &BTreeSet<u32>, limit: Duration) -> Result<bool> {
+    use crate::process::CommandDeadline;
+    let list = pids
+        .iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    let result = Command::new("lsof")
+        .args(["-nP", "-a", "-p", &list, "-d", "txt", "-t", "--"])
+        .arg(target)
+        .output_with_deadline(limit)
+        .context("checking loaded pane executables")?;
+    if result.status.code() == Some(1) && result.stderr.is_empty() {
+        return Ok(false);
+    }
+    ensure!(
+        result.status.success(),
+        "lsof: {}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let loaded = String::from_utf8(result.stdout)?
+        .split_whitespace()
+        .map(str::parse::<u32>)
+        .collect::<Result<BTreeSet<_>, _>>()?;
+    Ok(pids.is_subset(&loaded))
+}
 fn backup(source: &Path, dest: &Path) -> Result<()> {
     if !source.try_exists()? {
         return Ok(());
@@ -139,7 +168,13 @@ fn install(r: &Recipe, report: &Report, host: &str, label: &str, dry: bool) -> R
     let deadline = Instant::now() + Duration::from_secs(r.wait_reload.timeout_secs);
     while !before.is_empty() {
         let now = pane_processes(&r.wait_reload.process)?;
-        if before.is_disjoint(&now) && now.len() >= before.len() {
+        if now.len() >= before.len()
+            && panes_loaded(
+                &target,
+                &now,
+                deadline.saturating_duration_since(Instant::now()),
+            )?
+        {
             break;
         }
         ensure!(

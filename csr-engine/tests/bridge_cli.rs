@@ -82,7 +82,8 @@ impl Fixture {
             ),
         ] {
             let body=format!("printf '%s\\n' \"$@\" > \"$HOME/{provider}.argv\"\nenv | grep -E '^((CLAUDE_CODE|CODEX_COMPANION)_SESSION_ID)=' > \"$HOME/{provider}.env\" || true\nprintf '%s\\n' '{event}'\nsleep 0.25\nif test -f \"$HOME/deny\"; then printf '%s\\n' '{{\"event\":\"step_update\",\"step_update\":{{\"tool_info\":{{\"error\":{{\"message\":\"permission check failed for mcp(test/tool)\"}}}}}}}}' '{{\"result\":{{\"status\":\"SUCCESS\",\"denied_actions\":[{{\"action\":\"mcp\"}}]}}}}'; fi\nif test -f \"$HOME/hold\"; then sleep 3; fi");
-            script(&root.join(provider), &body);
+            let capture = format!("env | grep -E '^(HERDR_(PANE|TAB|WORKSPACE)_ID|CSR_BRIDGE_RUN|CSR_NO_PANE)=' | sort > \"$HOME/{provider}.pane-env\"");
+            script(&root.join(provider), &format!("{capture}\n{body}"));
         }
         let policy = format!(
             r#"schema=1
@@ -163,6 +164,10 @@ grants.command=["git -C {{worktree}} status"]
             .env("PATH", format!("{}:/usr/bin:/bin", self.root.display()))
             .env_remove("CSR_BRIDGE_RUN")
             .env_remove("CSR_NO_BRIDGE")
+            .env("HERDR_PANE_ID", "inherited-pane")
+            .env("HERDR_TAB_ID", "inherited-tab")
+            .env("HERDR_WORKSPACE_ID", "inherited-workspace")
+            .env("CSR_NO_PANE", "0")
             .env("CLAUDE_CODE_SESSION_ID", "must-be-unset")
             .env("CODEX_COMPANION_SESSION_ID", "must-be-unset");
         cmd
@@ -276,6 +281,10 @@ fn providers_resume_and_route_to_agy_lead() {
         assert_eq!(s["state"], "done", "{s}");
         assert_eq!(s["lead"]["provider"], "agy");
         assert_eq!(s["conversation"], id);
+        let pane_env = f.root.join(format!("{provider}.pane-env"));
+        let expected = format!("CSR_BRIDGE_RUN={run}\nCSR_NO_PANE=1\n");
+        assert_eq!(fs::read_to_string(&pane_env).unwrap(), expected);
+        fs::remove_file(&pane_env).unwrap();
         assert_eq!(s["before"][0]["message"], "gate unknown");
         assert_eq!(s["after"][0]["message"], "gate unknown");
         let dir = f.run_dir(&run);
@@ -311,6 +320,7 @@ fn providers_resume_and_route_to_agy_lead() {
             f.root.join("brief").to_str().unwrap(),
         ]);
         assert_eq!(f.wait(&run)["state"], "done");
+        assert_eq!(fs::read_to_string(&pane_env).unwrap(), expected);
         let args = fs::read_to_string(f.root.join(format!("{provider}.argv"))).unwrap();
         assert!(args.contains(&format!("{flag}\n{id}\n")) && !args.contains("--last"));
         if provider == "codex" {
@@ -425,7 +435,7 @@ codesign_id="example.fixture"
 mode="0755"
 target="{root}/installed"
 restart=["launchctl","kickstart","gui/{{uid}}/fixture"]
-wait_reload={{process="nonexistent-fixture-pane",timeout_secs=1}}
+wait_reload={{process="fixture-pane",timeout_secs=5}}
 "#,
         root = f.root.display()
     );
@@ -455,6 +465,10 @@ wait_reload={{process="nonexistent-fixture-pane",timeout_secs=1}}
     .trim()
     .to_string();
     let reports = f.keep.join("bridge-releases");
+    // Exec reloads the code while retaining the same PID. Only the second
+    // probe finds that PID mapping the new target.
+    script(&f.root.join("ps"),"if test \"$1\" = -axo; then echo '4242 /example/fixture-pane'; else exec /bin/ps \"$@\"; fi");
+    script(&f.root.join("lsof"),"test \"$4\" = 4242 && test \"$9\" = \"$HOME/installed\" || exit 2\nif test -f \"$HOME/probed\"; then echo 4242; else touch \"$HOME/probed\"; exit 1; fi");
     fs::create_dir_all(&reports).unwrap();
     let report = |sha: &str| {
         fs::write(
@@ -499,6 +513,7 @@ wait_reload={{process="nonexistent-fixture-pane",timeout_secs=1}}
     assert!(fs::read_to_string(f.root.join("steps"))
         .unwrap()
         .ends_with("sign\nsign\nrestart\n"));
+    assert!(f.root.join("probed").exists());
 }
 
 #[test]

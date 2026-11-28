@@ -299,10 +299,15 @@ fn settings(c: &Config, r: &Run) -> Result<()> {
 pub fn command(c: &Config, r: &Run, prompt: &str) -> Result<Command> {
     let l = &c.lanes[&r.lane];
     let mut cmd = Command::new(&l.binary);
-    cmd.current_dir(&r.worktree).env("CSR_BRIDGE_RUN", &r.id);
+    cmd.current_dir(&r.worktree);
     for k in &l.env_unset {
         cmd.env_remove(k);
     }
+    cmd.env_remove("HERDR_PANE_ID")
+        .env_remove("HERDR_TAB_ID")
+        .env_remove("HERDR_WORKSPACE_ID")
+        .env("CSR_BRIDGE_RUN", &r.id)
+        .env("CSR_NO_PANE", "1");
     match r.provider {
         item::Provider::Agy => {
             cmd.current_dir(&r.directory)
