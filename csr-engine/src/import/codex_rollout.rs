@@ -1080,19 +1080,6 @@ pub(crate) fn import_changed_rollouts_with_progress(
 /// The import is idempotent — chunks are deleted and rebuilt per conversation
 /// and `import_state` is stamped last — so replaying a partial attempt neither
 /// duplicates rows nor strands the previous ones.
-pub(super) fn index_archive(engine: &Engine, path: &Path) -> Result<()> {
-    if let Some(mtime) = file_mtime(path) {
-        import_rollout_with_retries(
-            engine,
-            &RolloutFile {
-                path: path.into(),
-                mtime,
-            },
-        )?;
-    }
-    Ok(())
-}
-
 fn import_rollout_with_retries(
     engine: &Engine,
     file: &RolloutFile,

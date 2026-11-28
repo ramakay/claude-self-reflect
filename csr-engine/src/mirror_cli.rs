@@ -5,7 +5,7 @@ pub enum MirrorAction {
     /// One full pass: mirror new transcript bytes, seal quiet transcripts, flag
     /// mirrors whose source is gone. Prints files, bytes and errors.
     Sync,
-    /// Backfill vendor transcripts from live and archived sessions.
+    /// Mirror transcripts from the local Codex and agy session folders.
     Agents,
     /// Totals from the state table (no directory walk).
     Status,

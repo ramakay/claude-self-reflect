@@ -209,6 +209,7 @@ pub struct ParsedTranscript {
     pub(crate) hook_receipts: Vec<usize>,
     /// Parsed from the transcript mirror's scrubbed copy, not the original JSONL.
     pub from_mirror: bool,
+    pub(crate) vendor_source_note: Option<&'static str>,
     /// Why decoding the mirror copy stopped before its end (a torn or corrupt
     /// frame). Everything after the damage is missing from this parse.
     pub read_error: Option<String>,
@@ -319,6 +320,8 @@ pub fn parse_mirrored_transcript_with(path: &Path, opts: ParseOpts) -> Result<Pa
         .with_context(|| format!("opening mirrored transcript {}", path.display()))?;
     let mut parsed = parse_transcript_reader(reader, opts);
     parsed.from_mirror = true;
+    parsed.vendor_source_note =
+        crate::import::agent_transcripts::source_note(path, dirs::home_dir().as_deref());
     parsed.read_error = failure.lock().ok().and_then(|mut slot| slot.take());
     Ok(parsed)
 }
@@ -473,6 +476,7 @@ fn parse_transcript_reader(reader: impl BufRead, opts: ParseOpts) -> ParsedTrans
         queue_events: tally.queue_events,
         hook_receipts: tally.hook_receipts,
         from_mirror: false,
+        vendor_source_note: None,
         read_error: None,
     }
 }

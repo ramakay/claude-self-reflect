@@ -448,7 +448,13 @@ fn incomplete_note(read_error: &str) -> String {
 /// Tag a list view as coming from the mirror's scrubbed copy.
 fn mark_mirror(parsed: &ParsedTranscript, mut view: ViewData) -> ViewData {
     if parsed.from_mirror {
-        view.header_lines.insert(0, MIRROR_SOURCE_NOTE.to_string());
+        view.header_lines.insert(
+            0,
+            parsed
+                .vendor_source_note
+                .unwrap_or(MIRROR_SOURCE_NOTE)
+                .to_string(),
+        );
         view.extra_json
             .push(("source".to_string(), json!("mirror")));
         if let Some(read_error) = &parsed.read_error {
@@ -817,7 +823,10 @@ fn render_stats(
         ));
         out.push_str(&format!("  <project>{}</project>\n", xml_escape(project)));
         if parsed.from_mirror {
-            out.push_str(&format!("  <note>{MIRROR_SOURCE_NOTE}</note>\n"));
+            out.push_str(&format!(
+                "  <note>{}</note>\n",
+                parsed.vendor_source_note.unwrap_or(MIRROR_SOURCE_NOTE)
+            ));
         }
         if let Some(read_error) = &parsed.read_error {
             out.push_str(&format!(

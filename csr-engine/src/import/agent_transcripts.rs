@@ -1,10 +1,43 @@
 //! Vendor sessions are normalized to the same scrubbed JSONL that transcript
 //! views already consume. Only complete snapshots replace the previous frame.
 mod agy;
+mod agy_wire;
 #[cfg(test)]
 mod tests;
 mod watch;
 pub(crate) use watch::watch;
+
+pub(crate) fn source_note(path: &Path, home: Option<&Path>) -> Option<&'static str> {
+    let folder = path.parent()?.file_name()?.to_str()?;
+    let id = path.file_name()?.to_str()?.strip_suffix(".jsonl.zst")?;
+    let live = match folder {
+        "agent-agy" => home.and_then(|h| {
+            h.join(".gemini/antigravity-cli/conversations")
+                .join(format!("{id}.db"))
+                .try_exists()
+                .ok()
+        }),
+        "agent-codex" => home.and_then(|h| {
+            let suffix = format!("-{id}.jsonl");
+            super::codex_rollout::discover_rollouts(&h.join(".codex/sessions"), |_| Ok(None))
+                .ok()
+                .map(|files| {
+                    files.iter().any(|f| {
+                        f.path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .is_some_and(|n| n.ends_with(&suffix))
+                    })
+                })
+        }),
+        _ => return None,
+    };
+    Some(match live {
+        Some(true) => "source: transcript mirror (scrubbed copy; vendor file still present)",
+        Some(false) => "source: transcript mirror (scrubbed copy; original vendor file is gone)",
+        None => "source: transcript mirror (scrubbed vendor copy)",
+    })
+}
 pub fn backfill(db: &Path, projects: &Path) -> Result<usize> {
     let engine = Engine::new(db, projects)?;
     let home = dirs::home_dir().ok_or_else(|| anyhow::anyhow!("no home directory"))?;
@@ -97,7 +130,7 @@ where
     let mut hash = blake3::Hasher::new();
     let mut bytes = 0;
     let id = read(&mut |mut row| {
-        if keep_message(&mut row) {
+        if row["type"] == "unrecognized" || keep_message(&mut row) {
             let line = serde_json::to_vec(&row)?;
             let clean = mirror::scrub_line(&line);
             for part in [clean.as_ref(), b"\n"] {

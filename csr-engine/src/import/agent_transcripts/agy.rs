@@ -14,7 +14,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-fn varint(bytes: &mut &[u8]) -> Option<u64> {
+pub(super) fn varint(bytes: &mut &[u8]) -> Option<u64> {
     let mut value = 0;
     for shift in (0..64).step_by(7) {
         let (&b, rest) = bytes.split_first()?;
@@ -64,22 +64,28 @@ fn text<'a>(bytes: &'a [u8], path: &[u64]) -> Option<&'a str> {
         .filter(|s| !s.is_empty())
 }
 
-fn step(kind: i64, payload: &[u8]) -> Option<Value> {
+fn step<'a>(kind: i64, payload: &'a [u8], mapped: &mut Vec<&'a str>) -> Option<Value> {
+    let mut take = |bytes: &'a [u8], path: &[u64]| {
+        let value = text(bytes, path)?;
+        mapped.push(value);
+        Some(value)
+    };
     let (role, block) = match kind {
         14 => (
             "user",
-            json!({"type":"text","text":text(payload,&[19,2]).or_else(||text(payload,&[19,3,1]))?}),
+            json!({"type":"text","text":take(payload,&[19,2]).or_else(||take(payload,&[19,3,1]))?}),
         ),
         15 => (
             "assistant",
-            json!({"type":"text","text":text(payload,&[20,1]).or_else(||text(payload,&[20,8]))?}),
+            json!({"type":"text","text":take(payload,&[20,1]).or_else(||take(payload,&[20,8]))?}),
         ),
         _ => {
             let call = field(payload, &[5, 4])?;
-            let input = text(call, &[3]).unwrap_or("{}");
+            let name = take(call, &[2])?;
+            let input = take(call, &[3]).unwrap_or("{}");
             (
                 "assistant",
-                json!({"type":"tool_use","name":text(call,&[2])?,"id":text(call,&[1]),"input":serde_json::from_str::<Value>(input).unwrap_or_else(|_|json!(input))}),
+                json!({"type":"tool_use","name":name,"id":take(call,&[1]),"input":serde_json::from_str::<Value>(input).unwrap_or_else(|_|json!(input))}),
             )
         }
     };
@@ -166,6 +172,42 @@ struct Session {
     unreadable_text: bool,
 }
 
+struct Decoded {
+    message: Option<Value>,
+    other: Option<Value>,
+    unmapped: bool,
+    unreadable: bool,
+}
+
+fn decode(kind: i64, payload: &[u8], sanitizer: &mut RowSanitizer) -> Decoded {
+    let mut mapped = Vec::new();
+    let message = step(kind, payload, &mut mapped);
+    let unmapped = message.is_none();
+    let unknown = super::agy_wire::strings(payload, &mapped);
+    let unreadable = unmapped && unknown.is_empty();
+    let message = message.and_then(|mut row| {
+        sanitizer.sanitize(&mut row);
+        keep_message(&mut row).then_some(row)
+    });
+    let other = (unmapped || !unknown.is_empty()).then(|| {
+        let mut strings = Vec::new();
+        for value in unknown {
+            let mut row = json!({"type":"user","message":{"content":value}});
+            sanitizer.sanitize(&mut row);
+            if keep_message(&mut row) {
+                strings.push(row["message"]["content"].take());
+            }
+        }
+        json!({"type":"unrecognized","agy_step_type":kind,"strings":strings})
+    });
+    Decoded {
+        message,
+        other,
+        unmapped,
+        unreadable,
+    }
+}
+
 fn read(path: &Path, allowed: impl FnOnce(&Path) -> Result<bool>) -> Result<Option<Session>> {
     let mut db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     db.busy_timeout(std::time::Duration::from_millis(150))?;
@@ -195,46 +237,23 @@ fn read(path: &Path, allowed: impl FnOnce(&Path) -> Result<bool>) -> Result<Opti
     while let Some(row) = rows.next()? {
         let kind = row.get(1)?;
         let payload = row.get_ref(2)?.as_blob()?;
-        let Some(mut message) = step(kind, payload) else {
-            if matches!(kind, 14 | 15) {
-                session.unreadable_text = true;
-            }
-            if !matches!(kind, 17 | 23 | 101) {
-                session.misses += 1
-            }
-            continue;
-        };
-        message["uuid"] = json!(format!("step-{}", row.get::<_, i64>(0)?));
-        sanitizer.sanitize(&mut message);
-        if keep_message(&mut message) {
-            session.rows.push(message)
+        let decoded = decode(kind, payload, &mut sanitizer);
+        if let Some(mut message) = decoded.message {
+            message["uuid"] = json!(format!("step-{}", row.get::<_, i64>(0)?));
+            session.rows.push(message);
+        }
+        if decoded.unmapped && decoded.unreadable {
+            session.misses += 1;
+            // A complete numeric/binary step has no text to save. Only damage or
+            // a missing speaker's text makes replacing the last good snapshot unsafe.
+            session.unreadable_text |=
+                matches!(kind, 14 | 15) || !super::agy_wire::complete_frame(payload);
+        }
+        if let Some(other) = decoded.other {
+            session.rows.push(other);
         }
     }
     Ok(Some(session))
-}
-
-// Preserve undecodable wire fields separately from sanitized, searchable data.
-// VACUUM INTO reads a consistent SQLite snapshot inclusive of committed WAL.
-fn keep_unknown(data: &Path, source: &Path) -> Result<()> {
-    if source.starts_with(data.join("capture/agy")) {
-        return Ok(());
-    }
-    let directory = data.join("capture/agy-schema-misses");
-    use std::os::unix::fs::DirBuilderExt;
-    fs::DirBuilder::new()
-        .mode(0o700)
-        .recursive(true)
-        .create(&directory)?;
-    let target = directory.join(source.file_name().context("missing agy filename")?);
-    let snapshot = tempfile::NamedTempFile::new_in(&directory)?;
-    let db = Connection::open_with_flags(source, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    db.execute(
-        "vacuum into ?1",
-        [snapshot.path().to_str().context("invalid snapshot path")?],
-    )?;
-    snapshot.as_file().sync_all()?;
-    snapshot.persist(target)?;
-    Ok(())
 }
 
 fn unindex_reader(engine: &Engine, sid: &str) -> Result<()> {
@@ -285,9 +304,6 @@ pub(super) fn capture(engine: &Engine, path: &Path) -> Result<bool> {
             return Err(e);
         }
     };
-    if session.misses > 0 {
-        keep_unknown(engine.data_dir(), path)?;
-    }
     storage.bump_aux_counter_by("agy", session.misses)?;
     let tag = format!("agent_reader:agy:{id}");
     storage.set_meta(
@@ -303,7 +319,7 @@ pub(super) fn capture(engine: &Engine, path: &Path) -> Result<bool> {
         unindex_reader(engine, &sid)?;
     }
     // Preserve the last good transcript when a vendor text field moves. On
-    // first capture the available rows remain readable alongside the private raw copy.
+    // first capture the available rows still become a scrubbed mirror.
     if session.unreadable_text
         && storage
             .mirror_row(&format!("agent-agy/{id}.jsonl"))?
@@ -396,4 +412,58 @@ pub(super) fn capture(engine: &Engine, path: &Path) -> Result<bool> {
     drop(index);
     storage.set_meta(&index_key, &fingerprint)?;
     Ok(true)
+}
+
+/// Corpus audit prints counts and byte totals only. Run against consistent, read-only vendor copies.
+#[cfg(test)]
+#[test]
+#[ignore = "requires CSR_AGY_AUDIT_DIR containing vendor DB copies"]
+fn measure_vendor_wire_text() -> Result<()> {
+    let directory = std::env::var_os("CSR_AGY_AUDIT_DIR").context("missing corpus path")?;
+    let mut counts = std::collections::BTreeMap::<i64, [u64; 5]>::new();
+    let mut databases = 0;
+    for entry in fs::read_dir(directory)? {
+        let path = entry?.path();
+        if !path.extension().is_some_and(|s| s == "db") {
+            continue;
+        }
+        let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let mut stmt = conn.prepare("select step_type,step_payload from steps order by idx")?;
+        let mut rows = stmt.query([])?;
+        let mut sanitizer = RowSanitizer::for_derived();
+        while let Some(row) = rows.next()? {
+            let kind = row.get(0)?;
+            let payload = row.get_ref(1)?.as_blob()?;
+            let d = decode(kind, payload, &mut sanitizer);
+            let stats = counts.entry(kind).or_default();
+            stats[0] += 1;
+            stats[1] += u64::from(d.unmapped);
+            stats[2] += u64::from(d.unreadable);
+            stats[3] += payload.len() as u64;
+            for row in d.message.iter().chain(d.other.iter()) {
+                let bytes = serde_json::to_vec(row)?;
+                let clean: Value = serde_json::from_slice(&crate::mirror::scrub_line(&bytes))?;
+                if let Some(strings) = clean["strings"].as_array() {
+                    stats[4] += strings
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(|s| s.len() as u64)
+                        .sum::<u64>();
+                } else {
+                    let block = &clean["message"]["content"][0];
+                    for key in ["text", "name", "id", "input"] {
+                        if let Some(value) = block.get(key).filter(|v| !v.is_null()) {
+                            stats[4] += value
+                                .as_str()
+                                .map_or_else(|| value.to_string().len(), str::len)
+                                as u64;
+                        }
+                    }
+                }
+            }
+        }
+        databases += 1;
+    }
+    println!("AGY_CORPUS databases={databases} by_type={counts:?}");
+    Ok(())
 }

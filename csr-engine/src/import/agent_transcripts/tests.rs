@@ -38,7 +38,9 @@ fn deleted_codex_rollout_opens_in_native_views() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();
     let projects = dir.join("projects");
-    let path = dir.join("rollout-sample.jsonl");
+    let vendor = dir.join(".codex/sessions/2026/11/27");
+    fs::create_dir_all(&vendor).unwrap();
+    let path = vendor.join("rollout-sample-codex-fixture.jsonl");
     let rows = [
         json!({"type":"session_meta","payload":{"id":"codex-fixture","cwd":"/repo"}}),
         json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Check the queue please"}]}}),
@@ -55,7 +57,12 @@ fn deleted_codex_rollout_opens_in_native_views() {
     .unwrap();
     let db = Storage::open_memory().unwrap();
     capture_codex(&db, dir, &projects, &path).unwrap();
+    let mirror = crate::mirror::transcripts_dir(dir).join("agent-codex/codex-fixture.jsonl.zst");
+    assert!(source_note(&mirror, Some(dir))
+        .unwrap()
+        .contains("still present"));
     fs::remove_file(path).unwrap();
+    assert!(source_note(&mirror, Some(dir)).unwrap().contains("is gone"));
     for id in ["codex:codex-fixture", "codex-fixture"] {
         assert!(view(&projects, dir, id, "yourasks").contains("Check the queue"));
         assert!(view(&projects, dir, id, "slice").contains("Read"));
@@ -100,12 +107,12 @@ fn fixture(path: &Path, workspace: &Path, question: &str) -> Connection {
 }
 
 #[test]
-fn archive_backfill_resumes_after_interruption_and_vendor_deletion() {
+fn vendor_capture_resumes_after_interruption_and_survives_deletion() {
     let tmp = tempfile::tempdir().unwrap();
     let data = tmp.path().join("data");
     let home = tmp.path().join("home");
     let projects = home.join(".claude/projects");
-    let archive = data.join("capture/agy");
+    let archive = home.join(".gemini/antigravity-cli/conversations");
     fs::create_dir_all(&archive).unwrap();
     let input = archive.join("archived.db");
     drop(fixture(
@@ -113,6 +120,7 @@ fn archive_backfill_resumes_after_interruption_and_vendor_deletion() {
         Path::new("/repo"),
         "Inspect the archive queue",
     ));
+    fs::create_dir_all(&data).unwrap();
     let db_path = data.join("csr-engine.db");
     let engine = Engine::new(&db_path, &projects).unwrap();
     // Simulate interruption after durable frame installation but before the
@@ -177,6 +185,7 @@ fn archive_backfill_resumes_after_interruption_and_vendor_deletion() {
         .get_chunk_ids_for_conversation("agy:archived")
         .unwrap()
         .is_empty());
+    fs::remove_file(input).unwrap();
     assert!(
         view(&projects, &data, "agy:archived", "yourasks").contains("Inspect the archive queue")
     );
@@ -227,6 +236,26 @@ fn bridge_agy_wal_is_readable_and_sanitized_reader_is_excluded() {
         [wire(19, &wire(2, b"[[CSR:BRIDGE]] echo-canary"))],
     )
     .unwrap();
+    conn.execute(
+        "insert into steps values(3,900,?)",
+        [wire(
+            77,
+            &wire(
+                2,
+                format!("\u{1b}[1mRecovered wire text\u{1b}[0m {secret}").as_bytes(),
+            ),
+        )],
+    )
+    .unwrap();
+    conn.execute(
+        "update steps set step_payload=? where idx=1",
+        [[
+            wire(20, &wire(1, b"The queue is drained.")),
+            wire(59, b"Extra known-step field"),
+        ]
+        .concat()],
+    )
+    .unwrap();
     assert!(capture(&engine, &source, "agy").unwrap());
     let result = view(&projects, data, "agy:agy-fixture", "yourasks");
     assert!(result.contains("Check the queue"), "{result}");
@@ -252,6 +281,12 @@ fn bridge_agy_wal_is_readable_and_sanitized_reader_is_excluded() {
         &mut mirror_text,
     )
     .unwrap();
+    assert!(
+        mirror_text.contains("Recovered wire text")
+            && mirror_text.contains("Extra known-step field")
+    );
+    assert!(!mirror_text.contains(&secret));
+    assert!(view(&projects, data, id, "stats").contains("unrecognized=\"2\""));
     assert!(!mirror_text.contains(&secret) && !mirror_text.contains("echo-canary"));
     let hits = db
         .with_connection(|c| {
@@ -292,23 +327,31 @@ fn bridge_agy_wal_is_readable_and_sanitized_reader_is_excluded() {
     );
     conn.execute_batch("update steps set step_payload=x'01' where idx=0;")
         .unwrap();
+    fn files(dir: &Path) -> std::collections::BTreeSet<std::path::PathBuf> {
+        let mut found = std::collections::BTreeSet::new();
+        for entry in fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_type().unwrap().is_dir() {
+                found.extend(files(&entry.path()));
+            } else {
+                found.insert(entry.path());
+            }
+        }
+        found
+    }
+    let prior_files = files(data);
     capture(&engine, &source, "agy").unwrap();
+    assert_eq!(
+        files(data),
+        prior_files,
+        "a schema miss creates no extra file"
+    );
     assert!(db.get_meta_counter("aux_schema_miss:agy").unwrap().unwrap() > 0);
     assert!(source.exists());
     assert!(view(&projects, data, id, "yourasks").contains("Check the queue"));
     drop(conn);
     fs::remove_file(source).unwrap();
-    let raw = Connection::open_with_flags(
-        data.join("capture/agy-schema-misses/agy-fixture.db"),
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-    )
-    .unwrap();
-    assert_eq!(
-        raw.query_row("select hex(step_payload) from steps where idx=0", [], |r| r
-            .get::<_, String>(0))
-            .unwrap(),
-        "01"
-    );
+    assert!(!data.join("capture").exists());
     assert!(view(&projects, data, id, "slice").contains("The queue is drained."));
 }
 
@@ -316,7 +359,7 @@ fn bridge_agy_wal_is_readable_and_sanitized_reader_is_excluded() {
 fn locked_agy_is_retried_without_checkpointing_partial_rows() {
     let tmp = tempfile::tempdir().unwrap();
     let data = tmp.path();
-    let archive = data.join("capture/agy");
+    let archive = data.join("home/.gemini/antigravity-cli/conversations");
     fs::create_dir_all(&archive).unwrap();
     let path = archive.join("locked.db");
     let writer = fixture(&path, Path::new("/repo"), "Check the queue after commit");
