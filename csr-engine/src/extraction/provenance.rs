@@ -424,6 +424,7 @@ const DREAMER_PANE_LEGACY_OPEN: &str = ": \u{201c}";
 const DREAMER_PANE_LEGACY_REASONING: &str = "\u{201d} Its reasoning:";
 const DREAMER_PANE_QUOTED_REASONING: &str = " Its reasoning: \u{201c}";
 const DREAMER_PANE_SEND_CHARS: usize = 700;
+const DREAMER_PANE_QUOTED_CHARS: usize = 2_000;
 
 /// The companion's compaction card draft a click puts in the prompt (the removed `pane.py` `compact_section`), the stage its
 /// heading lowercased, at most 1,200 characters. v2: `CSR's compaction card (<stage>), quoted: “<body>”`. v1:
@@ -566,7 +567,7 @@ fn pane_dream_end(line: &str, start: usize) -> Option<(usize, bool)> {
     let after = start + attribution.len();
     let rest = &line[after..];
     if rest.starts_with(QUOTED_OPEN) {
-        let limit = send_limit(line, start, DREAMER_PANE_SEND_CHARS);
+        let limit = send_limit(line, start, DREAMER_PANE_QUOTED_CHARS);
         let question = closing_quote(line, after + QUOTED_OPEN.len(), limit);
         let reasoning = question
             .filter(|&end| line[end..].starts_with(DREAMER_PANE_QUOTED_REASONING))

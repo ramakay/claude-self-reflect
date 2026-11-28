@@ -195,6 +195,18 @@ pub fn dream_prompt(
     agents: &str,
     threads: &[(String, String)],
 ) -> String {
+    dream_prompt_with_fleet(brief, seen, known, asked, agents, threads, None)
+}
+
+pub fn dream_prompt_with_fleet(
+    brief: &str,
+    seen: &[String],
+    known: &[String],
+    asked: &[String],
+    agents: &str,
+    threads: &[(String, String)],
+    fleet: Option<&str>,
+) -> String {
     combined_prompt(
         super::prompt::CLAUDE_BAR,
         brief,
@@ -203,9 +215,11 @@ pub fn dream_prompt(
         asked,
         agents,
         threads,
+        fleet,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn combined_prompt(
     bar: &str,
     brief: &str,
@@ -214,9 +228,10 @@ fn combined_prompt(
     asked: &[String],
     agents: &str,
     threads: &[(String, String)],
+    fleet: Option<&str>,
 ) -> String {
     [
-        what_if_body(bar, brief, seen, known, asked, agents),
+        what_if_body(bar, brief, seen, known, asked, agents, fleet),
         "\n\n## Two optional session observations\nAfter dream/explain (also after dream: none), append these two labelled JSON arrays:\n".into(),
         reading_sections(threads, false),
     ]
@@ -259,6 +274,18 @@ pub fn neon_dream_prompt(
     agents: &str,
     threads: &[(String, String)],
 ) -> String {
+    neon_dream_prompt_with_fleet(brief, seen, known, asked, agents, threads, None)
+}
+
+pub fn neon_dream_prompt_with_fleet(
+    brief: &str,
+    seen: &[String],
+    known: &[String],
+    asked: &[String],
+    agents: &str,
+    threads: &[(String, String)],
+    fleet: Option<&str>,
+) -> String {
     let brief = js_trim(brief);
     let brief = if brief.is_empty() {
         "(CSR has nothing on file near this session.)"
@@ -280,6 +307,11 @@ pub fn neon_dream_prompt(
             listed(known)
         )
     };
+    let fleet_section = fleet
+        .map(js_trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| super::prompt::fleet_block(s, false))
+        .unwrap_or_default();
     [
         super::prompt::NEON_FRAME,
         super::prompt::NEON_READING,
@@ -295,6 +327,7 @@ pub fn neon_dream_prompt(
         "\n\n## Already offered recently across repos (never repeat)\n",
         &listed(&recent_seen),
         &known_section,
+        &fleet_section,
     ]
     .concat()
 }
@@ -306,7 +339,26 @@ pub fn what_if_prompt(
     asked: &[String],
     agents: &str,
 ) -> String {
-    what_if_body(super::prompt::CLAUDE_BAR, brief, seen, known, asked, agents)
+    what_if_prompt_with_fleet(brief, seen, known, asked, agents, None)
+}
+
+pub fn what_if_prompt_with_fleet(
+    brief: &str,
+    seen: &[String],
+    known: &[String],
+    asked: &[String],
+    agents: &str,
+    fleet: Option<&str>,
+) -> String {
+    what_if_body(
+        super::prompt::CLAUDE_BAR,
+        brief,
+        seen,
+        known,
+        asked,
+        agents,
+        fleet,
+    )
 }
 
 fn what_if_body(
@@ -316,6 +368,7 @@ fn what_if_body(
     known: &[String],
     asked: &[String],
     agents: &str,
+    fleet: Option<&str>,
 ) -> String {
     let brief = js_trim(brief);
     let brief = if brief.is_empty() {
@@ -329,6 +382,11 @@ fn what_if_body(
     } else {
         format!("\n{AGENT_RULES}\n\n{agents}\n")
     };
+    let fleet_section = fleet
+        .map(js_trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| super::prompt::fleet_block(s, false))
+        .unwrap_or_default();
     [
         SIDE_FRAME,
         BODY_0,
@@ -344,6 +402,7 @@ fn what_if_body(
         BODY_4,
         &listed(known),
         BODY_5,
+        &fleet_section,
     ]
     .concat()
 }
@@ -988,6 +1047,7 @@ const CARD_STAGES: [&str; 4] = [
     "compacted by csr",
 ];
 const SEND_PANE: usize = 700;
+const SEND_PANE_QUOTED: usize = 2_000;
 const SEND_CARD: usize = 1200;
 const SEND_STORY: usize = 700;
 const NOTE_OPENERS: [&str; 2] = [
@@ -1044,7 +1104,7 @@ fn next_send(line: &str, at: usize) -> Option<(usize, usize)> {
             let question = find_from(line, "”", v2 + open.len());
             let end = match question {
                 Some(close) if line[close..].starts_with(THEN_REASONING) => {
-                    closed_end(line, v2, close + THEN_REASONING.len(), SEND_PANE)
+                    closed_end(line, v2, close + THEN_REASONING.len(), SEND_PANE_QUOTED)
                 }
                 _ => line.len(),
             };
@@ -1457,6 +1517,21 @@ pub fn with_csr_facts(prompt: &str, facts: &str) -> String {
     match prompt.rfind(YSK_ANCHOR) {
         None => format!("{prompt}\n{section}"),
         Some(at) => format!("{}\n{section}{}", &prompt[..at], &prompt[at..]),
+    }
+}
+
+/// Add the read-only bridge fleet snapshot and load-balancing order rules to a side-note
+/// (`ysk`) prompt before its conclusion (or at the end when there is no conclusion anchor).
+/// Empty snapshot or already-present header returns `prompt` byte-identically.
+pub fn with_fleet_orders(prompt: &str, fleet: &str) -> String {
+    let snap = js_trim(fleet);
+    if snap.is_empty() || prompt.contains(super::prompt::FLEET_HEAD) {
+        return prompt.to_string();
+    }
+    let section = super::prompt::fleet_block(snap, true);
+    match prompt.rfind(YSK_ANCHOR) {
+        None => format!("{prompt}{section}"),
+        Some(at) => format!("{}{section}{}", &prompt[..at], &prompt[at..]),
     }
 }
 

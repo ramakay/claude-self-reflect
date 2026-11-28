@@ -9,9 +9,9 @@ use super::{
     answers::answered,
     count, int, out,
     text::{
-        cited_commits, dream_id, dream_prompt, leans_on_old, mark_receipts, near_dream,
-        offers_another_way, parse_dream, parse_sections, reading_prompt, seen_entry,
-        what_if_prompt, Dream,
+        cited_commits, dream_id, dream_prompt_with_fleet, leans_on_old, mark_receipts, near_dream,
+        neon_dream_prompt_with_fleet, offers_another_way, parse_dream, parse_sections,
+        reading_prompt, seen_entry, what_if_prompt_with_fleet, Dream,
     },
 };
 use crate::companion::{
@@ -506,19 +506,22 @@ async fn look(
         return Ok(());
     }
     trace.forked = true;
+    let fleet = outside.fleet_snapshot(&cwd, &session, cx.clock.now()).await;
     let mut reader_retry = None;
     let reading = if let Some(seat) = &neon {
         use crate::companion::neon::clean;
         let threads: Vec<_> = threads.iter().map(|(k, v)| (clean(k), clean(v))).collect();
         let prompt = if neon_writes {
             let list = |xs: &[String]| xs.iter().map(|s| clean(s)).collect::<Vec<_>>();
-            super::text::neon_dream_prompt(
+            let fleet_clean = fleet.as_deref().map(clean);
+            neon_dream_prompt_with_fleet(
                 &clean(&brief),
                 &list(&seen),
                 &list(&known),
                 &list(&asked),
                 &clean(&agents),
                 &threads,
+                fleet_clean.as_deref(),
             )
         } else {
             reading_prompt(&threads)
@@ -567,9 +570,17 @@ async fn look(
         && (reading.is_none() || (same(&chapter_of(cx).await?, &opening) && !is_busy(cx)))
     {
         let prompt = if reading.is_some() {
-            what_if_prompt(&brief, &seen, &known, &asked, &agents)
+            what_if_prompt_with_fleet(&brief, &seen, &known, &asked, &agents, fleet.as_deref())
         } else {
-            dream_prompt(&brief, &seen, &known, &asked, &agents, &threads)
+            dream_prompt_with_fleet(
+                &brief,
+                &seen,
+                &known,
+                &asked,
+                &agents,
+                &threads,
+                fleet.as_deref(),
+            )
         };
         let result = cx
             .host

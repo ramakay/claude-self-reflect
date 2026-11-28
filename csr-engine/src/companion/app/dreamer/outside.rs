@@ -28,6 +28,8 @@ use std::{
 /// A lease step and a `git cat-file` each get two seconds, as `process.run` did. The brief has no
 /// time limit: `Here::brief` waits for `brief_of` to finish.
 const STEP_LIMIT: Duration = Duration::from_secs(2);
+/// Read-only bridge fleet snapshot cap so a slow gate probe never stalls a look or fork.
+const FLEET_LIMIT: Duration = Duration::from_secs(5);
 /// Where the lease files live, under the pane's folder (`LEASES` in the TypeScript companion).
 const LEASES: &str = "dreamer-lease";
 
@@ -44,6 +46,12 @@ pub trait Outside: Send + Sync {
 
     /// What the removed `pane.py --brief` printed for the session, or none when it failed (`run`).
     async fn brief(&self, cwd: &str, session: &str, now: f64) -> Option<String>;
+
+    /// Read-only plain-text snapshot of the live bridge fleet for this repo, or `None` when
+    /// the bridge is off, unconfigured, or unavailable.
+    async fn fleet_snapshot(&self, _cwd: &str, _session: &str, _now: f64) -> Option<String> {
+        None
+    }
 
     /// Where `--keep` records go.
     fn keep(&self) -> Keep;
@@ -157,6 +165,27 @@ impl Outside for Here {
         let (cwd, session) = (cwd.to_string(), session.to_string());
         let work = tokio::task::spawn_blocking(move || brief_of(&cwd, &session, now));
         work.await.ok().flatten()
+    }
+
+    async fn fleet_snapshot(&self, cwd: &str, session: &str, now: f64) -> Option<String> {
+        let paths = Paths::from_env();
+        if paths.home.as_os_str().is_empty() {
+            return None;
+        }
+        let (cwd, session) = (cwd.to_string(), session.to_string());
+        let work = tokio::task::spawn_blocking(move || {
+            crate::bridge::fleet::snapshot_for_session(
+                &paths.keep,
+                Path::new(&cwd),
+                &session,
+                crate::bridge::item::Provider::Claude,
+                now / 1000.,
+            )
+        });
+        match tokio::time::timeout(FLEET_LIMIT, work).await {
+            Ok(Ok(snap)) => snap,
+            _ => None,
+        }
     }
 
     fn keep(&self) -> Keep {
@@ -334,6 +363,7 @@ pub mod fake {
         pub log: Mutex<Option<String>>,
         pub brief: Mutex<String>,
         pub briefs: AtomicUsize,
+        pub fleet: Mutex<Option<String>>,
         /// The commits `git cat-file` finds; every other one is missing.
         pub commits: Mutex<HashSet<String>>,
         pub no_ysk_brief: AtomicBool,
@@ -357,6 +387,7 @@ pub mod fake {
                 log: Mutex::new(Some(String::new())),
                 brief: Mutex::new(brief.to_string()),
                 briefs: AtomicUsize::new(0),
+                fleet: Mutex::default(),
                 commits: Mutex::default(),
                 no_ysk_brief: AtomicBool::new(false),
                 lease_fails: AtomicBool::new(false),
@@ -368,6 +399,10 @@ pub mod fake {
 
         pub fn set_brief(&self, text: &str) {
             *self.brief.lock().unwrap() = text.to_string();
+        }
+
+        pub fn set_fleet(&self, text: Option<&str>) {
+            *self.fleet.lock().unwrap() = text.map(str::to_string);
         }
 
         pub fn set_log(&self, text: &str) {
@@ -428,6 +463,10 @@ pub mod fake {
         async fn brief(&self, _cwd: &str, _session: &str, _now: f64) -> Option<String> {
             self.briefs.fetch_add(1, Ordering::SeqCst);
             Some(self.brief.lock().unwrap().clone())
+        }
+
+        async fn fleet_snapshot(&self, _cwd: &str, _session: &str, _now: f64) -> Option<String> {
+            self.fleet.lock().unwrap().clone()
         }
 
         fn keep(&self) -> Keep {
