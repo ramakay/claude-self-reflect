@@ -210,39 +210,7 @@ fn lost_card_first_row(rows: &[String], title: &[String], wrapped: &[String]) ->
 const CODEX_ROLLOUTS: &str = "codex rollouts";
 /// The gate's name for `bridge.db` room changes.
 const BRIDGE_STATE: &str = "bridge state";
-/// Claude's local transcript is already tailed for the pane. Its pending call belongs
-/// to this block only while that same session's turn is open.
-fn attach_running_tool(bridge: &mut super::bridge_view::BridgeSnapshot, sid: &str, tool: &Value) {
-    let (Some(name), Some(at)) = (tool["name"].as_str(), tool["at"].as_f64()) else {
-        return;
-    };
-    let Some(turn) = bridge
-        .turns
-        .iter_mut()
-        .find(|t| t.open && t.origin_session == sid && at >= t.started_at)
-    else {
-        return;
-    };
-    let line = format!("{name} · running");
-    let after_waiting = usize::from(turn.status.waiting() && !turn.steps.is_empty());
-    turn.steps.insert(after_waiting, line);
-    if turn.steps.len() > 3 {
-        turn.steps.pop();
-        turn.overflow += 1;
-    }
-    turn.detail
-        .insert(0, json!({"heading":"Running tool", "line":name}));
-    if let Some(node) = bridge
-        .card
-        .nodes
-        .iter_mut()
-        .find(|n| n.lane == super::bridge_view::BridgeLane::Claude)
-    {
-        node.event_id
-            .get_or_insert_with(String::new)
-            .push_str(&format!(";tool:{at}:{name}"));
-    }
-}
+use super::bridge_view::attach_running_tool;
 
 impl Pane {
     pub fn new(paths: Paths, args: &PaneArgs) -> Self {
@@ -425,12 +393,19 @@ impl Pane {
         let transcript = self.session.as_ref().and_then(|s| s.path.as_deref());
         // Keep CODEX_ROLLOUTS last so `frame()`'s `.including(CODEX_ROLLOUTS, ...)` preserves order.
         super::gate::Snapshot::take(&self.paths, &self.sid, transcript)
+            .watching(self.session.as_ref().map_or(&[], |s| s.vendor.sources()))
             .including(BRIDGE_STATE, self.bridge_fingerprint(now))
             .including(CODEX_ROLLOUTS, self.codex_fingerprint(now))
     }
     /// The session's transcript, once found.
     pub fn transcript(&self) -> Option<&std::path::Path> {
         self.session.as_ref().and_then(|s| s.path.as_deref())
+    }
+    pub(super) fn release_vendor_view(&mut self) -> Option<String> {
+        super::paths::vendor_session(&self.sid)?;
+        let session = self.session.as_mut()?;
+        session.path = None;
+        session.vendor.release()
     }
     /// Statements the pane has run on its database since it started.
     pub fn queries(&self) -> usize {
@@ -558,7 +533,12 @@ impl Pane {
         self.dreams.poll(&self.paths);
         let records = &self.dreams.records;
         let root = self.root.to_string_lossy().into_owned();
-        let kept = masthead::kept_status(&self.paths, &self.sid, now);
+        let claude_session = super::paths::vendor_session(&self.sid).is_none();
+        let kept = if claude_session {
+            masthead::kept_status(&self.paths, &self.sid, now)
+        } else {
+            Value::Null
+        };
         let (limits, limits_at) = super::sources::account_limits_with_age(&self.paths, now);
         let forecast =
             super::forecast::pane_outlook(&self.paths.keep, &kept, &limits, now, self.persist);
@@ -575,9 +555,13 @@ impl Pane {
                 .as_deref(),
             std::env::var_os("DISABLE_AUTO_COMPACT").is_some(),
         );
-        let native_warn = self.native_warn(&settings, now);
+        let native_warn = if claude_session {
+            self.native_warn(&settings, now)
+        } else {
+            Value::Null
+        };
         let mut data = json!({
-            "native_window": native_window,
+            "native_window": claude_session.then_some(native_window),
             "native_warn": native_warn,
             "story_map": self.map.shown,
             "story_map_from": self.map.from,
@@ -603,12 +587,12 @@ impl Pane {
             "forecast": forecast,
             "rings": self.rings,
             "sts": masthead::csr_status_at(&self.paths, now),
-            "compacting": masthead::compacting_info(
+            "compacting": claude_session.then(|| masthead::compacting_info(
                 &self.paths,
                 &self.sid,
                 now,
                 self.persist,
-            ),
+            )),
         });
         if let Some(session) = self.session.as_mut() {
             session.read_transcript(&self.paths);

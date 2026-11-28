@@ -140,7 +140,16 @@ impl BridgeGauge {
             let minutes = (self.age_seconds / 60.).floor();
             format!("{left:.0}% left · {minutes:.0}m old")
         } else {
-            format!("{left:.0}% left this week")
+            format!("{left:.0}% left")
+        }
+    }
+    pub(crate) fn node_label(self, now: f64, fits: impl Fn(&str) -> bool) -> String {
+        if self.reset_units(now).is_some() {
+            self.weekly_label(now, |s| !s.ends_with(" to reset") && fits(s))
+        } else if fits(&self.label()) {
+            self.label()
+        } else {
+            self.weekly_label(now, fits)
         }
     }
 }
@@ -199,7 +208,7 @@ impl BridgeCardSnapshot {
         match self.viewer() {
             Provider::Claude => "For Claude",
             Provider::Codex => "For Codex",
-            Provider::Agy => "For agy",
+            Provider::Agy => "For Neon",
         }
     }
 
@@ -210,6 +219,8 @@ impl BridgeCardSnapshot {
         rows: &[BridgeRow],
         now: f64,
     ) -> Self {
+        let explicit = crate::companion::paths::vendor_session(viewer_sid);
+        let viewer_sid = explicit.map_or(viewer_sid, |(_, id)| id);
         let indices: HashMap<_, _> = rows
             .iter()
             .enumerate()
@@ -217,10 +228,12 @@ impl BridgeCardSnapshot {
             .collect();
         let index = |id: &str| indices.get(id).copied();
         let mut card = Self {
-            viewer_provider: peers
-                .iter()
-                .find(|p| p.session == viewer_sid)
-                .map(|p| p.provider),
+            viewer_provider: explicit.map(|(provider, _)| provider).or_else(|| {
+                peers
+                    .iter()
+                    .find(|p| p.session == viewer_sid)
+                    .map(|p| p.provider)
+            }),
             waiting_deadline: items.attention.next_change,
             folded_updates: items.folded_updates,
             waiting_rows: items
@@ -350,7 +363,10 @@ impl BridgeSnapshot {
         figure: &Value,
         now: f64,
     ) -> Self {
-        if !self.enabled {
+        if !self.enabled
+            || (self.card.viewer_provider.is_none()
+                && crate::companion::paths::vendor_session(viewer_sid).is_some())
+        {
             let db = store::default_path(&paths.keep);
             let peers = db
                 .exists()
@@ -366,7 +382,9 @@ impl BridgeSnapshot {
                 now,
             );
         }
-        self.card.include_live_codex(data, repo, viewer_sid);
+        let bare =
+            crate::companion::paths::vendor_session(viewer_sid).map_or(viewer_sid, |(_, id)| id);
+        self.card.include_live_codex(data, repo, bare);
         if neon::selected(paths) {
             let receipt = neon::last(paths, viewer_sid);
             let state = neon_state(repo, &data["look"], &receipt, now);
@@ -501,6 +519,8 @@ mod tests {
             assert_eq!(gauge.weekly_label(now, |_| true), expected);
         }
         gauge.resets_at = Some(now + 194400.);
+        assert_eq!(gauge.node_label(now, |_| true), "26% left · 2d 6h");
+        assert_eq!(gauge.node_label(now, |s| s.len() <= 10), "26% · 2d");
         for expected in ["26% left · 2d 6h to reset", "26% left · 2d 6h", "26% · 2d"] {
             assert_eq!(
                 gauge.weekly_label(now, |s| s.len() <= expected.len()),
@@ -514,7 +534,7 @@ mod tests {
         let now = 10_000.;
         let read =
             |at| BridgeGauge::from_reading(Some(39.), &json!(at), &Value::Null, now).unwrap();
-        assert_eq!(read(now - 600.).label(), "61% left this week");
+        assert_eq!(read(now - 600.).label(), "61% left");
         assert_eq!(read(now - 840.).label(), "61% left · 14m old");
         assert!(!read(now - 3_600.).stale());
         assert!(read(now - 3_660.).stale());

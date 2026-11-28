@@ -17,7 +17,7 @@
 //! imports, and a frame for each commit kept an idle pane drawing about every 8 s. What the
 //! session's own rows show changes with its own transcript and files (both in the snapshot); a
 //! commit that reaches only the database shows at the floor.
-use super::paths::{valid_id, Paths};
+use super::paths::{valid_session_id, Paths};
 use std::{
     fs,
     os::unix::fs::MetadataExt,
@@ -31,7 +31,7 @@ pub const FLOOR: f64 = 30.;
 pub const PROBE: f64 = 1.;
 
 /// A file's or folder's identity and state.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Stamp {
     dev: u64,
     ino: u64,
@@ -77,7 +77,7 @@ impl Snapshot {
             let stamp = Stamp::of(&path);
             (path, stamp)
         };
-        if valid_id(sid) {
+        if valid_session_id(sid) {
             let mut folders: Vec<PathBuf> = fs::read_dir(&paths.keep)
                 .into_iter()
                 .flatten()
@@ -108,6 +108,11 @@ impl Snapshot {
         let db = Stamp::identity(&paths.db);
         out.push((paths.db.clone(), db));
         Self(out)
+    }
+    pub(super) fn watching(mut self, sources: &[PathBuf]) -> Self {
+        self.0
+            .extend(sources.iter().map(|path| (path.clone(), Stamp::of(path))));
+        self
     }
     /// Also a number that stands for something outside the files above (the rollouts of another
     /// tool, say): the snapshot differs when it does.

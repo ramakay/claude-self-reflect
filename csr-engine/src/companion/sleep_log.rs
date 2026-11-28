@@ -12,7 +12,7 @@
 //! file (a link, a pipe or a folder there is skipped, and the file is opened without waiting, so
 //! that a pipe with no reader cannot stop a wake), and two panes of one session share it under
 //! a lock that is tried for a moment and then given up on: a line is lost before a pane waits.
-use super::{dormant::Focus, paths::valid_id, private};
+use super::{dormant::Focus, paths::valid_session_id as valid_id, private};
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,

@@ -768,6 +768,7 @@ pub fn watch(paths: Paths, args: &PaneArgs) -> anyhow::Result<()> {
                         unsafe { libc::alarm(1) };
                     }
                     TerminalGuard::restore();
+                    pane.release_vendor_view();
                     reload_error = Some(failed_exec(
                         || {
                             unsafe { libc::alarm(0) };
@@ -801,6 +802,11 @@ pub fn watch(paths: Paths, args: &PaneArgs) -> anyhow::Result<()> {
                 let state = send::session_state(&paths, agent);
                 absence.observe(followed, &state);
                 let moved = match state {
+                    send::Session::Id(next)
+                        if paths::vendor_session(sid).is_some_and(|(_, id)| next == id) =>
+                    {
+                        None
+                    }
                     send::Session::Id(next) if next != sid => Some(next),
                     _ => None,
                 };
@@ -811,6 +817,7 @@ pub fn watch(paths: Paths, args: &PaneArgs) -> anyhow::Result<()> {
                     watchdog.stop();
                     TerminalGuard::restore();
                     let argv: Vec<_> = std::env::args_os().skip(1).collect();
+                    pane.release_vendor_view();
                     reload_error = Some(failed_exec(
                         || {
                             unsafe { libc::alarm(0) };
@@ -956,7 +963,12 @@ pub fn watch(paths: Paths, args: &PaneArgs) -> anyhow::Result<()> {
                         let handed = wake_pipe
                             .as_ref()
                             .and_then(wake::Listener::hold_across_exec);
-                        let rest = dormant::rest_env(transcript.as_deref(), tail.offset(), handed);
+                        let mut rest =
+                            dormant::rest_env(transcript.as_deref(), tail.offset(), handed);
+                        if let Some(sources) = pane.release_vendor_view() {
+                            rest = dormant::rest_env(None, None, handed);
+                            rest.push((dormant::VENDOR_SOURCES, sources.into()));
+                        }
                         let failure = failed_exec(
                             || {
                                 unsafe { libc::alarm(0) };

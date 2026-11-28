@@ -15,6 +15,45 @@ const STATE_ERROR: &str = "neon-error:reader state";
 pub(crate) const READER_BUSY: &str = "neon-denied:reader busy";
 const READER_POLL: Duration = Duration::from_millis(250);
 
+#[cfg(test)]
+#[tokio::test]
+async fn qualified_reader_sessions_send_only_the_selected_vendors_transcript() {
+    use crate::companion::paths::Paths;
+    use std::{fs, os::unix::fs::PermissionsExt};
+    let home = tempfile::tempdir().unwrap();
+    let paths = Paths::new(home.path().into());
+    fs::create_dir_all(&paths.keep).unwrap();
+    fs::write(paths.keep.join("reader"), "neon").unwrap();
+    fs::write(paths.keep.join("agy-usage.json"), json!({"at":1000,"groups":[{"name":"Gemini Models","buckets":[{"window":"weekly","left":0.5}]}]}).to_string()).unwrap();
+    let binary = home.path().join("reader-fixture");
+    fs::write(
+        &binary,
+        include_str!("../../../tests/fixtures/companion/neon-agy.sh"),
+    )
+    .unwrap();
+    fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
+    let seat = Seat { paths, binary };
+    let mirrors = crate::mirror::transcripts_dir(seat.paths.db.parent().unwrap());
+    for vendor in ["codex", "agy"] {
+        let dir = mirrors.join(format!("agent-{vendor}"));
+        fs::create_dir_all(&dir).unwrap();
+        let row = json!({"type":"user","message":{"content":format!("{vendor} fixture message")}});
+        fs::write(
+            dir.join("same-id.jsonl.zst"),
+            zstd::stream::encode_all(format!("{row}\n").as_bytes(), 1).unwrap(),
+        )
+        .unwrap();
+    }
+    for (vendor, other) in [("codex", "agy"), ("agy", "codex")] {
+        seat.read(&format!("{vendor}:same-id"), "Read", 1000.)
+            .await
+            .unwrap();
+        let sent = fs::read_to_string(seat.paths.keep.join("neon/stdin")).unwrap();
+        assert!(sent.contains(&format!("{vendor} fixture message")));
+        assert!(!sent.contains(&format!("{other} fixture message")));
+    }
+}
+
 pub(crate) struct ReaderLock {
     _file: File,
 }
@@ -162,14 +201,21 @@ impl Seat {
             .thread
             .take()
             .filter(|_| gap.is_some_and(|s| s < 300.));
-        let transcript = paths
-            .transcript(session)
-            .ok_or("neon-error:no transcript")?;
+        let paths_for_read = paths.clone();
+        let sid = session.to_owned();
         let cursor = old.as_ref().map(|t| t.cursor.clone());
-        let view = tokio::task::spawn_blocking(move || view::read(&transcript, cursor.as_ref()))
-            .await
-            .map_err(|_| "neon-error:session view")?
-            .map_err(|_| "neon-error:session view")?;
+        let view = tokio::task::spawn_blocking(move || {
+            let mut vendor = crate::import::agent_transcripts::pane_source::View::default();
+            let transcript = if crate::companion::paths::vendor_session(&sid).is_some() {
+                vendor.refresh(&paths_for_read, &sid).map(Path::to_owned)
+            } else {
+                paths_for_read.transcript(&sid)
+            }
+            .ok_or("neon-error:no transcript")?;
+            view::read(&transcript, cursor.as_ref()).map_err(|_| "neon-error:session view")
+        })
+        .await
+        .map_err(|_| "neon-error:session view")??;
         let previous = old.filter(|_| view.resumed);
         if previous.is_none() && view.text.is_empty() {
             return Err("neon-error:empty view");

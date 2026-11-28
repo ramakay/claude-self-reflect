@@ -24,7 +24,7 @@ Earlier here
 13h ago · Verify companion history case 12
 ✓ 14h ago · Verify companion history case 13
 Bridge · 3 agents · 0 for Claude
-Codex ×2 · idle · 59% left this week
-Claude · idle · 48% left this week
+Codex ×2 · idle · 59% left · 3d 22h
+Claude · idle · 48% left · 3d 22h
 Bridge is off · w turns it on
  v usage  g bridge (0)  b theme  q close

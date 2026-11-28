@@ -1750,6 +1750,7 @@ fn changes_note(c: &Composition) -> String {
 const NO_THREADS: &str = "No threads yet: the session has said nothing out loud.";
 #[path = "usage_page.rs"]
 mod usage_page;
+use usage_page::with_layout;
 
 /// The figure's text rows: the closed pane's facts, or with `i` open one fact to a row.
 pub fn figure_text_rows(
@@ -2212,17 +2213,6 @@ fn history_mark(outcome: &str) -> Option<&'static str> {
 /// Under an "Earlier here" heading every row was asked, so the lead-in is noise.
 fn earlier_intent(intent: &str) -> &str {
     intent.strip_prefix("you asked: ").unwrap_or(intent)
-}
-/// A figure that asks for the older ring layouts when `rings` is true.
-fn with_layout(mut figure: Value, rings: &Value, native_window: &Value) -> Value {
-    if *rings == true {
-        figure["layout"] = json!("rings");
-    }
-    // The window Claude Code's own auto-compact works to, when settings or its env var set one.
-    if figure["ctx"].is_object() && native_window.as_f64().is_some_and(|w| w > 0.) {
-        figure["ctx"]["window"] = native_window.clone();
-    }
-    figure
 }
 /// A figure carrying the outlook of its windows (`forecast::outlook`'s shape): the dashboard's
 /// headline and window lines, and for the circles of the older layouts a short caption each.
@@ -3697,7 +3687,10 @@ pub fn draw(
         figure_floor.max(mid_min_h(&c.figure))
     };
     // `i` adds a card of the figure's facts, one to a line, under the figure.
-    let fig_detail_all: Vec<String> = if open.figure && open.usage && (dash.is_none() || no_reading)
+    let fig_detail_all: Vec<String> = if open.figure
+        && open.usage
+        && (dash.is_none() || no_reading)
+        && usage_page::vendor_rows(c).is_none()
     {
         figure_detail_lines(c, open.gauge)
             .iter()
@@ -5567,6 +5560,13 @@ fn figure(
     narrow: bool,
     dash_fit: DashFit,
 ) -> Option<FigureInfo> {
+    if let Some(rows) = usage_page::vendor_rows(data) {
+        panel(c, y, h, t);
+        for (i, row) in rows.iter().enumerate() {
+            single(c, f, row, IX, y + 28. + i as f32 * 22., IW, 15., t.ink, t);
+        }
+        return None;
+    }
     let g = &data.figure;
     if let Some(mut plan) = dash_plan(f, data, t) {
         plan.fit(dash_fit);

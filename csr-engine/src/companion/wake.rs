@@ -27,7 +27,7 @@
 //! Threat model: the same user. `keep` is CSR's private folder, so a link among its ancestors is
 //! accepted (the home folder may be a link to another disk); `panes` itself must be a real folder
 //! of ours, made 0700, or no pipe is used.
-use super::paths::valid_id;
+use super::paths::valid_session_id as valid_id;
 use std::{
     fs,
     io::{Read, Write},

@@ -24,6 +24,39 @@ use crate::bridge::store::{self, BridgeStore, InboxState, ItemView, SessionRecor
 const ROOM_BUDGET: Duration = Duration::from_millis(80);
 const DEFAULT_MUTE_SECS: f64 = 3600.0;
 
+pub(super) fn attach_running_tool(
+    bridge: &mut super::bridge_view::BridgeSnapshot,
+    sid: &str,
+    tool: &Value,
+) {
+    let sid = super::paths::vendor_session(sid).map_or(sid, |(_, id)| id);
+    let lane = bridge.card.viewer_lane();
+    let (Some(name), Some(at)) = (tool["name"].as_str(), tool["at"].as_f64()) else {
+        return;
+    };
+    let Some(turn) = bridge
+        .turns
+        .iter_mut()
+        .find(|t| t.open && t.origin_session == sid && at >= t.started_at)
+    else {
+        return;
+    };
+    let line = format!("{name} · running");
+    let after_waiting = usize::from(turn.status.waiting() && !turn.steps.is_empty());
+    turn.steps.insert(after_waiting, line);
+    if turn.steps.len() > 3 {
+        turn.steps.pop();
+        turn.overflow += 1;
+    }
+    turn.detail
+        .insert(0, json!({"heading":"Running tool", "line":name}));
+    if let Some(node) = bridge.card.nodes.iter_mut().find(|n| n.lane == lane) {
+        node.event_id
+            .get_or_insert_with(String::new)
+            .push_str(&format!(";tool:{at}:{name}"));
+    }
+}
+
 mod card;
 pub use card::{BridgeCardSnapshot, BridgeGauge, BridgeLane, BridgeNode};
 mod turns;
@@ -290,6 +323,8 @@ fn build_threaded_rows(
 /// Read the room's current live bridge snapshot for the companion pane.
 /// When the bridge is off, never opens `bridge.db`.
 pub fn load_snapshot(keep: &Path, repo: &Path, viewer_sid: &str, now: f64) -> BridgeSnapshot {
+    let qualified = viewer_sid;
+    let viewer_sid = super::paths::vendor_session(qualified).map_or(qualified, |(_, id)| id);
     if !scope::is_enabled(keep) {
         return BridgeSnapshot::default();
     }
@@ -356,7 +391,7 @@ pub fn load_snapshot(keep: &Path, repo: &Path, viewer_sid: &str, now: f64) -> Br
             })
         })
         .collect();
-    let card = BridgeCardSnapshot::from_room(viewer_sid, &snap.peers, card_items, &rows, now);
+    let card = BridgeCardSnapshot::from_room(qualified, &snap.peers, card_items, &rows, now);
     BridgeSnapshot {
         action_notice: None,
         enabled: true,
@@ -640,17 +675,14 @@ pub fn toggle_bridge(keep: &Path, home: &Path) -> Result<bool, String> {
 
 /// Mute or unmute the first non-self peer in this repo's room (`u` key).
 pub fn toggle_mute_peer(keep: &Path, repo: &Path, viewer_sid: &str, now: f64) -> Option<String> {
+    let viewer_sid = super::paths::vendor_session(viewer_sid).map_or(viewer_sid, |(_, id)| id);
     if !scope::is_enabled(keep) {
         return None;
     }
     let (room, _) = scope::resolve_room(repo, Instant::now() + ROOM_BUDGET)?;
     let store = BridgeStore::open(&store::default_path(keep)).ok()?;
     let snap = store.room_snapshot(&room, Some(viewer_sid), 0, now).ok()?;
-    let target = snap
-        .peers
-        .iter()
-        .find(|p| p.session != viewer_sid)
-        .or_else(|| snap.peers.first())?;
+    let target = snap.peers.iter().find(|p| p.session != viewer_sid)?;
     let is_muted = target.muted_until.is_some_and(|u| u > now);
     let next_until = if is_muted {
         None
@@ -724,8 +756,9 @@ pub fn accept_handoff_offer(
     } else {
         viewer_sid
     };
+    let (provider, sid) = super::paths::vendor_session(sid).unwrap_or((Provider::Claude, sid));
     let origin = Origin {
-        provider: Provider::Claude,
+        provider,
         session: sid.to_string(),
         worktree,
     };

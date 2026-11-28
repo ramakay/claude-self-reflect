@@ -12,8 +12,8 @@
 [48;2;18;20;23m[38;2;242;244;246m○ Port the export test · failed · 85m · 6 tools                                                     [0m
 [48;2;18;20;23m[38;2;242;244;246m○ Summarize the logs · completed · 90m · 2 tools                                                    [0m
 [48;2;18;20;23m[38;2;242;244;246mBridge · 3 agents · 0 for Claude                                                                    [0m
-[48;2;18;20;23m[38;2;242;244;246mCodex ×2 · idle · 59% left this week                                                                [0m
-[48;2;18;20;23m[38;2;242;244;246mClaude · context 8% · idle · 38% left this week                                                     [0m
+[48;2;18;20;23m[38;2;242;244;246mCodex ×2 · idle · 59% left · 3d 22h                                                                 [0m
+[48;2;18;20;23m[38;2;242;244;246mClaude · context 8% · idle · 38% left · 3d 22h                                                      [0m
 [48;2;18;20;23m[38;2;242;244;246mBridge is off · w turns it on                                                                       [0m
 [48;2;18;20;23m[38;2;242;244;246m                                                                                                    [0m
 [48;2;18;20;23m[38;2;242;244;246m                                                                                                    [0m

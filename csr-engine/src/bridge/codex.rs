@@ -630,12 +630,20 @@ fn extract_message_text(content: &Value) -> Option<String> {
 
 /// Entrypoint for `csr-engine companion bridge hook codex <event>` reading stdin.
 pub fn handle_hook_stdio(keep: &Path, event: &str) -> Result<()> {
-    if !scope::is_enabled(keep) {
+    if event != "session-start" && !scope::is_enabled(keep) {
         return Ok(());
     }
     let mut raw = String::new();
     let _ = std::io::stdin().read_to_string(&mut raw);
     let input: CodexHookInput = serde_json::from_str(&raw).unwrap_or_default();
+    if event == "session-start" && !is_subagent_source(input.source.as_deref()) {
+        super::pane_start::start(
+            keep,
+            Provider::Codex,
+            input.session_id.as_deref(),
+            input.cwd.as_deref(),
+        );
+    }
     let stdout = std::io::stdout();
     let mut lock = stdout.lock();
     let _ = handle_hook_at(keep, event, &input, &mut lock, store::now_secs());

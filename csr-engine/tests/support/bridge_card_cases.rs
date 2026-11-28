@@ -233,6 +233,111 @@ fn words(pane: &Pane) -> String {
 }
 
 #[test]
+fn qualified_vendor_panes_read_the_selected_session_and_address_its_viewer() {
+    set_cell_override(Some((26, 58)));
+    for (provider, label) in [(Provider::Codex, "Codex"), (Provider::Agy, "Neon")] {
+        let room = Room::new(true);
+        let id = "vendor-fixture";
+        let sid = format!("{}:{id}", provider.as_str());
+        let viewer = Origin {
+            provider,
+            session: id.into(),
+            worktree: room.peer.worktree.clone(),
+        };
+        store::explicit_join(&room.store, &room.room, &viewer, None, NOW - 5.).unwrap();
+        room.store
+            .publish(
+                PublishRequest {
+                    room: room.room.clone(),
+                    origin: room.peer.clone(),
+                    kind: ItemKind::Ask,
+                    summary: "Review the pane".into(),
+                    data: json!({}),
+                    to: Some(id.into()),
+                    body: None,
+                    enforce_body_cap: true,
+                    trust: Trust::Observed,
+                    event_key: "pane ask".into(),
+                    caused_by: None,
+                    observed_at: NOW - 2.,
+                    ttl_secs: None,
+                },
+                Some(&room.paths.keep),
+            )
+            .unwrap();
+        let dir = csr_engine::mirror::transcripts_dir(room.paths.db.parent().unwrap())
+            .join(format!("agent-{}", provider.as_str()));
+        fs::create_dir_all(&dir).unwrap();
+        let row = format!(
+            "{}\n",
+            json!({"type":"user","timestamp":"2026-10-18T10:00:00Z","message":{"content":"Read this session only"}})
+        );
+        fs::write(
+            dir.join(format!("{id}.jsonl.zst")),
+            zstd::stream::encode_all(row.as_bytes(), 3).unwrap(),
+        )
+        .unwrap();
+        let mut a = args("main", &sid, 35, 30);
+        a.repo = room.repo.clone();
+        let mut pane = Pane::new(room.paths.clone(), &a);
+        pane.pixels = true;
+        pane.enable_cards();
+        pane.frame(35, 30, NOW);
+        assert_eq!(fs::read_to_string(pane.transcript().unwrap()).unwrap(), row);
+        let home = words(&pane);
+        for expected in [format!("1 for {label}"), format!("{label} · you")] {
+            assert!(home.contains(&expected), "{expected}: {home}");
+        }
+        a.page = "usage".into();
+        let mut usage = Pane::new(room.paths.clone(), &a);
+        usage.pixels = true;
+        usage.enable_cards();
+        usage.frame(35, 30, NOW);
+        let shown = words(&usage);
+        assert!(
+            shown.contains("Context and compaction are available in Claude sessions."),
+            "{shown}"
+        );
+        assert!(!shown.contains("context 8%") && !shown.contains("300k"));
+        if let Some(shots) = std::env::var_os("CSR_VENDOR_PANE_SHOTS") {
+            for (version, bin) in [
+                ("after", Some(env!("CARGO_BIN_EXE_csr-engine").into())),
+                ("before", std::env::var_os("CSR_BRIDGE_BEFORE")),
+            ] {
+                let Some(bin) = bin else { continue };
+                for page in ["main", "usage"] {
+                    let target =
+                        Path::new(&shots).join(format!("{version}-{}-{page}", provider.as_str()));
+                    let result = Command::new(&bin)
+                        .env("HOME", &room.paths.home)
+                        .env("CSR_COMPANION_CELL", "26x58")
+                        .args(["companion", "pane", "--repo"])
+                        .arg(&room.repo)
+                        .args([
+                            "--sid",
+                            &sid,
+                            "--cols",
+                            "35",
+                            "--rows",
+                            "30",
+                            "--now",
+                            &NOW.to_string(),
+                            "--page",
+                            page,
+                            "--png",
+                        ])
+                        .arg(target)
+                        .output()
+                        .unwrap();
+                    assert!(result.status.success(), "{result:?}");
+                }
+            }
+        }
+    }
+    set_cell_override(None);
+}
+
+#[test]
 fn weekly_labels_end_before_the_next_vendor_mark() {
     set_cell_override(Some((26, 58)));
     let room = Room::new(false);
@@ -299,8 +404,8 @@ fn home_and_usage_show_measured_words_in_both_themes_and_heights() {
                         "Bridge",
                         "Claude",
                         "Neon",
-                        "90% left this week",
-                        "39% left · 14m old",
+                        "90% left",
+                        "39% left · 1d 0h",
                         "for Claude",
                     ]
                 };
@@ -360,13 +465,7 @@ fn home_and_usage_show_measured_words_in_both_themes_and_heights() {
                     1
                 );
                 let bridge = words(&pane);
-                for required in [
-                    "Bridge",
-                    "Claude",
-                    "Neon",
-                    "90% left this week",
-                    "for Claude",
-                ] {
+                for required in ["Bridge", "Claude", "Neon", "90% left", "for Claude"] {
                     assert!(bridge.contains(required), "{required}: {bridge}");
                 }
                 if mode == "on" {
@@ -389,7 +488,7 @@ fn home_and_usage_show_measured_words_in_both_themes_and_heights() {
                             && !bridge.contains("Now ·"),
                         "{bridge}"
                     );
-                    assert!(home.contains("59% left this week"), "{home}");
+                    assert!(home.contains("59% left"), "{home}");
                     assert!(
                         !home
                             .split_whitespace()
@@ -561,7 +660,7 @@ fn old_meter_uses_the_muted_ink_and_a_missing_meter_draws_no_number() {
         let run = metrics
             .text_runs
             .iter()
-            .find(|r| r.4 == "39% left · 61m old")
+            .find(|r| r.4 == "39% left · 1d 0h")
             .expect("stale gauge label");
         let png = image::load_from_memory(&pane.placed[0].png)
             .unwrap()

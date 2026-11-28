@@ -8,10 +8,10 @@ answering: “wait, hold that”
 The last look found nothing. 0 of 1
 looks end this way.
 Bridge · 3 agents · 0 for Claude
-Codex ×2 · idle · 59% left this
-week
-Claude · idle · 48% left this week
+Codex ×2 · idle · 59% left · 3d 22h
+Claude · idle · 48% left · 3d 22h
 Bridge is off · w turns it on
+
 
 
 

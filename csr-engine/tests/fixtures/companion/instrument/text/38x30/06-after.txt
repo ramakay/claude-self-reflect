@@ -23,8 +23,8 @@ far.
 Story · refreshed 1m ago
 Text parity is ready for review.
 Bridge · 3 agents · 0 for Claude
-Codex ×2 · idle · 59% left this week
+Codex ×2 · idle · 59% left · 3d 22h
 Claude · context 6% · idle · 48% left
-this week
+· 3d 22h
 Bridge is off · w turns it on
  v usage g bridge (0) b theme q close

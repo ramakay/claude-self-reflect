@@ -147,7 +147,7 @@ pub(super) fn policy(engine: &Engine, path: &Path) -> Result<&'static str> {
     )
 }
 
-fn indexed(db: &Storage, projects: &Path, workspace: &Path) -> Result<bool> {
+pub(crate) fn indexed(db: &Storage, projects: &Path, workspace: &Path) -> Result<bool> {
     if !workspace.is_absolute() {
         return Ok(false);
     }
@@ -254,6 +254,15 @@ fn read(path: &Path, allowed: impl FnOnce(&Path) -> Result<bool>) -> Result<Opti
         }
     }
     Ok(Some(session))
+}
+
+pub(super) fn pane_rows(path: &Path, keep: &Path) -> Result<Vec<Value>> {
+    let session = read(path, |workspace| {
+        Ok(!workspace.starts_with(keep.join("neon/work")))
+    })?
+    .context("reader workspace")?;
+    anyhow::ensure!(!session.unreadable_text, "incomplete agy transcript");
+    Ok(session.rows)
 }
 
 fn unindex_reader(engine: &Engine, sid: &str) -> Result<()> {

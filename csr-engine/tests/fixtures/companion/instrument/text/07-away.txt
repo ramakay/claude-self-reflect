@@ -22,8 +22,8 @@ Text parity is ready for review.
 + render/instrument.rs · meta ⌗7625eed7
 ! render/instrument.rs · draw unverified
 Bridge · 3 agents · 0 for Claude
-Codex ×2 · idle · 59% left this week
-Claude · context 19% · idle · 46% left this week
+Codex ×2 · idle · 59% left · 3d 22h
+Claude · context 19% · idle · 46% left · 3d 22h
 Bridge is off · w turns it on
 
 

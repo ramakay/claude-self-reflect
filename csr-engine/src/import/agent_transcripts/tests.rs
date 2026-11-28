@@ -56,12 +56,22 @@ fn deleted_codex_rollout_opens_in_native_views() {
     )
     .unwrap();
     let db = Storage::open_memory().unwrap();
+    let mut paths = crate::companion::paths::Paths::new(dir.into());
+    paths.db = dir.join("test.db");
+    let mut pane = pane_source::View::default();
+    let sid = "codex:codex-fixture";
+    assert!(fs::read_to_string(pane.refresh(&paths, sid).unwrap())
+        .unwrap()
+        .contains("Check the queue"));
     capture_codex(&db, dir, &projects, &path).unwrap();
     let mirror = crate::mirror::transcripts_dir(dir).join("agent-codex/codex-fixture.jsonl.zst");
     assert!(source_note(&mirror, Some(dir))
         .unwrap()
         .contains("still present"));
     fs::remove_file(path).unwrap();
+    assert!(fs::read_to_string(pane.refresh(&paths, sid).unwrap())
+        .unwrap()
+        .contains("The queue is empty."));
     assert!(source_note(&mirror, Some(dir)).unwrap().contains("is gone"));
     for id in ["codex:codex-fixture", "codex-fixture"] {
         assert!(view(&projects, dir, id, "yourasks").contains("Check the queue"));
@@ -78,6 +88,38 @@ fn var(mut v: u64) -> Vec<u8> {
     }
     out.push(v as u8);
     out
+}
+
+#[test]
+fn pane_reads_live_agy_steps_and_tracks_wal_commits() {
+    let home = tempfile::tempdir().unwrap();
+    let paths = crate::companion::paths::Paths::new(home.path().into());
+    let vendor = home.path().join(".gemini/antigravity-cli/conversations");
+    fs::create_dir_all(&vendor).unwrap();
+    let db = fixture(&vendor.join("fixture.db"), home.path(), "Which session?");
+    let mut view = pane_source::View::default();
+    let text = fs::read_to_string(view.refresh(&paths, "agy:fixture").unwrap()).unwrap();
+    assert!(text.contains("Which session?"));
+    db.execute(
+        "insert into steps values(2,14,?)",
+        [wire(19, &wire(2, b"Another turn"))],
+    )
+    .unwrap();
+    let frozen = view.refresh(&paths, "agy:fixture").unwrap().to_owned();
+    assert!(fs::read_to_string(&frozen)
+        .unwrap()
+        .contains("Another turn"));
+    let observed: Vec<(std::path::PathBuf, Option<crate::companion::gate::Stamp>)> =
+        serde_json::from_str(&view.release().unwrap()).unwrap();
+    assert!(!frozen.exists());
+    db.execute(
+        "insert into steps values(3,14,?)",
+        [wire(19, &wire(2, b"Wake the pane"))],
+    )
+    .unwrap();
+    assert!(observed
+        .iter()
+        .any(|(p, stamp)| crate::companion::gate::Stamp::of(p) != *stamp));
 }
 fn wire(n: u64, data: &[u8]) -> Vec<u8> {
     [var(n * 8 + 2), var(data.len() as u64), data.to_vec()].concat()

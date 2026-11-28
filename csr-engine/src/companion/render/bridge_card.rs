@@ -20,6 +20,19 @@ pub(crate) fn compact(b: &BridgeSnapshot) -> bool {
 }
 
 const SOLO_NOTE: &str = "No other agents here · g bridge";
+fn vendor_view(b: &BridgeSnapshot) -> bool {
+    b.card.viewer() != crate::bridge::item::Provider::Claude
+}
+fn solo_note(b: &BridgeSnapshot) -> String {
+    if vendor_view(b) {
+        format!(
+            "{} · you · g bridge",
+            b.card.addressed_heading().trim_start_matches("For ")
+        )
+    } else {
+        SOLO_NOTE.into()
+    }
+}
 
 pub(super) fn header(b: &BridgeSnapshot) -> String {
     let n = b.card.agent_count;
@@ -27,17 +40,12 @@ pub(super) fn header(b: &BridgeSnapshot) -> String {
         "{n} agent{} · {} for {}",
         if n == 1 { "" } else { "s" },
         b.card.waiting_rows.len(),
-        super::super::bridge_view::provider_display(b.card.viewer())
+        b.card.addressed_heading().trim_start_matches("For ")
     )
 }
 
 /// Only the displayed age and the grey threshold affect cached pictures.
 pub(super) fn quantize_ages(b: &mut BridgeSnapshot, now: f64) {
-    if compact(b) {
-        for g in b.card.weekly.iter_mut().flatten() {
-            g.resets_at = g.reset_units(now).map(|(n, unit)| (n * unit) as f64);
-        }
-    }
     for g in b
         .card
         .nodes
@@ -45,6 +53,7 @@ pub(super) fn quantize_ages(b: &mut BridgeSnapshot, now: f64) {
         .filter_map(|n| n.gauge.as_mut())
         .chain(b.card.weekly.iter_mut().flatten())
     {
+        g.resets_at = g.reset_units(now).map(|(n, unit)| (n * unit) as f64);
         g.age_seconds = match g.age_seconds {
             age if age <= 600. => 0.,
             3600. => 3600.,
@@ -81,13 +90,6 @@ pub(super) fn deadlines(b: &BridgeSnapshot, context_at: Option<f64>, now: f64, d
         });
     }
     due.extend(b.card.waiting_deadline);
-    if compact(b) {
-        for g in b.card.weekly.iter().flatten() {
-            if let (Some(reset), Some((n, unit))) = (g.resets_at, g.reset_units(now)) {
-                due.push(reset - (n * unit) as f64 + 0.01);
-            }
-        }
-    }
     for g in b
         .card
         .nodes
@@ -95,6 +97,10 @@ pub(super) fn deadlines(b: &BridgeSnapshot, context_at: Option<f64>, now: f64, d
         .filter_map(|n| n.gauge)
         .chain(b.card.weekly.into_iter().flatten())
     {
+        if let (Some(reset), Some((n, unit))) = (g.resets_at, g.reset_units(now)) {
+            // Whole-minute and whole-hour labels need at most the pane's normal probe cadence.
+            due.push((reset - (n * unit) as f64 + 0.01).max(now + crate::companion::gate::PROBE));
+        }
         let at = now - g.age_seconds;
         due.push(if g.age_seconds <= 600. {
             at + 600.01
@@ -132,11 +138,13 @@ pub(super) fn height(b: &BridgeSnapshot) -> f32 {
     } else {
         ITEM_H
     };
-    if b.enabled && list == 0. {
-        ROW_TOP
-    } else {
-        ROW_TOP + list + 32.
-    }
+    let meter = if vendor_view(b) { 42. } else { 0. };
+    meter
+        + if b.enabled && list == 0. {
+            ROW_TOP
+        } else {
+            ROW_TOP + list + 32.
+        }
 }
 
 fn color(lane: BridgeLane, t: &Tokens) -> Rgba {
@@ -191,7 +199,16 @@ fn name(b: &BridgeSnapshot, index: usize) -> String {
     if b.card.folded_nodes > 0 && index + 1 == b.card.nodes.len() {
         format!("{} +{}", n.name, b.card.folded_nodes)
     } else {
-        n.name.clone()
+        if n.lane == b.card.viewer_lane()
+            && b.card.viewer() != crate::bridge::item::Provider::Claude
+        {
+            format!(
+                "{} · you",
+                b.card.addressed_heading().trim_start_matches("For ")
+            )
+        } else {
+            n.name.clone()
+        }
     }
 }
 
@@ -213,7 +230,7 @@ pub(super) fn node_lines(b: &BridgeSnapshot, now: f64) -> Vec<String> {
         let gauge = n
             .gauge
             .as_ref()
-            .map(|g| g.label())
+            .map(|g| g.node_label(now, |_| true))
             .unwrap_or_else(|| "no reading".into());
         let activity = activity(n, now);
         let name = name(b, index);
@@ -229,7 +246,8 @@ pub(super) fn node_lines(b: &BridgeSnapshot, now: f64) -> Vec<String> {
 }
 
 pub(super) fn text_rows(b: &BridgeSnapshot, cols: usize, now: f64) -> Vec<String> {
-    if compact(b) {
+    let mut lines = vec![];
+    if compact(b) || vendor_view(b) {
         let width = cols.saturating_sub(2) / 3;
         let mut labels = Vec::new();
         let mut values = Vec::new();
@@ -246,19 +264,26 @@ pub(super) fn text_rows(b: &BridgeSnapshot, cols: usize, now: f64) -> Vec<String
             labels.push(format!("{label:<width$}"));
             values.push(format!("{value:<width$}"));
         }
-        let note = if !b.enabled && cols >= 49 {
+        let note = if vendor_view(b) {
+            solo_note(b)
+        } else if !b.enabled && cols >= 49 {
             format!("{SOLO_NOTE} · Bridge off · w on")
         } else if cols < SOLO_NOTE.chars().count() {
             "Solo · g bridge".into()
         } else {
             SOLO_NOTE.into()
         };
-        return [labels.join(" "), values.join(" "), note]
-            .iter()
-            .map(|line| super::text::fit(line.trim_end(), cols))
-            .collect();
+        lines.extend(
+            [labels.join(" "), values.join(" ")]
+                .iter()
+                .map(|line| super::text::fit(line.trim_end(), cols)),
+        );
+        if compact(b) {
+            lines.push(super::text::fit(&note, cols));
+            return lines;
+        }
     }
-    let mut lines = vec![format!("Bridge · {}", header(b))];
+    lines.push(format!("Bridge · {}", header(b)));
     lines.extend(node_lines(b, now));
     if b.enabled {
         if let Some(r) = b.card.first_waiting().and_then(|i| b.rows.get(i)) {
@@ -383,7 +408,10 @@ pub(super) fn draw_nodes(
                 if fill > 0. {
                     canvas.rrect(x - bar / 2., bar_y, fill, 5., 2.5, col);
                 }
-                (g.label(), if g.stale() { t.faint } else { t.ink })
+                (
+                    g.node_label(now, |s| f.width(s, st) <= width - 3.),
+                    if g.stale() { t.faint } else { t.ink },
+                )
             }
             None => ("no reading".into(), t.quiet),
         };
@@ -402,7 +430,7 @@ pub(super) fn draw(
 ) {
     let h = height(b);
     panel(canvas, y, h, t);
-    if compact(b) {
+    if compact(b) || vendor_view(b) {
         let width = IW / 3.;
         for (i, (name, gauge)) in LANES.into_iter().zip(b.card.weekly).enumerate() {
             let x = IX + i as f32 * width;
@@ -452,9 +480,11 @@ pub(super) fn draw(
                 A::L,
             );
         }
+    }
+    if compact(b) {
         canvas.text(
             f,
-            SOLO_NOTE,
+            &solo_note(b),
             IX,
             y + 59.,
             sans(13., t.regular),
@@ -474,6 +504,7 @@ pub(super) fn draw(
         }
         return;
     }
+    let y = if vendor_view(b) { y + 42. } else { y };
     canvas.text(f, "Bridge", IX, y + 31., serif(22.5, t.bold), t.ink, A::L);
     canvas.text(
         f,

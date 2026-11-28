@@ -29,7 +29,7 @@ fn header(b: &BridgeSnapshot) -> String {
         "{} · {} for {}",
         names.join(", "),
         b.card.waiting_rows.len(),
-        super::super::bridge_view::provider_display(b.card.viewer())
+        b.card.addressed_heading().trim_start_matches("For ")
     )
 }
 

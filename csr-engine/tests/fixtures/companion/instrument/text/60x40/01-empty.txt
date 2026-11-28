@@ -24,8 +24,8 @@ evidenced work.
 Which approach did we reject? Retrieve alternatives and
 their reasons.
 Bridge · 3 agents · 0 for Claude
-Codex ×2 · idle · 59% left this week
-Claude · idle · 48% left this week
+Codex ×2 · idle · 59% left · 3d 22h
+Claude · idle · 48% left · 3d 22h
 Bridge is off · w turns it on
 
 

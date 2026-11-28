@@ -138,13 +138,21 @@ fn resolve_stdin_room(input: &AgyHookInput) -> Option<(String, String, String)> 
 pub fn handle_hook_stdio(keep: &Path, event: &str) -> Result<()> {
     let stdout = std::io::stdout();
     let mut lock = stdout.lock();
-    if !scope::is_enabled(keep) {
+    if event != "session-start" && !scope::is_enabled(keep) {
         write_empty(&mut lock);
         return Ok(());
     }
     let mut raw = String::new();
     let _ = std::io::stdin().read_to_string(&mut raw);
     let input: AgyHookInput = serde_json::from_str(&raw).unwrap_or_default();
+    if event == "session-start" && !is_subagent(&input) {
+        super::pane_start::start(
+            keep,
+            Provider::Agy,
+            input.conversation_id.as_deref(),
+            input.cwd.as_deref(),
+        );
+    }
     if handle_hook_at(keep, event, &input, &mut lock, store::now_secs()).is_err() {
         write_empty(&mut lock);
     }

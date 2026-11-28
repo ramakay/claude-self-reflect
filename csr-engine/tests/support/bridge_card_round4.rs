@@ -109,7 +109,7 @@ fn solo_live_and_off_home_render_the_right_words_at_both_sizes_and_themes() {
                         "Neon",
                         "working · 6m",
                         "window 84% full",
-                        "59% left this week",
+                        "59% left",
                         "1 for Claude",
                         "For Claude",
                         "Choose a test fixture",
@@ -122,8 +122,7 @@ fn solo_live_and_off_home_render_the_right_words_at_both_sizes_and_themes() {
                     );
                 } else {
                     assert!(
-                        home.contains("Bridge is off · w turns it on")
-                            && home.contains("59% left this week"),
+                        home.contains("Bridge is off · w turns it on") && home.contains("59% left"),
                         "{home}"
                     );
                     assert!(

@@ -825,7 +825,8 @@ pub fn rest_env(
     env
 }
 /// The variables `rest_env` sets, for the exec back.
-const REST_VARS: [&str; 3] = [TRANSCRIPT, MARK, WAKE_FD];
+pub(super) const VENDOR_SOURCES: &str = "CSR_PANE_REST_VENDOR_SOURCES";
+const REST_VARS: [&str; 4] = [TRANSCRIPT, MARK, WAKE_FD, VENDOR_SOURCES];
 pub fn encode_mark(mark: Option<Mark>) -> String {
     mark.map_or_else(|| "none".into(), |offset| offset.to_string())
 }
@@ -894,6 +895,10 @@ pub fn run(paths: Paths, args: &PaneArgs) -> anyhow::Result<()> {
         let _ = execute!(io::stdout(), EnableMouseCapture, EnableFocusChange);
     }
     let transcript = transcript_of(&paths, sid);
+    let vendor_sources: Vec<(PathBuf, Option<super::gate::Stamp>)> = std::env::var(VENDOR_SOURCES)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
     let told = told_mark(std::env::var_os(TRANSCRIPT), std::env::var(MARK).ok());
     let mut tail = Tail::at(
         transcript.clone(),
@@ -964,6 +969,13 @@ pub fn run(paths: Paths, args: &PaneArgs) -> anyhow::Result<()> {
         // time must not starve the pid file or the transcript.
         let now = Instant::now();
         if beat.due(now) {
+            if vendor_sources
+                .iter()
+                .any(|(p, stamp)| super::gate::Stamp::of(p) != *stamp)
+            {
+                why = "vendor transcript changed".into();
+                break;
+            }
             if let Some(path) = &pid_file.path {
                 watch::touch(path);
             }

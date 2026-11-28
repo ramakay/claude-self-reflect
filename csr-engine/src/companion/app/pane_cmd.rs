@@ -156,7 +156,12 @@ fn herdr_pane(out: &Ran) -> Option<Value> {
 /// A herdr split beside this pane: a real side pane in the terminal, where the session strip and
 /// the date axes draw in pixels. One per tab: an older pane is closed and opened fresh, so it
 /// follows this session.
-async fn open_herdr_pane(cx: &Ctx, outside: &dyn Outside, cwd: &str) -> bool {
+pub(crate) async fn open_herdr_pane(
+    sid: &str,
+    outside: &dyn Outside,
+    cwd: &str,
+    automatic_agent: bool,
+) -> bool {
     let Some(me) = outside.env("HERDR_PANE_ID") else {
         return false;
     };
@@ -198,9 +203,22 @@ async fn open_herdr_pane(cx: &Ctx, outside: &dyn Outside, cwd: &str) -> bool {
     for pane in listed["result"]["panes"].as_array().into_iter().flatten() {
         let label = pane["label"].as_str();
         if pane["tab_id"].as_str() == Some(tab) && matches!(label, Some(LABEL | "Shifts")) {
+            if automatic_agent {
+                return true;
+            }
             if let Some(id) = pane["pane_id"].as_str() {
                 run(&["pane", "close", id]).await;
             }
+        }
+    }
+    if automatic_agent {
+        let layout = run(&["pane", "layout", "--pane", &me]).await;
+        let width = layout
+            .filter(|r| r.code == 0)
+            .and_then(|r| serde_json::from_str::<Value>(&r.stdout).ok())
+            .and_then(|v| v["result"]["layout"]["area"]["width"].as_u64());
+        if width.is_none_or(|w| w < 144) {
+            return false;
         }
     }
     let split = run(&[
@@ -225,10 +243,10 @@ async fn open_herdr_pane(cx: &Ctx, outside: &dyn Outside, cwd: &str) -> bool {
     let Some(id) = id else {
         return false;
     };
-    run(&["pane", "rename", &id, LABEL]).await;
+    let renamed = run(&["pane", "rename", &id, LABEL]).await;
     // The engine's watch catches a failing frame and re-execs when its binary changes, so the
     // split survives both a broken frame and an engine update.
-    run(&[
+    let started = run(&[
         "pane",
         "run",
         &id,
@@ -239,11 +257,17 @@ async fn open_herdr_pane(cx: &Ctx, outside: &dyn Outside, cwd: &str) -> bool {
         cwd,
         "--watch",
         "--sid",
-        &cx.sid,
+        sid,
         "--agent",
         &me,
     ])
     .await;
+    if automatic_agent
+        && (renamed.is_none_or(|r| r.code != 0) || started.is_none_or(|r| r.code != 0))
+    {
+        run(&["pane", "close", &id]).await;
+        return false;
+    }
     true
 }
 
@@ -279,7 +303,7 @@ pub(crate) fn hint(cx: &Ctx) -> Option<&'static str> {
 
 /// Open the pane: a herdr split when there is one, else Claude Code's own pane. Says which.
 pub(crate) async fn open_pane(cx: &Ctx, outside: &dyn Outside, cwd: &str) -> Opened {
-    if open_herdr_pane(cx, outside, cwd).await {
+    if open_herdr_pane(&cx.sid, outside, cwd, false).await {
         return Opened::Herdr;
     }
     let opened = cx

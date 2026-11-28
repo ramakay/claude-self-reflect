@@ -189,6 +189,13 @@ fn send_draft_to(
 pub fn attached_session(paths: &Paths, agent: &str) -> Option<String> {
     attached_session_with(paths, agent, &herdr)
 }
+fn foreground_args(info: &Value) -> Option<&[Value]> {
+    let p = &info["result"]["process_info"];
+    let leader = array(&p["foreground_processes"])
+        .iter()
+        .find(|r| r["pid"] == p["foreground_process_group_id"])?;
+    leader["argv"].as_array().map(Vec::as_slice)
+}
 /// `attached_session` through `call`, the function that runs herdr's CLI.
 pub fn attached_session_with(
     paths: &Paths,
@@ -197,11 +204,7 @@ pub fn attached_session_with(
 ) -> Option<String> {
     let info: Value =
         serde_json::from_str(&call(&["pane", "process-info", "--pane", agent])?).ok()?;
-    let p = &info["result"]["process_info"];
-    let leader = array(&p["foreground_processes"])
-        .iter()
-        .find(|r| r["pid"] == p["foreground_process_group_id"])?;
-    let args = array(&leader["argv"]);
+    let args = foreground_args(&info)?;
     if args.len() < 2 || Path::new(string(&args[0])).file_name()? != "claude" {
         return None;
     }
@@ -277,8 +280,23 @@ pub fn session_state_with(
     call: &dyn Fn(&[&str]) -> Option<String>,
 ) -> Session {
     let failed = std::cell::Cell::new(false);
+    let vendor = std::cell::Cell::new(None);
     let tracked = |args: &[&str]| {
         let said = call(args);
+        if args.starts_with(&["pane", "process-info"]) {
+            if let Some(info) = said.as_deref().and_then(|s| serde_json::from_str(s).ok()) {
+                vendor.set(
+                    foreground_args(&info)
+                        .and_then(|a| a.first())
+                        .and_then(Value::as_str)
+                        .and_then(|exe| match Path::new(exe).file_name()?.to_str()? {
+                            "codex" => Some("codex"),
+                            "agy" => Some("agy"),
+                            _ => None,
+                        }),
+                );
+            }
+        }
         failed.set(failed.get() || said.is_none());
         said
     };
@@ -301,7 +319,13 @@ pub fn session_state_with(
     let shown = &pane["agent_session"];
     let sid = string(&shown["value"]);
     if shown["kind"] == "id" && super::paths::valid_id(sid) {
-        Session::Id(sid.to_owned())
+        Session::Id(
+            vendor
+                .get()
+                .map_or_else(|| sid.to_owned(), |provider| format!("{provider}:{sid}")),
+        )
+    } else if vendor.get().is_some() {
+        Session::Unknown
     } else if !shown.is_object() || !shown["kind"].is_string() {
         Session::Absent
     } else {
@@ -409,6 +433,16 @@ mod tests {
         let pane = |shown: Value| json!({"result": {"pane": {"agent_session": shown}}}).to_string();
         let bare = json!({"result": {"pane": {"pane_id": "w1:p1"}}}).to_string();
         for (get, process_info, want) in [
+            (
+                Some(pane(json!({"kind":"id", "value":"fixture"}))),
+                Some(plain.replace("/bin/zsh", "/bin/codex")),
+                Session::Id("codex:fixture".into()),
+            ),
+            (
+                Some(bare.clone()),
+                Some(plain.replace("/bin/zsh", "/bin/agy")),
+                Session::Unknown,
+            ),
             (
                 Some(pane(json!({"kind": "id", "value": "a1325785-854a"}))),
                 Some(plain.clone()),

@@ -23,7 +23,7 @@ Text parity is ready for review.
 ~ reader.rs · read ⌗8e4e3f27
 + render/instrument.rs · meta
 Bridge · 3 agents · 0 for Claude
-Codex ×2 · idle · 59% left this week
+Codex ×2 · idle · 59% left · 3d 22h
 Claude · context 19% · idle · no
 reading
 Bridge is off · w turns it on

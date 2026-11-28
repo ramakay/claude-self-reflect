@@ -1,7 +1,9 @@
 //! Vendor sessions are normalized to the same scrubbed JSONL that transcript
 //! views already consume. Only complete snapshots replace the previous frame.
 mod agy;
+pub(crate) use agy::indexed;
 mod agy_wire;
+pub(crate) mod pane_source;
 #[cfg(test)]
 mod tests;
 mod watch;
@@ -161,22 +163,24 @@ where
 }
 
 fn capture_codex(db: &Storage, data: &Path, projects: &Path, path: &Path) -> Result<()> {
-    write_snapshot(db, data, projects, "codex", |emit| {
-        let mut previous = Value::Null;
-        let meta = super::codex_rollout::mirror_messages(path, |mut row| {
-            if !keep_message(&mut row) {
-                return Ok(());
-            }
-            // Codex writes the same message as an event and a response item.
-            let key = serde_json::json!([row["type"], row["message"], row["timestamp"]]);
-            if previous != key {
-                emit(row)?;
-            }
-            previous = key;
-            Ok(())
-        })?;
-        Ok(meta.and_then(|(id, _)| id.strip_prefix("codex:").map(str::to_owned)))
-    })
+    write_snapshot(db, data, projects, "codex", |emit| codex_rows(path, emit))
+}
+
+fn codex_rows(path: &Path, emit: &mut dyn FnMut(Value) -> Result<()>) -> Result<Option<String>> {
+    let mut previous = Value::Null;
+    let meta = super::codex_rollout::mirror_messages(path, |mut row| {
+        if !keep_message(&mut row) {
+            return Ok(());
+        }
+        // Codex writes the same message as an event and a response item.
+        let key = serde_json::json!([row["type"], row["message"], row["timestamp"]]);
+        if previous != key {
+            emit(row)?;
+        }
+        previous = key;
+        Ok(())
+    })?;
+    Ok(meta.and_then(|(id, _)| id.strip_prefix("codex:").map(str::to_owned)))
 }
 
 fn capture(engine: &Engine, path: &Path, provider: &str) -> Result<bool> {
