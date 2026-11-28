@@ -249,9 +249,13 @@ pub fn alive(r: &Run) -> bool {
 pub fn argv(pid: u32) -> Result<String> {
     gates::output(Command::new("ps").args(["-ww", "-p", &pid.to_string(), "-o", "command="]))
 }
+pub(super) fn same_process(pid: u32, start: i64, expected: &str) -> bool {
+    let alive = || pid > 0 && scope::proc_info(pid).is_some_and(|p| p.started_at_us == start);
+    alive() && !expected.is_empty() && argv(pid).is_ok_and(|s| s == expected) && alive()
+}
 pub fn stop(r: &Run) -> Result<()> {
     ensure!(
-        alive(r) && !r.argv.is_empty() && argv(r.pid)? == r.argv && alive(r),
+        same_process(r.pid, r.start, &r.argv),
         "refusing stop: pid start time or argv changed"
     );
     ensure!(

@@ -861,6 +861,7 @@ pub fn pending_wake(pipe: Option<&mut wake::Listener>) -> bool {
 /// The resting process: wait for a wake, then become the ordinary pane again.
 pub fn run(paths: Paths, args: &PaneArgs) -> anyhow::Result<()> {
     let running = std::env::current_exe()?;
+    let loaded = watch::image_identity(&running);
     let home = std::env::var_os(watch::HOME_ENGINE)
         .map(PathBuf::from)
         .unwrap_or_else(|| running.clone());
@@ -969,6 +970,10 @@ pub fn run(paths: Paths, args: &PaneArgs) -> anyhow::Result<()> {
         // time must not starve the pid file or the transcript.
         let now = Instant::now();
         if beat.due(now) {
+            if watch::image_identity(&running).is_some_and(|image| Some(image) != loaded) {
+                why = "the installed pane executable changed".into();
+                break;
+            }
             if vendor_sources
                 .iter()
                 .any(|(p, stamp)| super::gate::Stamp::of(p) != *stamp)

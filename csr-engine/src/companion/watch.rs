@@ -497,6 +497,9 @@ fn stamp(path: &Path) -> io::Result<Stamp> {
         identity: (m.dev(), m.ino()),
     })
 }
+pub(super) fn image_identity(path: &Path) -> Option<((u64, u64), u64)> {
+    stamp(path).ok().map(|file| (file.identity, file.size))
+}
 /// The file that points the pane at a development build: one line, the path of a csr-engine
 /// binary. While it names an executable file the pane runs that binary and reloads on every
 /// rebuild; once it is gone the pane goes back to the engine it was started with.

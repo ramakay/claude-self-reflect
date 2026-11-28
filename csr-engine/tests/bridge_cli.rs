@@ -683,20 +683,25 @@ wait_reload={{process="fixture-pane",timeout_secs=5}}
     script(
         &f.root.join("ps"),
         r#"if test "$1" = -axo; then
-        for pid in 4242 4243 4244; do echo "$pid /example/fixture-pane"; done
+        echo '4242 /example/fixture-pane'
+        echo "$(cat "$HOME/rest-pid") /example/fixture-pane --dormant"
+        echo '4244 /example/fixture-pane'
+    elif test "$1" = -ww && test "$3" = "$(cat "$HOME/rest-pid")"; then echo '/example/fixture-pane --dormant'
     else exec /bin/ps "$@"; fi"#,
     );
     script(
         &f.root.join("lsof"),
         r#"test "$9" = "$HOME/installed"
+    rest=$(cat "$HOME/rest-pid")
+    case ",$4," in *,"$rest",*) ;; *) exit 2;; esac
     if test "$(cat "$9")" = previous; then
-        test "$4" = 4242,4243,4244
-        printf '%s\n' 4242 4243
+        case ",$4," in *,4244,*) ;; *) exit 2;; esac
+        printf '%s\n' 4242 "$rest"
         exit 1
     else
-        test "$4" = 4242,4243
+        case ",$4," in *,4244,*) exit 2;; esac
         echo 4242
-        if test -f "$HOME/probed"; then echo 4243; else touch "$HOME/probed"; fi
+        if test -f "$HOME/probed" && test -f "$HOME/woken"; then echo "$rest"; else touch "$HOME/probed"; fi
     fi"#,
     );
     fs::create_dir_all(&reports).unwrap();
@@ -731,9 +736,27 @@ wait_reload={{process="fixture-pane",timeout_secs=5}}
     let artifact = format!("binary with embedded {tip}");
     fs::write(f.root.join("artifact"), &artifact).unwrap();
     report(&hex(artifact.as_bytes()));
+    let mut sleeper = Command::new("/bin/sh")
+        .env("HOME", &f.root)
+        .args([
+            "-c",
+            r#"trap 'touch "$HOME/woken"' WINCH
+        echo $$ > "$HOME/rest-pid"
+        for i in $(seq 1 200); do sleep 0.1; done"#,
+        ])
+        .spawn()
+        .unwrap();
+    let ready = Instant::now() + Duration::from_secs(4);
+    while !f.root.join("rest-pid").exists() {
+        assert!(Instant::now() < ready);
+        std::thread::sleep(Duration::from_millis(10));
+    }
     assert!(f
         .call(&["recipe", "install"])
         .contains("1 pane on an older build (PID 4244)"));
+    sleeper.kill().unwrap();
+    sleeper.wait().unwrap();
+    assert!(f.root.join("woken").is_file());
     assert_eq!(
         fs::read_to_string(f.root.join("installed")).unwrap(),
         artifact

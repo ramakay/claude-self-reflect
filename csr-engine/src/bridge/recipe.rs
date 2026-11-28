@@ -13,19 +13,24 @@ use std::{
 fn digest(path: &Path) -> Result<String> {
     crate::format::file_sha256(path).with_context(|| format!("hash {}", path.display()))
 }
+fn matches_pane(argv: &str, pattern: &str) -> bool {
+    let mut args = argv.split_whitespace();
+    let mut wanted = pattern.split_whitespace();
+    let (Some(exe), Some(name)) = (args.next(), wanted.next()) else {
+        return false;
+    };
+    Path::new(exe).file_name().is_some_and(|n| n == name)
+        && wanted.all(|word| args.next() == Some(word))
+}
 fn pane_processes(pattern: &str) -> Result<BTreeSet<u32>> {
+    ensure!(!pattern.trim().is_empty(), "empty reload process");
     let lines = gates::output(Command::new("ps").args(["-axo", "pid=,command="]))?;
     let mut ids = BTreeSet::new();
-    let mut wanted = pattern.split_whitespace();
-    let exe = wanted.next().context("empty reload process")?;
-    let suffix: Vec<_> = wanted.collect();
     for line in lines.lines() {
-        let mut parts = line.split_whitespace();
-        let Some(pid) = parts.next() else { continue };
-        let Some(path) = parts.next() else { continue };
-        if Path::new(path).file_name().is_some_and(|n| n == exe)
-            && parts.take(suffix.len()).eq(suffix.iter().copied())
-        {
+        let Some((pid, argv)) = line.trim().split_once(char::is_whitespace) else {
+            continue;
+        };
+        if matches_pane(argv, pattern) {
             ids.insert(pid.parse()?);
         }
     }
@@ -164,6 +169,16 @@ fn install(r: &Recipe, report: &Report, host: &str, label: &str, dry: bool) -> R
     let panes = pane_processes(&r.wait_reload.process)?;
     let timeout = Duration::from_secs(r.wait_reload.timeout_secs);
     let before = panes_loaded(&target, &panes, timeout)?;
+    let dormant: Vec<_> = before
+        .iter()
+        .filter_map(|&pid| {
+            let start = super::scope::proc_info(pid)?.started_at_us;
+            let argv = state::argv(pid).ok()?;
+            (matches_pane(&argv, &r.wait_reload.process)
+                && argv.split_whitespace().any(|a| a == "--dormant"))
+            .then_some((pid, start, argv))
+        })
+        .collect();
     let older: Vec<_> = panes.difference(&before).map(u32::to_string).collect();
     if !older.is_empty() {
         let description = if older.len() == 1 {
@@ -175,6 +190,17 @@ fn install(r: &Recipe, report: &Report, host: &str, label: &str, dry: bool) -> R
     }
     staged.as_file().sync_all()?;
     staged.persist(&target).context("atomic install")?;
+    for (pid, start, argv) in dormant {
+        if state::same_process(pid, start, &argv) {
+            let pid = i32::try_from(pid)?;
+            if unsafe { libc::kill(pid, libc::SIGWINCH) } != 0 {
+                let error = std::io::Error::last_os_error();
+                if error.raw_os_error() != Some(libc::ESRCH) {
+                    return Err(error).context("wake dormant pane");
+                }
+            }
+        }
+    }
     gates::output(Command::new(&restart[0]).args(&restart[1..])).context("restart")?;
     let deadline = Instant::now() + timeout;
     while !before.is_empty() {
