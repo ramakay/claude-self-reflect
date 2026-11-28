@@ -116,6 +116,10 @@ fn watch(keep: &Path, id: &str, until: &Until) -> Result<()> {
     loop {
         let r = state::read(keep, id)?;
         let status = observed(&r);
+        if let Some(incident) = &r.guard_incident {
+            println!("{status} {}", incident.reason);
+            return Ok(());
+        }
         if matches!(status, "done" | "denied" | "error" | "stalled-background") && !state::alive(&r)
         {
             println!("{status} {}", r.detail);
@@ -210,7 +214,13 @@ pub fn run(keep: &Path, cmd: &Commands) -> Result<()> {
                     .detail
                     .strip_prefix("observed Codex command: ")
                     .map(|old| format!("observed: {old}"));
-                let row = json!({"lane":r.lane,"run":r.id,"lead":r.lead,"worker":r.provider,"pid":r.pid,"live":state::alive(&r),"state":observed(&r),"unguarded":r.unguarded,"reason":reason.as_deref().unwrap_or(&r.detail),"age_secs":(super::store::now_secs()-r.created) as u64,"last_item":r.last_item,"before":r.before,"after":r.after});
+                let reason = r
+                    .guard_incident
+                    .as_ref()
+                    .map(|i| i.reason.as_str())
+                    .or(reason.as_deref())
+                    .unwrap_or(&r.detail);
+                let row = json!({"lane":r.lane,"run":r.id,"lead":r.lead,"worker":r.provider,"pid":r.pid,"live":state::alive(&r),"state":observed(&r),"unguarded":r.unguarded,"reason":reason,"age_secs":(super::store::now_secs()-r.created) as u64,"last_item":r.last_item,"before":r.before,"after":r.after});
                 if !as_json {
                     println!(
                         "{} {} pid={} {} ({}s) lead={} {} {}",

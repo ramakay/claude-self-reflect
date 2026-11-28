@@ -54,6 +54,15 @@ pub struct AgyToolCall {
     pub args: Option<Value>,
 }
 
+impl AgyToolCall {
+    fn command(&self) -> Option<&str> {
+        let args = self.args.as_ref()?;
+        args.get("CommandLine")
+            .or_else(|| args.get("command"))?
+            .as_str()
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
 pub struct AgyHookInput {
@@ -169,8 +178,23 @@ pub fn handle_hook_at(
     writer: &mut impl Write,
     now: f64,
 ) -> Result<bool> {
-    if !scope::is_enabled(keep)
-        || is_subagent(input)
+    if !scope::is_enabled(keep) {
+        write_empty(writer);
+        return Ok(false);
+    }
+    if event == "post-tool-use" {
+        let command = input
+            .tool_call
+            .as_ref()
+            .filter(|c| c.name.as_deref() == Some("run_command"))
+            .and_then(AgyToolCall::command);
+        if let (Some(cmd), Ok(run)) = (command, std::env::var("CSR_BRIDGE_RUN")) {
+            if let Err(e) = super::guard::observe_agy(keep, &run, cmd) {
+                eprintln!("bridge: checking completed agy command: {e:#}");
+            }
+        }
+    }
+    if is_subagent(input)
         || input
             .cwd
             .as_deref()
@@ -501,13 +525,7 @@ fn handle_post_tool_use(
             let _ = store.publish(req, Some(keep));
         }
         "run_command" => {
-            let Some(cmd) = args
-                .get("CommandLine")
-                .or_else(|| args.get("command"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            else {
+            let Some(cmd) = tc.command().map(str::trim).filter(|s| !s.is_empty()) else {
                 return;
             };
             let written = bash_writes(cmd, Path::new(&cwd_str));

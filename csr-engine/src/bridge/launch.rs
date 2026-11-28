@@ -166,6 +166,7 @@ pub fn create(
         last_item: String::new(),
         grants: Vec::new(),
         unguarded,
+        guard_incident: None,
         before: vec![],
         after: vec![],
         attempt: 0,
@@ -327,8 +328,12 @@ fn settings(c: &Config, r: &Run) -> Result<()> {
                 "settings.json",
                 &json!({"permissions":{"allow":all}}).to_string(),
             )?;
-            let mut hooks = json!({"bridge-guard":{"PreToolUse":event}});
-            super::setup_agy::merge_agy_hooks(&mut hooks, &std::env::current_exe()?);
+            // agy skips the local pre-check if any local entry has no matcher.
+            // Its global hooks already handle the session lifecycle.
+            let hooks = json!({"bridge-guard":{
+                "PreToolUse":event,
+                "PostToolUse":super::setup_agy::post_tool_use(&std::env::current_exe()?)
+            }});
             state::write(r, ".agents/hooks.json", &hooks.to_string())?;
         }
         item::Provider::Claude => {
@@ -482,6 +487,7 @@ fn capture(
                     &fs::read_to_string(r.directory.join("brief.md"))?,
                     false,
                 )?;
+                super::guard::publish_incident(keep, r);
                 Ok(())
             })?;
             *bound = true;
@@ -586,6 +592,7 @@ pub fn supervise(keep: &Path, id: &str, message: Option<String>) -> Result<()> {
     let c = config::load(keep, &root)?.config;
     let lane = c.lanes.get(&r.lane).context("lane removed")?;
     r.unguarded = unguarded(lane)?;
+    r.guard_incident = None;
     let mut holder = state::holder(&r.worktree)?;
     let global = state::lock(&state::registry(keep).join("start.lock"))?;
     fs2::FileExt::lock_exclusive(&global)?;

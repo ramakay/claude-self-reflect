@@ -767,6 +767,48 @@ for i in 1 2 3 4 5 6 7 8 9 10; do test ! -f "$HOME/finish" || exit 0; sleep 1; d
 }
 
 #[test]
+fn agy_worker_keeps_the_guard_matched_and_reports_a_missed_check_to_the_lead() {
+    let f = Fixture::new();
+    // Deliver a completed command before the supervisor learns the conversation id.
+    let event = r#"{"conversationId":"agy-worker","toolCall":{"id":"call-1","name":"run_command","args":{"CommandLine":"zsh x.sh"}}}"#;
+    let executable = env!("CARGO_BIN_EXE_csr-engine");
+    script(&f.root.join("agy"), &format!(
+        "printf '%s' '{event}' | '{executable}' companion bridge hook agy post-tool-use >/dev/null\nprintf '%s\\n' '{{\"conversation_id\":\"agy-worker\"}}'\nprintf '%s' '{event}' | '{executable}' companion bridge hook agy post-tool-use >/dev/null"
+    ));
+    let run = f.id("neon", &f.repo);
+    let s = f.wait(&run);
+    let hooks: Value =
+        serde_json::from_slice(&fs::read(f.run_dir(&run).join(".agents/hooks.json")).unwrap())
+            .unwrap();
+    let blocks = hooks.as_object().unwrap();
+    assert_eq!(blocks.len(), 1);
+    let events = blocks["bridge-guard"].as_object().unwrap();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events["PreToolUse"][0]["matcher"], "run_command");
+    assert_eq!(
+        events["PostToolUse"][0]["matcher"],
+        "edit_file|write_file|run_command"
+    );
+    for (name, entries) in events {
+        let entries = entries.as_array().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0]["matcher"].as_str().is_some(), "{name}");
+    }
+    let reason = "unguarded: unsupported shell invocation";
+    assert_eq!(s["unguarded"], true);
+    assert!(f.call(&["watch", &run]).contains(reason));
+    let ps: Value = serde_json::from_str(&f.call(&["ps", "--json"])).unwrap();
+    assert_eq!(ps[0]["reason"], reason);
+    assert_eq!(ps[0]["unguarded"], true);
+    let db = rusqlite::Connection::open(f.keep.join("bridge.db")).unwrap();
+    let blockers: i64 = db.query_row(
+        "select count(*) from bridge_run_items where run=?1 and kind='blocker' and recipient='test-lead' and summary=?2",
+        [&run, reason], |row|row.get(0)
+    ).unwrap();
+    assert_eq!(blockers, 1);
+}
+
+#[test]
 fn denied_result_beats_success() {
     let f = Fixture::new();
     fs::write(f.root.join("deny"), "").unwrap();

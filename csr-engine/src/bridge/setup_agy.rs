@@ -102,6 +102,18 @@ fn agy_hook_entry_is_ours(entry: &Value) -> bool {
     saw_ours
 }
 
+pub(super) fn post_tool_use(binary: &Path) -> Value {
+    let bin = quoted_binary(binary);
+    json!([{
+        "matcher": "edit_file|write_file|run_command",
+        "hooks": [{
+            "type": "command",
+            "command": format!("{bin} companion bridge hook agy post-tool-use"),
+            "timeout": 5
+        }]
+    }])
+}
+
 fn desired_agy_hook_block(binary: &Path) -> Value {
     let bin = quoted_binary(binary);
     json!({
@@ -119,14 +131,7 @@ fn desired_agy_hook_block(binary: &Path) -> Value {
                 "timeout": 5
             }]
         }],
-        "PostToolUse": [{
-            "matcher": "edit_file|write_file|run_command",
-            "hooks": [{
-                "type": "command",
-                "command": format!("{bin} companion bridge hook agy post-tool-use"),
-                "timeout": 5
-            }]
-        }],
+        "PostToolUse": post_tool_use(binary),
         "Stop": [{
             "hooks": [{
                 "type": "command",

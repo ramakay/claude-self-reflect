@@ -19,6 +19,12 @@ use std::{
 use uuid::Uuid;
 
 #[derive(Debug, Serialize, Deserialize)]
+pub struct GuardIncident {
+    pub reason: String,
+    pub published: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
 pub struct Run {
     #[serde(default)]
     pub supervisor: Option<(u32, i64)>,
@@ -43,6 +49,8 @@ pub struct Run {
     pub grants: Vec<String>,
     #[serde(default)]
     pub unguarded: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guard_incident: Option<GuardIncident>,
     pub before: Vec<Reading>,
     pub after: Vec<Reading>,
     pub attempt: u32,

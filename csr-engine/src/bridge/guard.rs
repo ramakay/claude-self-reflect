@@ -171,6 +171,57 @@ fn inspect(s: &Safety, line: &str, depth: usize) -> Result<()> {
 pub fn reason(s: &Safety, line: &str) -> Option<String> {
     inspect(s, line, 0).err().map(|e| e.to_string())
 }
+
+pub(super) fn observe_agy(keep: &Path, id: &str, line: &str) -> Result<()> {
+    let run = state::read(keep, id)?;
+    if run.provider != super::item::Provider::Agy {
+        return Ok(());
+    }
+    let config = config::load(keep, &config::repo_root(&run.worktree)?)?.config;
+    if let Some(reason) = reason(&config.safety, line) {
+        state::update(keep, id, |run| {
+            run.unguarded = true;
+            let reason = format!("unguarded: {reason}");
+            if run
+                .guard_incident
+                .as_ref()
+                .is_none_or(|i| i.reason != reason)
+            {
+                run.guard_incident = Some(state::GuardIncident {
+                    reason,
+                    published: false,
+                });
+            }
+            publish_incident(keep, run);
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+pub(super) fn publish_incident(keep: &Path, run: &mut state::Run) {
+    let Some(incident) = run.guard_incident.as_ref() else {
+        return;
+    };
+    if incident.published || run.conversation.is_none() {
+        return;
+    }
+    match state::emit(
+        keep,
+        run,
+        super::item::ItemKind::Blocker,
+        &incident.reason,
+        true,
+    ) {
+        Ok(id) => {
+            run.last_item = id;
+            if let Some(incident) = run.guard_incident.as_mut() {
+                incident.published = true;
+            }
+        }
+        Err(e) => eprintln!("bridge: publishing agy guard blocker: {e:#}"),
+    }
+}
 pub fn hook(keep: &Path, provider: &str) {
     if provider == "codex" && std::env::var_os("CSR_BRIDGE_RUN").is_none() {
         return;
