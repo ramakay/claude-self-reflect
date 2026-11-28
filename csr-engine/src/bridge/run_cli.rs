@@ -273,12 +273,12 @@ pub fn run(keep: &Path, cmd: &Commands) -> Result<()> {
         }
         Commands::Answer { run, number, file } => {
             ensure!(
-                number.len() == 3 && number.bytes().all(|b| b.is_ascii_digit()),
-                "expected three digit question number"
+                (1..=3).contains(&number.len()) && number.bytes().all(|b| b.is_ascii_digit()),
+                "expected a question number of one to three digits"
             );
             let text = state::input(file)?;
             state::update(keep, run, |r| {
-                state::write(r, &format!("inbox/{number}-answer.md"), &text)?;
+                state::write(r, &format!("inbox/{number:0>3}-answer.md"), &text)?;
                 r.last_item = state::emit(keep, r, ItemKind::Answer, &text, false)?;
                 if r.state == "waiting on lead" {
                     r.state = "running".into();

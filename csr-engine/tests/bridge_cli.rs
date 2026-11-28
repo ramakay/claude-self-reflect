@@ -510,7 +510,11 @@ fn providers_resume_and_route_to_agy_lead() {
         f.call(&[
             "answer",
             &run,
-            "001",
+            match provider {
+                "codex" => "1",
+                "agy" => "01",
+                _ => "001",
+            },
             f.root.join("brief").to_str().unwrap(),
         ]);
         ok(f.cli()
@@ -675,10 +679,26 @@ wait_reload={{process="fixture-pane",timeout_secs=5}}
     .trim()
     .to_string();
     let reports = f.keep.join("bridge-releases");
-    // Exec reloads the code while retaining the same PID. Only the second
-    // probe finds that PID mapping the new target.
-    script(&f.root.join("ps"),"if test \"$1\" = -axo; then echo '4242 /example/fixture-pane'; else exec /bin/ps \"$@\"; fi");
-    script(&f.root.join("lsof"),"test \"$4\" = 4242 && test \"$9\" = \"$HOME/installed\" || exit 2\nif test -f \"$HOME/probed\"; then echo 4242; else touch \"$HOME/probed\"; exit 1; fi");
+    // Two panes are on the replaced inode. The third predates it and never reloads.
+    script(
+        &f.root.join("ps"),
+        r#"if test "$1" = -axo; then
+        for pid in 4242 4243 4244; do echo "$pid /example/fixture-pane"; done
+    else exec /bin/ps "$@"; fi"#,
+    );
+    script(
+        &f.root.join("lsof"),
+        r#"test "$9" = "$HOME/installed"
+    if test "$(cat "$9")" = previous; then
+        test "$4" = 4242,4243,4244
+        printf '%s\n' 4242 4243
+        exit 1
+    else
+        test "$4" = 4242,4243
+        echo 4242
+        if test -f "$HOME/probed"; then echo 4243; else touch "$HOME/probed"; fi
+    fi"#,
+    );
     fs::create_dir_all(&reports).unwrap();
     let report = |sha: &str| {
         fs::write(
@@ -711,7 +731,9 @@ wait_reload={{process="fixture-pane",timeout_secs=5}}
     let artifact = format!("binary with embedded {tip}");
     fs::write(f.root.join("artifact"), &artifact).unwrap();
     report(&hex(artifact.as_bytes()));
-    f.call(&["recipe", "install"]);
+    assert!(f
+        .call(&["recipe", "install"])
+        .contains("1 pane on an older build (PID 4244)"));
     assert_eq!(
         fs::read_to_string(f.root.join("installed")).unwrap(),
         artifact

@@ -61,8 +61,11 @@ fn verify(file: &Path, report: &Report, embedded: bool) -> Result<()> {
 
 // A watching pane replaces its image with exec, preserving its PID. lsof
 // matches the installed file's inode, including after an atomic replacement.
-fn panes_loaded(target: &Path, pids: &BTreeSet<u32>, limit: Duration) -> Result<bool> {
+fn panes_loaded(target: &Path, pids: &BTreeSet<u32>, limit: Duration) -> Result<BTreeSet<u32>> {
     use crate::process::CommandDeadline;
+    if pids.is_empty() || !target.try_exists()? {
+        return Ok(BTreeSet::new());
+    }
     let list = pids
         .iter()
         .map(u32::to_string)
@@ -73,11 +76,8 @@ fn panes_loaded(target: &Path, pids: &BTreeSet<u32>, limit: Duration) -> Result<
         .arg(target)
         .output_with_deadline(limit)
         .context("checking loaded pane executables")?;
-    if result.status.code() == Some(1) && result.stderr.is_empty() {
-        return Ok(false);
-    }
     ensure!(
-        result.status.success(),
+        result.status.success() || (result.status.code() == Some(1) && result.stderr.is_empty()),
         "lsof: {}",
         String::from_utf8_lossy(&result.stderr)
     );
@@ -85,7 +85,7 @@ fn panes_loaded(target: &Path, pids: &BTreeSet<u32>, limit: Duration) -> Result<
         .split_whitespace()
         .map(str::parse::<u32>)
         .collect::<Result<BTreeSet<_>, _>>()?;
-    Ok(pids.is_subset(&loaded))
+    Ok(loaded.intersection(pids).copied().collect())
 }
 fn backup(source: &Path, dest: &Path) -> Result<()> {
     if !source.try_exists()? {
@@ -161,17 +161,29 @@ fn install(r: &Recipe, report: &Report, host: &str, label: &str, dry: bool) -> R
     )
     .context("verify codesign")?;
     fs::set_permissions(staged.path(), fs::Permissions::from_mode(0o755)).context("chmod 0755")?;
-    let before = pane_processes(&r.wait_reload.process)?;
+    let panes = pane_processes(&r.wait_reload.process)?;
+    let timeout = Duration::from_secs(r.wait_reload.timeout_secs);
+    let before = panes_loaded(&target, &panes, timeout)?;
+    let older: Vec<_> = panes.difference(&before).map(u32::to_string).collect();
+    if !older.is_empty() {
+        let description = if older.len() == 1 {
+            "pane on an older build"
+        } else {
+            "panes on older builds"
+        };
+        println!("{} {description} (PID {})", older.len(), older.join(", "));
+    }
     staged.as_file().sync_all()?;
     staged.persist(&target).context("atomic install")?;
     gates::output(Command::new(&restart[0]).args(&restart[1..])).context("restart")?;
-    let deadline = Instant::now() + Duration::from_secs(r.wait_reload.timeout_secs);
+    let deadline = Instant::now() + timeout;
     while !before.is_empty() {
         let now = pane_processes(&r.wait_reload.process)?;
-        if now.len() >= before.len()
-            && panes_loaded(
+        let remaining = before.intersection(&now).copied().collect();
+        if remaining
+            == panes_loaded(
                 &target,
-                &now,
+                &remaining,
                 deadline.saturating_duration_since(Instant::now()),
             )?
         {
