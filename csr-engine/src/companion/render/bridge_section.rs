@@ -13,22 +13,21 @@ pub(super) const MIN_HEIGHT: f32 = bridge_card::ROW_TOP + 145.;
 const SECTION: f32 = 24.;
 const STEP: f32 = 17.;
 
-fn header_nodes(
-    b: &BridgeSnapshot,
-) -> impl DoubleEndedIterator<Item = &crate::companion::bridge_view::BridgeNode> {
-    [
+fn header(b: &BridgeSnapshot) -> String {
+    let mut names = Vec::new();
+    for lane in [
         crate::companion::bridge_view::BridgeLane::Claude,
         crate::companion::bridge_view::BridgeLane::Codex,
         crate::companion::bridge_view::BridgeLane::Neon,
         crate::companion::bridge_view::BridgeLane::Agy,
-    ]
-    .into_iter()
-    .filter_map(|lane| b.card.nodes.iter().find(|n| n.lane == lane))
-}
-
-fn waiting_count(b: &BridgeSnapshot) -> String {
+    ] {
+        if let Some(node) = b.card.nodes.iter().find(|n| n.lane == lane) {
+            names.push(node.name.as_str());
+        }
+    }
     format!(
-        "{} for {}",
+        "{} · {} for {}",
+        names.join(", "),
         b.card.waiting_rows.len(),
         super::super::bridge_view::provider_display(b.card.viewer())
     )
@@ -233,30 +232,15 @@ pub(super) fn draw_bridge_page(
         t.ink,
         A::L,
     );
-    let st = sans(13.75, t.medium);
-    let base = y + 31.;
-    let mut right = IX + IW;
-    right -= canvas.text(
+    canvas.text(
         f,
-        &format!(" · {}", waiting_count(b)),
-        right,
-        base,
-        st,
+        &header(b),
+        IX + IW,
+        y + 31.,
+        sans(13.75, t.medium),
         t.quiet,
         A::R,
     );
-    for node in header_nodes(b).rev() {
-        right -= canvas.text(f, &node.name, right, base, st, t.quiet, A::R);
-        super::vendor_marks::before(
-            canvas,
-            node.lane.into(),
-            right,
-            base - f.cap(st) / 2.,
-            16.,
-            t,
-        );
-        right -= 26.;
-    }
     bridge_card::draw_nodes(canvas, f, b, y, now, t);
     let mut at = y + bridge_card::ROW_TOP;
     for window in window_lines(b, now) {
@@ -365,11 +349,7 @@ pub(super) fn bridge_page_text_rows(
     now: f64,
 ) -> Vec<String> {
     let wrap = |s: &str| text::wrap(s, cols.max(1), 1000);
-    let names = header_nodes(b)
-        .map(|n| n.name.as_str())
-        .collect::<Vec<_>>()
-        .join(", ");
-    let mut out = wrap(&format!("Bridge · {names} · {}", waiting_count(b)));
+    let mut out = wrap(&format!("Bridge · {}", header(b)));
     if let Some(notice) = &b.action_notice {
         out.extend(wrap(notice));
     }

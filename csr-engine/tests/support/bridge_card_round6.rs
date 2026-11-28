@@ -2,7 +2,7 @@ use super::*;
 use csr_engine::companion::render::theme;
 use std::io::Write;
 
-// Sample the actual raster directly before every lane name, including the Bridge header.
+// Full lanes use a logo tile above the name. Compact Home uses a small inline mark.
 fn probe(pane: &Pane, page: bool, solo: bool, theme: Theme) {
     let m = pane.instrument_metrics.as_ref().unwrap();
     let card = m
@@ -16,6 +16,10 @@ fn probe(pane: &Pane, page: bool, solo: bool, theme: Theme) {
     let scale = m.content_width * img.width() as f32 / 605.;
     let offset = m.content_left * img.width() as f32;
     let mut crops = Vec::new();
+    assert!(m
+        .text_runs
+        .iter()
+        .all(|r| !matches!(r.4.as_str(), "Cl" | "Cx" | "Ne" | "Ag")));
     for (label, ink) in [
         ("Claude", theme::SPRITE_CLAY),
         (
@@ -47,23 +51,41 @@ fn probe(pane: &Pane, page: bool, solo: bool, theme: Theme) {
         });
         let mut marks = 0;
         for r in runs {
-            let side = (22. * scale).ceil() as u32;
-            let x = (offset + (r.0 - 23.) * scale).round() as u32;
-            let y = (((r.1 + r.3) / 2. - 11.) * scale).round() as u32;
+            let compact = solo && !page;
+            let (left, top, size) = if compact {
+                (r.0 - 23., (r.1 + r.3) / 2. - 11., 22.)
+            } else {
+                ((r.0 + r.2) / 2. - 16., card.top + 66. - 16., 32.)
+            };
+            let side = (size * scale).ceil() as u32;
+            let x = (offset + left * scale).round() as u32;
+            let y = (top * scale).round() as u32;
             let crop = image::imageops::crop_imm(&img, x, y, side, side).to_image();
-            let matching = crop
-                .pixels()
-                .filter(|p| {
-                    // The arch interpolates between its stops. At header size only a
-                    // few pixels reach a stop's exact colour after downsampling.
-                    if ink == theme::AGY_BLUE {
-                        let rgb = &p.0[..3];
-                        rgb.iter().max().unwrap() - rgb.iter().min().unwrap() > 110
-                    } else {
-                        (0..3).all(|i| p[i].abs_diff(ink[i]) < 14)
-                    }
-                })
-                .count();
+            let brand_pixel = |p: &image::Rgba<u8>| {
+                // The arch interpolates between its stops after downsampling.
+                if ink == theme::AGY_BLUE {
+                    let rgb = &p.0[..3];
+                    rgb.iter().max().unwrap() - rgb.iter().min().unwrap() > 110
+                } else {
+                    (0..3).all(|i| p[i].abs_diff(ink[i]) < 14)
+                }
+            };
+            let matching = crop.pixels().filter(|p| brand_pixel(p)).count();
+            if !compact {
+                let x = (offset + (r.0 - 21.) * scale).round() as u32;
+                let y = (r.1 * scale).round() as u32;
+                let beside = image::imageops::crop_imm(
+                    &img,
+                    x,
+                    y,
+                    (17. * scale) as u32,
+                    (12. * scale) as u32,
+                );
+                assert!(
+                    !beside.to_image().pixels().any(brand_pixel),
+                    "duplicate {label} mark beside the name"
+                );
+            }
             assert!(
                 matching >= 3,
                 "{label} at {x},{y} ({theme:?}): {matching} logo pixels"
@@ -73,7 +95,7 @@ fn probe(pane: &Pane, page: bool, solo: bool, theme: Theme) {
                 crops.push(crop)
             }
         }
-        assert_eq!(marks, if page { 2 } else { 1 }, "{label}");
+        assert_eq!(marks, 1, "{label}");
     }
     if !page && !solo && theme == Theme::Dark {
         if let Some(dir) = std::env::var_os("CSR_BRIDGE_SHOTS_R6") {
@@ -95,7 +117,7 @@ fn probe(pane: &Pane, page: bool, solo: bool, theme: Theme) {
 }
 
 #[test]
-fn marks_precede_the_lane_names_in_both_views() {
+fn each_lane_has_one_vendor_mark_in_both_views() {
     set_cell_override(Some((26, 58)));
     for solo in [false, true] {
         let room = Room::new(!solo);

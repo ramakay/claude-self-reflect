@@ -174,12 +174,23 @@ pub(super) fn before(
     size: f32,
     t: &theme::Tokens,
 ) {
+    centered(c, vendor, label_x - 4. - size / 2., middle, size, t);
+}
+
+pub(super) fn centered(
+    c: &mut Canvas,
+    vendor: Vendor,
+    x: f32,
+    middle: f32,
+    size: f32,
+    t: &theme::Tokens,
+) {
     if c.dry {
         return;
     }
     if let Some(pm) = mark(vendor, (size * S).round() as u32, t.ground[0] < 128) {
         c.pm.draw_pixmap(
-            ((label_x - size - 4.) * S).round() as i32,
+            ((x - size / 2.) * S).round() as i32,
             ((middle - size / 2.) * S).round() as i32,
             pm.as_ref(),
             &PixmapPaint::default(),

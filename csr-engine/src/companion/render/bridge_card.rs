@@ -342,30 +342,22 @@ pub(super) fn draw_nodes(
     for (i, n) in b.card.nodes.iter().enumerate() {
         let x = center(b, i);
         let ink = color(n.lane, t);
-        let symbol = match n.lane {
-            BridgeLane::Claude => "Cl",
-            BridgeLane::Codex => "Cx",
-            BridgeLane::Neon => "Ne",
-            BridgeLane::Agy => "Ag",
-        };
-        canvas.rrect(x - 16., cy - 16., 32., 32., 8., ink);
+        canvas.rrect(x - 16., cy - 16., 32., 32., 8., mix(t.ground, ink, 0.15));
         if n.lane == b.card.viewer_lane() || n.working_since.is_some() {
             canvas.rrect_line(x - 20., cy - 20., 40., 40., 10., ink, 1.5);
         }
-        canvas.text(f, symbol, x, cy + 5., sans(14., t.bold), t.ground, A::M);
+        super::vendor_marks::centered(canvas, n.lane.into(), x, cy, 32., t);
         let name = name(b, i);
         let st = sans(14., t.bold);
-        let name = f.fit(&name, st, width - 25.);
-        let left = x - (f.width(&name, st) - 22.) / 2.;
-        super::vendor_marks::before(
-            canvas,
-            n.lane.into(),
-            left,
-            cy + 36. - f.cap(st) / 2.,
-            18.,
-            t,
+        canvas.text(
+            f,
+            &f.fit(&name, st, width - 3.),
+            x,
+            cy + 36.,
+            st,
+            t.ink,
+            A::M,
         );
-        canvas.text(f, &name, left, cy + 36., st, t.ink, A::L);
         let st = sans(12., t.regular);
         let activity = activity(n, now);
         let mut baseline = cy + 52.;
