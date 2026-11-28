@@ -93,7 +93,12 @@ fn main_tree() -> Result<PathBuf> {
     config::repo_root(&std::env::current_dir()?)
 }
 fn observed(r: &Run) -> &str {
-    if matches!(r.state.as_str(), "running" | "waiting on lead") && !state::alive(r) {
+    if matches!(r.state.as_str(), "running" | "waiting on lead")
+        && !state::alive(r)
+        && !r
+            .supervisor
+            .is_some_and(|(pid, start)| super::scope::is_agent_process_alive(pid, Some(start)))
+    {
         "error"
     } else {
         &r.state
@@ -283,6 +288,16 @@ pub fn run(keep: &Path, cmd: &Commands) -> Result<()> {
         Commands::Evidence { run, name, command } => {
             if let Ok(worker) = std::env::var("CSR_BRIDGE_RUN") {
                 ensure!(worker == *run, "wrong worker run");
+                if command.get(1).is_some_and(|s| s == "transcript") {
+                    let r = state::read(keep, run)?;
+                    ensure!(
+                        command
+                            .get(2)
+                            .is_some_and(|sid| sid == &format!("bridge:{}", r.id)
+                                || Some(sid) == r.conversation.as_ref()),
+                        "ask the lead to export other sessions"
+                    );
+                }
             }
             evidence(&state::read(keep, run)?, name, command)
         }

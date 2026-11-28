@@ -20,6 +20,8 @@ use uuid::Uuid;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Run {
+    #[serde(default)]
+    pub supervisor: Option<(u32, i64)>,
     pub id: String,
     pub lane: String,
     pub worktree: PathBuf,
@@ -88,7 +90,11 @@ pub fn list(keep: &Path) -> Result<Vec<Run>> {
     }
     let mut runs = Vec::new();
     for e in fs::read_dir(base)? {
-        let p = e?.path();
+        let entry = e?;
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
+        let p = entry.path();
         if p.join("state.json").try_exists()? {
             runs.push(read(
                 keep,

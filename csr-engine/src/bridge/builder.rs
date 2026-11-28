@@ -317,8 +317,9 @@ impl<'a> Remote<'a> {
         gates::output(&mut gates::ssh(
             self.host,
             &format!(
-                "git -C {repo} worktree remove {dir} && git -C {repo} branch -d {}",
-                quote(&branch)
+                "git -C {repo} worktree remove {dir} && git -C {repo} update-ref -d {} {}",
+                quote(&format!("refs/heads/{branch}")),
+                quote(&tip)
             ),
         ))?;
         println!("{tip}");

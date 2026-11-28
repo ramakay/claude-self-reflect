@@ -142,7 +142,6 @@ pub fn readings(
                 min_left_pct,
             } => {
                 let r = crate::companion::paths::read_json(&keep.join("agy-usage.json"));
-                let age = super::store::now_secs() - r["at"].as_f64().unwrap_or(0.);
                 let bucket = r["groups"]
                     .as_array()
                     .into_iter()
@@ -152,7 +151,17 @@ pub fn readings(
                     .into_iter()
                     .flatten()
                     .find(|b| b["window"].as_str() == Some(window));
-                match bucket.and_then(|b| Value::as_f64(&b["left"])) {
+                let reading = if group == "Claude" && window == "weekly" {
+                    use crate::companion::forecast;
+                    forecast::last_of(&keep.join(forecast::FILE), "seven_day")
+                        .map(|s| (s.at, 1. - s.used / 100.))
+                } else {
+                    r["at"]
+                        .as_f64()
+                        .zip(bucket.and_then(|b| Value::as_f64(&b["left"])))
+                };
+                let age = super::store::now_secs() - reading.map_or(0., |(at, _)| at);
+                match reading.map(|(_, left)| left) {
                     Some(v)
                         if (0.0..=1.0).contains(&v)
                             && (0.0..=*max_age_secs as f64).contains(&age) =>

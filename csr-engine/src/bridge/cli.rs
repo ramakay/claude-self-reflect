@@ -270,6 +270,10 @@ fn run_leave(keep: &std::path::Path, session: &str) -> Result<()> {
 }
 
 fn run_hook(keep: &std::path::Path, provider: &str, event: &str) -> Result<()> {
+    if event == "pre-tool-use" && matches!(provider, "agy" | "claude") {
+        super::guard::hook(keep, provider);
+        return Ok(());
+    }
     if !scope::is_enabled(keep) {
         if provider.eq_ignore_ascii_case("agy") {
             println!("{{}}");

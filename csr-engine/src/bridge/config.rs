@@ -164,6 +164,19 @@ fn validate(c: &Config, src: &BTreeMap<String, String>) -> Result<()> {
         Ok(())
     };
     check("schema".into(), c.schema == 1, "expected schema 1")?;
+    for (field, on) in [
+        (
+            "one_implementer_per_worktree",
+            c.safety.one_implementer_per_worktree,
+        ),
+        ("stop_only_own_pid", c.safety.stop_only_own_pid),
+    ] {
+        check(
+            format!("safety.{field}"),
+            on,
+            "required run ownership protection",
+        )?;
+    }
     check(
         "defaults.timezone".into(),
         Path::new(&c.defaults.timezone)
@@ -208,6 +221,8 @@ fn validate(c: &Config, src: &BTreeMap<String, String>) -> Result<()> {
             k("args"),
             !l.args.iter().any(|a| {
                 forbidden(&c.safety, a)
+                    || a.contains("bypassPermissions")
+                    || a == "--last"
                     || (l.provider == Provider::Agy && a.split('=').next() == Some("--effort"))
             }),
             "forbidden argument",

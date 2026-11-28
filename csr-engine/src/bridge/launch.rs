@@ -90,6 +90,7 @@ pub fn create(
         "unsafe run root"
     );
     let r = Run {
+        supervisor: None,
         id,
         lane: lane.into(),
         label: label.unwrap_or(lane).into(),
@@ -154,7 +155,17 @@ pub fn create(
             &format!("{}\n\n{contact}\n", expand(&fs::read_to_string(file)?, &r)),
         )?;
     }
-    state::write(&r,"STUDIO.md",&format!("Builder {} uses {} on {}.\nRun builds with csr-engine companion bridge build -- cargo test.\nCommit through the hook with csr-engine companion bridge commit --message FILE PATH...\nBuild a clean release with csr-engine companion bridge release.\n",l.builder,b.remote_root,b.host))?;
+    let guide=format!(concat!(
+        "# Building on {}\n\n",
+        "Run cargo, clippy, format checks and installer tests on {}. The build root is {}. ",
+        "The bridge checks available disk, syncs this worktree, and runs the command in a build slot. ",
+        "If the disk gate blocks, ask the lead.\n\n",
+        "Use csr-engine companion bridge build -- cargo test --release --lib --locked.\n\n",
+        "Use csr-engine companion bridge commit --message FILE PATH... to copy selected paths into a temporary worktree in {}. ",
+        "The pre-commit hook must pass. The bridge compares file contents before fast-forwarding the local branch.\n\n",
+        "Use csr-engine companion bridge release from a clean tip. The builder records the release in {} with its SHA-256.\n"
+    ),l.builder,b.host,b.remote_root,b.commit_repo,expand(&b.release_dir,&r));
+    state::write(&r, "STUDIO.md", &guide)?;
     state::save(keep, &r)?;
     Ok(r)
 }
@@ -185,6 +196,14 @@ pub fn detached(keep: &Path, r: &Run, message: Option<String>) -> Result<()> {
     BufReader::new(child.stdout.take().unwrap()).read_line(&mut ack)?;
     if ack.trim().is_empty() {
         let _ = child.wait();
+        let reason = fs::read_to_string(r.directory.join("log/supervisor.log"))?;
+        state::update(keep, &r.id, |run| {
+            if run.attempt == 0 {
+                run.state = "error".into();
+                run.detail = reason.trim().into();
+            }
+            Ok(())
+        })?;
         bail!(
             "run {}: {}",
             r.id,
@@ -194,7 +213,6 @@ pub fn detached(keep: &Path, r: &Run, message: Option<String>) -> Result<()> {
                 .unwrap_or("supervisor exited")
         )
     }
-    let _ = keep;
     print!("{ack}");
     Ok(())
 }
@@ -235,11 +253,9 @@ fn settings(c: &Config, r: &Run) -> Result<()> {
                 "settings.json",
                 &json!({"permissions":{"allow":all}}).to_string(),
             )?;
-            state::write(
-                r,
-                ".agents/hooks.json",
-                &json!({"bridge-guard":{"PreToolUse":event}}).to_string(),
-            )?;
+            let mut hooks = json!({"bridge-guard":{"PreToolUse":event}});
+            super::setup_agy::merge_agy_hooks(&mut hooks, &std::env::current_exe()?);
+            state::write(r, ".agents/hooks.json", &hooks.to_string())?;
         }
         item::Provider::Claude => {
             let allow: Vec<_> = all
@@ -352,12 +368,18 @@ pub fn command(c: &Config, r: &Run, prompt: &str) -> Result<Command> {
     Ok(cmd)
 }
 
-fn capture(keep: &Path, id: &str, line: &str) -> Result<()> {
+fn capture(
+    keep: &Path,
+    r: &Run,
+    bound: &mut bool,
+    line: &str,
+    safety: &super::schema::Safety,
+) -> Result<()> {
     let Ok(event) = serde_json::from_str::<Value>(line) else {
         return Ok(());
     };
-    let r = state::read(keep, id)?;
-    if r.conversation.is_none() {
+    let id = &r.id;
+    if !*bound {
         let sid = match r.provider {
             item::Provider::Codex if event["type"] == "thread.started" => {
                 event["thread_id"].as_str()
@@ -368,6 +390,10 @@ fn capture(keep: &Path, id: &str, line: &str) -> Result<()> {
         };
         if let Some(sid) = sid {
             state::valid_name(sid)?;
+            ensure!(
+                r.conversation.as_deref().is_none_or(|old| old == sid),
+                "resumed a different conversation"
+            );
             state::update(keep, id, |r| {
                 r.conversation = Some(sid.into());
                 r.last_item = state::emit(
@@ -379,9 +405,20 @@ fn capture(keep: &Path, id: &str, line: &str) -> Result<()> {
                 )?;
                 Ok(())
             })?;
+            *bound = true;
         }
     }
-    if let Some(reason) = denied(&event) {
+    let observed_command = event
+        .get("item")
+        .filter(|v| v["type"] == "command_execution")
+        .and_then(|v| v["command"].as_str());
+    let refused = observed_command
+        .filter(|_| r.provider == item::Provider::Codex)
+        .and_then(|line| {
+            super::guard::reason(safety, line)
+                .map(|why| format!("observed Codex command: {line} ({why})"))
+        });
+    if let Some(reason) = denied(&event).or(refused) {
         state::update(keep, id, |r| {
             if r.state != "denied" {
                 r.detail = reason;
@@ -493,6 +530,7 @@ pub fn supervise(keep: &Path, id: &str, message: Option<String>) -> Result<()> {
         .spawn()?;
     let result = (|| -> Result<()> {
         r.pid = child.id();
+        r.supervisor = scope::proc_info(std::process::id()).map(|p| (p.pid, p.started_at_us));
         r.start = scope::proc_info(r.pid)
             .context("child process disappeared")?
             .started_at_us;
@@ -505,16 +543,17 @@ pub fn supervise(keep: &Path, id: &str, message: Option<String>) -> Result<()> {
         drop(global);
         println!("{}", json!({"run":id,"pid":r.pid,"log":log}));
         std::io::stdout().flush()?;
+        let mut bound = false;
         for line in BufReader::new(child.stdout.take().unwrap()).lines() {
             let line = line?;
             writeln!(log_file, "{line}")?;
-            capture(keep, id, &line)?;
+            capture(keep, &r, &mut bound, &line, &c.safety)?;
         }
         let status = child.wait()?;
         let after = gates::readings(&c, keep, &names, &r.label, "after");
         state::update(keep, id, |r| {
             if r.state != "denied" {
-                r.state = if status.success() && r.conversation.is_some() {
+                r.state = if status.success() && bound {
                     "done"
                 } else {
                     "error"

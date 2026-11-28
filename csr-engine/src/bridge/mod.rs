@@ -13,6 +13,7 @@ pub mod cli;
 pub mod codex;
 pub mod config;
 mod gates;
+mod guard;
 pub mod item;
 mod launch;
 pub mod offer;

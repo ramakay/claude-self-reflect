@@ -85,7 +85,7 @@ fn parse_line(line: &str) -> Option<(String, Sample)> {
 }
 
 /// The last line the file holds for `kind`, read from its end.
-fn last_of(path: &Path, kind: &str) -> Option<Sample> {
+pub(crate) fn last_of(path: &Path, kind: &str) -> Option<Sample> {
     use std::io::{Read, Seek, SeekFrom};
     let mut file = std::fs::File::open(path).ok()?;
     let len = file.metadata().ok()?.len();
