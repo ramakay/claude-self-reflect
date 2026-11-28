@@ -376,6 +376,31 @@ fn denied_result_beats_success() {
 }
 
 #[test]
+fn agy_background_stall_is_terminal_and_resume_explains_the_lost_output() {
+    let f = Fixture::new();
+    let executable = f.root.join("agy");
+    let agent = fs::read_to_string(&executable).unwrap();
+    let marker = "root agent idle; waiting for 1 background task(s) to finish";
+    fs::write(
+        &executable,
+        format!("{agent}\nprintf '%s' '{marker}' >&2\n"),
+    )
+    .unwrap();
+    let id = f.id("neon", &f.repo);
+    assert!(f
+        .call(&["watch", &id])
+        .contains(&format!("stalled-background {marker}")));
+    let ps: Value = serde_json::from_str(&f.call(&["ps", "--json"])).unwrap();
+    assert_eq!(ps[0]["state"], "stalled-background");
+    fs::write(executable, agent).unwrap();
+    f.call(&["resume", &id]);
+    assert_eq!(f.wait(&id)["state"], "done");
+    assert!(fs::read_to_string(f.root.join("agy.argv"))
+        .unwrap()
+        .contains("in the foreground with a long timeout"));
+}
+
+#[test]
 #[ignore = "run on the Studio with stub signing, transport and launch services"]
 fn studio_recipe_checks_before_install_and_sets_mode_after_signing() {
     use sha2::{Digest, Sha256};

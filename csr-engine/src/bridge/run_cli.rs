@@ -112,7 +112,8 @@ fn watch(keep: &Path, id: &str, until: &Until) -> Result<()> {
     loop {
         let r = state::read(keep, id)?;
         let status = observed(&r);
-        if matches!(status, "done" | "denied" | "error") && !state::alive(&r) {
+        if matches!(status, "done" | "denied" | "error" | "stalled-background") && !state::alive(&r)
+        {
             println!("{status} {}", r.detail);
             return Ok(());
         }

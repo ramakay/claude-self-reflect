@@ -9,7 +9,7 @@ use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Value};
 use std::{
     fs::{self, OpenOptions},
-    io::{BufRead, BufReader, Write},
+    io::{BufRead, BufReader, Read, Seek, SeekFrom, Write},
     os::unix::process::CommandExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -510,23 +510,25 @@ pub fn supervise(keep: &Path, id: &str, message: Option<String>) -> Result<()> {
     r.before = gates::readings(&c, keep, &names, &r.label, "before")?;
     gates::passed(&r.before)?;
     settings(&c, &r)?;
-    let prompt = match message {
+    let mut prompt = match message {
         Some(s) => s,
         None if r.attempt > 0 => "Continue from the brief and inbox.".into(),
         None => fs::read_to_string(r.directory.join("KICKOFF.md"))?,
     };
+    if r.state == "stalled-background" {
+        prompt.push_str("\nThe previous agy run stalled waiting on a background task. Its output was lost. Run long commands in the foreground with a long timeout.");
+    }
     r.attempt += 1;
     let log = r.directory.join(format!("log/agent-{}.jsonl", r.attempt));
     let mut log_file = private::open_private(&log, false, &r.directory)?;
     let mut cmd = command(&c, &r, &prompt)?;
+    let err_path = r.directory.join("log/agent.stderr");
+    let err_file = private::open_private(&err_path, true, &r.directory)?;
+    let err_start = err_file.metadata()?.len();
     let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(private::open_private(
-            &r.directory.join("log/agent.stderr"),
-            true,
-            &r.directory,
-        )?)
+        .stderr(err_file)
         .spawn()?;
     let result = (|| -> Result<()> {
         r.pid = child.id();
@@ -550,9 +552,17 @@ pub fn supervise(keep: &Path, id: &str, message: Option<String>) -> Result<()> {
             capture(keep, &r, &mut bound, &line, &c.safety)?;
         }
         let status = child.wait()?;
+        let stall = if r.provider == item::Provider::Agy {
+            background_stall(&err_path, err_start)?
+        } else {
+            None
+        };
         let after = gates::readings(&c, keep, &names, &r.label, "after");
         state::update(keep, id, |r| {
-            if r.state != "denied" {
+            if let Some(detail) = stall.filter(|_| r.state != "denied") {
+                r.state = "stalled-background".into();
+                r.detail = detail;
+            } else if r.state != "denied" {
                 r.state = if status.success() && bound {
                     "done"
                 } else {
@@ -579,4 +589,26 @@ pub fn supervise(keep: &Path, id: &str, message: Option<String>) -> Result<()> {
         })?;
     }
     result
+}
+
+/// Read only the tail written by this attempt, including a final unterminated line.
+fn background_stall(path: &Path, start: u64) -> Result<Option<String>> {
+    let mut f = fs::File::open(path)?;
+    f.seek(SeekFrom::Start(
+        start.max(f.metadata()?.len().saturating_sub(4096)),
+    ))?;
+    let mut bytes = Vec::new();
+    f.take(4096).read_to_end(&mut bytes)?;
+    let text = String::from_utf8_lossy(&bytes);
+    let last = text
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|s| !s.is_empty())
+        .unwrap_or("");
+    let count = last
+        .strip_prefix("root agent idle; waiting for ")
+        .and_then(|s| s.strip_suffix(" background task(s) to finish"))
+        .and_then(|s| s.parse::<usize>().ok());
+    Ok(count.filter(|n| *n > 0).map(|_| last.to_owned()))
 }
