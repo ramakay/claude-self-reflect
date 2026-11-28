@@ -111,6 +111,7 @@ async fn host_selection_starts_zero_agy_children() {
 #[tokio::test]
 async fn budget_blocks_the_dream_fork_but_neon_still_reads() {
     let t = Trial::new(true);
+    fs::write(t.seat.paths.keep.join("dream-writer"), "claude").unwrap();
     t.look().await;
     assert!(t.r.forks().is_empty());
     assert_eq!(t.output("calls").lines().count(), 1);
@@ -159,8 +160,29 @@ async fn budget_blocks_the_dream_fork_but_neon_still_reads() {
 }
 
 #[tokio::test]
+async fn neon_writes_by_default_without_spending_the_host_share() {
+    let t = Trial::new(true);
+    t.r.put(SID, "pace", json!({"session":SID,"claude":500_000}));
+    let dir = t.seat.paths.keep.join("neon");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("offer-dream"), "").unwrap();
+    t.look().await;
+    let input = t.output("stdin");
+    assert!(input.contains("Ask when one receipt from the last 30 days"));
+    assert!(!input.contains("The bar is very high"));
+    assert!(input.contains("same_page:"));
+    assert_eq!(t.output("calls").lines().count(), 1);
+    assert!(t.r.forks().is_empty());
+    let record = t.r.dreams().pop().unwrap();
+    assert_eq!(record["dreamer"], "neon");
+    assert_eq!(record["line"], t.r.row(SID, "view")["note"]["line"]);
+    assert_eq!(pace::pace_of(&t.r.cx()).dreamer, 0.);
+}
+
+#[tokio::test]
 async fn neon_reads_and_the_host_fork_alone_can_offer_a_dream() {
     let t = Trial::new(true);
+    fs::write(t.seat.paths.keep.join("dream-writer"), "claude").unwrap();
     t.r.put(SID, "pace", json!({"session":SID, "claude":500_000}));
     t.look().await;
     assert_eq!(t.output("calls").lines().count(), 1);

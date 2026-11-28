@@ -195,8 +195,28 @@ pub fn dream_prompt(
     agents: &str,
     threads: &[(String, String)],
 ) -> String {
+    combined_prompt(
+        super::prompt::CLAUDE_BAR,
+        brief,
+        seen,
+        known,
+        asked,
+        agents,
+        threads,
+    )
+}
+
+fn combined_prompt(
+    bar: &str,
+    brief: &str,
+    seen: &[String],
+    known: &[String],
+    asked: &[String],
+    agents: &str,
+    threads: &[(String, String)],
+) -> String {
     [
-        what_if_prompt(brief, seen, known, asked, agents),
+        what_if_body(bar, brief, seen, known, asked, agents),
         "\n\n## Two optional session observations\nAfter dream/explain (also after dream: none), append these two labelled JSON arrays:\n".into(),
         reading_sections(threads, false),
     ]
@@ -219,7 +239,37 @@ pub fn reading_prompt(threads: &[(String, String)]) -> String {
     )
 }
 
+pub fn neon_dream_prompt(
+    brief: &str,
+    seen: &[String],
+    known: &[String],
+    asked: &[String],
+    agents: &str,
+    threads: &[(String, String)],
+) -> String {
+    combined_prompt(
+        super::prompt::NEON_BAR,
+        brief,
+        seen,
+        known,
+        asked,
+        agents,
+        threads,
+    )
+}
+
 pub fn what_if_prompt(
+    brief: &str,
+    seen: &[String],
+    known: &[String],
+    asked: &[String],
+    agents: &str,
+) -> String {
+    what_if_body(super::prompt::CLAUDE_BAR, brief, seen, known, asked, agents)
+}
+
+fn what_if_body(
+    bar: &str,
     brief: &str,
     seen: &[String],
     known: &[String],
@@ -245,6 +295,8 @@ pub fn what_if_prompt(
         BODY_1,
         &agents,
         BODY_2,
+        bar,
+        super::prompt::ALREADY_DECIDED,
         &listed(asked),
         BODY_3,
         &listed(seen),

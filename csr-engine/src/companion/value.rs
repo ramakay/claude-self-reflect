@@ -169,6 +169,20 @@ fn dreamer_log(path: &Path) -> std::rc::Rc<DreamerLog> {
                     tokens: look_tokens(&r),
                     cost: look_cost(&r),
                 }),
+                "look" | "dream" if r["dreamer"] == "claude" => log.lines.push(DreamerLine {
+                    at: float_of(&r["at"]),
+                    called: true,
+                    tokens: r["dreamer_tokens"].as_i64().unwrap_or_default(),
+                    cost: (
+                        r["dreamer_usage"].as_object().and_then(|_| {
+                            cost_of(
+                                string(&r["dreamer_model"]),
+                                usage_counts(&r["dreamer_usage"]),
+                            )
+                        }),
+                        false,
+                    ),
+                }),
                 "answer" if super::truthy(&r["id"]) => log.answers.push((
                     float_of(&r["at"]),
                     r["id"].to_string(),

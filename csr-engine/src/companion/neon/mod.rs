@@ -38,6 +38,13 @@ pub(super) fn selected(paths: &Paths) -> bool {
             .is_some_and(|s| s.trim() == "neon")
 }
 
+pub(crate) fn claude_dream_writer(paths: &Paths) -> bool {
+    std::env::var_os("CSR_DREAM_WRITER")
+        .map(|v| v.to_string_lossy().into_owned())
+        .or_else(|| std::fs::read_to_string(paths.keep.join("dream-writer")).ok())
+        .is_some_and(|s| s.trim() == "claude")
+}
+
 /// A quiet look made no reader attempt. It leaves the last attempt's result in force.
 pub(super) fn pane_reader(paths: &Paths, sid: &str, records: &[Value]) -> Value {
     let outcome = records.iter().rev().find_map(|row| {
@@ -47,7 +54,13 @@ pub(super) fn pane_reader(paths: &Paths, sid: &str, records: &[Value]) -> Value 
             && !matches!(outcome, "quiet" | "started" | "dreaming"))
         .then_some(outcome)
     });
-    json!({"neon": selected(paths), "denied": outcome.is_some_and(|s| s.starts_with("neon-denied"))})
+    let neon = selected(paths);
+    let mut reader =
+        json!({"neon": neon, "denied": outcome.is_some_and(|s| s.starts_with("neon-denied"))});
+    if neon && claude_dream_writer(paths) {
+        reader["split"] = json!(true);
+    }
+    reader
 }
 
 fn meter(paths: &Paths) -> (Option<f64>, Value) {
@@ -106,9 +119,13 @@ pub fn run(args: &ReaderArgs) -> anyhow::Result<()> {
 }
 
 fn probe(paths: Paths, session: &str) -> anyhow::Result<()> {
-    use super::app::dreamer::text::{parse_sections, reading_prompt};
+    use super::app::dreamer::text::{neon_dream_prompt, parse_sections, reading_prompt};
     let seat = Seat::selected(paths).ok_or_else(|| anyhow::anyhow!("Neon reader is off"))?;
-    let prompt = reading_prompt(&[]);
+    let prompt = if claude_dream_writer(&seat.paths) {
+        reading_prompt(&[])
+    } else {
+        neon_dream_prompt("", &[], &[], &[], "", &[])
+    };
     let reply = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?

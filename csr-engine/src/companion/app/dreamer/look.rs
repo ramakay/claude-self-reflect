@@ -430,6 +430,9 @@ async fn look(
     }
     let outside = out(cx);
     let neon = outside.neon();
+    let neon_writes = neon
+        .as_ref()
+        .is_some_and(|seat| !crate::companion::neon::claude_dream_writer(&seat.paths));
     if neon.is_none() && !can_afford(&pace, last_step) {
         let chapter = own_chapter(soonish(agent, base)).await?;
         let extra = more(cx, &pace, last_step, began, &reason, trigger);
@@ -492,7 +495,19 @@ async fn look(
     let reading = if let Some(seat) = &neon {
         use crate::companion::neon::clean;
         let threads: Vec<_> = threads.iter().map(|(k, v)| (clean(k), clean(v))).collect();
-        let prompt = reading_prompt(&threads);
+        let prompt = if neon_writes {
+            let list = |xs: &[String]| xs.iter().map(|s| clean(s)).collect::<Vec<_>>();
+            super::text::neon_dream_prompt(
+                &clean(&brief),
+                &list(&seen),
+                &list(&known),
+                &list(&asked),
+                &clean(&agents),
+                &threads,
+            )
+        } else {
+            reading_prompt(&threads)
+        };
         let initial = seat.read(&session, &prompt, cx.clock.now() / 1000.).await;
         let reply = if matches!(initial, Err(READER_BUSY)) {
             let (reply, retry) = retry_neon(cx, tenure, &opening, seat, &prompt).await?;
@@ -528,10 +543,12 @@ async fn look(
     if reading.is_some() && !tenure.owns().await {
         return Ok(());
     }
-    let budget_blocked = reading.is_some() && !can_afford(&pace_of(cx), last_step);
+    let budget_blocked = reading.is_some() && !neon_writes && !can_afford(&pace_of(cx), last_step);
     let mut dreamer = None;
     let mut dream_reply = Value::Null;
-    if !budget_blocked
+    if neon_writes {
+        dreamer = Some(json!({"dreamer":"neon"}));
+    } else if !budget_blocked
         && (reading.is_none() || (same(&chapter_of(cx).await?, &opening) && !is_busy(cx)))
     {
         let prompt = if reading.is_some() {
@@ -662,6 +679,7 @@ async fn look(
             .await;
     }
     let thread_record = thread_fields(asked_threads, named, &came_to);
+    let dream_reply = if neon_writes { reply } else { &dream_reply };
     let found = (dream_reply["isAnswered"] == true)
         .then(|| dream_reply["text"].as_str())
         .flatten()

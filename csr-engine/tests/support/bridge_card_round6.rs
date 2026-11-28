@@ -206,6 +206,11 @@ fn text_reader_follows_switch_and_last_nonquiet_attempt_in_this_session() {
             "{rows:?}"
         );
     }
+    fs::write(room.paths.keep.join("dream-writer"), "claude").unwrap();
+    assert!(pane
+        .frame(35, 24, NOW)
+        .iter()
+        .any(|r| text::plain(r).trim_end() == "powered by Neon · dreams Claude"));
     fs::remove_file(room.paths.keep.join("reader")).unwrap();
     assert!(pane
         .frame(35, 24, NOW)

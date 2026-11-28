@@ -617,14 +617,7 @@ impl Composition {
                 } else {
                     "Claude"
                 },
-                reader_status: match (
-                    data["reader"]["denied"] == true,
-                    data["reader"]["neon"] == true,
-                ) {
-                    (true, true) => " · rate limited",
-                    (true, false) => " · Neon rate limited",
-                    _ => "",
-                },
+                reader_status: super::dreamer_heading::status(&data["reader"]),
                 state,
                 handed: array(&data["dreams"])
                     .iter()

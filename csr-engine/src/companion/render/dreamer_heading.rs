@@ -6,6 +6,20 @@ use super::{
 };
 use crate::companion::contract::{dreamer_tag, dreamer_title};
 
+pub(super) fn status(reader: &serde_json::Value) -> &'static str {
+    match (
+        reader["neon"] == true,
+        reader["split"] == true,
+        reader["denied"] == true,
+    ) {
+        (true, true, true) => " · dreams Claude · rate limited",
+        (true, true, false) => " · dreams Claude",
+        (true, false, true) => " · rate limited",
+        (false, _, true) => " · Neon rate limited",
+        _ => "",
+    }
+}
+
 pub(super) fn draw(
     canvas: &mut Canvas,
     f: &Fonts,

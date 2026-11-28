@@ -116,7 +116,13 @@ pub const BODY_2: &str = concat!(
     "* **Learn from their no.** Above, a dream the person said no to may carry their ",
     "own words. Those words say what that dream got wrong. Never ask in that ",
     "direction again.\n",
-    "* **Default to dream: none.** The bar is very high. When in doubt, ask nothing.\n",
+);
+
+pub const CLAUDE_BAR: &str =
+    "* **Default to dream: none.** The bar is very high. When in doubt, ask nothing.\n";
+pub const NEON_BAR: &str = "* Ask when one receipt from the last 30 days (a commit, a past session, or this session's own work) opens a clearly better path; otherwise none.\n";
+
+pub const ALREADY_DECIDED: &str = concat!(
     "\n",
     "What the person asked for or decided in this session's last prompts: already on ",
     "the table. Never offer these back, a step of them, or another way to them (an ",
