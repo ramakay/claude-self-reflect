@@ -48,6 +48,8 @@ pub const SEEN_KEPT: usize = 50;
 pub const FACTS_KEPT: usize = 400;
 /// The lease is renewed this often while a look runs.
 pub const LEASE_RENEW_MS: f64 = 60_000.;
+/// Minimum gap between Neon looks triggered only by a new user prompt (`asked`).
+pub const ASKED_NEWS_COOLDOWN_MS: f64 = 15. * 60. * 1000.;
 const READER_WAIT: Duration = Duration::from_secs(60);
 
 /// What started a look: the main session's own schedule, or the completion of agents (the keys
@@ -453,13 +455,27 @@ async fn look(
     };
     let now = facts(&brief);
     let before = strings(cx, &session, "briefFacts");
+    let asked = strings(cx, &session, "asked");
+    let before_asked = strings(cx, &session, "briefAsked");
+    let last_neon_at = cx
+        .store
+        .get(&session, "lastNeonLookAt")
+        .ok()
+        .flatten()
+        .and_then(|v| v.as_f64())
+        .filter(|n| n.is_finite());
     // A chapter's first look is always taken: after a compaction the work has moved on even when
     // CSR's notes have not, and the feed must never wait on them forever. Later looks need a new
-    // note. A completion's look gets no such exception: it needs news like any other. The
-    // completions it was started for are news in themselves (an agent's report that is not yet
-    // in a dream), and nothing else is.
+    // note. When Neon writes dreams, a new user prompt (`asked`) also counts as news once the
+    // per-session cooldown (`ASKED_NEWS_COOLDOWN_MS`) has passed, so active chapters without `* `
+    // brief shifts are not starved by `quiet`. A completion's look gets no such exception: it
+    // needs completion news like any other.
     let first = !agent && opening.looks == 0.;
-    let news = has_news(&now, &before) || !reported.is_empty();
+    let asked_news = neon_writes
+        && !agent
+        && has_news(&asked, &before_asked)
+        && last_neon_at.is_none_or(|at| began - at >= ASKED_NEWS_COOLDOWN_MS);
+    let news = has_news(&now, &before) || !reported.is_empty() || asked_news;
     if !first && !news {
         let chapter = own_chapter(soonish(agent, base)).await?;
         let extra = more(cx, &pace, last_step, began, &reason, trigger);
@@ -467,7 +483,6 @@ async fn look(
     }
     let seen = strings(cx, MACHINE, "seenDreams");
     let known = strings(cx, MACHINE, "knownDreams");
-    let asked = strings(cx, &session, "asked");
     let threads = outside.quiet_threads(&session).await;
     let asked_threads = threads.len();
     if !tenure.owns().await {
@@ -648,6 +663,11 @@ async fn look(
     if !budget_blocked {
         cx.store
             .set(&session, "briefFacts", &json!(remembered[from..]))?;
+        if neon_writes {
+            cx.store.set(&session, "briefAsked", &json!(asked))?;
+            cx.store
+                .set(&session, "lastNeonLookAt", &json!(int(began)))?;
+        }
     }
     // A compaction that started a new chapter while the fork ran: this answer was about the old
     // one, whose context is gone. Its tokens count; the new chapter is left as the compaction

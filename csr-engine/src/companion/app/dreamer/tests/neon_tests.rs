@@ -168,8 +168,11 @@ async fn neon_writes_by_default_without_spending_the_host_share() {
     fs::write(dir.join("offer-dream"), "").unwrap();
     t.look().await;
     let input = t.output("stdin");
-    assert!(input.contains("Ask when one receipt from the last 30 days"));
+    assert!(input.contains("## Part 1 — Session reading"));
+    assert!(input.contains("## Part 2 — What-if dream"));
+    assert!(input.contains("dream_receipt:"));
     assert!(!input.contains("The bar is very high"));
+    assert!(!input.contains("never cite this session"));
     assert!(input.contains("same_page:"));
     assert_eq!(t.output("calls").lines().count(), 1);
     assert!(t.r.forks().is_empty());
@@ -360,4 +363,60 @@ async fn denied_tool_finishes_the_look_and_completed_tool_kills_the_child() {
             assert!(record["same_page"].is_object());
         }
     }
+}
+
+#[tokio::test]
+async fn asked_news_gate_respects_cooldown_quiet_and_host_unchanged() {
+    let t = Trial::new(true);
+    let t0 = t.r.cx().clock.now();
+    t.r.put(SID, "asked", json!(["first ask"]));
+
+    // Look 1 runs as the chapter's first look and records briefAsked + lastNeonLookAt.
+    t.look().await;
+    assert_eq!(t.output("calls").lines().count(), 1);
+
+    // 20 minutes later with NO new prompt and NO new `* ` brief facts: still `quiet`.
+    t.r.fx.clock.set(t0 + 20. * 60_000.);
+    t.meter(0.41, 0.);
+    t.look().await;
+    assert_eq!(t.output("calls").lines().count(), 1);
+    assert_eq!(t.r.looks().pop().unwrap()["outcome"], "quiet");
+
+    // New prompt arrives only 10 minutes after Look 1 (< 15 min cooldown): still `quiet`.
+    t.r.fx.clock.set(t0 + 10. * 60_000.);
+    t.meter(0.41, 0.);
+    t.r.put(SID, "asked", json!(["first ask", "second ask"]));
+    t.look().await;
+    assert_eq!(t.output("calls").lines().count(), 1);
+    assert_eq!(t.r.looks().pop().unwrap()["outcome"], "quiet");
+
+    // Once >= 15 minutes have passed since Look 1, the new prompt unlocks Look 2.
+    t.r.fx.clock.set(t0 + look::ASKED_NEWS_COOLDOWN_MS);
+    t.meter(0.41, 0.);
+    t.look().await;
+    assert_eq!(t.output("calls").lines().count(), 2);
+    assert_eq!(t.r.looks().pop().unwrap()["outcome"], "none");
+
+    // Another 20 minutes later with the same `asked` prompts: back to `quiet`.
+    t.r.fx
+        .clock
+        .set(t0 + look::ASKED_NEWS_COOLDOWN_MS + 20. * 60_000.);
+    t.meter(0.41, 0.);
+    t.look().await;
+    assert_eq!(t.output("calls").lines().count(), 2);
+    assert_eq!(t.r.looks().pop().unwrap()["outcome"], "quiet");
+
+    // When Neon is NOT the reader (host mode), a new `asked` prompt never overrides `quiet`.
+    let host = Trial::new(false);
+    host.r
+        .put(SID, "pace", json!({"session":SID, "claude":2_000_000}));
+    host.r.put(SID, "asked", json!(["first ask"]));
+    host.look().await;
+    assert_eq!(host.r.forks().len(), 1);
+    host.r.put(SID, "view", Value::Null);
+    host.r.fx.clock.set(host.r.cx().clock.now() + 20. * 60_000.);
+    host.r.put(SID, "asked", json!(["first ask", "second ask"]));
+    host.look().await;
+    assert_eq!(host.r.forks().len(), 1);
+    assert_eq!(host.r.looks().pop().unwrap()["outcome"], "quiet");
 }

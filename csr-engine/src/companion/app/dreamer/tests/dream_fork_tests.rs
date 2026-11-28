@@ -672,6 +672,65 @@ same_page: {"asks":3,"missed":0,"unclear":0,"line":"The reader is investigating.
 }
 
 #[test]
+fn neon_reading_first_reply_format_parses_receipt_dream_and_sections() {
+    use super::text::{parse_dream_receipt, parse_sections};
+    let reply = concat!(
+        "confusing_claude: [{\"line\":\"Missed the cache file\",\"evidence\":\"Turn 2: read state.json\"}]\n",
+        "should_be: []\n",
+        "threads_done: [{\"key\":\"k1\",\"quote\":\"Finished round 3 checks cleanly.\"}]\n",
+        "same_page: {\"asks\":2,\"missed\":0,\"unclear\":0,\"line\":\"Moving steadily on the page.\",\"intents\":[\"Ship the dashboard\"],\"misses\":[],\"next\":\"Wire live stats.\"}\n",
+        "dream_receipt: monitor.py writes live stats to state.json every 10s [session 3f2a91c0]\n",
+        "dream: What if the page read monitor.py's state.json instead of starting a second SSH loop?\n",
+        "explain:\n",
+        "**The page could reuse state.json**\n",
+        "* monitor.py already writes live totals to state.json [session 3f2a91c0].\n",
+        "* First step: point the endpoint at state.json. Cost: $0, 10 min.\n",
+    );
+    let sections = parse_sections(reply);
+    assert_eq!(sections["confusing_claude"].as_array().unwrap().len(), 1);
+    assert_eq!(sections["threads_done"].as_array().unwrap().len(), 1);
+    assert_eq!(sections["same_page"]["asks"], 2);
+    assert_eq!(
+        parse_dream_receipt(reply).as_deref(),
+        Some("monitor.py writes live stats to state.json every 10s [session 3f2a91c0]")
+    );
+    let dream = parse_dream(reply).unwrap();
+    assert_eq!(
+        dream.line,
+        "What if the page read monitor.py's state.json instead of starting a second SSH loop?"
+    );
+    assert_eq!(dream.title, "The page could reuse state.json");
+    assert!(dream.text.contains("[session 3f2a91c0]"));
+    assert!(!dream.text.contains("same_page:"));
+
+    let none_reply = concat!(
+        "confusing_claude: []\n",
+        "should_be: []\n",
+        "same_page: {\"asks\":1,\"missed\":0,\"unclear\":0,\"line\":\"Quick check.\",\"intents\":[],\"misses\":[],\"next\":\"Done.\"}\n",
+        "dream_receipt: none\n",
+        "dream: none\n",
+    );
+    assert!(parse_dream_receipt(none_reply).is_none());
+    assert!(parse_dream(none_reply).is_none());
+    assert_eq!(parse_sections(none_reply)["same_page"]["asks"], 1);
+
+    // Code fences and inline `explain:` titles still parse cleanly without leaking markers.
+    let fenced = concat!(
+        "```text\n",
+        "confusing_claude: []\n",
+        "should_be: []\n",
+        "dream_receipt: upload queue [session 3f2a91c0]\n",
+        "dream: What if imports reused the upload queue?\n",
+        "explain: **Imports could reuse the queue**\n",
+        "* Built on 07-12 [session 3f2a91c0].\n",
+        "```\n",
+    );
+    let parsed = parse_dream(fenced).unwrap();
+    assert_eq!(parsed.title, "Imports could reuse the queue");
+    assert_eq!(parsed.text, "* Built on 07-12 [session 3f2a91c0].");
+}
+
+#[test]
 fn optional_observations_are_independent_bounded_and_never_pad() {
     use super::text::parse_sections;
     let legacy = "dream: What if the upload queue could serve imports?\nexplain:\n**Reuse the queue**\nTry it.";

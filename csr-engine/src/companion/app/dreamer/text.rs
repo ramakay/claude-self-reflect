@@ -239,6 +239,18 @@ pub fn reading_prompt(threads: &[(String, String)]) -> String {
     )
 }
 
+/// Keep the 10 newest machine-wide dreams not already listed in this repo's brief (question line
+/// only). Full 50-dream deduplication still runs deterministically in `look.rs` via `near_dream`.
+fn neon_recent_seen(seen: &[String], brief: &str) -> Vec<String> {
+    seen.iter()
+        .rev()
+        .map(|entry| entry.split(SEEN_JOIN).next().unwrap_or(entry).trim())
+        .filter(|q| !q.is_empty() && !brief.contains(q))
+        .take(10)
+        .map(str::to_string)
+        .collect()
+}
+
 pub fn neon_dream_prompt(
     brief: &str,
     seen: &[String],
@@ -247,15 +259,44 @@ pub fn neon_dream_prompt(
     agents: &str,
     threads: &[(String, String)],
 ) -> String {
-    combined_prompt(
-        super::prompt::NEON_BAR,
+    let brief = js_trim(brief);
+    let brief = if brief.is_empty() {
+        "(CSR has nothing on file near this session.)"
+    } else {
+        brief
+    };
+    let agents = js_trim(agents);
+    let agents = if agents.is_empty() {
+        String::new()
+    } else {
+        format!("\n{}\n\n{agents}\n", super::prompt::NEON_AGENT_RULES)
+    };
+    let recent_seen = neon_recent_seen(seen, brief);
+    let known_section = if known.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "\n\n## Already thought of by the person (never offer again)\n{}",
+            listed(known)
+        )
+    };
+    [
+        super::prompt::NEON_FRAME,
+        super::prompt::NEON_READING,
+        &super::prompt::threads_block(threads),
+        super::prompt::NEON_SAME_PAGE,
+        super::prompt::NEON_DREAM_GUIDE,
+        "\n## What CSR remembers near this session\n\nFacts from CSR's memory, each with its receipt in brackets. Never invent a receipt, date, or commit.\n\n",
         brief,
-        seen,
-        known,
-        asked,
-        agents,
-        threads,
-    )
+        "\n",
+        &agents,
+        "\n## Already on the table (never repeat, re-propose a step of, or undo)\n",
+        &listed(asked),
+        "\n\n## Already offered recently across repos (never repeat)\n",
+        &listed(&recent_seen),
+        &known_section,
+    ]
+    .concat()
 }
 
 pub fn what_if_prompt(
@@ -352,18 +393,36 @@ fn dream_group(text: &str, label_end: usize) -> Option<(&str, usize)> {
     None
 }
 
-/// Where `/^\s*explain:\s*$/im` ends its match, if it matches.
-fn explain_end(text: &str) -> Option<usize> {
+/// Where `/^\s*explain:\s*(.*)$/im` starts its body: right after the label's line break when the
+/// label stands alone, or right after `explain:` when the title sits on the same line.
+fn explain_body(text: &str) -> Option<&str> {
     let mut from = 0;
     while let Some(i) = find_ci(text, "explain:", from) {
         from = i + 1;
         if at_line_start(text, i) {
-            if let Some(end) = eol_after(text, i + "explain:".len()) {
-                return Some(end);
+            let after_label = i + "explain:".len();
+            if let Some(end) = eol_after(text, after_label) {
+                return Some(&text[end..]);
             }
+            return Some(&text[after_label..]);
         }
     }
     None
+}
+
+/// The reply's `dream_receipt:` line, when present and not `none`.
+pub fn parse_dream_receipt(reply: &str) -> Option<String> {
+    let raw = reply.lines().find_map(|line| {
+        let trimmed = js_trim(line);
+        let bytes = trimmed.as_bytes();
+        let label = b"dream_receipt:";
+        (bytes.len() >= label.len() && bytes[..label.len()].eq_ignore_ascii_case(label))
+            .then(|| js_trim(&trimmed[label.len()..]))
+    })?;
+    if raw.is_empty() || opens_with_word(raw, "none") {
+        return None;
+    }
+    Some(raw.to_string())
 }
 
 /// `/^\*\*(.+?)\*\*\s*$/` on a trimmed line: the title between the stars.
@@ -404,10 +463,12 @@ pub fn parse_dream(reply: &str) -> Option<Dream> {
                 || line.starts_with("should_be:")
                 || line.starts_with("same_page:")
                 || line.starts_with("threads_done:")
+                || line.starts_with("dream_receipt:")
+                || line.starts_with("```")
         })
         .map_or(after.len(), |(at, _)| at);
     let after = &after[..boundary.min(after.len())];
-    let body = js_trim(explain_end(after).map_or("", |at| &after[at..]));
+    let body = js_trim(explain_body(after).unwrap_or(""));
     let lines: Vec<&str> = body.split('\n').collect();
     let bold = bold_title(js_trim(lines[0]));
     let title = bold.map(js_trim).filter(|title| !title.is_empty());
