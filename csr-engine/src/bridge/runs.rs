@@ -191,6 +191,22 @@ fn opened(data: &Path) -> Option<Connection> {
     )
     .ok()
 }
+
+pub(super) fn set_roles(
+    db: &store::BridgeStore,
+    run: &str,
+    lead: &super::item::Origin,
+    worker: super::item::Provider,
+    sid: &str,
+) -> Result<()> {
+    db.with_conn(|c|{
+        let tx=c.transaction()?;
+        for (role,provider,session) in [("lead",lead.provider,lead.session.as_str()),("worker",worker,sid)]{
+            tx.execute("insert into bridge_participants values(?1,?2,?3,?4,?5,?5) on conflict(run,session,role) do update set last_seen=excluded.last_seen",params![run,provider.as_str(),session,role,store::now_secs()])?;
+        }
+        tx.commit()?;Ok(())
+    })
+}
 fn bare(id: &str) -> &str {
     id.strip_prefix("agy:")
         .or_else(|| id.strip_prefix("codex:"))

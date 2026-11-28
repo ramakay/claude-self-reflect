@@ -102,6 +102,7 @@ pub struct Kit {
 pub enum Provider {
     Codex,
     Agy,
+    Claude,
 }
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(untagged, deny_unknown_fields)]

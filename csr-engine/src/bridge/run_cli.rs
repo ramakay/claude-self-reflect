@@ -1,0 +1,290 @@
+use super::{
+    config, gates,
+    item::ItemKind,
+    launch,
+    run_state::{self as state, Run},
+};
+use anyhow::{bail, ensure, Context, Result};
+use clap::{Args, Subcommand, ValueEnum};
+use serde_json::json;
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+    time::Duration,
+};
+
+#[derive(Debug, Args)]
+pub struct Start {
+    pub lane: String,
+    #[arg(long)]
+    pub brief: PathBuf,
+    #[arg(
+        long,
+        required_unless_present = "new_worktree",
+        conflicts_with = "new_worktree"
+    )]
+    pub worktree: Option<PathBuf>,
+    #[arg(long, requires = "from")]
+    pub new_worktree: Option<String>,
+    #[arg(long, requires = "new_worktree")]
+    pub from: Option<String>,
+    #[arg(long)]
+    pub label: Option<String>,
+    /// Override the enrolled provider ancestor with provider:session.
+    #[arg(long)]
+    pub lead: Option<String>,
+}
+#[derive(Debug, Clone, ValueEnum)]
+pub enum Until {
+    Note,
+    Exit,
+    Ready,
+}
+#[derive(Debug, Subcommand)]
+pub enum Commands {
+    /// Launch a detached worker in a dedicated worktree.
+    Run(Start),
+    /// Continue the same conversation by its captured id.
+    Resume {
+        run: String,
+        #[arg(long)]
+        message: Option<PathBuf>,
+    },
+    /// List runs, verified liveness, gates and the latest bridge item.
+    Ps {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Wait for a note, review file or worker exit.
+    Watch {
+        run: String,
+        #[arg(long, value_enum, default_value = "exit")]
+        until: Until,
+    },
+    /// Signal only the recorded process after checking its identity.
+    Stop { run: String },
+    /// Append a lead decision to the run brief.
+    Steer { run: String, file: PathBuf },
+    /// Reply to a numbered question.
+    Answer {
+        run: String,
+        number: String,
+        file: PathBuf,
+    },
+    /// Add a checked run-local permission and resume.
+    Grant { run: String, grant: String },
+    /// Read the named budget or builder gates.
+    Gate {
+        #[arg(required = true)]
+        names: Vec<String>,
+    },
+    /// Export a read-only transcript or Git status into the run.
+    Evidence {
+        run: String,
+        name: String,
+        #[arg(last = true, required = true)]
+        command: Vec<String>,
+    },
+    #[command(hide = true)]
+    Supervise { run: String },
+}
+fn main_tree() -> Result<PathBuf> {
+    config::repo_root(&std::env::current_dir()?)
+}
+fn observed(r: &Run) -> &str {
+    if matches!(r.state.as_str(), "running" | "waiting on lead") && !state::alive(r) {
+        "error"
+    } else {
+        &r.state
+    }
+}
+fn watch(keep: &Path, id: &str, until: &Until) -> Result<()> {
+    let r = state::read(keep, id)?;
+    let c = config::load(keep, &config::repo_root(&r.worktree)?)?.config;
+    let out = r.directory.join("outbox");
+    let initial = fs::read_dir(&out)?.count();
+    loop {
+        let r = state::read(keep, id)?;
+        let status = observed(&r);
+        if matches!(status, "done" | "denied" | "error") && !state::alive(&r) {
+            println!("{status} {}", r.detail);
+            return Ok(());
+        }
+        if matches!(until, Until::Ready) && out.join("ready-for-review.md").is_file() {
+            println!("ready");
+            return Ok(());
+        }
+        if matches!(until, Until::Note) && fs::read_dir(&out)?.count() > initial {
+            println!("note {}", r.last_item);
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_secs(c.defaults.watch_poll_secs));
+    }
+}
+fn evidence(r: &Run, name: &str, args: &[String]) -> Result<()> {
+    state::valid_name(name)?;
+    let words: Vec<_> = args.iter().map(String::as_str).collect();
+    let output = match words.as_slice() {
+        ["csr-engine", "transcript", sid, view]
+            if !sid.starts_with('-')
+                && !sid.contains('/')
+                && [
+                    "stats", "receipt", "yourasks", "tools", "errors", "files", "prompts",
+                ]
+                .contains(view) =>
+        {
+            gates::output(Command::new(std::env::current_exe()?).args(&args[1..]))?
+        }
+        ["git", "status"] => {
+            state::git(&r.worktree, &["--no-optional-locks", "status", "--short"])?
+        }
+        _ => bail!("evidence supports csr-engine transcript SESSION VIEW and git status"),
+    };
+    state::write(
+        r,
+        &format!("evidence/{name}"),
+        &crate::redact::redact_private(&output),
+    )
+}
+pub fn run(keep: &Path, cmd: &Commands) -> Result<()> {
+    if std::env::var_os("CSR_BRIDGE_RUN").is_some()
+        && !matches!(
+            cmd,
+            Commands::Evidence { .. } | Commands::Ps { .. } | Commands::Gate { .. }
+        )
+    {
+        bail!("this bridge command requires the lead")
+    }
+    match cmd {
+        Commands::Run(s) => {
+            let w = if let Some(w) = &s.worktree {
+                w.clone()
+            } else {
+                let root = main_tree()?;
+                let branch = s.new_worktree.as_deref().context("missing branch")?;
+                state::git(&root, &["check-ref-format", "--branch", branch])?;
+                let rev = s.from.as_deref().context("missing start commit")?;
+                ensure!(
+                    rev.len() >= 7 && rev.len() <= 40 && rev.bytes().all(|b| b.is_ascii_hexdigit()),
+                    "--from requires a commit SHA"
+                );
+                let w = root.join(".testbed").join(branch);
+                state::git(
+                    &root,
+                    &[
+                        "worktree",
+                        "add",
+                        "-b",
+                        branch,
+                        w.to_str().context("invalid worktree path")?,
+                        rev,
+                    ],
+                )?;
+                w
+            };
+            let r = launch::create(
+                keep,
+                &w,
+                &s.lane,
+                &s.brief,
+                s.label.as_deref(),
+                s.lead.as_deref(),
+            )?;
+            launch::detached(keep, &r, None)
+        }
+        Commands::Resume { run, message } => launch::detached(
+            keep,
+            &state::read(keep, run)?,
+            message.as_deref().map(state::input).transpose()?,
+        ),
+        Commands::Supervise { run } => {
+            launch::supervise(keep, run, serde_json::from_reader(std::io::stdin())?)
+        }
+        Commands::Ps { json: as_json } => {
+            let mut rows = Vec::new();
+            for r in state::list(keep)? {
+                let row = json!({"lane":r.lane,"run":r.id,"lead":r.lead,"worker":r.provider,"pid":r.pid,"live":state::alive(&r),"state":observed(&r),"reason":r.detail,"age_secs":(super::store::now_secs()-r.created) as u64,"last_item":r.last_item,"before":r.before,"after":r.after});
+                if !as_json {
+                    println!(
+                        "{} {} pid={} {} ({}s) lead={} {} {}",
+                        r.lane,
+                        r.id,
+                        r.pid,
+                        row["state"],
+                        row["age_secs"],
+                        r.lead.provider.as_str(),
+                        r.lead.session,
+                        row
+                    );
+                }
+                rows.push(row);
+            }
+            if *as_json {
+                println!("{}", serde_json::to_string_pretty(&rows)?);
+            }
+            Ok(())
+        }
+        Commands::Watch { run, until } => watch(keep, run, until),
+        Commands::Stop { run } => state::stop(&state::read(keep, run)?),
+        Commands::Gate { names } => {
+            let c = config::load(keep, &main_tree()?)?.config;
+            let readings = gates::readings(&c, keep, names, "manual", "now")?;
+            for g in &readings {
+                println!("{} {} {}", g.at, g.name, g.message);
+            }
+            gates::passed(&readings)
+        }
+        Commands::Grant { run, grant } => {
+            let (kind, v) = launch::parse_grant(grant)?;
+            state::update(keep, run, |r| {
+                ensure!(!state::alive(r), "worker is still live");
+                let c = config::load(keep, &config::repo_root(&r.worktree)?)?.config;
+                ensure!(
+                    config::valid_grant(&c.safety, kind, v),
+                    "forbidden grant {grant}"
+                );
+                if !r.grants.contains(grant) {
+                    r.grants.push(grant.clone())
+                }
+                Ok(())
+            })?;
+            launch::detached(keep, &state::read(keep, run)?, None)
+        }
+        Commands::Steer { run, file } => {
+            let text = state::input(file)?;
+            state::update(keep, run, |r| {
+                let c = config::load(keep, &config::repo_root(&r.worktree)?)?.config;
+                let stamp = gates::time(&c.defaults.timezone)?;
+                crate::companion::private::append(
+                    &r.directory.join("brief.md"),
+                    &format!("\n## LEAD STEER {stamp}\n\n{text}\n"),
+                    &r.directory,
+                )?;
+                r.last_item = state::emit(keep, r, ItemKind::Decision, &text, false)?;
+                Ok(())
+            })
+        }
+        Commands::Answer { run, number, file } => {
+            ensure!(
+                number.len() == 3 && number.bytes().all(|b| b.is_ascii_digit()),
+                "expected three digit question number"
+            );
+            let text = state::input(file)?;
+            state::update(keep, run, |r| {
+                state::write(r, &format!("inbox/{number}-answer.md"), &text)?;
+                r.last_item = state::emit(keep, r, ItemKind::Answer, &text, false)?;
+                if r.state == "waiting on lead" {
+                    r.state = "running".into();
+                }
+                Ok(())
+            })
+        }
+        Commands::Evidence { run, name, command } => {
+            if let Ok(worker) = std::env::var("CSR_BRIDGE_RUN") {
+                ensure!(worker == *run, "wrong worker run");
+            }
+            evidence(&state::read(keep, run)?, name, command)
+        }
+    }
+}

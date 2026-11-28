@@ -1,0 +1,543 @@
+use super::{
+    config, gates, item,
+    run_state::{self as state, Run},
+    schema::{Config, Deny, Lane, Model, Provider},
+    scope, store,
+};
+use crate::companion::private;
+use anyhow::{bail, ensure, Context, Result};
+use serde_json::{json, Value};
+use std::{
+    fs::{self, OpenOptions},
+    io::{BufRead, BufReader, Write},
+    os::unix::process::CommandExt,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+};
+use uuid::Uuid;
+
+pub fn expand(s: &str, r: &Run) -> String {
+    s.replace("{worktree}", &r.worktree.to_string_lossy())
+        .replace(
+            "{name}",
+            r.worktree
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .as_ref(),
+        )
+        .replace("{run_dir}", &r.directory.to_string_lossy())
+        .replace("{run}", &r.id)
+        .replace("{lane}", &r.lane)
+        .replace("{label}", &r.label)
+        .replace("{lead_provider}", r.lead.provider.as_str())
+        .replace("{lead_session}", &r.lead.session)
+}
+fn check_env(w: &Path, root: &Path) -> Result<()> {
+    for dir in w.ancestors() {
+        ensure!(
+            fs::symlink_metadata(dir.join(".env"))
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound),
+            "agy workdir refused: {}",
+            dir.join(".env").display()
+        );
+        if dir == root {
+            break;
+        }
+    }
+    Ok(())
+}
+fn model(l: &Lane) -> Result<String> {
+    let m = match &l.model {
+        Model::Literal(s) => s.to_owned(),
+        Model::Resolve { resolve } => {
+            let v: Vec<_> = resolve
+                .iter()
+                .map(|a| a.replace("{effort}", l.effort.as_deref().unwrap_or("")))
+                .collect();
+            gates::output(Command::new(&v[0]).args(&v[1..]))?
+        }
+    };
+    ensure!(
+        !m.is_empty() && !m.starts_with('-') && !m.contains(char::is_whitespace),
+        "invalid resolved model"
+    );
+    Ok(m)
+}
+pub fn create(
+    keep: &Path,
+    w: &Path,
+    lane: &str,
+    brief: &Path,
+    label: Option<&str>,
+    lead: Option<&str>,
+) -> Result<Run> {
+    ensure!(scope::is_enabled(keep), "enable the live bridge first");
+    let worktree = w.canonicalize()?;
+    let root = config::repo_root(&worktree)?;
+    let c = config::load(keep, &root)?.config;
+    let l = c.lanes.get(lane).context("unknown lane")?;
+    if l.provider == Provider::Agy && c.safety.agy_workdir_without_env {
+        check_env(&worktree, &root)?
+    }
+    let text = fs::read_to_string(brief)?;
+    let (room, lead) = state::identity(&worktree, keep, lead)?;
+    let key = Uuid::new_v4().to_string();
+    let id = state::run_id(&room, &lead, &key);
+    let directory = root.join(".csr/bridge-runs").join(&id);
+    ensure!(
+        !root.join(".csr").is_symlink() && !root.join(".csr/bridge-runs").is_symlink(),
+        "unsafe run root"
+    );
+    let r = Run {
+        id,
+        lane: lane.into(),
+        label: label.unwrap_or(lane).into(),
+        directory,
+        worktree,
+        room,
+        lead,
+        task_key: key,
+        conversation: None,
+        provider: match l.provider {
+            Provider::Agy => item::Provider::Agy,
+            Provider::Codex => item::Provider::Codex,
+            Provider::Claude => item::Provider::Claude,
+        },
+        model: model(l)?,
+        created: store::now_secs(),
+        pid: 0,
+        start: 0,
+        argv: String::new(),
+        state: "starting".into(),
+        detail: String::new(),
+        last_item: String::new(),
+        grants: Vec::new(),
+        before: vec![],
+        after: vec![],
+        attempt: 0,
+    };
+    for folder in ["inbox", "outbox", "log", "evidence"] {
+        private::ensure_dir(&r.directory.join(folder), &r.directory)?;
+    }
+    let exclude = PathBuf::from(state::git(
+        w,
+        &[
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-path",
+            "info/exclude",
+        ],
+    )?);
+    if let Some(parent) = exclude.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&exclude)?;
+    fs2::FileExt::lock_exclusive(&file)?;
+    if !fs::read_to_string(&exclude)?
+        .lines()
+        .any(|l| l == "/.csr/bridge-runs/")
+    {
+        writeln!(file, "\n/.csr/bridge-runs/")?;
+    }
+    let kit = &c.kits[&l.kit];
+    let b = &c.builders[&l.builder];
+    state::write(&r, "brief.md", &text)?;
+    let contact=format!("The lead is {} session {}. Work in {}. Read {}. Use csr-engine companion bridge ask and note to contact the lead.",r.lead.provider.as_str(),r.lead.session,r.worktree.display(),r.directory.join("brief.md").display());
+    for (dest, file) in [("RULES.md", &kit.rules), ("KICKOFF.md", &kit.kickoff)] {
+        state::write(
+            &r,
+            dest,
+            &format!("{}\n\n{contact}\n", expand(&fs::read_to_string(file)?, &r)),
+        )?;
+    }
+    state::write(&r,"STUDIO.md",&format!("Builder {} uses {} on {}.\nRun builds with csr-engine companion bridge build -- cargo test.\nCommit through the hook with csr-engine companion bridge commit --message FILE PATH...\nBuild a clean release with csr-engine companion bridge release.\n",l.builder,b.remote_root,b.host))?;
+    state::save(keep, &r)?;
+    Ok(r)
+}
+
+pub fn detached(keep: &Path, r: &Run, message: Option<String>) -> Result<()> {
+    let mut cmd = Command::new(std::env::current_exe()?);
+    cmd.args(["companion", "bridge", "supervise", &r.id])
+        .current_dir(&r.worktree)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(private::open_private(
+            &r.directory.join("log/supervisor.log"),
+            true,
+            &r.directory,
+        )?);
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() < 0 {
+                Err(std::io::Error::last_os_error())
+            } else {
+                Ok(())
+            }
+        });
+    }
+    let mut child = cmd.spawn()?;
+    serde_json::to_writer(child.stdin.take().unwrap(), &message)?;
+    let mut ack = String::new();
+    BufReader::new(child.stdout.take().unwrap()).read_line(&mut ack)?;
+    if ack.trim().is_empty() {
+        let _ = child.wait();
+        bail!(
+            "run {}: {}",
+            r.id,
+            fs::read_to_string(r.directory.join("log/supervisor.log"))?
+                .lines()
+                .last()
+                .unwrap_or("supervisor exited")
+        )
+    }
+    let _ = keep;
+    print!("{ack}");
+    Ok(())
+}
+
+fn grants(c: &Config, r: &Run) -> Result<Vec<String>> {
+    let l = &c.lanes[&r.lane];
+    let mut all: Vec<_> = l
+        .grants
+        .iter()
+        .map(|(k, v)| format!("{k}({})", expand(v, r)))
+        .collect();
+    all.extend(r.grants.clone());
+    for g in &all {
+        let (kind, v) = parse_grant(g)?;
+        ensure!(config::valid_grant(&c.safety, kind, v), "refused grant {g}");
+    }
+    Ok(all)
+}
+pub fn parse_grant(g: &str) -> Result<(&str, &str)> {
+    g.strip_suffix(')')
+        .and_then(|g| g.split_once('('))
+        .context("expected kind(value)")
+}
+fn settings(c: &Config, r: &Run) -> Result<()> {
+    let all = grants(c, r)?;
+    let exe = gates::quote(
+        std::env::current_exe()?
+            .to_str()
+            .context("invalid binary path")?,
+    );
+    let provider = r.provider.as_str();
+    let hook = format!("{exe} companion bridge hook {provider} pre-tool-use");
+    let event = json!([{"matcher":if r.provider==item::Provider::Claude{"Bash"}else{"run_command"},"hooks":[{"type":"command","command":hook,"timeout":10}]}]);
+    match r.provider {
+        item::Provider::Agy => {
+            state::write(
+                r,
+                "settings.json",
+                &json!({"permissions":{"allow":all}}).to_string(),
+            )?;
+            state::write(
+                r,
+                ".agents/hooks.json",
+                &json!({"bridge-guard":{"PreToolUse":event}}).to_string(),
+            )?;
+        }
+        item::Provider::Claude => {
+            let allow: Vec<_> = all
+                .iter()
+                .map(|g| {
+                    let (k, v) = parse_grant(g)?;
+                    Ok(match k {
+                        "command" => format!("Bash({v}:*)"),
+                        "mcp" => format!("mcp__{}", v.replace('/', "__")),
+                        "read_file" => format!("Read({v})"),
+                        "write_file" => format!("Edit({v})"),
+                        "read_url" => format!("WebFetch({v})"),
+                        _ => unreachable!(),
+                    })
+                })
+                .collect::<Result<_>>()?;
+            let mut deny = vec![
+                "Bash(*--dangerously-skip-permissions*)".to_string(),
+                "Bash(git push origin:*)".into(),
+            ];
+            deny.extend(c.safety.deny.iter().filter_map(|d| match d {
+                Deny::Contains { argv_contains } => Some(format!("Bash(*{argv_contains}*)")),
+                Deny::Prefix {
+                    argv_prefix,
+                    unless_arg_prefix: None,
+                } => Some(format!("Bash({}:*)", argv_prefix.join(" "))),
+                _ => None,
+            }));
+            state::write(
+                r,
+                "claude-settings.json",
+                &json!({"permissions":{"allow":allow,"deny":deny},"hooks":{"PreToolUse":event}})
+                    .to_string(),
+            )?;
+        }
+        _ => (),
+    }
+    Ok(())
+}
+
+pub fn command(c: &Config, r: &Run, prompt: &str) -> Result<Command> {
+    let l = &c.lanes[&r.lane];
+    let mut cmd = Command::new(&l.binary);
+    cmd.current_dir(&r.worktree).env("CSR_BRIDGE_RUN", &r.id);
+    for k in &l.env_unset {
+        cmd.env_remove(k);
+    }
+    match r.provider {
+        item::Provider::Agy => {
+            cmd.current_dir(&r.directory)
+                .args([
+                    "--output-format",
+                    "stream-json",
+                    "--sandbox",
+                    "--model",
+                    &r.model,
+                    "--settings",
+                ])
+                .arg(r.directory.join("settings.json"))
+                .arg("--add-dir")
+                .arg(&r.worktree)
+                .arg("--add-dir")
+                .arg(&r.directory);
+            if let Some(id) = &r.conversation {
+                cmd.args(["--conversation", id]);
+            }
+            cmd.args(&l.args).args(["-p", prompt]);
+        }
+        item::Provider::Claude => {
+            cmd.args([
+                "-p",
+                "--verbose",
+                "--output-format",
+                "stream-json",
+                "--model",
+                &r.model,
+                "--settings",
+            ])
+            .arg(r.directory.join("claude-settings.json"))
+            .arg("--add-dir")
+            .arg(&r.directory);
+            if let Some(id) = &r.conversation {
+                cmd.args(["--resume", id]);
+            }
+            cmd.args(&l.args).arg("--").arg(prompt);
+        }
+        item::Provider::Codex => {
+            cmd.arg("exec");
+            if let Some(id) = &r.conversation {
+                cmd.args(["resume", id]);
+            } else {
+                if let Some(s) = &l.sandbox {
+                    cmd.args(["--sandbox", s]);
+                }
+                cmd.arg("--add-dir").arg(&r.directory);
+            }
+            cmd.args(["-m", &r.model])
+                .args(&l.args)
+                .arg("--")
+                .arg(prompt);
+        }
+    }
+    for a in cmd.get_args().take(cmd.get_args().len().saturating_sub(1)) {
+        let a = a.to_string_lossy();
+        ensure!(
+            !config::forbidden(&c.safety, &a) && !a.contains("bypassPermissions") && a != "--last",
+            "forbidden launch argument {a}"
+        );
+    }
+    Ok(cmd)
+}
+
+fn capture(keep: &Path, id: &str, line: &str) -> Result<()> {
+    let Ok(event) = serde_json::from_str::<Value>(line) else {
+        return Ok(());
+    };
+    let r = state::read(keep, id)?;
+    if r.conversation.is_none() {
+        let sid = match r.provider {
+            item::Provider::Codex if event["type"] == "thread.started" => {
+                event["thread_id"].as_str()
+            }
+            item::Provider::Agy => event["conversation_id"].as_str(),
+            item::Provider::Claude => event["session_id"].as_str(),
+            _ => None,
+        };
+        if let Some(sid) = sid {
+            state::valid_name(sid)?;
+            state::update(keep, id, |r| {
+                r.conversation = Some(sid.into());
+                r.last_item = state::emit(
+                    keep,
+                    r,
+                    item::ItemKind::Task,
+                    &fs::read_to_string(r.directory.join("brief.md"))?,
+                    false,
+                )?;
+                Ok(())
+            })?;
+        }
+    }
+    if let Some(reason) = denied(&event) {
+        state::update(keep, id, |r| {
+            if r.state != "denied" {
+                r.detail = reason;
+            }
+            r.state = "denied".into();
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+fn denied(e: &Value) -> Option<String> {
+    if let Some(msg) = e
+        .pointer("/step_update/tool_info/error/message")
+        .and_then(Value::as_str)
+        .filter(|s| s.contains("permission check failed"))
+    {
+        return Some(msg.lines().next().unwrap_or(msg).into());
+    }
+    let actions = e.get("result").unwrap_or(e)["denied_actions"]
+        .as_array()
+        .filter(|a| !a.is_empty());
+    let data = if let Some(actions) = actions {
+        &actions[0]
+    } else if e["error"].to_string().contains("permission check failed")
+        || e["message"]
+            .as_str()
+            .is_some_and(|s| s.contains("permission check failed"))
+    {
+        e
+    } else {
+        return None;
+    };
+    let tool = data
+        .get("tool_name")
+        .or(data.get("tool"))
+        .or(data.get("name"))
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    let cmd = data
+        .pointer("/args/CommandLine")
+        .or(data.pointer("/tool_input/CommandLine"))
+        .and_then(Value::as_str);
+    Some(format!(
+        "denied {data}; grant {}",
+        cmd.map(|s| format!("command({s})"))
+            .unwrap_or_else(|| format!("mcp({tool})"))
+    ))
+}
+
+pub fn supervise(keep: &Path, id: &str, message: Option<String>) -> Result<()> {
+    let mut r = state::read(keep, id)?;
+    ensure!(scope::is_enabled(keep), "bridge is disabled");
+    let root = config::repo_root(&r.worktree)?;
+    let c = config::load(keep, &root)?.config;
+    let lane = c.lanes.get(&r.lane).context("lane removed")?;
+    let mut holder = state::holder(&r.worktree)?;
+    let global = state::lock(&state::registry(keep).join("start.lock"))?;
+    fs2::FileExt::lock_exclusive(&global)?;
+    let all = state::list(keep)?;
+    let live: Vec<_> = all.iter().filter(|s| state::alive(s)).collect();
+    ensure!(
+        live.len() < c.safety.max_live_runs
+            && live.iter().filter(|s| s.lane == r.lane).count() < lane.max_live,
+        "live run cap reached"
+    );
+    ensure!(
+        r.attempt == 0 || r.conversation.is_some(),
+        "resume requires a captured conversation"
+    );
+    if lane.provider == Provider::Agy && c.safety.agy_workdir_without_env {
+        check_env(&r.worktree, &root)?;
+        check_env(&r.directory, &root)?;
+    }
+    let mut names = lane.gates.clone();
+    for l in c.lanes.values().filter(|l| {
+        matches!(
+            (&l.provider, r.lead.provider),
+            (Provider::Claude, item::Provider::Claude)
+                | (Provider::Agy, item::Provider::Agy)
+                | (Provider::Codex, item::Provider::Codex)
+        )
+    }) {
+        for g in &l.gates {
+            if !names.contains(g) {
+                names.push(g.clone())
+            }
+        }
+    }
+    r.before = gates::readings(&c, keep, &names, &r.label, "before")?;
+    gates::passed(&r.before)?;
+    settings(&c, &r)?;
+    let prompt = match message {
+        Some(s) => s,
+        None if r.attempt > 0 => "Continue from the brief and inbox.".into(),
+        None => fs::read_to_string(r.directory.join("KICKOFF.md"))?,
+    };
+    r.attempt += 1;
+    let log = r.directory.join(format!("log/agent-{}.jsonl", r.attempt));
+    let mut log_file = private::open_private(&log, false, &r.directory)?;
+    let mut cmd = command(&c, &r, &prompt)?;
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(private::open_private(
+            &r.directory.join("log/agent.stderr"),
+            true,
+            &r.directory,
+        )?)
+        .spawn()?;
+    let result = (|| -> Result<()> {
+        r.pid = child.id();
+        r.start = scope::proc_info(r.pid)
+            .context("child process disappeared")?
+            .started_at_us;
+        r.argv = state::argv(r.pid).unwrap_or_default();
+        r.state = "running".into();
+        r.detail.clear();
+        r.after.clear();
+        state::save(keep, &r)?;
+        state::mark_holder(&mut holder, &r)?;
+        drop(global);
+        println!("{}", json!({"run":id,"pid":r.pid,"log":log}));
+        std::io::stdout().flush()?;
+        for line in BufReader::new(child.stdout.take().unwrap()).lines() {
+            let line = line?;
+            writeln!(log_file, "{line}")?;
+            capture(keep, id, &line)?;
+        }
+        let status = child.wait()?;
+        let after = gates::readings(&c, keep, &names, &r.label, "after");
+        state::update(keep, id, |r| {
+            if r.state != "denied" {
+                r.state = if status.success() && r.conversation.is_some() {
+                    "done"
+                } else {
+                    "error"
+                }
+                .into();
+                r.detail = status.to_string();
+            }
+            match after {
+                Ok(a) => r.after = a,
+                Err(e) => r.detail.push_str(&format!("; after gate: {e:#}")),
+            }
+            Ok(())
+        })?;
+        Ok(())
+    })();
+    if let Err(e) = &result {
+        let _ = child.kill();
+        let _ = child.wait();
+        state::update(keep, id, |r| {
+            r.state = "error".into();
+            r.detail = e.to_string();
+            Ok(())
+        })?;
+    }
+    result
+}

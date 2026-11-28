@@ -1,0 +1,271 @@
+use super::{
+    gates::{self, Reading},
+    item::{self, BodyKind, ItemKind, Origin, Trust},
+    scope,
+    store::{self, BridgeStore, PublishRequest},
+};
+use crate::companion::private;
+use anyhow::{ensure, Context, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{Read, Write},
+    os::unix::fs::OpenOptionsExt,
+    path::{Path, PathBuf},
+    process::Command,
+    time::{Duration, Instant},
+};
+use uuid::Uuid;
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Run {
+    pub id: String,
+    pub lane: String,
+    pub worktree: PathBuf,
+    pub directory: PathBuf,
+    pub label: String,
+    pub room: String,
+    pub lead: Origin,
+    pub task_key: String,
+    pub conversation: Option<String>,
+    pub provider: item::Provider,
+    pub model: String,
+    pub created: f64,
+    pub pid: u32,
+    pub start: i64,
+    pub argv: String,
+    pub state: String,
+    pub detail: String,
+    pub last_item: String,
+    pub grants: Vec<String>,
+    pub before: Vec<Reading>,
+    pub after: Vec<Reading>,
+    pub attempt: u32,
+}
+pub fn registry(keep: &Path) -> PathBuf {
+    keep.join("bridge-control")
+}
+pub fn lock(path: &Path) -> Result<File> {
+    Ok(OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)?)
+}
+pub fn control(keep: &Path, id: &str) -> Result<PathBuf> {
+    let uuid = Uuid::parse_str(id)?;
+    Ok(registry(keep).join(uuid.to_string()))
+}
+pub fn read(keep: &Path, id: &str) -> Result<Run> {
+    let dir = control(keep, id)?;
+    Ok(serde_json::from_slice(
+        &fs::read(dir.join("state.json")).with_context(|| format!("read run {id}"))?,
+    )?)
+}
+pub fn save(keep: &Path, r: &Run) -> Result<()> {
+    let dir = control(keep, &r.id)?;
+    let data = serde_json::to_string_pretty(r)?;
+    private::write_atomic(&dir.join("state.json"), &data, &dir)?;
+    private::write_atomic(&r.directory.join("state.json"), &data, &r.directory)?;
+    Ok(())
+}
+pub fn update<T>(keep: &Path, id: &str, f: impl FnOnce(&mut Run) -> Result<T>) -> Result<T> {
+    let guard = lock(&control(keep, id)?.join("state.lock"))?;
+    fs2::FileExt::lock_exclusive(&guard)?;
+    let mut r = read(keep, id)?;
+    let ret = f(&mut r)?;
+    save(keep, &r)?;
+    Ok(ret)
+}
+pub fn list(keep: &Path) -> Result<Vec<Run>> {
+    let base = registry(keep);
+    if !base.try_exists()? {
+        return Ok(vec![]);
+    }
+    let mut runs = Vec::new();
+    for e in fs::read_dir(base)? {
+        let p = e?.path();
+        if p.join("state.json").try_exists()? {
+            runs.push(read(
+                keep,
+                p.file_name()
+                    .unwrap()
+                    .to_str()
+                    .context("invalid run directory")?,
+            )?);
+        }
+    }
+    runs.sort_by(|a, b| a.created.total_cmp(&b.created));
+    Ok(runs)
+}
+pub fn valid_name(name: &str) -> Result<()> {
+    ensure!(
+        !name.is_empty()
+            && name.len() <= 128
+            && !name.starts_with(['-', '.'])
+            && name
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c)),
+        "invalid name {name:?}"
+    );
+    Ok(())
+}
+pub fn input(file: &Path) -> Result<String> {
+    if file == Path::new("-") {
+        let mut s = String::new();
+        std::io::stdin().read_to_string(&mut s)?;
+        Ok(s)
+    } else {
+        Ok(fs::read_to_string(file)?)
+    }
+}
+pub fn write(r: &Run, relative: &str, text: &str) -> Result<()> {
+    private::write_atomic(&r.directory.join(relative), text, &r.directory)?;
+    Ok(())
+}
+pub fn git(w: &Path, args: &[&str]) -> Result<String> {
+    gates::output(Command::new("git").arg("-C").arg(w).args(args))
+}
+pub fn identity(w: &Path, keep: &Path, explicit: Option<&str>) -> Result<(String, Origin)> {
+    let (room, worktree) = scope::resolve_room(w, Instant::now() + Duration::from_secs(2))
+        .context("worktree has no bridge room")?;
+    let db = BridgeStore::open(&store::default_path(keep))?;
+    let origin = if let Some(spec) = explicit {
+        let (provider, session) = spec.split_once(':').context("expected provider:session")?;
+        valid_name(session)?;
+        let origin = Origin {
+            provider: item::Provider::parse(provider).context("unknown lead provider")?,
+            session: session.into(),
+            worktree,
+        };
+        if let Some(existing) = db.session_by_id(session)? {
+            ensure!(
+                existing.room == room && existing.provider == origin.provider,
+                "lead belongs to another room or provider"
+            );
+        } else {
+            store::explicit_join(&db, &room, &origin, None, store::now_secs())?;
+        }
+        origin
+    } else {
+        match scope::bind_mcp(&db) {
+            scope::BindResult::Bound(b) if b.room == room => b.origin,
+            _ => anyhow::bail!(
+                "no enrolled provider ancestor in this room; specify --lead provider:session"
+            ),
+        }
+    };
+    Ok((room, origin))
+}
+pub fn run_id(room: &str, lead: &Origin, key: &str) -> String {
+    let item = item::item_id(room, &lead.session, ItemKind::Task, key);
+    Uuid::new_v5(&Uuid::NAMESPACE_OID, item.as_bytes()).to_string()
+}
+pub fn emit(keep: &Path, r: &Run, kind: ItemKind, text: &str, agent: bool) -> Result<String> {
+    ensure!(scope::is_enabled(keep), "bridge disabled");
+    let peer = Origin {
+        provider: r.provider,
+        session: r
+            .conversation
+            .clone()
+            .context("waiting for conversation id")?,
+        worktree: r.worktree.to_string_lossy().into_owned(),
+    };
+    let db = BridgeStore::open(&store::default_path(keep))?;
+    if kind == ItemKind::Task {
+        store::explicit_join(
+            &db,
+            &r.room,
+            &peer,
+            Some((r.pid, r.start)),
+            store::now_secs(),
+        )?;
+    }
+    let (origin, to) = if agent {
+        (peer, &r.lead.session)
+    } else {
+        (r.lead.clone(), &peer.session)
+    };
+    let task = item::item_id(&r.room, &r.lead.session, ItemKind::Task, &r.task_key);
+    let summary = item::truncate_utf8(
+        text.lines()
+            .find(|s| !s.trim().is_empty())
+            .unwrap_or(kind.as_str()),
+        super::MAX_SUMMARY_BYTES,
+    )
+    .to_owned();
+    let outcome = db.publish(
+        PublishRequest {
+            room: r.room.clone(),
+            origin,
+            kind,
+            summary,
+            data: json!({}),
+            to: Some(to.clone()),
+            body: Some((BodyKind::File, text.to_owned())),
+            enforce_body_cap: false,
+            trust: Trust::AgentReported,
+            event_key: if kind == ItemKind::Task {
+                r.task_key.clone()
+            } else {
+                Uuid::new_v4().to_string()
+            },
+            caused_by: agent.then_some(task),
+            observed_at: store::now_secs(),
+            ttl_secs: None,
+        },
+        Some(keep),
+    )?;
+    ensure!(
+        outcome.item.data["bridge_run"] == r.id,
+        "published item linked to another run"
+    );
+    if kind == ItemKind::Task {
+        super::runs::set_roles(
+            &db,
+            &r.id,
+            &r.lead,
+            r.provider,
+            r.conversation.as_deref().unwrap(),
+        )?;
+    }
+    Ok(outcome.item.id)
+}
+pub fn alive(r: &Run) -> bool {
+    r.pid > 0 && scope::proc_info(r.pid).is_some_and(|p| p.started_at_us == r.start)
+}
+pub fn argv(pid: u32) -> Result<String> {
+    gates::output(Command::new("ps").args(["-ww", "-p", &pid.to_string(), "-o", "command="]))
+}
+pub fn stop(r: &Run) -> Result<()> {
+    ensure!(
+        alive(r) && !r.argv.is_empty() && argv(r.pid)? == r.argv && alive(r),
+        "refusing stop: pid start time or argv changed"
+    );
+    ensure!(
+        unsafe { libc::kill(i32::try_from(r.pid)?, libc::SIGTERM) } == 0,
+        "signal failed: {}",
+        std::io::Error::last_os_error()
+    );
+    Ok(())
+}
+pub fn holder(w: &Path) -> Result<File> {
+    let dir = git(w, &["rev-parse", "--path-format=absolute", "--git-dir"])?;
+    let mut file = lock(&Path::new(&dir).join("csr-bridge.lock"))?;
+    if fs2::FileExt::try_lock_exclusive(&file).is_err() {
+        let mut s = String::new();
+        file.read_to_string(&mut s)?;
+        anyhow::bail!("worktree locked by {s}")
+    }
+    Ok(file)
+}
+pub fn mark_holder(file: &mut File, r: &Run) -> Result<()> {
+    file.set_len(0)?;
+    write!(file, "{}", json!({"run":r.id,"pid":r.pid,"start":r.start}))?;
+    file.sync_data()?;
+    Ok(())
+}
