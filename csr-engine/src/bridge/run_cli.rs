@@ -93,6 +93,10 @@ fn main_tree() -> Result<PathBuf> {
     config::repo_root(&std::env::current_dir()?)
 }
 fn observed(r: &Run) -> &str {
+    // A supervisor started by an older binary marked observations as denials immediately.
+    if r.state == "denied" && r.detail.starts_with("observed Codex command:") && state::alive(r) {
+        return "running";
+    }
     if matches!(r.state.as_str(), "running" | "waiting on lead")
         && !state::alive(r)
         && !r
@@ -202,7 +206,11 @@ pub fn run(keep: &Path, cmd: &Commands) -> Result<()> {
         Commands::Ps { json: as_json } => {
             let mut rows = Vec::new();
             for r in state::list(keep)? {
-                let row = json!({"lane":r.lane,"run":r.id,"lead":r.lead,"worker":r.provider,"pid":r.pid,"live":state::alive(&r),"state":observed(&r),"reason":r.detail,"age_secs":(super::store::now_secs()-r.created) as u64,"last_item":r.last_item,"before":r.before,"after":r.after});
+                let reason = r
+                    .detail
+                    .strip_prefix("observed Codex command: ")
+                    .map(|old| format!("observed: {old}"));
+                let row = json!({"lane":r.lane,"run":r.id,"lead":r.lead,"worker":r.provider,"pid":r.pid,"live":state::alive(&r),"state":observed(&r),"reason":reason.as_deref().unwrap_or(&r.detail),"age_secs":(super::store::now_secs()-r.created) as u64,"last_item":r.last_item,"before":r.before,"after":r.after});
                 if !as_json {
                     println!(
                         "{} {} pid={} {} ({}s) lead={} {} {}",

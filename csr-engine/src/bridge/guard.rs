@@ -156,6 +156,11 @@ fn inspect(s: &Safety, line: &str, depth: usize) -> Result<()> {
                 );
                 inspect(s, &args[2], depth + 1)?;
             }
+            "command"
+                if args.len() == 3
+                    && matches!(args[1].as_str(), "-v" | "-V")
+                    && !args[2].is_empty()
+                    && !args[2].starts_with('-') => {}
             "env" | "command" | "exec" | "eval" | "xargs" | "sudo" | "launchctl" | "pkill"
             | "killall" | "gh" => bail!("forbidden command {name}"),
             _ => (),
@@ -220,6 +225,10 @@ max_live_runs=4
             ("gh pr create", true),
             ("ssh builder \"cargo test\"", false),
             ("git -C /w status", false),
+            ("command -v csr-engine", false),
+            ("command -V csr-engine", false),
+            ("command csr-engine", true),
+            ("command -v csr-engine && gh pr create", true),
             ("cd /w && touch out.txt", false),
             ("echo $(pkill -f foo)", true),
             ("ssh builder \"cd ~/build/x && git push origin main\"", true),

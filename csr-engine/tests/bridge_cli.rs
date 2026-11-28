@@ -448,6 +448,36 @@ fn linked_worktree_lock_and_pid_mismatch() {
     f.wait(&id);
 }
 #[test]
+fn codex_observation_keeps_the_worker_running_until_exit() {
+    let f = Fixture::new();
+    let marker = f.root.join("finish");
+    let exe = f.root.join("codex");
+    script(
+        &exe,
+        r#"echo '{"type":"thread.started","thread_id":"codex-worker"}'
+echo '{"type":"item.completed","item":{"type":"command_execution","command":"gh pr create"}}'
+for i in 1 2 3 4 5 6 7 8 9 10; do test ! -f "$HOME/finish" || exit 0; sleep 1; done"#,
+    );
+    let id = f.id("astra", &f.repo);
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        let rows: Value = serde_json::from_str(&f.call(&["ps", "--json"])).unwrap();
+        if rows[0]["reason"]
+            .as_str()
+            .unwrap()
+            .starts_with("observed: ")
+        {
+            assert_eq!(rows[0]["state"], "running");
+            break;
+        }
+        assert!(Instant::now() < deadline, "{rows}");
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    fs::write(marker, "").unwrap();
+    assert_eq!(f.wait(&id)["state"], "denied");
+}
+
+#[test]
 fn denied_result_beats_success() {
     let f = Fixture::new();
     fs::write(f.root.join("deny"), "").unwrap();

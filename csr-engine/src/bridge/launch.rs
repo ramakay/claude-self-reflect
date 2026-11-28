@@ -474,18 +474,22 @@ fn capture(
         .get("item")
         .filter(|v| v["type"] == "command_execution")
         .and_then(|v| v["command"].as_str());
-    let refused = observed_command
+    let observation = observed_command
         .filter(|_| r.provider == item::Provider::Codex)
-        .and_then(|line| {
-            super::guard::reason(safety, line)
-                .map(|why| format!("observed Codex command: {line} ({why})"))
-        });
-    if let Some(reason) = denied(&event).or(refused) {
+        .and_then(|line| super::guard::reason(safety, line));
+    if let Some(reason) = denied(&event) {
         state::update(keep, id, |r| {
             if r.state != "denied" {
                 r.detail = reason;
             }
             r.state = "denied".into();
+            Ok(())
+        })?;
+    } else if let Some(reason) = observation {
+        state::update(keep, id, |r| {
+            if r.state != "denied" {
+                r.detail = format!("observed: {reason}");
+            }
             Ok(())
         })?;
     }
@@ -633,6 +637,8 @@ pub fn supervise(keep: &Path, id: &str, message: Option<String>) -> Result<()> {
             if let Some(detail) = stall.filter(|_| r.state != "denied") {
                 r.state = "stalled-background".into();
                 r.detail = detail;
+            } else if r.detail.starts_with("observed: ") {
+                r.state = "denied".into();
             } else if r.state != "denied" {
                 r.state = if status.success() && bound {
                     "done"
