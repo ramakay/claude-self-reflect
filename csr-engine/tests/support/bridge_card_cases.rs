@@ -233,6 +233,43 @@ fn words(pane: &Pane) -> String {
 }
 
 #[test]
+fn weekly_labels_end_before_the_next_vendor_mark() {
+    set_cell_override(Some((26, 58)));
+    let room = Room::new(false);
+    for rows in [30, 60] {
+        let mut pane = room.pane(rows, Theme::Dark);
+        pane.frame(35, rows, NOW);
+        let metrics = pane.instrument_metrics.as_ref().unwrap();
+        let card = metrics
+            .cards
+            .iter()
+            .find(|c| c.title == "Bridge overview")
+            .unwrap();
+        let mut right = None;
+        for (name, left, days) in [
+            ("Claude", "90%", "3d"),
+            ("Codex", "59%", "3d"),
+            ("Gemini", "39%", "1d"),
+        ] {
+            let run = metrics
+                .text_runs
+                .iter()
+                .find(|r| r.1 >= card.top && r.3 <= card.top + card.height && r.4.starts_with(name))
+                .unwrap();
+            assert!(run.4.contains(left) && run.4.contains(days), "{}", run.4);
+            if let Some(previous) = right {
+                assert!(
+                    previous < run.0 - 20.,
+                    "{rows} rows: {previous} reaches {name}"
+                );
+            }
+            right = Some(run.2);
+        }
+    }
+    set_cell_override(None);
+}
+
+#[test]
 fn home_and_usage_show_measured_words_in_both_themes_and_heights() {
     set_cell_override(Some((26, 58)));
     for mode in ["on", "off", "no peers"] {
@@ -254,7 +291,7 @@ fn home_and_usage_show_measured_words_in_both_themes_and_heights() {
                     &[
                         "Claude 90% left",
                         "Codex 59% left",
-                        "Gemini 39% left · 14m old",
+                        "Gemini 39% left · 1d",
                         "No other agents here · g bridge",
                     ][..]
                 } else {

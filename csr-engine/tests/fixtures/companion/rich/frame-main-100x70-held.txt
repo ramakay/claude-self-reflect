@@ -10,7 +10,7 @@
 [48;2;18;20;23m[38;2;242;244;246mText parity is ready for review.                                                                    [0m
 [48;2;18;20;23m[38;2;242;244;246m~ reader.rs · read ⌗8e4e3f27                                                                        [0m
 [48;2;18;20;23m[38;2;242;244;246mClaude left                      Codex left                       Gemini left                       [0m
-[48;2;18;20;23m[38;2;242;244;246m38%                              59%                              no reading                        [0m
+[48;2;18;20;23m[38;2;242;244;246m38% left · 3d 22h to reset       59% left · 3d 22h to reset       no reading                        [0m
 [48;2;18;20;23m[38;2;242;244;246mNo other agents here · g bridge · Bridge off · w on                                                 [0m
 [48;2;18;20;23m[38;2;242;244;246m3 in flight · 1 stalled                                                                             [0m
 [48;2;18;20;23m[38;2;242;244;246m                                                                                                    [0m

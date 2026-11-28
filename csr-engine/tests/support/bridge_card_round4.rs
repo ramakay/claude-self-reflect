@@ -87,7 +87,7 @@ fn solo_live_and_off_home_render_the_right_words_at_both_sizes_and_themes() {
                     for label in [
                         "Claude 90% left",
                         "Codex 59% left",
-                        "Gemini 39% left · 14m old",
+                        "Gemini 39% left · 1d",
                         "No other agents here · g bridge",
                     ] {
                         assert!(home.contains(label), "{label}: {home}");

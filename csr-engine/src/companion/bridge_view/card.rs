@@ -76,19 +76,62 @@ impl BridgeNode {
 pub struct BridgeGauge {
     pub percent: f64,
     pub age_seconds: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resets_at: Option<f64>,
 }
 
 impl BridgeGauge {
-    fn from_reading(percent: Option<f64>, at: &Value, now: f64) -> Option<Self> {
+    fn from_reading(percent: Option<f64>, at: &Value, reset: &Value, now: f64) -> Option<Self> {
         let at = masthead::seconds_of(at).filter(|at| *at > 0.)?;
         Some(Self {
             percent: percent.filter(|n| n.is_finite() && *n >= 0.)?,
             age_seconds: (now - at).max(0.),
+            resets_at: masthead::seconds_of(reset).filter(|&at| at > 0.),
         })
     }
 
     pub fn stale(self) -> bool {
         self.age_seconds > 3600.
+    }
+
+    pub(crate) fn reset_units(self, now: f64) -> Option<(u64, u64)> {
+        let remaining = self.resets_at? - now;
+        if remaining <= 0. {
+            return None;
+        }
+        let unit = if remaining >= 3600. { 3600 } else { 60 };
+        Some(((remaining / unit as f64).floor() as u64, unit))
+    }
+
+    pub(crate) fn weekly_label(self, now: f64, fits: impl Fn(&str) -> bool) -> String {
+        let left = format!("{:.0}%", (100. - self.percent).clamp(0., 100.));
+        if let Some((n, unit)) = self.reset_units(now) {
+            let short = match (unit, n) {
+                (3600, 24..) => format!("{}d", n / 24),
+                (3600, _) => format!("{n}h"),
+                _ => format!("{n}m"),
+            };
+            let duration = if unit == 3600 && n >= 24 {
+                format!("{short} {}h", n % 24)
+            } else {
+                short.clone()
+            };
+            for label in [
+                format!("{left} left · {duration} to reset"),
+                format!("{left} left · {duration}"),
+                format!("{left} · {short}"),
+            ] {
+                if fits(&label) {
+                    return label;
+                }
+            }
+        }
+        let label = format!("{left} left");
+        if fits(&label) {
+            label
+        } else {
+            left
+        }
     }
 
     pub fn label(self) -> String {
@@ -338,7 +381,12 @@ impl BridgeSnapshot {
         }
         let claude = claude_week(data, figure, now);
         let week = &data["codex"]["week"];
-        let codex = BridgeGauge::from_reading(week["percent"].as_f64(), &week["at"], now);
+        let codex = BridgeGauge::from_reading(
+            week["percent"].as_f64(),
+            &week["at"],
+            &week["resets_at"],
+            now,
+        );
         let gemini = gemini_week(&data["limits"], now);
         self.card.weekly = [claude, codex, gemini];
         let viewer_is_claude = self.card.viewer() == Provider::Claude;
@@ -375,10 +423,9 @@ fn claude_state(ctx: &Value) -> String {
 }
 
 fn claude_week(data: &Value, figure: &Value, now: f64) -> Option<BridgeGauge> {
-    let percent = array(&figure["quotas"])
+    let week = array(&figure["quotas"])
         .iter()
-        .find(|q| q["code"] == "7D")?["used"]
-        .as_f64();
+        .find(|q| q["code"] == "7D")?;
     let at = if data["claude_fields"]["rate_limits"]
         .as_object()
         .is_some_and(|rates| !rates.is_empty())
@@ -387,7 +434,7 @@ fn claude_week(data: &Value, figure: &Value, now: f64) -> Option<BridgeGauge> {
     } else {
         &data["limits_at"]
     };
-    BridgeGauge::from_reading(percent, at, now)
+    BridgeGauge::from_reading(week["used"].as_f64(), at, &week["resets"], now)
 }
 
 fn gemini_week(limits: &Value, now: f64) -> Option<BridgeGauge> {
@@ -399,7 +446,12 @@ fn gemini_week(limits: &Value, now: f64) -> Option<BridgeGauge> {
         .iter()
         .find(|b| b["window"] == "weekly")?;
     let left = bucket["left"].as_f64().filter(|n| (0. ..=1.).contains(n))?;
-    BridgeGauge::from_reading(Some((1. - left) * 100.), &reading["at"], now)
+    BridgeGauge::from_reading(
+        Some((1. - left) * 100.),
+        &reading["at"],
+        &bucket["resets"],
+        now,
+    )
 }
 
 fn neon_state(repo: &Path, look: &Value, receipt: &Value, now: f64) -> String {
@@ -433,15 +485,41 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn weekly_reset_labels_fit_and_old_snapshots_load() {
+        let mut snapshot = serde_json::to_value(BridgeCardSnapshot::default()).unwrap();
+        snapshot["weekly"][0] = json!({"percent":74., "age_seconds":4000.});
+        let card: BridgeCardSnapshot = serde_json::from_value(snapshot).unwrap();
+        let mut gauge = card.weekly[0].unwrap();
+        let now = 10_000.;
+        assert_eq!(gauge.weekly_label(now, |_| true), "26% left");
+        for (seconds, expected) in [
+            (194400., "26% left · 2d 6h to reset"),
+            (72000., "26% left · 20h to reset"),
+            (2400., "26% left · 40m to reset"),
+        ] {
+            gauge.resets_at = Some(now + seconds);
+            assert_eq!(gauge.weekly_label(now, |_| true), expected);
+        }
+        gauge.resets_at = Some(now + 194400.);
+        for expected in ["26% left · 2d 6h to reset", "26% left · 2d 6h", "26% · 2d"] {
+            assert_eq!(
+                gauge.weekly_label(now, |s| s.len() <= expected.len()),
+                expected
+            );
+        }
+    }
+
+    #[test]
     fn bridge_gauge_labels_old_readings_and_greys_after_an_hour() {
         let now = 10_000.;
-        let read = |at| BridgeGauge::from_reading(Some(39.), &json!(at), now).unwrap();
+        let read =
+            |at| BridgeGauge::from_reading(Some(39.), &json!(at), &Value::Null, now).unwrap();
         assert_eq!(read(now - 600.).label(), "61% left this week");
         assert_eq!(read(now - 840.).label(), "61% left · 14m old");
         assert!(!read(now - 3_600.).stale());
         assert!(read(now - 3_660.).stale());
-        assert!(BridgeGauge::from_reading(None, &json!(now), now).is_none());
-        assert!(BridgeGauge::from_reading(Some(39.), &Value::Null, now).is_none());
+        assert!(BridgeGauge::from_reading(None, &json!(now), &Value::Null, now).is_none());
+        assert!(BridgeGauge::from_reading(Some(39.), &Value::Null, &Value::Null, now).is_none());
         assert!(BridgeCardSnapshot::default().nodes[0].gauge.is_none());
     }
 

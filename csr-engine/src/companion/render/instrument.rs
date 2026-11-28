@@ -758,7 +758,7 @@ impl Composition {
         let mut cut = self.clone();
         cut.now = 0.;
         cut.clocks = Clocks::default();
-        super::bridge_card::quantize_ages(&mut cut.bridge);
+        super::bridge_card::quantize_ages(&mut cut.bridge, self.now);
         if let Some(cache) = cut.figure["cache"].as_object_mut() {
             for key in ["left", "ttl"] {
                 if let Some(n) = cache.get(key).and_then(Value::as_f64) {

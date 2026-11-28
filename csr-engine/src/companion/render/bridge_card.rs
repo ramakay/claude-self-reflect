@@ -32,7 +32,12 @@ pub(super) fn header(b: &BridgeSnapshot) -> String {
 }
 
 /// Only the displayed age and the grey threshold affect cached pictures.
-pub(super) fn quantize_ages(b: &mut BridgeSnapshot) {
+pub(super) fn quantize_ages(b: &mut BridgeSnapshot, now: f64) {
+    if compact(b) {
+        for g in b.card.weekly.iter_mut().flatten() {
+            g.resets_at = g.reset_units(now).map(|(n, unit)| (n * unit) as f64);
+        }
+    }
     for g in b
         .card
         .nodes
@@ -76,6 +81,13 @@ pub(super) fn deadlines(b: &BridgeSnapshot, context_at: Option<f64>, now: f64, d
         });
     }
     due.extend(b.card.waiting_deadline);
+    if compact(b) {
+        for g in b.card.weekly.iter().flatten() {
+            if let (Some(reset), Some((n, unit))) = (g.resets_at, g.reset_units(now)) {
+                due.push(reset - (n * unit) as f64 + 0.01);
+            }
+        }
+    }
     for g in b
         .card
         .nodes
@@ -224,22 +236,7 @@ pub(super) fn text_rows(b: &BridgeSnapshot, cols: usize, now: f64) -> Vec<String
         for (name, gauge) in LANES.into_iter().zip(b.card.weekly) {
             let value = gauge.map_or_else(
                 || if width >= 10 { "no reading" } else { "no data" }.into(),
-                |g| {
-                    let left = (100. - g.percent).clamp(0., 100.);
-                    if g.age_seconds > 600. {
-                        let age = (g.age_seconds / 60.).floor();
-                        let long = format!("{left:.0}% {age:.0}m old");
-                        if long.len() <= width {
-                            long
-                        } else {
-                            format!("{left:.0}% {age:.0}m")
-                        }
-                    } else if width < 11 {
-                        format!("{left:.0}% left")
-                    } else {
-                        format!("{left:.0}%")
-                    }
-                },
+                |g| g.weekly_label(now, |label| label.chars().count() <= width),
             );
             let label = if width >= 11 {
                 format!("{name} left")
@@ -411,6 +408,8 @@ pub(super) fn draw(
             let x = IX + i as f32 * width;
             let bar = width - 14.;
             let ink = [t.dream, t.asked, t.sky][i];
+            let st = sans(13., t.medium);
+            let available = width - 24.;
             canvas.rrect(x, y + 13., bar, 4., 2., t.track);
             let mut text_ink = t.quiet;
             let value = gauge.map_or_else(
@@ -428,11 +427,12 @@ pub(super) fn draw(
                             if g.stale() { t.faint } else { ink },
                         );
                     }
-                    format!("{left:.0}% left{}", reading_age(0., g.age_seconds))
+                    g.weekly_label(now, |value| {
+                        f.width(&format!("{name} {value}"), st) <= available
+                    })
                 },
             );
             let lane = [BridgeLane::Claude, BridgeLane::Codex, BridgeLane::Neon][i];
-            let st = sans(13., t.medium);
             let left = x + 20.;
             super::vendor_marks::before(
                 canvas,
@@ -444,7 +444,7 @@ pub(super) fn draw(
             );
             canvas.text(
                 f,
-                &format!("{name} {value}"),
+                &f.fit(&format!("{name} {value}"), st, available),
                 left,
                 y + 35.,
                 st,

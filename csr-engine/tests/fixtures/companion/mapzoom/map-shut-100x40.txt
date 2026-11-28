@@ -8,7 +8,7 @@
 [48;2;18;20;23m[38;2;242;244;246m+ csr-engine/src/companion/pane.rs · frame unverified                                               [0m
 [48;2;18;20;23m[38;2;242;244;246m! unverified                                                                                        [0m
 [48;2;18;20;23m[38;2;242;244;246mClaude left                      Codex left                       Gemini left                       [0m
-[48;2;18;20;23m[38;2;242;244;246m66%                              no reading                       no reading                        [0m
+[48;2;18;20;23m[38;2;242;244;246m66% left · 4d 15h to reset       no reading                       no reading                        [0m
 [48;2;18;20;23m[38;2;242;244;246mNo other agents here · g bridge · Bridge off · w on                                                 [0m
 [48;2;18;20;23m[38;2;242;244;246m                                                                                                    [0m
 [48;2;18;20;23m[38;2;242;244;246m                                                                                                    [0m
