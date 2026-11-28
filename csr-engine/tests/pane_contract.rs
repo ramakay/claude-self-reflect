@@ -284,7 +284,7 @@ fn fresh_prompted() -> (tempfile::TempDir, Paths) {
     state_home("17-fresh-prompted")
 }
 
-fn seed_bridge_in_home(paths: &Paths, repo_dir: &std::path::Path) {
+fn seed_bridge_in_home(paths: &Paths, repo_dir: &std::path::Path) -> bool {
     use csr_engine::bridge::item::{BodyKind, ItemKind, Origin, Provider, Trust};
     use csr_engine::bridge::scope;
     use csr_engine::bridge::store::{self, BridgeStore, PublishRequest};
@@ -300,7 +300,7 @@ fn seed_bridge_in_home(paths: &Paths, repo_dir: &std::path::Path) {
     let Some((room, worktree)) =
         scope::resolve_room(repo_dir, Instant::now() + Duration::from_secs(5))
     else {
-        return;
+        return false;
     };
     let store = BridgeStore::open(&store::default_path(&paths.keep)).unwrap();
     let claude = Origin {
@@ -430,6 +430,7 @@ fn seed_bridge_in_home(paths: &Paths, repo_dir: &std::path::Path) {
             Some(&paths.keep),
         )
         .unwrap();
+    true
 }
 
 fn bridge_seeded() -> (tempfile::TempDir, Paths) {
@@ -1873,7 +1874,9 @@ fn bridge_page_keeps_edits_asks_replies_and_their_details_in_turns_at_35x30() {
         .success());
 
     let (_home, paths) = owner_home();
-    seed_bridge_in_home(&paths, git_dir.path());
+    // Git returns the physical top level; seed the same cache key the first frame will read.
+    let repo = git_dir.path().canonicalize().unwrap();
+    assert!(seed_bridge_in_home(&paths, &repo), "fixture room missing");
     // Seed fresh Fable 100% + agy Gemini 15% used for meter handoff offer.
     fs::write(paths.keep.join("model-limits.json"), r#"{"on": true}"#).unwrap();
     fs::write(
@@ -1909,7 +1912,7 @@ fn bridge_page_keeps_edits_asks_replies_and_their_details_in_turns_at_35x30() {
     set_cell_override(Some(size.2));
     for theme in THEMES {
         let mut a = args("main", "sess-now", size.0, size.1);
-        a.repo = git_dir.path().to_path_buf();
+        a.repo = repo.clone();
         let mut pane = Pane::new(paths.clone(), &a);
         pane.theme = theme;
         pane.pixels = true;
