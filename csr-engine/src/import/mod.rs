@@ -1,4 +1,4 @@
-pub(crate) mod agent_transcripts;
+pub mod agent_transcripts;
 pub mod backfill;
 pub mod catchup;
 pub mod codex_rollout;

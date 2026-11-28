@@ -123,6 +123,90 @@ fn percentile_us(samples: &mut [u128], pct: usize) -> u128 {
 }
 
 struct FailingWriter;
+
+#[test]
+fn addressed_task_and_reply_share_a_durable_retrievable_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let keep = dir.path().join("csr-companion");
+    let db = BridgeStore::open(&store::default_path(&keep)).unwrap();
+    let room = "r_0123456789ab";
+    enroll(&db, "lead", Provider::Claude, room, dir.path(), 100.);
+    enroll(&db, "worker", Provider::Codex, room, dir.path(), 100.);
+    let task = publish_req(
+        room,
+        "lead",
+        Provider::Claude,
+        ItemKind::Task,
+        "Check the queue",
+        Some("worker"),
+        None,
+        "first",
+        101.,
+    );
+    let ask = db.publish(task.clone(), Some(&keep)).unwrap().item;
+    let id = ask.data["bridge_run"].as_str().unwrap();
+    assert!(uuid::Uuid::parse_str(id).is_ok());
+    drop(db);
+    let db = BridgeStore::open(&store::default_path(&keep)).unwrap();
+    assert_eq!(
+        db.publish(task, Some(&keep)).unwrap().item.data["bridge_run"],
+        id
+    );
+    assert!(db
+        .record_turn_reply(
+            room,
+            &Origin {
+                provider: Provider::Codex,
+                session: "worker".into(),
+                worktree: "/repo".into()
+            },
+            "turn-1",
+            "The queue is ready.",
+            101.5
+        )
+        .unwrap());
+    let mut answer = publish_req(
+        room,
+        "worker",
+        Provider::Codex,
+        ItemKind::Answer,
+        "Queue checked",
+        Some("lead"),
+        None,
+        "reply",
+        102.,
+    );
+    answer.caused_by = Some(ask.id.clone());
+    assert_eq!(
+        db.publish(answer, Some(&keep)).unwrap().item.data["bridge_run"],
+        id
+    );
+    let read = |sid: &str| {
+        csr_engine::mcp::tools::transcript(
+            dir.path(),
+            Some(dir.path()),
+            sid,
+            "slice",
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            true,
+            None,
+            false,
+            false,
+            None,
+        )
+        .unwrap()
+    };
+    let run: serde_json::Value = serde_json::from_str(&read(&format!("bridge:{id}"))).unwrap();
+    assert_eq!(run["first_ask"], "Check the queue");
+    assert_eq!(run["items"][1]["summary"], "The queue is ready.");
+    assert_eq!(run["items"][2]["summary"], "Queue checked");
+    assert!(read("lead").contains("worker") && read("codex:worker").contains("lead"));
+}
 impl Write for FailingWriter {
     fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
         Err(io::Error::new(io::ErrorKind::BrokenPipe, "broken pipe"))

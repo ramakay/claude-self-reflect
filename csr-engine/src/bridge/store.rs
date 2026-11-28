@@ -440,6 +440,7 @@ impl BridgeStore {
         conn.execute_batch(SCHEMA_SQL)?;
         conn.execute_batch(turns::SCHEMA_SQL)?;
         conn.execute_batch(turn_tools::SCHEMA_SQL)?;
+        super::runs::initialize(&conn)?;
         let has_wt_col: bool = conn
             .prepare("PRAGMA table_info(bridge_items)")?
             .query_map([], |r| r.get::<_, String>(1))?
@@ -832,6 +833,7 @@ impl BridgeStore {
                 ],
             )?;
             item.seq = tx.last_insert_rowid();
+            super::runs::record(&tx, &mut item, &recipients)?;
             turns::link_item(&tx, &item, turn_key, peer_reply)?;
 
             if let Some((_, ref body_text)) = clean_body {

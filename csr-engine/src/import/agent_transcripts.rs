@@ -5,6 +5,15 @@ mod agy;
 mod tests;
 mod watch;
 pub(crate) use watch::watch;
+pub fn backfill(db: &Path, projects: &Path) -> Result<usize> {
+    let engine = Engine::new(db, projects)?;
+    let home = dirs::home_dir().ok_or_else(|| anyhow::anyhow!("no home directory"))?;
+    let path = crate::bridge::store::default_path(&engine.data_dir().join("csr-companion"));
+    if path.is_file() {
+        crate::bridge::store::BridgeStore::open(&path)?;
+    }
+    watch::sweep(&engine, &home)
+}
 
 use crate::{engine::Engine, mcp::tools::ConversationLookup, mirror, storage::Storage};
 use anyhow::{ensure, Result};
@@ -146,4 +155,30 @@ fn capture(engine: &Engine, path: &Path, provider: &str) -> Result<bool> {
             Ok(true)
         }
     }
+}
+
+pub(crate) fn reader_tag(db: Option<&Storage>, id: &str, body: String, as_json: bool) -> String {
+    let Some(id) = id
+        .strip_prefix("agy:")
+        .or_else(|| (!id.contains(':')).then_some(id))
+    else {
+        return body;
+    };
+    if !db.is_some_and(|s| {
+        s.get_meta(&format!("agent_reader:agy:{id}"))
+            .ok()
+            .flatten()
+            .is_some()
+    }) {
+        return body;
+    }
+    if as_json {
+        if let Ok(mut value) = serde_json::from_str::<Value>(&body) {
+            if let Some(obj) = value.as_object_mut() {
+                obj.insert("reader".into(), serde_json::json!("neon-dreamer"));
+                return value.to_string();
+            }
+        }
+    }
+    format!("{body}\nreader=neon-dreamer")
 }

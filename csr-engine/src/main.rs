@@ -1760,62 +1760,7 @@ async fn run(
     }
 
     if let Some(Commands::Mirror { ref action }) = args.command {
-        let data_dir = args
-            .db_path
-            .parent()
-            .map(std::path::Path::to_path_buf)
-            .unwrap_or_else(|| PathBuf::from("."));
-        if let MirrorAction::Status = action {
-            // Read-only: never create a database just to report on it.
-            let status = match csr_engine::storage::Storage::open_read_only(&args.db_path) {
-                Ok(storage) => csr_engine::status::MirrorStatus::for_cli(&storage),
-                Err(_) => csr_engine::status::MirrorStatus::default(),
-            };
-            println!("{}", serde_json::to_string_pretty(&status)?);
-            return Ok(());
-        }
-        std::fs::create_dir_all(&data_dir)?;
-        let storage = csr_engine::storage::Storage::open(&args.db_path)?;
-        let mirror = csr_engine::mirror::Mirror::new(&storage, &data_dir, &args.projects_dir);
-        match action {
-            MirrorAction::Sync => {
-                if mirror.disabled {
-                    println!("transcript mirror is off (CSR_NO_MIRROR is set); nothing to do");
-                    return Ok(());
-                }
-                let stats = mirror.sync_pass(None);
-                println!(
-                    "files {}  synced {}  source_bytes {}  sealed {}  sources_gone {}  errors {}",
-                    stats.files,
-                    stats.synced,
-                    stats.source_bytes,
-                    stats.sealed,
-                    stats.sources_gone,
-                    stats.errors
-                );
-                if stats.errors > 0 {
-                    std::process::exit(1);
-                }
-            }
-            MirrorAction::Purge { yes } => {
-                let report = mirror.purge(*yes)?;
-                if report.deleted {
-                    println!(
-                        "deleted {} mirrored transcripts ({} compressed bytes) and their state rows",
-                        report.files, report.zst_bytes
-                    );
-                } else {
-                    println!(
-                        "dry run: would delete {} mirrored transcripts ({} compressed bytes) under {} and clear their state rows; pass --yes to do it",
-                        report.files,
-                        report.zst_bytes,
-                        csr_engine::mirror::transcripts_dir(&data_dir).display()
-                    );
-                }
-            }
-            MirrorAction::Status => unreachable!("handled above"),
-        }
-        return Ok(());
+        return csr_engine::mirror_cli::run(action, &args.db_path, &args.projects_dir).await;
     }
 
     if let Some(Commands::Bench {

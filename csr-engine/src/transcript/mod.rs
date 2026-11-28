@@ -1585,6 +1585,26 @@ pub fn run_with_sources(
     db: Option<&crate::storage::Storage>,
     req: &TranscriptRequest,
 ) -> String {
+    if let Some(id) = req.session.strip_prefix("bridge:") {
+        return crate::bridge::runs::run(data_dir, id, req.offset, req.budget_chars)
+            .unwrap_or_else(|| serde_json::json!({"error":"bridge run not found"}))
+            .to_string();
+    }
+    let body = crate::import::agent_transcripts::reader_tag(
+        db,
+        &req.session,
+        run_session(projects_dir, data_dir, db, req),
+        req.json,
+    );
+    crate::bridge::runs::annotate(data_dir, &req.session, body, req.json)
+}
+
+fn run_session(
+    projects_dir: &Path,
+    data_dir: Option<&Path>,
+    db: Option<&crate::storage::Storage>,
+    req: &TranscriptRequest,
+) -> String {
     if req.sidechains {
         return sidechains_reserved_message(req.json);
     }

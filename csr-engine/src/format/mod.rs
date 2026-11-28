@@ -716,6 +716,30 @@ pub(crate) fn format_search_results_with_ce(
     display_rank_scores: &[DisplayRankScore],
     ce: Option<&CeSummary>,
 ) -> String {
+    format_linked_search(
+        None,
+        results,
+        query,
+        project_scope,
+        search_ms,
+        embed_ms,
+        display_rank_scores,
+        ce,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn format_linked_search(
+    storage: Option<&crate::storage::Storage>,
+    results: &[EnrichedResult],
+    query: &str,
+    project_scope: &str,
+    search_ms: u64,
+    embed_ms: u64,
+    display_rank_scores: &[DisplayRankScore],
+    ce: Option<&CeSummary>,
+) -> String {
+    let links = crate::bridge::runs::search_links(storage, results);
     let mut out = String::new();
     let keyword_only = !results.is_empty()
         && results
@@ -954,6 +978,9 @@ pub(crate) fn format_search_results_with_ce(
 
         // Conversation ID
         out.push_str(&format!("      <cid>{}</cid>\n", r.chunk.conversation_id));
+        for run in links.get(&r.chunk.conversation_id).into_iter().flatten() {
+            out.push_str(&format!("      <bridge_run>{run}</bridge_run>\n"));
+        }
         out.push_str(&format!("      <id>{}</id>\n", r.chunk.id));
 
         if let Some(ref note) = r.resolution {

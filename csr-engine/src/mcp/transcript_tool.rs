@@ -5,7 +5,97 @@ use std::path::Path;
 
 use anyhow::Result;
 
+use super::tools::ConversationLookup;
+use crate::format;
 use crate::storage::Storage;
+
+/// Locate the JSONL file for a conversation. When the JSONL is gone but the
+/// transcript mirror (under `data_dir`) still has it, point at the mirror copy
+/// and say how to read it.
+pub fn get_full_conversation(
+    projects_dir: &Path,
+    data_dir: Option<&Path>,
+    conversation_id: &str,
+    project: Option<&str>,
+) -> String {
+    get_full_conversation_with_db(projects_dir, data_dir, None, conversation_id, project)
+}
+
+/// [`get_full_conversation`], and when neither the JSONL nor the mirror copy
+/// exists, answer from the session's indexed chunks in `db`: the rebuilt text
+/// under a header that says it is lossy, cut at the same cap `csr_transcript`
+/// uses. A session only the registry knows gets a registry-aware error.
+pub fn get_full_conversation_with_db(
+    projects_dir: &Path,
+    data_dir: Option<&Path>,
+    db: Option<&Storage>,
+    conversation_id: &str,
+    project: Option<&str>,
+) -> String {
+    use super::tools::{find_conversation_file, find_mirrored_conversation};
+    use crate::transcript::chunks::{self, DbLookup};
+    let mut lookup = find_conversation_file(projects_dir, conversation_id, project);
+    if let (ConversationLookup::NotFound, Some(data)) = (&lookup, data_dir) {
+        lookup = crate::import::agent_transcripts::lookup(Some(data), conversation_id, project)
+            .unwrap_or_else(|| find_mirrored_conversation(data, conversation_id, project));
+    }
+    let body = match lookup {
+        ConversationLookup::Found(path, project_name)
+            if path.extension().is_some_and(|ext| ext == "zst") =>
+        {
+            format::format_mirrored_conversation(
+                conversation_id,
+                &path.to_string_lossy(),
+                &project_name,
+            )
+        }
+        ConversationLookup::Found(path, project_name) => format::format_full_conversation(
+            conversation_id,
+            Some(&path.to_string_lossy()),
+            Some(&project_name),
+        ),
+        ConversationLookup::NotFound => {
+            match db.map(|d| chunks::lookup(d, conversation_id, project)) {
+                Some(DbLookup::Rebuilt(rebuilt)) => {
+                    chunks::full_conversation_text(&rebuilt, FULL_CONVERSATION_BUDGET_BYTES)
+                }
+                Some(DbLookup::Known(known)) => chunks::known_message(&known, false),
+                Some(DbLookup::Ambiguous(candidates)) => {
+                    format_ambiguous_conversation(conversation_id, &candidates)
+                }
+                Some(DbLookup::Unknown) | None => {
+                    format::format_full_conversation(conversation_id, None, None)
+                }
+            }
+        }
+        ConversationLookup::Ambiguous(candidates) => {
+            format_ambiguous_conversation(conversation_id, &candidates)
+        }
+    };
+    crate::bridge::runs::annotate(data_dir, conversation_id, body, false)
+}
+
+/// Same envelope style as `format::format_full_conversation`'s not-found
+/// branch, for the ambiguous-substring-match case (finding 5): list every
+/// distinct candidate instead of silently picking whichever the filesystem
+/// happened to enumerate first. Kept local to this module (not added to
+/// `crate::format`, which is out of scope for this fix) but mirrors its
+/// XML-ish shape for consistency.
+fn format_ambiguous_conversation(conversation_id: &str, candidates: &[(String, String)]) -> String {
+    let listing = candidates
+        .iter()
+        .map(|(id, project)| format!("  <candidate id=\"{id}\" project=\"{project}\"/>"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!(
+        "<conversation_file>\n<error>Conversation ID '{conversation_id}' is ambiguous: {} files match this substring.</error>\n<candidates>\n{listing}\n</candidates>\n<suggestion>Use a longer/more specific id, or pass --project to narrow the search.</suggestion>\n</conversation_file>",
+        candidates.len()
+    )
+}
+
+/// Bytes of rebuilt text `get_full_conversation` returns: under the 20 KB cap,
+/// room left for the closing envelope and the `csr_transcript` hint.
+const FULL_CONVERSATION_BUDGET_BYTES: usize = 18_000;
 
 /// Server-side cap on `csr_transcript`'s response, applied regardless of the
 /// caller's requested `budget_chars` — bounds a misbehaving/huge request

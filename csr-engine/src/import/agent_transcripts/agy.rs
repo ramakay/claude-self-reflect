@@ -111,6 +111,36 @@ fn enrolled(keep: &Path, id: &str) -> bool {
         .is_some()
 }
 
+// An agy file can appear before the bridge hook enrolls it. Include
+// eligibility in the checkpoint so enrollment alone can trigger indexing.
+pub(super) fn policy(engine: &Engine, path: &Path) -> Result<&'static str> {
+    let id = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .context("invalid agy path")?;
+    let db = engine.storage();
+    let keep = engine.data_dir().join("csr-companion");
+    if db.get_meta(&format!("agent_reader:agy:{id}"))?.is_some() || reader_id(&keep, id) {
+        return Ok("reader");
+    }
+    if scope::kill_switched() {
+        return Ok("mirror");
+    }
+    if enrolled(&keep, id) {
+        return Ok("index");
+    }
+    let workspace = db
+        .get_meta(&format!("agent_workspace:agy:{id}"))?
+        .unwrap_or_default();
+    Ok(
+        if indexed(db, engine.projects_dir(), Path::new(&workspace))? {
+            "index"
+        } else {
+            "mirror"
+        },
+    )
+}
+
 fn indexed(db: &Storage, projects: &Path, workspace: &Path) -> Result<bool> {
     if !workspace.is_absolute() {
         return Ok(false);
@@ -133,6 +163,7 @@ struct Session {
     workspace: PathBuf,
     rows: Vec<Value>,
     misses: usize,
+    unreadable_text: bool,
 }
 
 fn read(path: &Path, allowed: impl FnOnce(&Path) -> Result<bool>) -> Result<Option<Session>> {
@@ -156,6 +187,7 @@ fn read(path: &Path, allowed: impl FnOnce(&Path) -> Result<bool>) -> Result<Opti
         workspace,
         rows: Vec::new(),
         misses: 0,
+        unreadable_text: false,
     };
     let mut sanitizer = RowSanitizer::for_derived();
     let mut stmt = tx.prepare("select idx,step_type,step_payload from steps order by idx")?;
@@ -164,7 +196,10 @@ fn read(path: &Path, allowed: impl FnOnce(&Path) -> Result<bool>) -> Result<Opti
         let kind = row.get(1)?;
         let payload = row.get_ref(2)?.as_blob()?;
         let Some(mut message) = step(kind, payload) else {
-            if matches!(kind, 14 | 15) || !matches!(kind, 17 | 23 | 101) {
+            if matches!(kind, 14 | 15) {
+                session.unreadable_text = true;
+            }
+            if !matches!(kind, 17 | 23 | 101) {
                 session.misses += 1
             }
             continue;
@@ -178,6 +213,52 @@ fn read(path: &Path, allowed: impl FnOnce(&Path) -> Result<bool>) -> Result<Opti
     Ok(Some(session))
 }
 
+// Preserve undecodable wire fields separately from sanitized, searchable data.
+// VACUUM INTO reads a consistent SQLite snapshot inclusive of committed WAL.
+fn keep_unknown(data: &Path, source: &Path) -> Result<()> {
+    if source.starts_with(data.join("capture/agy")) {
+        return Ok(());
+    }
+    let directory = data.join("capture/agy-schema-misses");
+    use std::os::unix::fs::DirBuilderExt;
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .recursive(true)
+        .create(&directory)?;
+    let target = directory.join(source.file_name().context("missing agy filename")?);
+    let snapshot = tempfile::NamedTempFile::new_in(&directory)?;
+    let db = Connection::open_with_flags(source, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    db.execute(
+        "vacuum into ?1",
+        [snapshot.path().to_str().context("invalid snapshot path")?],
+    )?;
+    snapshot.as_file().sync_all()?;
+    snapshot.persist(target)?;
+    Ok(())
+}
+
+fn unindex_reader(engine: &Engine, sid: &str) -> Result<()> {
+    let storage = engine.storage();
+    let _guard = storage.operation_lock()?;
+    let fence = storage.change_fence()?;
+    let old = storage.with_immediate_transaction(|tx| {
+        let ids = queries::get_chunk_ids_for_conversation(tx, sid)?;
+        if !ids.is_empty() {
+            queries::purge_conversation(tx, sid)?;
+        }
+        Ok(ids)
+    })?;
+    if !old.is_empty() {
+        let mut index = engine.search().blocking_write();
+        if !index.defers_to_sync(false, fence) {
+            for id in old {
+                index.remove_chunk(&id);
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn capture(engine: &Engine, path: &Path) -> Result<bool> {
     let id = path
         .file_stem()
@@ -185,15 +266,7 @@ pub(super) fn capture(engine: &Engine, path: &Path) -> Result<bool> {
         .context("invalid agy path")?;
     let storage = engine.storage();
     let keep = engine.data_dir().join("csr-companion");
-    let result = read(path, |workspace| {
-        if scope::kill_switched()
-            || workspace.starts_with(keep.join("neon/work"))
-            || reader_id(&keep, id)
-        {
-            return Ok(false);
-        }
-        Ok(enrolled(&keep, id) || indexed(storage, engine.projects_dir(), workspace)?)
-    });
+    let result = read(path, |_| Ok(true));
     let session = match result {
         Ok(Some(session)) => session,
         Ok(None) => return Ok(false),
@@ -212,7 +285,32 @@ pub(super) fn capture(engine: &Engine, path: &Path) -> Result<bool> {
             return Err(e);
         }
     };
+    if session.misses > 0 {
+        keep_unknown(engine.data_dir(), path)?;
+    }
     storage.bump_aux_counter_by("agy", session.misses)?;
+    let tag = format!("agent_reader:agy:{id}");
+    storage.set_meta(
+        &format!("agent_workspace:agy:{id}"),
+        &session.workspace.to_string_lossy(),
+    )?;
+    let reader = session.workspace.starts_with(keep.join("neon/work"))
+        || reader_id(&keep, id)
+        || storage.get_meta(&tag)?.is_some();
+    let sid = format!("agy:{id}");
+    if reader {
+        storage.set_meta(&tag, "neon-dreamer")?;
+        unindex_reader(engine, &sid)?;
+    }
+    // Preserve the last good transcript when a vendor text field moves. On
+    // first capture the available rows remain readable alongside the private raw copy.
+    if session.unreadable_text
+        && storage
+            .mirror_row(&format!("agent-agy/{id}.jsonl"))?
+            .is_some()
+    {
+        return Ok(true);
+    }
     write_snapshot(
         storage,
         engine.data_dir(),
@@ -225,13 +323,25 @@ pub(super) fn capture(engine: &Engine, path: &Path) -> Result<bool> {
             Ok(Some(id.into()))
         },
     )?;
+    if reader
+        || scope::kill_switched()
+        || !(enrolled(&keep, id) || indexed(storage, engine.projects_dir(), &session.workspace)?)
+    {
+        return Ok(true);
+    }
     let stamp = chrono::DateTime::<chrono::Utc>::from(path.metadata()?.modified()?).to_rfc3339();
     let project = session
         .workspace
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("_unscoped");
-    let sid = format!("agy:{id}");
+    let index_key = format!("agent_index:{sid}");
+    let fingerprint = blake3::hash(&serde_json::to_vec(&session.rows)?)
+        .to_hex()
+        .to_string();
+    if storage.get_meta(&index_key)?.as_ref() == Some(&fingerprint) {
+        return Ok(true);
+    }
     let chunks = codex_rollout::agent_chunks(&sid, project, &stamp, &session.rows)?;
     let mut vectors = Vec::new();
     for batch in chunks.chunks(32) {
@@ -283,5 +393,7 @@ pub(super) fn capture(engine: &Engine, path: &Path) -> Result<bool> {
             index.insert_chunk(chunk.id, v);
         }
     }
+    drop(index);
+    storage.set_meta(&index_key, &fingerprint)?;
     Ok(true)
 }

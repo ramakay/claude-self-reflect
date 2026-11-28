@@ -100,6 +100,89 @@ fn fixture(path: &Path, workspace: &Path, question: &str) -> Connection {
 }
 
 #[test]
+fn archive_backfill_resumes_after_interruption_and_vendor_deletion() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data = tmp.path().join("data");
+    let home = tmp.path().join("home");
+    let projects = home.join(".claude/projects");
+    let archive = data.join("capture/agy");
+    fs::create_dir_all(&archive).unwrap();
+    let input = archive.join("archived.db");
+    drop(fixture(
+        &input,
+        Path::new("/repo"),
+        "Inspect the archive queue",
+    ));
+    let db_path = data.join("csr-engine.db");
+    let engine = Engine::new(&db_path, &projects).unwrap();
+    // Simulate interruption after durable frame installation but before the
+    // per-file checkpoint. Reopening the engine must finish the same session.
+    capture(&engine, &input, "agy").unwrap();
+    let kept = engine
+        .storage()
+        .mirror_row("agent-agy/archived.jsonl")
+        .unwrap()
+        .unwrap();
+    drop(engine);
+    let restarted = Engine::new(&db_path, &projects).unwrap();
+    assert_eq!(watch::sweep(&restarted, &home).unwrap(), 1);
+    assert_eq!(watch::sweep(&restarted, &home).unwrap(), 0);
+    assert_eq!(restarted.storage().mirror_totals().unwrap().files, 1);
+    assert_eq!(
+        restarted
+            .storage()
+            .mirror_row("agent-agy/archived.jsonl")
+            .unwrap()
+            .unwrap(),
+        kept
+    );
+    assert!(
+        view(&projects, &data, "agy:archived", "yourasks").contains("Inspect the archive queue")
+    );
+    let keep = data.join("csr-companion");
+    scope::set_enabled(&keep, true, "test", &[Provider::Agy]).unwrap();
+    BridgeStore::open(&store::default_path(&keep))
+        .unwrap()
+        .upsert_session(
+            &SessionRecord {
+                session: "archived".into(),
+                provider: Provider::Agy,
+                room: "room".into(),
+                worktree: "/repo".into(),
+                agent_pid: None,
+                agent_started_at: None,
+                last_seen: 1.,
+                muted_until: None,
+                left_at: None,
+            },
+            true,
+        )
+        .unwrap();
+    assert_eq!(watch::sweep(&restarted, &home).unwrap(), 1);
+    assert!(!restarted
+        .storage()
+        .get_chunk_ids_for_conversation("agy:archived")
+        .unwrap()
+        .is_empty());
+    fs::create_dir_all(keep.join("neon/sessions")).unwrap();
+    fs::write(
+        keep.join("neon/sessions/look"),
+        br#"{"thread":{"id":"archived"}}"#,
+    )
+    .unwrap();
+    assert_eq!(watch::sweep(&restarted, &home).unwrap(), 1);
+    assert_eq!(watch::sweep(&restarted, &home).unwrap(), 0);
+    assert!(restarted
+        .storage()
+        .get_chunk_ids_for_conversation("agy:archived")
+        .unwrap()
+        .is_empty());
+    assert!(
+        view(&projects, &data, "agy:archived", "yourasks").contains("Inspect the archive queue")
+    );
+}
+
+#[test]
 fn bridge_agy_wal_is_readable_and_sanitized_reader_is_excluded() {
     let tmp = tempfile::tempdir().unwrap();
     let data = tmp.path();
@@ -160,8 +243,96 @@ fn bridge_agy_wal_is_readable_and_sanitized_reader_is_excluded() {
     assert!(
         stored.contains("queue") && !stored.contains(&secret) && !stored.contains("echo-canary")
     );
+    let mut mirror_text = String::new();
+    std::io::Read::read_to_string(
+        &mut crate::mirror::open_transcript(
+            &crate::mirror::transcripts_dir(data).join("agent-agy/agy-fixture.jsonl.zst"),
+        )
+        .unwrap(),
+        &mut mirror_text,
+    )
+    .unwrap();
+    assert!(!mirror_text.contains(&secret) && !mirror_text.contains("echo-canary"));
+    let hits = db
+        .with_connection(|c| {
+            Ok(c.query_row(
+                "select count(*) from chunks_fts where chunks_fts match ?",
+                [format!("\"{secret}\"")],
+                |r| r.get::<_, i64>(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(hits, 0);
     let reader = data.join("reader.db");
     let _r = fixture(&reader, &keep.join("neon/work"), "reader-only");
-    assert!(!capture(&engine, &reader, "agy").unwrap());
-    assert!(db.mirror_row("agent-agy/reader.jsonl").unwrap().is_none());
+    assert!(capture(&engine, &reader, "agy").unwrap());
+    assert!(db.mirror_row("agent-agy/reader.jsonl").unwrap().is_some());
+    assert!(db
+        .get_chunk_ids_for_conversation("agy:reader")
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        db.get_meta("agent_reader:agy:reader").unwrap().as_deref(),
+        Some("neon-dreamer")
+    );
+    // A committed WAL snapshot is readable during a writer's next turn.
+    conn.execute_batch("begin immediate; update steps set step_payload=x'01' where idx=0;")
+        .unwrap();
+    capture(&engine, &source, "agy").unwrap();
+    assert!(view(&projects, data, id, "yourasks").contains("Check the queue"));
+    conn.execute_batch("rollback;").unwrap();
+    let before = db
+        .get_chunk_ids_for_conversation("agy:agy-fixture")
+        .unwrap();
+    capture(&engine, &source, "agy").unwrap();
+    assert_eq!(
+        db.get_chunk_ids_for_conversation("agy:agy-fixture")
+            .unwrap(),
+        before
+    );
+    conn.execute_batch("update steps set step_payload=x'01' where idx=0;")
+        .unwrap();
+    capture(&engine, &source, "agy").unwrap();
+    assert!(db.get_meta_counter("aux_schema_miss:agy").unwrap().unwrap() > 0);
+    assert!(source.exists());
+    assert!(view(&projects, data, id, "yourasks").contains("Check the queue"));
+    drop(conn);
+    fs::remove_file(source).unwrap();
+    let raw = Connection::open_with_flags(
+        data.join("capture/agy-schema-misses/agy-fixture.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    assert_eq!(
+        raw.query_row("select hex(step_payload) from steps where idx=0", [], |r| r
+            .get::<_, String>(0))
+            .unwrap(),
+        "01"
+    );
+    assert!(view(&projects, data, id, "slice").contains("The queue is drained."));
+}
+
+#[test]
+fn locked_agy_is_retried_without_checkpointing_partial_rows() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data = tmp.path();
+    let archive = data.join("capture/agy");
+    fs::create_dir_all(&archive).unwrap();
+    let path = archive.join("locked.db");
+    let writer = fixture(&path, Path::new("/repo"), "Check the queue after commit");
+    writer
+        .execute_batch("pragma journal_mode=delete; begin exclusive;")
+        .unwrap();
+    let engine = Engine::new(&data.join("csr-engine.db"), &data.join("projects")).unwrap();
+    assert!(watch::sweep(&engine, &data.join("home")).is_err());
+    assert!(engine
+        .storage()
+        .mirror_row("agent-agy/locked.jsonl")
+        .unwrap()
+        .is_none());
+    writer.execute_batch("commit").unwrap();
+    assert_eq!(watch::sweep(&engine, &data.join("home")).unwrap(), 1);
+    assert!(
+        view(engine.projects_dir(), data, "agy:locked", "yourasks").contains("queue after commit")
+    );
 }

@@ -334,16 +334,15 @@ impl QueuedPromptsStatus {
 /// state table. Never walks the mirror directory.
 #[derive(Serialize, Debug, Default, PartialEq)]
 pub struct MirrorStatus {
+    pub agent_capture: serde_json::Value,
     pub files: i64,
     pub source_bytes: i64,
     pub zst_bytes: i64,
     /// `source_bytes / zst_bytes`; 0 while the mirror is empty.
     pub ratio: f64,
     pub sealed: i64,
-    /// Mirrors whose source JSONL Claude Code has since deleted.
     pub sources_gone: i64,
     pub errors: i64,
-    /// The time and text of the last error, so that the count can explain itself.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
     pub last_sync: Option<String>,
@@ -360,6 +359,7 @@ impl MirrorStatus {
             0.0
         };
         Self {
+            agent_capture: crate::bridge::runs::counts(storage),
             files: totals.files,
             source_bytes: totals.source_bytes,
             zst_bytes: totals.zst_bytes,
