@@ -20,6 +20,11 @@ pub struct BridgeArgs {
 
 #[derive(Subcommand, Debug)]
 pub enum BridgeCmd {
+    /// Inspect the effective bridge configuration.
+    Config {
+        #[command(subcommand)]
+        command: ConfigCmd,
+    },
     /// Show live bridge consent, room, active peers, and item stats.
     Status {
         /// Repository path to inspect (default: current directory).
@@ -69,6 +74,15 @@ pub enum BridgeCmd {
     },
 }
 
+#[derive(Subcommand, Debug)]
+pub enum ConfigCmd {
+    /// Validate owner and repository policy and print each value's source.
+    Check {
+        #[arg(long)]
+        repo: Option<PathBuf>,
+    },
+}
+
 fn keep_dir() -> PathBuf {
     private::default_root()
 }
@@ -76,6 +90,16 @@ fn keep_dir() -> PathBuf {
 pub fn run(args: &BridgeArgs) -> Result<()> {
     let keep = keep_dir();
     match &args.command {
+        BridgeCmd::Config {
+            command: ConfigCmd::Check { repo },
+        } => {
+            let cwd = std::env::current_dir()?;
+            if let Err(error) = super::config::check(&keep, repo.as_deref().unwrap_or(&cwd)) {
+                eprintln!("{error:#}");
+                std::process::exit(2);
+            }
+            Ok(())
+        }
         BridgeCmd::Status { cwd, json: as_json } => run_status(&keep, cwd.as_deref(), *as_json),
         BridgeCmd::On => run_toggle(&keep, true),
         BridgeCmd::Off => run_toggle(&keep, false),
