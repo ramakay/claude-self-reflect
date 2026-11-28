@@ -506,7 +506,11 @@ async fn look(
         return Ok(());
     }
     trace.forked = true;
-    let fleet = outside.fleet_snapshot(&cwd, &session, cx.clock.now()).await;
+    let fleet = if outside.bridge_enabled() {
+        outside.fleet_snapshot(&cwd, &session, cx.clock.now()).await
+    } else {
+        None
+    };
     let mut reader_retry = None;
     let reading = if let Some(seat) = &neon {
         use crate::companion::neon::clean;

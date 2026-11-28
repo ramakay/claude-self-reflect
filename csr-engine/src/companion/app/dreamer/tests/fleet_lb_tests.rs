@@ -243,3 +243,78 @@ async fn dreamer_look_passes_fleet_snapshot_into_host_fork_and_omits_when_bridge
     assert!(on.forks()[0].contains("## Load-balancing order for the lead"));
     assert!(on.forks()[0].contains("csr-engine/src/bridge/launch.rs"));
 }
+
+#[tokio::test]
+async fn ysk_cache_checks_bridge_opt_in_before_serving_cached_snapshot() {
+    let r = rig(world(Some(true)));
+    r.out.set_brief("");
+    r.out.set_fleet(Some(FIXTURE_A_SNAPSHOT));
+    let ysk = "cc-plugin-you-should-know";
+    let reply = json!({ "isAnswered": true, "text": "learn: Nine panes run old builds." });
+
+    // First fork warms the per-session fleet cache while bridge is opted in.
+    let first = forked(&r, fork_event(ysk, YSK_PROMPT), json!({ "value": reply })).await;
+    let first_prompt = first.next.expect("first fork gets fleet snapshot")["prompt"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(first_prompt.contains("## Bridge fleet (read-only live state)"));
+
+    // Turn the bridge off and fire another fork in the SAME session only 10 seconds later
+    // (well inside the 30-second YSK_FLEET_MS cache TTL).
+    r.out.set_bridge_on(false);
+    r.fx.clock.set(r.cx().clock.now() + 10_000.0);
+    let second = forked(&r, fork_event(ysk, YSK_PROMPT), json!({ "value": reply })).await;
+    assert!(
+        second.next.is_none(),
+        "cached fleet snapshot must NOT be served after bridge is turned off"
+    );
+}
+
+#[test]
+fn instrument_strip_ask_agent_preserves_2000_char_v2_command_block() {
+    use crate::companion::render::instrument::{acts, Composition};
+
+    let padding =
+        "Details about the live bridge room, overlapping files, and verification receipts. "
+            .repeat(10);
+    assert!(padding.len() > 800);
+    let command_line = "Command: `csr-engine companion bridge run neon --brief .plans/bridge-card/lb1.md --new-worktree feat/lb1 --from 1d137ab1`";
+    let body = format!(
+        "{padding}\nAssign: neon — idle worker lane (0/1 live), gemini 99% left.\nWhen: after r11 lands.\nWatch: `csr-engine companion bridge watch <run> --until note`\nStep in if: no note for 40 minutes or denied.\n{command_line}"
+    );
+    assert!(body.find("Command:").unwrap() > 800);
+
+    let data = json!({
+        "repo": "/repo",
+        "dreams": [{
+            "kind": "dream",
+            "id": "dream:strip:1",
+            "at": 2000.0,
+            "session": "s1",
+            "line": "What if every instrument strip click kept the full load-balancing command?",
+            "title": "Keep full strip command",
+            "text": body,
+            "answer": null
+        }],
+        "chapter": { "at": 1000.0, "of": 5 }
+    });
+    let comp = Composition::build(&data, &json!({"id": "s1"}), 2010.0);
+    let rows = acts(&comp, 80);
+    let send = rows
+        .values()
+        .find_map(|v| v["send"].as_str())
+        .expect("instrument strip dream send");
+
+    assert!(
+        send.contains(command_line),
+        "instrument strip send truncated Command: after 700 chars:\n{send}"
+    );
+    assert!(send.ends_with('”'), "strip send must stay closed: {send}");
+    let with_reply = format!("{send} Ship it.");
+    assert_eq!(
+        provenance::strip_csr_forwards(&with_reply).as_deref(),
+        Some("Ship it.")
+    );
+    assert_eq!(words_beside(&with_reply), "Ship it.");
+}

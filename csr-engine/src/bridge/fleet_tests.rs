@@ -333,7 +333,7 @@ fn fixture_a_builds_from_disk_config_runs_and_bridge_db() {
     .unwrap();
     write_fixture_bridge_toml(&keep, &bins, 4);
 
-    let now = 1_795_900_000.0;
+    let now = store::now_secs();
     // Write real Gemini agy-usage.json reading (99% left, 12s old).
     fs::write(
         keep.join("agy-usage.json"),
@@ -486,11 +486,11 @@ fn fixture_a_builds_from_disk_config_runs_and_bridge_db() {
         &keep,
         &repo,
         &cfg,
-        Some(&room),
+        &room,
         Some((Provider::Claude, lead_sid)),
         now,
         |_| true,
-        |c, k, name| match name {
+        |c, k, name, runs| match name {
             "codex" => GateInfo {
                 name: "codex".into(),
                 detail: "40% left (60% used), 30s old".into(),
@@ -507,9 +507,10 @@ fn fixture_a_builds_from_disk_config_runs_and_bridge_db() {
                 blocked: false,
             },
             // Exercise real Gate::Reading on agy-usage.json for gemini.
-            _ => read_gate_live(c, k, name),
+            _ => read_gate_readonly(c, k, name, runs),
         },
-    );
+    )
+    .expect("fixture (a) data");
 
     let snap = render_snapshot(&data, SNAPSHOT_MAX_CHARS).expect("fixture (a) snapshot");
     assert!(snap.chars().count() <= SNAPSHOT_MAX_CHARS);
@@ -675,16 +676,17 @@ fn lead_is_any_provider_from_enrolled_session() {
         &keep,
         &repo,
         &cfg,
-        Some(&room),
+        &room,
         Some((Provider::Claude, "codex-lead-99")),
         1_795_900_000.0,
         |_| false,
-        |_, _, name| GateInfo {
+        |_, _, name, _| GateInfo {
             name: name.into(),
             detail: "ok".into(),
             blocked: false,
         },
-    );
+    )
+    .expect("lead data");
     let snap = render_snapshot(&data, SNAPSHOT_MAX_CHARS).unwrap();
     assert!(snap.starts_with("Lead: codex codex-lead-99\n"), "{snap}");
 }
@@ -745,4 +747,766 @@ fn cap_enforces_limit_and_sanitizer_scrubs_secrets_and_fails_closed() {
     // Fail closed when secret scrubbing is disabled.
     let _off = DisabledForTest::set(true);
     assert_eq!(render_snapshot(&data, SNAPSHOT_MAX_CHARS), None);
+}
+
+#[test]
+fn scrub_runs_before_note_and_gate_truncation() {
+    let mut data = fixture_a_data();
+    let long_private_note = format!("<private>payroll-pin-4821{}</private>", "x".repeat(80));
+    let long_private_gate = format!("<private>gate-secret-9911{}</private>", "y".repeat(120));
+    data.runs[0].last_note = Some((long_private_note, Some(60.0)));
+    data.gates[0].detail = long_private_gate;
+
+    let snap = render_snapshot(&data, SNAPSHOT_MAX_CHARS).expect("rendered snapshot");
+    assert!(
+        !snap.contains("payroll-pin-4821"),
+        "truncation before scrub leaked note private tag: {snap}"
+    );
+    assert!(
+        !snap.contains("gate-secret-9911"),
+        "truncation before scrub leaked gate private tag: {snap}"
+    );
+}
+
+#[test]
+fn load_data_with_scrubs_and_fails_closed_before_returning() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let keep = tmp.path().join("keep");
+    let bins = tmp.path().join("bins");
+    fs::create_dir_all(&repo).unwrap();
+    fs::create_dir_all(&keep).unwrap();
+    fs::create_dir_all(&bins).unwrap();
+    init_git_repo(&repo);
+    write_fixture_bridge_toml(&keep, &bins, 4);
+    let (room, _) = scope::resolve_room(&repo, Instant::now() + Duration::from_secs(2)).unwrap();
+
+    let now = 1_795_900_000.0;
+    let mut run = make_run(
+        "11111111-1111-4111-8111-111111111111",
+        "astra",
+        "r-priv",
+        &room,
+        Provider::Claude,
+        "lead-1",
+        Provider::Codex,
+        "worker-1",
+        "gpt-5.4",
+        repo.clone(),
+        now - 120.0,
+        "running",
+        "",
+    );
+    run.detail = "<private>payroll-pin-4821</private>".into();
+    write_run_state(&keep, &run);
+
+    let cfg = config::load(&keep, &repo).unwrap().config;
+    let data = load_data_with(
+        &keep,
+        &repo,
+        &cfg,
+        &room,
+        Some((Provider::Claude, "lead-1")),
+        now,
+        |_| true,
+        |_, _, name, _| GateInfo {
+            name: name.into(),
+            detail: "ok <private>gate-hidden-77</private>".into(),
+            blocked: false,
+        },
+    )
+    .expect("scrubbed data");
+    assert_eq!(data.runs.len(), 1);
+    let note_text = data.runs[0]
+        .last_note
+        .as_ref()
+        .map(|(t, _)| t.as_str())
+        .unwrap_or("");
+    assert!(
+        !note_text.contains("payroll-pin-4821"),
+        "public load_data_with exposed raw private note: {note_text}"
+    );
+    for g in &data.gates {
+        assert!(
+            !g.detail.contains("gate-hidden-77"),
+            "public load_data_with exposed raw gate text: {}",
+            g.detail
+        );
+    }
+
+    let _off = DisabledForTest::set(true);
+    let blocked = load_data_with(
+        &keep,
+        &repo,
+        &cfg,
+        &room,
+        Some((Provider::Claude, "lead-1")),
+        now,
+        |_| true,
+        |_, _, name, _| GateInfo {
+            name: name.into(),
+            detail: "ok".into(),
+            blocked: false,
+        },
+    );
+    assert!(
+        blocked.is_none(),
+        "load_data_with must fail closed when scrubbing is disabled"
+    );
+}
+
+#[test]
+fn last_note_enforces_recipient_visibility_on_primary_and_fallback() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let keep = tmp.path().join("keep");
+    let bins = tmp.path().join("bins");
+    fs::create_dir_all(&repo).unwrap();
+    fs::create_dir_all(&keep).unwrap();
+    fs::create_dir_all(&bins).unwrap();
+    init_git_repo(&repo);
+    write_fixture_bridge_toml(&keep, &bins, 4);
+    let (room, wt) = scope::resolve_room(&repo, Instant::now() + Duration::from_secs(2)).unwrap();
+
+    let now = 1_795_900_000.0;
+    let db = BridgeStore::open(&store::default_path(&keep)).unwrap();
+    for (sid, prov) in [
+        ("lead-A", Provider::Claude),
+        ("lead-B", Provider::Claude),
+        ("worker-W", Provider::Codex),
+    ] {
+        db.upsert_session(
+            &SessionRecord {
+                session: sid.into(),
+                provider: prov,
+                room: room.clone(),
+                worktree: wt.clone(),
+                agent_pid: None,
+                agent_started_at: None,
+                last_seen: now,
+                muted_until: None,
+                left_at: None,
+            },
+            true,
+        )
+        .unwrap();
+    }
+
+    // Fallback item addressed only to lead-A.
+    db.publish(
+        PublishRequest {
+            room: room.clone(),
+            origin: Origin {
+                provider: Provider::Codex,
+                session: "worker-W".into(),
+                worktree: wt.clone(),
+            },
+            kind: ItemKind::Decision,
+            summary: "Private fallback decision for A".into(),
+            data: json!({}),
+            to: Some("lead-A".into()),
+            body: None,
+            enforce_body_cap: false,
+            trust: Trust::AgentReported,
+            event_key: "fallback-a".into(),
+            caused_by: None,
+            observed_at: now - 120.0,
+            ttl_secs: None,
+        },
+        None,
+    )
+    .unwrap();
+
+    // Primary last_item addressed only to lead-A.
+    let answer_id = db
+        .publish(
+            PublishRequest {
+                room: room.clone(),
+                origin: Origin {
+                    provider: Provider::Codex,
+                    session: "worker-W".into(),
+                    worktree: wt.clone(),
+                },
+                kind: ItemKind::Answer,
+                summary: "Private answer for lead A".into(),
+                data: json!({}),
+                to: Some("lead-A".into()),
+                body: None,
+                enforce_body_cap: false,
+                trust: Trust::AgentReported,
+                event_key: "answer-a".into(),
+                caused_by: None,
+                observed_at: now - 60.0,
+                ttl_secs: None,
+            },
+            None,
+        )
+        .unwrap()
+        .item
+        .id;
+
+    let run = make_run(
+        "22222222-2222-4222-8222-222222222222",
+        "astra",
+        "r-vis",
+        &room,
+        Provider::Claude,
+        "lead-A",
+        Provider::Codex,
+        "worker-W",
+        "gpt-5.4",
+        repo.clone(),
+        now - 300.0,
+        "running",
+        &answer_id,
+    );
+    write_run_state(&keep, &run);
+    let cfg = config::load(&keep, &repo).unwrap().config;
+
+    let load_for = |viewer: &str| {
+        load_data_with(
+            &keep,
+            &repo,
+            &cfg,
+            &room,
+            Some((Provider::Claude, viewer)),
+            now,
+            |_| true,
+            |_, _, name, _| GateInfo {
+                name: name.into(),
+                detail: "ok".into(),
+                blocked: false,
+            },
+        )
+        .unwrap()
+    };
+
+    // Lead A (recipient) and worker W (author) see the addressed answer.
+    let for_a = load_for("lead-A");
+    assert_eq!(
+        for_a.runs[0].last_note.as_ref().map(|(s, _)| s.as_str()),
+        Some("Private answer for lead A")
+    );
+    let for_w = load_for("worker-W");
+    assert_eq!(
+        for_w.runs[0].last_note.as_ref().map(|(s, _)| s.as_str()),
+        Some("Private answer for lead A")
+    );
+
+    // Session B must see NEITHER the addressed last_item NOR the addressed fallback item.
+    let for_b = load_for("lead-B");
+    assert_eq!(
+        for_b.runs[0].last_note, None,
+        "session B leaked addressed item from lead A"
+    );
+
+    // Room-wide item (`to: None`) is visible to session B via fallback while lead A's
+    // addressed `last_item` remains visible only to A.
+    db.publish(
+        PublishRequest {
+            room: room.clone(),
+            origin: Origin {
+                provider: Provider::Codex,
+                session: "worker-W".into(),
+                worktree: wt,
+            },
+            kind: ItemKind::Decision,
+            summary: "Room-wide milestone reached".into(),
+            data: json!({}),
+            to: None,
+            body: None,
+            enforce_body_cap: false,
+            trust: Trust::AgentReported,
+            event_key: "room-wide-1".into(),
+            caused_by: None,
+            observed_at: now - 30.0,
+            ttl_secs: None,
+        },
+        None,
+    )
+    .unwrap();
+    let for_b_after = load_for("lead-B");
+    assert_eq!(
+        for_b_after.runs[0]
+            .last_note
+            .as_ref()
+            .map(|(s, _)| s.as_str()),
+        Some("Room-wide milestone reached")
+    );
+}
+
+#[test]
+fn failed_room_lookup_returns_none_never_unfiltered() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo_a = tmp.path().join("repo-a");
+    let repo_b = tmp.path().join("repo-b");
+    let keep = tmp.path().join("keep");
+    let bins = tmp.path().join("bins");
+    for d in [&repo_a, &repo_b, &keep, &bins] {
+        fs::create_dir_all(d).unwrap();
+    }
+    init_git_repo(&repo_a);
+    init_git_repo(&repo_b);
+    scope::set_enabled(&keep, true, "test", &[Provider::Claude]).unwrap();
+    write_fixture_bridge_toml(&keep, &bins, 4);
+
+    let (room_b, _) =
+        scope::resolve_room(&repo_b, Instant::now() + Duration::from_secs(2)).unwrap();
+    let now = 1_795_900_000.0;
+    let mut run_b = make_run(
+        "33333333-3333-4333-8333-333333333333",
+        "astra",
+        "r-b",
+        &room_b,
+        Provider::Claude,
+        "lead-b",
+        Provider::Codex,
+        "worker-b",
+        "gpt-5.4",
+        repo_b.clone(),
+        now - 60.0,
+        "running",
+        "",
+    );
+    run_b.detail = "Repo B confidential milestone".into();
+    write_run_state(&keep, &run_b);
+
+    // Simulated 250ms timeout on resolve_room -> must return None, never repo B's runs.
+    let timed_out =
+        snapshot_for_session_with_room(&keep, &repo_a, "lead-a", Provider::Claude, now, |_| None);
+    assert_eq!(timed_out, None);
+
+    // Public load_data_with also refuses an empty room string.
+    let cfg = config::load(&keep, &repo_a).unwrap().config;
+    assert!(load_data_with(
+        &keep,
+        &repo_a,
+        &cfg,
+        "",
+        Some((Provider::Claude, "lead-a")),
+        now,
+        |_| true,
+        |_, _, name, _| GateInfo {
+            name: name.into(),
+            detail: "ok".into(),
+            blocked: false,
+        },
+    )
+    .is_none());
+}
+
+#[test]
+fn snapshot_never_runs_command_gate_reads_stored_or_unknown() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let keep = tmp.path().join("keep");
+    let bins = tmp.path().join("bins");
+    fs::create_dir_all(&repo).unwrap();
+    fs::create_dir_all(&keep).unwrap();
+    fs::create_dir_all(&bins).unwrap();
+    init_git_repo(&repo);
+    write_fixture_bridge_toml(&keep, &bins, 4);
+
+    let marker = tmp.path().join("command-gate-ran");
+    let script = bins.join("fake-codex-gate");
+    fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\ntouch \"{}\"\necho \"ran\"\nexit 0\n",
+            marker.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Update [gates.codex] when = ["after"] to mirror the exact review scenario.
+    let toml_path = keep.join("bridge.toml");
+    let updated = fs::read_to_string(&toml_path)
+        .unwrap()
+        .replace("when = [\"before\", \"after\"]", "when = [\"after\"]");
+    fs::write(&toml_path, updated).unwrap();
+
+    let cfg = config::load(&keep, &repo).unwrap().config;
+    let (room, _) = scope::resolve_room(&repo, Instant::now() + Duration::from_secs(2)).unwrap();
+
+    // No stored reading -> returns unknown and NEVER executes the script.
+    let info_none = read_gate_readonly(&cfg, &keep, "codex", &[]);
+    assert!(!marker.exists(), "snapshot executed owner command gate!");
+    assert_eq!(info_none.detail, "unknown");
+    assert!(!info_none.blocked);
+
+    // With a stored reading on a room run -> returns stored reading without executing script.
+    let mut run = make_run(
+        "44444444-4444-4444-8444-444444444444",
+        "astra",
+        "r-cmd",
+        &room,
+        Provider::Claude,
+        "lead-1",
+        Provider::Codex,
+        "worker-1",
+        "gpt-5.4",
+        repo.clone(),
+        1_795_899_000.0,
+        "done",
+        "",
+    );
+    run.after.push(gates::Reading {
+        name: "codex".into(),
+        at: "2026-11-28 15:00:00 PST".into(),
+        message: "38% left (62% used)".into(),
+        blocked: false,
+    });
+    let info_stored = read_gate_readonly(&cfg, &keep, "codex", &[&run]);
+    assert!(!marker.exists(), "snapshot executed owner command gate!");
+    assert!(info_stored.detail.contains("38% left (62% used)"));
+    assert!(info_stored.detail.contains("15:00:00 PST"));
+    assert!(!info_stored.blocked);
+}
+
+#[test]
+fn readonly_open_on_clean_wal_db_creates_no_sidecars() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let keep = tmp.path().join("keep");
+    let bins = tmp.path().join("bins");
+    fs::create_dir_all(&repo).unwrap();
+    fs::create_dir_all(&keep).unwrap();
+    fs::create_dir_all(&bins).unwrap();
+    init_git_repo(&repo);
+    write_fixture_bridge_toml(&keep, &bins, 4);
+    let (room, wt) = scope::resolve_room(&repo, Instant::now() + Duration::from_secs(2)).unwrap();
+
+    let now = 1_795_900_000.0;
+    let note_id = {
+        let db = BridgeStore::open(&store::default_path(&keep)).unwrap();
+        db.publish(
+            PublishRequest {
+                room: room.clone(),
+                origin: Origin {
+                    provider: Provider::Codex,
+                    session: "w-clean".into(),
+                    worktree: wt.clone(),
+                },
+                kind: ItemKind::FileChanged,
+                summary: "Edited csr-engine/src/bridge/fleet.rs".into(),
+                data: json!({"path": "csr-engine/src/bridge/fleet.rs"}),
+                to: None,
+                body: None,
+                enforce_body_cap: false,
+                trust: Trust::Observed,
+                event_key: "fc-clean".into(),
+                caused_by: None,
+                observed_at: now - 30.0,
+                ttl_secs: None,
+            },
+            None,
+        )
+        .unwrap();
+        db.publish(
+            PublishRequest {
+                room: room.clone(),
+                origin: Origin {
+                    provider: Provider::Codex,
+                    session: "w-clean".into(),
+                    worktree: wt,
+                },
+                kind: ItemKind::Decision,
+                summary: "Clean WAL checkpoint note".into(),
+                data: json!({}),
+                to: None,
+                body: None,
+                enforce_body_cap: false,
+                trust: Trust::AgentReported,
+                event_key: "note-clean".into(),
+                caused_by: None,
+                observed_at: now - 20.0,
+                ttl_secs: None,
+            },
+            None,
+        )
+        .unwrap()
+        .item
+        .id
+    };
+
+    let wal = keep.join(format!("{}-wal", store::DB_FILE));
+    let shm = keep.join(format!("{}-shm", store::DB_FILE));
+    assert!(
+        !wal.exists() && !shm.exists(),
+        "precondition: clean WAL close"
+    );
+
+    let run = make_run(
+        "55555555-5555-4555-8555-555555555555",
+        "astra",
+        "r-wal",
+        &room,
+        Provider::Claude,
+        "lead-1",
+        Provider::Codex,
+        "w-clean",
+        "gpt-5.4",
+        repo.clone(),
+        now - 120.0,
+        "running",
+        &note_id,
+    );
+    write_run_state(&keep, &run);
+
+    let entries_before: Vec<_> = {
+        let mut v: Vec<_> = fs::read_dir(&keep)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        v.sort();
+        v
+    };
+
+    let cfg = config::load(&keep, &repo).unwrap().config;
+    let data = load_data_with(
+        &keep,
+        &repo,
+        &cfg,
+        &room,
+        Some((Provider::Claude, "lead-1")),
+        now,
+        |_| true,
+        |_, _, name, _| GateInfo {
+            name: name.into(),
+            detail: "ok".into(),
+            blocked: false,
+        },
+    )
+    .expect("snapshot data");
+
+    assert!(!wal.exists(), "readonly open created bridge.db-wal");
+    assert!(!shm.exists(), "readonly open created bridge.db-shm");
+    let entries_after: Vec<_> = {
+        let mut v: Vec<_> = fs::read_dir(&keep)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        v.sort();
+        v
+    };
+    assert_eq!(
+        entries_before, entries_after,
+        "snapshot created unexpected files"
+    );
+    assert_eq!(data.runs[0].files, vec!["csr-engine/src/bridge/fleet.rs"]);
+    assert_eq!(
+        data.runs[0].last_note.as_ref().map(|(s, _)| s.as_str()),
+        Some("Clean WAL checkpoint note")
+    );
+}
+
+#[test]
+fn exclusive_db_lock_with_200_runs_stays_within_total_budget() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let keep = tmp.path().join("keep");
+    let bins = tmp.path().join("bins");
+    fs::create_dir_all(&repo).unwrap();
+    fs::create_dir_all(&keep).unwrap();
+    fs::create_dir_all(&bins).unwrap();
+    init_git_repo(&repo);
+    write_fixture_bridge_toml(&keep, &bins, 4);
+    let (room, _) = scope::resolve_room(&repo, Instant::now() + Duration::from_secs(2)).unwrap();
+
+    // Keep BridgeStore open so WAL sidecars exist, then hold a true reader-blocking
+    // exclusive lock (`locking_mode = EXCLUSIVE` + active write txn).
+    let _store = BridgeStore::open(&store::default_path(&keep)).unwrap();
+    drop(_store);
+    let locker = Connection::open(store::default_path(&keep)).unwrap();
+    locker
+        .execute_batch(
+            "PRAGMA locking_mode = EXCLUSIVE;
+             BEGIN EXCLUSIVE;
+             DELETE FROM bridge_sessions WHERE 1 = 0;",
+        )
+        .unwrap();
+    // Keep sidecars present so `open_bridge_db_readonly` uses normal read-only open
+    // (not immutable) and actually contends on the lock.
+    let probe =
+        Connection::open_with_flags(store::default_path(&keep), OpenFlags::SQLITE_OPEN_READ_ONLY);
+    if let Ok(p) = probe {
+        let _ = p.busy_timeout(Duration::from_millis(1));
+        assert!(
+            p.query_row("SELECT COUNT(*) FROM bridge_items", [], |r| r
+                .get::<_, i64>(0))
+                .is_err(),
+            "precondition: exclusive lock must block readers"
+        );
+    }
+
+    let now = 1_795_900_000.0;
+    for i in 0..200u32 {
+        let mut run = make_run(
+            &format!("66666666-6666-4666-8666-{i:012}"),
+            "astra",
+            &format!("r-{i}"),
+            &room,
+            Provider::Claude,
+            "lead-1",
+            Provider::Codex,
+            &format!("worker-{i}"),
+            "gpt-5.4",
+            repo.clone(),
+            now - 60.0 - (i as f64),
+            "done",
+            &format!("item-{i}"),
+        );
+        run.detail = format!("detail-{i}");
+        write_run_state(&keep, &run);
+    }
+
+    let cfg = config::load(&keep, &repo).unwrap().config;
+    let started = Instant::now();
+    let data = load_data_with(
+        &keep,
+        &repo,
+        &cfg,
+        &room,
+        Some((Provider::Claude, "lead-1")),
+        now,
+        |_| false,
+        |_, _, name, _| GateInfo {
+            name: name.into(),
+            detail: "ok".into(),
+            blocked: false,
+        },
+    )
+    .expect("bounded snapshot under exclusive lock");
+    let elapsed = started.elapsed();
+    let _ = locker.execute_batch("ROLLBACK;");
+
+    assert!(
+        elapsed < Duration::from_millis(500),
+        "exclusive lock with 200 runs exceeded total budget: {elapsed:?}"
+    );
+    assert_eq!(data.runs.len(), MAX_RECENT_RUNS);
+    assert_eq!(
+        data.runs[0].last_note.as_ref().map(|(s, _)| s.as_str()),
+        Some("detail-0")
+    );
+}
+
+#[test]
+fn capacity_counts_live_runs_across_all_rooms_like_launcher() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo_a = tmp.path().join("repo-a");
+    let repo_b = tmp.path().join("repo-b");
+    let keep = tmp.path().join("keep");
+    let bins = tmp.path().join("bins");
+    for d in [&repo_a, &repo_b, &keep, &bins] {
+        fs::create_dir_all(d).unwrap();
+    }
+    init_git_repo(&repo_a);
+    init_git_repo(&repo_b);
+    write_fixture_bridge_toml(&keep, &bins, 1);
+
+    let (room_a, _) =
+        scope::resolve_room(&repo_a, Instant::now() + Duration::from_secs(2)).unwrap();
+    let (room_b, _) =
+        scope::resolve_room(&repo_b, Instant::now() + Duration::from_secs(2)).unwrap();
+    assert_ne!(room_a, room_b);
+
+    let now = 1_795_900_000.0;
+    let mut run_b = make_run(
+        "77777777-7777-4777-8777-777777777777",
+        "neon",
+        "r-room-b",
+        &room_b,
+        Provider::Claude,
+        "lead-b",
+        Provider::Agy,
+        "worker-b",
+        "gemini-4-neon-high",
+        repo_b.clone(),
+        now - 120.0,
+        "running",
+        "",
+    );
+    run_b.detail = "Room B private work".into();
+    write_run_state(&keep, &run_b);
+
+    let cfg = config::load(&keep, &repo_a).unwrap().config;
+    let data = load_data_with(
+        &keep,
+        &repo_a,
+        &cfg,
+        &room_a,
+        Some((Provider::Claude, "lead-a")),
+        now,
+        |_| true,
+        |_, _, name, _| GateInfo {
+            name: name.into(),
+            detail: "ok".into(),
+            blocked: false,
+        },
+    )
+    .expect("room A snapshot");
+
+    assert_eq!(data.live_total, 1);
+    let neon = data.lanes.iter().find(|l| l.name == "neon").unwrap();
+    assert_eq!(neon.live, 1);
+    assert!(data.runs.is_empty(), "room B run must not appear in room A");
+
+    let snap = render_snapshot(&data, SNAPSHOT_MAX_CHARS).unwrap();
+    assert!(snap.contains("Lanes (live 1/1, AT GLOBAL CAP):"), "{snap}");
+    assert!(
+        snap.contains("- neon (agy, model=gemini-4-neon-high): 1/1 live FULL"),
+        "{snap}"
+    );
+    assert!(!snap.contains("r-room-b"), "leaked room B label: {snap}");
+    assert!(
+        !snap.contains("Room B private work"),
+        "leaked room B detail: {snap}"
+    );
+}
+
+#[test]
+fn erroring_builder_free_gate_reads_as_blocked() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let keep = tmp.path().join("keep");
+    let bins = tmp.path().join("bins");
+    fs::create_dir_all(&repo).unwrap();
+    fs::create_dir_all(&keep).unwrap();
+    fs::create_dir_all(&bins).unwrap();
+    init_git_repo(&repo);
+    write_fixture_bridge_toml(&keep, &bins, 4);
+
+    // Force gates::host to fail immediately with an error without hanging on SSH.
+    let toml_path = keep.join("bridge.toml");
+    let updated = fs::read_to_string(&toml_path)
+        .unwrap()
+        .replace("host = \"studio\"", "host = \"-refused\"");
+    fs::write(&toml_path, updated).unwrap();
+
+    let cfg = config::load(&keep, &repo).unwrap().config;
+    let (room, _) = scope::resolve_room(&repo, Instant::now() + Duration::from_secs(2)).unwrap();
+
+    let info = read_gate_readonly(&cfg, &keep, "studio_disk", &[]);
+    assert_eq!(info.detail, "unknown");
+    assert!(
+        info.blocked,
+        "erroring builder_free gate must read as blocked, not OK"
+    );
+
+    let data = load_data_with(
+        &keep,
+        &repo,
+        &cfg,
+        &room,
+        Some((Provider::Claude, "lead-1")),
+        1_795_900_000.0,
+        |_| false,
+        read_gate_readonly,
+    )
+    .expect("snapshot with blocked builder_free");
+    let snap = render_snapshot(&data, SNAPSHOT_MAX_CHARS).unwrap();
+    assert!(snap.contains("- studio_disk: unknown [BLOCKED]"), "{snap}");
+    assert!(snap.contains("[BLOCKED: "), "{snap}");
 }

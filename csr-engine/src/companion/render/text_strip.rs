@@ -15,7 +15,7 @@ pub fn acts(c: &Composition, cols: usize) -> BTreeMap<usize, Value> {
                 string(&c.dream.top["title"]),
                 string(&c.dream.top["text"])
             ),
-            700,
+            crate::companion::app::dreamer::text::SEND_PANE_QUOTED,
         );
         let row = text::wrap(&format!("☾ {}", c.question()), cols.max(1), 1000).len()
             + usize::from(!meta(c).is_empty());

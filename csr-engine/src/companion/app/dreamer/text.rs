@@ -1047,7 +1047,7 @@ const CARD_STAGES: [&str; 4] = [
     "compacted by csr",
 ];
 const SEND_PANE: usize = 700;
-const SEND_PANE_QUOTED: usize = 2_000;
+pub(crate) const SEND_PANE_QUOTED: usize = 2_000;
 const SEND_CARD: usize = 1200;
 const SEND_STORY: usize = 700;
 const NOTE_OPENERS: [&str; 2] = [

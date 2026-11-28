@@ -42,6 +42,12 @@ const MAX_NOTE_CHARS: usize = 80;
 /// Deadline for git room resolution when building a snapshot.
 const ROOM_BUDGET: Duration = Duration::from_millis(250);
 
+/// Total time budget across all read-only `bridge.db` queries in one snapshot.
+const DB_TOTAL_BUDGET: Duration = Duration::from_millis(100);
+
+/// Per-step SQLite busy wait (clamped to remaining `DB_TOTAL_BUDGET`).
+const DB_QUERY_BUSY: Duration = Duration::from_millis(10);
+
 /// Lead session owning the current bridge room.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LeadInfo {
@@ -162,38 +168,135 @@ fn short_worktree(worktree: &Path, repo: &Path) -> String {
     }
 }
 
+fn scrub_text(raw: &str) -> Option<String> {
+    sanitize::sanitize_body(raw, false)
+        .ok()
+        .map(|(cleaned, _)| cleaned)
+}
+
 fn open_bridge_db_readonly(keep: &Path) -> Option<Connection> {
     let db_path = store::default_path(keep);
-    if !db_path.is_file() {
+    if !std::fs::symlink_metadata(&db_path)
+        .ok()?
+        .file_type()
+        .is_file()
+    {
         return None;
     }
     let parent = db_path.parent()?.canonicalize().ok()?;
     let canonical = parent.join(store::DB_FILE);
-    let conn = Connection::open_with_flags(
-        canonical,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    )
-    .ok()?;
-    let _ = conn.busy_timeout(store::HOOK_BUSY);
-    Some(conn)
-}
-
-fn lookup_session_provider(conn: &Connection, session: &str) -> Option<Provider> {
-    if session.is_empty() {
+    if !std::fs::symlink_metadata(&canonical)
+        .ok()?
+        .file_type()
+        .is_file()
+    {
         return None;
     }
-    let raw: String = conn
+    let wal_exists = parent.join(format!("{}-wal", store::DB_FILE)).exists();
+    let shm_exists = parent.join(format!("{}-shm", store::DB_FILE)).exists();
+    if wal_exists && shm_exists {
+        Connection::open_with_flags(
+            &canonical,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )
+        .ok()
+    } else if !wal_exists && !shm_exists {
+        // Cleanly closed WAL database without sidecars: open immutable so
+        // SQLite creates no `-wal` or `-shm` files on disk.
+        let path_str = canonical.to_str()?;
+        let encoded = path_str
+            .replace('%', "%25")
+            .replace('?', "%3F")
+            .replace('#', "%23");
+        let uri = format!("file:{encoded}?immutable=1");
+        Connection::open_with_flags(
+            uri,
+            OpenFlags::SQLITE_OPEN_READ_ONLY
+                | OpenFlags::SQLITE_OPEN_URI
+                | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )
+        .ok()
+    } else {
+        // Half-closed WAL state (one sidecar missing): skip rather than
+        // triggering WAL recovery or creating the missing sidecar.
+        None
+    }
+}
+
+struct DbBudget<'a> {
+    conn: &'a Connection,
+    deadline: Instant,
+    tripped: bool,
+}
+
+impl<'a> DbBudget<'a> {
+    fn new(conn: &'a Connection, budget: Duration) -> Self {
+        Self {
+            conn,
+            deadline: Instant::now() + budget,
+            tripped: false,
+        }
+    }
+
+    fn prepare(&mut self) -> bool {
+        if self.tripped {
+            return false;
+        }
+        let Some(rem) = self.deadline.checked_duration_since(Instant::now()) else {
+            self.tripped = true;
+            return false;
+        };
+        if rem.is_zero() {
+            self.tripped = true;
+            return false;
+        }
+        let _ = self.conn.busy_timeout(rem.min(DB_QUERY_BUSY));
+        true
+    }
+
+    fn note_error(&mut self, err: &rusqlite::Error) {
+        let busy = matches!(
+            err,
+            rusqlite::Error::SqliteFailure(f, _)
+                if matches!(
+                    f.code,
+                    rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+                )
+        );
+        if busy || Instant::now() >= self.deadline {
+            self.tripped = true;
+        }
+    }
+}
+
+fn lookup_session_provider(db: &mut DbBudget<'_>, session: &str) -> Option<Provider> {
+    if session.is_empty() || !db.prepare() {
+        return None;
+    }
+    match db
+        .conn
         .query_row(
             "SELECT provider FROM bridge_sessions WHERE session = ?1",
             params![session],
-            |r| r.get(0),
+            |r| r.get::<_, String>(0),
         )
         .optional()
-        .ok()??;
-    Provider::parse(&raw)
+    {
+        Ok(Some(raw)) => Provider::parse(&raw),
+        Ok(None) => None,
+        Err(e) => {
+            db.note_error(&e);
+            None
+        }
+    }
 }
 
-fn touched_files_for_run(conn: &Connection, run: &Run) -> Vec<String> {
+fn touched_files_for_run(
+    db: &mut DbBudget<'_>,
+    run: &Run,
+    room: &str,
+    viewer: &str,
+) -> Vec<String> {
     let Some(sid) = run.conversation.as_deref().filter(|s| !s.is_empty()) else {
         return Vec::new();
     };
@@ -201,53 +304,85 @@ fn touched_files_for_run(conn: &Connection, run: &Run) -> Vec<String> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
 
-    if let Ok(mut stmt) = conn.prepare(
-        "SELECT data, summary FROM bridge_items
-         WHERE kind = 'file_changed'
-           AND origin_session = ?1
-           AND observed_at >= ?2
-         ORDER BY seq DESC
-         LIMIT 32",
-    ) {
-        if let Ok(rows) = stmt.query_map(params![sid, since], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-        }) {
-            for row in rows.flatten() {
-                let (data_raw, summary) = row;
-                let from_data = serde_json::from_str::<serde_json::Value>(&data_raw)
-                    .ok()
-                    .and_then(|v| v["path"].as_str().map(str::to_owned));
-                let path = from_data.or_else(|| {
-                    summary
-                        .strip_prefix("Edited ")
-                        .or_else(|| summary.strip_prefix("Wrote "))
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_owned)
-                });
-                if let Some(p) = path.filter(|s| !s.is_empty()) {
-                    if seen.insert(p.clone()) {
-                        out.push(p);
+    if db.prepare() {
+        match db.conn.prepare(
+            "SELECT data, summary FROM bridge_items
+             WHERE kind = 'file_changed'
+               AND origin_session = ?1
+               AND room = ?2
+               AND observed_at >= ?3
+               AND (
+                   to_session IS NULL
+                   OR to_session = ''
+                   OR (?4 != '' AND (to_session = ?4 OR origin_session = ?4))
+               )
+             ORDER BY seq DESC
+             LIMIT 32",
+        ) {
+            Ok(mut stmt) => match stmt.query_map(params![sid, room, since, viewer], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            }) {
+                Ok(rows) => {
+                    for row in rows {
+                        match row {
+                            Ok((data_raw, summary)) => {
+                                let from_data =
+                                    serde_json::from_str::<serde_json::Value>(&data_raw)
+                                        .ok()
+                                        .and_then(|v| v["path"].as_str().map(str::to_owned));
+                                let path = from_data.or_else(|| {
+                                    summary
+                                        .strip_prefix("Edited ")
+                                        .or_else(|| summary.strip_prefix("Wrote "))
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                        .map(str::to_owned)
+                                });
+                                if let Some(p) = path.filter(|s| !s.is_empty()) {
+                                    if seen.insert(p.clone()) {
+                                        out.push(p);
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                db.note_error(&e);
+                                break;
+                            }
+                        }
                     }
                 }
-            }
+                Err(e) => db.note_error(&e),
+            },
+            Err(e) => db.note_error(&e),
         }
     }
 
-    if out.is_empty() {
-        if let Ok(mut stmt) = conn.prepare(
+    if out.is_empty() && db.prepare() {
+        match db.conn.prepare(
             "SELECT path FROM bridge_session_files
              WHERE session = ?1 AND edited_at >= ?2
              ORDER BY edited_at DESC
              LIMIT 32",
         ) {
-            if let Ok(rows) = stmt.query_map(params![sid, since], |r| r.get::<_, String>(0)) {
-                for p in rows.flatten() {
-                    if !p.is_empty() && seen.insert(p.clone()) {
-                        out.push(p);
+            Ok(mut stmt) => match stmt.query_map(params![sid, since], |r| r.get::<_, String>(0)) {
+                Ok(rows) => {
+                    for row in rows {
+                        match row {
+                            Ok(p) => {
+                                if !p.is_empty() && seen.insert(p.clone()) {
+                                    out.push(p);
+                                }
+                            }
+                            Err(e) => {
+                                db.note_error(&e);
+                                break;
+                            }
+                        }
                     }
                 }
-            }
+                Err(e) => db.note_error(&e),
+            },
+            Err(e) => db.note_error(&e),
         }
     }
 
@@ -255,42 +390,69 @@ fn touched_files_for_run(conn: &Connection, run: &Run) -> Vec<String> {
 }
 
 fn last_note_for_run(
-    conn: Option<&Connection>,
+    db: Option<&mut DbBudget<'_>>,
     run: &Run,
+    room: &str,
+    viewer: &str,
     now: f64,
 ) -> Option<(String, Option<f64>)> {
-    if let Some(conn) = conn {
-        if !run.last_item.is_empty() {
-            if let Ok(Some((summary, at))) = conn
+    if let Some(db) = db {
+        if !run.last_item.is_empty() && db.prepare() {
+            match db
+                .conn
                 .query_row(
-                    "SELECT summary, observed_at FROM bridge_items WHERE id = ?1",
-                    params![&run.last_item],
+                    "SELECT summary, observed_at FROM bridge_items
+                     WHERE id = ?1
+                       AND room = ?2
+                       AND (
+                           to_session IS NULL
+                           OR to_session = ''
+                           OR (?3 != '' AND (to_session = ?3 OR origin_session = ?3))
+                       )",
+                    params![&run.last_item, room, viewer],
                     |r| Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?)),
                 )
                 .optional()
             {
-                let trimmed = summary.trim();
-                if !trimmed.is_empty() {
-                    return Some((trimmed.to_string(), Some((now - at).max(0.0))));
+                Ok(Some((summary, at))) => {
+                    let trimmed = summary.trim();
+                    if !trimmed.is_empty() {
+                        return Some((trimmed.to_string(), Some((now - at).max(0.0))));
+                    }
                 }
+                Ok(None) => {}
+                Err(e) => db.note_error(&e),
             }
         }
         if let Some(sid) = run.conversation.as_deref().filter(|s| !s.is_empty()) {
-            if let Ok(Some((summary, at))) = conn
-                .query_row(
-                    "SELECT summary, observed_at FROM bridge_items
-                     WHERE origin_session = ?1
-                       AND kind IN ('decision', 'ask', 'answer', 'blocker', 'waiting_on')
-                     ORDER BY seq DESC
-                     LIMIT 1",
-                    params![sid],
-                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?)),
-                )
-                .optional()
-            {
-                let trimmed = summary.trim();
-                if !trimmed.is_empty() {
-                    return Some((trimmed.to_string(), Some((now - at).max(0.0))));
+            if db.prepare() {
+                match db
+                    .conn
+                    .query_row(
+                        "SELECT summary, observed_at FROM bridge_items
+                         WHERE origin_session = ?1
+                           AND room = ?2
+                           AND kind IN ('decision', 'ask', 'answer', 'blocker', 'waiting_on')
+                           AND (
+                               to_session IS NULL
+                               OR to_session = ''
+                               OR (?3 != '' AND (to_session = ?3 OR origin_session = ?3))
+                           )
+                         ORDER BY seq DESC
+                         LIMIT 1",
+                        params![sid, room, viewer],
+                        |r| Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?)),
+                    )
+                    .optional()
+                {
+                    Ok(Some((summary, at))) => {
+                        let trimmed = summary.trim();
+                        if !trimmed.is_empty() {
+                            return Some((trimmed.to_string(), Some((now - at).max(0.0))));
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(e) => db.note_error(&e),
                 }
             }
         }
@@ -316,80 +478,139 @@ fn observed_state(run: &Run, live: bool) -> String {
     }
 }
 
-fn read_gate_live(cfg: &Config, keep: &Path, name: &str) -> GateInfo {
-    let gate = cfg.gates.get(name);
-    match gates::readings(cfg, keep, &[name.to_owned()], "fleet", "now") {
-        Ok(mut readings) if !readings.is_empty() => {
-            let r = readings.remove(0);
-            let detail = match gate {
-                Some(Gate::Reading { min_left_pct, .. }) if !r.message.contains("floor") => {
-                    format!("{} (floor {:.0}%)", r.message, min_left_pct)
+fn latest_stored_reading<'a>(room_runs: &[&'a Run], name: &str) -> Option<&'a gates::Reading> {
+    for run in room_runs {
+        if let Some(r) = run
+            .after
+            .iter()
+            .rev()
+            .chain(run.before.iter().rev())
+            .find(|r| r.name == name)
+        {
+            return Some(r);
+        }
+    }
+    None
+}
+
+fn read_gate_readonly(cfg: &Config, keep: &Path, name: &str, room_runs: &[&Run]) -> GateInfo {
+    match cfg.gates.get(name) {
+        Some(Gate::Command { on_unknown, .. }) => {
+            // Never execute an owner command gate during a snapshot: read the
+            // latest stored reading from this room's runs, or report unknown.
+            if let Some(r) = latest_stored_reading(room_runs, name) {
+                let detail = if r.at.is_empty() {
+                    r.message.clone()
+                } else {
+                    format!("{} (at {})", r.message, r.at)
+                };
+                GateInfo {
+                    name: name.to_owned(),
+                    detail,
+                    blocked: r.blocked,
                 }
-                _ => r.message,
-            };
-            GateInfo {
-                name: name.to_owned(),
-                detail,
-                blocked: r.blocked,
+            } else {
+                GateInfo {
+                    name: name.to_owned(),
+                    detail: "unknown".to_string(),
+                    blocked: *on_unknown == Unknown::Block,
+                }
             }
         }
-        _ => {
-            let blocked = matches!(
-                gate,
-                Some(
-                    Gate::Command {
-                        on_unknown: Unknown::Block,
-                        ..
-                    } | Gate::Reading { .. }
-                )
-            );
-            GateInfo {
-                name: name.to_owned(),
-                detail: "unknown".to_string(),
-                blocked,
+        Some(Gate::Reading { min_left_pct, .. }) => {
+            match gates::readings(cfg, keep, &[name.to_owned()], "fleet", "now") {
+                Ok(mut readings) if !readings.is_empty() => {
+                    let r = readings.remove(0);
+                    let detail = if !r.message.contains("floor") {
+                        format!("{} (floor {:.0}%)", r.message, min_left_pct)
+                    } else {
+                        r.message
+                    };
+                    GateInfo {
+                        name: name.to_owned(),
+                        detail,
+                        blocked: r.blocked,
+                    }
+                }
+                _ => GateInfo {
+                    name: name.to_owned(),
+                    detail: "unknown".to_string(),
+                    blocked: true,
+                },
             }
         }
+        Some(Gate::BuilderFree { .. }) => {
+            match gates::readings(cfg, keep, &[name.to_owned()], "fleet", "now") {
+                Ok(mut readings) if !readings.is_empty() => {
+                    let r = readings.remove(0);
+                    GateInfo {
+                        name: name.to_owned(),
+                        detail: r.message,
+                        blocked: r.blocked,
+                    }
+                }
+                _ => GateInfo {
+                    name: name.to_owned(),
+                    detail: "unknown".to_string(),
+                    blocked: true,
+                },
+            }
+        }
+        None => GateInfo {
+            name: name.to_owned(),
+            detail: "unknown".to_string(),
+            blocked: true,
+        },
     }
 }
 
-/// Build `FleetSnapshotData` from on-disk config, runs, gates, and read-only `bridge.db`.
-/// Injectable `is_alive` and `read_gate` allow deterministic tests over real disk fixtures.
+/// Build scrubbed `FleetSnapshotData` from on-disk config, runs, gates, and
+/// read-only `bridge.db`. Returns `None` if `room` is empty or scrubbing fails
+/// closed (e.g., `CSR_NO_SECRET_SCRUB=1`). Injectable `is_alive` and `read_gate`
+/// allow deterministic tests over real disk fixtures.
 #[allow(clippy::too_many_arguments)]
 pub fn load_data_with<FAlive, FGate>(
     keep: &Path,
     repo: &Path,
     cfg: &Config,
-    room: Option<&str>,
+    room: &str,
     lead_hint: Option<(Provider, &str)>,
     now: f64,
     is_alive: FAlive,
     read_gate: FGate,
-) -> FleetSnapshotData
+) -> Option<FleetSnapshotData>
 where
     FAlive: Fn(&Run) -> bool,
-    FGate: Fn(&Config, &Path, &str) -> GateInfo,
+    FGate: Fn(&Config, &Path, &str, &[&Run]) -> GateInfo,
 {
-    let conn = open_bridge_db_readonly(keep);
+    if room.trim().is_empty() {
+        return None;
+    }
+    // Fail closed immediately when scrubbing is disabled, even if there are no runs or gates.
+    scrub_text("")?;
+
     let raw_runs = run_state::list(keep).unwrap_or_default();
 
     let mut lane_live: BTreeMap<String, usize> = BTreeMap::new();
     let mut lane_last_model: BTreeMap<String, String> = BTreeMap::new();
     let mut live_total = 0usize;
-    let mut live_runs: Vec<RunInfo> = Vec::new();
-    let mut recent_runs: Vec<RunInfo> = Vec::new();
+    let mut room_runs: Vec<&Run> = Vec::new();
+    let mut live_entries: Vec<(&Run, f64)> = Vec::new();
+    let mut recent_entries: Vec<(&Run, f64)> = Vec::new();
     let mut fallback_lead: Option<LeadInfo> = None;
 
+    // Pass 1: count whole-registry capacity (matching `launch.rs`) and select
+    // room-scoped runs before opening `bridge.db`.
     for run in &raw_runs {
-        if let Some(target_room) = room {
-            if !run.room.is_empty() && run.room != target_room {
-                continue;
-            }
-        }
         let live = is_alive(run);
         if live {
             live_total += 1;
             *lane_live.entry(run.lane.clone()).or_insert(0) += 1;
         }
+        if run.room != room {
+            continue;
+        }
+        room_runs.push(run);
         if !run.model.is_empty() {
             lane_last_model.insert(run.lane.clone(), run.model.clone());
         }
@@ -404,114 +625,154 @@ where
         if !live && age_secs > RECENT_WINDOW_SECS {
             continue;
         }
-
-        let files = conn
-            .as_ref()
-            .map(|c| touched_files_for_run(c, run))
-            .unwrap_or_default();
-        let last_note = last_note_for_run(conn.as_ref(), run, now);
-        let info = RunInfo {
-            id: run.id.clone(),
-            label: run.label.clone(),
-            lane: run.lane.clone(),
-            provider: run.provider,
-            model: run.model.clone(),
-            state: observed_state(run, live),
-            live,
-            age_secs,
-            worktree: short_worktree(&run.worktree, repo),
-            files,
-            last_note,
-        };
         if live {
-            live_runs.push(info);
+            live_entries.push((run, age_secs));
         } else {
-            recent_runs.push(info);
+            recent_entries.push((run, age_secs));
         }
     }
 
-    // Newest first within live and recent buckets.
-    live_runs.sort_by(|a, b| a.age_secs.total_cmp(&b.age_secs));
-    recent_runs.sort_by(|a, b| a.age_secs.total_cmp(&b.age_secs));
-    recent_runs.truncate(MAX_RECENT_RUNS);
-    live_runs.extend(recent_runs);
+    // Newest first for stored gate lookup and rendered run lists. Truncate
+    // recent runs before touching SQLite so busy waits stay bounded.
+    room_runs.sort_by(|a, b| b.created.total_cmp(&a.created));
+    live_entries.sort_by(|a, b| a.1.total_cmp(&b.1));
+    recent_entries.sort_by(|a, b| a.1.total_cmp(&b.1));
+    recent_entries.truncate(MAX_RECENT_RUNS);
 
-    let mut gate_map: BTreeMap<String, GateInfo> = BTreeMap::new();
-    for name in cfg.gates.keys() {
-        gate_map.insert(name.clone(), read_gate(cfg, keep, name));
-    }
-
-    let lanes = cfg
-        .lanes
-        .iter()
-        .map(|(name, lane)| {
-            let model = match &lane.model {
-                Model::Literal(s) => s.clone(),
-                Model::Resolve { .. } => lane_last_model.get(name).cloned().unwrap_or_else(|| {
-                    lane.effort
-                        .as_deref()
-                        .map_or_else(|| "auto".to_string(), |e| format!("auto({e})"))
-                }),
-            };
-            let blocked_gates = lane
-                .gates
-                .iter()
-                .filter(|g| gate_map.get(*g).is_some_and(|info| info.blocked))
-                .cloned()
-                .collect();
-            LaneInfo {
-                name: name.clone(),
-                provider: schema_provider(&lane.provider),
-                model,
-                live: lane_live.get(name).copied().unwrap_or(0),
-                max_live: lane.max_live,
-                gates: lane.gates.clone(),
-                blocked_gates,
-            }
-        })
-        .collect();
+    let conn = open_bridge_db_readonly(keep);
+    let mut db_budget = conn.as_ref().map(|c| DbBudget::new(c, DB_TOTAL_BUDGET));
+    let viewer = lead_hint.map(|(_, s)| s).unwrap_or("");
 
     let lead = match lead_hint {
         Some((fallback_provider, session)) if !session.is_empty() => {
-            let provider = conn
-                .as_ref()
-                .and_then(|c| lookup_session_provider(c, session))
+            let provider = db_budget
+                .as_mut()
+                .and_then(|db| lookup_session_provider(db, session))
                 .unwrap_or(fallback_provider);
             Some(LeadInfo {
                 provider,
-                session: session.to_string(),
+                session: scrub_text(session)?,
             })
         }
-        _ => fallback_lead,
+        _ => match fallback_lead {
+            Some(l) => Some(LeadInfo {
+                provider: l.provider,
+                session: scrub_text(&l.session)?,
+            }),
+            None => None,
+        },
     };
 
-    FleetSnapshotData {
+    let mut runs: Vec<RunInfo> = Vec::with_capacity(live_entries.len() + recent_entries.len());
+    for (run, age_secs, live) in live_entries
+        .into_iter()
+        .map(|(r, a)| (r, a, true))
+        .chain(recent_entries.into_iter().map(|(r, a)| (r, a, false)))
+    {
+        let raw_files = db_budget
+            .as_mut()
+            .map(|db| touched_files_for_run(db, run, room, viewer))
+            .unwrap_or_default();
+        let mut files = Vec::with_capacity(raw_files.len());
+        for f in raw_files {
+            files.push(scrub_text(&f)?);
+        }
+        let raw_note = last_note_for_run(db_budget.as_mut(), run, room, viewer, now);
+        let last_note = match raw_note {
+            Some((text, age)) => {
+                let cleaned = scrub_text(&text)?;
+                let trimmed = cleaned.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some((trimmed.to_string(), age))
+                }
+            }
+            None => None,
+        };
+        runs.push(RunInfo {
+            id: run.id.clone(),
+            label: scrub_text(&run.label)?,
+            lane: scrub_text(&run.lane)?,
+            provider: run.provider,
+            model: scrub_text(&run.model)?,
+            state: scrub_text(&observed_state(run, live))?,
+            live,
+            age_secs,
+            worktree: scrub_text(&short_worktree(&run.worktree, repo))?,
+            files,
+            last_note,
+        });
+    }
+
+    let mut gate_map: BTreeMap<String, GateInfo> = BTreeMap::new();
+    for name in cfg.gates.keys() {
+        let mut info = read_gate(cfg, keep, name, &room_runs);
+        info.name = scrub_text(&info.name)?;
+        info.detail = scrub_text(&info.detail)?;
+        gate_map.insert(name.clone(), info);
+    }
+
+    let mut lanes = Vec::with_capacity(cfg.lanes.len());
+    for (name, lane) in &cfg.lanes {
+        let model = match &lane.model {
+            Model::Literal(s) => s.clone(),
+            Model::Resolve { .. } => lane_last_model.get(name).cloned().unwrap_or_else(|| {
+                lane.effort
+                    .as_deref()
+                    .map_or_else(|| "auto".to_string(), |e| format!("auto({e})"))
+            }),
+        };
+        let mut gates = Vec::with_capacity(lane.gates.len());
+        let mut blocked_gates = Vec::new();
+        for g in &lane.gates {
+            let cleaned_g = scrub_text(g)?;
+            if gate_map.get(g).is_some_and(|info| info.blocked) {
+                blocked_gates.push(cleaned_g.clone());
+            }
+            gates.push(cleaned_g);
+        }
+        lanes.push(LaneInfo {
+            name: scrub_text(name)?,
+            provider: schema_provider(&lane.provider),
+            model: scrub_text(&model)?,
+            live: lane_live.get(name).copied().unwrap_or(0),
+            max_live: lane.max_live,
+            gates,
+            blocked_gates,
+        });
+    }
+
+    Some(FleetSnapshotData {
         lead,
         live_total,
         max_live_runs: cfg.safety.max_live_runs,
         lanes,
         gates: gate_map.into_values().collect(),
-        runs: live_runs,
-    }
+        runs,
+    })
 }
 
-fn format_run_line(run: &RunInfo) -> String {
+fn format_run_line(run: &RunInfo) -> Option<String> {
     let tag = if run.live { "LIVE" } else { "recent" };
     let short_id = item::short_sid(&run.id);
-    let label = if run.label.is_empty() {
+    let label_src = if run.label.is_empty() {
         short_id.as_str()
     } else {
         run.label.as_str()
     };
+    let label = scrub_text(label_src)?;
+    let lane = scrub_text(&run.lane)?;
+    let model = scrub_text(&run.model)?;
+    let state = scrub_text(&run.state)?;
+    let worktree = scrub_text(&run.worktree)?;
     let files = if run.files.is_empty() {
         "none".to_string()
     } else {
-        let shown: Vec<&str> = run
-            .files
-            .iter()
-            .take(MAX_FILES_PER_RUN)
-            .map(String::as_str)
-            .collect();
+        let mut shown = Vec::with_capacity(run.files.len().min(MAX_FILES_PER_RUN));
+        for f in run.files.iter().take(MAX_FILES_PER_RUN) {
+            shown.push(scrub_text(f)?);
+        }
         if run.files.len() > MAX_FILES_PER_RUN {
             format!(
                 "{} (+{} more)",
@@ -523,23 +784,31 @@ fn format_run_line(run: &RunInfo) -> String {
         }
     };
     let note = match &run.last_note {
-        Some((text, Some(age))) => format!(
-            " last_note=\"{}\" ({} ago)",
-            collapse_one_line(text, MAX_NOTE_CHARS),
-            format_age(*age)
-        ),
-        Some((text, None)) => format!(" last_note=\"{}\"", collapse_one_line(text, MAX_NOTE_CHARS)),
+        Some((text, Some(age))) => {
+            let scrubbed = scrub_text(text)?;
+            let flat = collapse_one_line(&scrubbed, MAX_NOTE_CHARS);
+            if flat.is_empty() {
+                String::new()
+            } else {
+                format!(" last_note=\"{flat}\" ({} ago)", format_age(*age))
+            }
+        }
+        Some((text, None)) => {
+            let scrubbed = scrub_text(text)?;
+            let flat = collapse_one_line(&scrubbed, MAX_NOTE_CHARS);
+            if flat.is_empty() {
+                String::new()
+            } else {
+                format!(" last_note=\"{flat}\"")
+            }
+        }
         None => String::new(),
     };
-    format!(
-        "- {tag} {} label={label} id={short_id} ({}/{}) state={} age={} wt={} files=[{files}]{note}",
-        run.lane,
+    Some(format!(
+        "- {tag} {lane} label={label} id={short_id} ({}/{model}) state={state} age={} wt={worktree} files=[{files}]{note}",
         run.provider.as_str(),
-        run.model,
-        run.state,
         format_age(run.age_secs),
-        run.worktree,
-    )
+    ))
 }
 
 fn cap_chars(text: &str, max_chars: usize) -> String {
@@ -553,13 +822,15 @@ fn cap_chars(text: &str, max_chars: usize) -> String {
     format!("{}…", kept.trim_end())
 }
 
-/// Render a compact plain-text fleet snapshot, scrub it through the shared
-/// bridge sanitizer, and enforce `max_chars`. Returns `None` if sanitization
-/// fails closed (e.g., `CSR_NO_SECRET_SCRUB=1`).
+/// Render a compact plain-text fleet snapshot, scrubbing every field BEFORE any
+/// per-field cap or truncation and running a final pass through the shared
+/// fail-closed bridge sanitizer before enforcing `max_chars`. Returns `None` if
+/// sanitization fails closed (e.g., `CSR_NO_SECRET_SCRUB=1`).
 pub fn render_snapshot(data: &FleetSnapshotData, max_chars: usize) -> Option<String> {
     let mut lines: Vec<String> = Vec::new();
     if let Some(lead) = &data.lead {
-        lines.push(format!("Lead: {} {}", lead.provider.as_str(), lead.session));
+        let session = scrub_text(&lead.session)?;
+        lines.push(format!("Lead: {} {session}", lead.provider.as_str()));
     }
 
     let global_cap = if data.max_live_runs > 0 && data.live_total >= data.max_live_runs {
@@ -589,9 +860,9 @@ pub fn render_snapshot(data: &FleetSnapshotData, max_chars: usize) -> Option<Str
             };
             lines.push(format!(
                 "- {} ({}, model={}): {}/{} live{full}{gate_tag}",
-                lane.name,
+                scrub_text(&lane.name)?,
                 lane.provider.as_str(),
-                lane.model,
+                scrub_text(&lane.model)?,
                 lane.live,
                 lane.max_live,
             ));
@@ -602,10 +873,11 @@ pub fn render_snapshot(data: &FleetSnapshotData, max_chars: usize) -> Option<Str
         lines.push("Gates:".to_string());
         for gate in &data.gates {
             let status = if gate.blocked { "BLOCKED" } else { "OK" };
+            let detail = scrub_text(&gate.detail)?;
             lines.push(format!(
                 "- {}: {} [{status}]",
-                gate.name,
-                collapse_one_line(&gate.detail, 120)
+                scrub_text(&gate.name)?,
+                collapse_one_line(&detail, 120)
             ));
         }
     }
@@ -618,7 +890,7 @@ pub fn render_snapshot(data: &FleetSnapshotData, max_chars: usize) -> Option<Str
         let mut current_len: usize = lines.iter().map(|l| l.chars().count() + 1).sum();
         let mut included = 0usize;
         for run in &data.runs {
-            let line = format_run_line(run);
+            let line = format_run_line(run)?;
             let add = line.chars().count() + 1;
             if !run.live && current_len + add > max_chars {
                 continue;
@@ -633,7 +905,7 @@ pub fn render_snapshot(data: &FleetSnapshotData, max_chars: usize) -> Option<Str
     }
 
     let raw = lines.join("\n");
-    let (cleaned, _) = sanitize::sanitize_body(&raw, false).ok()?;
+    let cleaned = scrub_text(&raw)?;
     let trimmed = cleaned.trim();
     if trimmed.is_empty() {
         return None;
@@ -641,8 +913,38 @@ pub fn render_snapshot(data: &FleetSnapshotData, max_chars: usize) -> Option<Str
     Some(cap_chars(trimmed, max_chars))
 }
 
+fn snapshot_for_session_with_room<FRoom>(
+    keep: &Path,
+    cwd: &Path,
+    session: &str,
+    fallback_provider: Provider,
+    now: f64,
+    resolve_room: FRoom,
+) -> Option<String>
+where
+    FRoom: FnOnce(&Path) -> Option<String>,
+{
+    if !scope::is_enabled(keep) {
+        return None;
+    }
+    let repo = config::repo_root(cwd).ok()?;
+    let cfg = config::load(keep, &repo).ok()?.config;
+    let room = resolve_room(cwd)?;
+    let data = load_data_with(
+        keep,
+        &repo,
+        &cfg,
+        &room,
+        (!session.is_empty()).then_some((fallback_provider, session)),
+        now,
+        run_state::alive,
+        read_gate_readonly,
+    )?;
+    render_snapshot(&data, SNAPSHOT_MAX_CHARS)
+}
+
 /// Build the read-only fleet snapshot for `session` working in `cwd`, or `None`
-/// when the bridge is off, unconfigured, outside a git repo, or scrubbing fails.
+/// when the bridge is off, unconfigured, room resolution fails, or scrubbing fails.
 pub fn snapshot_for_session(
     keep: &Path,
     cwd: &Path,
@@ -650,23 +952,9 @@ pub fn snapshot_for_session(
     fallback_provider: Provider,
     now: f64,
 ) -> Option<String> {
-    if !scope::is_enabled(keep) {
-        return None;
-    }
-    let repo = config::repo_root(cwd).ok()?;
-    let cfg = config::load(keep, &repo).ok()?.config;
-    let room = scope::resolve_room(cwd, Instant::now() + ROOM_BUDGET).map(|(r, _)| r);
-    let data = load_data_with(
-        keep,
-        &repo,
-        &cfg,
-        room.as_deref(),
-        (!session.is_empty()).then_some((fallback_provider, session)),
-        now,
-        run_state::alive,
-        read_gate_live,
-    );
-    render_snapshot(&data, SNAPSHOT_MAX_CHARS)
+    snapshot_for_session_with_room(keep, cwd, session, fallback_provider, now, |c| {
+        scope::resolve_room(c, Instant::now() + ROOM_BUDGET).map(|(r, _)| r)
+    })
 }
 
 #[cfg(test)]

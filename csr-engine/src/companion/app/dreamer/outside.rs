@@ -47,6 +47,11 @@ pub trait Outside: Send + Sync {
     /// What the removed `pane.py --brief` printed for the session, or none when it failed (`run`).
     async fn brief(&self, cwd: &str, session: &str, now: f64) -> Option<String>;
 
+    /// Whether the live bridge is currently opted in (checked before any cache).
+    fn bridge_enabled(&self) -> bool {
+        false
+    }
+
     /// Read-only plain-text snapshot of the live bridge fleet for this repo, or `None` when
     /// the bridge is off, unconfigured, or unavailable.
     async fn fleet_snapshot(&self, _cwd: &str, _session: &str, _now: f64) -> Option<String> {
@@ -165,6 +170,11 @@ impl Outside for Here {
         let (cwd, session) = (cwd.to_string(), session.to_string());
         let work = tokio::task::spawn_blocking(move || brief_of(&cwd, &session, now));
         work.await.ok().flatten()
+    }
+
+    fn bridge_enabled(&self) -> bool {
+        let paths = Paths::from_env();
+        !paths.home.as_os_str().is_empty() && crate::bridge::scope::is_enabled(&paths.keep)
     }
 
     async fn fleet_snapshot(&self, cwd: &str, session: &str, now: f64) -> Option<String> {
@@ -363,6 +373,7 @@ pub mod fake {
         pub log: Mutex<Option<String>>,
         pub brief: Mutex<String>,
         pub briefs: AtomicUsize,
+        pub bridge_on: AtomicBool,
         pub fleet: Mutex<Option<String>>,
         /// The commits `git cat-file` finds; every other one is missing.
         pub commits: Mutex<HashSet<String>>,
@@ -387,6 +398,7 @@ pub mod fake {
                 log: Mutex::new(Some(String::new())),
                 brief: Mutex::new(brief.to_string()),
                 briefs: AtomicUsize::new(0),
+                bridge_on: AtomicBool::new(false),
                 fleet: Mutex::default(),
                 commits: Mutex::default(),
                 no_ysk_brief: AtomicBool::new(false),
@@ -402,7 +414,12 @@ pub mod fake {
         }
 
         pub fn set_fleet(&self, text: Option<&str>) {
+            self.bridge_on.store(text.is_some(), Ordering::SeqCst);
             *self.fleet.lock().unwrap() = text.map(str::to_string);
+        }
+
+        pub fn set_bridge_on(&self, on: bool) {
+            self.bridge_on.store(on, Ordering::SeqCst);
         }
 
         pub fn set_log(&self, text: &str) {
@@ -463,6 +480,10 @@ pub mod fake {
         async fn brief(&self, _cwd: &str, _session: &str, _now: f64) -> Option<String> {
             self.briefs.fetch_add(1, Ordering::SeqCst);
             Some(self.brief.lock().unwrap().clone())
+        }
+
+        fn bridge_enabled(&self) -> bool {
+            self.bridge_on.load(Ordering::SeqCst)
         }
 
         async fn fleet_snapshot(&self, _cwd: &str, _session: &str, _now: f64) -> Option<String> {

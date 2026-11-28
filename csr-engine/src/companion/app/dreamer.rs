@@ -204,6 +204,10 @@ async fn ysk_facts_for(cx: &Ctx) -> String {
 }
 
 async fn ysk_fleet_for(cx: &Ctx) -> Option<String> {
+    if !out(cx).bridge_enabled() {
+        cx.kept(|d: &mut Dreamer| d.fleets.remove(&cx.sid));
+        return None;
+    }
     let now = cx.clock.now();
     let held = cx.kept(|d: &mut Dreamer| d.fleets.get(&cx.sid).cloned());
     if let Some((at, snap)) = held {
