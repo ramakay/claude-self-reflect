@@ -34,6 +34,11 @@ pub fn expand(s: &str, r: &Run) -> String {
         .replace("{lead_session}", &r.lead.session)
 }
 fn check_env(w: &Path, root: &Path) -> Result<()> {
+    ensure!(
+        w.starts_with(root),
+        "agy workspace outside its worktree: {}",
+        w.display()
+    );
     for dir in w.ancestors() {
         ensure!(
             fs::symlink_metadata(dir.join(".env"))
@@ -71,24 +76,54 @@ pub fn create(
     brief: &Path,
     label: Option<&str>,
     lead: Option<&str>,
+    new_tree: Option<(&Path, &str, &str)>,
 ) -> Result<Run> {
     ensure!(scope::is_enabled(keep), "enable the live bridge first");
-    let worktree = w.canonicalize()?;
-    let root = config::repo_root(&worktree)?;
+    let worktree = w.to_path_buf();
+    let source = new_tree.map_or(w, |(root, _, _)| root);
+    let root = config::repo_root(source)?;
     let c = config::load(keep, &root)?.config;
     let l = c.lanes.get(lane).context("unknown lane")?;
-    if l.provider == Provider::Agy && c.safety.agy_workdir_without_env {
-        check_env(&worktree, &root)?
-    }
     let text = fs::read_to_string(brief)?;
-    let (room, lead) = state::identity(&worktree, keep, lead)?;
+    let kit = &c.kits[&l.kit];
+    let rules = fs::read_to_string(&kit.rules)?;
+    let kickoff = fs::read_to_string(&kit.kickoff)?;
+    let (room, lead) = state::identity(source, keep, lead)?;
     let key = Uuid::new_v4().to_string();
     let id = state::run_id(&room, &lead, &key);
-    let directory = root.join(".csr/bridge-runs").join(&id);
+    let run_root = if l.provider == Provider::Agy {
+        w
+    } else {
+        &root
+    };
+    let directory = run_root.join(".csr/bridge-runs").join(&id);
     ensure!(
-        !root.join(".csr").is_symlink() && !root.join(".csr/bridge-runs").is_symlink(),
+        !run_root.join(".csr").is_symlink() && !run_root.join(".csr/bridge-runs").is_symlink(),
         "unsafe run root"
     );
+    if l.provider == Provider::Agy && c.safety.agy_workdir_without_env {
+        let top = if let Some((_, _, rev)) = new_tree {
+            // Inspect what checkout would install without reading any file contents.
+            for name in [".env", ".csr/.env", ".csr/bridge-runs/.env"] {
+                ensure!(
+                    state::git(source, &["ls-tree", rev, "--", name])?.is_empty(),
+                    "agy workdir refused: {}",
+                    w.join(name).display()
+                );
+            }
+            for name in [".csr", ".csr/bridge-runs"] {
+                let entry = state::git(source, &["ls-tree", rev, "--", name])?;
+                ensure!(
+                    entry.is_empty() || entry.starts_with("040000 tree "),
+                    "unsafe run root"
+                );
+            }
+            w.to_path_buf()
+        } else {
+            PathBuf::from(state::git(w, &["rev-parse", "--show-toplevel"])?)
+        };
+        check_env(&directory, &top)?;
+    }
     let r = Run {
         supervisor: None,
         id,
@@ -118,6 +153,29 @@ pub fn create(
         after: vec![],
         attempt: 0,
     };
+    if let Some((root, branch, rev)) = new_tree {
+        command(&c, &r, "")?;
+        grants(&c, &r)?;
+        check_capacity(&c, l, &r, keep)?;
+        gates::passed(&gates::readings(
+            &c,
+            keep,
+            &gate_names(&c, l, &r),
+            &r.label,
+            "before",
+        )?)?;
+        state::git(
+            root,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                branch,
+                w.to_str().context("invalid worktree path")?,
+                rev,
+            ],
+        )?;
+    }
     for folder in ["inbox", "outbox", "log", "evidence"] {
         private::ensure_dir(&r.directory.join(folder), &r.directory)?;
     }
@@ -144,15 +202,14 @@ pub fn create(
     {
         writeln!(file, "\n/.csr/bridge-runs/")?;
     }
-    let kit = &c.kits[&l.kit];
     let b = &c.builders[&l.builder];
     state::write(&r, "brief.md", &text)?;
     let contact=format!("The lead is {} session {}. Work in {}. Read {}. Use csr-engine companion bridge ask and note to contact the lead.",r.lead.provider.as_str(),r.lead.session,r.worktree.display(),r.directory.join("brief.md").display());
-    for (dest, file) in [("RULES.md", &kit.rules), ("KICKOFF.md", &kit.kickoff)] {
+    for (dest, contents) in [("RULES.md", rules), ("KICKOFF.md", kickoff)] {
         state::write(
             &r,
             dest,
-            &format!("{}\n\n{contact}\n", expand(&fs::read_to_string(file)?, &r)),
+            &format!("{}\n\n{contact}\n", expand(&contents, &r)),
         )?;
     }
     let guide=format!(concat!(
@@ -473,15 +530,7 @@ fn denied(e: &Value) -> Option<String> {
     ))
 }
 
-pub fn supervise(keep: &Path, id: &str, message: Option<String>) -> Result<()> {
-    let mut r = state::read(keep, id)?;
-    ensure!(scope::is_enabled(keep), "bridge is disabled");
-    let root = config::repo_root(&r.worktree)?;
-    let c = config::load(keep, &root)?.config;
-    let lane = c.lanes.get(&r.lane).context("lane removed")?;
-    let mut holder = state::holder(&r.worktree)?;
-    let global = state::lock(&state::registry(keep).join("start.lock"))?;
-    fs2::FileExt::lock_exclusive(&global)?;
+fn check_capacity(c: &Config, lane: &Lane, r: &Run, keep: &Path) -> Result<()> {
     let all = state::list(keep)?;
     let live: Vec<_> = all.iter().filter(|s| state::alive(s)).collect();
     ensure!(
@@ -489,14 +538,9 @@ pub fn supervise(keep: &Path, id: &str, message: Option<String>) -> Result<()> {
             && live.iter().filter(|s| s.lane == r.lane).count() < lane.max_live,
         "live run cap reached"
     );
-    ensure!(
-        r.attempt == 0 || r.conversation.is_some(),
-        "resume requires a captured conversation"
-    );
-    if lane.provider == Provider::Agy && c.safety.agy_workdir_without_env {
-        check_env(&r.worktree, &root)?;
-        check_env(&r.directory, &root)?;
-    }
+    Ok(())
+}
+fn gate_names(c: &Config, lane: &Lane, r: &Run) -> Vec<String> {
     let mut names = lane.gates.clone();
     for l in c.lanes.values().filter(|l| {
         matches!(
@@ -512,6 +556,28 @@ pub fn supervise(keep: &Path, id: &str, message: Option<String>) -> Result<()> {
             }
         }
     }
+    names
+}
+pub fn supervise(keep: &Path, id: &str, message: Option<String>) -> Result<()> {
+    let mut r = state::read(keep, id)?;
+    ensure!(scope::is_enabled(keep), "bridge is disabled");
+    let root = config::repo_root(&r.worktree)?;
+    let c = config::load(keep, &root)?.config;
+    let lane = c.lanes.get(&r.lane).context("lane removed")?;
+    let mut holder = state::holder(&r.worktree)?;
+    let global = state::lock(&state::registry(keep).join("start.lock"))?;
+    fs2::FileExt::lock_exclusive(&global)?;
+    check_capacity(&c, lane, &r, keep)?;
+    ensure!(
+        r.attempt == 0 || r.conversation.is_some(),
+        "resume requires a captured conversation"
+    );
+    if lane.provider == Provider::Agy && c.safety.agy_workdir_without_env {
+        let top = PathBuf::from(state::git(&r.worktree, &["rev-parse", "--show-toplevel"])?);
+        check_env(&r.worktree.canonicalize()?, &top)?;
+        check_env(&r.directory.canonicalize()?, &top)?;
+    }
+    let names = gate_names(&c, lane, &r);
     r.before = gates::readings(&c, keep, &names, &r.label, "before")?;
     gates::passed(&r.before)?;
     settings(&c, &r)?;

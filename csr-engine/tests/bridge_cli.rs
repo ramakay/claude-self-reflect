@@ -269,6 +269,80 @@ fn gates_and_workdir_refusals() {
     assert!(String::from_utf8_lossy(&denied.stderr).contains("gate unknown"));
 }
 #[test]
+fn agy_checks_only_its_linked_tree_and_rechecks_the_run_directory() {
+    let f = Fixture::new();
+    fs::write(f.repo.join(".env"), "").unwrap();
+    let w = f.repo.join(".testbed/linked");
+    ok(Command::new("git")
+        .arg("-C")
+        .arg(&f.repo)
+        .args(["worktree", "add", "-qb", "linked"])
+        .arg(&w)
+        .output()
+        .unwrap());
+    let id = f.id("neon", &w);
+    assert!(f.call(&["watch", &id]).contains("done"));
+    let directory = w.join(".csr/bridge-runs").join(&id);
+    assert!(directory.join("state.json").is_file());
+    assert!(!f.run_dir(&id).exists());
+    for dir in [&directory, directory.parent().unwrap(), &w] {
+        let env = dir.join(".env");
+        fs::write(&env, "").unwrap();
+        let denied = f.cli().args(["resume", &id]).output().unwrap();
+        assert!(!denied.status.success());
+        assert!(String::from_utf8_lossy(&denied.stderr).contains(env.to_str().unwrap()));
+        fs::remove_file(env).unwrap();
+    }
+}
+
+#[test]
+fn agy_checks_new_revision_before_creating_a_branch_or_directory() {
+    let f = Fixture::new();
+    fs::write(f.repo.join(".env"), "").unwrap();
+    let git = |args: &[&str]| {
+        Command::new("git")
+            .arg("-C")
+            .arg(&f.repo)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    ok(git(&["add", "-f", ".env"]));
+    ok(git(&[
+        "-c",
+        "user.name=Fixture",
+        "-c",
+        "user.email=fixture@invalid",
+        "commit",
+        "-qm",
+        "fixture",
+    ]));
+    let tip = ok(git(&["rev-parse", "HEAD"]));
+    let output = f
+        .cli()
+        .args([
+            "run",
+            "neon",
+            "--new-worktree",
+            "linked",
+            "--from",
+            tip.trim(),
+            "--lead",
+            "agy:test-lead",
+            "--brief",
+        ])
+        .arg(f.root.join("brief"))
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("agy workdir refused"));
+    assert!(!f.repo.join(".testbed/linked").exists());
+    assert!(!git(&["show-ref", "--verify", "refs/heads/linked"])
+        .status
+        .success());
+}
+
+#[test]
 fn providers_resume_and_route_to_agy_lead() {
     let f = Fixture::new();
     for (lane, provider, flag, id) in [

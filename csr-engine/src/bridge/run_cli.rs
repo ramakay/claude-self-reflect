@@ -164,8 +164,8 @@ pub fn run(keep: &Path, cmd: &Commands) -> Result<()> {
     }
     match cmd {
         Commands::Run(s) => {
-            let w = if let Some(w) = &s.worktree {
-                w.clone()
+            let (w, new_tree) = if let Some(w) = &s.worktree {
+                (w.canonicalize()?, None)
             } else {
                 let root = main_tree()?;
                 let branch = s.new_worktree.as_deref().context("missing branch")?;
@@ -176,18 +176,7 @@ pub fn run(keep: &Path, cmd: &Commands) -> Result<()> {
                     "--from requires a commit SHA"
                 );
                 let w = root.join(".testbed").join(branch);
-                state::git(
-                    &root,
-                    &[
-                        "worktree",
-                        "add",
-                        "-b",
-                        branch,
-                        w.to_str().context("invalid worktree path")?,
-                        rev,
-                    ],
-                )?;
-                w
+                (w, Some((root, branch, rev)))
             };
             let r = launch::create(
                 keep,
@@ -196,6 +185,9 @@ pub fn run(keep: &Path, cmd: &Commands) -> Result<()> {
                 &s.brief,
                 s.label.as_deref(),
                 s.lead.as_deref(),
+                new_tree
+                    .as_ref()
+                    .map(|(root, branch, rev)| (root.as_path(), *branch, *rev)),
             )?;
             launch::detached(keep, &r, None)
         }
