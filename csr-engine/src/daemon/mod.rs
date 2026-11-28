@@ -1258,13 +1258,17 @@ impl Daemon {
                 }
             })
         };
+        let adapter_engine = Arc::new(crate::engine::Engine::from_parts_with_index_dir(
+            self.storage.clone(),
+            self.embeddings.clone(),
+            self.search.clone(),
+            self.projects_dir.clone(),
+            self.index_dir.clone(),
+        ));
+        let agent_capture =
+            crate::import::agent_transcripts::watch(adapter_engine.clone(), shutdown.clone());
         let codex_rollout_handle = {
-            let engine = Arc::new(crate::engine::Engine::from_parts(
-                self.storage.clone(),
-                self.embeddings.clone(),
-                self.search.clone(),
-                self.projects_dir.clone(),
-            ));
+            let engine = adapter_engine;
             let shutdown = shutdown.clone();
             let heavy_work = heavy_work.clone();
             tokio::spawn(async move {
@@ -1278,15 +1282,7 @@ impl Daemon {
                         dirs::home_dir().map(|home| home.join(".codex/sessions"))
                     };
                     if let Some(root) = codex_root.filter(|root| root.exists()) {
-                        // WP-D low: recheck shutdown at the acquire/handoff
-                        // boundary. A compaction can hold `heavy_work` for
-                        // ~11 min and release it exactly as SIGINT abandons
-                        // that rebuild (`compact_if_marked`'s `select!`) —
-                        // without this recheck, this loop would then pick
-                        // up the freed permit and run a full
-                        // `import_changed_rollouts` pass (which takes no
-                        // shutdown flag of its own) that the daemon's
-                        // shutdown sequence awaits with no timeout.
+                        // Recheck shutdown after waiting behind compaction.
                         let Some(permit) = acquire_heavy_work_unless_shutdown(
                             heavy_work.clone(),
                             shutdown.as_ref(),
@@ -1668,6 +1664,7 @@ impl Daemon {
             Join::new("assertions", false, assertions_handle),
             Join::new("plans", true, plans_handle),
             Join::new("codex_rollout", true, codex_rollout_handle),
+            Join::new("agent_capture", true, agent_capture),
             Join::new("catchup", true, catchup_handle),
             Join::new("codex_harness_strip", true, codex_harness_strip_handle),
             Join::new("codex_restamp", false, codex_restamp_handle),

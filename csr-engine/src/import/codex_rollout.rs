@@ -175,6 +175,14 @@ pub(crate) fn parse_rollout(path: &Path) -> Result<Option<ParsedRollout>> {
     }))
 }
 
+pub(super) fn mirror_messages(
+    path: &Path,
+    emit: impl FnMut(serde_json::Value) -> Result<()>,
+) -> Result<Option<(String, String)>> {
+    Ok(visit_rollout_messages(path, emit)?
+        .map(|(meta, _)| (meta.conversation_id, meta.project_name)))
+}
+
 fn visit_rollout_messages<F>(
     path: &Path,
     visit: F,
@@ -722,6 +730,37 @@ fn extract_unknown_text(value: &serde_json::Value) -> Option<String> {
         .get("payload")
         .and_then(extract_unknown_text)
         .or_else(|| value.get("item").and_then(extract_unknown_text))
+}
+
+pub(super) fn agent_chunks(
+    id: &str,
+    project: &str,
+    timestamp: &str,
+    rows: &[serde_json::Value],
+) -> Result<Vec<(ConversationChunk, ChunkEvidence)>> {
+    let meta = RolloutMetadata {
+        conversation_id: id.into(),
+        project_name: project.into(),
+        timestamp: timestamp.into(),
+        summary: None,
+        is_subagent: false,
+    };
+    let (mut seq, mut names, mut floor, mut chunks) = (0, Default::default(), None, Vec::new());
+    for (event, row) in rows.iter().enumerate() {
+        visit_rollout_message_chunks(
+            &meta,
+            row,
+            &mut seq,
+            event,
+            &mut names,
+            &mut floor,
+            |chunk, evidence| {
+                chunks.push((chunk, evidence));
+                Ok(())
+            },
+        )?;
+    }
+    Ok(chunks)
 }
 
 fn visit_rollout_message_chunks<F>(

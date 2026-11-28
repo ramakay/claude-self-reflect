@@ -1170,7 +1170,9 @@ pub(crate) fn resolve_session_path(
             .unwrap_or_else(|| "unknown".to_string());
         return ConversationLookup::Found(direct.to_path_buf(), project_name);
     }
-    // The JSONL wins whenever it exists; the mirror answers only once it is gone.
+    if let Some(found) = crate::import::agent_transcripts::lookup(data_dir, session, project) {
+        return found;
+    }
     match crate::mcp::tools::find_conversation_file(projects_dir, session, project) {
         ConversationLookup::NotFound => match data_dir {
             Some(data_dir) => {

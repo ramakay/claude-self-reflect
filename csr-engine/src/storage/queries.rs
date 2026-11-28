@@ -107,7 +107,7 @@ pub fn replace_chunk_evidence(conn: &Connection, evidence: &ChunkEvidence) -> Re
 }
 
 /// [`replace_chunk_evidence`] inside a transaction the caller already holds.
-pub(super) fn replace_chunk_evidence_in(conn: &Connection, evidence: &ChunkEvidence) -> Result<()> {
+pub(crate) fn replace_chunk_evidence_in(conn: &Connection, evidence: &ChunkEvidence) -> Result<()> {
     let relink = evidence_needs_relink(conn, evidence)?;
     replace_chunk_evidence_inner(conn, evidence)?;
     if relink {

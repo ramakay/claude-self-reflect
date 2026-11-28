@@ -1,3 +1,4 @@
+pub(crate) mod agent_transcripts;
 pub mod backfill;
 pub mod catchup;
 pub mod codex_rollout;
@@ -14,7 +15,6 @@ pub(crate) mod queued_prompts;
 pub mod registry;
 pub mod scrub;
 pub mod watcher;
-
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{BufRead, BufReader};

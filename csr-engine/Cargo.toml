@@ -76,6 +76,7 @@ axum = { version = "0.8", default-features = false, features = [
 libc = "0.2"
 zstd = "0.14.2"
 usearch = "2"
+tempfile = "3"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
@@ -89,7 +90,6 @@ test-seams = []
 csr-engine = { path = ".", features = ["test-seams"] }
 tokio = { version = "1", features = ["full", "test-util"] }
 criterion = { version = "0.8", features = ["html_reports"] }
-tempfile = "3"
 # Route-level journal tests drive the axum Router through `ServiceExt::oneshot`
 # so no socket is ever bound in the test suite. tower 0.5 is already in the
 # dependency graph via reqwest/tower-http.
