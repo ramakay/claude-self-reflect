@@ -545,6 +545,11 @@ async fn look(
             }
         }
     };
+    outside
+        .raw_reply(json!({"at":int(cx.clock.now()/1000.),"session":session,
+        "reader":if neon.is_some() {"neon"} else {"claude"},
+        "text":reply["text"], "reason":reply["reason"]}))
+        .await;
     let has_usage = !reply["usage"].is_null();
     let used = if has_usage {
         tokens_of(&reply["usage"])

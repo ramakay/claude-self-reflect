@@ -35,6 +35,7 @@ const LEASES: &str = "dreamer-lease";
 // async_trait marks each boxed-future method `#[must_use]`; clippy 1.99 flags that as doubled.
 #[allow(clippy::double_must_use)]
 pub trait Outside: Send + Sync {
+    async fn raw_reply(&self, _record: serde_json::Value) {}
     fn neon(&self) -> Option<crate::companion::neon::Seat> {
         None
     }
@@ -124,6 +125,16 @@ fn root() -> String {
 
 #[async_trait]
 impl Outside for Here {
+    async fn raw_reply(&self, record: serde_json::Value) {
+        let paths = Paths::from_env();
+        if !paths.home.as_os_str().is_empty() {
+            let result =
+                tokio::task::spawn_blocking(move || keep_reply(&paths.keep, &record)).await;
+            if !matches!(result, Ok(Ok(()))) {
+                tracing::warn!("could not keep reader reply");
+            }
+        }
+    }
     fn neon(&self) -> Option<crate::companion::neon::Seat> {
         // This relay is the Claude Code plugin. Codex and agy use their own adapters.
         crate::companion::neon::Seat::selected(Paths::from_env())
@@ -197,6 +208,52 @@ impl Outside for Here {
             tokio::task::spawn_blocking(move || retire::retire(&paths, &session, &answers, now));
         work.await.unwrap_or_default()
     }
+}
+
+/// Private diagnostic output. This file is outside all transcript discovery roots.
+fn keep_reply(keep: &Path, record: &serde_json::Value) -> std::io::Result<()> {
+    use crate::companion::private;
+    use fs2::FileExt;
+    let lock = private::open_private(&keep.join("reader-replies.lock"), true, keep)?;
+    lock.lock_exclusive()?;
+    let path = keep.join("reader-replies.jsonl");
+    let previous = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e),
+    };
+    let mut last: Vec<_> = previous.lines().rev().take(49).collect();
+    last.reverse();
+    let row = record.to_string();
+    last.push(&row);
+    private::write_atomic(&path, &(last.join("\n") + "\n"), keep)
+}
+
+#[cfg(test)]
+#[test]
+fn reader_reply_rotation_is_private_and_preserves_raw_text() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    for i in 0..52 {
+        keep_reply(
+            dir.path(),
+            &serde_json::json!({"i":i,"text":"dream: none\nthreads_done: []"}),
+        )
+        .unwrap();
+    }
+    let file = dir.path().join("reader-replies.jsonl");
+    assert_eq!(
+        std::fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let rows: Vec<serde_json::Value> = std::fs::read_to_string(file)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(rows.len(), 50);
+    assert_eq!(rows[0]["i"], 2);
+    assert_eq!(rows[49]["text"], "dream: none\nthreads_done: []");
 }
 
 /// The removed `pane.py --brief --sid SID` run for `cwd`: its text and a newline, or nothing when

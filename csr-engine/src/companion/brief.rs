@@ -90,7 +90,12 @@ pub fn past_lines(path: &Path, session: &str) -> (BTreeMap<String, usize>, Vec<P
     });
     (counts, out)
 }
-pub fn voice_and_lines(db: &Db, paths: &Paths, sid: &str) -> (BTreeMap<String, usize>, Vec<Past>) {
+pub fn voice_and_lines(
+    db: &Db,
+    paths: &Paths,
+    sid: &str,
+    at: f64,
+) -> (BTreeMap<String, usize>, Vec<Past>) {
     let (counts, lines) = past_lines(&paths.home.join(".claude/history.jsonl"), sid);
     let now = db.embeddings(sid, None);
     if now.is_empty() {
@@ -117,6 +122,14 @@ pub fn voice_and_lines(db: &Db, paths: &Paths, sid: &str) -> (BTreeMap<String, u
             }
         }
     }
+    (counts, select_lines(near, at))
+}
+
+fn recent(line: &Past, at: f64) -> bool {
+    line.at > 0. && (0. ..=30. * 86400.).contains(&(at - line.at))
+}
+
+fn select_lines(mut near: Vec<Past>, at: f64) -> Vec<Past> {
     near.sort_by(|a, b| {
         b.score
             .total_cmp(&a.score)
@@ -125,8 +138,8 @@ pub fn voice_and_lines(db: &Db, paths: &Paths, sid: &str) -> (BTreeMap<String, u
             .then(b.project.cmp(&a.project))
             .then(b.text.cmp(&a.text))
     });
-    near.truncate(4);
-    (counts, near)
+    let (fresh, older): (Vec<_>, _) = near.into_iter().partition(|line| recent(line, at));
+    fresh.into_iter().take(3).chain(older).take(4).collect()
 }
 pub fn past_rows(near: &[Past], now: f64) -> Vec<String> {
     if near.is_empty() {
@@ -152,7 +165,7 @@ pub fn past_rows(near: &[Past], now: f64) -> Vec<String> {
             line.project,
             recall::quoted(&line.text, 220),
             line.session.chars().take(8).collect::<String>(),
-            if days > 30 {
+            if !recent(line, now) {
                 format!(" ({days} days old: context only)")
             } else {
                 String::new()
@@ -505,7 +518,7 @@ pub fn brief(db: &Db, paths: &Paths, root: &Path, sid: &str, now: f64) -> String
             ));
         }
     }
-    out.extend(past_rows(&voice_and_lines(db, paths, sid).1, now));
+    out.extend(past_rows(&voice_and_lines(db, paths, sid, now).1, now));
     let mut log = dreams::DreamLog::default();
     log.poll(paths);
     let dreams = log.dreams(&root.to_string_lossy());
@@ -515,4 +528,36 @@ pub fn brief(db: &Db, paths: &Paths, root: &Path, sid: &str, now: f64) -> String
         out.extend([String::new(), envelope]);
     }
     out.join("\n").trim().into()
+}
+
+#[cfg(test)]
+mod ranking_tests {
+    use super::*;
+
+    #[test]
+    fn recent_receipts_precede_higher_scoring_context() {
+        let now = 100. * 86400.;
+        let lines = [40, 41, 42, 43, 44, 2, 3]
+            .into_iter()
+            .enumerate()
+            .map(|(i, age)| Past {
+                at: now - f64::from(age) * 86400.,
+                session: i.to_string(),
+                project: "repo".into(),
+                text: format!("receipt {i}"),
+                score: 0.99 - 0.08 * i as f64,
+            })
+            .collect();
+        let chosen = select_lines(lines, now);
+        assert_eq!(
+            chosen
+                .iter()
+                .map(|l| l.session.as_str())
+                .collect::<Vec<_>>(),
+            ["5", "6", "0", "1"]
+        );
+        let rows = past_rows(&chosen, now);
+        assert!(!rows[2].contains("context only"));
+        assert!(rows[4].contains("40 days old: context only"));
+    }
 }

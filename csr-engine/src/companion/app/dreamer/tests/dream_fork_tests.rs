@@ -655,6 +655,23 @@ fn the_lease_args_name_the_pane_folder_the_session_and_the_rank_of_this_copy() {
 }
 
 #[test]
+fn neon_sectioned_reply_with_and_without_a_dream() {
+    let sections = r#"confusing_claude: []
+should_be: []
+threads_done: []
+same_page: {"asks":3,"missed":0,"unclear":0,"line":"The reader is investigating.","intents":[],"misses":[],"next":"Trace the missing dreams."}"#;
+    let none = format!("dream: none\n{sections}");
+    assert!(parse_dream(&none).is_none());
+    assert_eq!(
+        super::text::parse_sections(&none)["should_be"],
+        serde_json::json!([])
+    );
+    let reply = format!("dream: What if we revisited the queue?\nexplain:\n**A receipt**\nThe queue came up yesterday.\n{sections}");
+    let dream = parse_dream(&reply).unwrap();
+    assert_eq!(dream.text, "The queue came up yesterday.");
+}
+
+#[test]
 fn optional_observations_are_independent_bounded_and_never_pad() {
     use super::text::parse_sections;
     let legacy = "dream: What if the upload queue could serve imports?\nexplain:\n**Reuse the queue**\nTry it.";
