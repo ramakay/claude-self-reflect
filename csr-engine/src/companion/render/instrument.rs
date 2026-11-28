@@ -207,6 +207,7 @@ pub struct Composition {
     pub open_lost: Vec<Value>,
     pub story: String,
     pub story_age: String,
+    pub story_neon: bool,
     pub shifts: Vec<Value>,
     pub figure: Value,
     pub tally: Value,
@@ -408,18 +409,7 @@ impl Composition {
                 .iter()
                 .map(|v| river_row(num(v), RiverKind::Compact, "♻ ", "Compacted".into())),
         );
-        let raw_story = string(&data["story"]["now"]).trim();
-        let stripped_story = ["Work stands at:", "Where the work stands:", "Story:"]
-            .iter()
-            .find_map(|prefix| raw_story.strip_prefix(prefix));
-        let story = if let Some(stripped) = stripped_story {
-            let mut chars = stripped.trim().chars();
-            chars.next().map_or_else(String::new, |first| {
-                first.to_uppercase().chain(chars).collect()
-            })
-        } else {
-            raw_story.to_owned()
-        };
+        let story = crate::companion::recall::display_story(string(&data["story"]["now"]));
         let age = data["story"]["at"]
             .as_f64()
             .map(|at| format!("refreshed {} ago", age_span(now - at)))
@@ -654,6 +644,7 @@ impl Composition {
             open_lost: crate::companion::start::open_threads(&s["lost"]),
             story,
             story_age: age,
+            story_neon: data["story"]["by"] == "Neon",
             shifts,
             figure: with_layout(
                 with_forecast(
@@ -3154,30 +3145,6 @@ fn single_as(
     c.text(f, &shown, x, y, st, col, A::L);
 }
 
-/// Match token → kept punctuation (trailing spaces dropped so spaced emdash keeps " —").
-const STORY_BOUNDARIES: &[(&str, &str)] = &[
-    (". ", "."),
-    ("; ", ";"),
-    (": ", ":"),
-    (", ", ","),
-    (" — ", " —"),
-    (" – ", " –"),
-];
-
-/// Candidates that end on a clause boundary with an ellipsis appended. Shared by pixel and text.
-fn story_clause_candidates(s: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    for (i, _) in s.char_indices() {
-        let rest = &s[i..];
-        for &(needle, keep) in STORY_BOUNDARIES {
-            if rest.starts_with(needle) {
-                out.push(format!("{}{keep}…", &s[..i]));
-            }
-        }
-    }
-    out
-}
-
 /// Fit `s` into at most `n` wrapped lines. Full text when it fits; else the longest clause-boundary
 /// candidate that fits; else a standalone ellipsis. Never keeps an arbitrary first line.
 fn fit_story_lines(
@@ -3195,7 +3162,7 @@ fn fit_story_lines(
         return lines;
     }
     let mut best: Option<String> = None;
-    for candidate in story_clause_candidates(s) {
+    for candidate in crate::companion::story::story_clause_candidates(s) {
         let wrapped = wrap(&candidate);
         if wrapped.len() <= n && wrapped.iter().all(|l| line_fits(l)) {
             best = Some(candidate);
@@ -3220,8 +3187,9 @@ pub fn text_story_rows(c: &Composition, cols: usize) -> Vec<String> {
     if c.story.is_empty() {
         return vec![];
     }
-    let mut out = fact_rows(&format!("Story · {}", c.story_age), cols);
-    out.extend(story_text_lines(first_sentence(&c.story), cols, 4));
+    let source = if c.story_neon { " · Neon" } else { "" };
+    let mut out = fact_rows(&format!("Story · {}{source}", c.story_age), cols);
+    out.extend(story_text_lines(c.story_preview(), cols, c.preview_rows()));
     out
 }
 /// The story's rows in the text pane when they end in "…", with the whole story: what a click on
@@ -3230,7 +3198,7 @@ pub fn text_story_cut(c: &Composition, cols: usize) -> Option<(Vec<String>, Stri
     if c.story.is_empty() {
         return None;
     }
-    let lines = story_text_lines(first_sentence(&c.story), cols, 4);
+    let lines = story_text_lines(c.story_preview(), cols, c.preview_rows());
     lines
         .last()
         .is_some_and(|l| l.ends_with('…'))
@@ -3447,7 +3415,7 @@ pub fn draw(
     let story_lines_fit = if c.story.is_empty() {
         Vec::new()
     } else {
-        wrap_clauses(f, first_sentence(&c.story), story_st, IW, 4)
+        wrap_clauses(f, c.story_preview(), story_st, IW, c.preview_rows())
     };
     let story_line_rows = story_lines_fit.len();
     let has_story = !page && (!c.story.is_empty() || !c.shifts.is_empty() || !c.learnt.is_empty());
@@ -4708,13 +4676,26 @@ pub fn draw(
         );
         let mut cursor = y + P + theme::TITLE_LINE + S2;
         if story_age {
+            let x = if c.story_neon {
+                super::vendor_marks::before(
+                    &mut canvas,
+                    super::vendor_marks::Vendor::Antigravity,
+                    IX + 22.,
+                    cursor + f.cap(caption) / 2.,
+                    18.,
+                    t,
+                );
+                IX + 22.
+            } else {
+                IX
+            };
             single(
                 &mut canvas,
                 f,
                 &c.story_age,
-                IX,
+                x,
                 cursor + f.cap(caption),
-                IW,
+                IW - (x - IX),
                 theme::CAPTION_SIZE,
                 t.quiet,
                 t,

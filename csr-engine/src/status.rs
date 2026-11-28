@@ -92,6 +92,7 @@ pub struct StatusReport {
     pub provenance_coverage: ProvenanceCoverageStatus,
     pub enrichment: EnrichmentBreakdown,
     pub narratives: NarrativeStatus,
+    pub story: serde_json::Value,
     pub ratification: RatificationStatus,
     pub newest_chunk: Option<String>,
     pub db_size_bytes: u64,
@@ -1252,8 +1253,11 @@ fn scope_for(compact: bool, swiftbar: bool) -> Scope {
     }
 }
 
+#[path = "status/narratives.rs"]
+mod narrative_status;
 #[path = "status/process_registry.rs"]
 mod process_registry;
+use narrative_status::gather_narratives;
 #[cfg(test)]
 use process_registry::format_stale_processes;
 pub use process_registry::handle_stale;
@@ -1355,6 +1359,7 @@ fn gather_status_with(
                 ..Default::default()
             },
             ratification: RatificationStatus::default(),
+            story: serde_json::Value::Null,
             newest_chunk: None,
             db_size_bytes: 0,
             legacy_index: legacy_index_status(db_path),
@@ -1526,6 +1531,11 @@ fn gather_status_with(
         provenance_coverage,
         enrichment,
         narratives,
+        story: if compact {
+            serde_json::Value::Null
+        } else {
+            narrative_status::story(db_path)
+        },
         ratification,
         newest_chunk,
         db_size_bytes,
@@ -2331,24 +2341,6 @@ fn gather_aux(storage: &Storage, projects_dir: &Path, settings: Option<&Path>) -
     }
 }
 
-/// Aggregate narrative_usage via the existing Storage helper. Tolerates the
-/// table not existing (pre-migration DBs): status opens SQLite directly via
-/// Storage::open and must never fail on schema gaps.
-fn gather_narratives(storage: &Storage) -> NarrativeStatus {
-    let disabled = crate::narrative::narratives_disabled();
-    let summary = storage.narrative_usage_summary().unwrap_or_default();
-    NarrativeStatus {
-        calls_today: summary.calls_today,
-        tokens_today: summary.tokens_today,
-        calls_total: summary.calls_total,
-        tokens_total: summary.tokens_total,
-        cache_tokens_today: summary.cache_tokens_today,
-        cache_tokens_total: summary.cache_tokens_total,
-        last_model: summary.last_model,
-        disabled,
-    }
-}
-
 fn gather_ratification(storage: &Storage, total_conversations: usize) -> RatificationStatus {
     let (count, avg_score) = storage.ratification_summary().unwrap_or((0, 0.0));
     let coverage_pct = if total_conversations > 0 {
@@ -2840,6 +2832,7 @@ mod tests {
             provenance_coverage: ProvenanceCoverageStatus::default(),
             enrichment: EnrichmentBreakdown::default(),
             narratives: NarrativeStatus::default(),
+            story: serde_json::Value::Null,
             ratification: RatificationStatus::default(),
             newest_chunk: None,
             db_size_bytes: 100_000_000,

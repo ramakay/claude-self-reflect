@@ -136,6 +136,25 @@ impl Store {
         })
     }
 
+    /// Two relays for one session can reach the same automatic refresh decision.
+    /// Only the relay that reserves its observed list of starts gets to run it.
+    pub(super) fn reserve_story_start(
+        &self,
+        sid: &str,
+        previous: &Value,
+        next: &Value,
+    ) -> Result<bool> {
+        self.with(|conn| {
+            conn.execute(
+                "INSERT INTO kv (sid,key,value,at) VALUES (?1,'storyStarts',?2,?3)
+                 ON CONFLICT(sid,key) DO UPDATE SET value=excluded.value, at=excluded.at
+                 WHERE kv.value=?4",
+                params![sid, next.to_string(), now_ms(), previous.to_string()],
+            )
+            .map(|changed| changed == 1)
+        })
+    }
+
     /// The keys of a session that start with `prefix`, in order.
     pub fn keys(&self, sid: &str, prefix: &str) -> Result<Vec<String>> {
         self.with(|conn| {

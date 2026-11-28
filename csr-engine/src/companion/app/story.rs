@@ -178,7 +178,7 @@ async fn decide_and_start(cx: &Ctx, seams: &Seams) -> (Option<Refresh>, bool) {
         .into_iter()
         .flatten()
         .filter_map(Value::as_f64)
-        .filter(|at| at.is_finite() && now - at < story::CHAPTER_MS)
+        .filter(|at| at.is_finite() && now - at < story::DAY_MS)
         .collect();
     let why = story::decide(&told.facts, &starts, now, pace_of(cx).claude);
     let Some(transcript) = told.transcript.filter(|_| why == Why::Go) else {
@@ -186,12 +186,10 @@ async fn decide_and_start(cx: &Ctx, seams: &Seams) -> (Option<Refresh>, bool) {
     };
     let mut starts = starts;
     starts.push(now);
-    if cx
-        .store
-        .set(&cx.sid, "storyStarts", &json!(starts))
-        .is_err()
-    {
-        return (None, false);
+    match cx.store.reserve_story_start(&cx.sid, &kept, &json!(starts)) {
+        Ok(true) => {}
+        Ok(false) => return (Some(Refresh::Busy), false),
+        Err(_) => return (None, false),
     }
     let (cx, run) = (cx.clone(), seams.run.clone());
     tokio::spawn(async move {
@@ -445,7 +443,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_starts_of_a_chapter_ago_are_dropped_and_the_recent_ones_hold_the_next_back() {
+    async fn starts_last_a_day_and_a_recent_start_holds_the_next_back() {
         let fx = fx(Some("1"), None);
         let now = 10. * story::CHAPTER_MS;
         fx.clock.set(now);
@@ -465,14 +463,18 @@ mod tests {
         );
         put_starts(
             &fx,
-            json!([now - story::CHAPTER_MS - 5., now - 2. * 60_000.]),
+            json!([
+                now - story::DAY_MS - 5.,
+                now - story::CHAPTER_MS - 5.,
+                now - 2. * 60_000.
+            ]),
         );
         let got = refresh_story(&fx.cx, &seams(&engine)).await;
         assert_eq!(got, Some(Refresh::Why(Why::Go)));
         assert_eq!(
             starts(&fx),
-            json!([now - 2. * 60_000., now]),
-            "the old one is let go"
+            json!([now - story::CHAPTER_MS - 5., now - 2. * 60_000., now]),
+            "only starts older than one day are dropped"
         );
     }
 

@@ -562,11 +562,9 @@ impl Pane {
         let (limits, limits_at) = super::sources::account_limits_with_age(&self.paths, now);
         let forecast =
             super::forecast::pane_outlook(&self.paths.keep, &kept, &limits, now, self.persist);
-        let story = self
-            .db
-            .as_ref()
-            .map(|db| pages::session_story(db, &self.paths, &self.sid))
-            .unwrap_or(Value::Null);
+        let reader = super::neon::pane_reader(&self.paths, &self.sid, records);
+        let story =
+            super::story::pane_story(self.db.as_ref(), &self.paths, &self.sid, records, &reader);
         // settings.json, read once per frame: whether dreams are on, and the window Claude Code's
         // own auto-compact works to (as the compactor reads it), which the Context bar spans.
         let settings = super::paths::read_json(&self.paths.home.join(".claude/settings.json"));
@@ -593,7 +591,7 @@ impl Pane {
             "dreams": self.dreams.dreams(&root),
             "chapter": dreams::last_chapter(records, &root, &self.sid),
             "look": dreams::last_look(records, &root),
-            "reader": super::neon::pane_reader(&self.paths, &self.sid, records),
+            "reader": reader,
             "dream_records": records,
             "look_stamps": self.dreams.look_stamps(),
             "dreams_on": dreams::dreams_on_in(&settings),

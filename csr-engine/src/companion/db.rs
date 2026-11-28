@@ -24,7 +24,10 @@ pub struct Db {
 }
 impl Db {
     pub fn open(paths: &Paths) -> anyhow::Result<Self> {
-        let storage = Storage::open_read_only(&paths.db)?;
+        Self::open_path(&paths.db)
+    }
+    pub(crate) fn open_path(path: &Path) -> anyhow::Result<Self> {
+        let storage = Storage::open_read_only(path)?;
         storage.with_connection(|con| {
             con.set_prepared_statement_cache_capacity(128);
             let _: i64 = con.pragma_query_value(None, "schema_version", |row| row.get(0))?;

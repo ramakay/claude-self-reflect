@@ -73,6 +73,20 @@ pub fn story_prose(text: &str) -> Option<String> {
     let raw = ["{\"", "\":", "[{"].iter().any(|mark| prose.contains(mark));
     (!prose.is_empty() && !raw).then_some(prose)
 }
+pub(super) fn display_story(raw: &str) -> String {
+    let raw = raw.trim();
+    let Some(stripped) = ["Work stands at:", "Where the work stands:", "Story:"]
+        .iter()
+        .find_map(|prefix| raw.strip_prefix(prefix))
+    else {
+        return raw.to_owned();
+    };
+    let mut chars = stripped.trim().chars();
+    chars.next().map_or_else(String::new, |first| {
+        first.to_uppercase().chain(chars).collect()
+    })
+}
+
 pub fn session_story(db: &Db, paths: &Paths, sid: &str) -> Value {
     // No session id yet (a pane opened before it is known): `%conv_%` below would match the
     // newest story of any conversation, in any project.

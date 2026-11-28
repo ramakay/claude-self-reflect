@@ -390,7 +390,7 @@ fn story(c: &Composition) -> Option<Card> {
     }
     let mut lines = vec![];
     if !c.story.is_empty() {
-        lines.push(line(instrument::first_sentence(&c.story), "body"));
+        lines.push(line(c.story_preview(), "body"));
     }
     if !c.learnt.is_empty() {
         lines.push(line(c.learnt.join(" · "), "mint"));

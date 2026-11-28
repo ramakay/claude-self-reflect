@@ -640,6 +640,29 @@ fn prior_covering_all(messages: &[serde_json::Value]) -> PriorStory {
 }
 
 #[test]
+fn a_tool_heavy_story_tail_keeps_the_five_typed_prompts_and_reply() {
+    let mut messages = (1..=5).map(|i| serde_json::json!({"type":"user","message":{"content":format!("actual prompt {i}")}})).collect::<Vec<_>>();
+    messages.splice(
+        0..0,
+        [
+            serde_json::json!({"type":"user","message":{"content":"excluded previous chapter"}}),
+            serde_json::json!({"type":"system","subtype":"compact_boundary"}),
+        ],
+    );
+    messages.push(serde_json::json!({"type":"assistant","message":{"content":[{"type":"text","text":"Here is the result."},{"type":"tool_use","name":"excluded"}]}}));
+    messages.push(serde_json::json!({"type":"user","message":{"content":"<task-notification>excluded</task-notification>"}}));
+    for _ in 0..150 {
+        messages.push(serde_json::json!({"type":"assistant","message":{"content":[{"type":"tool_use","name":"excluded"}]}}));
+        messages.push(serde_json::json!({"type":"user","message":{"content":[{"type":"tool_result","content":"excluded"}]}}));
+    }
+    let tail = story_tail(&messages, &[], 0..messages.len());
+    assert_eq!(tail.lines().count(), 6);
+    assert!(tail.starts_with("[user]: actual prompt 1\n"));
+    assert!(tail.ends_with("[user]: actual prompt 5\n[assistant]: Here is the result.\n"));
+    assert!(!tail.contains("excluded"));
+}
+
+#[test]
 fn a_haiku_story_reads_the_summary_and_the_messages_it_never_saw() {
     let prompt = summary_story_prompt(
         "1. Primary Request and Intent: build the reel",
