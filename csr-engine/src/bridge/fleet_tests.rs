@@ -205,6 +205,7 @@ fn make_run(
         attempt: 1,
         unguarded: false,
         guard_incident: None,
+        budget: None,
     }
 }
 

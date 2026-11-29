@@ -80,6 +80,36 @@ fn codex_response_channels_distinguish_assistant_from_unclassified_payloads() {
 }
 
 #[test]
+fn budget1_compressed_rollout_imports_the_same_rows_as_plain() {
+    let source =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/codex_rollout_modern.jsonl");
+    let bytes = std::fs::read(source).unwrap();
+    let import = |suffix: &str, input: &[u8]| {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join(format!("rollout-twin.{suffix}")), input).unwrap();
+        let storage = Arc::new(Storage::open_memory().unwrap());
+        let engine = test_engine(storage.clone(), root.path());
+        let stats = import_changed_rollouts(&engine, root.path()).unwrap();
+        assert_eq!(stats.files_imported, 1, "{stats:?}");
+        let ids = storage
+            .get_chunk_ids_for_conversation("codex:modern-fixture")
+            .unwrap();
+        assert!(!ids.is_empty());
+        let mut rows = storage
+            .get_chunks_by_ids(&ids)
+            .unwrap()
+            .into_iter()
+            .map(|row| (row.id, row.content, row.timestamp))
+            .collect::<Vec<_>>();
+        rows.sort();
+        rows
+    };
+    let plain = import("jsonl", &bytes);
+    let compressed = zstd::stream::encode_all(bytes.as_slice(), 1).unwrap();
+    assert_eq!(import("jsonl.zst", &compressed), plain);
+}
+
+#[test]
 fn imported_rollout_chunks_receive_cached_structural_floors() {
     let root = tempfile::tempdir().unwrap();
     let source =

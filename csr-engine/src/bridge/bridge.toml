@@ -35,3 +35,10 @@ group = "Gemini Models"
 window = "weekly"
 min_left_pct = 25
 max_age_secs = 3600
+
+[gates.agy-claude-gpt]
+kind = "reading"
+group = "Claude and GPT models"
+window = "weekly"
+min_left_pct = 15
+max_age_secs = 3600

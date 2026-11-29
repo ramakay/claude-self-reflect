@@ -11,8 +11,9 @@ use std::{
 use anyhow::{ensure, Result};
 use serde_json::{json, Value};
 
-use super::{Guard, LoopLimits, Provider, Trip};
+use super::{CodexUsage, Guard, LoopLimits, Provider, Trip};
 use crate::bridge::{
+    budget::{Monitor, Overrun},
     item::{self, BodyKind, ItemKind, Origin, Trust},
     lead,
     run_state::{self, Run},
@@ -22,12 +23,59 @@ use crate::bridge::{
 
 const POLL: Duration = Duration::from_millis(100);
 
+#[cfg(test)]
+mod tests;
+
+enum Incident {
+    Loop(Trip),
+    Budget(Overrun),
+}
+
+impl Incident {
+    fn report(&self, run: &Run, action: &str) -> String {
+        match self {
+            Self::Loop(trip) => trip.report(&format!("run {}", run.id), run.pid, action),
+            Self::Budget(Overrun { group, spent, points }) => format!(
+                "{action} · run {} · PID {} · {group} weekly usage rose by {spent:.2} percentage points (budget {points}). The meter is account-wide, so other sessions also move it.",
+                run.id, run.pid
+            ),
+        }
+    }
+
+    fn data(&self, run: &Run) -> Value {
+        match self {
+            Self::Loop(trip) => json!({
+                "run": run.id, "pid": run.pid, "step": trip.step,
+                "output_tokens": trip.tokens, "input_tokens": trip.input_tokens,
+            }),
+            Self::Budget(Overrun {
+                group,
+                spent,
+                points,
+            }) => json!({
+                "run": run.id, "pid": run.pid, "group": group,
+                "used_points": spent, "budget_points": points,
+            }),
+        }
+    }
+
+    fn state(&self, stopped: bool) -> &'static str {
+        match (self, stopped) {
+            (Self::Loop(_), true) => "looping, stopped",
+            (Self::Loop(_), false) => "looping, stop refused",
+            (Self::Budget(_), true) => "budget, stopped",
+            (Self::Budget(_), false) => "budget, stop refused",
+        }
+    }
+}
+
 pub(in crate::bridge) fn supervise_stream(
     keep: &Path,
     run: &Run,
     child: &mut Child,
     stderr: (&Path, u64),
     limits: LoopLimits,
+    mut codex_usage: Option<CodexUsage>,
     mut capture: impl FnMut(&str, Option<&Value>) -> Result<()>,
 ) -> Result<ExitStatus> {
     let stdout = child.stdout.take().expect("supervisor pipes stdout");
@@ -43,6 +91,10 @@ pub(in crate::bridge) fn supervise_stream(
             }
         })?;
     let mut guard = Guard::new(limits);
+    let mut budget = run
+        .budget
+        .clone()
+        .map(|budget| Monitor::new(budget, Instant::now()));
     let mut diagnostics = if run.provider == Provider::Agy {
         let mut file = File::open(stderr.0)?;
         file.seek(SeekFrom::Start(stderr.1))?;
@@ -65,6 +117,9 @@ pub(in crate::bridge) fn supervise_stream(
                     let event = serde_json::from_str(&line).ok();
                     capture(&line, event.as_ref())?;
                     if !tripped {
+                        if let (Some(usage), Some(event)) = (&mut codex_usage, &event) {
+                            usage.bind(event);
+                        }
                         trip = event
                             .as_ref()
                             .and_then(|event| guard.event(run.provider, event));
@@ -75,6 +130,11 @@ pub(in crate::bridge) fn supervise_stream(
             }
         }
         let finished = if eof { child.try_wait()? } else { None };
+        if !tripped && trip.is_none() {
+            if let Some(usage) = &mut codex_usage {
+                trip = usage.poll(&guard, now, finished.is_some());
+            }
+        }
         if !tripped && trip.is_none() && (now >= next_stderr || finished.is_some()) {
             next_stderr = now + POLL;
             if let Some((file, tail)) = &mut diagnostics {
@@ -86,10 +146,19 @@ pub(in crate::bridge) fn supervise_stream(
                 tail.drain(..tail.len().saturating_sub(128));
             }
         }
-        if let Some(trip) = trip.filter(|_| scope::is_enabled(keep)) {
+        let mut incident = trip.map(Incident::Loop);
+        if !tripped && incident.is_none() && finished.is_none() {
+            let tick = Instant::now();
+            if let Some(monitor) = budget.as_mut().filter(|monitor| monitor.due(tick)) {
+                // Avoid sampling a dead worker even if a descendant retains stdout.
+                if child.try_wait()?.is_none() {
+                    incident = observe_budget(keep, run, monitor, tick, store::now_secs())?;
+                }
+            }
+        }
+        if let Some(incident) = incident.filter(|_| scope::is_enabled(keep)) {
             tripped = true;
-            let stopped = stop_owned(run, child);
-            record(keep, run, &trip, &stopped)?;
+            let stopped = handle_incident(keep, run, child, &incident)?;
             if let Ok(status) = stopped {
                 return Ok(status);
             }
@@ -98,6 +167,37 @@ pub(in crate::bridge) fn supervise_stream(
             return Ok(status);
         }
     }
+}
+
+fn observe_budget(
+    keep: &Path,
+    run: &Run,
+    monitor: &mut Monitor,
+    tick: Instant,
+    now: f64,
+) -> Result<Option<Incident>> {
+    if !scope::is_enabled(keep) {
+        return Ok(None);
+    }
+    let Some(overrun) = monitor.poll(keep, tick, now) else {
+        return Ok(None);
+    };
+    run_state::update(keep, &run.id, |run| {
+        run.budget = Some(monitor.budget.clone());
+        Ok(())
+    })?;
+    Ok(overrun.map(Incident::Budget))
+}
+
+fn handle_incident(
+    keep: &Path,
+    run: &Run,
+    child: &mut Child,
+    incident: &Incident,
+) -> Result<Result<ExitStatus>> {
+    let stopped = stop_owned(run, child);
+    record(keep, run, incident, &stopped)?;
+    Ok(stopped)
 }
 
 fn stop_owned(run: &Run, child: &mut Child) -> Result<ExitStatus> {
@@ -126,20 +226,16 @@ fn stop_owned(run: &Run, child: &mut Child) -> Result<ExitStatus> {
     Ok(child.wait()?)
 }
 
-fn record(keep: &Path, run: &Run, trip: &Trip, stopped: &Result<ExitStatus>) -> Result<()> {
+fn record(keep: &Path, run: &Run, incident: &Incident, stopped: &Result<ExitStatus>) -> Result<()> {
     run_state::update(keep, &run.id, |run| {
-        let action = if stopped.is_ok() {
-            "looping, stopped"
-        } else {
-            "looping, stop refused"
-        };
-        let report = trip.report(&format!("run {}", run.id), run.pid, action);
+        let action = incident.state(stopped.is_ok());
+        let report = incident.report(run, action);
         run.state = action.into();
         run.detail = report.lines().next().unwrap_or(action).into();
         if let Err(e) = stopped {
             run.detail.push_str(&format!(" ({e:#})"));
         }
-        match publish(keep, run, &report, trip) {
+        match publish(keep, run, &report, incident.data(run)) {
             Ok(id) => run.last_item = id,
             Err(e) => eprintln!("bridge: loop blocker for {}: {e:#}", run.id),
         }
@@ -147,7 +243,7 @@ fn record(keep: &Path, run: &Run, trip: &Trip, stopped: &Result<ExitStatus>) -> 
     })
 }
 
-fn publish(keep: &Path, run: &Run, report: &str, trip: &Trip) -> Result<String> {
+fn publish(keep: &Path, run: &Run, report: &str, data: Value) -> Result<String> {
     ensure!(scope::is_enabled(keep), "bridge disabled");
     let _lock = lead::room_lock(keep, &run.room, false)?;
     let room = lead::record(keep, &run.room)?;
@@ -168,13 +264,18 @@ fn publish(keep: &Path, run: &Run, report: &str, trip: &Trip) -> Result<String> 
             origin,
             kind: ItemKind::Blocker,
             summary: report.lines().next().unwrap_or("looping").into(),
-            data: json!({"run": run.id, "pid": run.pid, "step": trip.step, "output_tokens": trip.tokens}),
+            data,
             to: Some(lead.session.clone()),
             body: Some((BodyKind::ToolOutput, report.into())),
             enforce_body_cap: false,
             trust: Trust::Observed,
             event_key: format!("loop:{}:{}", run.id, run.attempt),
-            caused_by: Some(item::item_id(&run.room, &launcher.session, ItemKind::Task, &run.task_key)),
+            caused_by: Some(item::item_id(
+                &run.room,
+                &launcher.session,
+                ItemKind::Task,
+                &run.task_key,
+            )),
             observed_at: store::now_secs(),
             ttl_secs: None,
         },

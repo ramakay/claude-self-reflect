@@ -50,6 +50,7 @@ pub struct Safety {
 #[serde(default, deny_unknown_fields)]
 pub struct LoopLimits {
     pub output_tokens: u64,
+    pub input_tokens: u64,
     pub repeated_lines: usize,
 }
 
@@ -57,6 +58,7 @@ impl Default for LoopLimits {
     fn default() -> Self {
         Self {
             output_tokens: 32_000,
+            input_tokens: 150_000,
             repeated_lines: 20,
         }
     }
@@ -153,6 +155,8 @@ pub struct Lane {
     #[serde(default)]
     pub env_unset: Vec<String>,
     pub gates: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget: Option<f64>,
     #[serde(default)]
     pub builder: Option<String>,
     pub kit: String,

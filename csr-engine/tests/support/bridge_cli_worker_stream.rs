@@ -113,6 +113,13 @@ fn supervisor_stops_a_loop_and_posts_one_blocker() {
             r#"{"type":"turn.completed","usage":{"output_tokens":40000}}"#,
             "40000",
         ),
+        (
+            "neon",
+            "agy",
+            agy,
+            r#"{"event":"step_update","step_update":{"step_type":"agent_response","step_index":6,"usage":{"input_tokens":40000,"cache_read_tokens":120000}}}"#,
+            "step 6 · 160000 input tokens",
+        ),
     ] {
         let f = Fixture::new();
         script(
@@ -156,6 +163,197 @@ fn supervisor_stops_a_loop_and_posts_one_blocker() {
         assert_eq!(summaries.len(), 1, "{summaries:?}");
         assert!(summaries[0].contains(expected), "{summaries:?}");
     }
+}
+
+#[test]
+fn budget1_inherits_only_the_agy_leads_model_bucket() {
+    for (lead_model, worker, gemini, claude_gpt, expected) in [
+        (
+            Some("gemini-4-neon-high"),
+            "sonnet",
+            0.80,
+            0.80,
+            &["claude-gpt", "gemini", "quota"][..],
+        ),
+        (
+            Some("gemini-4-neon-high"),
+            "astra",
+            0.80,
+            0.10,
+            &["gemini", "quota"][..],
+        ),
+        (
+            Some("claude-sonnet-5-5-medium"),
+            "astra",
+            0.10,
+            0.80,
+            &["claude-gpt", "quota"][..],
+        ),
+        (None, "astra", 0.80, 0.10, &["gemini", "quota"][..]),
+    ] {
+        let f = Fixture::new();
+        if let Some(model) = lead_model {
+            let db = rusqlite::Connection::open(f.keep.join("bridge.db")).unwrap();
+            db.execute(
+                "INSERT INTO bridge_session_models(session,model) VALUES ('test-lead',?1)",
+                [model],
+            )
+            .unwrap();
+        }
+        let (head, lanes) = f.policy.split_once("[lanes.neon]").unwrap();
+        let (neon, rest) = lanes.split_once("[lanes.astra]").unwrap();
+        let neon = neon.replace("gates=[\"quota\"]", "gates=[\"quota\",\"gemini\"]");
+        let policy = format!(
+            r#"{head}[lanes.neon]{neon}[lanes.astra]{rest}
+[gates.gemini]
+kind="reading"
+group="Gemini Models"
+window="weekly"
+min_left_pct=15
+max_age_secs=3600
+[gates.claude-gpt]
+kind="reading"
+group="Claude and GPT models"
+window="weekly"
+min_left_pct=15
+max_age_secs=3600
+[lanes.sonnet]
+provider="agy"
+binary="{}/agy"
+model="claude-sonnet-5-5-medium"
+gates=["quota","claude-gpt"]
+builder="test"
+kit="test"
+max_live=3
+"#,
+            f.root.display()
+        );
+        fs::write(f.keep.join("bridge.toml"), policy).unwrap();
+        let now = csr_engine::bridge::store::now_secs();
+        fs::write(
+            f.keep.join("agy-usage.json"),
+            json!({"at":now,"groups":[
+                {"name":"Gemini Models","buckets":[{"window":"weekly","left":gemini}]},
+                {"name":"Claude and GPT models","buckets":[{"window":"weekly","left":claude_gpt}]}
+            ]})
+            .to_string(),
+        )
+        .unwrap();
+        let run = f.id(worker, &f.repo);
+        let state = f.wait(&run);
+        assert_eq!(state["state"], "done", "{state}");
+        let mut names: Vec<_> = state["before"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|reading| reading["name"].as_str().unwrap())
+            .collect();
+        names.sort_unstable();
+        assert_eq!(names, expected, "{state}");
+    }
+}
+
+#[test]
+fn budget1_cli_and_lane_default_keep_the_original_before_reading_on_resume() {
+    let f = Fixture::new();
+    let policy = f
+        .policy
+        .replace("[lanes.neon]\n", "[lanes.neon]\nbudget=5\n")
+        .replace("model=\"test-model\"", "model=\"claude-sonnet-5-5-medium\"");
+    fs::write(f.keep.join("bridge.toml"), policy).unwrap();
+    let start = csr_engine::bridge::store::now_secs();
+    let meter = |at, left| {
+        fs::write(
+            f.keep.join("agy-usage.json"),
+            json!({"at":at,"groups":[
+                {"name":"Gemini Models","buckets":[{"window":"weekly","left":0.50}]},
+                {"name":"Claude and GPT models","buckets":[
+                    {"window":"weekly","left":left,"resets":start+3600.}
+                ]}
+            ]})
+            .to_string(),
+        )
+        .unwrap();
+    };
+    meter(start - 1., 0.90);
+    let default = f.id("neon", &f.repo);
+    assert_eq!(f.wait(&default)["budget"]["points"], 5.);
+    let out = f
+        .cli()
+        .args(["run", "neon", "--budget", "2", "--brief"])
+        .arg(f.root.join("brief"))
+        .arg("--worktree")
+        .arg(&f.repo)
+        .args(["--lead", "agy:test-lead"])
+        .output()
+        .unwrap();
+    let json: Value = serde_json::from_str(&super::ok(out)).unwrap();
+    let run = json["run"].as_str().unwrap();
+    let first = f.wait(run);
+    assert_eq!(first["budget"]["points"], 2.);
+    assert_eq!(first["budget"]["baseline"]["before"]["left"], 90.);
+
+    meter(start, 0.89);
+    f.call(&["resume", run]);
+    let resumed = f.wait(run);
+    assert_eq!(resumed["attempt"], 2);
+    assert_eq!(resumed["budget"]["baseline"]["before"]["left"], 90.);
+    assert_eq!(resumed["budget"]["baseline"]["high_water"], 1.);
+}
+
+#[test]
+fn budget1_codex_context_guard_tails_only_bound_rollout() {
+    let f = Fixture::new();
+    let timestamp = (chrono::Utc::now() + chrono::Duration::seconds(60)).to_rfc3339();
+    let receipt = |thread: &str, id: &str, input, cached| {
+        json!({
+            "type": "token_usage_record", "timestamp": timestamp,
+            "payload": {"thread_id": thread, "response_id": id,
+                "usage": {"input_tokens": input, "cached_input_tokens": cached},
+                "turn_token_usage": {"input_tokens": 17000000}
+            }
+        })
+    };
+    let bound = "rollout-2026-11-29T00-00-00-codex-worker.jsonl";
+    let peer = "rollout-2026-11-29T00-00-00-peer.jsonl";
+    let sessions = f.root.join(".codex/sessions");
+    fs::create_dir_all(&sessions).unwrap();
+    let peer_meta = json!({"type":"session_meta","payload":{"id":"peer"}});
+    let peer_usage = receipt("peer", "peer-response", 900000, 800000);
+    let first = receipt("codex-worker", "response-1", 98000, 92000);
+    let second = receipt("codex-worker", "response-2", 150000, 101000);
+    let third = receipt("codex-worker", "response-3", 160000, 120000);
+    let paired = json!({"type": "event_msg", "timestamp": timestamp,
+        "payload": {"type": "token_count", "info": {
+            "last_token_usage": {"input_tokens": 98000, "cached_input_tokens": 92000},
+            "total_token_usage": {"input_tokens": 17000000}
+        }}
+    });
+    let meta = json!({"type":"session_meta","payload":{"id":"codex-worker"}});
+    script(
+        &f.root.join("codex"),
+        &format!(
+            r#"printf '%s\n' '{{"type":"thread.started","thread_id":"codex-worker"}}'
+printf '%s\n' '{meta}' '{first}' '{paired}' '{first}' '{second}' > "$CODEX_HOME/sessions/{bound}"
+printf '%s\n' '{peer_meta}' '{peer_usage}' > "$CODEX_HOME/sessions/{peer}"
+printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":17711500,"output_tokens":2000}}}}'
+/bin/sleep 2
+printf '%s\n' '{third}' >> "$CODEX_HOME/sessions/{bound}"
+for i in 1 2 3 4; do /bin/sleep 1; done
+touch "$HOME/natural-exit""#
+        ),
+    );
+    let run = f.id("astra", &f.repo);
+    let state = f.wait(&run);
+    assert_eq!(state["state"], "looping, stopped", "{state}");
+    assert!(
+        state["detail"]
+            .as_str()
+            .unwrap()
+            .contains("step 3 · 160000 input tokens"),
+        "{state}"
+    );
+    assert!(!f.root.join("natural-exit").exists());
 }
 
 #[test]

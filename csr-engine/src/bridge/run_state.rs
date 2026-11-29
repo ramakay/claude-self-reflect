@@ -51,10 +51,16 @@ pub struct Run {
     pub unguarded: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guard_incident: Option<GuardIncident>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) budget: Option<super::budget::Budget>,
     pub before: Vec<Reading>,
     pub after: Vec<Reading>,
     pub attempt: u32,
 }
+pub(crate) fn guard_terminal(state: &str) -> bool {
+    state.starts_with("looping, ") || state.starts_with("budget, ")
+}
+
 pub fn registry(keep: &Path) -> PathBuf {
     keep.join("bridge-control")
 }

@@ -61,16 +61,15 @@ impl View {
                             paths.home.join(".codex")
                         }
                         .join("sessions");
-                    let suffix = format!("-{id}.jsonl");
+                    let suffix = format!("-{id}");
                     super::super::codex_rollout::discover_rollouts(&dir, |_| Ok(None))
                         .ok()
                         .into_iter()
                         .flatten()
                         .map(|r| r.path)
                         .find(|p| {
-                            p.file_name()
-                                .and_then(|n| n.to_str())
-                                .is_some_and(|n| n.ends_with(&suffix))
+                            super::super::codex_rollout::rollout_stem(p)
+                                .is_some_and(|stem| stem.ends_with(&suffix))
                         })
                 }
                 Provider::Agy => Some(

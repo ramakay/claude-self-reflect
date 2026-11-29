@@ -50,7 +50,8 @@ pub(super) struct RoomContext {
 fn is_run_live(r: &Run) -> bool {
     match r.state.as_str() {
         "starting" | "waiting on lead" => true,
-        "done" | "error" | "denied" | "stalled-background" | "looping, stopped" => false,
+        "done" | "error" | "denied" | "stalled-background" | "looping, stopped"
+        | "budget, stopped" => false,
         _ => {
             run_state::alive(r)
                 || r.supervisor

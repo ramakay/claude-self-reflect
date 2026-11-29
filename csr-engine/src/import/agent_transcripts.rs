@@ -20,15 +20,13 @@ pub(crate) fn source_note(path: &Path, home: Option<&Path>) -> Option<&'static s
                 .ok()
         }),
         "agent-codex" => home.and_then(|h| {
-            let suffix = format!("-{id}.jsonl");
+            let suffix = format!("-{id}");
             super::codex_rollout::discover_rollouts(&h.join(".codex/sessions"), |_| Ok(None))
                 .ok()
                 .map(|files| {
                     files.iter().any(|f| {
-                        f.path
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .is_some_and(|n| n.ends_with(&suffix))
+                        super::codex_rollout::rollout_stem(&f.path)
+                            .is_some_and(|stem| stem.ends_with(&suffix))
                     })
                 })
         }),

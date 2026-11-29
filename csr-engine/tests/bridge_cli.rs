@@ -667,6 +667,89 @@ fn agy_checks_new_revision_before_creating_a_branch_or_directory() {
 }
 
 #[test]
+fn budget1_codex_resume_preserves_sandbox_and_run_dir() {
+    let f = Fixture::new();
+    let policy = f.policy.replace(
+        "[lanes.astra]\n",
+        "[lanes.astra]\nsandbox=\"workspace-write\"\n",
+    );
+    fs::write(f.keep.join("bridge.toml"), policy).unwrap();
+    let run = f.id("astra", &f.repo);
+    assert_eq!(f.wait(&run)["state"], "done");
+    f.call(&["resume", &run]);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let state = f.wait(&run);
+        if state["attempt"] == 2 {
+            assert_eq!(state["state"], "done");
+            break;
+        }
+        assert!(Instant::now() < deadline, "resume did not start: {state}");
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    let argv = fs::read_to_string(f.root.join("codex.argv")).unwrap();
+    let dir = f.run_dir(&run);
+    assert!(
+        argv.starts_with(&format!(
+            "exec\n--sandbox\nworkspace-write\n--add-dir\n{}\nresume\ncodex-worker\n",
+            dir.display()
+        )),
+        "{argv}"
+    );
+}
+
+#[test]
+fn budget1_sonnet_gate_reads_its_own_bucket() {
+    let f = Fixture::new();
+    let gate_section = "[gates.agy-claude-gpt]";
+    let (_, stanza) = include_str!("../src/bridge/bridge.toml")
+        .split_once(gate_section)
+        .expect("the shipped policy template defines the Claude/GPT gate");
+    fs::write(
+        f.keep.join("bridge.toml"),
+        format!("{}\n{gate_section}{stanza}", f.policy),
+    )
+    .unwrap();
+    let now = csr_engine::bridge::store::now_secs();
+    fs::write(
+        f.keep.join("agy-usage.json"),
+        serde_json::json!({"at":now,"groups":[
+            {"name":"Gemini Models","buckets":[{"window":"weekly","left":0.90}]},
+            {"name":"Claude and GPT models","buckets":[{"window":"weekly","left":0.10}]}
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+    let gate = f.cli().args(["gate", "agy-claude-gpt"]).output().unwrap();
+    assert!(!gate.status.success(), "{gate:?}");
+    assert!(String::from_utf8_lossy(&gate.stdout).contains("10.0% left"));
+}
+
+#[test]
+fn budget1_cli_rejects_start_without_a_meter_baseline() {
+    let f = Fixture::new();
+    let policy = f
+        .policy
+        .replace("model=\"test-model\"", "model=\"gemini-4-neon-high\"");
+    fs::write(f.keep.join("bridge.toml"), policy).unwrap();
+    let out = f
+        .cli()
+        .args(["run", "neon", "--budget", "2", "--brief"])
+        .arg(f.root.join("brief"))
+        .arg("--worktree")
+        .arg(&f.repo)
+        .args(["--lead", "agy:test-lead"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("budget baseline"),
+        "{out:?}"
+    );
+    assert!(!f.root.join("agy.argv").exists());
+}
+
+#[test]
 fn providers_resume_and_route_to_agy_lead() {
     let f = Fixture::new();
     for (lane, provider, flag, id) in [

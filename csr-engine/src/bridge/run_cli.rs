@@ -31,6 +31,9 @@ pub struct Start {
     pub from: Option<String>,
     #[arg(long)]
     pub label: Option<String>,
+    /// Stop when the account's weekly meter rises by more than this many percentage points.
+    #[arg(long, value_parser = super::budget::parse_points)]
+    pub budget: Option<f64>,
     /// Override the enrolled provider ancestor with provider:session.
     #[arg(long)]
     pub lead: Option<String>,
@@ -144,7 +147,7 @@ fn watch(keep: &Path, id: &str, until: &Until) -> Result<()> {
             return Ok(());
         }
         if (matches!(status, "done" | "denied" | "error" | "stalled-background")
-            || status.starts_with("looping, "))
+            || state::guard_terminal(status))
             && !state::alive(&r)
         {
             println!("{status} {}", r.detail);
@@ -279,10 +282,7 @@ pub(super) fn run_with_message_io(
             let r = launch::create(
                 keep,
                 &w,
-                &s.lane,
-                &s.brief,
-                s.label.as_deref(),
-                s.lead.as_deref(),
+                s,
                 new_tree
                     .as_ref()
                     .map(|(root, branch, rev)| (root.as_path(), *branch, *rev)),
@@ -447,6 +447,7 @@ pub(crate) fn ps_rows(keep: &Path) -> Result<Vec<serde_json::Value>> {
             "last_item": r.last_item,
             "before": r.before,
             "after": r.after,
+            "budget_points": r.budget.as_ref().map(|budget| budget.points),
         }));
     }
     Ok(rows)
@@ -508,6 +509,7 @@ mod tests {
                 grants: vec![],
                 unguarded: false,
                 guard_incident: None,
+                budget: None,
                 before: vec![],
                 after: vec![],
                 attempt: 1,

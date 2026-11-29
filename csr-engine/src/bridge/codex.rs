@@ -178,6 +178,32 @@ fn collect_recent_rollouts(sessions_dir: &Path, cutoff: f64) -> Vec<(PathBuf, fs
     found
 }
 
+pub(super) fn worker_rollout(
+    sessions: &Path,
+    sid: &str,
+    cutoff: f64,
+) -> Option<(PathBuf, fs::Metadata)> {
+    let suffix = format!("-{sid}");
+    collect_recent_rollouts(sessions, cutoff)
+        .into_iter()
+        .find(|(path, _)| {
+            let matches = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .is_some_and(|stem| {
+                    stem.ends_with(&suffix)
+                        || stem
+                            .rsplit_once('_')
+                            .is_some_and(|(prefix, _)| prefix.ends_with(&suffix))
+                });
+            if !matches {
+                return false;
+            }
+            let meta = read_rollout_meta(path);
+            !meta.subagent && meta.session_id.as_deref() == Some(sid)
+        })
+}
+
 fn is_injected_bridge_record(val: &Value) -> bool {
     let payload = &val["payload"];
     if payload["role"].as_str() == Some("developer")

@@ -33,7 +33,7 @@ fn source(path: &Path) -> Option<PathBuf> {
     if let Some(db) = name.strip_suffix("-wal").filter(|n| n.ends_with(".db")) {
         return Some(path.with_file_name(db));
     }
-    (name.ends_with(".db") || (name.starts_with("rollout-") && name.ends_with(".jsonl")))
+    (name.ends_with(".db") || super::super::codex_rollout::rollout_stem(path).is_some())
         .then(|| path.to_owned())
 }
 
@@ -71,6 +71,9 @@ fn process(engine: &Engine, path: &Path) -> anyhow::Result<bool> {
         "codex"
     };
     if provider == "codex" && crate::daemon::codex_import_disabled() {
+        return Ok(false);
+    }
+    if path.extension().is_some_and(|ext| ext == "zst") && path.with_extension("").is_file() {
         return Ok(false);
     }
     let Some(mut version) = stamp(path) else {

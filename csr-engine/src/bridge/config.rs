@@ -167,6 +167,7 @@ fn validate(c: &Config, src: &BTreeMap<String, String>) -> Result<()> {
     check("schema".into(), c.schema == 1, "expected schema 1")?;
     for (field, positive) in [
         ("output_tokens", c.safety.loop_guard.output_tokens > 0),
+        ("input_tokens", c.safety.loop_guard.input_tokens > 0),
         ("repeated_lines", c.safety.loop_guard.repeated_lines > 0),
     ] {
         check(
@@ -262,6 +263,11 @@ fn validate(c: &Config, src: &BTreeMap<String, String>) -> Result<()> {
             k("gates"),
             l.gates.iter().all(|g| c.gates.contains_key(g)),
             "unknown gate",
+        )?;
+        check(
+            k("budget"),
+            l.budget.is_none_or(super::budget::valid_points),
+            "expected budget between 0 and 100 percentage points",
         )?;
         if l.builder.is_none() {
             check(

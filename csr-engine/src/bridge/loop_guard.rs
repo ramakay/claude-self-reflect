@@ -4,8 +4,9 @@ use serde_json::Value;
 
 use super::{item::Provider, schema::LoopLimits};
 
+mod codex_usage;
 mod supervisor;
-pub(super) use supervisor::supervise_stream;
+pub(super) use {codex_usage::CodexUsage, supervisor::supervise_stream};
 #[cfg(test)]
 mod tests;
 
@@ -15,6 +16,7 @@ const DISCARD: &str = "exceeded the output token limit";
 pub(super) struct Trip {
     pub step: Option<u64>,
     pub tokens: Option<u64>,
+    pub input_tokens: Option<u64>,
     pub repeated_line: Option<String>,
     reason: &'static str,
 }
@@ -24,11 +26,16 @@ impl Trip {
         let step = self
             .step
             .map_or_else(|| "unknown".into(), |n| n.to_string());
-        let tokens = self
-            .tokens
-            .map_or_else(|| "unknown".into(), |n| n.to_string());
+        let usage = if let Some(tokens) = self.input_tokens {
+            format!("{tokens} input tokens")
+        } else {
+            let tokens = self
+                .tokens
+                .map_or_else(|| "unknown".into(), |n| n.to_string());
+            format!("{tokens} output tokens")
+        };
         let summary = format!(
-            "{action} · {name} · PID {pid} · step {step} · {tokens} output tokens · {}",
+            "{action} · {name} · PID {pid} · step {step} · {usage} · {}",
             self.reason
         );
         match &self.repeated_line {
@@ -110,9 +117,20 @@ impl Guard {
         Trip {
             step: self.step,
             tokens: self.tokens,
+            input_tokens: None,
             repeated_line,
             reason,
         }
+    }
+
+    fn input_ceiling(&self, step: Option<u64>, input_tokens: u64) -> Option<Trip> {
+        (input_tokens > self.limits.input_tokens).then_some(Trip {
+            step,
+            tokens: None,
+            input_tokens: Some(input_tokens),
+            repeated_line: None,
+            reason: "input token ceiling",
+        })
     }
 
     fn reset(&mut self, step: Option<u64>) {
@@ -190,6 +208,14 @@ impl Guard {
         if !is_response {
             return None;
         }
+        let usage = &step["usage"];
+        let input = usage["input_tokens"]
+            .as_u64()
+            .unwrap_or_default()
+            .saturating_add(usage["cache_read_tokens"].as_u64().unwrap_or_default());
+        if let Some(trip) = self.input_ceiling(index, input) {
+            return Some(trip);
+        }
         self.response(
             step["text_delta"].as_str().unwrap_or_default(),
             step["state"] == "DONE",
@@ -205,6 +231,7 @@ impl Guard {
                 self.reset(Some(self.codex_turn));
                 None
             }
+            // The exec summary aggregates all model calls within the turn.
             "turn.completed" => self.response("", true, e["usage"]["output_tokens"].as_u64()),
             "item.completed" if e["item"]["type"] == "agent_message" => {
                 let step = self.step.or(Some(1));

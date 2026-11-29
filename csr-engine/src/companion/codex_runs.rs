@@ -195,7 +195,10 @@ fn stamp_of(found: &[(PathBuf, fs::Metadata)]) -> u64 {
 }
 impl CodexRolloutIndex {
     pub fn new(home: &Path) -> Self {
-        let root = home.join(".codex");
+        Self::from_codex_home(home.join(".codex"))
+    }
+
+    pub(crate) fn from_codex_home(root: PathBuf) -> Self {
         Self {
             sessions: root.join("sessions"),
             root,

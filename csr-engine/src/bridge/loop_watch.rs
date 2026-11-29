@@ -290,7 +290,9 @@ fn owner_limits(keep: &Path) -> LoopLimits {
         .and_then(|text| text.parse::<toml::Value>().ok())
         .and_then(|cfg| cfg.get("safety")?.get("loop_guard").cloned())
         .and_then(|value| value.try_into::<LoopLimits>().ok())
-        .filter(|limits| limits.output_tokens > 0 && limits.repeated_lines > 0)
+        .filter(|limits| {
+            limits.output_tokens > 0 && limits.input_tokens > 0 && limits.repeated_lines > 0
+        })
         .unwrap_or_default()
 }
 
@@ -317,7 +319,7 @@ fn publish(
     db.publish(PublishRequest {
         room: room.into(), origin: origin.clone(), kind: ItemKind::Blocker,
         summary: report.lines().next().unwrap_or("looping").into(),
-        data: json!({"pid":pid, "step":trip.step, "output_tokens":trip.tokens, "lead_session":lead}),
+        data: json!({"pid":pid, "step":trip.step, "output_tokens":trip.tokens, "input_tokens":trip.input_tokens, "lead_session":lead}),
         to: None, body: Some((BodyKind::ToolOutput, report)), enforce_body_cap: false,
         trust: Trust::Observed, event_key: format!("agy-loop:{pid}:{start}:{:?}", trip.step),
         caused_by: None, observed_at: store::now_secs(), ttl_secs: None,

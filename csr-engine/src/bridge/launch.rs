@@ -87,10 +87,7 @@ fn unguarded(lane: &Lane) -> Result<bool> {
 pub fn create(
     keep: &Path,
     w: &Path,
-    lane: &str,
-    brief: &Path,
-    label: Option<&str>,
-    lead: Option<&str>,
+    options: &super::run_cli::Start,
     new_tree: Option<(&Path, &str, &str)>,
 ) -> Result<Run> {
     ensure!(scope::is_enabled(keep), "enable the live bridge first");
@@ -98,13 +95,13 @@ pub fn create(
     let source = new_tree.map_or(w, |(root, _, _)| root);
     let root = config::repo_root(source)?;
     let c = config::load(keep, &root)?.config;
-    let l = c.lanes.get(lane).context("unknown lane")?;
+    let l = c.lanes.get(&options.lane).context("unknown lane")?;
     let unguarded = unguarded(l)?;
-    let text = fs::read_to_string(brief)?;
+    let text = fs::read_to_string(&options.brief)?;
     let kit = &c.kits[&l.kit];
     let rules = fs::read_to_string(&kit.rules)?;
     let kickoff = fs::read_to_string(&kit.kickoff)?;
-    let (room, lead) = state::identity(source, keep, lead)?;
+    let (room, lead) = state::identity(source, keep, options.lead.as_deref())?;
     super::lead::require_current(keep, &room)?;
     let key = Uuid::new_v4().to_string();
     let id = state::run_id(&room, &lead, &key);
@@ -144,8 +141,8 @@ pub fn create(
     let r = Run {
         supervisor: None,
         id,
-        lane: lane.into(),
-        label: label.unwrap_or(lane).into(),
+        lane: options.lane.clone(),
+        label: options.label.as_ref().unwrap_or(&options.lane).clone(),
         directory,
         worktree,
         room,
@@ -168,6 +165,7 @@ pub fn create(
         grants: Vec::new(),
         unguarded,
         guard_incident: None,
+        budget: options.budget.or(l.budget).map(super::budget::Budget::new),
         before: vec![],
         after: vec![],
         attempt: 0,
@@ -179,7 +177,7 @@ pub fn create(
         gates::passed(&gates::readings(
             &c,
             keep,
-            &gate_names(&c, l, &r),
+            &gate_names(&c, l, &r, keep),
             &r.label,
             "before",
         )?)?;
@@ -444,13 +442,13 @@ pub fn command(c: &Config, r: &Run, prompt: &str) -> Result<Command> {
         }
         item::Provider::Codex => {
             cmd.arg("exec");
+            // These are options of `exec`, including for a resumed session.
+            if let Some(s) = &l.sandbox {
+                cmd.args(["--sandbox", s]);
+            }
+            cmd.arg("--add-dir").arg(&r.directory);
             if let Some(id) = &r.conversation {
                 cmd.args(["resume", id]);
-            } else {
-                if let Some(s) = &l.sandbox {
-                    cmd.args(["--sandbox", s]);
-                }
-                cmd.arg("--add-dir").arg(&r.directory);
             }
             if !l.args.iter().any(|arg| arg == "--json") {
                 cmd.arg("--json");
@@ -527,7 +525,7 @@ fn capture(
         .and_then(|line| super::guard::reason(safety, line));
     if let Some(reason) = denied(event) {
         state::update(keep, id, |r| {
-            if r.state.starts_with("looping, ") {
+            if state::guard_terminal(&r.state) {
                 return Ok(());
             }
             if r.state != "denied" {
@@ -538,7 +536,7 @@ fn capture(
         })?;
     } else if let Some(reason) = observation {
         state::update(keep, id, |r| {
-            if r.state != "denied" && !r.state.starts_with("looping, ") {
+            if r.state != "denied" && !state::guard_terminal(&r.state) {
                 r.detail = format!("observed: {reason}");
             }
             Ok(())
@@ -595,8 +593,15 @@ fn check_capacity(c: &Config, lane: &Lane, r: &Run, keep: &Path) -> Result<()> {
     );
     Ok(())
 }
-fn gate_names(c: &Config, lane: &Lane, r: &Run) -> Vec<String> {
+fn gate_names(c: &Config, lane: &Lane, r: &Run, keep: &Path) -> Vec<String> {
     let mut names = lane.gates.clone();
+    let agy_lead_group = (r.lead.provider == item::Provider::Agy).then(|| {
+        super::lead::current(keep, &r.room)
+            .filter(|lead| lead.origin == r.lead)
+            .or_else(|| super::lead::recover_origin_info(keep, &r.lead))
+            .and_then(|lead| lead.model.as_deref().and_then(super::budget::agy_group))
+            .unwrap_or(gates::AGY_GEMINI)
+    });
     for l in c.lanes.values().filter(|l| {
         matches!(
             (&l.provider, r.lead.provider),
@@ -606,6 +611,17 @@ fn gate_names(c: &Config, lane: &Lane, r: &Run) -> Vec<String> {
         )
     }) {
         for g in &l.gates {
+            if agy_lead_group.is_some_and(|lead_group| {
+                matches!(
+                    c.gates.get(g),
+                    Some(super::schema::Gate::Reading {group, window, ..})
+                        if window == "weekly"
+                            && matches!(group.as_str(), gates::AGY_GEMINI | gates::AGY_CLAUDE_GPT)
+                            && group != lead_group
+                )
+            }) {
+                continue;
+            }
             if lane.builder.is_none()
                 && matches!(
                     c.gates.get(g),
@@ -642,9 +658,12 @@ pub fn supervise(keep: &Path, id: &str, message: Option<String>) -> Result<()> {
         check_env(&r.worktree.canonicalize()?, &top)?;
         check_env(&r.directory.canonicalize()?, &top)?;
     }
-    let names = gate_names(&c, lane, &r);
+    let names = gate_names(&c, lane, &r, keep);
     r.before = gates::readings(&c, keep, &names, &r.label, "before")?;
     gates::passed(&r.before)?;
+    if let Some(budget) = &mut r.budget {
+        budget.prepare(keep, &c, lane, r.provider, &r.model)?;
+    }
     settings(&c, &r)?;
     let mut prompt = match message {
         Some(s) => s,
@@ -661,6 +680,7 @@ pub fn supervise(keep: &Path, id: &str, message: Option<String>) -> Result<()> {
     let err_path = r.directory.join("log/agent.stderr");
     let err_file = private::open_private(&err_path, true, &r.directory)?;
     let err_start = err_file.metadata()?.len();
+    let codex_usage = loop_guard::CodexUsage::before_start(&r);
     let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -689,6 +709,7 @@ pub fn supervise(keep: &Path, id: &str, message: Option<String>) -> Result<()> {
             &mut child,
             (&err_path, err_start),
             c.safety.loop_guard,
+            codex_usage,
             |line, event| {
                 writeln!(log_file, "{line}")?;
                 if let Some(event) = event {
@@ -712,7 +733,7 @@ pub fn supervise(keep: &Path, id: &str, message: Option<String>) -> Result<()> {
         };
         let after = gates::readings(&c, keep, &names, &r.label, "after");
         state::update(keep, id, |r| {
-            if r.state.starts_with("looping, ") {
+            if state::guard_terminal(&r.state) {
                 // The stream guard owns the terminal state and diagnostic.
             } else if let Some(detail) = stall.filter(|_| r.state != "denied") {
                 r.state = "stalled-background".into();
@@ -742,7 +763,7 @@ pub fn supervise(keep: &Path, id: &str, message: Option<String>) -> Result<()> {
             let _ = child.wait();
         }
         state::update(keep, id, |r| {
-            if !r.state.starts_with("looping, ") {
+            if !state::guard_terminal(&r.state) {
                 r.state = "error".into();
                 r.detail = e.to_string();
             }

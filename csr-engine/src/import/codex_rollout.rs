@@ -3,7 +3,7 @@
 //! transcripts, then passed through the shared CSR sanitizer before embedding.
 
 use std::fs;
-use std::io::{BufRead, BufReader, ErrorKind};
+use std::io::{BufRead, BufReader, ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -86,7 +86,14 @@ pub(crate) struct RolloutImportStats {
     pub harness_context_stripped: usize,
 }
 
-/// Recursively discover changed `rollout-*.jsonl` files. A missing vendor root
+pub(super) fn rollout_stem(path: &Path) -> Option<&str> {
+    let name = path.file_name()?.to_str()?;
+    name.strip_suffix(".jsonl")
+        .or_else(|| name.strip_suffix(".jsonl.zst"))?
+        .strip_prefix("rollout-")
+}
+
+/// Recursively discover changed plain or zstd rollouts. A missing vendor root
 /// is a normal optional-source state: empty result, no logging, no error.
 pub(crate) fn discover_rollouts<F>(root: &Path, mut stored_mtime: F) -> Result<Vec<RolloutFile>>
 where
@@ -118,11 +125,12 @@ where
             if !file_type.is_file() {
                 continue;
             }
-            let is_rollout = path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| name.starts_with("rollout-") && name.ends_with(".jsonl"));
-            if !is_rollout {
+            if rollout_stem(&path).is_none() {
+                continue;
+            }
+            // Prefer the active file if the archive and its plain twin coexist.
+            if path.extension().is_some_and(|ext| ext == "zst") && path.with_extension("").is_file()
+            {
                 continue;
             }
             let Some(mtime) = file_mtime(&path) else {
@@ -226,11 +234,17 @@ where
     let mut is_subagent = false;
     let mut sanitizer = super::CsrMessageSanitizer::for_chunks();
 
-    let source: Box<dyn std::io::Read> = match limit {
-        Some(limit) => Box::new(std::io::Read::take(file, limit)),
+    let source: Box<dyn Read> = match limit {
+        Some(limit) => Box::new(file.take(limit)),
         None => Box::new(file),
     };
-    let mut reader = BufReader::new(source);
+    let compressed = path.extension().is_some_and(|ext| ext == "zst");
+    let mut reader: Box<dyn BufRead> = if compressed {
+        Box::new(BufReader::new(zstd::stream::read::Decoder::new(source)?))
+    } else {
+        Box::new(BufReader::new(source))
+    };
+    // Receipts address the decoded JSONL stream in either format.
     let mut byte_offset = 0u64;
     loop {
         let line_start = byte_offset;
@@ -238,6 +252,9 @@ where
         let bytes_read = match reader.read_line(&mut line) {
             Ok(0) => break,
             Ok(bytes) => bytes,
+            Err(error) if compressed => {
+                return Err(error).context("decoding compressed Codex rollout");
+            }
             Err(_) => {
                 anyhow::ensure!(sanitize, "cannot read rollout source");
                 schema_misses += 1;
@@ -351,16 +368,9 @@ where
         }
     }
 
-    let fallback_id = path
-        .file_stem()
-        .and_then(|stem| stem.to_str())
-        .unwrap_or("unknown")
-        .strip_prefix("rollout-")
-        .unwrap_or_else(|| {
-            path.file_stem()
-                .and_then(|stem| stem.to_str())
-                .unwrap_or("unknown")
-        });
+    let fallback_id = rollout_stem(path)
+        .or_else(|| path.file_stem()?.to_str())
+        .unwrap_or("unknown");
     let project_name = cwd
         .as_deref()
         .and_then(|cwd| Path::new(cwd).file_name())

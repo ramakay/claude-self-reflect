@@ -77,6 +77,34 @@ pub(super) struct LocalReading {
     pub resets: Option<f64>,
 }
 
+pub(super) const AGY_GEMINI: &str = "Gemini Models";
+pub(super) const AGY_CLAUDE_GPT: &str = "Claude and GPT models";
+
+pub(super) fn provider_reading(
+    keep: &Path,
+    group: &str,
+    window: &str,
+    max_age_secs: u64,
+    now: f64,
+) -> Option<LocalReading> {
+    local_reading(keep, group, window, max_age_secs, now).or_else(|| {
+        if group != "Codex" || window != "weekly" {
+            return None;
+        }
+        let home = crate::hooks::install_codex::codex_home(&dirs::home_dir()?);
+        let mut index = crate::companion::codex_runs::CodexRolloutIndex::from_codex_home(home);
+        let quotas = index.refresh(now);
+        let week = &quotas["week"];
+        checked_reading(
+            now,
+            max_age_secs,
+            week["at"].as_f64()?,
+            100. - week["percent"].as_f64()?,
+            week["resets_at"].as_f64(),
+        )
+    })
+}
+
 pub(super) fn local_reading(
     keep: &Path,
     group: &str,
@@ -104,6 +132,16 @@ pub(super) fn local_reading(
             bucket["resets"].as_f64(),
         )
     };
+    checked_reading(now, max_age_secs, at, left, resets)
+}
+
+fn checked_reading(
+    now: f64,
+    max_age_secs: u64,
+    at: f64,
+    left: f64,
+    resets: Option<f64>,
+) -> Option<LocalReading> {
     let age = now - at;
     ((0.0..=100.0).contains(&left) && (0.0..=max_age_secs as f64).contains(&age))
         .then_some(LocalReading { left, age, resets })
@@ -180,7 +218,8 @@ pub fn readings(
                 max_age_secs,
                 min_left_pct,
             } => {
-                match local_reading(keep, group, window, *max_age_secs, super::store::now_secs()) {
+                match provider_reading(keep, group, window, *max_age_secs, super::store::now_secs())
+                {
                     Some(LocalReading { left, age, .. }) => (
                         left < *min_left_pct,
                         format!("{left:.1}% left, {age:.0}s old"),
