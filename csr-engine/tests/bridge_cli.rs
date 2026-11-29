@@ -1783,14 +1783,20 @@ fn local_commit_rollback_preserves_unrelated_staged_work_and_handles_staging_fai
 
     let id = f.id("plain_astra", &f.repo);
     assert_eq!(f.wait(&id)["state"], "done");
-    let worker = |dir: &Path, run: &str| {
-        let mut c = f.cli();
-        c.current_dir(dir).env("CSR_BRIDGE_RUN", run);
-        c
+    let commit_files = |dir: &Path, run: &str, files: &[&str]| {
+        f.cli()
+            .current_dir(dir)
+            .env("CSR_BRIDGE_RUN", run)
+            .args(["commit", "--message"])
+            .arg(f.root.join("msg"))
+            .args(files)
+            .output()
+            .unwrap()
     };
 
-    let staged = |dir: &Path| git_out(dir, &["diff", "--cached", "--name-only"]);
-    let has = |list: &str, name: &str| list.lines().any(|l| l == name);
+    let staged = |dir: &Path| git_out(dir, &["diff", "--cached", "--name-only", "-z"]);
+    let tree = |dir: &Path| git_out(dir, &["ls-tree", "--name-only", "-z", "HEAD"]);
+    let has = |list: &str, name: &str| list.split('\0').any(|l| l == name);
 
     // Case A1: empty index + failing pre-commit hook that stages hook_staged.txt.
     fs::write(f.repo.join("hook_staged.txt"), "from-hook\n").unwrap();
@@ -1801,55 +1807,32 @@ fn local_commit_rollback_preserves_unrelated_staged_work_and_handles_staging_fai
         "if test -f \"$HOME/block-hook\"; then git add hook_staged.txt; echo 'deliberate-hook-fail' >&2; exit 1; fi",
     );
     fs::write(f.root.join("block-hook"), "").unwrap();
-    let blocked1 = worker(&f.repo, &id)
-        .args(["commit", "--message"])
-        .arg(f.root.join("msg"))
-        .arg("local.txt")
-        .output()
-        .unwrap();
-    assert!(!blocked1.status.success());
+    assert!(!commit_files(&f.repo, &id, &["local.txt"]).status.success());
     let staged_a1 = staged(&f.repo);
     assert!(has(&staged_a1, "hook_staged.txt"), "{staged_a1}");
     assert!(!has(&staged_a1, "local.txt"), "{staged_a1}");
 
     fs::remove_file(f.root.join("block-hook")).unwrap();
-    ok(worker(&f.repo, &id)
-        .args(["commit", "--message"])
-        .arg(f.root.join("msg"))
-        .arg("local.txt")
-        .output()
-        .unwrap());
-    let head_tree_a1 = git_out(&f.repo, &["ls-tree", "--name-only", "HEAD"]);
+    ok(commit_files(&f.repo, &id, &["local.txt"]));
+    let head_tree_a1 = tree(&f.repo);
     assert!(has(&head_tree_a1, "local.txt"), "{head_tree_a1}");
     assert!(!has(&head_tree_a1, "hook_staged.txt"), "{head_tree_a1}");
-    let staged_a1_ok = staged(&f.repo);
-    assert!(has(&staged_a1_ok, "hook_staged.txt"), "{staged_a1_ok}");
+    assert!(has(&staged(&f.repo), "hook_staged.txt"));
 
     // Case A2: pre-existing unrelated staged pre_staged.txt + failing hook + retry.
     fs::write(f.repo.join("pre_staged.txt"), "keep-me\n").unwrap();
     fs::write(f.repo.join("local2.txt"), "target2\n").unwrap();
     git_out(&f.repo, &["add", "pre_staged.txt"]);
     fs::write(f.root.join("block-hook"), "").unwrap();
-    let blocked2 = worker(&f.repo, &id)
-        .args(["commit", "--message"])
-        .arg(f.root.join("msg"))
-        .arg("local2.txt")
-        .output()
-        .unwrap();
-    assert!(!blocked2.status.success());
+    assert!(!commit_files(&f.repo, &id, &["local2.txt"]).status.success());
     let staged_a2 = staged(&f.repo);
     assert!(has(&staged_a2, "pre_staged.txt"), "{staged_a2}");
     assert!(has(&staged_a2, "hook_staged.txt"), "{staged_a2}");
     assert!(!has(&staged_a2, "local2.txt"), "{staged_a2}");
 
     fs::remove_file(f.root.join("block-hook")).unwrap();
-    ok(worker(&f.repo, &id)
-        .args(["commit", "--message"])
-        .arg(f.root.join("msg"))
-        .arg("local2.txt")
-        .output()
-        .unwrap());
-    let head_tree_a2 = git_out(&f.repo, &["ls-tree", "--name-only", "HEAD"]);
+    ok(commit_files(&f.repo, &id, &["local2.txt"]));
+    let head_tree_a2 = tree(&f.repo);
     assert!(has(&head_tree_a2, "local2.txt"), "{head_tree_a2}");
     assert!(!has(&head_tree_a2, "pre_staged.txt"), "{head_tree_a2}");
     assert!(!has(&head_tree_a2, "hook_staged.txt"), "{head_tree_a2}");
@@ -1862,25 +1845,16 @@ fn local_commit_rollback_preserves_unrelated_staged_work_and_handles_staging_fai
     let bad = f.repo.join("bad.txt");
     fs::write(&bad, "unreadable\n").unwrap();
     fs::set_permissions(&bad, fs::Permissions::from_mode(0o000)).unwrap();
-    let stage_fail = worker(&f.repo, &id)
-        .args(["commit", "--message"])
-        .arg(f.root.join("msg"))
-        .args(["gone.txt", "bad.txt"])
-        .output()
-        .unwrap();
-    assert!(!stage_fail.status.success());
+    assert!(!commit_files(&f.repo, &id, &["gone.txt", "bad.txt"])
+        .status
+        .success());
     let staged_b = staged(&f.repo);
     assert!(!has(&staged_b, "gone.txt"), "{staged_b}");
     assert!(has(&staged_b, "pre_staged.txt"), "{staged_b}");
 
     fs::set_permissions(&bad, fs::Permissions::from_mode(0o644)).unwrap();
-    ok(worker(&f.repo, &id)
-        .args(["commit", "--message"])
-        .arg(f.root.join("msg"))
-        .args(["gone.txt", "bad.txt"])
-        .output()
-        .unwrap());
-    let head_tree_b = git_out(&f.repo, &["ls-tree", "--name-only", "HEAD"]);
+    ok(commit_files(&f.repo, &id, &["gone.txt", "bad.txt"]));
+    let head_tree_b = tree(&f.repo);
     assert!(!has(&head_tree_b, "gone.txt"), "{head_tree_b}");
     assert!(has(&head_tree_b, "bad.txt"), "{head_tree_b}");
     assert!(has(&staged(&f.repo), "pre_staged.txt"));
@@ -1928,26 +1902,68 @@ fn local_commit_rollback_preserves_unrelated_staged_work_and_handles_staging_fai
         "if test -f \"$HOME/block-unborn\"; then echo 'unborn-hook-fail' >&2; exit 1; fi",
     );
     fs::write(f.root.join("block-unborn"), "").unwrap();
-    let unborn_fail = worker(&unborn, &unborn_id)
-        .args(["commit", "--message"])
-        .arg(f.root.join("msg"))
-        .arg("first.txt")
-        .output()
-        .unwrap();
-    assert!(!unborn_fail.status.success());
+    assert!(!commit_files(&unborn, &unborn_id, &["first.txt"])
+        .status
+        .success());
     let unborn_staged = staged(&unborn);
     assert!(has(&unborn_staged, "unrelated.txt"), "{unborn_staged}");
     assert!(!has(&unborn_staged, "first.txt"), "{unborn_staged}");
 
     fs::remove_file(f.root.join("block-unborn")).unwrap();
-    ok(worker(&unborn, &unborn_id)
-        .args(["commit", "--message"])
-        .arg(f.root.join("msg"))
-        .arg("first.txt")
-        .output()
-        .unwrap());
-    let unborn_tree = git_out(&unborn, &["ls-tree", "--name-only", "HEAD"]);
+    ok(commit_files(&unborn, &unborn_id, &["first.txt"]));
+    let unborn_tree = tree(&unborn);
     assert!(has(&unborn_tree, "first.txt"), "{unborn_tree}");
     assert!(!has(&unborn_tree, "unrelated.txt"), "{unborn_tree}");
     assert!(has(&staged(&unborn), "unrelated.txt"));
+
+    // Case D: partially staged Unicode filename is refused with index & worktree intact.
+    let uni = "note\u{2014}caf\u{00e9}.txt";
+    fs::write(f.repo.join(uni), "staged-v1\n").unwrap();
+    git_out(&f.repo, &["add", "--", &format!(":(literal){uni}")]);
+    fs::write(f.repo.join(uni), "worktree-v2\n").unwrap();
+    let uni_refused = commit_files(&f.repo, &id, &[uni]);
+    assert!(!uni_refused.status.success());
+    assert!(
+        String::from_utf8_lossy(&uni_refused.stderr).contains("already staged"),
+        "{}",
+        String::from_utf8_lossy(&uni_refused.stderr)
+    );
+    assert_eq!(
+        git_out(&f.repo, &["show", &format!(":{uni}")]),
+        "staged-v1\n"
+    );
+    assert_eq!(
+        fs::read_to_string(f.repo.join(uni)).unwrap(),
+        "worktree-v2\n"
+    );
+    assert!(has(&staged(&f.repo), uni));
+
+    // Case E: bracketed filename affects only [a].txt on rollback & commit, never sibling a.txt.
+    fs::write(f.repo.join("a.txt"), "staged-a\n").unwrap();
+    git_out(&f.repo, &["add", "--", ":(literal)a.txt"]);
+    fs::write(f.repo.join("a.txt"), "worktree-a\n").unwrap();
+    fs::write(f.repo.join("[a].txt"), "bracket-a\n").unwrap();
+    fs::write(f.root.join("block-hook"), "").unwrap();
+    assert!(!commit_files(&f.repo, &id, &["[a].txt"]).status.success());
+    let staged_e = staged(&f.repo);
+    assert!(!has(&staged_e, "[a].txt"), "{staged_e}");
+    assert!(has(&staged_e, "a.txt"), "{staged_e}");
+    assert_eq!(git_out(&f.repo, &["show", ":a.txt"]), "staged-a\n");
+    assert_eq!(
+        fs::read_to_string(f.repo.join("a.txt")).unwrap(),
+        "worktree-a\n"
+    );
+
+    fs::remove_file(f.root.join("block-hook")).unwrap();
+    ok(commit_files(&f.repo, &id, &["[a].txt"]));
+    let head_tree_e = tree(&f.repo);
+    assert!(has(&head_tree_e, "[a].txt"), "{head_tree_e}");
+    assert!(!has(&head_tree_e, "a.txt"), "{head_tree_e}");
+    assert_eq!(git_out(&f.repo, &["show", "HEAD:[a].txt"]), "bracket-a\n");
+    assert!(has(&staged(&f.repo), "a.txt"));
+    assert_eq!(git_out(&f.repo, &["show", ":a.txt"]), "staged-a\n");
+    assert_eq!(
+        fs::read_to_string(f.repo.join("a.txt")).unwrap(),
+        "worktree-a\n"
+    );
 }

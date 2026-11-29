@@ -226,7 +226,13 @@ impl<'a> Remote<'a> {
                 "file transfer failed"
             );
         }
-        let words = |names: &[&str]| names.iter().map(|p| quote(p)).collect::<Vec<_>>().join(" ");
+        let words = |names: &[&str]| {
+            names
+                .iter()
+                .map(|p| quote(&literal_pathspec(p)))
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
         let mut script = String::from("set -eu\n");
         if !removed.is_empty() {
             script.push_str(&format!("git rm -- {}\n", words(&removed)));
@@ -264,9 +270,12 @@ impl<'a> Remote<'a> {
                 ensure!(!w.join(p).try_exists()?, "deleted path reappeared: {p}");
             }
         }
-        let paths: Vec<_> = files.iter().map(|f| f.to_str().unwrap()).collect();
+        let paths: Vec<String> = files
+            .iter()
+            .map(|f| literal_pathspec(f.to_str().unwrap()))
+            .collect();
         let mut args = vec!["restore", "--staged", "--source", &tip, "--"];
-        args.extend(paths);
+        args.extend(paths.iter().map(String::as_str));
         state::git(w, &args)?;
         state::git(w, &["merge", "--ff-only", &tip])?;
         gates::output(&mut gates::ssh(
@@ -349,6 +358,10 @@ pub struct Report {
     pub path: String,
     pub builder: String,
 }
+fn literal_pathspec(path: &str) -> String {
+    format!(":(literal){path}")
+}
+
 fn validate_commit_files<'a>(
     w: &Path,
     msg: &str,
@@ -357,8 +370,9 @@ fn validate_commit_files<'a>(
 ) -> Result<(Vec<&'a str>, Vec<&'a str>, bool)> {
     ensure!(!msg.trim().is_empty(), "empty commit message");
     ensure!(!files.is_empty(), "commit requires at least one path");
-    let staged: Vec<String> = state::git(w, &["diff", "--cached", "--name-only"])?
-        .lines()
+    let staged: Vec<String> = state::git(w, &["diff", "--cached", "--name-only", "-z"])?
+        .split('\0')
+        .filter(|s| !s.is_empty())
         .map(str::to_owned)
         .collect();
     if require_empty_index {
@@ -381,11 +395,13 @@ fn validate_commit_files<'a>(
             !raw.starts_with(['-', ':']) && !raw.contains(['\n', '\r']),
             "invalid git path"
         );
+        let spec = literal_pathspec(raw);
         if !require_empty_index {
-            ensure!(
-                !staged.iter().any(|s| s == raw),
-                "commit path already staged: {raw}"
-            );
+            let overlap = staged.iter().any(|s| s == raw)
+                || (!staged.is_empty()
+                    && !state::git(w, &["diff", "--cached", "--name-only", "-z", "--", &spec])?
+                        .is_empty());
+            ensure!(!overlap, "commit path already staged: {raw}");
         }
         let path = w.join(f);
         if path.try_exists()? {
@@ -396,7 +412,7 @@ fn validate_commit_files<'a>(
             );
             existing.push(raw);
         } else {
-            state::git(w, &["ls-files", "--error-unmatch", "--", raw])?;
+            state::git(w, &["ls-files", "--error-unmatch", "--", &spec])?;
             removed.push(raw);
         }
     }
@@ -416,15 +432,14 @@ fn unstage_paths(w: &Path, paths: &[&str], head_exists: bool) {
     if paths.is_empty() {
         return;
     }
-    if head_exists {
-        let mut args = vec!["reset", "-q", "HEAD", "--"];
-        args.extend(paths.iter().copied());
-        let _ = state::git(w, &args);
+    let specs: Vec<String> = paths.iter().map(|p| literal_pathspec(p)).collect();
+    let mut args = if head_exists {
+        vec!["reset", "-q", "HEAD", "--"]
     } else {
-        let mut args = vec!["rm", "--cached", "-q", "--ignore-unmatch", "--"];
-        args.extend(paths.iter().copied());
-        let _ = state::git(w, &args);
-    }
+        vec!["rm", "--cached", "-q", "--ignore-unmatch", "--"]
+    };
+    args.extend(specs.iter().map(String::as_str));
+    let _ = state::git(w, &args);
 }
 
 fn local_commit(r: &Run, msg: &str, files: &[PathBuf]) -> Result<()> {
@@ -435,25 +450,28 @@ fn local_commit(r: &Run, msg: &str, files: &[PathBuf]) -> Result<()> {
     touched.extend(removed.iter().copied());
     touched.extend(existing.iter().copied());
     if !removed.is_empty() {
+        let specs: Vec<String> = removed.iter().map(|p| literal_pathspec(p)).collect();
         let mut args = vec!["rm", "--"];
-        args.extend(removed.iter().copied());
+        args.extend(specs.iter().map(String::as_str));
         if let Err(e) = state::git(w, &args) {
             unstage_paths(w, &touched, head_exists);
             return Err(e);
         }
     }
     if !existing.is_empty() {
+        let specs: Vec<String> = existing.iter().map(|p| literal_pathspec(p)).collect();
         let mut args = vec!["add", "--"];
-        args.extend(existing.iter().copied());
+        args.extend(specs.iter().map(String::as_str));
         if let Err(e) = state::git(w, &args) {
             unstage_paths(w, &touched, head_exists);
             return Err(e);
         }
     }
+    let touched_specs: Vec<String> = touched.iter().map(|p| literal_pathspec(p)).collect();
     let mut cmd = Command::new("git");
     cmd.arg("-C").arg(w).args(["commit", "-F", "-"]);
     if has_unrelated_staged {
-        cmd.arg("--").args(&touched);
+        cmd.arg("--").args(&touched_specs);
     }
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
