@@ -464,8 +464,14 @@ fn bridge_off_vendor_usage_and_room_now_labels_and_tap_to_bridge_work() {
         gm.cards
     );
     assert!(gwords.contains("you are here"), "{gwords}");
-    assert!(gwords.contains("r12-pane · running"), "{gwords}");
-    assert!(gwords.contains("Milestone: Lead label"), "{gwords}");
+    assert!(
+        gm.text_runs.windows(2).any(|rows| {
+            rows[0].4 == "running r12-pane · 3m"
+                && rows[1].4 == "Lead label"
+                && rows[1].1 > rows[0].1
+        }),
+        "{gwords}"
+    );
     let title_run = gm
         .text_runs
         .iter()

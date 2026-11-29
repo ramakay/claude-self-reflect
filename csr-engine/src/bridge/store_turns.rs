@@ -37,6 +37,7 @@ CREATE INDEX IF NOT EXISTS idx_bridge_turn_items_turn ON bridge_turn_items(turn_
 pub(crate) struct TurnActivity {
     pub working_since: Option<f64>,
     pub event_id: Option<String>,
+    pub observed_at: Option<f64>,
 }
 
 pub(crate) struct PaneTurn {
@@ -312,6 +313,7 @@ pub(super) fn room_turns(
                 let activity = activity.entry(session).or_insert_with(|| TurnActivity {
                     working_since: None,
                     event_id: Some(format!("turn:{id}:{revision}")),
+                    observed_at: None,
                 });
                 if open_since > activity.working_since {
                     activity.working_since = open_since;
@@ -319,21 +321,31 @@ pub(super) fn room_turns(
             }
         }
         let mut latest_items = conn.prepare(
-            "SELECT origin_session, MAX(seq) FROM bridge_items
-             WHERE room = ?1 AND expires_at > ?2 AND kind != 'context_state'
-               AND (kind != 'turn' OR json_extract(data, '$.channel') = 'peer_reply')
+            "SELECT origin_session,
+                    MAX(seq) FILTER (WHERE kind != 'context_state'
+                      AND (kind != 'turn' OR json_extract(data, '$.channel') = 'peer_reply')),
+                    MAX(observed_at) FILTER (WHERE observed_at <= ?2)
+             FROM bridge_items WHERE room = ?1 AND expires_at > ?2
                AND (to_session IS NULL OR to_session = ?3 OR origin_session = ?3)
              GROUP BY origin_session",
         )?;
         for row in latest_items.query_map(params![room, now, viewer], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Option<i64>>(1)?,
+                r.get::<_, Option<f64>>(2)?,
+            ))
         })? {
-            let (session, sequence) = row?;
+            let (session, sequence, observed_at) = row?;
             if viewer == Some(session.as_str()) || peers.iter().any(|p| p.session == session) {
-                let event = &mut activity.entry(session).or_default().event_id;
-                let mut updated = event.take().unwrap_or_default();
-                updated.push_str(&format!(";item:{sequence}"));
-                *event = Some(updated);
+                let activity = activity.entry(session).or_default();
+                activity.observed_at = observed_at;
+                if let Some(sequence) = sequence {
+                    activity
+                        .event_id
+                        .get_or_insert_with(String::new)
+                        .push_str(&format!(";item:{sequence}"));
+                }
             }
         }
     }

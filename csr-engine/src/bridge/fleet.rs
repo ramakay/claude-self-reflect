@@ -476,7 +476,7 @@ fn tz_offset_secs(tz: &str) -> Option<i64> {
     }
 }
 
-fn parse_reading_at(at: &str) -> Option<i64> {
+pub(crate) fn parse_reading_at(at: &str) -> Option<i64> {
     let trimmed = at.trim();
     if trimmed.is_empty() {
         return None;
@@ -497,7 +497,10 @@ fn parse_reading_at(at: &str) -> Option<i64> {
         .map(|naive| naive.and_utc().timestamp())
 }
 
-fn latest_stored_reading<'a>(room_runs: &[&'a Run], name: &str) -> Option<&'a gates::Reading> {
+pub(crate) fn latest_stored_reading<'a>(
+    room_runs: &[&'a Run],
+    name: &str,
+) -> Option<&'a gates::Reading> {
     let mut best = None;
     for run in room_runs {
         let created_ms = (run.created * 1_000.0).round() as i64;

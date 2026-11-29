@@ -735,8 +735,7 @@ impl Composition {
                 .card
                 .nodes
                 .iter()
-                .filter_map(|n| n.working_since)
-                .map(|at| format!("{:.0}", ((self.now - at).max(0.) / 60.).floor())),
+                .flat_map(|n| super::bridge_card::node_display_lines(&self.bridge, n, self.now)),
         );
         out
     }

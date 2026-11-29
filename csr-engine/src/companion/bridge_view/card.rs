@@ -9,6 +9,7 @@ use crate::bridge::item::Provider;
 use crate::bridge::store::{PaneRoomItems, SessionRecord};
 use crate::companion::{array, masthead, neon, paths::Paths};
 
+use super::node_status::{NodeAvailability, READY_SECS};
 use super::{scope, store, BridgeRow, BridgeSnapshot, ROOM_BUDGET};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -74,6 +75,8 @@ pub struct BridgeNode {
     pub run: Option<super::runs_info::BridgeRunDetail>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_note: Option<String>,
+    #[serde(default)]
+    pub availability: NodeAvailability,
 }
 
 impl Default for BridgeNode {
@@ -94,6 +97,7 @@ impl Default for BridgeNode {
             more_count: 0,
             run: None,
             last_note: None,
+            availability: NodeAvailability::default(),
         }
     }
 }
@@ -127,6 +131,7 @@ impl BridgeNode {
             more_count,
             run: None,
             last_note: None,
+            availability: NodeAvailability::default(),
         }
     }
 
@@ -293,6 +298,8 @@ pub struct BridgeCardSnapshot {
     pub has_live_run: bool,
     #[serde(default)]
     pub item_count: usize,
+    #[serde(skip)]
+    session_activity: HashMap<String, (NodeAvailability, Option<f64>, Option<String>)>,
 }
 
 impl Default for BridgeCardSnapshot {
@@ -313,6 +320,7 @@ impl Default for BridgeCardSnapshot {
             arrival: None,
             has_live_run: false,
             item_count: 0,
+            session_activity: HashMap::new(),
         }
     }
 }
@@ -409,6 +417,25 @@ impl BridgeCardSnapshot {
                     rows,
                     now,
                 ));
+                let live_pid = peer
+                    .agent_pid
+                    .is_some_and(|pid| scope::is_agent_process_alive(pid, peer.agent_started_at));
+                let turn = items.activity.get(&peer.session);
+                card.session_activity.insert(
+                    peer.session.clone(),
+                    (
+                        NodeAvailability {
+                            seen: Some(peer.last_seen),
+                            ready_until: (live_pid && peer.last_seen <= now)
+                                .then_some(peer.last_seen + READY_SECS),
+                            last_event: turn.and_then(|t| t.observed_at),
+                            muted_until: peer.muted_until,
+                            ..NodeAvailability::default()
+                        },
+                        turn.and_then(|t| t.working_since),
+                        turn.and_then(|t| t.event_id.clone()),
+                    ),
+                );
             }
         }
         let viewer_provider = card.viewer();
@@ -482,6 +509,17 @@ impl BridgeCardSnapshot {
                 if !node.state.is_empty() {
                     target.state = node.state;
                 }
+                target.compacting_seconds = target.compacting_seconds.max(node.compacting_seconds);
+                let a = &mut target.availability;
+                let b = node.availability;
+                let latest = |a: Option<f64>, b: Option<f64>| match (a, b) {
+                    (Some(a), Some(b)) => Some(a.max(b)),
+                    _ => a.or(b),
+                };
+                a.seen = latest(a.seen, b.seen);
+                a.last_event = latest(a.last_event, b.last_event);
+                a.ready_until = latest(a.ready_until, b.ready_until);
+                a.muted_until = latest(a.muted_until, b.muted_until);
                 if let Some(ws) = node.working_since {
                     target.working_since =
                         Some(target.working_since.map_or(ws, |prev| prev.max(ws)));
@@ -597,7 +635,7 @@ impl BridgeSnapshot {
             .room
             .as_deref()
             .filter(|_| self.enabled)
-            .map(|room| super::runs_info::load_room_context(&paths.keep, repo, room))
+            .map(|room| super::runs_info::load_room_context(&paths.keep, repo, room, data, now))
             .unwrap_or_default();
         self.card.has_live_run = room_ctx.has_live_run;
 
@@ -636,19 +674,13 @@ impl BridgeSnapshot {
                 }
                 self.card.nodes.push(node);
             } else {
-                let parent_ws = node.working_since;
-                let parent_ev = node.event_id.clone();
-                for (idx, sid) in node.sessions.iter().enumerate() {
+                for sid in &node.sessions {
                     let mut single = BridgeNode::new(node.lane, "", vec![sid.clone()]);
                     single.is_self = !bare.is_empty() && sid == bare;
                     if let Some(cw) = self.context_windows.iter().find(|w| {
                         w.session == *sid && (0. ..=600.).contains(&(now - w.observed_at))
                     }) {
                         single.state = format!("window {:.0}% full", cw.percent);
-                    }
-                    if idx == 0 {
-                        single.working_since = parent_ws;
-                        single.event_id = parent_ev.clone();
                     }
                     single.last_note =
                         BridgeCardSnapshot::latest_note_for(&single.sessions, &self.rows);
@@ -660,15 +692,26 @@ impl BridgeSnapshot {
         let mut stopped: Vec<_> = room_ctx
             .workers
             .iter()
-            .filter(|(_, worker)| worker.recent_loop_stop)
+            .filter(|(_, worker)| {
+                worker.loop_stop_until.is_some() || worker.ceiling_until.is_some()
+            })
             .collect();
         stopped.sort_unstable_by_key(|&(sid, _)| sid);
         for (sid, worker) in stopped {
+            let same_lane = self.card.nodes.iter().any(|node| {
+                node.lane.provider() == Some(worker.provider)
+                    && node
+                        .sessions
+                        .first()
+                        .and_then(|session| room_ctx.lane(worker.provider, session))
+                        == Some(worker.detail.lane.as_str())
+            });
             if !self
                 .card
                 .nodes
                 .iter()
                 .any(|node| node.sessions.contains(sid))
+                && (worker.loop_stop_until.is_some() || !same_lane)
             {
                 self.card.nodes.push(BridgeNode::new(
                     BridgeLane::for_provider(worker.provider),
@@ -678,6 +721,7 @@ impl BridgeSnapshot {
             }
         }
 
+        let mut session_activity = std::mem::take(&mut self.card.session_activity);
         for node in &mut self.card.nodes {
             let sid = node.sessions.first().cloned().unwrap_or_default();
             let sid = sid.as_str();
@@ -687,6 +731,19 @@ impl BridgeSnapshot {
                 node.is_self = true;
             }
             let provider = node.lane.provider().unwrap_or(Provider::Agy);
+            if let Some((availability, working_since, event_id)) = session_activity.remove(sid) {
+                node.availability = availability;
+                node.working_since = working_since;
+                node.event_id = event_id;
+            }
+            if let Some(lane) = room_ctx
+                .lane(provider, sid)
+                .and_then(|lane| room_ctx.lanes.get(&(provider, lane.to_owned())))
+            {
+                node.availability.running = lane.running.clone();
+                node.availability.ceiling_until = lane.ceiling_until;
+                node.availability.quota = lane.quota.clone();
+            }
             let lead_hit = lead.as_ref().filter(|info| {
                 (!sid.is_empty() && info.origin.session == sid)
                     || (node.is_self && info.origin.session == bare)
@@ -729,8 +786,8 @@ impl BridgeSnapshot {
 
             if let Some(worker) = worker_hit {
                 node.run = Some(worker.detail.clone());
-                if node.working_since.is_none() {
-                    node.working_since = worker.working_since;
+                if worker.ceiling_until.is_none() {
+                    node.availability.loop_stop_until = worker.loop_stop_until;
                 }
                 if node.state.is_empty() || worker.detail.state == "looping, stopped" {
                     node.state = worker.detail.state.clone();
@@ -742,6 +799,14 @@ impl BridgeSnapshot {
             if node.last_note.is_none() && !sid.is_empty() {
                 node.last_note = BridgeCardSnapshot::latest_note_for(&node.sessions, &self.rows);
             }
+            if provider == Provider::Claude && (node.is_self || self.enabled) {
+                node.compacting_seconds = if node.is_self {
+                    figure["compacting"]["elapsed"].as_f64().map(|s| s as u64)
+                } else {
+                    super::super::sources::compacting_since(paths, sid, now)
+                        .map(|at| (now - at).max(0.) as u64)
+                };
+            }
             if node.is_self && provider == Provider::Claude {
                 if node.sessions.is_empty() && !viewer_sid.is_empty() {
                     node.sessions.push(viewer_sid.to_owned());
@@ -750,8 +815,6 @@ impl BridgeSnapshot {
                 if !cs.is_empty() {
                     node.state = cs;
                 }
-                node.compacting_seconds =
-                    figure["compacting"]["elapsed"].as_f64().map(|s| s as u64);
             }
         }
 

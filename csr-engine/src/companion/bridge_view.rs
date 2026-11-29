@@ -58,6 +58,7 @@ pub(super) fn attach_running_tool(
 }
 
 mod card;
+pub(crate) mod node_status;
 mod runs_info;
 pub use card::{BridgeCardSnapshot, BridgeGauge, BridgeLane, BridgeNode};
 pub use runs_info::BridgeRunDetail;

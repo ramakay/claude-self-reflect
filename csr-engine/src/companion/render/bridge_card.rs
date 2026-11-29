@@ -4,6 +4,7 @@ use super::instrument::{panel, single, IW, IX, P};
 use super::instrument_gfx::*;
 use super::observation::ObsCard;
 use super::theme::{self, Tokens, S2};
+use crate::companion::bridge_view::node_status;
 use crate::companion::bridge_view::{BridgeLane, BridgeNode, BridgeRow, BridgeSnapshot};
 use chrono::{Local, TimeZone};
 
@@ -92,13 +93,13 @@ pub(crate) fn reading_age(at: f64, now: f64) -> String {
 
 pub(super) fn deadlines(b: &BridgeSnapshot, context_at: Option<f64>, now: f64, due: &mut Vec<f64>) {
     let minute = |at: f64| at + 60. * (((now - at).max(0.) / 60.).floor() + 1.);
-    due.extend(
-        b.card
-            .nodes
-            .iter()
-            .filter_map(|n| n.working_since)
-            .map(minute),
-    );
+    for node in &b.card.nodes {
+        if uses_peer_status(b, node) {
+            node_status::deadlines(node, now, due);
+        } else if let Some(at) = node.working_since {
+            due.push(minute(at));
+        }
+    }
     for at in context_at
         .into_iter()
         .chain(b.context_windows.iter().map(|w| w.observed_at))
@@ -218,7 +219,11 @@ pub(super) fn node_subline(n: &BridgeNode, is_last: bool, folded_nodes: usize) -
     }
 }
 
-pub(super) fn activity(n: &BridgeNode, now: f64) -> String {
+pub(super) fn uses_peer_status(b: &BridgeSnapshot, n: &BridgeNode) -> bool {
+    b.enabled && !n.is_self
+}
+
+fn legacy_activity(n: &BridgeNode, now: f64) -> String {
     if let Some(elapsed) = n.compacting_seconds {
         format!("Compacting · {elapsed}s")
     } else if let Some(at) = n.working_since {
@@ -230,18 +235,46 @@ pub(super) fn activity(n: &BridgeNode, now: f64) -> String {
     }
 }
 
-pub(super) fn node_state_line(n: &BridgeNode, now: f64) -> String {
-    let act = activity(n, now);
-    if n.state == "running" && !act.is_empty() && act != "idle" {
-        return act;
-    }
-    if !n.state.is_empty() && !act.is_empty() && act != "idle" && n.state != act {
-        format!("{} · {act}", n.state)
-    } else if !n.state.is_empty() {
-        n.state.clone()
+pub(super) fn legacy_state_line(n: &BridgeNode, now: f64) -> String {
+    let activity = legacy_activity(n, now);
+    let active = !activity.is_empty() && activity != "idle";
+    if n.state.is_empty() || (n.state == "running" && active) {
+        activity
+    } else if active && n.state != activity {
+        format!("{} · {activity}", n.state)
     } else {
-        act
+        n.state.clone()
     }
+}
+
+fn legacy_draw_lines(n: &BridgeNode, now: f64) -> [Option<String>; 2] {
+    let activity = legacy_activity(n, now);
+    let show_state =
+        !n.state.is_empty() && !(n.state == "running" && activity.starts_with("working"));
+    let show_activity =
+        !activity.is_empty() && activity != n.state && (activity != "idle" || !show_state);
+    [
+        show_state.then(|| n.state.clone()),
+        show_activity.then_some(activity),
+    ]
+}
+
+pub(super) fn node_display_lines(
+    b: &BridgeSnapshot,
+    n: &BridgeNode,
+    now: f64,
+) -> impl Iterator<Item = String> {
+    let lines = if uses_peer_status(b, n) {
+        let (state, time) = node_status::lines(n, now);
+        let context = || {
+            (n.state.starts_with("window ") || n.state.starts_with("context "))
+                .then(|| n.state.clone())
+        };
+        [Some(state), time.or_else(context)]
+    } else {
+        legacy_draw_lines(n, now)
+    };
+    lines.into_iter().flatten().filter(|s| !s.is_empty())
 }
 
 pub(super) fn node_lines(b: &BridgeSnapshot, now: f64) -> Vec<String> {
@@ -249,11 +282,16 @@ pub(super) fn node_lines(b: &BridgeSnapshot, now: f64) -> Vec<String> {
     let total = b.card.nodes.len();
     for (index, n) in b.card.nodes.iter().enumerate() {
         let sub = node_subline(n, index + 1 == total, b.card.folded_nodes);
-        let state = node_state_line(n, now);
         let title = if n.name.is_empty() {
             n.harness.as_str()
         } else {
             n.name.as_str()
+        };
+        let peer_status = uses_peer_status(b, n);
+        let state = if peer_status {
+            String::new()
+        } else {
+            legacy_state_line(n, now)
         };
         lines.push(
             [title, sub.as_str(), state.as_str()]
@@ -262,6 +300,9 @@ pub(super) fn node_lines(b: &BridgeSnapshot, now: f64) -> Vec<String> {
                 .collect::<Vec<_>>()
                 .join(" · "),
         );
+        if peer_status {
+            lines.extend(node_display_lines(b, n, now));
+        }
     }
     lines
 }
@@ -437,27 +478,17 @@ pub(super) fn draw_nodes(
             );
             next_y += 16.;
         }
-        let act = activity(n, now);
-        let mut state_lines: Vec<String> = Vec::new();
-        if !n.state.is_empty() && !(n.state == "running" && act.starts_with("working")) {
-            let s = if f.width(&n.state, meta_st) <= max_text {
-                n.state.clone()
-            } else {
-                n.state
-                    .strip_prefix("Neon ")
+        for line in node_display_lines(b, n, now) {
+            let display = if n.lane == BridgeLane::Neon && f.width(&line, meta_st) > max_text {
+                line.strip_prefix("Neon ")
                     .and_then(|s| s.split(" · ").next())
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| n.state.clone())
+                    .unwrap_or(&line)
+            } else {
+                &line
             };
-            state_lines.push(s);
-        }
-        if !act.is_empty() && !(act == "idle" && !state_lines.is_empty()) && act != n.state {
-            state_lines.push(act);
-        }
-        for line in state_lines.into_iter().take(2) {
             canvas.text(
                 f,
-                &f.fit(&line, meta_st, max_text),
+                &f.fit(display, meta_st, max_text),
                 x,
                 next_y,
                 meta_st,

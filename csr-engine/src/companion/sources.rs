@@ -457,7 +457,7 @@ pub fn set_compaction_scan_budget(budget: std::time::Duration) {
     );
 }
 
-pub fn compacting_info(paths: &Paths, sid: &str, now: f64, persist: bool) -> Value {
+fn compacting_marker(paths: &Paths, sid: &str, now: f64) -> Option<(f64, Value)> {
     let marker = paths
         .kept_file("compacting", sid)
         .map(|p| read_json(&p))
@@ -467,9 +467,17 @@ pub fn compacting_info(paths: &Paths, sid: &str, now: f64, persist: bool) -> Val
         .or_else(|| marker["at"].as_str().and_then(|s| s.parse().ok()))
         .unwrap_or(0.);
     let at = if at > 1e11 { at / 1000. } else { at };
-    if at == 0. || !at.is_finite() || now - at > 600. {
+    (at != 0. && at.is_finite() && now - at <= 600.).then_some((at, marker))
+}
+
+pub(super) fn compacting_since(paths: &Paths, sid: &str, now: f64) -> Option<f64> {
+    compacting_marker(paths, sid, now).map(|(at, _)| at)
+}
+
+pub fn compacting_info(paths: &Paths, sid: &str, now: f64, persist: bool) -> Value {
+    let Some((at, marker)) = compacting_marker(paths, sid, now) else {
         return Value::Null;
-    }
+    };
     type Scans =
         std::collections::HashMap<std::path::PathBuf, super::compaction_scan::CompactionScan>;
     static SCANS: std::sync::LazyLock<std::sync::Mutex<Scans>> =
