@@ -43,6 +43,11 @@ pub enum Until {
 }
 #[derive(Debug, Subcommand)]
 pub enum Commands {
+    /// Manage the lead for this repository room.
+    Lead {
+        #[command(subcommand)]
+        command: LeadCommand,
+    },
     /// Launch a detached worker in a dedicated worktree.
     Run(Start),
     /// Continue the same conversation by its captured id.
@@ -89,6 +94,14 @@ pub enum Commands {
     #[command(hide = true)]
     Supervise { run: String },
 }
+#[derive(Debug, Subcommand)]
+pub enum LeadCommand {
+    /// Take the lead and read the room handoff.
+    Take {
+        #[arg(long)]
+        force: bool,
+    },
+}
 fn main_tree() -> Result<PathBuf> {
     config::repo_root(&std::env::current_dir()?)
 }
@@ -113,8 +126,18 @@ fn watch(keep: &Path, id: &str, until: &Until) -> Result<()> {
     let c = config::load(keep, &config::repo_root(&r.worktree)?)?.config;
     let out = r.directory.join("outbox");
     let initial = fs::read_dir(&out)?.count();
+    let _duty = super::lead::Duty::start(keep, format!("Watch {} until {until:?}", r.label));
+    let mut lead = r.lead;
     loop {
         let r = state::read(keep, id)?;
+        if r.lead != lead {
+            println!(
+                "{} is now leading",
+                super::lead::current(keep, &r.room)
+                    .map_or_else(|| super::lead::label(r.lead.provider, None), |i| i.label)
+            );
+            lead = r.lead.clone();
+        }
         let status = observed(&r);
         if let Some(incident) = &r.guard_incident {
             println!("{status} {}", incident.reason);
@@ -171,6 +194,33 @@ pub fn run(keep: &Path, cmd: &Commands) -> Result<()> {
         bail!("this bridge command requires the lead")
     }
     match cmd {
+        Commands::Grant { run, .. }
+        | Commands::Steer { run, .. }
+        | Commands::Stop { run }
+        | Commands::Answer { run, .. }
+        | Commands::Resume { run, .. } => {
+            super::lead::require_current(keep, &state::read(keep, run)?.room)?;
+        }
+        Commands::Run(_) => super::lead::require_cwd(keep, &std::env::current_dir()?)?,
+        _ => {}
+    }
+    match cmd {
+        Commands::Lead {
+            command: LeadCommand::Take { force },
+        } => {
+            let (room, origin) = state::identity(&std::env::current_dir()?, keep, None)?;
+            let db = super::store::BridgeStore::open(&super::store::default_path(keep))?;
+            let caller = super::scope::BoundCaller { room, origin };
+            let chain = super::scope::ancestor_chain(super::scope::current_ppid());
+            let projects = dirs::home_dir()
+                .context("home directory unavailable")?
+                .join(".claude/projects");
+            println!(
+                "{}",
+                super::lead::take(keep, &projects, &db, &caller, &chain, *force)?
+            );
+            Ok(())
+        }
         Commands::Run(s) => {
             let (w, new_tree) = if let Some(w) = &s.worktree {
                 (w.canonicalize()?, None)
@@ -220,7 +270,10 @@ pub fn run(keep: &Path, cmd: &Commands) -> Result<()> {
                     .map(|i| i.reason.as_str())
                     .or(reason.as_deref())
                     .unwrap_or(&r.detail);
-                let row = json!({"lane":r.lane,"run":r.id,"lead":r.lead,"worker":r.provider,"pid":r.pid,"live":state::alive(&r),"state":observed(&r),"unguarded":r.unguarded,"reason":reason,"age_secs":(super::store::now_secs()-r.created) as u64,"last_item":r.last_item,"before":r.before,"after":r.after});
+                let lead_label = super::lead::current(keep, &r.room)
+                    .filter(|i| i.origin.session == r.lead.session)
+                    .map_or_else(|| super::lead::label(r.lead.provider, None), |i| i.label);
+                let row = json!({"lane":r.lane,"run":r.id,"lead":r.lead,"lead_label":lead_label,"worker":r.provider,"worker_label":super::lead::label(r.provider,Some(&r.model)),"pid":r.pid,"live":state::alive(&r),"state":observed(&r),"unguarded":r.unguarded,"reason":reason,"age_secs":(super::store::now_secs()-r.created) as u64,"last_item":r.last_item,"before":r.before,"after":r.after});
                 if !as_json {
                     println!(
                         "{} {} pid={} {} ({}s) lead={} {} {}",
@@ -229,7 +282,7 @@ pub fn run(keep: &Path, cmd: &Commands) -> Result<()> {
                         r.pid,
                         row["state"],
                         row["age_secs"],
-                        r.lead.provider.as_str(),
+                        lead_label,
                         r.lead.session,
                         row
                     );
@@ -289,7 +342,14 @@ pub fn run(keep: &Path, cmd: &Commands) -> Result<()> {
             let text = state::input(file)?;
             state::update(keep, run, |r| {
                 state::write(r, &format!("inbox/{number:0>3}-answer.md"), &text)?;
-                r.last_item = state::emit(keep, r, ItemKind::Answer, &text, false)?;
+                r.last_item = state::emit_numbered(
+                    keep,
+                    r,
+                    ItemKind::Answer,
+                    &text,
+                    false,
+                    Some(number.parse()?),
+                )?;
                 if r.state == "waiting on lead" {
                     r.state = "running".into();
                 }

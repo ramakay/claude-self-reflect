@@ -1,0 +1,554 @@
+//! One atomic room record owns the routing decision for all adopted runs.
+//! Per-run state files remain readable by older supervisors. Task provenance
+//! always uses the launcher, even across successive handoffs.
+use super::{
+    config, gates,
+    item::{self, ItemKind, Origin, Provider, Trust},
+    run_state::{self, Run},
+    scope::{self, BoundCaller},
+    store::{self, BridgeStore, PublishRequest},
+};
+use crate::companion::private;
+use anyhow::{bail, ensure, Context, Result};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::BTreeMap,
+    fs::{self, File},
+    io::ErrorKind,
+    path::{Path, PathBuf},
+};
+
+mod identity;
+pub(crate) mod report;
+pub(super) use identity::observe as observe_model;
+pub(crate) use identity::{label, LeadInfo};
+mod monitor;
+pub(super) use monitor::poll;
+pub(super) use monitor::Duty;
+
+#[derive(Serialize, Deserialize)]
+pub(super) struct RoomLead {
+    pub lead: Origin,
+    #[serde(default)]
+    info: Option<LeadInfo>,
+    pub launchers: BTreeMap<String, Origin>,
+    since: f64,
+    ended: bool,
+    closing_note: String,
+    handoff: String,
+    pending: bool,
+    #[serde(default)]
+    announced: bool,
+    #[serde(default)]
+    room: String,
+    #[serde(default)]
+    available: BTreeMap<String, bool>,
+    #[serde(default)]
+    checked_at: f64,
+    #[serde(default)]
+    duties: BTreeMap<String, String>,
+    #[serde(default)]
+    labels: BTreeMap<String, String>,
+    #[serde(default)]
+    previous: Vec<String>,
+}
+
+fn path(keep: &Path, room: &str) -> PathBuf {
+    keep.join("bridge-leads")
+        .join(blake3::hash(room.as_bytes()).to_hex().as_str())
+}
+
+pub(super) fn record(keep: &Path, room: &str) -> Result<Option<RoomLead>> {
+    match fs::read(path(keep, room)) {
+        Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn save(keep: &Path, room: &str, state: &RoomLead) -> Result<()> {
+    Ok(private::write_atomic(
+        &path(keep, room),
+        &serde_json::to_string(state)?,
+        keep,
+    )?)
+}
+
+pub(super) fn room_lock(keep: &Path, room: &str, try_only: bool) -> Result<File> {
+    let dir = keep.join("bridge-leads");
+    private::ensure_dir(&dir, keep)?;
+    let lock = run_state::lock(&path(keep, room).with_extension("lock"))?;
+    if try_only {
+        fs2::FileExt::try_lock_exclusive(&lock)
+            .context("Another lead operation is in progress. Try again.")?;
+    } else {
+        fs2::FileExt::lock_exclusive(&lock)?;
+    }
+    Ok(lock)
+}
+
+pub(super) fn route(keep: &Path, run: &Run) -> Result<Option<Origin>> {
+    Ok(record(keep, &run.room)?
+        .filter(|r| r.launchers.contains_key(&run.id))
+        .map(|r| r.lead))
+}
+
+pub(crate) fn current(keep: &Path, room: &str) -> Option<LeadInfo> {
+    if !scope::is_enabled(keep) {
+        return None;
+    }
+    record(keep, room)
+        .ok()
+        .flatten()
+        .filter(|r| !r.ended)
+        .and_then(|r| r.info)
+}
+
+/// Existing shells can still operate legacy rooms. After a handoff, a
+/// supervisor command must come from the process enrolled as the new lead.
+pub(super) fn require_current(keep: &Path, room: &str) -> Result<()> {
+    let Some(state) = record(keep, room)?.filter(|s| !s.handoff.is_empty()) else {
+        return Ok(());
+    };
+    ensure!(
+        !state.ended,
+        "This lead session ended. Take the lead first."
+    );
+    let db = BridgeStore::open(&store::default_path(keep))?;
+    let scope::BindResult::Bound(caller) = scope::bind_mcp(&db) else {
+        bail!("Use the current lead session.")
+    };
+    let session = db
+        .session_by_id(&caller.origin.session)?
+        .context("Unenrolled lead session.")?;
+    ensure!(
+        caller.room == room
+            && caller.origin.session == state.lead.session
+            && scope::ancestor_chain(scope::current_ppid())
+                .iter()
+                .any(|p| Some(p.pid) == session.agent_pid
+                    && Some(p.started_at_us) == session.agent_started_at),
+        "This command belongs to the current room lead."
+    );
+    Ok(())
+}
+
+pub(super) fn require_cwd(keep: &Path, cwd: &Path) -> Result<()> {
+    if let Some((room, _)) = scope::resolve_room(
+        cwd,
+        std::time::Instant::now() + std::time::Duration::from_millis(150),
+    ) {
+        require_current(keep, &room)?;
+    }
+    Ok(())
+}
+
+fn new_record(lead: Origin, since: f64) -> RoomLead {
+    RoomLead {
+        lead,
+        info: None,
+        since,
+        ended: false,
+        pending: false,
+        handoff: String::new(),
+        closing_note: String::new(),
+        launchers: BTreeMap::new(),
+        announced: false,
+        room: String::new(),
+        available: BTreeMap::new(),
+        checked_at: 0.,
+        duties: BTreeMap::new(),
+        labels: BTreeMap::new(),
+        previous: Vec::new(),
+    }
+}
+
+pub(super) fn register_run(keep: &Path, run: &Run) -> Result<()> {
+    let _guard = room_lock(keep, &run.room, false)?;
+    let mut room = match record(keep, &run.room)? {
+        Some(room) => room,
+        None => legacy(&run_state::list(keep)?, &run.room)?
+            .unwrap_or_else(|| new_record(run.lead.clone(), run.created)),
+    };
+    room.room.clone_from(&run.room);
+    room.info = Some(identity::load(
+        &BridgeStore::open(&store::default_path(keep))?,
+        &room.lead,
+    )?);
+    ensure!(
+        !room.ended && room.lead.session == run.lead.session,
+        "The room lead changed. Take the lead before launching a worker."
+    );
+    save(keep, &run.room, &room)?;
+    run_state::save(keep, run)
+}
+
+fn in_progress(run: &Run) -> bool {
+    match run.state.as_str() {
+        "starting" | "waiting on lead" => true,
+        "done" | "error" => false,
+        _ => {
+            run_state::alive(run)
+                || run
+                    .supervisor
+                    .is_some_and(|(pid, start)| scope::is_agent_process_alive(pid, Some(start)))
+        }
+    }
+}
+
+fn legacy(runs: &[Run], room: &str) -> Result<Option<RoomLead>> {
+    let live: Vec<_> = runs
+        .iter()
+        .filter(|r| r.room == room && in_progress(r))
+        .collect();
+    let last = live
+        .last()
+        .copied()
+        .or_else(|| runs.iter().rev().find(|r| r.room == room));
+    let Some(last) = last else { return Ok(None) };
+    ensure!(
+        live.iter().all(|r| r.lead.session == last.lead.session),
+        "This room has live runs owned by different leads. Resolve their ownership first."
+    );
+    Ok(Some(new_record(last.lead.clone(), last.created)))
+}
+
+fn check_idle(db: &BridgeStore, room: &str, previous: &RoomLead, now: f64) -> Result<()> {
+    if previous.ended {
+        return Ok(());
+    }
+    let origin = &previous.lead;
+    let rec = db.session_by_id(&origin.session)?;
+    if rec.as_ref().is_some_and(|s| {
+        s.left_at.is_some()
+            || s.agent_pid
+                .zip(s.agent_started_at)
+                .is_some_and(|(pid, start)| !scope::is_agent_process_alive(pid, Some(start)))
+    }) {
+        return Ok(());
+    }
+    let turn: Option<f64> = db.with_conn(|c| {
+        Ok(c.query_row(
+            "SELECT MAX(updated_at) FROM bridge_turns WHERE room=? AND session=?",
+            rusqlite::params![room, origin.session],
+            |r| r.get(0),
+        )?)
+    })?;
+    let at = turn
+        .or_else(|| rec.map(|s| s.last_seen))
+        .unwrap_or(previous.since)
+        .max(previous.since);
+    let age = (now - at).max(0.);
+    ensure!(
+        age >= 900.,
+        "{} is leading and was active {} min ago.",
+        identity::load(db, origin)?.label,
+        (age / 60.) as u64
+    );
+    Ok(())
+}
+
+pub(crate) fn take(
+    keep: &Path,
+    projects: &Path,
+    db: &BridgeStore,
+    caller: &BoundCaller,
+    chain: &[scope::ProcInfo],
+    force: bool,
+) -> Result<String> {
+    ensure!(scope::is_enabled(keep), "The bridge is disabled.");
+    ensure!(
+        std::env::var_os("CSR_BRIDGE_RUN").is_none(),
+        "Only the owner's interactive session can take the lead."
+    );
+    let enrolled = db
+        .session_by_id(&caller.origin.session)?
+        .context("Enroll this session first.")?;
+    let host = chain
+        .iter()
+        .find(|p| scope::provider_of_comm(&p.comm).is_some())
+        .context("Take the lead from an enrolled agent session.")?;
+    ensure!(
+        scope::provider_of_comm(&host.comm) == Some(caller.origin.provider)
+            && enrolled.agent_pid == Some(host.pid)
+            && enrolled.agent_started_at == Some(host.started_at_us)
+            && enrolled.left_at.is_none()
+            && enrolled.room == caller.room,
+        "The bridge could not verify this session's process."
+    );
+    let guard = room_lock(keep, &caller.room, true)?;
+    let runs = run_state::list(keep)?;
+    ensure!(
+        !runs.iter().any(
+            |r| r.conversation.as_deref() == Some(caller.origin.session.as_str())
+                || chain
+                    .iter()
+                    .any(|p| p.pid == r.pid && p.started_at_us == r.start)
+        ),
+        "A worker session cannot take the lead."
+    );
+    let now = store::now_secs();
+    let prior = match record(keep, &caller.room)? {
+        Some(state) => Some(state),
+        None => legacy(&runs, &caller.room)?,
+    };
+    if let Some(old) = &prior {
+        identity::recover_claude(db, projects, &old.lead)?;
+        if old.lead.session == caller.origin.session && !old.ended && !old.handoff.is_empty() {
+            let mut state = prior.expect("room just matched");
+            announce(keep, db, caller, &mut state, &runs)?;
+            drop(guard);
+            sync_states(keep, &runs, &state)?;
+            return Ok(state.handoff);
+        }
+        if !force && old.lead.session != caller.origin.session {
+            check_idle(db, &caller.room, old, now)?;
+        }
+    }
+    let root = config::repo_root(Path::new(&caller.origin.worktree))?;
+    identity::recover_claude(db, projects, &caller.origin)?;
+    let cfg = config::load(keep, &root)?.config;
+    let live: Vec<_> = runs
+        .iter()
+        .filter(|r| r.room == caller.room && in_progress(r))
+        .collect();
+    let old = prior.as_ref().map(|r| &r.lead);
+    let mut labels = BTreeMap::new();
+    for run in &live {
+        labels.insert(
+            run.provider.as_str().into(),
+            label(run.provider, Some(&run.model)),
+        );
+    }
+    for origin in old.into_iter().chain(std::iter::once(&caller.origin)) {
+        labels.insert(
+            origin.provider.as_str().into(),
+            identity::load(db, origin)?.label,
+        );
+    }
+    let quotas = report::quotas(&cfg, keep, Some(caller.origin.provider), &labels)?;
+    let old_name = old
+        .map(|o| identity::load(db, o))
+        .transpose()?
+        .map(|i| i.label)
+        .unwrap_or_else(|| "unassigned".into());
+    let info = identity::load(db, &caller.origin)?;
+    let message = format!(
+        "Lead moved from {old_name} to {} at {}.",
+        info.label,
+        gates::time(&cfg.defaults.timezone)?
+    );
+    let report = report::render(
+        report::Trigger::TakeLead {
+            notice: &message,
+            weekly: &quotas.summary,
+        },
+        &caller.room,
+        keep,
+        projects,
+    )?;
+    let mut state = new_record(caller.origin.clone(), now);
+    state.room.clone_from(&caller.room);
+    state.info = Some(info);
+    state.labels = labels;
+    state.available = quotas.available;
+    state.checked_at = now;
+    if let Some(previous) = prior {
+        state.launchers = previous.launchers;
+        state.previous = previous.previous;
+        if !state.previous.contains(&previous.lead.session) {
+            state.previous.push(previous.lead.session);
+        }
+    }
+    for r in &live {
+        state
+            .launchers
+            .entry(r.id.clone())
+            .or_insert_with(|| r.lead.clone());
+    }
+    state.pending = true;
+    state.handoff = report;
+    save(keep, &caller.room, &state)?;
+    announce(keep, db, caller, &mut state, &runs)?;
+    drop(guard);
+    sync_states(keep, &runs, &state)?;
+    Ok(state.handoff)
+}
+
+fn sync_states(keep: &Path, runs: &[Run], room: &RoomLead) -> Result<()> {
+    for r in runs
+        .iter()
+        .filter(|r| room.launchers.contains_key(&r.id) && in_progress(r))
+    {
+        // update re-reads the current routing under the per-run writer lock.
+        // Never hold the room lock while waiting for a supervisor's state lock.
+        run_state::update(keep, &r.id, |_| Ok(()))?;
+    }
+    Ok(())
+}
+
+pub(crate) fn publish_from_session(
+    keep: &Path,
+    db: &BridgeStore,
+    mut req: PublishRequest,
+) -> Result<store::PublishOutcome> {
+    // Numbered questions belong to the run's CLI inbox/outbox protocol.
+    // Session-authored metadata cannot acknowledge a supervisor's question.
+    if let Some(data) = req.data.as_object_mut() {
+        data.remove("question");
+    }
+    if !matches!(
+        req.kind,
+        ItemKind::Ask
+            | ItemKind::Answer
+            | ItemKind::WaitingOn
+            | ItemKind::Blocker
+            | ItemKind::Decision
+    ) || !path(keep, &req.room).is_file()
+    {
+        return db.publish(req, Some(keep));
+    }
+    let _guard = room_lock(keep, &req.room, false)?;
+    if let Some(state) = record(keep, &req.room)?.filter(|s| !s.handoff.is_empty()) {
+        if req
+            .to
+            .as_ref()
+            .is_none_or(|sid| sid == &state.lead.session || state.previous.contains(sid))
+        {
+            if let Some(run) = run_state::list(keep)?.into_iter().rev().find(|r| {
+                r.room == req.room
+                    && in_progress(r)
+                    && state.launchers.contains_key(&r.id)
+                    && r.conversation.as_deref() == Some(&req.origin.session)
+            }) {
+                req.to = Some(state.lead.session.clone());
+                req.caused_by.get_or_insert_with(|| {
+                    item::item_id(
+                        &run.room,
+                        &state.launchers[&run.id].session,
+                        ItemKind::Task,
+                        &run.task_key,
+                    )
+                });
+            }
+        }
+    }
+    db.publish(req, Some(keep))
+}
+
+fn announce(
+    keep: &Path,
+    db: &BridgeStore,
+    caller: &BoundCaller,
+    state: &mut RoomLead,
+    runs: &[Run],
+) -> Result<()> {
+    if state.announced {
+        return Ok(());
+    }
+    let message = state
+        .handoff
+        .lines()
+        .next()
+        .context("missing handoff summary")?;
+    let key = format!("lead-moved:{}", state.since.to_bits());
+    let notice = PublishRequest {
+        room: caller.room.clone(),
+        origin: caller.origin.clone(),
+        kind: ItemKind::Decision,
+        summary: message.into(),
+        data: serde_json::json!({}),
+        to: None,
+        body: None,
+        enforce_body_cap: true,
+        trust: Trust::Observed,
+        event_key: key.clone(),
+        caused_by: None,
+        observed_at: state.since,
+        ttl_secs: None,
+    };
+    db.publish(notice.clone(), Some(keep))?;
+    for run in runs
+        .iter()
+        .filter(|r| in_progress(r) && state.launchers.contains_key(&r.id))
+    {
+        let Some(sid) = &run.conversation else {
+            continue;
+        };
+        let launcher = &state.launchers[&run.id];
+        let parent = item::item_id(&run.room, &launcher.session, ItemKind::Task, &run.task_key);
+        db.publish(
+            PublishRequest {
+                event_key: format!("{key}:{}", run.id),
+                to: Some(sid.clone()),
+                caused_by: (launcher.session != caller.origin.session).then_some(parent),
+                ..notice.clone()
+            },
+            Some(keep),
+        )?;
+        super::runs::set_roles(db, &run.id, &caller.origin, run.provider, sid)?;
+    }
+    state.announced = true;
+    save(keep, &caller.room, state)
+}
+
+pub(crate) fn inject(
+    keep: &Path,
+    room: &str,
+    origin: &Origin,
+    write: impl FnOnce(&str) -> bool,
+) -> Result<bool> {
+    let pending = |s: &RoomLead| {
+        s.pending
+            && !s.ended
+            && s.lead.session == origin.session
+            && s.lead.provider == origin.provider
+    };
+    if !record(keep, room)?.as_ref().is_some_and(pending) {
+        return Ok(false);
+    }
+    let _guard = room_lock(keep, room, true)?;
+    let Some(mut state) = record(keep, room)?.filter(pending) else {
+        return Ok(false);
+    };
+    if !write(&state.handoff) {
+        bail!("handoff delivery did not flush");
+    }
+    state.pending = false;
+    save(keep, room, &state)?;
+    Ok(true)
+}
+
+pub(crate) fn ended(keep: &Path, room: &str, sid: &str) -> Result<()> {
+    if !scope::is_enabled(keep) {
+        return Ok(());
+    }
+    let _guard = room_lock(keep, room, true)?;
+    let all = run_state::list(keep)?;
+    let prior = match record(keep, room)? {
+        Some(state) => Some(state),
+        None => legacy(&all, room)?,
+    };
+    let Some(mut state) = prior.filter(|s| s.lead.session == sid && !s.ended) else {
+        return Ok(());
+    };
+    let db = BridgeStore::open_for_hook(&store::default_path(keep))?;
+    let live: Vec<_> = all
+        .iter()
+        .filter(|r| r.room == room && in_progress(r))
+        .collect();
+    state.info = Some(identity::load(&db, &state.lead)?);
+    state.room = room.into();
+    state.closing_note = format!(
+        "{} ended.\n{}",
+        state.info.as_ref().unwrap().label,
+        report::threads(&db, &state.lead, &live)?
+    );
+    for duty in state.duties.values() {
+        state.closing_note.push('\n');
+        state.closing_note.push_str(duty);
+    }
+    state.ended = true;
+    state.pending = false;
+    save(keep, room, &state)
+}

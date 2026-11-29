@@ -16,6 +16,7 @@ mod gates;
 mod guard;
 pub mod item;
 mod launch;
+pub(crate) mod lead;
 pub mod offer;
 mod pane_start;
 mod recipe;

@@ -158,6 +158,12 @@ impl BridgeGauge {
 pub struct BridgeCardSnapshot {
     #[serde(default)]
     pub viewer_provider: Option<Provider>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub room_lead: Option<Provider>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub viewer_is_lead: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub room_lead_label: Option<String>,
     /// Weekly readings stay available even for lanes with no session in this room.
     #[serde(default)]
     pub weekly: [Option<BridgeGauge>; 3],
@@ -178,6 +184,9 @@ impl Default for BridgeCardSnapshot {
         Self {
             weekly: [None; 3],
             viewer_provider: None,
+            room_lead: None,
+            viewer_is_lead: false,
+            room_lead_label: None,
             waiting_deadline: None,
             nodes: vec![BridgeNode::new(BridgeLane::Claude, "", vec![])],
             agent_count: 1,
@@ -205,6 +214,15 @@ impl BridgeCardSnapshot {
     }
 
     pub fn addressed_heading(&self) -> &'static str {
+        if self.viewer_is_lead {
+            match self.room_lead_label.as_deref() {
+                Some("AGY (Neon)") => return "For AGY (Neon) · lead",
+                Some("AGY (Orchestrator)") => return "For AGY (Orchestrator) · lead",
+                Some("Codex (Astra)") => return "For Codex (Astra) · lead",
+                Some("Claude Code (Opus)") => return "For Claude Code (Opus) · lead",
+                _ => return "For the room lead",
+            }
+        }
         match self.viewer() {
             Provider::Claude => "For Claude",
             Provider::Codex => "For Codex",
@@ -407,8 +425,22 @@ impl BridgeSnapshot {
         );
         let gemini = gemini_week(&data["limits"], now);
         self.card.weekly = [claude, codex, gemini];
+        let lead = self
+            .room
+            .as_deref()
+            .filter(|_| self.enabled)
+            .and_then(|room| crate::bridge::lead::current(&paths.keep, room));
+        self.card.room_lead = lead.as_ref().map(|o| o.origin.provider);
+        self.card.viewer_is_lead = lead.as_ref().is_some_and(|o| o.origin.session == bare);
+        self.card.room_lead_label = lead.as_ref().map(|info| info.label.clone());
         let viewer_is_claude = self.card.viewer() == Provider::Claude;
         for node in &mut self.card.nodes {
+            if let Some(info) = lead
+                .as_ref()
+                .filter(|o| BridgeLane::for_provider(o.origin.provider) == node.lane)
+            {
+                node.name = format!("{} · lead", info.label);
+            }
             node.gauge = match node.lane {
                 BridgeLane::Claude => {
                     if viewer_is_claude && node.sessions.is_empty() && !viewer_sid.is_empty() {

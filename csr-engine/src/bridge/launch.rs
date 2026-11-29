@@ -105,6 +105,7 @@ pub fn create(
     let rules = fs::read_to_string(&kit.rules)?;
     let kickoff = fs::read_to_string(&kit.kickoff)?;
     let (room, lead) = state::identity(source, keep, lead)?;
+    super::lead::require_current(keep, &room)?;
     let key = Uuid::new_v4().to_string();
     let id = state::run_id(&room, &lead, &key);
     let run_root = if l.provider == Provider::Agy {
@@ -241,7 +242,7 @@ pub fn create(
         "Use csr-engine companion bridge release from a clean tip. The builder records the release in {} with its SHA-256.\n"
     ),l.builder,b.host,b.remote_root,b.commit_repo,expand(&b.release_dir,&r));
     state::write(&r, "STUDIO.md", &guide)?;
-    state::save(keep, &r)?;
+    super::lead::register_run(keep, &r)?;
     Ok(r)
 }
 

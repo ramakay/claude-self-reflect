@@ -1174,6 +1174,16 @@ pub(crate) fn resolve_session_path(
             .unwrap_or_else(|| "unknown".to_string());
         return ConversationLookup::Found(direct.to_path_buf(), project_name);
     }
+    resolve_session_id(projects_dir, data_dir, session, project)
+}
+
+pub(crate) fn resolve_session_id(
+    projects_dir: &Path,
+    data_dir: Option<&Path>,
+    session: &str,
+    project: Option<&str>,
+) -> crate::mcp::tools::ConversationLookup {
+    use crate::mcp::tools::ConversationLookup;
     if let Some(found) = crate::import::agent_transcripts::lookup(data_dir, session, project) {
         return found;
     }

@@ -74,9 +74,13 @@ pub fn control(keep: &Path, id: &str) -> Result<PathBuf> {
 }
 pub fn read(keep: &Path, id: &str) -> Result<Run> {
     let dir = control(keep, id)?;
-    Ok(serde_json::from_slice(
+    let mut run: Run = serde_json::from_slice(
         &fs::read(dir.join("state.json")).with_context(|| format!("read run {id}"))?,
-    )?)
+    )?;
+    if let Some(lead) = super::lead::route(keep, &run)? {
+        run.lead = lead;
+    }
+    Ok(run)
 }
 pub fn save(keep: &Path, r: &Run) -> Result<()> {
     let dir = control(keep, &r.id)?;
@@ -182,7 +186,25 @@ pub fn run_id(room: &str, lead: &Origin, key: &str) -> String {
     Uuid::new_v5(&Uuid::NAMESPACE_OID, item.as_bytes()).to_string()
 }
 pub fn emit(keep: &Path, r: &Run, kind: ItemKind, text: &str, agent: bool) -> Result<String> {
+    emit_numbered(keep, r, kind, text, agent, None)
+}
+
+pub fn emit_numbered(
+    keep: &Path,
+    r: &Run,
+    kind: ItemKind,
+    text: &str,
+    agent: bool,
+    question: Option<usize>,
+) -> Result<String> {
     ensure!(scope::is_enabled(keep), "bridge disabled");
+    let _guard = super::lead::room_lock(keep, &r.room, false)?;
+    let room = super::lead::record(keep, &r.room)?;
+    let assignment = room
+        .as_ref()
+        .filter(|room| room.launchers.contains_key(&r.id));
+    let lead = assignment.map_or(&r.lead, |room| &room.lead);
+    let launcher = assignment.map_or(&r.lead, |room| &room.launchers[&r.id]);
     let peer = Origin {
         provider: r.provider,
         session: r
@@ -202,11 +224,18 @@ pub fn emit(keep: &Path, r: &Run, kind: ItemKind, text: &str, agent: bool) -> Re
         )?;
     }
     let (origin, to) = if agent {
-        (peer, &r.lead.session)
+        (peer, &lead.session)
     } else {
-        (r.lead.clone(), &peer.session)
+        (
+            if kind == ItemKind::Task {
+                launcher.clone()
+            } else {
+                lead.clone()
+            },
+            &peer.session,
+        )
     };
-    let task = item::item_id(&r.room, &r.lead.session, ItemKind::Task, &r.task_key);
+    let task = item::item_id(&r.room, &launcher.session, ItemKind::Task, &r.task_key);
     let summary = item::truncate_utf8(
         text.lines()
             .find(|s| !s.trim().is_empty())
@@ -220,7 +249,7 @@ pub fn emit(keep: &Path, r: &Run, kind: ItemKind, text: &str, agent: bool) -> Re
             origin,
             kind,
             summary,
-            data: json!({}),
+            data: question.map_or_else(|| json!({}), |n| json!({"question": n})),
             to: Some(to.clone()),
             body: Some((BodyKind::File, text.to_owned())),
             enforce_body_cap: false,
@@ -230,7 +259,8 @@ pub fn emit(keep: &Path, r: &Run, kind: ItemKind, text: &str, agent: bool) -> Re
             } else {
                 Uuid::new_v4().to_string()
             },
-            caused_by: agent.then_some(task),
+            caused_by: (agent || (kind != ItemKind::Task && launcher.session != lead.session))
+                .then_some(task),
             observed_at: store::now_secs(),
             ttl_secs: None,
         },
@@ -244,7 +274,7 @@ pub fn emit(keep: &Path, r: &Run, kind: ItemKind, text: &str, agent: bool) -> Re
         super::runs::set_roles(
             &db,
             &r.id,
-            &r.lead,
+            lead,
             r.provider,
             r.conversation.as_deref().unwrap(),
         )?;

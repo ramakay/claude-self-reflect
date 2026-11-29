@@ -199,6 +199,7 @@ pub fn tail_default() -> usize {
         return 0;
     }
     let now = store::now_secs();
+    super::lead::poll(&keep, now);
     let codex_dir = dirs::home_dir().map(|h| install_codex::codex_home(&h));
     match codex_dir {
         Some(dir) if dir.is_dir() => tail_once(&keep, &dir, now).unwrap_or(0),
@@ -393,6 +394,9 @@ pub fn tail_once(keep: &Path, codex_dir: &Path, now: f64) -> Result<usize> {
                 continue;
             }
             let has_peer = store.has_other_active_peer(room, sid, now).unwrap_or(false);
+            if rec_type == "turn_context" {
+                let _ = super::lead::observe_model(&store, &origin, payload["model"].as_str());
+            }
             let live = events::Room::new(&store, keep, room, &origin, now, has_peer);
 
             // Capture user prompt text for subscriber-gated `turn` items.
@@ -679,6 +683,16 @@ pub fn handle_hook_at(
         .unwrap_or_else(|| read_turn_key(keep, sid, &Default::default(), now));
 
     match event {
+        "session-end" => {
+            if let Some((room, _)) = input
+                .cwd
+                .as_deref()
+                .and_then(|cwd| scope::resolve_room(Path::new(cwd), Instant::now() + ROOM_BUDGET))
+            {
+                super::lead::ended(keep, &room, sid)?;
+            }
+            Ok(false)
+        }
         "session-start" => {
             if let Some((room, worktree)) = input
                 .cwd
@@ -710,7 +724,14 @@ pub fn handle_hook_at(
                     session: sid.to_string(),
                     worktree,
                 };
-                let _ = store::ensure_enrolled(&store, &room, &origin, agent, now);
+                if store::ensure_enrolled(&store, &room, &origin, agent, now)?
+                    && super::lead::inject(keep, &room, &origin, |block| {
+                        let payload = json!({"hookSpecificOutput":{"hookEventName":"UserPromptSubmit","additionalContext":block}});
+                        writeln!(writer, "{payload}").is_ok() && writer.flush().is_ok()
+                    })?
+                {
+                    return Ok(true);
+                }
             }
             let Some((block, ids)) = store.prepare_push(sid, now)? else {
                 return Ok(false);

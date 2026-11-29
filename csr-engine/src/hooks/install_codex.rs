@@ -69,6 +69,7 @@ pub fn merge_codex_hooks(doc: &mut Value, binary: &Path) -> bool {
 
     let specs = [
         ("SessionStart", "session-start", None),
+        ("SessionEnd", "session-end", None),
         ("UserPromptSubmit", "prompt-submit", None),
         ("PostToolUse", "post-tool-use", Some(".*")),
         ("Stop", "stop", None),

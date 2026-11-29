@@ -61,7 +61,7 @@ fn post(keep: &Path, id: &str, slug: &str, file: &Path, ask: bool) -> Result<()>
         if !ask && slug == "ready-for-review" {
             state::write(r, "outbox/ready-for-review.md", &text)?;
         }
-        r.last_item = state::emit(
+        r.last_item = state::emit_numbered(
             keep,
             r,
             if ask {
@@ -71,6 +71,7 @@ fn post(keep: &Path, id: &str, slug: &str, file: &Path, ask: bool) -> Result<()>
             },
             &text,
             true,
+            ask.then_some(n),
         )?;
         if ask {
             r.state = "waiting on lead".into();

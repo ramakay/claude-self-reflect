@@ -316,6 +316,7 @@ pub(super) fn run(keep: &Path, requested: Option<&str>) -> Result<()> {
         "verify requires the lead"
     );
     let cwd = std::env::current_dir()?;
+    super::lead::require_cwd(keep, &cwd)?;
     let work = PathBuf::from(state::git(&cwd, &["rev-parse", "--show-toplevel"])?);
     let config = config::load(keep, &config::repo_root(&work)?)?.config;
     let recipe = config
@@ -323,6 +324,7 @@ pub(super) fn run(keep: &Path, requested: Option<&str>) -> Result<()> {
         .get(RECIPE)
         .context("missing install-csr-engine recipe")?;
     let tip = resolve_tip(&work, requested)?;
+    let _duty = super::lead::Duty::start(keep, format!("Verify running on {}", &tip[..8]));
     let path = stamp_path(keep, &tip);
     let root = path.parent().unwrap();
     private::ensure_dir(root, root)?;

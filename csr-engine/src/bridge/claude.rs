@@ -538,7 +538,15 @@ pub fn deliver_on_prompt_at(
             Ok(true)
         );
         if enrolled {
+            let _ = super::lead::observe_model(&store, &origin, input.model.as_deref());
             let _ = store.begin_turn(&room, &origin, &turn_key, input.prompt.as_deref(), now);
+            if super::lead::inject(keep, &room, &origin, |block| {
+                writeln!(writer, "{block}").is_ok() && writer.flush().is_ok()
+            })
+            .unwrap_or(false)
+            {
+                return true;
+            }
         }
 
         // L005: capture `turn` prompt ONLY when an active subscriber exists.

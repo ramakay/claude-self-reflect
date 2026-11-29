@@ -334,6 +334,7 @@ CREATE TABLE IF NOT EXISTS bridge_sessions (
     left_at REAL
 );
 
+CREATE TABLE IF NOT EXISTS bridge_session_models (session TEXT PRIMARY KEY, model TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS bridge_items (
     seq INTEGER PRIMARY KEY AUTOINCREMENT,
     id TEXT NOT NULL UNIQUE,
@@ -1515,7 +1516,12 @@ fn push_priority(
 /// asker with `caused_by = ask_id`) is delivered so answers reach the asker.
 pub(super) fn is_chain_echo_for(item: &BridgeItem, recipient: &str) -> bool {
     if item.origin.session == recipient {
-        return true;
+        // The relay records a local meter transition for the owning session.
+        // Agent-published items cannot set Observed trust.
+        return !(item.kind == ItemKind::ContextState
+            && item.trust == Trust::Observed
+            && item.data["local_weekly_gate"] == true
+            && item.to.as_deref() == Some(recipient));
     }
     if item.to.as_deref() == Some(recipient) {
         return false;

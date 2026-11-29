@@ -1271,6 +1271,55 @@ fn ask_of(raw: &str) -> Result<Ask, &'static str> {
     Ok(Ask { text, pasted })
 }
 
+pub(crate) fn handoff_owner_quotes(parsed: &ParsedTranscript) -> (Vec<String>, Vec<String>) {
+    let asks = walk_prompts(
+        parsed,
+        &TranscriptRequest::default(),
+        false,
+        ask_noise_class,
+        &mut |entry, plain| {
+            if entry.is_sidechain {
+                return Err("sidechain");
+            }
+            ask_of(plain)
+        },
+    )
+    .rows
+    .into_iter()
+    .rev()
+    .filter_map(|r| r.extra.map(|a| a.text));
+    let mut newest = Vec::new();
+    let mut standing = Vec::new();
+    for ask in asks {
+        if newest.len() < 3 {
+            newest.push(ask.clone());
+        }
+        for line in ask.lines().map(str::trim) {
+            if standing.len() == 4 {
+                break;
+            }
+            let lower = line.to_ascii_lowercase();
+            if [
+                "always ",
+                "never ",
+                "from now on",
+                "standing rule",
+                "for every ",
+            ]
+            .iter()
+            .any(|prefix| lower.starts_with(prefix))
+                && !standing.iter().any(|prior| prior == line)
+            {
+                standing.push(line.to_owned());
+            }
+        }
+        if newest.len() == 3 && standing.len() == 4 {
+            break;
+        }
+    }
+    (newest, standing)
+}
+
 fn render_yourasks(parsed: &ParsedTranscript, req: &TranscriptRequest) -> ViewData {
     // `include_system` does not apply: the view is always the human's words.
     let walk = walk_prompts(parsed, req, false, ask_noise_class, &mut |_, plain| {

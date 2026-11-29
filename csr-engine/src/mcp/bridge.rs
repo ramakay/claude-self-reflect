@@ -74,6 +74,13 @@ pub struct BridgeMuteParams {
     pub minutes: Option<f64>,
 }
 
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TakeLeadParams {
+    /// Override the current lead's activity only when the owner says "take lead anyway".
+    pub force: Option<bool>,
+}
+
 impl CsrServer {
     pub fn with_bridge_chain_for_test(mut self, chain: Vec<scope::ProcInfo>) -> Self {
         self.bridge_test_chain = Some(chain);
@@ -113,6 +120,36 @@ impl CsrServer {
 
 #[tool_router(router = bridge_tool_router, vis = "pub(super)")]
 impl CsrServer {
+    #[tool(
+        name = "csr_bridge_take_lead",
+        description = "When the owner says 'Take lead, look up last work here', call this tool with no arguments. It checks the room and weekly gates, moves live worker routing to your session and returns the owner's latest asks, runs and open threads. Use force only for an explicit 'take lead anyway'.",
+        annotations(
+            title = "Take the lead",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true
+        )
+    )]
+    async fn bridge_take_lead(
+        &self,
+        params: Parameters<TakeLeadParams>,
+    ) -> Result<CallToolResult, rmcp::ErrorData> {
+        let (keep, db, caller) = self.open_bound_bridge()?;
+        let chain = self
+            .bridge_test_chain
+            .clone()
+            .unwrap_or_else(|| scope::ancestor_chain(scope::current_ppid()));
+        let result = crate::bridge::lead::take(
+            &keep,
+            &self.projects_dir,
+            &db,
+            &caller,
+            &chain,
+            params.0.force.unwrap_or(false),
+        )
+        .map_err(|e| rmcp::ErrorData::invalid_params(store::safe_err(&e), None))?;
+        tool_result(Ok(result))
+    }
     #[tool(
         name = "csr_bridge_publish",
         description = "Publish a sanitized live bridge item (decision, file_changed, blocker, task, waiting_on, context_state, ask, or answer) to enrolled peer sessions in the same git repository. Caller identity is bound automatically.",
@@ -182,8 +219,7 @@ impl CsrServer {
             observed_at: now,
             ttl_secs: ttl,
         };
-        let outcome = store
-            .publish(req, Some(&keep))
+        let outcome = crate::bridge::lead::publish_from_session(&keep, &store, req)
             .map_err(|e| rmcp::ErrorData::invalid_params(store::safe_err(&e), None))?;
         let reply = json!({
             "id": outcome.item.id,

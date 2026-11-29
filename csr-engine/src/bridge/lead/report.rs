@@ -1,0 +1,341 @@
+use super::*;
+use crate::{
+    bridge::{
+        sanitize,
+        schema::{Config, Gate},
+    },
+    transcript,
+};
+use std::collections::BTreeSet;
+
+fn clean(raw: &str) -> String {
+    sanitize::sanitize_body(raw, false)
+        .ok()
+        .map(|(s, _)| {
+            item::truncate_utf8(&s.split_whitespace().collect::<Vec<_>>().join(" "), 240).to_owned()
+        })
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Details withheld".into())
+}
+
+fn percent_left(message: &str) -> Option<f64> {
+    let (prefix, suffix) = message.split_once('%')?;
+    let pct: f64 = prefix.split_whitespace().last()?.parse().ok()?;
+    if !(0.0..=100.0).contains(&pct) {
+        return None;
+    }
+    if suffix.starts_with(" left") {
+        Some(pct)
+    } else if suffix.starts_with(" of 7d window used") {
+        Some(100.0 - pct)
+    } else {
+        None
+    }
+}
+
+pub(super) struct Quotas {
+    pub summary: String,
+    pub available: BTreeMap<String, bool>,
+    pub left: BTreeMap<String, f64>,
+}
+
+pub(super) fn quotas(
+    cfg: &Config,
+    keep: &Path,
+    taker: Option<Provider>,
+    labels: &BTreeMap<String, String>,
+) -> Result<Quotas> {
+    let mut rows = Vec::new();
+    let mut available = BTreeMap::new();
+    let mut percentages = BTreeMap::new();
+    for provider in [Provider::Claude, Provider::Codex, Provider::Agy] {
+        let display = labels
+            .get(provider.as_str())
+            .cloned()
+            .unwrap_or_else(|| label(provider, None));
+        let mut names = BTreeSet::new();
+        for (key, gate) in &cfg.gates {
+            let applies = match gate {
+                Gate::Reading { group, window, .. } => {
+                    window == "weekly"
+                        && matches!(
+                            (provider, group.as_str()),
+                            (Provider::Claude, "Claude")
+                                | (Provider::Codex, "Codex")
+                                | (Provider::Agy, "Gemini Models")
+                        )
+                }
+                Gate::Command { .. } => cfg.lanes.values().any(|l| {
+                    let matches_provider = matches!(
+                        (&l.provider, provider),
+                        (super::super::schema::Provider::Codex, Provider::Codex)
+                            | (super::super::schema::Provider::Claude, Provider::Claude)
+                            | (super::super::schema::Provider::Agy, Provider::Agy)
+                    );
+                    matches_provider && l.gates.contains(key)
+                }),
+                _ => false,
+            };
+            if applies {
+                names.insert(key.clone());
+            }
+        }
+        let readings = gates::readings(
+            cfg,
+            keep,
+            &names.into_iter().collect::<Vec<_>>(),
+            "lead handoff",
+            "now",
+        )?;
+        let left = readings
+            .iter()
+            .filter_map(|r| percent_left(&r.message))
+            .reduce(f64::min);
+        let allowed = left.is_some_and(|pct| provider != Provider::Claude || pct > 20.)
+            && readings.iter().all(|r| !r.blocked);
+        let amount = left
+            .map(|v| format!("{v:.1}% left"))
+            .unwrap_or_else(|| "weekly quota unknown".into());
+        ensure!(
+            Some(provider) != taker || allowed,
+            "{display} cannot take the lead. {amount}. Check the weekly gate."
+        );
+        if let Some(left) = left {
+            let lane = provider.as_str().to_owned();
+            available.insert(lane.clone(), allowed);
+            percentages.insert(lane, left);
+        }
+        let duty = if provider == Provider::Claude && !allowed {
+            " (review or retrieval only)"
+        } else if !allowed {
+            " (unavailable for assignment)"
+        } else {
+            ""
+        };
+        rows.push(format!("{display} {amount}{duty}"));
+    }
+    Ok(Quotas {
+        summary: rows.join(", "),
+        available,
+        left: percentages,
+    })
+}
+
+#[derive(Default)]
+struct History {
+    asks: Vec<String>,
+    rules: Vec<String>,
+    last: Option<String>,
+}
+
+fn history(keep: &Path, projects: &Path, old: &Origin) -> History {
+    if !crate::companion::paths::valid_id(&old.session) {
+        return History::default();
+    }
+    let sid = transcript_id(old);
+    let crate::mcp::tools::ConversationLookup::Found(path, _) =
+        transcript::resolve_session_id(projects, keep.parent(), &sid, None)
+    else {
+        return History::default();
+    };
+    let opts = transcript::ParseOpts::for_view(transcript::ViewKind::YourAsks);
+    let parsed = if path
+        .extension()
+        .is_some_and(|ext| ext == "gz" || ext == "zst")
+    {
+        transcript::parse_mirrored_transcript_with(&path, opts)
+    } else {
+        transcript::parse_transcript_with(&path, opts)
+    };
+    parsed
+        .map(|p| {
+            let (asks, rules) = transcript::query::handoff_owner_quotes(&p);
+            let last = p
+                .entries
+                .iter()
+                .rev()
+                .find(|entry| {
+                    entry.role == transcript::Role::Assistant
+                        && !entry.is_sidechain
+                        && !entry.text.trim().is_empty()
+                })
+                .map(|entry| clean(&entry.text));
+            History { asks, rules, last }
+        })
+        .unwrap_or_default()
+}
+
+fn transcript_id(old: &Origin) -> String {
+    match old.provider {
+        Provider::Claude => old.session.clone(),
+        provider => format!("{}:{}", provider.as_str(), old.session),
+    }
+}
+
+pub(super) fn threads(db: &BridgeStore, old: &Origin, runs: &[&Run]) -> Result<String> {
+    let mut lines = Vec::new();
+    for run in runs {
+        if run.state == "waiting on lead" {
+            lines.push(format!("{} is waiting on the lead", clean(&run.label)));
+        }
+        let asks: Vec<(String, Option<i64>)> = db.with_conn(|c| {
+            let mut stmt = c.prepare("SELECT a.summary,json_extract(i.data,'$.question') FROM bridge_run_items a
+                LEFT JOIN bridge_items i ON a.item=i.id WHERE a.run=? AND a.kind='ask'
+                AND NOT EXISTS (SELECT 1 FROM bridge_run_questions q WHERE q.item=a.item AND q.answered_at IS NOT NULL)
+                AND NOT EXISTS (SELECT 1 FROM bridge_items b WHERE b.kind='answer' AND b.caused_by=a.item)
+                ORDER BY a.seq DESC LIMIT 12")?;
+            let rows = stmt.query_map([&run.id], |r| Ok((r.get(0)?,r.get(1)?)))?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })?;
+        for (ask, number) in asks {
+            if number.is_some_and(|n| {
+                run.directory
+                    .join(format!("inbox/{n:03}-answer.md"))
+                    .is_file()
+            }) {
+                continue;
+            }
+            lines.push(format!("{} asks: {}", clean(&run.label), clean(&ask)));
+        }
+    }
+    let duties: Vec<String> = db.with_conn(|c| {
+        let mut stmt = c.prepare("SELECT running_tool FROM bridge_turns WHERE session=? AND ended_at IS NULL AND running_tool IS NOT NULL ORDER BY updated_at DESC LIMIT 3")?;
+        let rows = stmt.query_map([&old.session], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    })?;
+    for duty in duties {
+        lines.push(format!("Lead was running {}", clean(&duty)));
+    }
+    if lines.is_empty() {
+        return Ok("No open threads recorded.".into());
+    }
+    Ok(item::truncate_utf8(&lines.join("\n"), 2048).to_owned())
+}
+
+pub(crate) enum Trigger<'a> {
+    TakeLead {
+        notice: &'a str,
+        weekly: &'a str,
+    },
+    #[allow(dead_code)] // Called by the compact hooks in the next round.
+    Compact,
+}
+
+/// Build one fresh room report. The take and compact hooks use the same
+/// quoted owner history and resolve mutable facts from their source records.
+pub(crate) fn render(
+    trigger: Trigger<'_>,
+    room: &str,
+    keep: &Path,
+    projects: &Path,
+) -> Result<String> {
+    ensure!(scope::is_enabled(keep), "The bridge is disabled.");
+    let db = BridgeStore::open(&store::default_path(keep))?;
+    let all = run_state::list(keep)?;
+    let runs: Vec<_> = all
+        .iter()
+        .filter(|r| r.room == room && in_progress(r))
+        .collect();
+    let state = match record(keep, room)? {
+        Some(state) => Some(state),
+        None => legacy(&all, room)?,
+    };
+    let old = state.as_ref().map(|s| &s.lead);
+    let mut sources = "Read current runs with bridge ps and current commits with git log -1 --oneline in the worktree.".to_owned();
+    if let Some(old) = old {
+        sources.push_str(&format!(" Read the lead transcript with csr_transcript(session={}, view=\"yourasks\") or view=\"receipt\".", serde_json::to_string(&transcript_id(old))?));
+    }
+    let (heading, quota) = match trigger {
+        Trigger::TakeLead { notice, weekly } => (notice.to_owned(), weekly.to_owned()),
+        Trigger::Compact => {
+            let state = state.as_ref().context("No lead recorded in this room.")?;
+            let root = config::repo_root(Path::new(&state.lead.worktree))?;
+            let cfg = config::load(keep, &root)?.config;
+            (
+                "Room handoff after compaction".into(),
+                quotas(&cfg, keep, None, &state.labels)?.summary,
+            )
+        }
+    };
+    let mut lines = vec![
+        heading,
+        format!("Weekly gates: {quota}"),
+        sources,
+        "Owner's newest asks (quoted history):".into(),
+    ];
+    let mut lead_history = old.map(|o| history(keep, projects, o)).unwrap_or_default();
+    if let Some(state) = &state {
+        for sid in state.previous.iter().rev().take(3) {
+            if sid == &state.lead.session {
+                continue;
+            }
+            let Some(source) = db.session_by_id(sid)? else {
+                continue;
+            };
+            let prev = Origin {
+                provider: source.provider,
+                session: source.session,
+                worktree: source.worktree,
+            };
+            let older = history(keep, projects, &prev);
+            for rule in older.rules {
+                if lead_history.rules.len() < 4 && !lead_history.rules.contains(&rule) {
+                    lead_history.rules.push(rule);
+                }
+            }
+            if lead_history.asks.is_empty() {
+                lead_history.asks = older.asks;
+            }
+        }
+    }
+    let history = lead_history;
+    if history.asks.is_empty() {
+        lines.push("No owner ask available in the lead transcript.".into());
+    }
+    lines.extend(history.asks.iter().map(|ask| format!("“{}”", clean(ask))));
+    if !history.rules.is_empty() {
+        lines.push("Owner's standing rules (quoted history):".into());
+        lines.extend(
+            history
+                .rules
+                .iter()
+                .map(|rule| format!("“{}”", clean(rule))),
+        );
+    }
+    lines.push(format!("Live runs: {}", runs.len()));
+    for r in runs.iter().take(12) {
+        let next = match r.state.as_str() {
+            "waiting on lead" => "answer the worker",
+            "starting" => "worker enrollment",
+            "denied" => "review the denial",
+            _ => "next worker note",
+        };
+        lines.push(format!(
+            "{} — {} · worker · {}. Next: {next}",
+            clean(&r.label),
+            label(r.provider, Some(&r.model)),
+            clean(&r.state)
+        ));
+    }
+    if runs.len() > 12 {
+        lines.push(format!("{} more runs in bridge ps", runs.len() - 12));
+    }
+    if let Some(old) = old {
+        lines.push(format!("Open threads:\n{}", threads(&db, old, &runs)?));
+        if let Some(state) = state.as_ref() {
+            if !state.closing_note.is_empty() {
+                lines.push(format!("Closing note:\n{}", state.closing_note));
+            } else {
+                lines.extend(state.duties.values().map(|duty| clean(duty)));
+                if let Some(last) = history.last {
+                    lines.push(format!("Lead's last update: {last}"));
+                }
+            }
+        }
+    }
+    let (scrubbed, _) = sanitize::sanitize_body(&lines.join("\n"), false)?;
+    Ok(format!(
+        "{}\n[[CSR:BRIDGE]]",
+        item::truncate_utf8(&scrubbed, 8176)
+    ))
+}

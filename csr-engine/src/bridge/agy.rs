@@ -66,8 +66,10 @@ impl AgyToolCall {
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
 pub struct AgyHookInput {
+    pub model_name: Option<String>,
     pub conversation_id: Option<String>,
     pub cwd: Option<String>,
+    pub workspace_paths: Vec<String>,
     pub invocation_num: Option<u64>,
     pub initial_num_steps: Option<u64>,
     pub tool_call: Option<AgyToolCall>,
@@ -87,6 +89,21 @@ fn is_subagent(input: &AgyHookInput) -> bool {
             .parent_conversation_id
             .as_deref()
             .is_some_and(|s| !s.trim().is_empty())
+}
+
+impl AgyHookInput {
+    fn workspace(&self) -> Option<&str> {
+        self.cwd
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                let [only] = self.workspace_paths.as_slice() else {
+                    return None;
+                };
+                Some(only.trim()).filter(|s| !s.is_empty())
+            })
+    }
 }
 
 fn write_empty(writer: &mut impl Write) {
@@ -133,11 +150,7 @@ fn build_single_edit_diff(rel_path: &str, target: &str, replacement: &str) -> Op
 }
 
 fn resolve_stdin_room(input: &AgyHookInput) -> Option<(String, String, String)> {
-    let cwd = input
-        .cwd
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())?;
+    let cwd = input.workspace()?;
     let (room, worktree) = scope::resolve_room(Path::new(cwd), Instant::now() + ROOM_BUDGET)?;
     Some((room, worktree, cwd.to_string()))
 }
@@ -159,7 +172,7 @@ pub fn handle_hook_stdio(keep: &Path, event: &str) -> Result<()> {
             keep,
             Provider::Agy,
             input.conversation_id.as_deref(),
-            input.cwd.as_deref(),
+            input.workspace(),
         );
     }
     if handle_hook_at(keep, event, &input, &mut lock, store::now_secs()).is_err() {
@@ -196,8 +209,7 @@ pub fn handle_hook_at(
     }
     if is_subagent(input)
         || input
-            .cwd
-            .as_deref()
+            .workspace()
             .is_some_and(|cwd| Path::new(cwd).starts_with(keep.join("neon/work")))
     {
         write_empty(writer);
@@ -223,7 +235,13 @@ pub fn handle_hook_at(
                         session: sid.to_string(),
                         worktree,
                     };
-                    let _ = store::ensure_enrolled(&store, &room, &origin, agent, now);
+                    if store::ensure_enrolled(&store, &room, &origin, agent, now).unwrap_or(false) {
+                        let _ = super::lead::observe_model(
+                            &store,
+                            &origin,
+                            input.model_name.as_deref(),
+                        );
+                    }
                 }
             }
             write_empty(writer);
@@ -340,7 +358,13 @@ fn handle_pre_invocation(
         );
         let prompt = input.prompt.as_deref().or(input.user_message.as_deref());
         if enrolled {
+            let _ = super::lead::observe_model(&store, &origin, input.model_name.as_deref());
             let _ = store.begin_turn(&room, &origin, &turn_key, prompt, now);
+            if super::lead::inject(keep, &room, &origin, |block| {
+                write_inject_steps(writer, block)
+            })? {
+                return Ok(true);
+            }
         }
         if enrolled
             && store

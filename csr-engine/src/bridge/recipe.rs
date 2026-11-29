@@ -236,6 +236,7 @@ pub fn run(
         "recipe requires the lead"
     );
     let cwd = std::env::current_dir()?;
+    super::lead::require_cwd(keep, &cwd)?;
     let repo = config::repo_root(&cwd)?;
     let c = config::load(keep, &repo)?.config;
     let r = c.recipes.get(name).context("unknown owner recipe")?;

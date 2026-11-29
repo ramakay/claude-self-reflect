@@ -52,6 +52,8 @@ use crate::search::cross_project::resolve_project_from_cwd;
 /// Input received from Claude Code via stdin JSON.
 #[derive(Debug, Clone, Deserialize, serde::Serialize, Default)]
 pub struct HookInput {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
     #[serde(alias = "sessionId")]
     pub session_id: Option<String>,
     #[serde(alias = "transcriptPath")]

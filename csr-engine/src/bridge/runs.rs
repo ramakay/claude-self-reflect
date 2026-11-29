@@ -9,6 +9,7 @@ const SCHEMA:&str="
 CREATE TABLE IF NOT EXISTS bridge_runs(run TEXT PRIMARY KEY,room TEXT NOT NULL,first_ask TEXT);
 CREATE TABLE IF NOT EXISTS bridge_run_items(item TEXT PRIMARY KEY,run TEXT NOT NULL,seq INTEGER NOT NULL,kind TEXT NOT NULL,sender TEXT NOT NULL,recipient TEXT,at REAL NOT NULL,summary TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS run_items_order ON bridge_run_items(run,seq);
+CREATE TABLE IF NOT EXISTS bridge_run_questions(run TEXT NOT NULL,number INTEGER NOT NULL,item TEXT NOT NULL UNIQUE,answered_at REAL,PRIMARY KEY(run,number));
 CREATE TABLE IF NOT EXISTS bridge_participants(run TEXT NOT NULL,provider TEXT NOT NULL,session TEXT NOT NULL,role TEXT NOT NULL,first_seen REAL NOT NULL,last_seen REAL NOT NULL,PRIMARY KEY(run,session,role));
 CREATE INDEX IF NOT EXISTS run_sessions ON bridge_participants(session,run);
 CREATE TABLE IF NOT EXISTS bridge_run_migrations(version INTEGER PRIMARY KEY);";
@@ -172,6 +173,29 @@ pub(super) fn record(db: &Connection, item: &mut BridgeItem, recipients: &[Strin
     if let Some(data) = item.data.as_object_mut() {
         let supplied = data.remove("bridge_run").is_some();
         if let Some(run) = run {
+            if let Some(number) = data
+                .get("question")
+                .and_then(Value::as_i64)
+                .filter(|n| (1..=999).contains(n))
+            {
+                match item.kind {
+                    super::item::ItemKind::Ask => {
+                        db.execute("INSERT OR IGNORE INTO bridge_run_questions(run,number,item) VALUES (?,?,?)",
+                            params![run,number,item.id])?;
+                    }
+                    super::item::ItemKind::Answer => {
+                        // A worker's numbered reply file and the durable receipt
+                        // refer to the same ask, including across lead changes.
+                        db.execute("UPDATE bridge_run_questions SET answered_at=?3 WHERE run=?1 AND number=?2
+                            AND EXISTS(SELECT 1 FROM bridge_participants p WHERE p.run=?1 AND p.session=?4 AND p.role='lead')",
+                            params![run,number,item.observed_at,item.origin.session])?;
+                        db.execute("UPDATE bridge_inbox SET state='acked',acked_at=?3 WHERE item_id IN
+                            (SELECT item FROM bridge_run_questions WHERE run=?1 AND number=?2 AND answered_at=?3)",
+                            params![run,number,item.observed_at])?;
+                    }
+                    _ => {}
+                }
+            }
             data.insert("bridge_run".into(), json!(run));
         } else if !supplied {
             return Ok(());

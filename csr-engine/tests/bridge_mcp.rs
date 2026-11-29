@@ -22,6 +22,9 @@ use csr_engine::storage::Storage;
 
 struct ChildGuard(std::process::Child);
 
+#[path = "support/lead_handoff.rs"]
+mod lead_handoff;
+
 impl Drop for ChildGuard {
     fn drop(&mut self) {
         let _ = self.0.kill();
@@ -134,7 +137,7 @@ fn tool_text(reply: &Value) -> Value {
 }
 
 #[tokio::test]
-async fn default_tools_stay_at_16_when_bridge_off_and_gain_4_tools_when_enabled() {
+async fn default_tools_stay_at_16_when_bridge_off_and_gain_5_tools_when_enabled() {
     assert_eq!(CsrServer::tool_count(), 16);
     let tmp = tempfile::tempdir().unwrap();
     let data_dir = tmp.path();
@@ -151,12 +154,12 @@ async fn default_tools_stay_at_16_when_bridge_off_and_gain_4_tools_when_enabled(
         .iter()
         .any(|t| t["name"].as_str().unwrap().starts_with("csr_bridge_")));
 
-    // Opted in -> 20 tools (+4 bridge tools).
+    // Opted in also exposes the room handoff.
     scope::set_enabled(&keep, true, "test", &[Provider::Claude, Provider::Agy]).unwrap();
     let on_replies =
         run_rpc_session(make_server(data_dir, None), std::slice::from_ref(&list_req)).await;
     let on_tools = on_replies[0]["result"]["tools"].as_array().unwrap();
-    assert_eq!(on_tools.len(), 20);
+    assert_eq!(on_tools.len(), 21);
     let mut bridge_names: Vec<&str> = on_tools
         .iter()
         .filter_map(|t| t["name"].as_str())
@@ -170,6 +173,7 @@ async fn default_tools_stay_at_16_when_bridge_off_and_gain_4_tools_when_enabled(
             "csr_bridge_mute",
             "csr_bridge_publish",
             "csr_bridge_pull",
+            "csr_bridge_take_lead",
         ]
     );
 }
