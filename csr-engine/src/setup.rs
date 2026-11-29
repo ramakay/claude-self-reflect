@@ -2175,16 +2175,6 @@ pub(crate) fn daemon_lock_holder(home: &Path) -> Option<u32> {
 /// own configuration and must never be written back into a plist.
 const LAUNCHD_INJECTED_ENV: [&str; 2] = ["XPC_SERVICE_NAME", "OSLogRateLimit"];
 
-/// `CSR_*` variables of one setup run (installer answers, install folder): never in the agent.
-const SETUP_ONLY_ENV: [&str; 6] = [
-    "CSR_AUTO_SETUP",
-    "CSR_SKIP_SETUP",
-    "CSR_NO_DAEMON",
-    "CSR_DREAMS_CONSENT",
-    "CSR_MODEL_LIMITS_CONSENT",
-    "CSR_INSTALL_DIR",
-];
-
 /// The `CSR_*` choices of the setup process that the daemon should keep.
 fn carried_process_env(
     vars: impl IntoIterator<Item = (String, String)>,
@@ -2192,7 +2182,7 @@ fn carried_process_env(
     vars.into_iter()
         .filter(|(key, _)| {
             key.starts_with("CSR_")
-                && !SETUP_ONLY_ENV.contains(&key.as_str())
+                && !consent::SETUP_ONLY_ENV.contains(&key.as_str())
                 && !key.starts_with("CSR_BUILD_")
         })
         .collect()
@@ -2264,7 +2254,7 @@ fn merge_agent_env(
     };
     for (source, label) in [earlier, (this_run, "this run")] {
         for (key, value) in source {
-            let foreign = [&LAUNCHD_INJECTED_ENV[..], &SETUP_ONLY_ENV[..]].concat();
+            let foreign = [&LAUNCHD_INJECTED_ENV[..], &consent::SETUP_ONLY_ENV[..]].concat();
             if key != "PATH" && !foreign.contains(&key.as_str()) {
                 merged.insert(key.clone(), (value.clone(), label));
             }

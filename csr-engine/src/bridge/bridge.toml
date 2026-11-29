@@ -1,0 +1,37 @@
+schema = 1
+lanes = {}
+
+[defaults]
+timezone = "Etc/UTC"
+watch_poll_secs = 30
+auto_handoff = false
+
+[safety]
+forbid_args = []
+forbid_grants = []
+deny = []
+agy_workdir_without_env = true
+one_implementer_per_worktree = true
+stop_only_own_pid = true
+max_live_runs = 3
+
+[gates.claude]
+kind = "reading"
+group = "Claude"
+window = "weekly"
+min_left_pct = 15
+max_age_secs = 3600
+
+[gates.codex]
+kind = "reading"
+group = "Codex"
+window = "weekly"
+min_left_pct = 10
+max_age_secs = 3600
+
+[gates.neon]
+kind = "reading"
+group = "Gemini Models"
+window = "weekly"
+min_left_pct = 25
+max_age_secs = 3600

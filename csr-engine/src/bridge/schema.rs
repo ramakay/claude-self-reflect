@@ -23,14 +23,10 @@ pub struct Config {
 pub struct Defaults {
     pub timezone: String,
     pub watch_poll_secs: u64,
-    #[serde(default = "auto_handoff_enabled")]
+    #[serde(default)]
     pub auto_handoff: bool,
     #[serde(default = "auto_handoff_margin")]
     pub auto_handoff_margin_pct: f64,
-}
-
-fn auto_handoff_enabled() -> bool {
-    true
 }
 
 fn auto_handoff_margin() -> f64 {

@@ -30,6 +30,18 @@ use crate::storage::Storage;
 
 /// The card's answer row for the dreams step.
 pub(crate) const CARD_ANSWER_KEY: &str = "setup:answer:dreams";
+const AUTO_HANDOFF_CONSENT: &str = "CSR_AUTO_HANDOFF_CONSENT";
+
+/// Variables of one setup run that must not be copied to the daemon.
+pub(super) const SETUP_ONLY_ENV: [&str; 7] = [
+    "CSR_AUTO_SETUP",
+    "CSR_SKIP_SETUP",
+    "CSR_NO_DAEMON",
+    "CSR_DREAMS_CONSENT",
+    "CSR_MODEL_LIMITS_CONSENT",
+    AUTO_HANDOFF_CONSENT,
+    "CSR_INSTALL_DIR",
+];
 
 /// What `CSR_DREAMS_CONSENT` says.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -240,6 +252,20 @@ pub(super) fn consent_steps(storage: &Storage) -> Result<()> {
     );
     if bridge_on == Some(true) {
         let _ = crate::bridge::kits::ensure_plain(&keep);
+        if let Err(error) = auto_handoff_step(
+            &keep,
+            parse_preset(std::env::var(AUTO_HANDOFF_CONSENT).ok().as_deref()),
+            is_interactive,
+            &mut |prompt, current| {
+                if current {
+                    ask_yes_default_yes(prompt)
+                } else {
+                    ask_yes_default_no(prompt)
+                }
+            },
+        ) {
+            eprintln!("  Warning: could not record the auto lead hand-off answer: {error:#}");
+        }
         if let (Some(h), Ok(exe)) = (home.as_deref(), std::env::current_exe()) {
             if crate::hooks::install_codex::install_if_codex_present(h, &exe).unwrap_or(false) {
                 eprintln!("  {}", crate::hooks::install_codex::TRUST_NOTICE);
@@ -306,6 +332,35 @@ pub(crate) fn bridge_step_with_vendors(
         Err(error) => eprintln!("  Warning: could not record the live bridge answer: {error}"),
     }
     Some(on)
+}
+
+fn auto_handoff_step(
+    keep: &std::path::Path,
+    preset: Preset,
+    interactive: bool,
+    ask: &mut dyn FnMut(&str, bool) -> bool,
+) -> Result<()> {
+    use crate::bridge::handoff_config;
+    let on = match preset {
+        Preset::Yes => true,
+        Preset::No => false,
+        Preset::Unset if !interactive => return Ok(()),
+        Preset::Unset => {
+            let current = handoff_config::defaults(keep)?.auto_handoff;
+            let (state, choices) = if current {
+                ("on", "Y/n")
+            } else {
+                ("off", "y/N")
+            };
+            ask(
+                &format!(
+                    "  Move the lead to another agent when the lead's weekly allowance runs low? (off by default) Current setting: {state}. [{choices}] "
+                ),
+                current,
+            )
+        }
+    };
+    handoff_config::set(keep, on)
 }
 
 /// Asks once whether the pane may show Claude's per-model weekly limits (Fable's share), which
@@ -719,6 +774,75 @@ mod tests {
     }
 
     // ── the live bridge question ──
+
+    #[test]
+    fn interactive_handoff_setup_writes_yes_or_no() {
+        for answer in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let keep = dir.path().join("csr-companion");
+            auto_handoff_step(&keep, Preset::Unset, true, &mut |prompt, current| {
+                assert!(prompt.contains("Move the lead to another agent"));
+                assert!(!current);
+                answer
+            })
+            .unwrap();
+            let config = std::fs::read_to_string(keep.join("bridge.toml")).unwrap();
+            let resolved = crate::bridge::config::load(&keep, dir.path()).unwrap();
+            assert_eq!(resolved.config.defaults.auto_handoff, answer);
+            assert!(resolved.config.lanes.is_empty());
+            assert!(config.contains(&format!("auto_handoff = {answer}")));
+        }
+    }
+
+    #[test]
+    fn handoff_setup_rerun_shows_and_keeps_the_current_value_until_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let keep = dir.path().join("csr-companion");
+        let never = &mut |_: &str, _: bool| panic!("unexpected prompt");
+        auto_handoff_step(&keep, Preset::Yes, false, never).unwrap();
+
+        let path = keep.join("bridge.toml");
+        let original = std::fs::read_to_string(&path)
+            .unwrap()
+            .replace("auto_handoff = true", "auto_handoff = true # owner comment");
+        std::fs::write(&path, &original).unwrap();
+        auto_handoff_step(&keep, Preset::Unset, true, &mut |prompt, current| {
+            assert!(prompt.contains("Current setting: on. [Y/n]"));
+            assert!(current);
+            current
+        })
+        .unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        auto_handoff_step(&keep, Preset::Unset, true, &mut |_, _| false).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            original.replace("auto_handoff = true", "auto_handoff = false")
+        );
+        auto_handoff_step(&keep, Preset::Yes, false, never).unwrap();
+        auto_handoff_step(&keep, Preset::No, false, never).unwrap();
+        assert!(
+            !crate::bridge::handoff_config::defaults(&keep)
+                .unwrap()
+                .auto_handoff
+        );
+    }
+
+    #[test]
+    fn unattended_handoff_setup_writes_nothing_and_keeps_an_existing_yes() {
+        let dir = tempfile::tempdir().unwrap();
+        let keep = dir.path().join("csr-companion");
+        let ask = &mut |_: &str, _: bool| panic!("unexpected prompt");
+        let path = keep.join("bridge.toml");
+        auto_handoff_step(&keep, Preset::Unset, false, ask).unwrap();
+        assert!(!path.exists());
+
+        let original = include_str!("../tests/fixtures/bridge/lead.toml")
+            .replace("[defaults]", "[defaults]\nauto_handoff = true # keep this");
+        std::fs::create_dir_all(&keep).unwrap();
+        std::fs::write(&path, &original).unwrap();
+        auto_handoff_step(&keep, Preset::Unset, false, ask).unwrap();
+        assert_eq!(std::fs::read_to_string(path).unwrap(), original);
+    }
 
     #[test]
     fn bridge_is_off_unless_a_person_says_yes() {

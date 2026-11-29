@@ -81,7 +81,7 @@ function drive(snippet, env) {
  * Everything a full offline run needs: a tarball holding a stand-in csr-engine,
  * its checksums file, and a `curl` that serves them from disk.
  */
-function buildRelease({ setupWrites, setupRecordsEnv } = {}) {
+function buildRelease({ setupWrites, setupRecordsEnv, handoffState } = {}) {
   const root = tempDir('release');
   const dirs = {};
   for (const name of ['fixtures', 'fakebin', 'pkg', 'home', 'installdir', 'outside', 'oldbin']) {
@@ -91,6 +91,13 @@ function buildRelease({ setupWrites, setupRecordsEnv } = {}) {
   mkdirSync(join(dirs.home, '.claude'));
 
   let body = '#!/bin/sh\ncase "$1" in\n  --version) echo "csr-engine 10.1.0" ;;\n';
+  if (handoffState) {
+    assert.match(handoffState, /^(off|on)$/);
+    body +=
+      '  companion)\n' +
+      '    test "$2" = bridge && test "$3" = setup-handoff-state || exit 2\n' +
+      `    printf '%s\\n' '${handoffState}' ;;\n`;
+  }
   if (setupWrites) {
     body +=
       '  setup)\n' +
@@ -107,6 +114,7 @@ function buildRelease({ setupWrites, setupRecordsEnv } = {}) {
       '    printf "consent=%s\\n" "${CSR_DREAMS_CONSENT-<unset>}" > "$HOME/setup-env.txt"\n' +
       '    printf "limits=%s\\n" "${CSR_MODEL_LIMITS_CONSENT-<unset>}" > "$HOME/setup-limits.txt"\n' +
       '    printf "bridge=%s\\n" "${CSR_BRIDGE_CONSENT-<unset>}" > "$HOME/setup-bridge.txt"\n' +
+      '    printf "handoff=%s\\n" "${CSR_AUTO_HANDOFF_CONSENT-<unset>}" > "$HOME/setup-handoff.txt"\n' +
       // The installer's own variables, which setup would copy into the launch agent.
       '    env | grep -E "^CSR_(VERSION|TARBALL|RELEASE_BASE_URL|CHECKSUMS|TTY)=" > "$HOME/setup-installer-env.txt"\n' +
       '    echo "=== Setup Complete ===" ;;\n';
@@ -214,6 +222,7 @@ function runInstall({ dirs, installDir, extraEnv = {}, pathPrefix = [], args = [
     'CSR_DREAMS_CONSENT',
     'CSR_MODEL_LIMITS_CONSENT',
     'CSR_BRIDGE_CONSENT',
+    'CSR_AUTO_HANDOFF_CONSENT',
     'CSR_TTY',
   ]) {
     delete env[name];
@@ -1045,5 +1054,37 @@ describe('install.sh: consent pass-through to setup', { skip: !HAVE_SH && 'no /b
     assert.equal(result.status, 0, result.stderr);
     assert.doesNotMatch(readFileSync(tty, 'utf8'), /Turn on the live bridge/);
     assert.equal(bridgeConsent(dirs), 'bridge=<unset>');
+    assert.doesNotMatch(readFileSync(tty, 'utf8'), /Move the lead to another agent/);
+    assert.equal(readFileSync(join(dirs.home, 'setup-handoff.txt'), 'utf8').trim(), 'handoff=<unset>');
+  });
+
+  for (const [answer, want] of [['y', 'yes'], ['n', 'no']]) {
+    test(`live bridge setup forwards auto hand-off ${want}`, () => {
+      const { dirs } = buildRelease({ setupRecordsEnv: true, handoffState: 'off' });
+      const tty = answerFile(DARWIN ? `y\nn\ny\n${answer}\n` : `y\ny\n${answer}\n`);
+
+      const result = runInstall({ dirs, extraEnv: { CSR_TTY: tty } });
+
+      assert.equal(result.status, 0, result.stderr + result.stdout);
+      assert.match(readFileSync(tty, 'utf8'), /Move the lead to another agent when the lead's weekly allowance runs low\? \(off by default\)/);
+      assert.equal(bridgeConsent(dirs), 'bridge=yes');
+      assert.equal(readFileSync(join(dirs.home, 'setup-handoff.txt'), 'utf8').trim(), `handoff=${want}`);
+    });
+  }
+
+  test('live bridge setup shows the current hand-off choice and keeps on by default', () => {
+    const { dirs } = buildRelease({ setupRecordsEnv: true, handoffState: 'on' });
+    const keep = join(dirs.home, '.claude-self-reflect', 'csr-companion');
+    mkdirSync(keep, { recursive: true });
+    writeFileSync(join(keep, 'bridge.json'), '{"on": true}');
+    const tty = answerFile(DARWIN ? 'y\nn\n\n' : 'y\n\n');
+
+    const result = runInstall({ dirs, extraEnv: { CSR_TTY: tty } });
+
+    assert.equal(result.status, 0, result.stderr + result.stdout);
+    const prompt = readFileSync(tty, 'utf8');
+    assert.doesNotMatch(prompt, /Turn on the live bridge/);
+    assert.match(prompt, /Current setting: on/);
+    assert.equal(readFileSync(join(dirs.home, 'setup-handoff.txt'), 'utf8').trim(), 'handoff=yes');
   });
 });

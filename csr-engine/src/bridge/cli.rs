@@ -53,6 +53,11 @@ pub enum BridgeCmd {
         #[arg(long)]
         json: bool,
     },
+    #[command(hide = true)]
+    SetupHandoffState {
+        #[arg(long)]
+        enabling_bridge: bool,
+    },
     /// Turn the live bridge on (`<keep>/bridge.json`).
     On,
     /// Turn the live bridge off (`<keep>/bridge.json`).
@@ -132,6 +137,13 @@ pub fn run(args: &BridgeArgs) -> Result<()> {
             Ok(())
         }
         BridgeCmd::Status { cwd, json: as_json } => run_status(&keep, cwd.as_deref(), *as_json),
+        BridgeCmd::SetupHandoffState { enabling_bridge } => {
+            if scope::consent_state(&keep).unwrap_or(*enabling_bridge) {
+                let defaults = super::handoff_config::defaults(&keep)?;
+                println!("{}", if defaults.auto_handoff { "on" } else { "off" });
+            }
+            Ok(())
+        }
         BridgeCmd::On => run_toggle(&keep, true),
         BridgeCmd::Off => run_toggle(&keep, false),
         BridgeCmd::Join {
@@ -204,6 +216,13 @@ fn run_status(keep: &std::path::Path, cwd: Option<&std::path::Path>, as_json: bo
             if enabled { "on" } else { "off" },
             if kill_switched { "on" } else { "off" }
         );
+        match super::handoff_config::defaults(keep) {
+            Ok(defaults) if defaults.auto_handoff => println!(
+                "Auto lead hand-off: on (below floor + {} points)",
+                defaults.auto_handoff_margin_pct
+            ),
+            _ => println!("Auto lead hand-off: off (setup can turn it on)"),
+        }
         println!("  vendors: {}", scope::vendor_disclosure(&vendors));
         if let Some((r, w)) = &room {
             println!("  room: {r} ({w}) — {room_peers} active peer(s)");

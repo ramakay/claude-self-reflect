@@ -15,6 +15,7 @@ pub mod config;
 pub mod fleet;
 mod gates;
 mod guard;
+pub(crate) mod handoff_config;
 pub mod item;
 pub mod kits;
 mod launch;

@@ -53,7 +53,7 @@ impl Room {
             now,
             lead,
         };
-        room.config("");
+        room.config("auto_handoff = true\n");
         room.budgets(18., 61., 49.);
         room
     }
@@ -150,6 +150,18 @@ impl Room {
 }
 
 #[test]
+fn a_missing_opt_in_keeps_the_lead_even_below_the_floor() {
+    let room = Room::new();
+    room.config("");
+    room.budgets(12., 61., 49.);
+    room.peer(Provider::Codex, true);
+    room.tick(0.);
+    assert_eq!(room.state().lead, room.lead);
+    assert!(room.items(ItemKind::Decision).is_empty());
+    assert!(room.items(ItemKind::Blocker).is_empty());
+}
+
+#[test]
 fn room_moves_to_the_best_live_provider_and_only_announces_once() {
     let room = Room::new();
     room.peer(Provider::Agy, true);
@@ -222,10 +234,10 @@ fn auto_handoff_can_be_disabled_or_use_a_custom_margin() {
     assert_eq!(room.state().lead, room.lead);
     assert!(room.items(ItemKind::Decision).is_empty());
     assert!(room.items(ItemKind::Blocker).is_empty());
-    room.config("auto_handoff_margin_pct = 2\n");
+    room.config("auto_handoff = true\nauto_handoff_margin_pct = 2\n");
     room.tick(61.);
     assert_eq!(room.state().lead, room.lead);
-    room.config("auto_handoff_margin_pct = 4\n");
+    room.config("auto_handoff = true\nauto_handoff_margin_pct = 4\n");
     room.tick(122.);
     assert_eq!(room.state().lead, codex);
 }

@@ -212,6 +212,39 @@ struct Fixture {
     keep: PathBuf,
     policy: String,
 }
+
+#[test]
+fn status_shows_the_owner_auto_handoff_setting() {
+    let f = Fixture::new();
+    assert_eq!(f.call(&["setup-handoff-state"]).trim(), "off");
+    assert!(f
+        .call(&["status"])
+        .lines()
+        .any(|line| line == "Auto lead hand-off: off (setup can turn it on)"));
+
+    let policy = f
+        .policy
+        .replace("[defaults]", "[defaults]\nauto_handoff = true");
+    fs::write(f.keep.join("bridge.toml"), policy).unwrap();
+    assert_eq!(f.call(&["setup-handoff-state"]).trim(), "on");
+    assert!(f
+        .call(&["status"])
+        .lines()
+        .any(|line| line == "Auto lead hand-off: on (below floor + 5 points)"));
+
+    let consent = f.keep.join("bridge.json");
+    fs::write(&consent, r#"{"on":false}"#).unwrap();
+    assert!(f
+        .call(&["setup-handoff-state", "--enabling-bridge"])
+        .is_empty());
+    fs::remove_file(consent).unwrap();
+    assert!(f.call(&["setup-handoff-state"]).is_empty());
+    assert_eq!(
+        f.call(&["setup-handoff-state", "--enabling-bridge"]).trim(),
+        "on"
+    );
+}
+
 impl Fixture {
     fn new() -> Self {
         let tmp = tempfile::tempdir().unwrap();

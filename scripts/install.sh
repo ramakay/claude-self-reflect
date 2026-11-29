@@ -35,7 +35,9 @@
 # dreams (CSR_DREAMS_CONSENT=yes), so setup does not ask a second time. On
 # macOS a yes is followed by the model limits question (default no), passed to
 # setup as CSR_MODEL_LIMITS_CONSENT=yes|no, and the live bridge question
-# (default no), passed to setup as CSR_BRIDGE_CONSENT=yes|no.
+# (default no), passed to setup as CSR_BRIDGE_CONSENT=yes|no. When the live
+# bridge is enabled, the auto hand-off answer reaches setup as
+# CSR_AUTO_HANDOFF_CONSENT=yes|no.
 
 set -e
 
@@ -831,9 +833,10 @@ build, so the engine cannot be built for this platform either."
     # covers the dreams and `claude -p` disclosure printed with it, so setup is
     # told not to ask again. CSR_AUTO_SETUP never sets it.
     PROMPTED_YES=no
-    # The model limits and live bridge answers from the prompts below; empty when not asked.
+    # Answers from the optional prompts below; empty when not asked.
     MODEL_LIMITS=""
     BRIDGE_CONSENT=""
+    AUTO_HANDOFF_CONSENT=""
     TTY_DEV="${CSR_TTY:-/dev/tty}"
     if [ "${CSR_SKIP_SETUP:-}" = "1" ]; then
         RUN_SETUP=no
@@ -858,8 +861,8 @@ build, so the engine cannot be built for this platform either."
             printf '  \033[1mRun setup now? [Y/n]\033[0m '
         } >> "$TTY_DEV"
         answer=""
-        # One descriptor for both questions, so a file standing in for the
-        # terminal gives its second line to the second question.
+        # One descriptor for every question, so a file standing in for the
+        # terminal gives each question its own line.
         exec 3< "$TTY_DEV"
         # A failed read is not consent — only a successful (possibly empty)
         # response may select the yes-default.
@@ -922,6 +925,13 @@ build, so the engine cannot be built for this platform either."
                 *)                 BRIDGE_CONSENT=no ;;
             esac
         fi
+        if [ "$PROMPTED_YES" = "yes" ]; then
+            if [ "$BRIDGE_CONSENT" = "yes" ]; then
+                ask_auto_handoff --enabling-bridge
+            else
+                ask_auto_handoff
+            fi
+        fi
         exec 3<&-
     fi
 
@@ -960,13 +970,30 @@ build, so the engine cannot be built for this platform either."
     fi
 }
 
-# `csr-engine setup`, with the consent variable only when the prompt was
-# answered yes. The assignment applies to this one command and is not exported
-# to the rest of the script. The installer's own variables are dropped in a
-# subshell first: setup copies every CSR_* variable into the daemon's launch
-# agent, and these describe this install, not the daemon.
+# Ask only when the bridge is on or being enabled. The installed engine reads
+# the owner's TOML so both setup paths use the same value.
+ask_auto_handoff() {
+    handoff_state=$("${INSTALL_DIR}/${BINARY_NAME}" companion bridge setup-handoff-state "$@" 2>/dev/null) || return 0
+    case "$handoff_state" in
+        on)  handoff_default=yes; handoff_choices='Y/n' ;;
+        off) handoff_default=no; handoff_choices='y/N' ;;
+        *)   return 0 ;;
+    esac
+    printf "\n  \033[1mMove the lead to another agent when the lead's weekly allowance runs low? (off by default)\033[0m\n" >> "$TTY_DEV"
+    printf '  Current setting: %s. [%s] ' "$handoff_state" "$handoff_choices" >> "$TTY_DEV"
+    handoff_answer=""
+    read -r handoff_answer <&3 || handoff_answer=""
+    case "$handoff_answer" in
+        [Yy]|[Yy][Ee][Ss]) AUTO_HANDOFF_CONSENT=yes ;;
+        [Nn]|[Nn][Oo])     AUTO_HANDOFF_CONSENT=no ;;
+        *)                 AUTO_HANDOFF_CONSENT="$handoff_default" ;;
+    esac
+}
+
+# Pass the recorded answers to `csr-engine setup` in a subshell. Drop the
+# installer's own variables so they do not reach the daemon's launch agent.
 run_setup() (
-    unset CSR_VERSION CSR_TARBALL CSR_RELEASE_BASE_URL CSR_CHECKSUMS CSR_TTY
+    unset CSR_VERSION CSR_TARBALL CSR_RELEASE_BASE_URL CSR_CHECKSUMS CSR_TTY CSR_AUTO_HANDOFF_CONSENT
     if [ -n "$MODEL_LIMITS" ]; then
         CSR_MODEL_LIMITS_CONSENT="$MODEL_LIMITS"
         export CSR_MODEL_LIMITS_CONSENT
@@ -974,6 +1001,10 @@ run_setup() (
     if [ -n "$BRIDGE_CONSENT" ]; then
         CSR_BRIDGE_CONSENT="$BRIDGE_CONSENT"
         export CSR_BRIDGE_CONSENT
+    fi
+    if [ -n "$AUTO_HANDOFF_CONSENT" ]; then
+        CSR_AUTO_HANDOFF_CONSENT="$AUTO_HANDOFF_CONSENT"
+        export CSR_AUTO_HANDOFF_CONSENT
     fi
     if [ "$PROMPTED_YES" = "yes" ]; then
         CSR_DREAMS_CONSENT=yes "${INSTALL_DIR}/${BINARY_NAME}" setup
