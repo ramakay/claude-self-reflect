@@ -660,7 +660,7 @@ impl BridgeSnapshot {
         let mut stopped: Vec<_> = room_ctx
             .workers
             .iter()
-            .filter(|(_, worker)| worker.recent_loop_stop)
+            .filter(|(_, worker)| worker.recent_stop)
             .collect();
         stopped.sort_unstable_by_key(|&(sid, _)| sid);
         for (sid, worker) in stopped {
@@ -732,7 +732,10 @@ impl BridgeSnapshot {
                 if node.working_since.is_none() {
                     node.working_since = worker.working_since;
                 }
-                if node.state.is_empty() || worker.detail.state == "looping, stopped" {
+                if node.state.is_empty()
+                    || worker.detail.state == "looping, stopped"
+                    || worker.detail.state.starts_with("stopped by ")
+                {
                     node.state = worker.detail.state.clone();
                 }
                 if node.last_note.is_none() {

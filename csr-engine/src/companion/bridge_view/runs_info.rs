@@ -32,7 +32,7 @@ pub struct BridgeRunDetail {
 #[derive(Clone, Debug)]
 pub(super) struct WorkerRunInfo {
     pub provider: Provider,
-    pub recent_loop_stop: bool,
+    pub recent_stop: bool,
     pub model: Option<String>,
     pub role: &'static str,
     pub working_since: Option<f64>,
@@ -51,7 +51,7 @@ fn is_run_live(r: &Run) -> bool {
     match r.state.as_str() {
         "starting" | "waiting on lead" => true,
         "done" | "error" | "denied" | "stalled-background" | "looping, stopped"
-        | "budget, stopped" => false,
+        | "budget, stopped" | "stopped" => false,
         _ => {
             run_state::alive(r)
                 || r.supervisor
@@ -61,10 +61,27 @@ fn is_run_live(r: &Run) -> bool {
 }
 
 fn observed_run_state(r: &Run) -> String {
-    if matches!(r.state.as_str(), "running" | "waiting on lead") && !is_run_live(r) {
+    if let Some(actor) = r.stopped_by.as_ref().filter(|_| r.state == "stopped") {
+        actor.description()
+    } else if matches!(r.state.as_str(), "running" | "waiting on lead") && !is_run_live(r) {
         "stopped".into()
     } else {
         r.state.clone()
+    }
+}
+
+fn recently_stopped(r: &Run) -> bool {
+    match r.state.as_str() {
+        "stopped" => r
+            .stopped_by
+            .as_ref()
+            .is_some_and(|actor| (0. ..600.).contains(&(store::now_secs() - actor.at))),
+        "looping, stopped" => fs::metadata(r.directory.join("state.json"))
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|m| m.elapsed().ok())
+            .is_some_and(|age| age.as_secs() < 600),
+        _ => false,
     }
 }
 
@@ -263,12 +280,7 @@ pub(super) fn load_room_context(keep: &Path, repo: &Path, room: &str) -> RoomCon
                 sid,
                 WorkerRunInfo {
                     provider: r.provider,
-                    recent_loop_stop: r.state == "looping, stopped"
-                        && fs::metadata(r.directory.join("state.json"))
-                            .and_then(|m| m.modified())
-                            .ok()
-                            .and_then(|m| m.elapsed().ok())
-                            .is_some_and(|age| age.as_secs() < 600),
+                    recent_stop: recently_stopped(&r),
                     model,
                     role,
                     working_since: live.then_some(r.created),

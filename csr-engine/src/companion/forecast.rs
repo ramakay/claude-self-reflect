@@ -49,7 +49,7 @@ pub const EARLY_UNTIL: f64 = 0.10;
 /// A reading that did not move is written again after this long, so the file shows the gap.
 const REPEAT_AFTER: f64 = 600.;
 /// A window's reset time may differ this much between readings and still be the same window.
-const SAME_WINDOW: f64 = 600.;
+pub(super) const SAME_WINDOW: f64 = 600.;
 /// Readings older than this are not read back: the longest window and a margin.
 const KEEP_FOR: f64 = 9. * 86400.;
 /// How much of the file's end is read to find a window's last line.
@@ -104,6 +104,10 @@ pub(crate) fn last_of(path: &Path, kind: &str) -> Option<Sample> {
 type Memo = HashMap<(PathBuf, String), Sample>;
 static MEMO: LazyLock<Mutex<Memo>> = LazyLock::new(|| Mutex::new(Memo::new()));
 
+pub(super) fn should_record(at: f64, last_at: f64, same: bool) -> bool {
+    at > last_at && (!same || at - last_at >= REPEAT_AFTER)
+}
+
 /// Append the readings of `rate_limits` (the masthead's `{five_hour: {used_percentage,
 /// resets_at}}` shape) taken at `at`. A window without both a percentage and a reset time is
 /// skipped. A reading equal to the window's last line, or too soon after it to say more, is not
@@ -131,7 +135,7 @@ pub fn record(keep: &Path, at: f64, rate_limits: &Value) {
         let last = memo.get(&key).copied().or_else(|| last_of(&path, kind));
         if let Some(last) = last {
             let same = last.used == used && (last.resets - resets).abs() < SAME_WINDOW;
-            if at <= last.at || (same && at - last.at < REPEAT_AFTER) {
+            if !should_record(at, last.at, same) {
                 memo.insert(key, last);
                 continue;
             }

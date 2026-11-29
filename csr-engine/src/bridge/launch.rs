@@ -161,6 +161,8 @@ pub fn create(
         argv: String::new(),
         state: "starting".into(),
         detail: String::new(),
+        stopped_by: None,
+        sandbox_bypasses: Default::default(),
         last_item: String::new(),
         grants: Vec::new(),
         unguarded,
@@ -525,7 +527,7 @@ fn capture(
         .and_then(|line| super::guard::reason(safety, line));
     if let Some(reason) = denied(event) {
         state::update(keep, id, |r| {
-            if state::guard_terminal(&r.state) {
+            if state::supervisor_terminal(&r.state) {
                 return Ok(());
             }
             if r.state != "denied" {
@@ -536,7 +538,7 @@ fn capture(
         })?;
     } else if let Some(reason) = observation {
         state::update(keep, id, |r| {
-            if r.state != "denied" && !state::guard_terminal(&r.state) {
+            if r.state != "denied" && !state::supervisor_terminal(&r.state) {
                 r.detail = format!("observed: {reason}");
             }
             Ok(())
@@ -695,6 +697,7 @@ pub fn supervise(keep: &Path, id: &str, message: Option<String>) -> Result<()> {
         r.argv = state::argv(r.pid).unwrap_or_default();
         r.state = "running".into();
         r.detail.clear();
+        r.stopped_by = None;
         r.after.clear();
         state::save(keep, &r)?;
         state::mark_holder(&mut holder, &r)?;
@@ -733,8 +736,8 @@ pub fn supervise(keep: &Path, id: &str, message: Option<String>) -> Result<()> {
         };
         let after = gates::readings(&c, keep, &names, &r.label, "after");
         state::update(keep, id, |r| {
-            if state::guard_terminal(&r.state) {
-                // The stream guard owns the terminal state and diagnostic.
+            if state::supervisor_terminal(&r.state) {
+                // The stop or stream guard already recorded the terminal state and diagnostic.
             } else if let Some(detail) = stall.filter(|_| r.state != "denied") {
                 r.state = "stalled-background".into();
                 r.detail = detail;
@@ -763,7 +766,7 @@ pub fn supervise(keep: &Path, id: &str, message: Option<String>) -> Result<()> {
             let _ = child.wait();
         }
         state::update(keep, id, |r| {
-            if !state::guard_terminal(&r.state) {
+            if !state::supervisor_terminal(&r.state) {
                 r.state = "error".into();
                 r.detail = e.to_string();
             }

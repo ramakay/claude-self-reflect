@@ -73,7 +73,7 @@ fn post(keep: &Path, id: &str, slug: &str, file: &Path, ask: bool) -> Result<()>
             true,
             ask.then_some(n),
         )?;
-        if ask {
+        if ask && r.state != "stopped" {
             r.state = "waiting on lead".into();
         }
         Ok(r.directory.join(format!("inbox/{n:03}-answer.md")))

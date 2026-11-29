@@ -81,6 +81,11 @@ fn agy_worker_keeps_the_guard_matched_and_reports_a_missed_check_to_the_lead() {
 fn supervisor_stops_a_loop_and_posts_one_blocker() {
     let agy = r#"{"event":"init","conversation_id":"agy-worker"}"#;
     let codex = r#"{"type":"thread.started","thread_id":"codex-worker"}"#;
+    let repeated_codex = json!({"type":"item.completed", "item":{
+        "type":"agent_message", "id":"item_0", "text":"one repeated date\n".repeat(25)
+    }})
+    .to_string();
+    let limit_receipt = codex_output_receipt("codex-worker", "response-1", Some(40_000), 40_000);
     let repeated = json!({
         "event": "step_update",
         "step_update": {
@@ -90,41 +95,59 @@ fn supervisor_stops_a_loop_and_posts_one_blocker() {
         }
     })
     .to_string();
-    for (lane, provider, init, events, expected) in [
+    for (lane, provider, init, events, receipt, expected) in [
         (
             "neon",
             "agy",
             agy,
             r#"{"event":"step_update","step_update":{"step_type":"agent_response","step_index":3,"usage":{"output_tokens":40000}}}"#,
+            None,
             "40000",
         ),
-        ("neon", "agy", agy, &repeated, "one repeated date"),
+        ("neon", "agy", agy, &repeated, None, "one repeated date"),
         (
             "neon",
             "agy",
             agy,
             r#"{"event":"error","error":{"message":"exceeded the output token limit"}}"#,
+            None,
             "exceeded the output token limit",
         ),
         (
             "astra",
             "codex",
             codex,
-            r#"{"type":"turn.completed","usage":{"output_tokens":40000}}"#,
-            "40000",
+            r#"{"type":"turn.started"}"#,
+            Some(&limit_receipt),
+            "step 1 · 40000 output tokens",
+        ),
+        (
+            "astra",
+            "codex",
+            codex,
+            &repeated_codex,
+            None,
+            "unknown output tokens · consecutive repeated lines",
         ),
         (
             "neon",
             "agy",
             agy,
             r#"{"event":"step_update","step_update":{"step_type":"agent_response","step_index":6,"usage":{"input_tokens":40000,"cache_read_tokens":120000}}}"#,
+            None,
             "step 6 · 160000 input tokens",
         ),
     ] {
         let f = Fixture::new();
+        let rollout = if let Some(receipt) = receipt {
+            write_codex_rollout(&f, CODEX_ROLLOUT, "codex-worker", &[]);
+            format!("printf '%s\\n' '{receipt}' '{receipt}' >> \"$CODEX_HOME/sessions/{CODEX_ROLLOUT}\"")
+        } else {
+            String::new()
+        };
         script(
             &f.root.join(provider),
-            &format!("printf '%s\\n' '{init}' '{events}' '{events}'\nfor i in 1 2 3 4; do /bin/sleep 1; done\ntouch \"$HOME/natural-exit\""),
+            &format!("printf '%s\\n' '{init}' '{events}' '{events}'\n{rollout}\nfor i in 1 2 3 4; do /bin/sleep 1; done\ntouch \"$HOME/natural-exit\""),
         );
         let run = f.id(lane, &f.repo);
         let state = f.wait(&run);
@@ -163,6 +186,98 @@ fn supervisor_stops_a_loop_and_posts_one_blocker() {
         assert_eq!(summaries.len(), 1, "{summaries:?}");
         assert!(summaries[0].contains(expected), "{summaries:?}");
     }
+}
+
+const CODEX_ROLLOUT: &str = "rollout-2026-11-29T00-00-00-codex-worker.jsonl";
+
+fn codex_output_receipt(thread: &str, id: &str, output: Option<u64>, total: u64) -> Value {
+    let stamp = (chrono::Utc::now() + chrono::Duration::seconds(60)).to_rfc3339();
+    json!({"type":"token_usage_record", "timestamp":stamp, "payload":{
+        "thread_id":thread, "response_id":id,
+        "usage":{"output_tokens":output},
+        "turn_token_usage":{"output_tokens":total},
+        "thread_token_usage":{"output_tokens":total}
+    }})
+}
+
+fn write_codex_rollout(f: &Fixture, file: &str, thread: &str, rows: &[Value]) {
+    let sessions = f.root.join(".codex/sessions");
+    fs::create_dir_all(&sessions).unwrap();
+    let meta = json!({"type":"session_meta", "payload":{"id":thread}});
+    let jsonl = std::iter::once(&meta)
+        .chain(rows)
+        .map(|row| format!("{row}\n"))
+        .collect::<String>();
+    fs::write(sessions.join(file), jsonl).unwrap();
+}
+
+#[test]
+fn codex_exec_cumulative_output_does_not_stop_progress_or_leak_into_resume() {
+    let f = Fixture::new();
+    write_codex_rollout(&f, CODEX_ROLLOUT, "codex-worker", &[]);
+    write_codex_rollout(
+        &f,
+        "rollout-2026-11-29T00-00-00-peer.jsonl",
+        "peer",
+        &[codex_output_receipt(
+            "peer",
+            "peer-response",
+            Some(50_000),
+            50_000,
+        )],
+    );
+    let mut progress = String::new();
+    for n in 1..=30 {
+        let mut usage = codex_output_receipt(
+            "codex-worker",
+            &format!("response-{n}"),
+            Some(2_500),
+            n * 2_500,
+        );
+        usage["payload"]["usage"]["input_tokens"] = json!(98_000);
+        let message = json!({"type":"item.completed","item":{
+            "id":format!("item_{n}"),"type":"agent_message","text":format!("Finished check {n}")
+        }});
+        progress.push_str(&format!(
+            "printf '%s\\n' '{usage}' >> \"$rollout\"\nprintf '%s\\n' '{message}'\n"
+        ));
+    }
+    let duplicate = codex_output_receipt("codex-worker", "response-30", Some(40_000), 78_264);
+    let missing = codex_output_receipt("codex-worker", "response-31", None, 78_264);
+    let resumed_receipt = codex_output_receipt("codex-worker", "response-1", Some(33_000), 111_264);
+    script(
+        &f.root.join("codex"),
+        &format!(
+            r#"rollout="$CODEX_HOME/sessions/{CODEX_ROLLOUT}"
+printf '%s\n' '{{"type":"thread.started","thread_id":"codex-worker"}}' '{{"type":"turn.started"}}'
+if test -f "$HOME/natural-exit"; then
+    printf '%s\n' '{resumed_receipt}' >> "$rollout"
+    /bin/sleep 4
+    touch "$HOME/resume-exit"
+    exit 0
+fi
+{progress}printf '%s\n' '{duplicate}' '{missing}' >> "$rollout"
+printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":3038000,"output_tokens":78264}}}}'
+/bin/sleep 2
+touch "$HOME/natural-exit""#
+        ),
+    );
+    let run = f.id("astra", &f.repo);
+    let first = f.wait(&run);
+    assert_eq!(first["state"], "done", "{first}");
+    assert!(f.root.join("natural-exit").is_file());
+    f.call(&["resume", &run]);
+    let resumed = f.wait(&run);
+    assert_eq!(resumed["attempt"], 2);
+    assert_eq!(resumed["state"], "looping, stopped", "{resumed}");
+    assert!(
+        resumed["detail"]
+            .as_str()
+            .unwrap()
+            .contains("step 1 · 33000 output tokens"),
+        "{resumed}"
+    );
+    assert!(!f.root.join("resume-exit").exists());
 }
 
 #[test]
@@ -354,6 +469,142 @@ touch "$HOME/natural-exit""#
         "{state}"
     );
     assert!(!f.root.join("natural-exit").exists());
+}
+
+#[test]
+fn ops1_stop_records_the_lead_and_preserves_the_terminal_state() {
+    for verified in [true, false] {
+        check_stop_attribution(verified);
+    }
+}
+
+fn check_stop_attribution(verified: bool) {
+    let f = Fixture::new();
+    if verified {
+        f.call(&[
+            "join",
+            "--provider",
+            "agy",
+            "--session",
+            "test-lead",
+            "--pid",
+            &std::process::id().to_string(),
+        ]);
+    }
+    fs::write(f.root.join("hold"), "").unwrap();
+    let id = f.id("neon", &f.repo);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let run: Value =
+            serde_json::from_slice(&fs::read(f.run_dir(&id).join("state.json")).unwrap()).unwrap();
+        if run["conversation"] == "agy-worker" {
+            break;
+        }
+        assert!(Instant::now() < deadline, "worker did not bind: {run}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let line = f.call(&["stop", &id]);
+    fs::remove_file(f.root.join("hold")).unwrap();
+    let state = f.wait(&id);
+    assert_eq!(state["state"], "stopped");
+    assert_eq!(line.lines().count(), 1);
+    let description = if verified {
+        assert_eq!(state["stopped_by"]["session"], "test-lead");
+        assert_eq!(state["stopped_by"]["provider"], "agy");
+        "stopped by agy:test-lead"
+    } else {
+        assert!(state["stopped_by"].get("session").is_none());
+        assert!(state["stopped_by"].get("provider").is_none());
+        "stopped by an unattributed shell"
+    };
+    assert!(line.contains(description) && line.contains(&id), "{line}");
+    assert!(state["stopped_by"]["at"].as_f64().unwrap() > 0.);
+    let log = fs::read_to_string(f.run_dir(&id).join("log/supervisor.log")).unwrap();
+    let receipt: Value = log
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find(|row| row["run"] == id && row["state"] == "stopped")
+        .expect("stop receipt in supervisor log");
+    assert_eq!(receipt["stopped_by"], state["stopped_by"]);
+    assert!(receipt["message"].as_str().unwrap().contains(description));
+    assert!(f.call(&["watch", &id]).contains(description));
+
+    let paths = csr_engine::companion::paths::Paths::new(f.root.clone());
+    let now = csr_engine::bridge::store::now_secs();
+    let pane =
+        csr_engine::companion::bridge_view::load_snapshot(&f.keep, &f.repo, "agy:test-lead", now)
+            .with_card(
+                &paths,
+                &f.repo,
+                "agy:test-lead",
+                &Value::Null,
+                &Value::Null,
+                now,
+            );
+    assert!(
+        pane.card.nodes.iter().any(|node| node.state == description),
+        "{:?}",
+        pane.card.nodes
+    );
+}
+
+#[test]
+fn ops1_agy_bypass_watch_is_deduplicated_and_never_stops_the_worker() {
+    let f = Fixture::new();
+    script(
+        &f.root.join("agy"),
+        r#"printf '%s\n' '{"event":"init","conversation_id":"agy-bypass-watch"}'
+printf '%s\n' '{"step_update":{"step_index":3,"state":"ACTIVE","tool_name":"run_command","tool_info":{"parameters":{"CommandLine":"printf ok","BypassSandbox":true}}}}'
+printf '%s\n' '{"step_update":{"step_index":3,"state":"DONE"}}'
+printf '%s\n' '{"step_update":{"step_index":4,"state":"DONE","tool_info":{"name":"run_command","parameters":{"CommandLine":"printf ok","BypassSandbox":true}}}}'
+printf '%s\n' '{"step_update":{"step_index":5,"state":"DONE","tool_name":"run_command","tool_info":{"parameters":{"CommandLine":"printf normal","BypassSandbox":false}}}}'
+printf '%s\n' '{"step_update":{"step_index":6,"state":"DONE","tool_name":"run_command","tool_info":{"parameters":{"CommandLine":"printf normal","BypassSandbox":"true"}}}}'
+sleep 0.5
+touch "$HOME/natural-exit""#,
+    );
+    let id = f.id("neon", &f.repo);
+    assert_eq!(f.wait(&id)["state"], "done");
+    assert!(f.root.join("natural-exit").is_file());
+    f.call(&["resume", &id]);
+    let state = f.wait(&id);
+    assert_eq!(state["attempt"], 2);
+    assert_eq!(state["state"], "done");
+    let db = rusqlite::Connection::open(f.keep.join("bridge.db")).unwrap();
+    let items: Vec<String> = db
+        .prepare("select b.text from bridge_run_items r join bridge_items i on i.id=r.item join bridge_bodies b on b.item_id=i.id where r.run=? and i.kind='context_state' and i.to_session='test-lead'")
+        .unwrap()
+        .query_map([&id], |row| row.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(items.len(), 1, "{items:?}");
+    assert!(
+        items[0].contains(&id) && items[0].contains("step 3") && items[0].contains("printf ok")
+    );
+    let rows: Value = serde_json::from_str(&f.call(&["ps", "--json"])).unwrap();
+    assert_eq!(rows[0]["sandbox_bypasses"], 1, "{rows}");
+    assert!(f.call(&["ps"]).contains("sandbox_bypasses=1"));
+}
+
+#[test]
+fn ops1_status_prints_each_agy_bucket_and_the_read_time() {
+    let f = Fixture::new();
+    fs::write(
+        f.keep.join("agy-usage.json"),
+        r#"{"at":1795650000,"groups":[{"name":"Gemini Models","buckets":[{"window":"weekly","left":0.75},{"window":"5h","left":0.96}]},{"name":"Claude and GPT models","buckets":[{"window":"weekly","left":0.99},{"window":"5h","left":0.88}]}]}"#,
+    )
+    .unwrap();
+    let status = f.call(&["status"]);
+    for expected in [
+        "agy Gemini Models: weekly 75.0% left, 5h 96.0% left",
+        "agy Claude and GPT models: weekly 99.0% left, 5h 88.0% left",
+        "read 2026-11-25 15:40:00 PST",
+    ] {
+        assert!(status.contains(expected), "{status}");
+    }
+    let status: Value = serde_json::from_str(&f.call(&["status", "--json"])).unwrap();
+    assert_eq!(status["agy"]["at"], 1795650000);
+    assert_eq!(status["agy"]["groups"].as_array().unwrap().len(), 2);
 }
 
 #[test]

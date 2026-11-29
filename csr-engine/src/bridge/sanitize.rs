@@ -230,6 +230,13 @@ fn strip_backtick_spans(raw: &str) -> String {
 /// sentinels, redacts secrets in place, collapses to one line, and truncates
 /// to 240 UTF-8 bytes.
 pub fn sanitize_summary(raw: &str) -> Result<(String, usize), SanitizeError> {
+    sanitize_summary_bounded(raw, MAX_SUMMARY_BYTES)
+}
+
+pub(super) fn sanitize_summary_bounded(
+    raw: &str,
+    max_bytes: usize,
+) -> Result<(String, usize), SanitizeError> {
     if redact::scrub_disabled() {
         return Err(SanitizeError::ScrubDisabled);
     }
@@ -248,7 +255,7 @@ pub fn sanitize_summary(raw: &str) -> Result<(String, usize), SanitizeError> {
         .chars()
         .filter(|c| !c.is_control())
         .collect();
-    let bounded = truncate_utf8(collapsed.trim(), MAX_SUMMARY_BYTES)
+    let bounded = truncate_utf8(collapsed.trim(), max_bytes)
         .trim()
         .to_string();
     if bounded.is_empty() {

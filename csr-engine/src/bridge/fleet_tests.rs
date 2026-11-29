@@ -198,6 +198,8 @@ fn make_run(
         argv: String::new(),
         state: state.to_string(),
         detail: String::new(),
+        stopped_by: None,
+        sandbox_bypasses: Default::default(),
         last_item: last_item.to_string(),
         grants: vec![],
         before: vec![],

@@ -7,8 +7,9 @@ use super::{
 use crate::companion::private;
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{json, Value};
 use std::{
+    collections::BTreeSet,
     fs::{self, File, OpenOptions},
     io::{Read, Write},
     os::unix::fs::OpenOptionsExt,
@@ -22,6 +23,26 @@ use uuid::Uuid;
 pub struct GuardIncident {
     pub reason: String,
     pub published: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct StoppedBy {
+    pub at: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider: Option<item::Provider>,
+}
+
+impl StoppedBy {
+    pub(crate) fn description(&self) -> String {
+        match (&self.session, self.provider) {
+            (Some(session), Some(provider)) => {
+                format!("stopped by {}:{session}", provider.as_str())
+            }
+            _ => "stopped by an unattributed shell".into(),
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -45,6 +66,10 @@ pub struct Run {
     pub argv: String,
     pub state: String,
     pub detail: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stopped_by: Option<StoppedBy>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub(super) sandbox_bypasses: BTreeSet<String>,
     pub last_item: String,
     pub grants: Vec<String>,
     #[serde(default)]
@@ -57,8 +82,8 @@ pub struct Run {
     pub after: Vec<Reading>,
     pub attempt: u32,
 }
-pub(crate) fn guard_terminal(state: &str) -> bool {
-    state.starts_with("looping, ") || state.starts_with("budget, ")
+pub(crate) fn supervisor_terminal(state: &str) -> bool {
+    state == "stopped" || state.starts_with("looping, ") || state.starts_with("budget, ")
 }
 
 pub fn registry(keep: &Path) -> PathBuf {
@@ -261,6 +286,40 @@ pub(super) fn emit_locked(
     agent: bool,
     question: Option<usize>,
 ) -> Result<String> {
+    publish_locked(keep, r, kind, text, agent, question, None)
+}
+
+pub(super) fn emit_sandbox_bypass(
+    keep: &Path,
+    r: &Run,
+    step: u64,
+    command: &str,
+    fingerprint: &str,
+) -> Result<String> {
+    let _guard = super::lead::room_lock(keep, &r.room, false)?;
+    publish_locked(
+        keep,
+        r,
+        ItemKind::ContextState,
+        &format!("agy sandbox bypass: run {} step {step} · {command}", r.id),
+        true,
+        None,
+        Some((
+            format!("sandbox-bypass:{}:{fingerprint}", r.id),
+            json!({"run": r.id, "step": step, "command": command, "sandbox_bypass": true}),
+        )),
+    )
+}
+
+fn publish_locked(
+    keep: &Path,
+    r: &Run,
+    kind: ItemKind,
+    text: &str,
+    agent: bool,
+    question: Option<usize>,
+    observed: Option<(String, Value)>,
+) -> Result<String> {
     ensure!(scope::is_enabled(keep), "bridge disabled");
     let room = super::lead::record(keep, &r.room)?;
     let assignment = room
@@ -306,22 +365,30 @@ pub(super) fn emit_locked(
         super::MAX_SUMMARY_BYTES,
     )
     .to_owned();
+    let (event_key, data, trust) = match observed {
+        Some((key, data)) => (key, data, Trust::Observed),
+        None => (
+            if kind == ItemKind::Task {
+                r.task_key.clone()
+            } else {
+                Uuid::new_v4().to_string()
+            },
+            question.map_or_else(|| json!({}), |n| json!({"question": n})),
+            Trust::AgentReported,
+        ),
+    };
     let outcome = db.publish(
         PublishRequest {
             room: r.room.clone(),
             origin,
             kind,
             summary,
-            data: question.map_or_else(|| json!({}), |n| json!({"question": n})),
+            data,
             to: Some(to.clone()),
             body: Some((BodyKind::File, text.to_owned())),
             enforce_body_cap: false,
-            trust: Trust::AgentReported,
-            event_key: if kind == ItemKind::Task {
-                r.task_key.clone()
-            } else {
-                Uuid::new_v4().to_string()
-            },
+            trust,
+            event_key,
             caused_by: (agent || (kind != ItemKind::Task && launcher.session != lead.session))
                 .then_some(task),
             observed_at: store::now_secs(),
@@ -365,6 +432,36 @@ pub fn stop(r: &Run) -> Result<()> {
         std::io::Error::last_os_error()
     );
     Ok(())
+}
+
+pub(super) fn stop_by_caller(keep: &Path, id: &str) -> Result<String> {
+    let (line, receipt, directory) = update(keep, id, |run| {
+        let _room = super::lead::room_lock(keep, &run.room, false)?;
+        super::lead::require_current(keep, &run.room)?;
+        ensure!(run.state != "stopped", "run already stopped");
+        let caller = super::lead::verified_origin(keep, &run.room);
+        stop(run)?;
+        let actor = StoppedBy {
+            at: store::now_secs(),
+            provider: caller.as_ref().map(|origin| origin.provider),
+            session: caller.map(|origin| origin.session),
+        };
+        run.detail = actor.description();
+        run.state = "stopped".into();
+        let line = format!("run {} {}", run.id, run.detail);
+        let receipt =
+            json!({"run": run.id, "state": run.state, "stopped_by": actor, "message": line});
+        run.stopped_by = Some(actor);
+        Ok((line, receipt, run.directory.clone()))
+    })?;
+    if let Err(e) = private::append(
+        &directory.join("log/supervisor.log"),
+        &format!("{receipt}\n"),
+        &directory,
+    ) {
+        eprintln!("bridge: recording stop of {id} in supervisor log: {e}");
+    }
+    Ok(line)
 }
 pub fn holder(w: &Path) -> Result<File> {
     let dir = git(w, &["rev-parse", "--path-format=absolute", "--git-dir"])?;
