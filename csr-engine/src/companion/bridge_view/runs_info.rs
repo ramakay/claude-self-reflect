@@ -8,6 +8,7 @@ use std::path::Path;
 use rusqlite::{params, Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 
+use crate::bridge::item::Provider;
 use crate::bridge::run_state::{self, Run};
 use crate::bridge::schema::Model;
 use crate::bridge::{config, scope, store};
@@ -30,6 +31,8 @@ pub struct BridgeRunDetail {
 
 #[derive(Clone, Debug)]
 pub(super) struct WorkerRunInfo {
+    pub provider: Provider,
+    pub recent_loop_stop: bool,
     pub model: Option<String>,
     pub role: &'static str,
     pub working_since: Option<f64>,
@@ -47,7 +50,7 @@ pub(super) struct RoomContext {
 fn is_run_live(r: &Run) -> bool {
     match r.state.as_str() {
         "starting" | "waiting on lead" => true,
-        "done" | "error" | "denied" | "stalled-background" => false,
+        "done" | "error" | "denied" | "stalled-background" | "looping, stopped" => false,
         _ => {
             run_state::alive(r)
                 || r.supervisor
@@ -258,6 +261,13 @@ pub(super) fn load_room_context(keep: &Path, repo: &Path, room: &str) -> RoomCon
             ctx.workers.insert(
                 sid,
                 WorkerRunInfo {
+                    provider: r.provider,
+                    recent_loop_stop: r.state == "looping, stopped"
+                        && fs::metadata(r.directory.join("state.json"))
+                            .and_then(|m| m.modified())
+                            .ok()
+                            .and_then(|m| m.elapsed().ok())
+                            .is_some_and(|age| age.as_secs() < 600),
                     model,
                     role,
                     working_since: live.then_some(r.created),

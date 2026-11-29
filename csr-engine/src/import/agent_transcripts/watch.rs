@@ -123,8 +123,15 @@ pub(crate) fn sweep(engine: &Engine, home: &Path) -> anyhow::Result<usize> {
 }
 
 pub(crate) fn watch(engine: Arc<Engine>, shutdown: Arc<AtomicBool>) -> tokio::task::JoinHandle<()> {
-    tokio::task::spawn_blocking(move || {
-        let Some(home) = dirs::home_dir() else { return };
+    let Some(home) = dirs::home_dir() else {
+        return tokio::spawn(async {});
+    };
+    let loop_guard = crate::bridge::loop_watch::watch(
+        engine.data_dir().join("csr-companion"),
+        home.clone(),
+        shutdown.clone(),
+    );
+    let capture = tokio::task::spawn_blocking(move || {
         let roots = roots(&home);
         let (send, recv) = std::sync::mpsc::channel();
         let mut watcher =
@@ -176,5 +183,8 @@ pub(crate) fn watch(engine: Arc<Engine>, shutdown: Arc<AtomicBool>) -> tokio::ta
             }
             pending.extend(recv.try_iter().take(4096));
         }
+    });
+    tokio::spawn(async move {
+        let _ = tokio::join!(capture, loop_guard);
     })
 }

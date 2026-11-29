@@ -143,7 +143,9 @@ fn watch(keep: &Path, id: &str, until: &Until) -> Result<()> {
             println!("{status} {}", incident.reason);
             return Ok(());
         }
-        if matches!(status, "done" | "denied" | "error" | "stalled-background") && !state::alive(&r)
+        if (matches!(status, "done" | "denied" | "error" | "stalled-background")
+            || status.starts_with("looping, "))
+            && !state::alive(&r)
         {
             println!("{status} {}", r.detail);
             return Ok(());

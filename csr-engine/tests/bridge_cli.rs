@@ -7,6 +7,10 @@ use std::{
     time::{Duration, Instant},
 };
 use tempfile::TempDir;
+
+#[path = "support/bridge_cli_worker_stream.rs"]
+mod worker_stream;
+
 #[test]
 fn verification_binds_the_installed_bytes_to_a_clean_commit_and_owner_exceptions() {
     let f = Fixture::new();
@@ -260,7 +264,7 @@ impl Fixture {
                 r#"{"type":"system","session_id":"claude-worker"}"#,
             ),
         ] {
-            let body=format!("printf '%s\\n' \"$@\" > \"$HOME/{provider}.argv\"\nenv | grep -E '^((CLAUDE_CODE|CODEX_COMPANION)_SESSION_ID)=' > \"$HOME/{provider}.env\" || true\nprintf '%s\\n' '{event}'\nsleep 0.25\nif test -f \"$HOME/deny\"; then printf '%s\\n' '{{\"event\":\"step_update\",\"step_update\":{{\"tool_info\":{{\"error\":{{\"message\":\"permission check failed for mcp(test/tool)\"}}}}}}}}' '{{\"result\":{{\"status\":\"SUCCESS\",\"denied_actions\":[{{\"action\":\"mcp\"}}]}}}}'; fi\nif test -f \"$HOME/hold\"; then sleep 3; fi");
+            let body=format!("printf '%s\\n' \"$@\" > \"$HOME/{provider}.argv\"\nenv | grep -E '^((CLAUDE_CODE|CODEX_COMPANION)_SESSION_ID)=' > \"$HOME/{provider}.env\" || true\nprintf '%s\\n' '{event}'\nsleep 0.25\nif test -f \"$HOME/deny\"; then printf '%s\\n' '{{\"event\":\"step_update\",\"step_update\":{{\"tool_info\":{{\"error\":{{\"message\":\"permission check failed for mcp(test/tool)\"}}}}}}}}' '{{\"result\":{{\"status\":\"SUCCESS\",\"denied_actions\":[{{\"action\":\"mcp\"}}]}}}}'; fi\nwhile test -f \"$HOME/hold\"; do sleep 0.1; done");
             let capture = format!("env | grep -E '^(HERDR_(PANE|TAB|WORKSPACE)_ID|CSR_BRIDGE_RUN|CSR_NO_PANE)=' | sort > \"$HOME/{provider}.pane-env\"");
             script(&root.join(provider), &format!("{capture}\n{body}"));
         }
@@ -736,80 +740,9 @@ fn linked_worktree_lock_and_pid_mismatch() {
     fs::write(state, actual.to_string()).unwrap();
     let o = f.cli().args(["stop", &id]).output().unwrap();
     assert!(!o.status.success() && String::from_utf8_lossy(&o.stderr).contains("argv changed"));
+    fs::remove_file(f.root.join("hold")).unwrap();
     f.wait(&id);
 }
-#[test]
-fn codex_observation_keeps_the_worker_running_until_exit() {
-    let f = Fixture::new();
-    let marker = f.root.join("finish");
-    let exe = f.root.join("codex");
-    script(
-        &exe,
-        r#"echo '{"type":"thread.started","thread_id":"codex-worker"}'
-echo '{"type":"item.completed","item":{"type":"command_execution","command":"gh pr create"}}'
-for i in 1 2 3 4 5 6 7 8 9 10; do test ! -f "$HOME/finish" || exit 0; sleep 1; done"#,
-    );
-    let id = f.id("astra", &f.repo);
-    let deadline = Instant::now() + Duration::from_secs(8);
-    loop {
-        let rows: Value = serde_json::from_str(&f.call(&["ps", "--json"])).unwrap();
-        if rows[0]["reason"]
-            .as_str()
-            .unwrap()
-            .starts_with("observed: ")
-        {
-            assert_eq!(rows[0]["state"], "running");
-            break;
-        }
-        assert!(Instant::now() < deadline, "{rows}");
-        std::thread::sleep(Duration::from_millis(40));
-    }
-    fs::write(marker, "").unwrap();
-    assert_eq!(f.wait(&id)["state"], "denied");
-}
-
-#[test]
-fn agy_worker_keeps_the_guard_matched_and_reports_a_missed_check_to_the_lead() {
-    let f = Fixture::new();
-    // Deliver a completed command before the supervisor learns the conversation id.
-    let event = r#"{"conversationId":"agy-worker","toolCall":{"id":"call-1","name":"run_command","args":{"CommandLine":"zsh x.sh"}}}"#;
-    let executable = env!("CARGO_BIN_EXE_csr-engine");
-    script(&f.root.join("agy"), &format!(
-        "printf '%s' '{event}' | '{executable}' companion bridge hook agy post-tool-use >/dev/null\nprintf '%s\\n' '{{\"conversation_id\":\"agy-worker\"}}'\nprintf '%s' '{event}' | '{executable}' companion bridge hook agy post-tool-use >/dev/null"
-    ));
-    let run = f.id("neon", &f.repo);
-    let s = f.wait(&run);
-    let hooks: Value =
-        serde_json::from_slice(&fs::read(f.run_dir(&run).join(".agents/hooks.json")).unwrap())
-            .unwrap();
-    let blocks = hooks.as_object().unwrap();
-    assert_eq!(blocks.len(), 1);
-    let events = blocks["bridge-guard"].as_object().unwrap();
-    assert_eq!(events.len(), 2);
-    assert_eq!(events["PreToolUse"][0]["matcher"], "run_command");
-    assert_eq!(
-        events["PostToolUse"][0]["matcher"],
-        "edit_file|write_file|run_command"
-    );
-    for (name, entries) in events {
-        let entries = entries.as_array().unwrap();
-        assert_eq!(entries.len(), 1);
-        assert!(entries[0]["matcher"].as_str().is_some(), "{name}");
-    }
-    let reason = "unguarded: unsupported shell invocation";
-    assert_eq!(s["unguarded"], true);
-    assert!(f.call(&["watch", &run]).contains(reason));
-    let ps: Value = serde_json::from_str(&f.call(&["ps", "--json"])).unwrap();
-    assert_eq!(ps[0]["reason"], reason);
-    assert_eq!(ps[0]["unguarded"], true);
-    let db = rusqlite::Connection::open(f.keep.join("bridge.db")).unwrap();
-    let blockers: i64 = db.query_row(
-        "select count(*) from bridge_run_items where run=?1 and kind='blocker' and recipient='test-lead' and summary=?2",
-        [&run, reason], |row|row.get(0)
-    ).unwrap();
-    assert_eq!(blockers, 1);
-}
-
 #[test]
 fn denied_result_beats_success() {
     let f = Fixture::new();
@@ -1344,84 +1277,6 @@ max_live=1
     );
     fs::write(keep.join("bridge.toml"), cfg).unwrap();
     ok(cli().args(["config", "check"]).output().unwrap());
-}
-
-#[test]
-fn read_watch_posts_context_state_for_env_reads_and_never_blocks_run() {
-    let f = Fixture::new();
-    let agy_exe = f.root.join("agy");
-    let env_path = f.repo.join(".env");
-    let key_path = f.repo.join("server.key");
-    let env_local_path = f.repo.join(".env.local");
-    script(
-        &agy_exe,
-        &format!(
-            r#"printf '%s\n' '{{"event":"init","conversation_id":"agy-watch-1"}}'
-printf '%s\n' '{{"event":"step_update","step_update":{{"step_index":3,"state":"ACTIVE","step_type":"tool","tool_name":"read_file","tool_info":{{"name":"read_file","parameters":{{"Path":"{env_path}"}}}}}}}}'
-printf '%s\n' '{{"event":"step_update","step_update":{{"step_index":3,"state":"DONE","step_type":"tool","tool_name":"read_file","tool_info":{{"name":"read_file","parameters":{{"Path":"{env_path}"}}}}}}}}'
-printf '%s\n' '{{"event":"step_update","step_update":{{"step_index":4,"state":"DONE","step_type":"tool","tool_name":"read_file","tool_info":{{"name":"read_file","parameters":{{"Path":"{key_path}"}}}}}}}}'
-printf '%s\n' '{{"event":"step_update","step_update":{{"step_index":5,"state":"DONE","step_type":"tool","tool_name":"run_command","tool_info":{{"name":"run_command","parameters":{{"CommandLine":"ls -la {env_path} && echo SECRET=1 > {env_local_path} && echo \"never read {env_path}\""}}}}}}}}'
-printf '%s\n' '{{"event":"step_update","step_update":{{"step_index":6,"state":"DONE","step_type":"tool","tool_name":"run_command","tool_info":{{"name":"run_command","parameters":{{"CommandLine":"python3 read_cfg.py {env_local_path}"}}}}}}}}'
-sleep 0.2"#,
-            env_path = env_path.display(),
-            key_path = key_path.display(),
-            env_local_path = env_local_path.display(),
-        ),
-    );
-    let agy_run = f.id("neon", &f.repo);
-    assert_eq!(f.wait(&agy_run)["state"], "done");
-
-    script(
-        &f.root.join("codex"),
-        r#"printf '%s\n' '{"type":"thread.started","thread_id":"codex-watch-1"}'
-printf '%s\n' '{"type":"item.started","item":{"id":"item_1","type":"command_execution","command":"head -n 5 /repo/.env.production"}}'
-printf '%s\n' '{"type":"item.completed","item":{"id":"item_1","type":"command_execution","command":"head -n 5 /repo/.env.production","exit_code":0}}'
-printf '%s\n' '{"type":"item.completed","item":{"id":"item_2","type":"command_execution","command":"stat /repo/.env && git commit -m \"note .env\"","exit_code":0}}'
-sleep 0.2"#,
-    );
-    let codex_run = f.id("astra", &f.repo);
-    assert_eq!(f.wait(&codex_run)["state"], "done");
-
-    let db = rusqlite::Connection::open(f.keep.join("bridge.db")).unwrap();
-    let agy_items: Vec<(String, String)> = db
-        .prepare("select i.summary, coalesce(b.text,'') from bridge_run_items r join bridge_items i on i.id=r.item left join bridge_bodies b on b.item_id=i.id where r.run=? and i.kind='context_state' and i.to_session='test-lead' order by r.seq")
-        .unwrap()
-        .query_map([&agy_run], |r| Ok((r.get(0)?, r.get(1)?)))
-        .unwrap()
-        .map(Result::unwrap)
-        .collect();
-    assert_eq!(agy_items.len(), 3, "{agy_items:?}");
-    assert!(
-        agy_items[0].1.contains(&agy_run)
-            && agy_items[0].1.contains(" read ")
-            && agy_items[0].1.contains(".env")
-    );
-    assert!(agy_items[0].1.contains("PST") || agy_items[0].1.contains("PDT"));
-    assert!(
-        agy_items[1].1.contains(&agy_run)
-            && agy_items[1].1.contains(" read ")
-            && agy_items[1].1.contains("server.key")
-    );
-    assert!(
-        agy_items[2].1.contains(&agy_run)
-            && agy_items[2].1.contains("possible shell access to")
-            && agy_items[2].1.contains(".env.local")
-    );
-
-    let codex_items: Vec<(String, String)> = db
-        .prepare("select i.summary, coalesce(b.text,'') from bridge_run_items r join bridge_items i on i.id=r.item left join bridge_bodies b on b.item_id=i.id where r.run=? and i.kind='context_state' and i.to_session='test-lead' order by r.seq")
-        .unwrap()
-        .query_map([&codex_run], |r| Ok((r.get(0)?, r.get(1)?)))
-        .unwrap()
-        .map(Result::unwrap)
-        .collect();
-    assert_eq!(codex_items.len(), 1, "{codex_items:?}");
-    assert!(
-        codex_items[0].1.contains(&codex_run)
-            && codex_items[0].1.contains(" read ")
-            && codex_items[0].1.contains("/repo/.env.production")
-    );
-    assert!(codex_items[0].1.contains("PST") || codex_items[0].1.contains("PDT"));
 }
 
 #[test]

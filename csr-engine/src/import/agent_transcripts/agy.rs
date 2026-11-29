@@ -64,6 +64,37 @@ fn text<'a>(bytes: &'a [u8], path: &[u64]) -> Option<&'a str> {
         .filter(|s| !s.is_empty())
 }
 
+/// Read only response steps from the live Antigravity transcript. The final
+/// row can still change, so the caller rereads it on the next pass.
+pub(crate) fn loop_steps(
+    path: &Path,
+    from: Option<i64>,
+    mut visit: impl FnMut(i64, &str),
+) -> Result<()> {
+    // On macOS a temporary or redirected parent can contain a symlink.
+    // Resolve the parent but keep SQLite's no-follow check on the database.
+    let parent = path.parent().context("agy transcript has no parent")?;
+    let name = path.file_name().context("agy transcript has no filename")?;
+    let db = Connection::open_with_flags(
+        parent.canonicalize()?.join(name),
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
+    db.busy_timeout(std::time::Duration::from_millis(50))?;
+    let mut stmt = db.prepare(
+        "select idx, step_payload from steps where step_type=15
+         and idx >= coalesce(?1, (select max(idx) from steps where step_type=15))
+         order by idx limit 32",
+    )?;
+    let mut rows = stmt.query([from])?;
+    while let Some(row) = rows.next()? {
+        let payload = row.get_ref(1)?.as_blob()?;
+        if let Some(response) = text(payload, &[20, 1]).or_else(|| text(payload, &[20, 8])) {
+            visit(row.get(0)?, response);
+        }
+    }
+    Ok(())
+}
+
 fn step<'a>(kind: i64, payload: &'a [u8], mapped: &mut Vec<&'a str>) -> Option<Value> {
     let mut take = |bytes: &'a [u8], path: &[u64]| {
         let value = text(bytes, path)?;

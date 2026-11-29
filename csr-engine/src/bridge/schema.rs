@@ -34,6 +34,24 @@ pub struct Safety {
     pub one_implementer_per_worktree: bool,
     pub stop_only_own_pid: bool,
     pub max_live_runs: usize,
+    #[serde(default)]
+    pub loop_guard: LoopLimits,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LoopLimits {
+    pub output_tokens: u64,
+    pub repeated_lines: usize,
+}
+
+impl Default for LoopLimits {
+    fn default() -> Self {
+        Self {
+            output_tokens: 32_000,
+            repeated_lines: 20,
+        }
+    }
 }
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(untagged, deny_unknown_fields)]

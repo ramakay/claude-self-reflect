@@ -545,7 +545,7 @@ impl BridgeCardSnapshot {
                 BridgeLane::Agy => 2,
                 BridgeLane::Neon => 3,
             };
-            (role_rank, lane_rank)
+            (role_rank, n.state != "looping, stopped", lane_rank)
         });
         let kept_limit = 5usize;
         let extra_nodes: usize = self
@@ -656,6 +656,27 @@ impl BridgeSnapshot {
             }
         }
 
+        let mut stopped: Vec<_> = room_ctx
+            .workers
+            .iter()
+            .filter(|(_, worker)| worker.recent_loop_stop)
+            .collect();
+        stopped.sort_unstable_by_key(|&(sid, _)| sid);
+        for (sid, worker) in stopped {
+            if !self
+                .card
+                .nodes
+                .iter()
+                .any(|node| node.sessions.contains(sid))
+            {
+                self.card.nodes.push(BridgeNode::new(
+                    BridgeLane::for_provider(worker.provider),
+                    worker.detail.state.clone(),
+                    vec![sid.clone()],
+                ));
+            }
+        }
+
         for node in &mut self.card.nodes {
             let sid = node.sessions.first().cloned().unwrap_or_default();
             let sid = sid.as_str();
@@ -706,7 +727,7 @@ impl BridgeSnapshot {
                 if node.working_since.is_none() {
                     node.working_since = worker.working_since;
                 }
-                if node.state.is_empty() {
+                if node.state.is_empty() || worker.detail.state == "looping, stopped" {
                     node.state = worker.detail.state.clone();
                 }
                 if node.last_note.is_none() {
