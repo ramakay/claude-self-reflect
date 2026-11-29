@@ -25,7 +25,7 @@ mod review_tests;
 pub(super) use identity::observe as observe_model;
 pub(crate) use identity::{format_node_label, harness, label, recover_claude_from_usage, LeadInfo};
 mod monitor;
-pub(super) use monitor::poll;
+pub(crate) use monitor::spawn_for_daemon;
 pub(super) use monitor::Duty;
 
 #[derive(Serialize, Deserialize)]
@@ -53,6 +53,28 @@ pub(super) struct RoomLead {
     labels: BTreeMap<String, String>,
     #[serde(default)]
     previous: Vec<String>,
+    #[serde(default)]
+    observers: BTreeMap<String, LeadInfo>,
+    #[serde(default)]
+    automatic: bool,
+    #[serde(default)]
+    force_hold: bool,
+    #[serde(default)]
+    blocked_since: Option<f64>,
+    #[serde(default)]
+    recovering: BTreeMap<String, f64>,
+}
+
+fn take_lock(keep: &Path, room: &str, force: bool) -> Result<File> {
+    private::ensure_dir(&keep.join("bridge-leads"), keep)?;
+    let lock = run_state::lock(&path(keep, room).with_extension("take-lock"))?;
+    if force {
+        fs2::FileExt::lock_exclusive(&lock)?;
+    } else {
+        fs2::FileExt::try_lock_exclusive(&lock)
+            .context("Another take is in progress. Try again.")?;
+    }
+    Ok(lock)
 }
 
 fn path(keep: &Path, room: &str) -> PathBuf {
@@ -100,6 +122,25 @@ pub(crate) fn current(keep: &Path, room: &str) -> Option<LeadInfo> {
         return None;
     }
     let lead = record(keep, room).ok().flatten().filter(|r| !r.ended)?;
+    current_info(keep, lead)
+}
+
+pub(crate) fn room_roles(
+    keep: &Path,
+    room: &str,
+) -> (Option<LeadInfo>, BTreeMap<String, LeadInfo>) {
+    if !scope::is_enabled(keep) {
+        return Default::default();
+    }
+    let Some(mut lead) = record(keep, room).ok().flatten() else {
+        return Default::default();
+    };
+    let observers = std::mem::take(&mut lead.observers);
+    let current = (!lead.ended).then(|| current_info(keep, lead)).flatten();
+    (current, observers)
+}
+
+fn current_info(keep: &Path, lead: RoomLead) -> Option<LeadInfo> {
     if let Some(mut info) = lead.info.clone().filter(|i| i.model.is_some()) {
         info.label = identity::label(info.origin.provider, info.model.as_deref());
         return Some(info);
@@ -141,8 +182,13 @@ pub(super) fn require_current(keep: &Path, room: &str) -> Result<()> {
         "This lead session ended. Take the lead first."
     );
     let db = BridgeStore::open(&store::default_path(keep))?;
+    let name = state
+        .info
+        .as_ref()
+        .map(|info| info.label.as_str())
+        .unwrap_or_else(|| identity::harness(state.lead.provider));
     let scope::BindResult::Bound(caller) = scope::bind_mcp(&db) else {
-        bail!("Use the current lead session.")
+        bail!("{name} is the room lead.")
     };
     let session = db
         .session_by_id(&caller.origin.session)?
@@ -154,7 +200,7 @@ pub(super) fn require_current(keep: &Path, room: &str) -> Result<()> {
                 .iter()
                 .any(|p| Some(p.pid) == session.agent_pid
                     && Some(p.started_at_us) == session.agent_started_at),
-        "This command belongs to the current room lead."
+        "{name} is the room lead."
     );
     Ok(())
 }
@@ -186,6 +232,11 @@ fn new_record(lead: Origin, since: f64) -> RoomLead {
         duties: BTreeMap::new(),
         labels: BTreeMap::new(),
         previous: Vec::new(),
+        observers: BTreeMap::new(),
+        automatic: false,
+        force_hold: false,
+        blocked_since: None,
+        recovering: BTreeMap::new(),
     }
 }
 
@@ -201,7 +252,8 @@ pub(super) fn register_run(keep: &Path, run: &Run) -> Result<()> {
     room.info = Some(identity::load_with_keep(keep, &db, None, &room.lead)?);
     ensure!(
         !room.ended && room.lead.session == run.lead.session,
-        "The room lead changed. Take the lead before launching a worker."
+        "{} is the room lead.",
+        room.info.as_ref().unwrap().label
     );
     save(keep, &run.room, &room)?;
     run_state::save(keep, run)
@@ -295,6 +347,16 @@ fn check_idle(db: &BridgeStore, room: &str, previous: &RoomLead, now: f64) -> Re
     Ok(())
 }
 
+fn worker_session(runs: &[Run], session: &str, chain: &[scope::ProcInfo]) -> bool {
+    runs.iter().any(|r| {
+        r.conversation.as_deref() == Some(session)
+            || chain.iter().any(|p| {
+                (p.pid, p.started_at_us) == (r.pid, r.start)
+                    || Some((p.pid, p.started_at_us)) == r.supervisor
+            })
+    })
+}
+
 pub(crate) fn take(
     keep: &Path,
     projects: &Path,
@@ -323,18 +385,11 @@ pub(crate) fn take(
             && enrolled.room == caller.room,
         "The bridge could not verify this session's process."
     );
-    let guard = room_lock(keep, &caller.room, true)?;
-    let take_lock = run_state::lock(&path(keep, &caller.room).with_extension("take-lock"))?;
-    fs2::FileExt::try_lock_exclusive(&take_lock)
-        .context("Another take is in progress. Try again.")?;
+    let _take_lock = take_lock(keep, &caller.room, force)?;
+    let guard = room_lock(keep, &caller.room, !force)?;
     let runs = run_state::list(keep)?;
     ensure!(
-        !runs.iter().any(
-            |r| r.conversation.as_deref() == Some(caller.origin.session.as_str())
-                || chain
-                    .iter()
-                    .any(|p| p.pid == r.pid && p.started_at_us == r.start)
-        ),
+        !worker_session(&runs, &caller.origin.session, chain),
         "A worker session cannot take the lead."
     );
     let now = store::now_secs();
@@ -346,6 +401,12 @@ pub(crate) fn take(
         let _ = identity::recover_claude_with_keep(db, Some(keep), Some(projects), &old.lead);
         if old.lead.session == caller.origin.session && !old.ended && !old.handoff.is_empty() {
             let mut state = prior.expect("room just matched");
+            if force {
+                state.force_hold = true;
+                state.blocked_since = None;
+                state.checked_at = now;
+                save(keep, &caller.room, &state)?;
+            }
             announce(keep, db, caller, &mut state, &runs)?;
             drop(guard);
             sync_states(keep, &runs, &state)?;
@@ -378,7 +439,7 @@ pub(crate) fn take(
         );
     }
     let quotas = report::quotas(&cfg, keep, Some(caller.origin.provider), &labels)?;
-    let guard = room_lock(keep, &caller.room, true)?;
+    let guard = room_lock(keep, &caller.room, !force)?;
     let runs = run_state::list(keep)?;
     let latest = match record(keep, &caller.room)? {
         Some(s) => Some(s),
@@ -389,12 +450,7 @@ pub(crate) fn take(
         prior.as_ref().map(version) == latest.as_ref().map(version),
         "Room leadership changed. Try again."
     );
-    let prior = latest;
-    let live: Vec<_> = runs
-        .iter()
-        .filter(|r| r.room == caller.room && in_progress(r))
-        .collect();
-    let old = prior.as_ref().map(|r| &r.lead);
+    let old = latest.as_ref().map(|r| &r.lead);
     let old_name = old
         .map(|o| identity::load(db, o))
         .transpose()?
@@ -406,48 +462,124 @@ pub(crate) fn take(
         info.label,
         gates::time(&cfg.defaults.timezone)?
     );
-    let report = report::render(
-        report::Trigger::TakeLead {
-            notice: &message,
-            weekly: &quotas.summary,
-            provider: caller.origin.provider,
-        },
-        &caller.room,
+    let transfer = Transfer {
         keep,
         projects,
-    )?;
-    let mut state = new_record(caller.origin.clone(), now);
-    state.room.clone_from(&caller.room);
-    state.info = Some(info);
-    state.labels = labels;
-    state.available = quotas.available;
-    state.checked_at = now;
-    if let Some(previous) = &prior {
-        state.launchers.clone_from(&previous.launchers);
-        state.previous.clone_from(&previous.previous);
-        if !state.previous.contains(&previous.lead.session) {
-            state.previous.push(previous.lead.session.clone());
-        }
-    }
-    for r in &live {
-        state
-            .launchers
-            .entry(r.id.clone())
-            .or_insert_with(|| r.lead.clone());
-    }
-    state.pending = true;
-    state.handoff = report;
-    if let Some(old) = prior
-        .as_ref()
-        .filter(|s| !force && s.lead.session != caller.origin.session)
-    {
-        check_idle(db, &caller.room, old, store::now_secs())?;
-    }
-    save(keep, &caller.room, &state)?;
-    announce(keep, db, caller, &mut state, &runs)?;
+        db,
+        caller,
+        runs: &runs,
+        prior: latest,
+    };
+    let state = transfer.record(now, labels, quotas, &message, TakeMode::Manual { force })?;
     drop(guard);
     sync_states(keep, &runs, &state)?;
     Ok(state.handoff)
+}
+
+enum TakeMode {
+    Manual { force: bool },
+    Automatic { recovery_at: f64 },
+}
+
+struct Transfer<'a> {
+    keep: &'a Path,
+    projects: &'a Path,
+    db: &'a BridgeStore,
+    caller: &'a BoundCaller,
+    runs: &'a [Run],
+    prior: Option<RoomLead>,
+}
+
+impl Transfer<'_> {
+    fn record(
+        self,
+        now: f64,
+        labels: BTreeMap<String, String>,
+        quotas: report::Quotas,
+        message: &str,
+        mode: TakeMode,
+    ) -> Result<RoomLead> {
+        let Self {
+            keep,
+            projects,
+            db,
+            caller,
+            runs,
+            prior,
+        } = self;
+        let report = report::render(
+            report::Trigger::TakeLead {
+                notice: message,
+                weekly: &quotas.summary,
+                provider: caller.origin.provider,
+            },
+            &caller.room,
+            keep,
+            projects,
+        )?;
+        let mut state = new_record(caller.origin.clone(), now);
+        state.room.clone_from(&caller.room);
+        state.info = Some(identity::load_with_keep(
+            keep,
+            db,
+            Some(projects),
+            &caller.origin,
+        )?);
+        state.labels = labels;
+        state.available = quotas.available;
+        state.checked_at = now;
+        if let Some(previous) = &prior {
+            state.launchers.clone_from(&previous.launchers);
+            state.previous.clone_from(&previous.previous);
+            state.observers.clone_from(&previous.observers);
+            state.recovering.clone_from(&previous.recovering);
+            if !state.previous.contains(&previous.lead.session) {
+                state.previous.push(previous.lead.session.clone());
+            }
+        }
+        state.observers.remove(&caller.origin.session);
+        state.recovering.remove(caller.origin.provider.as_str());
+        for r in runs
+            .iter()
+            .filter(|r| r.room == caller.room && in_progress(r))
+        {
+            state
+                .launchers
+                .entry(r.id.clone())
+                .or_insert_with(|| r.lead.clone());
+        }
+        state.pending = true;
+        state.handoff = report;
+        match mode {
+            TakeMode::Manual { force } => {
+                state.force_hold = force;
+                if let Some(old) = prior
+                    .as_ref()
+                    .filter(|s| !force && s.lead.session != caller.origin.session)
+                {
+                    check_idle(db, &caller.room, old, store::now_secs())?;
+                }
+            }
+            TakeMode::Automatic { recovery_at } => {
+                let previous = prior
+                    .as_ref()
+                    .context("Automatic handoff requires a room lead")?;
+                let mut observer =
+                    identity::load_with_keep(keep, db, Some(projects), &previous.lead)?;
+                observer.role = "observer".into();
+                state
+                    .observers
+                    .insert(observer.origin.session.clone(), observer);
+                state
+                    .recovering
+                    .insert(previous.lead.provider.as_str().into(), recovery_at);
+                state.automatic = true;
+            }
+        }
+        save(keep, &caller.room, &state)?;
+        announce(keep, db, caller, &mut state, runs)?;
+        Ok(state)
+    }
 }
 
 fn sync_states(keep: &Path, runs: &[Run], room: &RoomLead) -> Result<()> {
@@ -550,17 +682,19 @@ fn announce(
         let Some(sid) = &run.conversation else {
             continue;
         };
-        let launcher = &state.launchers[&run.id];
-        let parent = item::item_id(&run.room, &launcher.session, ItemKind::Task, &run.task_key);
-        db.publish(
-            PublishRequest {
-                event_key: format!("{key}:{}", run.id),
-                to: Some(sid.clone()),
-                caused_by: (launcher.session != caller.origin.session).then_some(parent),
-                ..notice.clone()
-            },
-            Some(keep),
-        )?;
+        if !state.automatic {
+            let launcher = &state.launchers[&run.id];
+            let parent = item::item_id(&run.room, &launcher.session, ItemKind::Task, &run.task_key);
+            db.publish(
+                PublishRequest {
+                    event_key: format!("{key}:{}", run.id),
+                    to: Some(sid.clone()),
+                    caused_by: (launcher.session != caller.origin.session).then_some(parent),
+                    ..notice.clone()
+                },
+                Some(keep),
+            )?;
+        }
         super::runs::set_roles(db, &run.id, &caller.origin, run.provider, sid)?;
     }
     state.announced = true;

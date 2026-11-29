@@ -199,7 +199,6 @@ pub fn tail_default() -> usize {
         return 0;
     }
     let now = store::now_secs();
-    super::lead::poll(&keep, now);
     let codex_dir = dirs::home_dir().map(|h| install_codex::codex_home(&h));
     match codex_dir {
         Some(dir) if dir.is_dir() => tail_once(&keep, &dir, now).unwrap_or(0),

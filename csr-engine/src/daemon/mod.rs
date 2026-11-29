@@ -410,10 +410,12 @@ impl Daemon {
         };
         tracing::info!("consolidation loop started (Layer 4 — Dreamer v1)");
 
-        // Maintenance loop: hourly, refreshes the cached integrity verdict
-        // (24h TTL — the daemon absorbs the ~10s full check so status calls
-        // never do) and attempts a WAL checkpoint+truncate (long-lived MCP
-        // readers let the WAL grow unbounded otherwise).
+        let bridge_lead_handle = crate::bridge::lead::spawn_for_daemon(
+            data_dir.join("csr-companion"),
+            self.projects_dir.clone(),
+            shutdown.clone(),
+        );
+        // Hourly integrity verdict refresh and WAL checkpoint.
         let maintenance_handle = {
             let storage = self.storage.clone();
             let shutdown = shutdown.clone();
@@ -443,10 +445,7 @@ impl Daemon {
         };
         tracing::info!("maintenance loop started (integrity cache + WAL checkpoint)");
 
-        // Provenance coverage cache: the statusline prints it, but measuring it
-        // scans every chunk and receipt (6 s on a 900k-chunk store), so the
-        // daemon measures it (30 s after start, then hourly) and
-        // `status --compact` reads the stored row.
+        // Cache the expensive provenance scan for `status --compact`.
         let provenance_cache_handle = {
             let storage = self.storage.clone();
             let shutdown = shutdown.clone();
@@ -1659,6 +1658,7 @@ impl Daemon {
             Join::new("extraction", false, extraction_handle),
             Join::new("consolidation", false, consolidation_handle),
             Join::new("maintenance", false, maintenance_handle),
+            Join::new("bridge_lead", false, bridge_lead_handle),
             Join::new("provenance_cache", false, provenance_cache_handle),
             Join::new("registry", false, registry_handle),
             Join::new("assertions", false, assertions_handle),

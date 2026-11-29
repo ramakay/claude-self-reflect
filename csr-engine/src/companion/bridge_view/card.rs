@@ -601,11 +601,12 @@ impl BridgeSnapshot {
             .unwrap_or_default();
         self.card.has_live_run = room_ctx.has_live_run;
 
-        let lead = self
+        let (lead, observers) = self
             .room
             .as_deref()
             .filter(|_| self.enabled)
-            .and_then(|room| crate::bridge::lead::current(&paths.keep, room));
+            .map(|room| crate::bridge::lead::room_roles(&paths.keep, room))
+            .unwrap_or_default();
         self.card.room_lead = lead.as_ref().map(|o| o.origin.provider);
         self.card.viewer_is_lead = lead.as_ref().is_some_and(|o| o.origin.session == bare);
         self.card.room_lead_label = lead.as_ref().map(|info| info.label.clone());
@@ -673,9 +674,11 @@ impl BridgeSnapshot {
             let worker_hit = (!sid.is_empty())
                 .then(|| room_ctx.workers.get(sid))
                 .flatten();
+            let observer_hit = observers.get(sid);
             let is_duck = !sid.is_empty() && room_ctx.ducks.contains(sid);
 
             let model = lead_hit
+                .or(observer_hit)
                 .and_then(|info| info.model.clone())
                 .or_else(|| worker_hit.and_then(|w| w.model.clone()))
                 .or_else(|| {
@@ -691,6 +694,8 @@ impl BridgeSnapshot {
                 .or_else(|| node.model.clone());
             let role = if lead_hit.is_some() {
                 Some("lead")
+            } else if observer_hit.is_some() {
+                Some("observer")
             } else if let Some(worker) = worker_hit {
                 Some(worker.role)
             } else if is_duck {

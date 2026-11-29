@@ -165,6 +165,11 @@ fn validate(c: &Config, src: &BTreeMap<String, String>) -> Result<()> {
         Ok(())
     };
     check("schema".into(), c.schema == 1, "expected schema 1")?;
+    check(
+        "defaults.auto_handoff_margin_pct".into(),
+        (0.0..=100.0).contains(&c.defaults.auto_handoff_margin_pct),
+        "expected percent",
+    )?;
     for (field, on) in [
         (
             "one_implementer_per_worktree",
@@ -291,9 +296,19 @@ fn validate(c: &Config, src: &BTreeMap<String, String>) -> Result<()> {
     for (name, g) in &c.gates {
         let k = |s: &str| format!("gates.{name}.{s}");
         match g {
-            Gate::Command { argv: a, when, .. } => {
+            Gate::Command {
+                argv: a,
+                when,
+                min_left_pct,
+                ..
+            } => {
                 argv(k("argv"), a)?;
                 check(k("argv"), executable(&a[0]), "expected executable")?;
+                check(
+                    k("min_left_pct"),
+                    min_left_pct.is_none_or(|pct| (0.0..=100.0).contains(&pct)),
+                    "expected percent",
+                )?;
                 check(
                     k("when"),
                     !when.is_empty()
