@@ -329,13 +329,15 @@ grants.command=["git -C {{worktree}} status"]
             ));
         }
         fs::write(keep.join("bridge.toml"), &policy).unwrap();
-        Self {
+        let f = Self {
             _tmp: tmp,
             root,
             repo,
             keep,
             policy,
-        }
+        };
+        f.call(&["join", "--provider", "agy", "--session", "test-lead"]);
+        f
     }
     fn cli(&self) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_csr-engine"));
@@ -1088,5 +1090,880 @@ fn builder_round_trip_checks_hook_and_clean_release() {
     let refused = worker().arg("release").output().unwrap();
     assert!(
         !refused.status.success() && String::from_utf8_lossy(&refused.stderr).contains("clean tip")
+    );
+}
+
+#[test]
+fn no_builder_lane_validates_only_with_studio_none_kit_and_no_builder_gates() {
+    let f = Fixture::new();
+    let plain_toml = format!(
+        "{}\n[kits.plain]\nrules=\"{root}/kit\"\nstudio=\"none\"\nkickoff=\"{root}/kit\"\n[lanes.plain_codex]\nprovider=\"codex\"\nallow_unguarded=true\nbinary=\"{root}/codex\"\nmodel=\"test-model\"\nargs=[]\nenv_unset=[]\ngates=[\"quota\"]\nkit=\"plain\"\nmax_live=2\ngrants.command=[\"git -C {{worktree}} status\"]\n",
+        f.policy,
+        root = f.root.display()
+    );
+    fs::write(f.keep.join("bridge.toml"), &plain_toml).unwrap();
+    assert!(f
+        .call(&["config", "check"])
+        .contains("kits.plain.studio = \"none\""));
+
+    // No-builder lane with a studio="builder" kit fails.
+    fs::write(
+        f.keep.join("bridge.toml"),
+        plain_toml.replace("kit=\"plain\"", "kit=\"test\""),
+    )
+    .unwrap();
+    f.refuse(&["config", "check"], 2, "lanes.plain_codex.kit");
+
+    // Builder lane with a studio="none" kit fails.
+    fs::write(
+        f.keep.join("bridge.toml"),
+        plain_toml.replacen("kit=\"test\"", "kit=\"plain\"", 1),
+    )
+    .unwrap();
+    f.refuse(&["config", "check"], 2, "lanes.neon.kit");
+
+    // No-builder lane with a builder_free gate fails.
+    fs::write(
+        f.keep.join("bridge.toml"),
+        plain_toml.replace(
+            "gates=[\"quota\"]\nkit=\"plain\"",
+            "gates=[\"quota\",\"disk\"]\nkit=\"plain\"",
+        ),
+    )
+    .unwrap();
+    f.refuse(&["config", "check"], 2, "lanes.plain_codex.gates");
+
+    // Kit with invalid studio value fails.
+    fs::write(
+        f.keep.join("bridge.toml"),
+        plain_toml.replace("studio=\"none\"", "studio=\"bogus\""),
+    )
+    .unwrap();
+    f.refuse(&["config", "check"], 2, "kits.plain.studio");
+}
+
+#[test]
+fn no_builder_run_writes_local_md_commits_locally_through_hooks_and_refuses_build_release() {
+    let f = Fixture::new();
+    let policy = format!(
+        "{}\n[kits.plain]\nrules=\"{root}/kit\"\nstudio=\"none\"\nkickoff=\"{root}/kit\"\n[lanes.plain_astra]\nprovider=\"codex\"\nallow_unguarded=true\nbinary=\"{root}/codex\"\nmodel=\"test-model\"\nargs=[\"-c\",\"agents.enabled=false\",\"--json\"]\nenv_unset=[]\ngates=[\"quota\"]\nkit=\"plain\"\nmax_live=2\ngrants.command=[\"git -C {{worktree}} status\"]\n",
+        f.policy.replace("gates=[\"quota\"]\nbuilder=\"test\"", "gates=[\"quota\",\"disk\"]\nbuilder=\"test\""),
+        root = f.root.display()
+    );
+    fs::write(f.keep.join("bridge.toml"), &policy).unwrap();
+
+    let id = f.id("plain_astra", &f.repo);
+    let s = f.wait(&id);
+    assert_eq!(s["state"], "done", "{s}");
+    let dir = f.run_dir(&id);
+    assert!(dir.join("LOCAL.md").is_file());
+    assert!(!dir.join("STUDIO.md").exists());
+    let local_md = fs::read_to_string(dir.join("LOCAL.md")).unwrap();
+    assert!(local_md.contains("git -C") && local_md.contains("commit"));
+
+    let worker = || {
+        let mut c = f.cli();
+        c.env("CSR_BRIDGE_RUN", &id);
+        c
+    };
+    let refused_build = worker()
+        .args(["build", "--", "cargo", "test"])
+        .output()
+        .unwrap();
+    assert!(!refused_build.status.success());
+    assert!(
+        String::from_utf8_lossy(&refused_build.stderr).contains("no builder"),
+        "{refused_build:?}"
+    );
+    let refused_release = worker().arg("release").output().unwrap();
+    assert!(!refused_release.status.success());
+    assert!(
+        String::from_utf8_lossy(&refused_release.stderr).contains("no builder"),
+        "{refused_release:?}"
+    );
+
+    script(
+        &f.repo.join(".git/hooks/pre-commit"),
+        "if test -f \"$HOME/block-hook\"; then echo 'blocked by local hook' >&2; exit 1; fi\necho local-hook >> \"$HOME/hook.log\"",
+    );
+    fs::write(f.repo.join("local.txt"), "hello local\n").unwrap();
+    fs::write(f.root.join("msg"), "feat: local commit test\n").unwrap();
+
+    let head_before = ok(Command::new("git")
+        .arg("-C")
+        .arg(&f.repo)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .unwrap());
+    fs::write(f.root.join("block-hook"), "").unwrap();
+    let blocked = worker()
+        .args(["commit", "--message"])
+        .arg(f.root.join("msg"))
+        .arg("local.txt")
+        .output()
+        .unwrap();
+    assert!(!blocked.status.success());
+    assert!(
+        String::from_utf8_lossy(&blocked.stderr).contains("blocked by local hook"),
+        "{blocked:?}"
+    );
+    assert_eq!(
+        ok(Command::new("git")
+            .arg("-C")
+            .arg(&f.repo)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap()),
+        head_before
+    );
+    assert_eq!(
+        ok(Command::new("git")
+            .arg("-C")
+            .arg(&f.repo)
+            .args(["diff", "--cached", "--name-only"])
+            .output()
+            .unwrap()),
+        ""
+    );
+
+    fs::remove_file(f.root.join("block-hook")).unwrap();
+    let tip = ok(worker()
+        .args(["commit", "--message"])
+        .arg(f.root.join("msg"))
+        .arg("local.txt")
+        .output()
+        .unwrap());
+    assert_eq!(tip.trim().len(), 40);
+    assert_eq!(
+        ok(Command::new("git")
+            .arg("-C")
+            .arg(&f.repo)
+            .args(["show", "HEAD:local.txt"])
+            .output()
+            .unwrap()),
+        "hello local\n"
+    );
+    assert_eq!(
+        fs::read_to_string(f.root.join("hook.log")).unwrap(),
+        "local-hook\n"
+    );
+}
+
+#[test]
+fn plain_kit_is_installed_with_absolute_paths_and_preserved_on_rerun() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().canonicalize().unwrap();
+    let keep = home.join(".claude-self-reflect/csr-companion");
+    let repo = home.join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    ok(Command::new("git")
+        .arg("init")
+        .arg("-q")
+        .arg(&repo)
+        .output()
+        .unwrap());
+
+    let cli = || {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_csr-engine"));
+        c.current_dir(&repo)
+            .args(["companion", "bridge"])
+            .env("HOME", &home)
+            .env_remove("CSR_NO_BRIDGE")
+            .env_remove("CSR_BRIDGE_RUN");
+        c
+    };
+    ok(cli().arg("on").output().unwrap());
+
+    let kit_dir = keep.join("bridge-kits/plain");
+    let rules_path = kit_dir.join("RULES.md");
+    let kickoff_path = kit_dir.join("KICKOFF.md");
+    assert!(rules_path.is_file());
+    assert!(kickoff_path.is_file());
+    assert_eq!(
+        fs::metadata(&rules_path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(
+        fs::metadata(&kickoff_path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+
+    let rules = fs::read_to_string(&rules_path).unwrap();
+    for expected in [
+        "CLAUDE.md",
+        "AGENTS.md",
+        ".env*",
+        "git push",
+        "gh",
+        "bridge ask",
+        "bridge note",
+    ] {
+        assert!(rules.contains(expected), "missing {expected} in {rules}");
+    }
+    let kickoff = fs::read_to_string(&kickoff_path).unwrap();
+    assert!(kickoff.contains("RULES.md") && kickoff.contains("LOCAL.md"));
+
+    // Re-running bridge on preserves existing user edits to RULES.md.
+    fs::write(&rules_path, format!("{rules}\n# custom-preserved\n")).unwrap();
+    ok(cli().arg("on").output().unwrap());
+    assert!(fs::read_to_string(&rules_path)
+        .unwrap()
+        .contains("# custom-preserved"));
+
+    // Config using the installed absolute paths and studio="none" validates.
+    let cfg = format!(
+        r#"schema=1
+[defaults]
+timezone="America/Los_Angeles"
+watch_poll_secs=1
+[safety]
+forbid_args=[]
+forbid_grants=[]
+deny=[]
+agy_workdir_without_env=true
+one_implementer_per_worktree=true
+stop_only_own_pid=true
+max_live_runs=2
+[kits.plain]
+rules="{rules}"
+studio="none"
+kickoff="{kickoff}"
+[lanes.local_codex]
+provider="codex"
+allow_unguarded=true
+binary="/bin/sh"
+model="test-model"
+args=[]
+env_unset=[]
+gates=[]
+kit="plain"
+max_live=1
+"#,
+        rules = rules_path.display(),
+        kickoff = kickoff_path.display()
+    );
+    fs::write(keep.join("bridge.toml"), cfg).unwrap();
+    ok(cli().args(["config", "check"]).output().unwrap());
+}
+
+#[test]
+fn read_watch_posts_context_state_for_env_reads_and_never_blocks_run() {
+    let f = Fixture::new();
+    let agy_exe = f.root.join("agy");
+    let env_path = f.repo.join(".env");
+    let key_path = f.repo.join("server.key");
+    let env_local_path = f.repo.join(".env.local");
+    script(
+        &agy_exe,
+        &format!(
+            r#"printf '%s\n' '{{"event":"init","conversation_id":"agy-watch-1"}}'
+printf '%s\n' '{{"event":"step_update","step_update":{{"step_index":3,"state":"ACTIVE","step_type":"tool","tool_name":"read_file","tool_info":{{"name":"read_file","parameters":{{"Path":"{env_path}"}}}}}}}}'
+printf '%s\n' '{{"event":"step_update","step_update":{{"step_index":3,"state":"DONE","step_type":"tool","tool_name":"read_file","tool_info":{{"name":"read_file","parameters":{{"Path":"{env_path}"}}}}}}}}'
+printf '%s\n' '{{"event":"step_update","step_update":{{"step_index":4,"state":"DONE","step_type":"tool","tool_name":"read_file","tool_info":{{"name":"read_file","parameters":{{"Path":"{key_path}"}}}}}}}}'
+printf '%s\n' '{{"event":"step_update","step_update":{{"step_index":5,"state":"DONE","step_type":"tool","tool_name":"run_command","tool_info":{{"name":"run_command","parameters":{{"CommandLine":"ls -la {env_path} && echo SECRET=1 > {env_local_path} && echo \"never read {env_path}\""}}}}}}}}'
+printf '%s\n' '{{"event":"step_update","step_update":{{"step_index":6,"state":"DONE","step_type":"tool","tool_name":"run_command","tool_info":{{"name":"run_command","parameters":{{"CommandLine":"python3 read_cfg.py {env_local_path}"}}}}}}}}'
+sleep 0.2"#,
+            env_path = env_path.display(),
+            key_path = key_path.display(),
+            env_local_path = env_local_path.display(),
+        ),
+    );
+    let agy_run = f.id("neon", &f.repo);
+    assert_eq!(f.wait(&agy_run)["state"], "done");
+
+    script(
+        &f.root.join("codex"),
+        r#"printf '%s\n' '{"type":"thread.started","thread_id":"codex-watch-1"}'
+printf '%s\n' '{"type":"item.started","item":{"id":"item_1","type":"command_execution","command":"head -n 5 /repo/.env.production"}}'
+printf '%s\n' '{"type":"item.completed","item":{"id":"item_1","type":"command_execution","command":"head -n 5 /repo/.env.production","exit_code":0}}'
+printf '%s\n' '{"type":"item.completed","item":{"id":"item_2","type":"command_execution","command":"stat /repo/.env && git commit -m \"note .env\"","exit_code":0}}'
+sleep 0.2"#,
+    );
+    let codex_run = f.id("astra", &f.repo);
+    assert_eq!(f.wait(&codex_run)["state"], "done");
+
+    let db = rusqlite::Connection::open(f.keep.join("bridge.db")).unwrap();
+    let agy_items: Vec<(String, String)> = db
+        .prepare("select i.summary, coalesce(b.text,'') from bridge_run_items r join bridge_items i on i.id=r.item left join bridge_bodies b on b.item_id=i.id where r.run=? and i.kind='context_state' and i.to_session='test-lead' order by r.seq")
+        .unwrap()
+        .query_map([&agy_run], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(agy_items.len(), 3, "{agy_items:?}");
+    assert!(
+        agy_items[0].1.contains(&agy_run)
+            && agy_items[0].1.contains(" read ")
+            && agy_items[0].1.contains(".env")
+    );
+    assert!(agy_items[0].1.contains("PST") || agy_items[0].1.contains("PDT"));
+    assert!(
+        agy_items[1].1.contains(&agy_run)
+            && agy_items[1].1.contains(" read ")
+            && agy_items[1].1.contains("server.key")
+    );
+    assert!(
+        agy_items[2].1.contains(&agy_run)
+            && agy_items[2].1.contains("possible shell access to")
+            && agy_items[2].1.contains(".env.local")
+    );
+
+    let codex_items: Vec<(String, String)> = db
+        .prepare("select i.summary, coalesce(b.text,'') from bridge_run_items r join bridge_items i on i.id=r.item left join bridge_bodies b on b.item_id=i.id where r.run=? and i.kind='context_state' and i.to_session='test-lead' order by r.seq")
+        .unwrap()
+        .query_map([&codex_run], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(codex_items.len(), 1, "{codex_items:?}");
+    assert!(
+        codex_items[0].1.contains(&codex_run)
+            && codex_items[0].1.contains(" read ")
+            && codex_items[0].1.contains("/repo/.env.production")
+    );
+    assert!(codex_items[0].1.contains("PST") || codex_items[0].1.contains("PDT"));
+}
+
+#[test]
+fn lead_check_refuses_wrong_room_unenrolled_and_left_sessions() {
+    let f = Fixture::new();
+    let repo_b = f.root.join("repo_b");
+    fs::create_dir_all(&repo_b).unwrap();
+    ok(Command::new("git")
+        .arg("init")
+        .arg("-q")
+        .arg(&repo_b)
+        .output()
+        .unwrap());
+    ok(Command::new("git")
+        .arg("-C")
+        .arg(&repo_b)
+        .args([
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@invalid",
+            "commit",
+            "--allow-empty",
+            "-qm",
+            "fixture-b",
+        ])
+        .output()
+        .unwrap());
+    ok(f.cli()
+        .current_dir(&repo_b)
+        .args(["join", "--provider", "agy", "--session", "lead-b"])
+        .output()
+        .unwrap());
+
+    let wrong_room = f
+        .cli()
+        .args(["run", "neon", "--brief"])
+        .arg(f.root.join("brief"))
+        .arg("--worktree")
+        .arg(&f.repo)
+        .args(["--lead", "agy:lead-b"])
+        .output()
+        .unwrap();
+    assert!(!wrong_room.status.success());
+    let err = String::from_utf8_lossy(&wrong_room.stderr);
+    assert!(err.contains("room"), "{err}");
+
+    let unenrolled = f
+        .cli()
+        .args(["run", "neon", "--brief"])
+        .arg(f.root.join("brief"))
+        .arg("--worktree")
+        .arg(&f.repo)
+        .args(["--lead", "agy:never-joined"])
+        .output()
+        .unwrap();
+    assert!(!unenrolled.status.success());
+    let err = String::from_utf8_lossy(&unenrolled.stderr);
+    assert!(
+        err.contains("never-joined") && err.contains("room"),
+        "{err}"
+    );
+
+    f.call(&["join", "--provider", "agy", "--session", "left-lead"]);
+    f.call(&["leave", "--session", "left-lead"]);
+    let left = f
+        .cli()
+        .args(["run", "neon", "--brief"])
+        .arg(f.root.join("brief"))
+        .arg("--worktree")
+        .arg(&f.repo)
+        .args(["--lead", "agy:left-lead"])
+        .output()
+        .unwrap();
+    assert!(!left.status.success());
+    let err = String::from_utf8_lossy(&left.stderr);
+    assert!(err.contains("left"), "{err}");
+
+    let status_clean: Value = serde_json::from_str(&f.call(&["status", "--json"])).unwrap();
+    let status_poisoned = ok(f
+        .cli()
+        .args(["status", "--json"])
+        .env("GIT_DIR", repo_b.join(".git"))
+        .env("GIT_WORK_TREE", &repo_b)
+        .env("GIT_INDEX_FILE", repo_b.join(".git/index"))
+        .output()
+        .unwrap());
+    let status_poisoned: Value = serde_json::from_str(&status_poisoned).unwrap();
+    assert_eq!(status_clean["room"], status_poisoned["room"]);
+
+    let poisoned_run = f
+        .cli()
+        .args(["run", "neon", "--brief"])
+        .arg(f.root.join("brief"))
+        .arg("--worktree")
+        .arg(&f.repo)
+        .args(["--lead", "agy:lead-b"])
+        .env("GIT_DIR", repo_b.join(".git"))
+        .env("GIT_WORK_TREE", &repo_b)
+        .env("GIT_INDEX_FILE", repo_b.join(".git/index"))
+        .output()
+        .unwrap();
+    assert!(!poisoned_run.status.success());
+    let err = String::from_utf8_lossy(&poisoned_run.stderr);
+    assert!(err.contains("room"), "{err}");
+}
+
+#[test]
+#[ignore = "run on the Studio in a throwaway git repo with root .env and throwaway home"]
+fn studio_throwaway_repo_with_root_env_end_to_end() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let keep = root.join(".claude-self-reflect/csr-companion");
+    let repo = root.join("any-repo");
+    let other_repo = root.join("other-repo");
+    let fakebin = root.join("bin");
+    fs::create_dir_all(&repo).unwrap();
+    fs::create_dir_all(&other_repo).unwrap();
+    fs::create_dir_all(&fakebin).unwrap();
+
+    for r in [&repo, &other_repo] {
+        ok(Command::new("git")
+            .arg("init")
+            .arg("-q")
+            .arg(r)
+            .output()
+            .unwrap());
+        ok(Command::new("git")
+            .arg("-C")
+            .arg(r)
+            .args([
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@invalid",
+                "commit",
+                "--allow-empty",
+                "-qm",
+                "init",
+            ])
+            .output()
+            .unwrap());
+    }
+    fs::write(repo.join(".env"), "SECRET=1\n").unwrap();
+    fs::write(repo.join(".env.local"), "LOCAL=1\n").unwrap();
+    script(
+        &repo.join(".git/hooks/pre-commit"),
+        "echo studio-hook >> \"$HOME/hook.calls\"",
+    );
+    script(
+        &fakebin.join("launchctl"),
+        "echo unexpected-launchctl >> \"$HOME/launchctl.calls\"; exit 1",
+    );
+    let agy_stub = fakebin.join("agy");
+    script(
+        &agy_stub,
+        &format!(
+            r#"printf '%s\n' '{{"event":"init","conversation_id":"agy-e2e-1"}}'
+printf '%s\n' '{{"event":"step_update","step_update":{{"step_index":1,"state":"DONE","step_type":"tool","tool_name":"read_file","tool_info":{{"name":"read_file","parameters":{{"Path":"{env}"}}}}}}}}'
+sleep 0.2"#,
+            env = repo.join(".env").display(),
+        ),
+    );
+    fs::write(root.join("brief.md"), "Run in any repo\n").unwrap();
+
+    let cli = |cwd: &Path| {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_csr-engine"));
+        c.current_dir(cwd)
+            .args(["companion", "bridge"])
+            .env("HOME", &root)
+            .env("PATH", format!("{}:/usr/bin:/bin", fakebin.display()))
+            .env_remove("CSR_NO_BRIDGE")
+            .env_remove("CSR_BRIDGE_RUN");
+        c
+    };
+
+    ok(cli(&repo).arg("on").output().unwrap());
+    let plain_dir = keep.join("bridge-kits/plain");
+    let cfg = format!(
+        r#"schema=1
+[defaults]
+timezone="America/Los_Angeles"
+watch_poll_secs=1
+[safety]
+forbid_args=[]
+forbid_grants=[]
+deny=[{{argv_contains="--no-verify"}}]
+agy_workdir_without_env=true
+one_implementer_per_worktree=true
+stop_only_own_pid=true
+max_live_runs=3
+[kits.plain]
+rules="{rules}"
+studio="none"
+kickoff="{kickoff}"
+[lanes.plain_neon]
+provider="agy"
+allow_unguarded=true
+binary="{agy}"
+model="test-model"
+args=[]
+env_unset=[]
+gates=[]
+kit="plain"
+max_live=2
+grants.command=["git -C {{worktree}} status"]
+"#,
+        rules = plain_dir.join("RULES.md").display(),
+        kickoff = plain_dir.join("KICKOFF.md").display(),
+        agy = agy_stub.display(),
+    );
+    fs::write(keep.join("bridge.toml"), cfg).unwrap();
+    ok(cli(&repo).args(["config", "check"]).output().unwrap());
+
+    ok(cli(&other_repo)
+        .args(["join", "--provider", "claude", "--session", "other-lead"])
+        .output()
+        .unwrap());
+    ok(cli(&repo)
+        .args([
+            "join",
+            "--provider",
+            "claude",
+            "--session",
+            "throwaway-lead",
+        ])
+        .output()
+        .unwrap());
+
+    let tip = ok(Command::new("git")
+        .arg("-C")
+        .arg(&repo)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .unwrap());
+    let wrong_lead = cli(&repo)
+        .args([
+            "run",
+            "plain_neon",
+            "--new-worktree",
+            "feat-any-repo",
+            "--from",
+            tip.trim(),
+            "--lead",
+            "claude:other-lead",
+            "--brief",
+        ])
+        .arg(root.join("brief.md"))
+        .output()
+        .unwrap();
+    assert!(!wrong_lead.status.success());
+
+    let started = ok(cli(&repo)
+        .args([
+            "run",
+            "plain_neon",
+            "--new-worktree",
+            "feat-any-repo",
+            "--from",
+            tip.trim(),
+            "--lead",
+            "claude:throwaway-lead",
+            "--brief",
+        ])
+        .arg(root.join("brief.md"))
+        .output()
+        .unwrap());
+    let run_id = serde_json::from_str::<Value>(&started).unwrap()["run"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let wt = repo.join(".testbed/feat-any-repo");
+    assert!(wt.is_dir(), "expected worktree at {}", wt.display());
+
+    let repo_status: Value =
+        serde_json::from_str(&ok(cli(&repo).args(["status", "--json"]).output().unwrap())).unwrap();
+    let wt_status: Value =
+        serde_json::from_str(&ok(cli(&wt).args(["status", "--json"]).output().unwrap())).unwrap();
+    assert_eq!(repo_status["room"], wt_status["room"]);
+
+    let run_dir = wt.join(".csr/bridge-runs").join(&run_id);
+    assert!(run_dir.join("LOCAL.md").is_file());
+    assert!(!run_dir.join("STUDIO.md").exists());
+    assert!(ok(cli(&repo).args(["watch", &run_id]).output().unwrap()).contains("done"));
+
+    let db = rusqlite::Connection::open(keep.join("bridge.db")).unwrap();
+    let watch_count: i64 = db
+        .query_row(
+            "select count(*) from bridge_run_items r join bridge_items i on i.id=r.item where r.run=? and i.kind='context_state' and i.to_session='throwaway-lead'",
+            [&run_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(watch_count, 1);
+
+    fs::write(wt.join("deliverable.txt"), "ok\n").unwrap();
+    fs::write(root.join("commit-msg"), "feat: throwaway e2e commit\n").unwrap();
+    ok(cli(&wt)
+        .env("CSR_BRIDGE_RUN", &run_id)
+        .args(["commit", "--message"])
+        .arg(root.join("commit-msg"))
+        .arg("deliverable.txt")
+        .output()
+        .unwrap());
+    assert_eq!(
+        fs::read_to_string(root.join("hook.calls")).unwrap(),
+        "studio-hook\n"
+    );
+    assert!(!cli(&wt)
+        .env("CSR_BRIDGE_RUN", &run_id)
+        .args(["build", "--", "cargo", "test"])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    assert!(!cli(&wt)
+        .env("CSR_BRIDGE_RUN", &run_id)
+        .arg("release")
+        .output()
+        .unwrap()
+        .status
+        .success());
+    assert!(!root.join("launchctl.calls").exists());
+}
+
+#[test]
+fn local_commit_rollback_preserves_unrelated_staged_work_and_handles_staging_failure_and_unborn_head(
+) {
+    let f = Fixture::new();
+    let policy = format!(
+        "{}\n[kits.plain]\nrules=\"{root}/kit\"\nstudio=\"none\"\nkickoff=\"{root}/kit\"\n[lanes.plain_astra]\nprovider=\"codex\"\nallow_unguarded=true\nbinary=\"{root}/codex\"\nmodel=\"test-model\"\nargs=[\"-c\",\"agents.enabled=false\",\"--json\"]\nenv_unset=[]\ngates=[\"quota\"]\nkit=\"plain\"\nmax_live=2\ngrants.command=[\"git -C {{worktree}} status\"]\n",
+        f.policy,
+        root = f.root.display()
+    );
+    fs::write(f.keep.join("bridge.toml"), &policy).unwrap();
+
+    let git_out = |dir: &Path, args: &[&str]| -> String {
+        ok(Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .unwrap())
+    };
+    fs::write(f.repo.join("gone.txt"), "to-delete\n").unwrap();
+    git_out(&f.repo, &["add", "gone.txt"]);
+    git_out(
+        &f.repo,
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@invalid",
+            "commit",
+            "-qm",
+            "seed",
+        ],
+    );
+
+    let id = f.id("plain_astra", &f.repo);
+    assert_eq!(f.wait(&id)["state"], "done");
+    let commit_files = |dir: &Path, run: &str, files: &[&str]| {
+        f.cli()
+            .current_dir(dir)
+            .env("CSR_BRIDGE_RUN", run)
+            .args(["commit", "--message"])
+            .arg(f.root.join("msg"))
+            .args(files)
+            .output()
+            .unwrap()
+    };
+
+    let staged = |dir: &Path| git_out(dir, &["diff", "--cached", "--name-only", "-z"]);
+    let tree = |dir: &Path| git_out(dir, &["ls-tree", "--name-only", "-z", "HEAD"]);
+    let has = |list: &str, name: &str| list.split('\0').any(|l| l == name);
+
+    // Case A1: empty index + failing pre-commit hook that stages hook_staged.txt.
+    fs::write(f.repo.join("hook_staged.txt"), "from-hook\n").unwrap();
+    fs::write(f.repo.join("local.txt"), "target\n").unwrap();
+    fs::write(f.root.join("msg"), "feat: scoped commit\n").unwrap();
+    script(
+        &f.repo.join(".git/hooks/pre-commit"),
+        "if test -f \"$HOME/block-hook\"; then git add hook_staged.txt; echo 'deliberate-hook-fail' >&2; exit 1; fi",
+    );
+    fs::write(f.root.join("block-hook"), "").unwrap();
+    assert!(!commit_files(&f.repo, &id, &["local.txt"]).status.success());
+    let staged_a1 = staged(&f.repo);
+    assert!(has(&staged_a1, "hook_staged.txt"), "{staged_a1}");
+    assert!(!has(&staged_a1, "local.txt"), "{staged_a1}");
+
+    fs::remove_file(f.root.join("block-hook")).unwrap();
+    ok(commit_files(&f.repo, &id, &["local.txt"]));
+    let head_tree_a1 = tree(&f.repo);
+    assert!(has(&head_tree_a1, "local.txt"), "{head_tree_a1}");
+    assert!(!has(&head_tree_a1, "hook_staged.txt"), "{head_tree_a1}");
+    assert!(has(&staged(&f.repo), "hook_staged.txt"));
+
+    // Case A2: pre-existing unrelated staged pre_staged.txt + failing hook + retry.
+    fs::write(f.repo.join("pre_staged.txt"), "keep-me\n").unwrap();
+    fs::write(f.repo.join("local2.txt"), "target2\n").unwrap();
+    git_out(&f.repo, &["add", "pre_staged.txt"]);
+    fs::write(f.root.join("block-hook"), "").unwrap();
+    assert!(!commit_files(&f.repo, &id, &["local2.txt"]).status.success());
+    let staged_a2 = staged(&f.repo);
+    assert!(has(&staged_a2, "pre_staged.txt"), "{staged_a2}");
+    assert!(has(&staged_a2, "hook_staged.txt"), "{staged_a2}");
+    assert!(!has(&staged_a2, "local2.txt"), "{staged_a2}");
+
+    fs::remove_file(f.root.join("block-hook")).unwrap();
+    ok(commit_files(&f.repo, &id, &["local2.txt"]));
+    let head_tree_a2 = tree(&f.repo);
+    assert!(has(&head_tree_a2, "local2.txt"), "{head_tree_a2}");
+    assert!(!has(&head_tree_a2, "pre_staged.txt"), "{head_tree_a2}");
+    assert!(!has(&head_tree_a2, "hook_staged.txt"), "{head_tree_a2}");
+    let staged_a2_ok = staged(&f.repo);
+    assert!(has(&staged_a2_ok, "pre_staged.txt"), "{staged_a2_ok}");
+    assert!(has(&staged_a2_ok, "hook_staged.txt"), "{staged_a2_ok}");
+
+    // Case B: git add failure after git rm rolls back the deletion and preserves unrelated staged work.
+    fs::remove_file(f.repo.join("gone.txt")).unwrap();
+    let bad = f.repo.join("bad.txt");
+    fs::write(&bad, "unreadable\n").unwrap();
+    fs::set_permissions(&bad, fs::Permissions::from_mode(0o000)).unwrap();
+    assert!(!commit_files(&f.repo, &id, &["gone.txt", "bad.txt"])
+        .status
+        .success());
+    let staged_b = staged(&f.repo);
+    assert!(!has(&staged_b, "gone.txt"), "{staged_b}");
+    assert!(has(&staged_b, "pre_staged.txt"), "{staged_b}");
+
+    fs::set_permissions(&bad, fs::Permissions::from_mode(0o644)).unwrap();
+    ok(commit_files(&f.repo, &id, &["gone.txt", "bad.txt"]));
+    let head_tree_b = tree(&f.repo);
+    assert!(!has(&head_tree_b, "gone.txt"), "{head_tree_b}");
+    assert!(has(&head_tree_b, "bad.txt"), "{head_tree_b}");
+    assert!(has(&staged(&f.repo), "pre_staged.txt"));
+
+    // Case C: unborn HEAD with unrelated staged work + failing pre-commit hook.
+    let unborn = f.root.join("unborn");
+    fs::create_dir_all(&unborn).unwrap();
+    ok(Command::new("git")
+        .arg("init")
+        .arg("-q")
+        .arg(&unborn)
+        .output()
+        .unwrap());
+    ok(f.cli()
+        .current_dir(&unborn)
+        .args(["join", "--provider", "agy", "--session", "unborn-lead"])
+        .output()
+        .unwrap());
+    let out = ok(f
+        .cli()
+        .current_dir(&unborn)
+        .args(["run", "plain_astra", "--brief"])
+        .arg(f.root.join("brief"))
+        .arg("--worktree")
+        .arg(&unborn)
+        .args(["--lead", "agy:unborn-lead"])
+        .output()
+        .unwrap());
+    let unborn_id = serde_json::from_str::<Value>(&out).unwrap()["run"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(ok(f
+        .cli()
+        .current_dir(&unborn)
+        .args(["watch", &unborn_id])
+        .output()
+        .unwrap())
+    .contains("done"));
+    fs::write(unborn.join("unrelated.txt"), "stay-staged\n").unwrap();
+    fs::write(unborn.join("first.txt"), "initial\n").unwrap();
+    git_out(&unborn, &["add", "unrelated.txt"]);
+    script(
+        &unborn.join(".git/hooks/pre-commit"),
+        "if test -f \"$HOME/block-unborn\"; then echo 'unborn-hook-fail' >&2; exit 1; fi",
+    );
+    fs::write(f.root.join("block-unborn"), "").unwrap();
+    assert!(!commit_files(&unborn, &unborn_id, &["first.txt"])
+        .status
+        .success());
+    let unborn_staged = staged(&unborn);
+    assert!(has(&unborn_staged, "unrelated.txt"), "{unborn_staged}");
+    assert!(!has(&unborn_staged, "first.txt"), "{unborn_staged}");
+
+    fs::remove_file(f.root.join("block-unborn")).unwrap();
+    ok(commit_files(&unborn, &unborn_id, &["first.txt"]));
+    let unborn_tree = tree(&unborn);
+    assert!(has(&unborn_tree, "first.txt"), "{unborn_tree}");
+    assert!(!has(&unborn_tree, "unrelated.txt"), "{unborn_tree}");
+    assert!(has(&staged(&unborn), "unrelated.txt"));
+
+    // Case D: partially staged Unicode filename is refused with index & worktree intact.
+    let uni = "note\u{2014}caf\u{00e9}.txt";
+    fs::write(f.repo.join(uni), "staged-v1\n").unwrap();
+    git_out(&f.repo, &["add", "--", &format!(":(literal){uni}")]);
+    fs::write(f.repo.join(uni), "worktree-v2\n").unwrap();
+    let uni_refused = commit_files(&f.repo, &id, &[uni]);
+    assert!(!uni_refused.status.success());
+    assert!(
+        String::from_utf8_lossy(&uni_refused.stderr).contains("already staged"),
+        "{}",
+        String::from_utf8_lossy(&uni_refused.stderr)
+    );
+    assert_eq!(
+        git_out(&f.repo, &["show", &format!(":{uni}")]),
+        "staged-v1\n"
+    );
+    assert_eq!(
+        fs::read_to_string(f.repo.join(uni)).unwrap(),
+        "worktree-v2\n"
+    );
+    assert!(has(&staged(&f.repo), uni));
+
+    // Case E: bracketed filename affects only [a].txt on rollback & commit, never sibling a.txt.
+    fs::write(f.repo.join("a.txt"), "staged-a\n").unwrap();
+    git_out(&f.repo, &["add", "--", ":(literal)a.txt"]);
+    fs::write(f.repo.join("a.txt"), "worktree-a\n").unwrap();
+    fs::write(f.repo.join("[a].txt"), "bracket-a\n").unwrap();
+    fs::write(f.root.join("block-hook"), "").unwrap();
+    assert!(!commit_files(&f.repo, &id, &["[a].txt"]).status.success());
+    let staged_e = staged(&f.repo);
+    assert!(!has(&staged_e, "[a].txt"), "{staged_e}");
+    assert!(has(&staged_e, "a.txt"), "{staged_e}");
+    assert_eq!(git_out(&f.repo, &["show", ":a.txt"]), "staged-a\n");
+    assert_eq!(
+        fs::read_to_string(f.repo.join("a.txt")).unwrap(),
+        "worktree-a\n"
+    );
+
+    fs::remove_file(f.root.join("block-hook")).unwrap();
+    ok(commit_files(&f.repo, &id, &["[a].txt"]));
+    let head_tree_e = tree(&f.repo);
+    assert!(has(&head_tree_e, "[a].txt"), "{head_tree_e}");
+    assert!(!has(&head_tree_e, "a.txt"), "{head_tree_e}");
+    assert_eq!(git_out(&f.repo, &["show", "HEAD:[a].txt"]), "bracket-a\n");
+    assert!(has(&staged(&f.repo), "a.txt"));
+    assert_eq!(git_out(&f.repo, &["show", ":a.txt"]), "staged-a\n");
+    assert_eq!(
+        fs::read_to_string(f.repo.join("a.txt")).unwrap(),
+        "worktree-a\n"
     );
 }
