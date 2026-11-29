@@ -46,6 +46,96 @@ fn init_git_repo(dir: &Path) {
         .success());
 }
 
+#[test]
+fn reaped_session_start_rebinds_live_pid_and_preserves_explicit_leave() {
+    let tmp = tempfile::tempdir().unwrap();
+    let keep = tmp.path().join("keep");
+    let repo = tmp.path().join("repo");
+    init_git_repo(&repo);
+    let (room, worktree) =
+        scope::resolve_room(&repo, Instant::now() + Duration::from_secs(5)).unwrap();
+    scope::set_enabled(&keep, true, "fixture", &[Provider::Agy]).unwrap();
+    let store = BridgeStore::open(&store::default_path(&keep)).unwrap();
+    let origin = Origin {
+        provider: Provider::Agy,
+        session: "resumed".into(),
+        worktree,
+    };
+    let stale = Some((999_999, 1));
+    store::explicit_join(&store, &room, &origin, stale, 100.).unwrap();
+    assert_eq!(store.reap_dead_sessions(Some(&room), 101.).unwrap(), 1);
+    assert!(!store::ensure_enrolled(&store, &room, &origin, stale, 102.).unwrap());
+    assert!(!store::ensure_enrolled(&store, &room, &origin, Some((999_998, 2)), 102.).unwrap());
+    let row = || store.session_by_id(&origin.session).unwrap().unwrap();
+    assert_eq!(row().left_at, Some(101.));
+
+    let start = |now| {
+        handle_hook_at(
+            &keep,
+            "session-start",
+            &AgyHookInput {
+                conversation_id: Some(origin.session.clone()),
+                cwd: Some(repo.to_string_lossy().into_owned()),
+                ..Default::default()
+            },
+            &mut Vec::new(),
+            now,
+        )
+        .unwrap();
+    };
+    let live = scope::agent_process_for_hook(Provider::Agy).unwrap();
+    start(103.);
+    assert_eq!(row().left_at, None, "a live resumed hook must rejoin");
+    assert_eq!(row().agent_pid, Some(live.0));
+    assert_eq!(row().agent_started_at, Some(live.1));
+    assert!(store::has_enrolled_marker(&keep, &origin.session));
+
+    store::explicit_join(&store, &room, &origin, stale, 103.5).unwrap();
+    assert_eq!(store.reap_dead_sessions(Some(&room), 103.75).unwrap(), 1);
+    store.mark_session_left(&origin.session, 104.).unwrap();
+    start(105.);
+    assert_eq!(row().left_at, Some(104.));
+    assert!(!store::has_enrolled_marker(&keep, &origin.session));
+}
+
+#[test]
+fn pre_migration_left_session_stays_left_after_live_session_start() {
+    let tmp = tempfile::tempdir().unwrap();
+    let keep = tmp.path().join("keep");
+    let repo = tmp.path().join("repo");
+    init_git_repo(&repo);
+    scope::set_enabled(&keep, true, "fixture", &[Provider::Agy]).unwrap();
+    let path = store::default_path(&keep);
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch(
+        "CREATE TABLE bridge_sessions (
+            session TEXT PRIMARY KEY, provider TEXT NOT NULL, room TEXT NOT NULL,
+            worktree TEXT NOT NULL, agent_pid INTEGER, agent_started_at INTEGER,
+            last_seen REAL NOT NULL, muted_until REAL, left_at REAL);
+         INSERT INTO bridge_sessions VALUES
+            ('legacy', 'agy', 'room', '/repo', 999999, 1, 100, NULL, 101);",
+    )
+    .unwrap();
+    drop(db);
+    let store = BridgeStore::open(&path).unwrap();
+    handle_hook_at(
+        &keep,
+        "session-start",
+        &AgyHookInput {
+            conversation_id: Some("legacy".into()),
+            cwd: Some(repo.to_string_lossy().into_owned()),
+            ..Default::default()
+        },
+        &mut Vec::new(),
+        102.,
+    )
+    .unwrap();
+    let row = store.session_by_id("legacy").unwrap().unwrap();
+    assert_eq!(row.left_at, Some(101.));
+    assert_eq!(row.agent_pid, Some(999_999));
+    assert!(!store::has_enrolled_marker(&keep, "legacy"));
+}
+
 struct FailingWriter;
 impl Write for FailingWriter {
     fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {

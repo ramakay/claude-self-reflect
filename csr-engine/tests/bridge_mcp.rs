@@ -333,19 +333,47 @@ async fn two_bound_sessions_publish_pull_page_ack_mute_and_reject_unbound_or_imp
 
     // 3. While B is muted, A's next publish fans out to 0 recipients.
     let while_muted = run_rpc_session(
-        make_server(&data_dir, Some(chain_a)),
+        make_server(&data_dir, Some(chain_a.clone())),
         &[json!({
             "jsonrpc": "2.0",
             "id": 7,
             "method": "tools/call",
             "params": {
                 "name": "csr_bridge_publish",
-                "arguments": {"kind": "blocker", "summary": "Blocked during mute", "event_key": "m1"}
+                "arguments": {"kind": "blocker", "summary": "Blocked during mute", "data": {"step":"build"}, "event_key": "m1"}
             }
         })],
     )
     .await;
     assert_eq!(tool_text(&while_muted[0])["recipients"], 0);
+
+    let bodyless_id = tool_text(&while_muted[0])["id"].clone();
+    let pull = |id: Value| {
+        json!({"jsonrpc":"2.0","id":8,"method":"tools/call",
+            "params":{"name":"csr_bridge_pull","arguments":{"id":id}}})
+    };
+    let reads = run_rpc_session(
+        make_server(&data_dir, Some(chain_a.clone())),
+        &[pull(bodyless_id.clone()), pull(json!(item_id))],
+    )
+    .await;
+    let bodyless = tool_text(&reads[0]);
+    assert_eq!(bodyless["summary"], "Blocked during mute");
+    assert_eq!(bodyless["kind"], "blocker");
+    assert_eq!(bodyless["data"], json!({"step": "build"}));
+    assert_eq!(bodyless["origin"]["session"], "claude-a");
+    assert!(bodyless.get("text").is_none());
+    let with_body = tool_text(&reads[1]);
+    assert_eq!(with_body["data"]["path"], "src/auth.rs");
+    assert_eq!(with_body["kind"], "file_changed");
+    assert_eq!(with_body["text"], page1["text"]);
+
+    let db = BridgeStore::open(&store::default_path(&keep)).unwrap();
+    let mut caller = db.session_by_id("claude-a").unwrap().unwrap();
+    caller.room = "different-room".into();
+    db.upsert_session(&caller, true).unwrap();
+    let denied = run_rpc_session(make_server(&data_dir, Some(chain_a)), &[pull(bodyless_id)]).await;
+    assert_eq!(denied[0]["error"]["code"], -32602);
 
     // 4. Unbound caller is strictly rejected; extra identity fields, `turn` kind, and >64 KiB body fail.
     let unbound_replies = run_rpc_session(

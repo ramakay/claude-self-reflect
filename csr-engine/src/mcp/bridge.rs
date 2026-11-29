@@ -46,7 +46,7 @@ pub struct BridgePublishParams {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct BridgePullParams {
-    /// Omit to list unread/recent summaries; pass an item id (b1_...) to read a 16 KiB body page
+    /// Omit to list recent summaries. Pass an item id to read its metadata and optional body page.
     pub id: Option<String>,
     /// Byte offset for body paging when `id` is set (default: 0)
     pub offset: Option<usize>,
@@ -79,6 +79,27 @@ pub struct BridgeMuteParams {
 pub struct TakeLeadParams {
     /// Override the current lead's activity only when the owner says "take lead anyway".
     pub force: Option<bool>,
+}
+
+/// Keep paged reads valid JSON when metadata or JSON escaping consumes the
+/// space normally available for body text in a tool result.
+fn encode_item_detail(mut detail: Value, offset: usize) -> Result<String, rmcp::ErrorData> {
+    loop {
+        let encoded = detail.to_string();
+        if encoded.len() <= super::tool_guards::TEXT_CAP_BYTES {
+            return Ok(encoded);
+        }
+        let text = detail["text"].as_str().unwrap_or_default();
+        let end = text.ceil_char_boundary(text.len() / 2);
+        if end == 0 || end == text.len() {
+            return Err(rmcp::ErrorData::invalid_params(
+                "bridge item metadata leaves insufficient space in the tool response",
+                None,
+            ));
+        }
+        detail["text"] = json!(&text[..end]);
+        detail["next_offset"] = json!(offset + end);
+    }
 }
 
 impl CsrServer {
@@ -234,7 +255,7 @@ impl CsrServer {
 
     #[tool(
         name = "csr_bridge_pull",
-        description = "Pull live bridge items in this repository room. Omit `id` to list recent summaries and delivery states; pass `id` (and optional `offset`) to read a 16 KiB page of an item's optional body.",
+        description = "Pull live bridge items in this repository room. Omit `id` to list recent summaries and delivery states. Pass `id` for the summary, kind, data and origin. When a body exists, the response includes its text in pages of up to 16 KiB. Use next_offset to continue.",
         annotations(
             title = "Bridge Pull",
             read_only_hint = true,
@@ -251,8 +272,8 @@ impl CsrServer {
         let now = store::now_secs();
 
         if let Some(id) = p.id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            let page = store
-                .pull_body(
+            let detail = store
+                .pull_item(
                     &caller.origin.session,
                     &caller.room,
                     id,
@@ -260,13 +281,19 @@ impl CsrServer {
                     now,
                 )
                 .map_err(|e| rmcp::ErrorData::internal_error(store::safe_err(&e), None))?;
-            let Some(page) = page else {
+            let Some((item, page)) = detail else {
                 return Err(rmcp::ErrorData::invalid_params(
-                    format!("no readable body for bridge item {id} in your room"),
+                    format!("no readable bridge item {id} in your room"),
                     None,
                 ));
             };
-            return tool_result(Ok(serde_json::to_string(&page).unwrap_or_default()));
+            let offset = page.as_ref().map_or(0, |p| p.offset);
+            let mut detail = page.map_or_else(|| json!({"item_id": id}), |page| json!(page));
+            detail["summary"] = json!(item.summary);
+            detail["kind"] = json!(item.kind);
+            detail["data"] = item.data;
+            detail["origin"] = json!(item.origin);
+            return tool_result(Ok(encode_item_detail(detail, offset)?));
         }
 
         let kinds = match p.kinds {
@@ -407,6 +434,18 @@ impl CsrServer {
 #[cfg(test)]
 mod tests {
     use serde_json::json;
+
+    #[test]
+    fn item_metadata_and_escaped_text_share_the_page_budget() {
+        let text = "界\n".repeat(4096);
+        let detail = json!({"data": {"note": "x".repeat(6000)}, "text": text, "next_offset": null});
+        let encoded = super::encode_item_detail(detail, 123).unwrap();
+        let read: serde_json::Value = serde_json::from_str(&encoded).unwrap();
+        let slice = read["text"].as_str().unwrap();
+        assert!(!slice.is_empty() && text.starts_with(slice) && slice.len() < text.len());
+        assert_eq!(read["next_offset"], 123 + slice.len());
+        assert_eq!(read["data"]["note"].as_str().unwrap().len(), 6000);
+    }
 
     #[test]
     fn bridge_mcp_tools_are_suppressed_by_import_is_csr_tool_use() {

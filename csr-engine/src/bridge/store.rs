@@ -331,7 +331,8 @@ CREATE TABLE IF NOT EXISTS bridge_sessions (
     agent_started_at INTEGER,
     last_seen REAL NOT NULL,
     muted_until REAL,
-    left_at REAL
+    left_at REAL,
+    reaped INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS bridge_session_models (session TEXT PRIMARY KEY, model TEXT NOT NULL);
@@ -435,13 +436,27 @@ impl BridgeStore {
             .context("bridge.db path has no parent folder")?;
         private::open_private(path, true, folder)
             .with_context(|| format!("preparing {}", path.display()))?;
-        let conn = Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
+        let mut conn =
+            Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
         conn.busy_timeout(busy)?;
         enable_wal(&conn, busy)?;
         conn.execute_batch(SCHEMA_SQL)?;
         conn.execute_batch(turns::SCHEMA_SQL)?;
         conn.execute_batch(turn_tools::SCHEMA_SQL)?;
         super::runs::initialize(&conn)?;
+        // A legacy left_at could be a reap or an explicit leave. Keep it sticky
+        // until an explicit join. Only a reap recorded from now on is revivable.
+        const HAS_REAPED: &str =
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('bridge_sessions') WHERE name='reaped')";
+        if !conn.query_row(HAS_REAPED, [], |r| r.get::<_, bool>(0))? {
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            if !tx.query_row(HAS_REAPED, [], |r| r.get::<_, bool>(0))? {
+                tx.execute_batch(
+                    "ALTER TABLE bridge_sessions ADD COLUMN reaped INTEGER NOT NULL DEFAULT 0",
+                )?;
+            }
+            tx.commit()?;
+        }
         let has_wt_col: bool = conn
             .prepare("PRAGMA table_info(bridge_items)")?
             .query_map([], |r| r.get::<_, String>(1))?
@@ -469,11 +484,13 @@ impl BridgeStore {
         f(&mut guard)
     }
 
-    /// Upsert a session row. When `explicit_join` is false (routine hook auto-join),
-    /// a session that explicitly left (`left_at IS NOT NULL`) is kept left.
-    pub fn upsert_session(&self, rec: &SessionRecord, explicit_join: bool) -> Result<()> {
-        self.with_conn(|conn| {
-            let sql = if explicit_join {
+    /// Return whether this join enrolled or refreshed the session.
+    pub fn upsert_session(&self, rec: &SessionRecord, explicit_join: bool) -> Result<bool> {
+        let live = rec
+            .agent_pid
+            .is_some_and(|pid| scope::is_agent_process_alive(pid, rec.agent_started_at));
+        let changed = self.with_conn(|conn| {
+            Ok(conn.execute(
                 "INSERT INTO bridge_sessions
                     (session, provider, room, worktree, agent_pid, agent_started_at, last_seen, muted_until, left_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL)
@@ -483,22 +500,9 @@ impl BridgeStore {
                     worktree = excluded.worktree,
                     agent_pid = COALESCE(excluded.agent_pid, bridge_sessions.agent_pid),
                     agent_started_at = COALESCE(excluded.agent_started_at, bridge_sessions.agent_started_at),
-                    last_seen = excluded.last_seen,
-                    left_at = NULL"
-            } else {
-                "INSERT INTO bridge_sessions
-                    (session, provider, room, worktree, agent_pid, agent_started_at, last_seen, muted_until, left_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL)
-                 ON CONFLICT(session) DO UPDATE SET
-                    provider = excluded.provider,
-                    room = excluded.room,
-                    worktree = excluded.worktree,
-                    agent_pid = COALESCE(excluded.agent_pid, bridge_sessions.agent_pid),
-                    agent_started_at = COALESCE(excluded.agent_started_at, bridge_sessions.agent_started_at),
-                    last_seen = excluded.last_seen"
-            };
-            conn.execute(
-                sql,
+                    last_seen = excluded.last_seen, left_at = NULL, reaped = 0
+                 WHERE ?9 OR bridge_sessions.left_at IS NULL OR
+                       (bridge_sessions.reaped AND ?10 AND excluded.agent_pid != bridge_sessions.agent_pid)",
                 params![
                     rec.session,
                     rec.provider.as_str(),
@@ -508,24 +512,17 @@ impl BridgeStore {
                     rec.agent_started_at,
                     rec.last_seen,
                     rec.muted_until,
+                    explicit_join,
+                    live,
                 ],
-            )?;
-            let active: Option<i64> = conn
-                .query_row(
-                    "SELECT 1 FROM bridge_sessions WHERE session = ?1 AND left_at IS NULL",
-                    params![rec.session],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            Ok(active.is_some())
-        })
-        .map(|active| {
-            if active {
-                if let Some(keep) = self.path.parent() {
-                    touch_enrolled_marker(keep, &rec.session);
-                }
+            )? != 0)
+        })?;
+        if changed {
+            if let Some(keep) = self.path.parent() {
+                touch_enrolled_marker(keep, &rec.session);
             }
-        })
+        }
+        Ok(changed)
     }
 
     pub fn touch_session(
@@ -582,7 +579,7 @@ impl BridgeStore {
         self.with_conn(|conn| {
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             tx.execute(
-                "UPDATE bridge_sessions SET left_at = ?2 WHERE session = ?1",
+                "UPDATE bridge_sessions SET left_at = ?2, reaped = 0 WHERE session = ?1",
                 params![session, now],
             )?;
             tx.execute(
@@ -1106,6 +1103,20 @@ impl BridgeStore {
         offset: usize,
         now: f64,
     ) -> Result<Option<BodyPage>> {
+        Ok(self
+            .pull_item(recipient, room, item_id, offset, now)?
+            .and_then(|(_, page)| page))
+    }
+
+    /// Pull the visible item, including a body page if the body is available.
+    pub(crate) fn pull_item(
+        &self,
+        recipient: &str,
+        room: &str,
+        item_id: &str,
+        offset: usize,
+        now: f64,
+    ) -> Result<Option<(BridgeItem, Option<BodyPage>)>> {
         self.with_conn(|conn| {
             let Some(sess) = conn
                 .query_row(
@@ -1145,24 +1156,30 @@ impl BridgeStore {
                     return Ok(None);
                 }
             }
-            let Some(meta) = item.body else {
-                return Ok(None);
+            let page = match &item.body {
+                Some(meta) => conn
+                    .query_row(
+                        "SELECT text FROM bridge_bodies WHERE item_id = ?1",
+                        params![item_id],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()?
+                    .map(|text| {
+                        let total_bytes = text.len();
+                        let start = text.floor_char_boundary(offset.min(total_bytes));
+                        let slice = truncate_utf8(&text[start..], PULL_PAGE_BYTES);
+                        let end = start + slice.len();
+                        BodyPage {
+                            item_id: item.id.clone(),
+                            body_kind: meta.kind,
+                            text: slice.to_string(),
+                            offset: start,
+                            next_offset: (end < total_bytes).then_some(end),
+                            total_bytes,
+                        }
+                    }),
+                None => None,
             };
-            let Some(full_text) = conn
-                .query_row(
-                    "SELECT text FROM bridge_bodies WHERE item_id = ?1",
-                    params![item_id],
-                    |r| r.get::<_, String>(0),
-                )
-                .optional()?
-            else {
-                return Ok(None);
-            };
-            let total_bytes = full_text.len();
-            let start = full_text.floor_char_boundary(offset.min(total_bytes));
-            let slice = truncate_utf8(&full_text[start..], PULL_PAGE_BYTES);
-            let next_pos = start + slice.len();
-            let next_offset = (next_pos < total_bytes).then_some(next_pos);
 
             let _ = conn.execute(
                 "UPDATE bridge_inbox SET state = 'pulled'
@@ -1170,14 +1187,7 @@ impl BridgeStore {
                 params![recipient, item_id],
             );
 
-            Ok(Some(BodyPage {
-                item_id: item.id,
-                body_kind: meta.kind,
-                text: slice.to_string(),
-                offset: start,
-                next_offset,
-                total_bytes,
-            }))
+            Ok(Some((item, page)))
         })
     }
 
@@ -1431,7 +1441,7 @@ fn collect_dead_pid_sessions(conn: &Connection, room: Option<&str>) -> Result<Ve
 fn mark_sessions_left_tx(tx: &Connection, sessions: &[String], now: f64) -> Result<()> {
     for session in sessions {
         tx.execute(
-            "UPDATE bridge_sessions SET left_at = ?2 WHERE session = ?1 AND left_at IS NULL",
+            "UPDATE bridge_sessions SET left_at = ?2, reaped = 1 WHERE session = ?1 AND left_at IS NULL",
             params![session, now],
         )?;
         tx.execute(
@@ -1462,7 +1472,8 @@ fn reap_dead_sessions_conn(
     }
     match conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) {
         Ok(tx) => {
-            mark_sessions_left_tx(&tx, &dead, now)?;
+            // Another writer may have rebound the pid since the unlocked scan.
+            let dead = reap_dead_sessions_tx(&tx, room, now)?;
             tx.commit()?;
             Ok((dead, true))
         }
@@ -1857,7 +1868,7 @@ pub fn safe_err(e: &anyhow::Error) -> String {
     truncate_utf8(&clean, 240).to_string()
 }
 
-/// Ensure a session is enrolled in `room` (auto-join unless previously left).
+/// Auto-join a session, respecting explicit leaves and verifying a resumed process.
 pub fn ensure_enrolled(
     store: &BridgeStore,
     room: &str,
@@ -1865,11 +1876,6 @@ pub fn ensure_enrolled(
     agent: Option<(u32, i64)>,
     now: f64,
 ) -> Result<bool> {
-    if let Some(existing) = store.session_by_id(&origin.session)? {
-        if existing.left_at.is_some() {
-            return Ok(false);
-        }
-    }
     store.upsert_session(
         &SessionRecord {
             session: origin.session.clone(),
@@ -1883,8 +1889,7 @@ pub fn ensure_enrolled(
             left_at: None,
         },
         false,
-    )?;
-    Ok(true)
+    )
 }
 
 /// Explicit join helper (`csr-engine companion bridge join`).
@@ -1911,7 +1916,8 @@ pub fn explicit_join(
             left_at: None,
         },
         true,
-    )
+    )?;
+    Ok(())
 }
 
 #[path = "store_delivery.rs"]

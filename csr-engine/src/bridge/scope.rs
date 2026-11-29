@@ -493,7 +493,7 @@ pub fn bind_mcp_with(
                         muted_until: None,
                         left_at: None,
                     };
-                    if store.upsert_session(&rec, false).is_ok() {
+                    if matches!(store.upsert_session(&rec, false), Ok(true)) {
                         return BindResult::Bound(BoundCaller {
                             room,
                             origin: Origin {
@@ -535,8 +535,8 @@ pub fn bind_mcp_with(
                     }
                     _ => {
                         // PID was reused by a different process (or row lacked start time):
-                        // mark the stale session left so it can never be impersonated.
-                        let _ = store.mark_session_left(&row.session, now);
+                        // Reap it after rechecking its current binding under the write lock.
+                        let _ = store.reap_dead_sessions(Some(&row.room), now);
                     }
                 }
             }
@@ -577,7 +577,7 @@ pub fn bind_mcp_with(
                     muted_until: None,
                     left_at: None,
                 };
-                if store.upsert_session(&rec, false).is_ok() {
+                if matches!(store.upsert_session(&rec, false), Ok(true)) {
                     return BindResult::Bound(BoundCaller {
                         room,
                         origin: Origin {
