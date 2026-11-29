@@ -6,10 +6,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::bridge::item::Provider;
+use crate::bridge::routing::{Choice, Job, Routing};
 use crate::bridge::store::{PaneRoomItems, SessionRecord};
 use crate::companion::{array, masthead, neon, paths::Paths};
 
 use super::node_status::{NodeAvailability, READY_SECS};
+use super::runs_info::RoomContext;
 use super::{scope, store, BridgeRow, BridgeSnapshot, ROOM_BUDGET};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -77,6 +79,12 @@ pub struct BridgeNode {
     pub last_note: Option<String>,
     #[serde(default)]
     pub availability: NodeAvailability,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routing_role: Option<Job>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routing_rank: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routing_reason: Option<String>,
 }
 
 impl Default for BridgeNode {
@@ -98,6 +106,9 @@ impl Default for BridgeNode {
             run: None,
             last_note: None,
             availability: NodeAvailability::default(),
+            routing_role: None,
+            routing_rank: None,
+            routing_reason: None,
         }
     }
 }
@@ -119,19 +130,12 @@ impl BridgeNode {
             lane,
             name,
             state: state.into(),
-            gauge: None,
-            compacting_seconds: None,
             sessions,
-            working_since: None,
-            event_id: None,
             harness,
             model,
             role,
-            is_self: false,
             more_count,
-            run: None,
-            last_note: None,
-            availability: NodeAvailability::default(),
+            ..Self::default()
         }
     }
 
@@ -298,6 +302,10 @@ pub struct BridgeCardSnapshot {
     pub has_live_run: bool,
     #[serde(default)]
     pub item_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_task: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub routing_lines: Vec<String>,
     #[serde(skip)]
     session_activity: HashMap<String, (NodeAvailability, Option<f64>, Option<String>)>,
 }
@@ -320,12 +328,118 @@ impl Default for BridgeCardSnapshot {
             arrival: None,
             has_live_run: false,
             item_count: 0,
+            next_task: None,
+            routing_lines: Vec::new(),
             session_activity: HashMap::new(),
         }
     }
 }
 
 impl BridgeCardSnapshot {
+    pub(crate) fn next_for(&self, node: &BridgeNode) -> Option<&str> {
+        if node.routing_rank == Some(1) {
+            self.next_task.as_deref()
+        } else {
+            None
+        }
+    }
+
+    fn bind_routing(&mut self, room: &RoomContext, routing: &Routing) {
+        self.next_task.clone_from(&routing.next_label);
+        self.routing_lines.clone_from(&routing.fallback);
+        if routing.waiting {
+            self.routing_lines
+                .push("Queue waiting for dependencies".into());
+        }
+        if let (Some(task), Some(reason)) = (&routing.next_label, &routing.unassigned) {
+            self.routing_lines.push(format!("next: {task} · {reason}"));
+        }
+
+        for node in &mut self.nodes {
+            let browser = routing
+                .browser
+                .as_ref()
+                .is_some_and(|sid| node.sessions.contains(sid));
+            node.routing_rank = None;
+            node.routing_reason = None;
+            node.routing_role = match node.role.as_deref() {
+                Some("lead") => Some(Job::Lead),
+                Some("dreamer") => Some(Job::Dreamer),
+                Some("duck") => Some(Job::Reviewer),
+                _ if browser => Some(Job::Browser),
+                _ => node
+                    .run
+                    .as_ref()
+                    .and_then(|run| room.job(node.lane.provider()?, &run.lane)),
+            };
+        }
+
+        let queued = self.next_task.is_some();
+        let mut assigned = Vec::new();
+        for choice in &routing.choices {
+            let index = self
+                .route_node(choice, room)
+                .filter(|i| !assigned.contains(i));
+            let index = index.or_else(|| {
+                // A configured lane can take the next ask without a running session.
+                if !queued || choice.rank != Some(1) {
+                    return None;
+                }
+                let lane =
+                    if choice.provider == Provider::Agy && choice.lane.as_deref() == Some("neon") {
+                        BridgeLane::Neon
+                    } else {
+                        BridgeLane::for_provider(choice.provider)
+                    };
+                let mut node = BridgeNode::new(lane, "", choice.session.iter().cloned().collect());
+                if let Some(name) = &choice.lane {
+                    if lane != BridgeLane::Neon {
+                        node.name = format!("{} ({name})", node.harness);
+                    }
+                }
+                self.nodes.push(node);
+                Some(self.nodes.len() - 1)
+            });
+            if let Some(index) = index {
+                assigned.push(index);
+                let node = &mut self.nodes[index];
+                node.routing_role = Some(choice.job);
+                if queued {
+                    node.routing_rank = choice.rank;
+                    node.routing_reason.clone_from(&choice.reason);
+                }
+            }
+        }
+    }
+
+    fn route_node(&self, choice: &Choice, room: &RoomContext) -> Option<usize> {
+        if choice.provider == Provider::Agy && choice.lane.as_deref() == Some("neon") {
+            if let Some(index) = self
+                .nodes
+                .iter()
+                .position(|node| node.lane == BridgeLane::Neon)
+            {
+                return Some(index);
+            }
+        }
+        if let Some(sid) = &choice.session {
+            if let Some(index) = self.nodes.iter().position(|node| {
+                node.lane.provider() == Some(choice.provider) && node.sessions.contains(sid)
+            }) {
+                return Some(index);
+            }
+        }
+        let lane = choice.lane.as_deref()?;
+        self.nodes.iter().position(|node| {
+            node.lane.provider() == Some(choice.provider)
+                && (node.run.as_ref().is_some_and(|run| run.lane == lane)
+                    || (choice.session.is_none()
+                        && !node.is_self
+                        && node.role.is_none()
+                        && room.lane(choice.provider, "") == Some(lane)))
+        })
+    }
+
     /// Home previews the newest request. The remaining rows are available on Bridge.
     pub(crate) fn first_waiting(&self) -> Option<usize> {
         self.waiting_rows.first().copied()
@@ -585,15 +699,15 @@ impl BridgeCardSnapshot {
             };
             (role_rank, n.state != "looping, stopped", lane_rank)
         });
-        let kept_limit = 5usize;
-        let extra_nodes: usize = self
-            .nodes
-            .iter()
-            .skip(kept_limit)
-            .map(BridgeNode::session_count)
-            .sum();
-        self.nodes.truncate(kept_limit);
-        self.folded_nodes = extra_nodes;
+        self.folded_nodes = 0;
+        while self.nodes.len() > 5 {
+            let index = self
+                .nodes
+                .iter()
+                .rposition(|n| !n.is_self && n.routing_rank != Some(1))
+                .unwrap_or(self.nodes.len() - 1);
+            self.folded_nodes += self.nodes.remove(index).session_count();
+        }
     }
 }
 
@@ -635,7 +749,9 @@ impl BridgeSnapshot {
             .room
             .as_deref()
             .filter(|_| self.enabled)
-            .map(|room| super::runs_info::load_room_context(&paths.keep, repo, room, data, now))
+            .map(|room| {
+                super::runs_info::load_room_context(&paths.keep, repo, room, bare, data, now)
+            })
             .unwrap_or_default();
         self.card.has_live_run = room_ctx.has_live_run;
 
@@ -833,6 +949,9 @@ impl BridgeSnapshot {
             self.card.nodes.push(neon);
         }
 
+        if let Some(routing) = &room_ctx.routing {
+            self.card.bind_routing(&room_ctx, routing);
+        }
         for node in &mut self.card.nodes {
             node.gauge = match node.lane {
                 BridgeLane::Claude => claude,

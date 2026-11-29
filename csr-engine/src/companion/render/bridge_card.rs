@@ -12,9 +12,21 @@ pub(crate) const TITLE: &str = "Bridge overview";
 const NODE_Y: f32 = 64.;
 pub(super) const ROW_TOP: f32 = 176.;
 const ITEM_H: f32 = 26.;
+const NEXT_ROW: f32 = 16.;
+
+fn has_next(b: &BridgeSnapshot) -> bool {
+    b.card
+        .nodes
+        .iter()
+        .any(|node| b.card.next_for(node).is_some())
+}
+
+fn node_bottom(b: &BridgeSnapshot) -> f32 {
+    ROW_TOP + if has_next(b) { NEXT_ROW } else { 0. }
+}
 
 pub(crate) fn compact(b: &BridgeSnapshot) -> bool {
-    if b.card.has_live_run {
+    if b.card.has_live_run || has_next(b) {
         return false;
     }
     let non_neon: usize = b
@@ -166,7 +178,7 @@ pub(super) fn height(b: &BridgeSnapshot) -> f32 {
     if compact(b) {
         return 8. + meters + 2. + theme::row_body_line() + 4.;
     }
-    ROW_TOP + 10. + meters + 8. + list_height(b) + 28.
+    node_bottom(b) + 10. + meters + 8. + list_height(b) + 28.
 }
 
 pub(super) fn color(lane: BridgeLane, t: &Tokens) -> Rgba {
@@ -206,17 +218,48 @@ pub(crate) fn row_origin(b: &BridgeSnapshot, row: &BridgeRow) -> Option<usize> {
         })
 }
 
-pub(super) fn node_subline(n: &BridgeNode, is_last: bool, folded_nodes: usize) -> String {
+pub(super) fn node_subline(
+    n: &BridgeNode,
+    is_last: bool,
+    folded_nodes: usize,
+    bridge: bool,
+) -> String {
     let fold = n
         .fold_words()
         .or_else(|| (is_last && folded_nodes > 0).then(|| format!("+{folded_nodes} more")));
-    match (n.role.as_deref(), fold) {
+    let role = if bridge {
+        n.routing_role.map(|job| job.label()).or(n.role.as_deref())
+    } else {
+        n.role.as_deref()
+    };
+    match (role, fold) {
         (Some(role), Some(f)) => format!("{role} · {f}"),
         (Some(role), None) => role.to_owned(),
         (None, Some(f)) => f,
         (None, None) if n.is_self => "this session".to_owned(),
         (None, None) => String::new(),
     }
+}
+
+fn next_line(b: &BridgeSnapshot, n: &BridgeNode) -> Option<String> {
+    b.card.next_for(n).map(|task| format!("next: {task}"))
+}
+
+pub(super) fn routing_line(b: &BridgeSnapshot, n: &BridgeNode) -> Option<String> {
+    if let Some(next) = next_line(b, n) {
+        return Some(next);
+    }
+    if let Some(rank) = n.routing_rank {
+        let suffix = match (rank % 100, rank % 10) {
+            (11..=13, _) => "th",
+            (_, 1) => "st",
+            (_, 2) => "nd",
+            (_, 3) => "rd",
+            _ => "th",
+        };
+        return Some(format!("{rank}{suffix}"));
+    }
+    n.routing_reason.clone()
 }
 
 pub(super) fn uses_peer_status(b: &BridgeSnapshot, n: &BridgeNode) -> bool {
@@ -277,11 +320,11 @@ pub(super) fn node_display_lines(
     lines.into_iter().flatten().filter(|s| !s.is_empty())
 }
 
-pub(super) fn node_lines(b: &BridgeSnapshot, now: f64) -> Vec<String> {
+pub(super) fn node_lines(b: &BridgeSnapshot, now: f64, bridge: bool) -> Vec<String> {
     let mut lines = Vec::new();
     let total = b.card.nodes.len();
     for (index, n) in b.card.nodes.iter().enumerate() {
-        let sub = node_subline(n, index + 1 == total, b.card.folded_nodes);
+        let sub = node_subline(n, index + 1 == total, b.card.folded_nodes, bridge);
         let title = if n.name.is_empty() {
             n.harness.as_str()
         } else {
@@ -303,6 +346,11 @@ pub(super) fn node_lines(b: &BridgeSnapshot, now: f64) -> Vec<String> {
         if peer_status {
             lines.extend(node_display_lines(b, n, now));
         }
+        lines.extend(if bridge {
+            routing_line(b, n)
+        } else {
+            next_line(b, n)
+        });
     }
     lines
 }
@@ -317,7 +365,7 @@ pub(super) fn text_rows(b: &BridgeSnapshot, cols: usize, now: f64) -> Vec<String
             .collect();
     }
     lines.push(format!("Bridge · {}", header(b)));
-    lines.extend(node_lines(b, now));
+    lines.extend(node_lines(b, now, false));
     lines.push(state_words(b));
     if b.enabled {
         if let Some(r) = b.card.first_waiting().and_then(|i| b.rows.get(i)) {
@@ -411,8 +459,11 @@ pub(super) fn draw_nodes(
         let (x, cy) = node_center(b, y, i);
         let col_x = IX + col_w * i as f32;
         let ink = color(n.lane, t);
+        let next = next_line(b, n);
         canvas.rrect(x - 16., cy - 16., 32., 32., 8., mix(t.ground, ink, 0.15));
-        if n.is_self || n.working_since.is_some() {
+        if next.is_some() {
+            canvas.rrect_line(x - 20., cy - 20., 40., 40., 10., t.asked, 2.5);
+        } else if n.is_self || n.working_since.is_some() {
             canvas.rrect_line(x - 20., cy - 20., 40., 40., 10., ink, 1.5);
         }
         super::vendor_marks::centered(canvas, n.lane.into(), x, cy, 32., t);
@@ -465,7 +516,7 @@ pub(super) fn draw_nodes(
             );
             next_y += 17.;
         }
-        let sub = node_subline(n, i + 1 == total, b.card.folded_nodes);
+        let sub = node_subline(n, i + 1 == total, b.card.folded_nodes, false);
         if !sub.is_empty() {
             canvas.text(
                 f,
@@ -496,6 +547,17 @@ pub(super) fn draw_nodes(
                 A::M,
             );
             next_y += 15.;
+        }
+        if let Some(next) = next {
+            canvas.text(
+                f,
+                &f.fit(&next, role_st, max_text),
+                x,
+                next_y,
+                role_st,
+                t.asked,
+                A::M,
+            );
         }
     }
 }
@@ -580,7 +642,7 @@ pub(super) fn draw(
     draw_nodes(canvas, f, b, y, now, t, node_hits);
 
     let extra = (h - min_h).max(0.);
-    let meter_y = y + ROW_TOP + 6.;
+    let meter_y = y + node_bottom(b) + 6.;
     canvas.line(IX, meter_y, IX + IW, meter_y, 1., t.track);
     let meter_h = home_meters::draw(
         canvas,

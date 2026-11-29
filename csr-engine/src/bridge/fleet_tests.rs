@@ -314,6 +314,7 @@ pub fn fixture_a_data() -> FleetSnapshotData {
                 last_note: Some(("Fixing stopped card tests".into(), Some(180.0))),
             },
         ],
+        routing_lines: vec![],
     }
 }
 

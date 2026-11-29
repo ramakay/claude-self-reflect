@@ -27,6 +27,7 @@ pub mod offer;
 mod pane_start;
 mod read_watch;
 mod recipe;
+pub mod routing;
 mod run_cli;
 pub(crate) mod run_state;
 pub(crate) mod runs;

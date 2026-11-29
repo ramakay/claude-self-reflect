@@ -145,7 +145,8 @@ fn window_lines(b: &BridgeSnapshot, now: f64) -> Vec<String> {
 }
 
 fn strip_height(b: &BridgeSnapshot) -> f32 {
-    44. + node_map::map_height(b) + STEP * extra_windows(b).count() as f32
+    44. + node_map::map_height(b)
+        + STEP * (extra_windows(b).count() + b.card.routing_lines.len()) as f32
 }
 
 fn page_entries<'a>(b: &'a BridgeSnapshot, now: f64) -> Vec<PageEntry<'a>> {
@@ -270,6 +271,19 @@ pub(super) fn draw_bridge_page(
     );
     let mut at = y + node_map::PAGE_INSET;
     at += node_map::draw_router_map(canvas, f, b, at, now, t);
+    let route_style = sans(12., t.medium);
+    for line in &b.card.routing_lines {
+        canvas.text(
+            f,
+            &f.fit(line, route_style, IW),
+            IX,
+            at + 12.,
+            route_style,
+            t.quiet,
+            A::L,
+        );
+        at += STEP;
+    }
     for window in window_lines(b, now) {
         canvas.text(f, &window, IX, at + 12., sans(12., t.medium), t.quiet, A::L);
         at += STEP;
@@ -418,8 +432,9 @@ pub(super) fn bridge_page_text_rows(
     if let Some(notice) = &b.action_notice {
         out.extend(wrap(notice));
     }
-    for node in bridge_card::node_lines(b, now)
+    for node in bridge_card::node_lines(b, now, true)
         .into_iter()
+        .chain(b.card.routing_lines.iter().cloned())
         .chain(window_lines(b, now))
     {
         out.extend(wrap(&node));

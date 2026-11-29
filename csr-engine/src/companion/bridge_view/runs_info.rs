@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::bridge::item::Provider;
+use crate::bridge::routing::{self, Job, Routing};
 use crate::bridge::run_state::{self, Run};
 use crate::bridge::schema::{Model, Provider as LaneProvider};
 use crate::bridge::{config, scope, store};
@@ -57,7 +58,8 @@ pub(super) struct RoomContext {
     pub ducks: HashSet<String>,
     pub session_models: HashMap<String, String>,
     pub lanes: HashMap<(Provider, String), LaneStatus>,
-    configured: Vec<(Provider, String)>,
+    pub routing: Option<Routing>,
+    configured: Vec<(Provider, String, Job)>,
 }
 
 impl RoomContext {
@@ -65,9 +67,16 @@ impl RoomContext {
         if let Some(worker) = self.workers.get(sid).filter(|w| w.provider == provider) {
             return Some(&worker.detail.lane);
         }
-        let mut matches = self.configured.iter().filter(|(p, _)| *p == provider);
-        let (_, name) = matches.next()?;
+        let mut matches = self.configured.iter().filter(|(p, _, _)| *p == provider);
+        let (_, name, _) = matches.next()?;
         matches.next().is_none().then_some(name.as_str())
+    }
+
+    pub fn job(&self, provider: Provider, lane: &str) -> Option<Job> {
+        self.configured
+            .iter()
+            .find(|(p, name, _)| *p == provider && name == lane)
+            .map(|(_, _, job)| *job)
     }
 }
 
@@ -236,6 +245,7 @@ pub(super) fn load_room_context(
     keep: &Path,
     repo: &Path,
     room: &str,
+    viewer: &str,
     data: &Value,
     now: f64,
 ) -> RoomContext {
@@ -246,6 +256,15 @@ pub(super) fn load_room_context(
     let runs = run_state::list(keep).unwrap_or_default();
     let room_runs: Vec<_> = runs.iter().filter(|r| r.room == room).collect();
     if let Some(cfg) = &cfg {
+        ctx.routing = routing::load(
+            keep,
+            cfg,
+            room,
+            viewer,
+            &runs,
+            data["codex"].get("week"),
+            now,
+        );
         for (name, lane) in &cfg.lanes {
             let provider = match lane.provider {
                 LaneProvider::Claude => Provider::Claude,
@@ -253,7 +272,8 @@ pub(super) fn load_room_context(
                 LaneProvider::Agy => Provider::Agy,
             };
             let key = (provider, name.clone());
-            ctx.configured.push(key.clone());
+            ctx.configured
+                .push((provider, name.clone(), routing::lane_job(name, lane)));
             ctx.lanes.entry(key).or_default().quota =
                 lane_quotas(cfg, &lane.gates, keep, data, &room_runs, now);
         }

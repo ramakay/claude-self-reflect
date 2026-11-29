@@ -12,6 +12,7 @@ pub(crate) const PAGE_INSET: f32 = 44.;
 const HUB_Y: f32 = 36.;
 const BUS_Y: f32 = HUB_Y + 46.;
 const PEER_Y: f32 = BUS_Y + 30.;
+const ROUTING_ROW: f32 = 15.;
 
 pub(crate) fn hub_index(b: &BridgeSnapshot) -> usize {
     bridge_card::viewer_node(b).unwrap_or(0)
@@ -135,7 +136,10 @@ pub(super) fn map_height(b: &BridgeSnapshot) -> f32 {
     if b.card.nodes.len() <= 1 {
         SINGLE_MAP_H
     } else {
-        FULL_MAP_H
+        let has_peer_routing = b.card.nodes.iter().enumerate().any(|(index, node)| {
+            index != hub_index(b) && (node.routing_rank.is_some() || node.routing_reason.is_some())
+        });
+        FULL_MAP_H + if has_peer_routing { ROUTING_ROW } else { 0. }
     }
 }
 
@@ -165,6 +169,8 @@ pub(super) fn draw_router_map(
     let cap_bold = sans(theme::row_caption_size(), t.bold);
     let cap_med = sans(theme::row_caption_size(), t.medium);
     let cap_reg = sans(theme::row_caption_size(), t.regular);
+    let hub_route = bridge_card::routing_line(b, hub);
+    let hub_has_routing = hub.routing_role.is_some() || hub_route.is_some();
 
     canvas.text(
         f,
@@ -183,17 +189,48 @@ pub(super) fn draw_router_map(
         8.,
         mix(t.ground, hub_ink, 0.18),
     );
-    canvas.rrect_line(hub_x - 20., hub_y - 20., 40., 40., 10., hub_ink, 1.5);
+    let hub_next = b.card.next_for(hub).is_some();
+    let (ring, width) = if hub_next {
+        (t.asked, 2.5)
+    } else {
+        (hub_ink, 1.5)
+    };
+    canvas.rrect_line(hub_x - 20., hub_y - 20., 40., 40., 10., ring, width);
     super::vendor_marks::centered(canvas, hub.lane.into(), hub_x, hub_y, 32., t);
+    if hub.routing_reason.is_some() {
+        canvas.rrect(hub_x - 16., hub_y - 16., 32., 32., 8., al(t.ground, 0.45));
+    }
+    let hub_name = if hub_has_routing && !hub.name.is_empty() {
+        hub.name.clone()
+    } else {
+        hub.full_label()
+    };
     canvas.text(
         f,
-        &f.fit(&hub.full_label(), cap_bold, IW - 24.),
+        &f.fit(&hub_name, cap_bold, IW - 24.),
         hub_x,
-        hub_y + 34.,
+        hub_y + if hub_has_routing { 29. } else { 34. },
         cap_bold,
         t.ink,
         A::M,
     );
+    if hub_has_routing {
+        let role = bridge_card::node_subline(hub, false, 0, true);
+        let line = match hub_route {
+            Some(route) if !role.is_empty() => format!("{role} · {route}"),
+            Some(route) => route,
+            None => role,
+        };
+        canvas.text(
+            f,
+            &f.fit(&line, cap_med, IW - 24.),
+            hub_x,
+            hub_y + 43.,
+            cap_med,
+            if hub_next { t.asked } else { t.quiet },
+            A::M,
+        );
+    }
     if peers.is_empty() {
         return SINGLE_MAP_H;
     }
@@ -203,7 +240,8 @@ pub(super) fn draw_router_map(
     let col_w = IW / count as f32;
     let max_w = (col_w - 6.).max(24.);
 
-    canvas.line(hub_x, hub_y + 38., hub_x, bus_y, 1.5, t.track);
+    let stem_y = hub_y + if hub_has_routing { 45. } else { 38. };
+    canvas.line(hub_x, stem_y, hub_x, bus_y, 1.5, t.track);
     let first_px = node_center(b, y, peers[0].0).0;
     let last_px = node_center(b, y, peers[count - 1].0).0;
     if count > 1 {
@@ -223,10 +261,16 @@ pub(super) fn draw_router_map(
             8.,
             mix(t.ground, ink, 0.15),
         );
-        if peer.working_since.is_some() {
+        let next = b.card.next_for(peer).is_some();
+        if next {
+            canvas.rrect_line(px - 20., peer_y - 20., 40., 40., 10., t.asked, 2.5);
+        } else if peer.working_since.is_some() {
             canvas.rrect_line(px - 20., peer_y - 20., 40., 40., 10., ink, 1.5);
         }
         super::vendor_marks::centered(canvas, peer.lane.into(), px, peer_y, 32., t);
+        if peer.routing_reason.is_some() {
+            canvas.rrect(px - 16., peer_y - 16., 32., 32., 8., al(t.ground, 0.45));
+        }
 
         let name = if peer.name.is_empty() {
             peer.harness.as_str()
@@ -239,43 +283,47 @@ pub(super) fn draw_router_map(
             px,
             peer_y + 34.,
             cap_bold,
-            t.ink,
+            if peer.routing_reason.is_some() {
+                t.quiet
+            } else {
+                t.ink
+            },
             A::M,
         );
-        let sub = bridge_card::node_subline(peer, orig_idx + 1 == total_nodes, b.card.folded_nodes);
-        if !bridge_card::uses_peer_status(b, peer) {
-            let (line, style, color) = if sub.is_empty() {
-                (bridge_card::legacy_state_line(peer, now), cap_reg, t.quiet)
-            } else {
-                (sub, cap_med, ink)
-            };
-            if !line.is_empty() {
-                canvas.text(
-                    f,
-                    &f.fit(&line, cap_med, max_w),
-                    px,
-                    peer_y + 50.,
-                    style,
-                    color,
-                    A::M,
-                );
-            }
-            continue;
-        }
-        let mut next_y = peer_y + 49.;
+        let sub =
+            bridge_card::node_subline(peer, orig_idx + 1 == total_nodes, b.card.folded_nodes, true);
+        let peer_status = bridge_card::uses_peer_status(b, peer);
+        let (sub, style, color) = if sub.is_empty() && !peer_status {
+            (bridge_card::legacy_state_line(peer, now), cap_reg, t.quiet)
+        } else {
+            (sub, cap_med, ink)
+        };
+        let mut next_y = peer_y + if peer_status { 49. } else { 50. };
         if !sub.is_empty() {
             canvas.text(
                 f,
                 &f.fit(&sub, cap_med, max_w),
                 px,
                 next_y,
-                cap_med,
-                ink,
+                style,
+                color,
                 A::M,
             );
-            next_y += 15.;
+            next_y += ROUTING_ROW;
         }
-        for line in bridge_card::node_display_lines(b, peer, now) {
+        if let Some(route) = bridge_card::routing_line(b, peer) {
+            canvas.text(
+                f,
+                &f.fit(&route, cap_med, max_w),
+                px,
+                next_y,
+                cap_med,
+                if next { t.asked } else { t.quiet },
+                A::M,
+            );
+            next_y += ROUTING_ROW;
+        }
+        for line in bridge_card::node_display_lines(b, peer, now).filter(|_| peer_status) {
             canvas.text(
                 f,
                 &f.fit(&line, cap_reg, max_w),
@@ -285,10 +333,10 @@ pub(super) fn draw_router_map(
                 t.quiet,
                 A::M,
             );
-            next_y += 15.;
+            next_y += ROUTING_ROW;
         }
     }
-    FULL_MAP_H
+    map_height(b)
 }
 
 pub(super) fn draw_detail_block(
