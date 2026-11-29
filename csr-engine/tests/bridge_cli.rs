@@ -1,4 +1,4 @@
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::{
     fs,
     os::unix::fs::PermissionsExt,
@@ -806,6 +806,87 @@ fn agy_worker_keeps_the_guard_matched_and_reports_a_missed_check_to_the_lead() {
         [&run, reason], |row|row.get(0)
     ).unwrap();
     assert_eq!(blockers, 1);
+}
+
+#[test]
+fn supervisor_stops_a_loop_and_posts_one_blocker() {
+    let agy = r#"{"event":"init","conversation_id":"agy-worker"}"#;
+    let codex = r#"{"type":"thread.started","thread_id":"codex-worker"}"#;
+    let repeated = json!({
+        "event": "step_update",
+        "step_update": {
+            "step_type": "agent_response",
+            "step_index": 795,
+            "text_delta": "one repeated date\n".repeat(25),
+        }
+    })
+    .to_string();
+    for (lane, provider, init, events, expected) in [
+        (
+            "neon",
+            "agy",
+            agy,
+            r#"{"event":"step_update","step_update":{"step_type":"agent_response","step_index":3,"usage":{"output_tokens":40000}}}"#,
+            "40000",
+        ),
+        ("neon", "agy", agy, &repeated, "one repeated date"),
+        (
+            "neon",
+            "agy",
+            agy,
+            r#"{"event":"error","error":{"message":"exceeded the output token limit"}}"#,
+            "exceeded the output token limit",
+        ),
+        (
+            "astra",
+            "codex",
+            codex,
+            r#"{"type":"turn.completed","usage":{"output_tokens":40000}}"#,
+            "40000",
+        ),
+    ] {
+        let f = Fixture::new();
+        script(
+            &f.root.join(provider),
+            &format!("printf '%s\\n' '{init}' '{events}' '{events}'\nfor i in 1 2 3 4; do /bin/sleep 1; done\ntouch \"$HOME/natural-exit\""),
+        );
+        let run = f.id(lane, &f.repo);
+        let state = f.wait(&run);
+        assert_eq!(state["state"], "looping, stopped", "{state}");
+        assert!(!f.root.join("natural-exit").exists(), "{state}");
+        let pane = csr_engine::companion::bridge_view::BridgeSnapshot {
+            enabled: true,
+            room: state["room"].as_str().map(str::to_owned),
+            ..Default::default()
+        }
+        .with_card(
+            &csr_engine::companion::paths::Paths::new(f.root.clone()),
+            &f.repo,
+            "agy:test-lead",
+            &Value::Null,
+            &Value::Null,
+            csr_engine::bridge::store::now_secs(),
+        );
+        assert!(
+            pane.card.nodes.iter().any(|node| {
+                node.run.as_ref().is_some_and(|detail| detail.run_id == run)
+                    && node.state == "looping, stopped"
+                    && node.working_since.is_none()
+            }),
+            "{:?}",
+            pane.card.nodes
+        );
+        let db = rusqlite::Connection::open(f.keep.join("bridge.db")).unwrap();
+        let summaries: Vec<String> = db
+            .prepare("select text from bridge_run_items join bridge_bodies on item=item_id where run=?1 and kind='blocker' and recipient='test-lead'")
+            .unwrap()
+            .query_map([&run], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(summaries.len(), 1, "{summaries:?}");
+        assert!(summaries[0].contains(expected), "{summaries:?}");
+    }
 }
 
 #[test]

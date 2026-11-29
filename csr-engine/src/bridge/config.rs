@@ -164,6 +164,16 @@ fn validate(c: &Config, src: &BTreeMap<String, String>) -> Result<()> {
         Ok(())
     };
     check("schema".into(), c.schema == 1, "expected schema 1")?;
+    for (field, positive) in [
+        ("output_tokens", c.safety.loop_guard.output_tokens > 0),
+        ("repeated_lines", c.safety.loop_guard.repeated_lines > 0),
+    ] {
+        check(
+            format!("safety.loop_guard.{field}"),
+            positive,
+            "expected positive limit",
+        )?;
+    }
     for (field, on) in [
         (
             "one_implementer_per_worktree",

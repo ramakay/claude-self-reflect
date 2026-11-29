@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use anyhow::{bail, Result};
+use anyhow::{bail, ensure, Context, Result};
 use clap::{Args, Subcommand};
 use serde_json::json;
 
@@ -71,6 +71,9 @@ pub enum BridgeCmd {
         /// Optional host agent PID to bind (defaults to nearest provider ancestor).
         #[arg(long)]
         pid: Option<u32>,
+        /// Absolute stream-json log to watch for loops in an unmanaged agy run.
+        #[arg(long)]
+        stream_json: Option<PathBuf>,
     },
     /// Leave the bridge for `--session` and clear its pending inbox rows.
     Leave {
@@ -136,7 +139,15 @@ pub fn run(args: &BridgeArgs) -> Result<()> {
             session,
             cwd,
             pid,
-        } => run_join(&keep, provider, session, cwd.as_deref(), *pid),
+            stream_json,
+        } => run_join(
+            &keep,
+            provider,
+            session,
+            cwd.as_deref(),
+            *pid,
+            stream_json.as_deref(),
+        ),
         BridgeCmd::Leave { session } => run_leave(&keep, session),
         BridgeCmd::Hook { provider, event } => run_hook(&keep, provider, event),
         BridgeCmd::Tail { codex_home } => run_tail(&keep, codex_home.as_deref()),
@@ -242,6 +253,7 @@ fn run_join(
     session: &str,
     cwd: Option<&std::path::Path>,
     pid: Option<u32>,
+    stream_json: Option<&std::path::Path>,
 ) -> Result<()> {
     let Some(provider) = Provider::parse(provider_raw) else {
         bail!("unknown provider '{provider_raw}' (expected claude, codex, or agy)");
@@ -258,6 +270,14 @@ fn run_join(
         Some(p) => scope::proc_info(p).map(|info| (info.pid, info.started_at_us)),
         None => scope::agent_process_for_join(provider),
     };
+    if let Some(path) = stream_json {
+        ensure!(
+            provider == Provider::Agy,
+            "--stream-json requires --provider agy"
+        );
+        let process = agent.context("--stream-json requires a verified agy PID")?;
+        super::loop_watch::declare(keep, session, process, Some(path), None)?;
+    }
     let store = BridgeStore::open(&store::default_path(keep))?;
     let origin = Origin {
         provider,

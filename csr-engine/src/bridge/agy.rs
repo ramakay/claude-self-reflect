@@ -72,6 +72,7 @@ pub struct AgyHookInput {
     pub workspace_paths: Vec<String>,
     pub invocation_num: Option<u64>,
     pub initial_num_steps: Option<u64>,
+    pub stream_json_path: Option<std::path::PathBuf>,
     pub tool_call: Option<AgyToolCall>,
     pub termination_reason: Option<String>,
     pub fully_idle: Option<bool>,
@@ -238,6 +239,22 @@ pub fn handle_hook_at(
         return Ok(false);
     };
     let agent = scope::agent_process_for_hook(Provider::Agy);
+    if matches!(event, "session-start" | "pre-invocation")
+        && input.invocation_num.unwrap_or(0) == 0
+        && std::env::var_os("CSR_BRIDGE_RUN").is_none()
+    {
+        if let Some(process) = agent {
+            if let Err(e) = super::loop_watch::declare(
+                keep,
+                sid,
+                process,
+                input.stream_json_path.as_deref(),
+                input.initial_num_steps,
+            ) {
+                eprintln!("bridge: recording agy loop source: {e:#}");
+            }
+        }
+    }
 
     match event {
         "session-start" => {

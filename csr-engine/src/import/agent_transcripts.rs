@@ -1,7 +1,7 @@
 //! Vendor sessions are normalized to the same scrubbed JSONL that transcript
 //! views already consume. Only complete snapshots replace the previous frame.
 mod agy;
-pub(crate) use agy::indexed;
+pub(crate) use agy::{indexed, loop_steps};
 mod agy_wire;
 pub(crate) mod pane_source;
 #[cfg(test)]

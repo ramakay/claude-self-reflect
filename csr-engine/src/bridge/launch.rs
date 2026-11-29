@@ -1,5 +1,5 @@
 use super::{
-    config, gates, item,
+    config, gates, item, loop_guard,
     run_state::{self as state, Run},
     schema::{Config, Deny, Lane, Model, Provider},
     scope, store,
@@ -437,6 +437,9 @@ pub fn command(c: &Config, r: &Run, prompt: &str) -> Result<Command> {
                 }
                 cmd.arg("--add-dir").arg(&r.directory);
             }
+            if !l.args.iter().any(|arg| arg == "--json") {
+                cmd.arg("--json");
+            }
             cmd.args(["-m", &r.model])
                 .args(&l.args)
                 .arg("--")
@@ -457,19 +460,19 @@ fn capture(
     keep: &Path,
     r: &Run,
     bound: &mut bool,
-    line: &str,
+    event: &Value,
     safety: &super::schema::Safety,
 ) -> Result<()> {
-    let Ok(event) = serde_json::from_str::<Value>(line) else {
-        return Ok(());
-    };
     let id = &r.id;
     if !*bound {
         let sid = match r.provider {
             item::Provider::Codex if event["type"] == "thread.started" => {
                 event["thread_id"].as_str()
             }
-            item::Provider::Agy => event["conversation_id"].as_str(),
+            item::Provider::Agy => event["conversation_id"]
+                .as_str()
+                .or_else(|| event["step_update"]["conversation_id"].as_str())
+                .or_else(|| event["result"]["conversation_id"].as_str()),
             item::Provider::Claude => event["session_id"].as_str(),
             _ => None,
         };
@@ -501,8 +504,11 @@ fn capture(
     let observation = observed_command
         .filter(|_| r.provider == item::Provider::Codex)
         .and_then(|line| super::guard::reason(safety, line));
-    if let Some(reason) = denied(&event) {
+    if let Some(reason) = denied(event) {
         state::update(keep, id, |r| {
+            if r.state.starts_with("looping, ") {
+                return Ok(());
+            }
             if r.state != "denied" {
                 r.detail = reason;
             }
@@ -511,7 +517,7 @@ fn capture(
         })?;
     } else if let Some(reason) = observation {
         state::update(keep, id, |r| {
-            if r.state != "denied" {
+            if r.state != "denied" && !r.state.starts_with("looping, ") {
                 r.detail = format!("observed: {reason}");
             }
             Ok(())
@@ -647,12 +653,20 @@ pub fn supervise(keep: &Path, id: &str, message: Option<String>) -> Result<()> {
         println!("{}", json!({"run":id,"pid":r.pid,"log":log}));
         std::io::stdout().flush()?;
         let mut bound = false;
-        for line in BufReader::new(child.stdout.take().unwrap()).lines() {
-            let line = line?;
-            writeln!(log_file, "{line}")?;
-            capture(keep, &r, &mut bound, &line, &c.safety)?;
-        }
-        let status = child.wait()?;
+        let status = loop_guard::supervise_stream(
+            keep,
+            &r,
+            &mut child,
+            (&err_path, err_start),
+            c.safety.loop_guard,
+            |line, event| {
+                writeln!(log_file, "{line}")?;
+                if let Some(event) = event {
+                    capture(keep, &r, &mut bound, event, &c.safety)?;
+                }
+                Ok(())
+            },
+        )?;
         let stall = if r.provider == item::Provider::Agy {
             background_stall(&err_path, err_start)?
         } else {
@@ -660,7 +674,9 @@ pub fn supervise(keep: &Path, id: &str, message: Option<String>) -> Result<()> {
         };
         let after = gates::readings(&c, keep, &names, &r.label, "after");
         state::update(keep, id, |r| {
-            if let Some(detail) = stall.filter(|_| r.state != "denied") {
+            if r.state.starts_with("looping, ") {
+                // The stream guard owns the terminal state and diagnostic.
+            } else if let Some(detail) = stall.filter(|_| r.state != "denied") {
                 r.state = "stalled-background".into();
                 r.detail = detail;
             } else if r.detail.starts_with("observed: ") {
@@ -683,11 +699,15 @@ pub fn supervise(keep: &Path, id: &str, message: Option<String>) -> Result<()> {
         Ok(())
     })();
     if let Err(e) = &result {
-        let _ = child.kill();
-        let _ = child.wait();
+        if r.pid == child.id() && state::same_process(r.pid, r.start, &r.argv) {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
         state::update(keep, id, |r| {
-            r.state = "error".into();
-            r.detail = e.to_string();
+            if !r.state.starts_with("looping, ") {
+                r.state = "error".into();
+                r.detail = e.to_string();
+            }
             Ok(())
         })?;
     }
