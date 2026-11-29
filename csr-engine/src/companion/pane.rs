@@ -1766,14 +1766,9 @@ impl Pane {
             keys.extend([("v", "back"), ("i", "figure")]);
         } else if open.bridge {
             keys.push(("g", "back"));
-            keys.push((
-                "w",
-                if composition.bridge.enabled {
-                    "off"
-                } else {
-                    "on"
-                },
-            ));
+            if !composition.bridge.enabled {
+                keys.push(("w", "on"));
+            }
             if composition.bridge.enabled && !composition.bridge.peers.is_empty() {
                 keys.push(("u", "mute"));
             }

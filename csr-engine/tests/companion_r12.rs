@@ -579,6 +579,47 @@ fn pane_w_key_turns_bridge_on_but_never_turns_bridge_off() {
     );
     assert!(!hint_words.contains("w off"), "{hint_words}");
 
+    // Check actual steady-state rendered footer on Bridge page (`g`) when bridge is ON (pixels & text).
+    let off_before = R12Room::new("02-running");
+    scope::set_enabled(&off_before.paths.keep, false, "test", &[]).unwrap();
+    for pixels in [true, false] {
+        let mut p = on.pane("sess-now", 30);
+        p.pixels = pixels;
+        assert!(p.key("g"));
+        let rows_out = p.frame(35, 30, NOW + 0.15);
+        let footer = rows_out.last().expect("footer row");
+        assert!(
+            footer.contains("g back") && footer.contains("q close"),
+            "pixels={pixels}: footer={footer:?}"
+        );
+        assert!(
+            !footer.contains("w off"),
+            "pixels={pixels}: Bridge ON footer must not show w off: {footer:?}"
+        );
+        let legend_keys = p.acts[&29]["keys"].as_array().expect("legend keys");
+        assert!(
+            !legend_keys.iter().any(|k| k[2] == "w"),
+            "pixels={pixels}: Bridge ON legend must not bind w: {legend_keys:?}"
+        );
+
+        let mut p_bridge_off = off_before.pane("sess-now", 30);
+        p_bridge_off.pixels = pixels;
+        assert!(p_bridge_off.key("g"));
+        let off_rows = p_bridge_off.frame(35, 30, NOW + 0.16);
+        let off_footer = off_rows.last().expect("off footer row");
+        assert!(
+            off_footer.contains("w on"),
+            "pixels={pixels}: Bridge OFF footer must keep w on: {off_footer:?}"
+        );
+        let off_keys = p_bridge_off.acts[&29]["keys"]
+            .as_array()
+            .expect("off legend keys");
+        assert!(
+            off_keys.iter().any(|k| k[2] == "w"),
+            "pixels={pixels}: Bridge OFF legend must bind w: {off_keys:?}"
+        );
+    }
+
     // Also on the Bridge page (`g`), pressing `w` leaves bridge on and shows the CLI hint, never `w off`.
     assert!(p_on.key("g"));
     p_on.frame(35, 30, NOW + 0.2);
