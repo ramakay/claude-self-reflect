@@ -133,6 +133,16 @@ impl Guard {
         })
     }
 
+    fn output_ceiling(&self, step: Option<u64>, output_tokens: u64) -> Option<Trip> {
+        (output_tokens > self.limits.output_tokens).then_some(Trip {
+            step,
+            tokens: Some(output_tokens),
+            input_tokens: None,
+            repeated_line: None,
+            reason: "output token ceiling",
+        })
+    }
+
     fn reset(&mut self, step: Option<u64>) {
         self.step = step;
         self.tokens = None;
@@ -150,7 +160,7 @@ impl Guard {
         if repeated.is_some() {
             return Some(self.trip("consecutive repeated lines", repeated));
         }
-        (self.tokens? > self.limits.output_tokens).then(|| self.trip("output token ceiling", None))
+        self.output_ceiling(self.step, self.tokens?)
     }
 
     pub(super) fn snapshot(&mut self, step: u64, text: &str) -> Option<Trip> {
@@ -231,8 +241,8 @@ impl Guard {
                 self.reset(Some(self.codex_turn));
                 None
             }
-            // The exec summary aggregates all model calls within the turn.
-            "turn.completed" => self.response("", true, e["usage"]["output_tokens"].as_u64()),
+            // Exec reports a turn total here. The rollout carries per-response usage.
+            "turn.completed" => self.response("", true, None),
             "item.completed" if e["item"]["type"] == "agent_message" => {
                 let step = self.step.or(Some(1));
                 self.reset(step);
