@@ -84,6 +84,21 @@ fn registry_rejects_an_exited_pid() {
     assert!(!path.exists());
 }
 
+struct ChildGuard(std::process::Child);
+
+impl ChildGuard {
+    fn id(&self) -> u32 {
+        self.0.id()
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 fn registry_preserves_a_live_engine_with_a_superseded_identity() {
     let dir = tempfile::tempdir().unwrap();
     // The OS reports the executable name, independently of the registry.
@@ -96,9 +111,15 @@ fn registry_preserves_a_live_engine_with_a_superseded_identity() {
     // On Linux a parallel test can fork while the copy's write handle is still
     // open, so exec briefly fails with ETXTBSY. Retry that one error only.
     let mut attempt = 0;
-    let mut child = loop {
-        match std::process::Command::new(&executable).arg("2").spawn() {
-            Ok(child) => break child,
+    let child = loop {
+        match std::process::Command::new(&executable)
+            .arg("60")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        {
+            Ok(child) => break ChildGuard(child),
             Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && attempt < 50 => {
                 attempt += 1;
                 std::thread::sleep(std::time::Duration::from_millis(20));
@@ -106,14 +127,15 @@ fn registry_preserves_a_live_engine_with_a_superseded_identity() {
             Err(e) => panic!("spawn copied sleep: {e}"),
         }
     };
-    let path = write_record(dir.path(), child.id(), old_identity);
-    // Always reap our own child, including when an assertion below fails.
+    let pid = child.id();
+    let path = write_record(dir.path(), pid, old_identity);
     let servers = live_mcp_servers(dir.path());
     let stale = stale_processes(dir.path(), &current);
-    child.wait().unwrap();
+    // Kill and reap before assertions; Drop also guarantees cleanup on unwind.
+    drop(child);
     assert_eq!(servers.len(), 1);
-    assert_eq!(servers[0].pid, child.id());
+    assert_eq!(servers[0].pid, pid);
     assert_eq!(stale.len(), 1);
-    assert_eq!(stale[0].pid, child.id());
+    assert_eq!(stale[0].pid, pid);
     assert!(path.exists());
 }
