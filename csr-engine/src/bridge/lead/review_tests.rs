@@ -145,7 +145,6 @@ fn private_lines_do_not_become_standing_rules() {
     assert!(text.contains("Check the export.") && !text.contains("Northstar"));
 }
 #[test]
-#[ignore = "needs LB1 sanitizer"]
 fn open_private_tag_hides_the_rest_of_the_owner_ask() {
     let r = Room::new();
     let text = r.report(&[(
@@ -188,6 +187,60 @@ fn delivery_is_persisted_before_the_hook_emits_bytes() {
         true
     }));
     assert!(!saw_pending);
+}
+
+#[test]
+fn a_later_worker_question_arrives_once_in_the_pending_handoff() {
+    let r = Room::new();
+    let worker = r.taker().0.origin;
+    r.db.touch_session(&r.lead.session, None, None, r.now)
+        .unwrap();
+    let published =
+        r.db.publish(
+            PublishRequest {
+                room: r.key.clone(),
+                origin: worker,
+                kind: ItemKind::Ask,
+                summary: "Which locale?".into(),
+                data: json!({}),
+                to: Some(r.lead.session.clone()),
+                body: None,
+                enforce_body_cap: false,
+                trust: Trust::Observed,
+                event_key: "locale".into(),
+                caused_by: None,
+                observed_at: r.now,
+                ttl_secs: None,
+            },
+            Some(&r.keep),
+        )
+        .unwrap();
+    assert_eq!(
+        published.recipients, 1,
+        "the fixture lead must be in the worker's audience"
+    );
+    let item = published.item;
+    let original = record(&r.keep, &r.key).unwrap().unwrap().handoff;
+    assert!(!original.contains("Which locale?"));
+    let mut delivered = String::new();
+    assert!(inject(&r.keep, &r.key, &r.lead, |s| {
+        delivered = s.into();
+        true
+    }));
+    assert!(delivered.contains(&original));
+    assert_eq!(delivered.matches("Which locale?").count(), 1);
+    assert!(!inject(&r.keep, &r.key, &r.lead, |_| panic!(
+        "duplicate handoff"
+    )));
+    let sql = rusqlite::Connection::open(store::default_path(&r.keep)).unwrap();
+    let delivery: String = sql
+        .query_row(
+            "SELECT state FROM bridge_inbox WHERE recipient=? AND item_id=?",
+            rusqlite::params![r.lead.session, item.id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(delivery, "pushed");
 }
 #[test]
 fn malformed_room_does_not_skip_an_ordinary_hook_response() {

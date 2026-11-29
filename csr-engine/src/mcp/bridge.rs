@@ -122,7 +122,7 @@ impl CsrServer {
 impl CsrServer {
     #[tool(
         name = "csr_bridge_take_lead",
-        description = "When the owner says 'Take lead, look up last work here', call this tool with no arguments. It checks the room and weekly gates, moves live worker routing to your session and returns the owner's latest asks, runs and open threads. Use force only for an explicit 'take lead anyway'.",
+        description = "When the owner says 'Take lead, look up last work here', call this tool with no arguments. It checks the room and weekly gates and moves live worker routing to your session. On success, answer the owner directly from the returned handoff by naming the newest ask, live runs and open questions. Use force only for an explicit 'take lead anyway'.",
         annotations(
             title = "Take the lead",
             read_only_hint = false,

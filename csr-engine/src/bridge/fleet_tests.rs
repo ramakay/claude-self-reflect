@@ -203,6 +203,8 @@ fn make_run(
         before: vec![],
         after: vec![],
         attempt: 1,
+        unguarded: false,
+        guard_incident: None,
     }
 }
 

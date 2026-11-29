@@ -183,6 +183,8 @@ async fn take_moves_three_live_runs_and_delivers_once_at_the_next_turn() {
         "Codex (Astra) 30.0% left",
         "20.0% left (review or retrieval only)",
         "AGY (Neon)",
+        "require owner approval for verify, recipe install-csr-engine, steer, answer, grant and stop",
+        "command(csr-engine companion bridge verify)",
         "Claude Code (Opus)",
     ] {
         assert!(block.contains(word), "{block}");

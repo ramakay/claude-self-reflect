@@ -8,7 +8,7 @@ use crate::{
 };
 use std::collections::BTreeSet;
 
-fn clean(raw: &str) -> String {
+pub(super) fn clean(raw: &str) -> String {
     sanitize::sanitize_body(raw, false)
         .ok()
         .map(|(s, _)| {
@@ -208,6 +208,7 @@ pub(crate) enum Trigger<'a> {
     TakeLead {
         notice: &'a str,
         weekly: &'a str,
+        provider: Provider,
     },
     #[allow(dead_code)] // Called by the compact hooks in the next round.
     Compact,
@@ -237,8 +238,12 @@ pub(crate) fn render(
     if let Some(old) = old {
         sources.push_str(&format!(" Read the lead transcript with csr_transcript(session={}, view=\"yourasks\") or view=\"receipt\".", serde_json::to_string(&transcript_id(old))?));
     }
-    let (heading, quota) = match trigger {
-        Trigger::TakeLead { notice, weekly } => (notice.to_owned(), weekly.to_owned()),
+    let (heading, quota, provider) = match trigger {
+        Trigger::TakeLead {
+            notice,
+            weekly,
+            provider,
+        } => (notice.to_owned(), weekly.to_owned(), provider),
         Trigger::Compact => {
             let state = state.as_ref().context("No lead recorded in this room.")?;
             let root = config::repo_root(Path::new(&state.lead.worktree))?;
@@ -246,15 +251,15 @@ pub(crate) fn render(
             (
                 "Room handoff after compaction".into(),
                 quotas(&cfg, keep, None, &state.labels)?.summary,
+                state.lead.provider,
             )
         }
     };
-    let mut lines = vec![
-        heading,
-        format!("Weekly gates: {quota}"),
-        sources,
-        "Owner's newest asks (quoted history):".into(),
-    ];
+    let mut lines = vec![heading, format!("Weekly gates: {quota}"), sources];
+    if provider == Provider::Agy {
+        lines.push("AGY lead duties in default review mode require owner approval for verify, recipe install-csr-engine, steer, answer, grant and stop. Command rules match the executable and arguments, for example command(csr-engine companion bridge verify). Use the actual executable path and the specific duty arguments. AGY may also ask for unsandboxed execution.".into());
+    }
+    lines.push("Owner's newest asks (quoted history):".into());
     let mut lead_history = old.map(|o| history(keep, projects, o)).unwrap_or_default();
     if let Some(state) = &state {
         for sid in state.previous.iter().rev().take(3) {

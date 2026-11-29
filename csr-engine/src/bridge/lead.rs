@@ -388,6 +388,7 @@ pub(crate) fn take(
         report::Trigger::TakeLead {
             notice: &message,
             weekly: &quotas.summary,
+            provider: caller.origin.provider,
         },
         &caller.room,
         keep,
@@ -551,8 +552,19 @@ pub(crate) fn inject(
     write: impl FnOnce(&str) -> bool,
 ) -> bool {
     match take_pending(keep, room, origin) {
-        Ok(Some(block)) => {
-            if !write(&block) {
+        Ok(Some((mut block, since))) => {
+            let inbox =
+                pending_updates(keep, room, origin, since, &mut block).unwrap_or_else(|e| {
+                    eprintln!("bridge: reading new handoff items: {e}");
+                    None
+                });
+            if write(&block) {
+                if let Some((db, ids)) = inbox {
+                    if let Err(e) = db.mark_pushed(&origin.session, &ids, store::now_secs()) {
+                        eprintln!("bridge: recording delivered handoff updates: {e}");
+                    }
+                }
+            } else {
                 eprintln!("bridge: handoff delivery did not flush");
             }
             true // The hook has attempted its one response.
@@ -565,7 +577,42 @@ pub(crate) fn inject(
     }
 }
 
-fn take_pending(keep: &Path, room: &str, origin: &Origin) -> Result<Option<String>> {
+fn pending_updates(
+    keep: &Path,
+    room: &str,
+    origin: &Origin,
+    since: f64,
+    block: &mut String,
+) -> Result<Option<(BridgeStore, Vec<String>)>> {
+    let db = BridgeStore::open_for_hook(&store::default_path(keep))?;
+    let mut updates = String::new();
+    let mut ids = Vec::new();
+    for item in db.select_for_push(&origin.session, store::now_secs())? {
+        if item.room == room
+            && item.to.as_deref() == Some(&origin.session)
+            && item.observed_at >= since
+        {
+            updates.push_str(&format!(
+                "\n{}: {}",
+                item.kind.as_str(),
+                report::clean(&item.summary)
+            ));
+            ids.push(item.id);
+        }
+    }
+    if ids.is_empty() {
+        return Ok(None);
+    }
+    let tail = format!("\nNew bridge items:{updates}\n[[CSR:BRIDGE]]");
+    let prior = block.strip_suffix("\n[[CSR:BRIDGE]]").unwrap_or(block);
+    *block = format!(
+        "{}{tail}",
+        item::truncate_utf8(prior, 8192usize.saturating_sub(tail.len()))
+    );
+    Ok(Some((db, ids)))
+}
+
+fn take_pending(keep: &Path, room: &str, origin: &Origin) -> Result<Option<(String, f64)>> {
     let pending = |s: &RoomLead| {
         s.pending
             && !s.ended
@@ -581,7 +628,7 @@ fn take_pending(keep: &Path, room: &str, origin: &Origin) -> Result<Option<Strin
     };
     state.pending = false;
     save(keep, room, &state)?;
-    Ok(Some(state.handoff))
+    Ok(Some((state.handoff, state.since)))
 }
 
 pub(crate) fn ended(keep: &Path, room: &str, sid: &str) -> Result<()> {
