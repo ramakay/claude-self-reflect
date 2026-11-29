@@ -12,6 +12,7 @@ pub mod claude;
 pub mod cli;
 pub mod codex;
 pub mod config;
+pub mod fleet;
 mod gates;
 mod guard;
 pub mod item;
