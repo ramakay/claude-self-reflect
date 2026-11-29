@@ -16,11 +16,12 @@ pub struct Resolved {
 }
 
 pub fn repo_root(worktree: &Path) -> Result<PathBuf> {
-    let out = Command::new("git")
-        .arg("-C")
+    let mut cmd = Command::new("git");
+    cmd.arg("-C")
         .arg(worktree)
-        .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
-        .output()?;
+        .args(["rev-parse", "--path-format=absolute", "--git-common-dir"]);
+    super::run_state::scrub_git_repo_env(&mut cmd);
+    let out = cmd.output()?;
     ensure!(
         out.status.success(),
         "{} is outside a Git repository",

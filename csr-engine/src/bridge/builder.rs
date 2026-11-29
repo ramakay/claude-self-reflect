@@ -172,7 +172,7 @@ impl<'a> Remote<'a> {
     }
     fn commit(&self, msg: &str, files: &[PathBuf]) -> Result<()> {
         let w = &self.r.worktree;
-        let (existing, removed) = validate_commit_files(w, msg, files)?;
+        let (existing, removed, _) = validate_commit_files(w, msg, files, true)?;
         let base = state::git(w, &["rev-parse", "HEAD"])?;
         let prefix = launch::expand(&self.b.commit_branch_prefix, self.r);
         state::valid_name(&prefix)?;
@@ -353,12 +353,17 @@ fn validate_commit_files<'a>(
     w: &Path,
     msg: &str,
     files: &'a [PathBuf],
-) -> Result<(Vec<&'a str>, Vec<&'a str>)> {
+    require_empty_index: bool,
+) -> Result<(Vec<&'a str>, Vec<&'a str>, bool)> {
     ensure!(!msg.trim().is_empty(), "empty commit message");
-    ensure!(
-        state::git(w, &["diff", "--cached", "--name-only"])?.is_empty(),
-        "commit requires an empty local index"
-    );
+    ensure!(!files.is_empty(), "commit requires at least one path");
+    let staged: Vec<String> = state::git(w, &["diff", "--cached", "--name-only"])?
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    if require_empty_index {
+        ensure!(staged.is_empty(), "commit requires an empty local index");
+    }
     let w_canon = w.canonicalize()?;
     let mut existing = Vec::new();
     let mut removed = Vec::new();
@@ -376,6 +381,12 @@ fn validate_commit_files<'a>(
             !raw.starts_with(['-', ':']) && !raw.contains(['\n', '\r']),
             "invalid git path"
         );
+        if !require_empty_index {
+            ensure!(
+                !staged.iter().any(|s| s == raw),
+                "commit path already staged: {raw}"
+            );
+        }
         let path = w.join(f);
         if path.try_exists()? {
             ensure!(
@@ -389,39 +400,79 @@ fn validate_commit_files<'a>(
             removed.push(raw);
         }
     }
-    Ok((existing, removed))
+    Ok((existing, removed, !staged.is_empty()))
+}
+
+fn has_head(w: &Path) -> bool {
+    let mut cmd = Command::new("git");
+    cmd.arg("-C")
+        .arg(w)
+        .args(["rev-parse", "--verify", "-q", "HEAD"]);
+    state::scrub_git_repo_env(&mut cmd);
+    cmd.output().is_ok_and(|o| o.status.success())
+}
+
+fn unstage_paths(w: &Path, paths: &[&str], head_exists: bool) {
+    if paths.is_empty() {
+        return;
+    }
+    if head_exists {
+        let mut args = vec!["reset", "-q", "HEAD", "--"];
+        args.extend(paths.iter().copied());
+        let _ = state::git(w, &args);
+    } else {
+        let mut args = vec!["rm", "--cached", "-q", "--ignore-unmatch", "--"];
+        args.extend(paths.iter().copied());
+        let _ = state::git(w, &args);
+    }
 }
 
 fn local_commit(r: &Run, msg: &str, files: &[PathBuf]) -> Result<()> {
     let w = &r.worktree;
-    let (existing, removed) = validate_commit_files(w, msg, files)?;
+    let (existing, removed, has_unrelated_staged) = validate_commit_files(w, msg, files, false)?;
+    let head_exists = has_head(w);
+    let mut touched = Vec::with_capacity(removed.len() + existing.len());
+    touched.extend(removed.iter().copied());
+    touched.extend(existing.iter().copied());
     if !removed.is_empty() {
         let mut args = vec!["rm", "--"];
         args.extend(removed.iter().copied());
-        state::git(w, &args)?;
+        if let Err(e) = state::git(w, &args) {
+            unstage_paths(w, &touched, head_exists);
+            return Err(e);
+        }
     }
     if !existing.is_empty() {
         let mut args = vec!["add", "--"];
         args.extend(existing.iter().copied());
-        state::git(w, &args)?;
-    }
-    let mut child = Command::new("git")
-        .arg("-C")
-        .arg(w)
-        .args(["commit", "-F", "-"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    child.stdin.take().unwrap().write_all(msg.as_bytes())?;
-    let out = child.wait_with_output()?;
-    if !out.status.success() {
-        let mut reset_args = vec!["reset", "-q", "HEAD", "--"];
-        reset_args.extend(removed.iter().copied());
-        reset_args.extend(existing.iter().copied());
-        if state::git(w, &reset_args).is_err() {
-            let _ = state::git(w, &["reset", "-q"]);
+        if let Err(e) = state::git(w, &args) {
+            unstage_paths(w, &touched, head_exists);
+            return Err(e);
         }
+    }
+    let mut cmd = Command::new("git");
+    cmd.arg("-C").arg(w).args(["commit", "-F", "-"]);
+    if has_unrelated_staged {
+        cmd.arg("--").args(&touched);
+    }
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    state::scrub_git_repo_env(&mut cmd);
+    let out = (|| -> Result<std::process::Output> {
+        let mut child = cmd.spawn()?;
+        child.stdin.take().unwrap().write_all(msg.as_bytes())?;
+        Ok(child.wait_with_output()?)
+    })();
+    let out = match out {
+        Ok(o) => o,
+        Err(e) => {
+            unstage_paths(w, &touched, head_exists);
+            return Err(e);
+        }
+    };
+    if !out.status.success() {
+        unstage_paths(w, &touched, head_exists);
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
         let stdout = String::from_utf8_lossy(&out.stdout).trim().to_owned();
         let detail = if !stderr.is_empty() { stderr } else { stdout };

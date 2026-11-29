@@ -157,8 +157,26 @@ pub fn write(r: &Run, relative: &str, text: &str) -> Result<()> {
     private::write_atomic(&r.directory.join(relative), text, &r.directory)?;
     Ok(())
 }
+pub(super) fn scrub_git_repo_env(cmd: &mut Command) -> &mut Command {
+    for key in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_COMMON_DIR",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_PREFIX",
+    ] {
+        cmd.env_remove(key);
+    }
+    cmd
+}
+
 pub fn git(w: &Path, args: &[&str]) -> Result<String> {
-    gates::output(Command::new("git").arg("-C").arg(w).args(args))
+    let mut cmd = Command::new("git");
+    cmd.arg("-C").arg(w).args(args);
+    scrub_git_repo_env(&mut cmd);
+    gates::output(&mut cmd)
 }
 pub fn identity(w: &Path, keep: &Path, explicit: Option<&str>) -> Result<(String, Origin)> {
     let (room, worktree) = scope::resolve_room(w, Instant::now() + crate::process::GIT_TIMEOUT)

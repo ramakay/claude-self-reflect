@@ -1499,6 +1499,34 @@ fn lead_check_refuses_wrong_room_unenrolled_and_left_sessions() {
     assert!(!left.status.success());
     let err = String::from_utf8_lossy(&left.stderr);
     assert!(err.contains("left"), "{err}");
+
+    let status_clean: Value = serde_json::from_str(&f.call(&["status", "--json"])).unwrap();
+    let status_poisoned = ok(f
+        .cli()
+        .args(["status", "--json"])
+        .env("GIT_DIR", repo_b.join(".git"))
+        .env("GIT_WORK_TREE", &repo_b)
+        .env("GIT_INDEX_FILE", repo_b.join(".git/index"))
+        .output()
+        .unwrap());
+    let status_poisoned: Value = serde_json::from_str(&status_poisoned).unwrap();
+    assert_eq!(status_clean["room"], status_poisoned["room"]);
+
+    let poisoned_run = f
+        .cli()
+        .args(["run", "neon", "--brief"])
+        .arg(f.root.join("brief"))
+        .arg("--worktree")
+        .arg(&f.repo)
+        .args(["--lead", "agy:lead-b"])
+        .env("GIT_DIR", repo_b.join(".git"))
+        .env("GIT_WORK_TREE", &repo_b)
+        .env("GIT_INDEX_FILE", repo_b.join(".git/index"))
+        .output()
+        .unwrap();
+    assert!(!poisoned_run.status.success());
+    let err = String::from_utf8_lossy(&poisoned_run.stderr);
+    assert!(err.contains("room"), "{err}");
 }
 
 #[test]
@@ -1717,4 +1745,209 @@ grants.command=["git -C {{worktree}} status"]
         .status
         .success());
     assert!(!root.join("launchctl.calls").exists());
+}
+
+#[test]
+fn local_commit_rollback_preserves_unrelated_staged_work_and_handles_staging_failure_and_unborn_head(
+) {
+    let f = Fixture::new();
+    let policy = format!(
+        "{}\n[kits.plain]\nrules=\"{root}/kit\"\nstudio=\"none\"\nkickoff=\"{root}/kit\"\n[lanes.plain_astra]\nprovider=\"codex\"\nallow_unguarded=true\nbinary=\"{root}/codex\"\nmodel=\"test-model\"\nargs=[\"-c\",\"agents.enabled=false\",\"--json\"]\nenv_unset=[]\ngates=[\"quota\"]\nkit=\"plain\"\nmax_live=2\ngrants.command=[\"git -C {{worktree}} status\"]\n",
+        f.policy,
+        root = f.root.display()
+    );
+    fs::write(f.keep.join("bridge.toml"), &policy).unwrap();
+
+    let git_out = |dir: &Path, args: &[&str]| -> String {
+        ok(Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .unwrap())
+    };
+    fs::write(f.repo.join("gone.txt"), "to-delete\n").unwrap();
+    git_out(&f.repo, &["add", "gone.txt"]);
+    git_out(
+        &f.repo,
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@invalid",
+            "commit",
+            "-qm",
+            "seed",
+        ],
+    );
+
+    let id = f.id("plain_astra", &f.repo);
+    assert_eq!(f.wait(&id)["state"], "done");
+    let worker = |dir: &Path, run: &str| {
+        let mut c = f.cli();
+        c.current_dir(dir).env("CSR_BRIDGE_RUN", run);
+        c
+    };
+
+    let staged = |dir: &Path| git_out(dir, &["diff", "--cached", "--name-only"]);
+    let has = |list: &str, name: &str| list.lines().any(|l| l == name);
+
+    // Case A1: empty index + failing pre-commit hook that stages hook_staged.txt.
+    fs::write(f.repo.join("hook_staged.txt"), "from-hook\n").unwrap();
+    fs::write(f.repo.join("local.txt"), "target\n").unwrap();
+    fs::write(f.root.join("msg"), "feat: scoped commit\n").unwrap();
+    script(
+        &f.repo.join(".git/hooks/pre-commit"),
+        "if test -f \"$HOME/block-hook\"; then git add hook_staged.txt; echo 'deliberate-hook-fail' >&2; exit 1; fi",
+    );
+    fs::write(f.root.join("block-hook"), "").unwrap();
+    let blocked1 = worker(&f.repo, &id)
+        .args(["commit", "--message"])
+        .arg(f.root.join("msg"))
+        .arg("local.txt")
+        .output()
+        .unwrap();
+    assert!(!blocked1.status.success());
+    let staged_a1 = staged(&f.repo);
+    assert!(has(&staged_a1, "hook_staged.txt"), "{staged_a1}");
+    assert!(!has(&staged_a1, "local.txt"), "{staged_a1}");
+
+    fs::remove_file(f.root.join("block-hook")).unwrap();
+    ok(worker(&f.repo, &id)
+        .args(["commit", "--message"])
+        .arg(f.root.join("msg"))
+        .arg("local.txt")
+        .output()
+        .unwrap());
+    let head_tree_a1 = git_out(&f.repo, &["ls-tree", "--name-only", "HEAD"]);
+    assert!(has(&head_tree_a1, "local.txt"), "{head_tree_a1}");
+    assert!(!has(&head_tree_a1, "hook_staged.txt"), "{head_tree_a1}");
+    let staged_a1_ok = staged(&f.repo);
+    assert!(has(&staged_a1_ok, "hook_staged.txt"), "{staged_a1_ok}");
+
+    // Case A2: pre-existing unrelated staged pre_staged.txt + failing hook + retry.
+    fs::write(f.repo.join("pre_staged.txt"), "keep-me\n").unwrap();
+    fs::write(f.repo.join("local2.txt"), "target2\n").unwrap();
+    git_out(&f.repo, &["add", "pre_staged.txt"]);
+    fs::write(f.root.join("block-hook"), "").unwrap();
+    let blocked2 = worker(&f.repo, &id)
+        .args(["commit", "--message"])
+        .arg(f.root.join("msg"))
+        .arg("local2.txt")
+        .output()
+        .unwrap();
+    assert!(!blocked2.status.success());
+    let staged_a2 = staged(&f.repo);
+    assert!(has(&staged_a2, "pre_staged.txt"), "{staged_a2}");
+    assert!(has(&staged_a2, "hook_staged.txt"), "{staged_a2}");
+    assert!(!has(&staged_a2, "local2.txt"), "{staged_a2}");
+
+    fs::remove_file(f.root.join("block-hook")).unwrap();
+    ok(worker(&f.repo, &id)
+        .args(["commit", "--message"])
+        .arg(f.root.join("msg"))
+        .arg("local2.txt")
+        .output()
+        .unwrap());
+    let head_tree_a2 = git_out(&f.repo, &["ls-tree", "--name-only", "HEAD"]);
+    assert!(has(&head_tree_a2, "local2.txt"), "{head_tree_a2}");
+    assert!(!has(&head_tree_a2, "pre_staged.txt"), "{head_tree_a2}");
+    assert!(!has(&head_tree_a2, "hook_staged.txt"), "{head_tree_a2}");
+    let staged_a2_ok = staged(&f.repo);
+    assert!(has(&staged_a2_ok, "pre_staged.txt"), "{staged_a2_ok}");
+    assert!(has(&staged_a2_ok, "hook_staged.txt"), "{staged_a2_ok}");
+
+    // Case B: git add failure after git rm rolls back the deletion and preserves unrelated staged work.
+    fs::remove_file(f.repo.join("gone.txt")).unwrap();
+    let bad = f.repo.join("bad.txt");
+    fs::write(&bad, "unreadable\n").unwrap();
+    fs::set_permissions(&bad, fs::Permissions::from_mode(0o000)).unwrap();
+    let stage_fail = worker(&f.repo, &id)
+        .args(["commit", "--message"])
+        .arg(f.root.join("msg"))
+        .args(["gone.txt", "bad.txt"])
+        .output()
+        .unwrap();
+    assert!(!stage_fail.status.success());
+    let staged_b = staged(&f.repo);
+    assert!(!has(&staged_b, "gone.txt"), "{staged_b}");
+    assert!(has(&staged_b, "pre_staged.txt"), "{staged_b}");
+
+    fs::set_permissions(&bad, fs::Permissions::from_mode(0o644)).unwrap();
+    ok(worker(&f.repo, &id)
+        .args(["commit", "--message"])
+        .arg(f.root.join("msg"))
+        .args(["gone.txt", "bad.txt"])
+        .output()
+        .unwrap());
+    let head_tree_b = git_out(&f.repo, &["ls-tree", "--name-only", "HEAD"]);
+    assert!(!has(&head_tree_b, "gone.txt"), "{head_tree_b}");
+    assert!(has(&head_tree_b, "bad.txt"), "{head_tree_b}");
+    assert!(has(&staged(&f.repo), "pre_staged.txt"));
+
+    // Case C: unborn HEAD with unrelated staged work + failing pre-commit hook.
+    let unborn = f.root.join("unborn");
+    fs::create_dir_all(&unborn).unwrap();
+    ok(Command::new("git")
+        .arg("init")
+        .arg("-q")
+        .arg(&unborn)
+        .output()
+        .unwrap());
+    ok(f.cli()
+        .current_dir(&unborn)
+        .args(["join", "--provider", "agy", "--session", "unborn-lead"])
+        .output()
+        .unwrap());
+    let out = ok(f
+        .cli()
+        .current_dir(&unborn)
+        .args(["run", "plain_astra", "--brief"])
+        .arg(f.root.join("brief"))
+        .arg("--worktree")
+        .arg(&unborn)
+        .args(["--lead", "agy:unborn-lead"])
+        .output()
+        .unwrap());
+    let unborn_id = serde_json::from_str::<Value>(&out).unwrap()["run"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(ok(f
+        .cli()
+        .current_dir(&unborn)
+        .args(["watch", &unborn_id])
+        .output()
+        .unwrap())
+    .contains("done"));
+    fs::write(unborn.join("unrelated.txt"), "stay-staged\n").unwrap();
+    fs::write(unborn.join("first.txt"), "initial\n").unwrap();
+    git_out(&unborn, &["add", "unrelated.txt"]);
+    script(
+        &unborn.join(".git/hooks/pre-commit"),
+        "if test -f \"$HOME/block-unborn\"; then echo 'unborn-hook-fail' >&2; exit 1; fi",
+    );
+    fs::write(f.root.join("block-unborn"), "").unwrap();
+    let unborn_fail = worker(&unborn, &unborn_id)
+        .args(["commit", "--message"])
+        .arg(f.root.join("msg"))
+        .arg("first.txt")
+        .output()
+        .unwrap();
+    assert!(!unborn_fail.status.success());
+    let unborn_staged = staged(&unborn);
+    assert!(has(&unborn_staged, "unrelated.txt"), "{unborn_staged}");
+    assert!(!has(&unborn_staged, "first.txt"), "{unborn_staged}");
+
+    fs::remove_file(f.root.join("block-unborn")).unwrap();
+    ok(worker(&unborn, &unborn_id)
+        .args(["commit", "--message"])
+        .arg(f.root.join("msg"))
+        .arg("first.txt")
+        .output()
+        .unwrap());
+    let unborn_tree = git_out(&unborn, &["ls-tree", "--name-only", "HEAD"]);
+    assert!(has(&unborn_tree, "first.txt"), "{unborn_tree}");
+    assert!(!has(&unborn_tree, "unrelated.txt"), "{unborn_tree}");
+    assert!(has(&staged(&unborn), "unrelated.txt"));
 }
