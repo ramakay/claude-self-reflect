@@ -237,7 +237,7 @@ pub struct BridgeItem {
     pub chain: Vec<String>,
     pub caused_by: Option<String>,
     pub observed_at: f64,
-    pub expires_at: f64,
+    pub expires_at: Option<f64>,
 }
 
 /// Compute the deterministic room identifier (`r_<12 lowercase hex>`) from a
@@ -377,8 +377,9 @@ impl BridgeItem {
             }
         }
         if !self.observed_at.is_finite()
-            || !self.expires_at.is_finite()
-            || self.expires_at <= self.observed_at
+            || self
+                .expires_at
+                .is_some_and(|at| !at.is_finite() || at <= self.observed_at)
         {
             bail!("expires_at must be greater than observed_at");
         }
@@ -615,7 +616,7 @@ mod tests {
             chain: vec!["host-1".into()],
             caused_by: None,
             observed_at: 1_795_730_000.0,
-            expires_at: 1_795_816_400.0,
+            expires_at: Some(1_795_816_400.0),
         };
         assert_eq!(turn_item.summary, "First line");
         assert_eq!(format_injection(&[turn_item]), None);
@@ -686,7 +687,7 @@ mod tests {
             chain: vec![session.into()],
             caused_by: None,
             observed_at: 1_795_730_000.0,
-            expires_at: 1_795_816_400.0,
+            expires_at: Some(1_795_816_400.0),
         };
 
         assert_eq!(format_injection(&[]), None);

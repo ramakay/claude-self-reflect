@@ -54,7 +54,7 @@ fn link(db: &Connection, e: Event<'_>, recipients: &[String]) -> Result<Option<S
                 and not exists(select 1 from bridge_run_items done where done.run=t.run and done.sender=?2 and done.kind in ('answer','turn') and done.seq>t.seq)")?;
             let candidates = stmt
                 .query_map(
-                    params![e.room, e.sender, e.at - super::DEFAULT_TTL_SECS, e.at],
+                    params![e.room, e.sender, e.at - super::PUSH_WINDOW_SECS, e.at],
                     |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
                 )?
                 .collect::<rusqlite::Result<Vec<_>>>()?;

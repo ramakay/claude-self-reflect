@@ -674,7 +674,8 @@ fn announce(
         observed_at: state.since,
         ttl_secs: None,
     };
-    db.publish(notice.clone(), Some(keep))?;
+    let now = store::now_secs();
+    db.publish_at(notice.clone(), Some(keep), None, now)?;
     for run in runs
         .iter()
         .filter(|r| in_progress(r) && state.launchers.contains_key(&r.id))
@@ -685,7 +686,7 @@ fn announce(
         if !state.automatic {
             let launcher = &state.launchers[&run.id];
             let parent = item::item_id(&run.room, &launcher.session, ItemKind::Task, &run.task_key);
-            db.publish(
+            db.publish_at(
                 PublishRequest {
                     event_key: format!("{key}:{}", run.id),
                     to: Some(sid.clone()),
@@ -693,6 +694,8 @@ fn announce(
                     ..notice.clone()
                 },
                 Some(keep),
+                None,
+                now,
             )?;
         }
         super::runs::set_roles(db, &run.id, &caller.origin, run.provider, sid)?;

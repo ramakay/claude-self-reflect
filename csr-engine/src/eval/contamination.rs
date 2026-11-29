@@ -485,7 +485,7 @@ pub fn engine_outputs() -> Vec<Output> {
         chain: vec!["01a21ac7-ffff".to_string()],
         caused_by: None,
         observed_at: 1_795_730_000.0,
-        expires_at: 1_795_816_400.0,
+        expires_at: Some(1_795_816_400.0),
     };
     out.push(output(
         "bridge-item",

@@ -341,7 +341,7 @@ mod tests {
                 chain: vec!["peer".to_owned()],
                 caused_by: None,
                 observed_at: seq as f64,
-                expires_at: 1000.,
+                expires_at: Some(1000.),
             },
             deliveries: vec![],
         }

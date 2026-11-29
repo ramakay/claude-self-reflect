@@ -176,6 +176,7 @@ fn format_headline(view: &ItemView, peer_map: &HashMap<&str, &SessionRecord>) ->
 
 fn format_caption(view: &ItemView, peer_map: &HashMap<&str, &SessionRecord>, now: f64) -> String {
     let item = &view.item;
+    let fresh = item.observed_at > now - crate::bridge::PUSH_WINDOW_SECS;
     let body_tag = match item.body.as_ref().map(|b| b.kind) {
         Some(BodyKind::Diff) => " · diff",
         Some(BodyKind::File) => " · file",
@@ -199,6 +200,9 @@ fn format_caption(view: &ItemView, peer_map: &HashMap<&str, &SessionRecord>, now
                 }
                 Some(InboxState::Pulled) => format!("{target} pulled"),
                 Some(InboxState::Pushed) => format!("sent to {target}"),
+                Some(InboxState::Pending) | None if !fresh => {
+                    format!("recorded {}", short_age(item.observed_at, now))
+                }
                 Some(InboxState::Pending) | None => {
                     if item.kind == ItemKind::Ask {
                         format!("asked {target}, waiting")
@@ -253,7 +257,7 @@ fn format_caption(view: &ItemView, peer_map: &HashMap<&str, &SessionRecord>, now
     if let Some(pending) = view
         .deliveries
         .iter()
-        .find(|d| d.state == InboxState::Pending)
+        .find(|d| fresh && d.state == InboxState::Pending)
     {
         let who = peer_label_for(&pending.recipient, peer_map);
         return format!("waits for {who}'s next turn{body_tag}");

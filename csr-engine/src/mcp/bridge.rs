@@ -15,8 +15,7 @@ use serde_json::{json, Value};
 
 use crate::bridge::item::{BodyKind, ItemKind, Trust};
 use crate::bridge::scope::{self, BindResult, BoundCaller};
-use crate::bridge::store::{self, BridgeStore, PublishRequest};
-use crate::bridge::DEFAULT_TTL_SECS;
+use crate::bridge::store::{self, BridgeStore, PublishRequest, PullOptions};
 
 use super::{tool_result, CsrServer};
 
@@ -39,11 +38,11 @@ pub struct BridgePublishParams {
     pub caused_by: Option<String>,
     /// Optional idempotency key for safe retries
     pub event_key: Option<String>,
-    /// Optional expiry window in seconds (default/max: 86400)
+    /// Optional time to live in seconds, capped by the kind's retention policy
     pub ttl_secs: Option<f64>,
 }
 
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct BridgePullParams {
     /// Omit to list recent summaries. Pass an item id to read its metadata and optional body page.
@@ -52,6 +51,12 @@ pub struct BridgePullParams {
     pub offset: Option<usize>,
     /// Return items with seq > since_seq (list mode)
     pub since_seq: Option<i64>,
+    /// Inclusive lower bound on observed_at, in Unix seconds. Opens historical list mode.
+    pub since: Option<f64>,
+    /// Exclusive upper bound on observed_at, in Unix seconds. Opens historical list mode.
+    pub before: Option<f64>,
+    /// Root item id or data.thread value. Opens historical list mode.
+    pub thread: Option<String>,
     /// Optional list of item kinds to filter by (list mode)
     pub kinds: Option<Vec<String>>,
     /// Maximum items to return in list mode (default: 20, max: 50)
@@ -119,23 +124,30 @@ impl CsrServer {
         &self,
     ) -> Result<(std::path::PathBuf, BridgeStore, BoundCaller), rmcp::ErrorData> {
         let keep = self.bridge_keep_dir();
-        if !scope::is_enabled(&keep) {
-            return Err(rmcp::ErrorData::invalid_params(
-                "CSR live bridge is disabled. Turn it on with `csr-engine companion bridge on` (and unset CSR_NO_BRIDGE).",
-                None,
-            ));
-        }
-        let store = BridgeStore::open(&store::default_path(&keep))
-            .map_err(|e| rmcp::ErrorData::internal_error(store::safe_err(&e), None))?;
-        let now = store::now_secs();
-        let bind = match &self.bridge_test_chain {
-            Some(chain) => scope::bind_mcp_with(&store, chain, None, None, None, now),
-            None => scope::bind_mcp(&store),
-        };
-        match bind {
-            BindResult::Bound(caller) => Ok((keep, store, caller)),
-            BindResult::Unbound { reason } => Err(rmcp::ErrorData::invalid_params(reason, None)),
-        }
+        let (store, caller) = open_bound(&keep, self.bridge_test_chain.as_deref())?;
+        Ok((keep, store, caller))
+    }
+}
+
+pub(crate) fn open_bound(
+    keep: &std::path::Path,
+    chain: Option<&[scope::ProcInfo]>,
+) -> Result<(BridgeStore, BoundCaller), rmcp::ErrorData> {
+    if !scope::is_enabled(keep) {
+        return Err(rmcp::ErrorData::invalid_params(
+            "CSR live bridge is disabled. Turn it on with `csr-engine companion bridge on` (and unset CSR_NO_BRIDGE).",
+            None,
+        ));
+    }
+    let store = BridgeStore::open(&store::default_path(keep))
+        .map_err(|e| rmcp::ErrorData::internal_error(store::safe_err(&e), None))?;
+    let bind = match chain {
+        Some(chain) => scope::bind_mcp_with(&store, chain, None, None, None, store::now_secs()),
+        None => scope::bind_mcp(&store),
+    };
+    match bind {
+        BindResult::Bound(caller) => Ok((store, caller)),
+        BindResult::Unbound { reason } => Err(rmcp::ErrorData::invalid_params(reason, None)),
     }
 }
 
@@ -185,77 +197,13 @@ impl CsrServer {
         &self,
         params: Parameters<BridgePublishParams>,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
-        let p = params.0;
         let (keep, store, caller) = self.open_bound_bridge()?;
-        let Some(kind) = ItemKind::parse(&p.kind) else {
-            return Err(rmcp::ErrorData::invalid_params(
-                format!("unknown bridge item kind: {}", p.kind),
-                None,
-            ));
-        };
-        if kind.is_stream_only() {
-            return Err(rmcp::ErrorData::invalid_params(
-                "kind 'turn' is hook-observed only and cannot be published via MCP",
-                None,
-            ));
-        }
-        let data = p.data.unwrap_or_else(|| json!({}));
-        let body = match p.body {
-            Some(text) => {
-                let bk = match p.body_kind.as_deref() {
-                    Some(raw) => BodyKind::parse(raw).ok_or_else(|| {
-                        rmcp::ErrorData::invalid_params(format!("unknown body_kind: {raw}"), None)
-                    })?,
-                    None => BodyKind::Transcript,
-                };
-                Some((bk, text))
-            }
-            None => None,
-        };
-        let now = store::now_secs();
-        let event_key = p
-            .event_key
-            .filter(|k| !k.trim().is_empty())
-            .unwrap_or_else(|| {
-                let nanos = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_nanos())
-                    .unwrap_or(0);
-                format!("mcp:{nanos}:{}", p.kind)
-            });
-        let ttl = p.ttl_secs.map(|t| t.clamp(1.0, DEFAULT_TTL_SECS));
-
-        let req = PublishRequest {
-            room: caller.room,
-            origin: caller.origin,
-            kind,
-            summary: p.summary,
-            data,
-            to: p.to.filter(|s| !s.trim().is_empty()),
-            body,
-            enforce_body_cap: true,
-            trust: Trust::AgentReported,
-            event_key,
-            caused_by: p.caused_by.filter(|s| !s.trim().is_empty()),
-            observed_at: now,
-            ttl_secs: ttl,
-        };
-        let outcome = crate::bridge::lead::publish_from_session(&keep, &store, req)
-            .map_err(|e| rmcp::ErrorData::invalid_params(store::safe_err(&e), None))?;
-        let reply = json!({
-            "id": outcome.item.id,
-            "seq": outcome.item.seq,
-            "room": outcome.item.room,
-            "created": outcome.created,
-            "recipients": outcome.recipients,
-            "redacted_secrets": outcome.redacted_secrets,
-        });
-        tool_result(Ok(reply.to_string()))
+        tool_result(Ok(publish(&keep, &store, caller, params.0)?))
     }
 
     #[tool(
         name = "csr_bridge_pull",
-        description = "Pull live bridge items in this repository room. Omit `id` to list recent summaries and delivery states. Pass `id` for the summary, kind, data and origin. When a body exists, the response includes its text in pages of up to 16 KiB. Use next_offset to continue.",
+        description = "Pull bridge items in this repository room. Lists cover the last 24 hours by default. Use since, before (Unix seconds), or thread to read history. Pass id to read one item and its paged body. Use next_offset to continue.",
         annotations(
             title = "Bridge Pull",
             read_only_hint = true,
@@ -267,90 +215,8 @@ impl CsrServer {
         &self,
         params: Parameters<BridgePullParams>,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
-        let p = params.0;
         let (_keep, store, caller) = self.open_bound_bridge()?;
-        let now = store::now_secs();
-
-        if let Some(id) = p.id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            let detail = store
-                .pull_item(
-                    &caller.origin.session,
-                    &caller.room,
-                    id,
-                    p.offset.unwrap_or(0),
-                    now,
-                )
-                .map_err(|e| rmcp::ErrorData::internal_error(store::safe_err(&e), None))?;
-            let Some((item, page)) = detail else {
-                return Err(rmcp::ErrorData::invalid_params(
-                    format!("no readable bridge item {id} in your room"),
-                    None,
-                ));
-            };
-            let offset = page.as_ref().map_or(0, |p| p.offset);
-            let mut detail = page.map_or_else(|| json!({"item_id": id}), |page| json!(page));
-            detail["summary"] = json!(item.summary);
-            detail["kind"] = json!(item.kind);
-            detail["data"] = item.data;
-            detail["origin"] = json!(item.origin);
-            return tool_result(Ok(encode_item_detail(detail, offset)?));
-        }
-
-        let kinds = match p.kinds {
-            Some(list) => {
-                let mut parsed = Vec::with_capacity(list.len());
-                for raw in list {
-                    let Some(k) = ItemKind::parse(&raw) else {
-                        return Err(rmcp::ErrorData::invalid_params(
-                            format!("unknown bridge item kind: {raw}"),
-                            None,
-                        ));
-                    };
-                    parsed.push(k);
-                }
-                Some(parsed)
-            }
-            None => None,
-        };
-        let items = store
-            .pull_list(
-                &caller.origin.session,
-                &caller.room,
-                p.since_seq,
-                kinds.as_deref(),
-                p.limit.unwrap_or(20),
-                now,
-            )
-            .map_err(|e| rmcp::ErrorData::internal_error(store::safe_err(&e), None))?;
-        let encoded: Vec<Value> = items
-            .into_iter()
-            .map(|view| {
-                let deliveries: Vec<Value> = view
-                    .deliveries
-                    .into_iter()
-                    .map(|d| {
-                        json!({
-                            "recipient": d.recipient,
-                            "provider": d.recipient_provider.map(|p| p.as_str()),
-                            "state": d.state.as_str(),
-                            "pushed_at": d.pushed_at,
-                            "acked_at": d.acked_at,
-                            "muted": d.recipient_muted,
-                        })
-                    })
-                    .collect();
-                json!({
-                    "item": view.item,
-                    "deliveries": deliveries,
-                })
-            })
-            .collect();
-        let reply = json!({
-            "room": caller.room,
-            "session": caller.origin.session,
-            "items": encoded,
-        });
-        tool_result(Ok(reply.to_string()))
+        tool_result(Ok(pull(&store, &caller, params.0)?))
     }
 
     #[tool(
@@ -367,25 +233,8 @@ impl CsrServer {
         &self,
         params: Parameters<BridgeAckParams>,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
-        let p = params.0;
-        if p.ids.is_empty() {
-            return Err(rmcp::ErrorData::invalid_params(
-                "ids must contain at least one item id",
-                None,
-            ));
-        }
         let (keep, store, caller) = self.open_bound_bridge()?;
-        let now = store::now_secs();
-        let acked = store
-            .ack(&caller.origin.session, &p.ids, now)
-            .map_err(|e| rmcp::ErrorData::internal_error(store::safe_err(&e), None))?;
-        if !store
-            .has_pending_addressed(&caller.origin.session, now)
-            .unwrap_or(true)
-        {
-            store::clear_addressed_signal(&keep, &caller.origin.session);
-        }
-        tool_result(Ok(json!({ "acked": acked }).to_string()))
+        tool_result(Ok(ack(&keep, &store, &caller, params.0)?))
     }
 
     #[tool(
@@ -429,6 +278,206 @@ impl CsrServer {
         })
         .to_string()))
     }
+}
+
+pub(crate) fn publish(
+    keep: &std::path::Path,
+    store: &BridgeStore,
+    caller: BoundCaller,
+    p: BridgePublishParams,
+) -> Result<String, rmcp::ErrorData> {
+    let Some(kind) = ItemKind::parse(&p.kind) else {
+        return Err(rmcp::ErrorData::invalid_params(
+            format!("unknown bridge item kind: {}", p.kind),
+            None,
+        ));
+    };
+    if kind.is_stream_only() {
+        return Err(rmcp::ErrorData::invalid_params(
+            "kind 'turn' is hook-observed only",
+            None,
+        ));
+    }
+    let data = p.data.unwrap_or_else(|| json!({}));
+    let body = match p.body {
+        Some(text) => {
+            let bk = match p.body_kind.as_deref() {
+                Some(raw) => BodyKind::parse(raw).ok_or_else(|| {
+                    rmcp::ErrorData::invalid_params(format!("unknown body_kind: {raw}"), None)
+                })?,
+                None => BodyKind::Transcript,
+            };
+            Some((bk, text))
+        }
+        None => None,
+    };
+    let now = store::now_secs();
+    let event_key = p
+        .event_key
+        .filter(|k| !k.trim().is_empty())
+        .unwrap_or_else(|| {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            format!("mcp:{nanos}:{}", p.kind)
+        });
+    let req = PublishRequest {
+        room: caller.room,
+        origin: caller.origin,
+        kind,
+        summary: p.summary,
+        data,
+        to: p.to.filter(|s| !s.trim().is_empty()),
+        body,
+        enforce_body_cap: true,
+        trust: Trust::AgentReported,
+        event_key,
+        caused_by: p.caused_by.filter(|s| !s.trim().is_empty()),
+        observed_at: now,
+        ttl_secs: p.ttl_secs,
+    };
+    let outcome = crate::bridge::lead::publish_from_session(keep, store, req)
+        .map_err(|e| rmcp::ErrorData::invalid_params(store::safe_err(&e), None))?;
+    let reply = json!({
+        "id": outcome.item.id,
+        "seq": outcome.item.seq,
+        "room": outcome.item.room,
+        "created": outcome.created,
+        "recipients": outcome.recipients,
+        "redacted_secrets": outcome.redacted_secrets,
+    });
+    Ok(reply.to_string())
+}
+
+pub(crate) fn pull(
+    store: &BridgeStore,
+    caller: &BoundCaller,
+    p: BridgePullParams,
+) -> Result<String, rmcp::ErrorData> {
+    let now = store::now_secs();
+
+    if let Some(id) = p.id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let detail = store
+            .pull_item(
+                &caller.origin.session,
+                &caller.room,
+                id,
+                p.offset.unwrap_or(0),
+                now,
+            )
+            .map_err(|e| rmcp::ErrorData::internal_error(store::safe_err(&e), None))?;
+        let Some((item, page)) = detail else {
+            return Err(rmcp::ErrorData::invalid_params(
+                format!("no readable bridge item {id} in your room"),
+                None,
+            ));
+        };
+        let offset = page.as_ref().map_or(0, |p| p.offset);
+        let mut detail = page.map_or_else(|| json!({"item_id": id}), |page| json!(page));
+        detail["summary"] = json!(item.summary);
+        detail["kind"] = json!(item.kind);
+        detail["data"] = item.data;
+        detail["origin"] = json!(item.origin);
+        return encode_item_detail(detail, offset);
+    }
+
+    let kinds = match p.kinds {
+        Some(list) => {
+            let mut parsed = Vec::with_capacity(list.len());
+            for raw in list {
+                let Some(k) = ItemKind::parse(&raw) else {
+                    return Err(rmcp::ErrorData::invalid_params(
+                        format!("unknown bridge item kind: {raw}"),
+                        None,
+                    ));
+                };
+                parsed.push(k);
+            }
+            Some(parsed)
+        }
+        None => None,
+    };
+    if p.since.is_some_and(|at| !at.is_finite())
+        || p.before.is_some_and(|at| !at.is_finite())
+        || p.since
+            .zip(p.before)
+            .is_some_and(|(since, before)| since >= before)
+    {
+        return Err(rmcp::ErrorData::invalid_params(
+            "expected finite Unix seconds with since less than before",
+            None,
+        ));
+    }
+    let options = PullOptions {
+        since_seq: p.since_seq,
+        kinds: kinds.as_deref(),
+        limit: p.limit.unwrap_or(20),
+        since: p.since,
+        before: p.before,
+        thread: p.thread.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+    };
+    let items = store
+        .pull_filtered(&caller.origin.session, &caller.room, &options, now)
+        .map_err(|e| rmcp::ErrorData::internal_error(store::safe_err(&e), None))?;
+    let encoded: Vec<Value> = items
+        .into_iter()
+        .map(|view| {
+            let deliveries: Vec<Value> = view
+                .deliveries
+                .into_iter()
+                .map(|d| {
+                    json!({
+                        "recipient": d.recipient,
+                        "provider": d.recipient_provider.map(|p| p.as_str()),
+                        "state": d.state.as_str(),
+                        "pushed_at": d.pushed_at,
+                        "acked_at": d.acked_at,
+                        "muted": d.recipient_muted,
+                    })
+                })
+                .collect();
+            json!({
+                "item": view.item,
+                "deliveries": deliveries,
+            })
+        })
+        .collect();
+    let reply = json!({
+        "room": caller.room,
+        "session": caller.origin.session,
+        "items": encoded,
+    });
+    Ok(reply.to_string())
+}
+
+pub(crate) fn ack(
+    keep: &std::path::Path,
+    store: &BridgeStore,
+    caller: &BoundCaller,
+    p: BridgeAckParams,
+) -> Result<String, rmcp::ErrorData> {
+    if p.ids.is_empty() {
+        return Err(rmcp::ErrorData::invalid_params(
+            "ids must contain at least one item id",
+            None,
+        ));
+    }
+    let now = store::now_secs();
+    let acked = store
+        .ack(&caller.origin.session, &p.ids, now)
+        .map_err(|e| rmcp::ErrorData::internal_error(store::safe_err(&e), None))?;
+    if !store
+        .has_pending_addressed(&caller.origin.session, now)
+        .unwrap_or(true)
+    {
+        store::clear_addressed_signal(keep, &caller.origin.session);
+    }
+    Ok(json!({ "acked": acked }).to_string())
+}
+
+pub(crate) fn redact_cli_output(text: String) -> String {
+    super::redact_out(text)
 }
 
 #[cfg(test)]

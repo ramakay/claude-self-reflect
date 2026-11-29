@@ -39,6 +39,8 @@ pub enum BridgeCmd {
     Worker(super::builder::Commands),
     #[command(flatten)]
     Runs(super::run_cli::Commands),
+    #[command(flatten)]
+    Messages(super::message_cli::Commands),
     /// Inspect the effective bridge configuration.
     Config {
         #[command(subcommand)]
@@ -126,6 +128,7 @@ pub fn run(args: &BridgeArgs) -> Result<()> {
         } => super::recipe::run(&keep, name, tip.as_deref(), label.as_deref(), *dry_run),
         BridgeCmd::Worker(cmd) => super::builder::run(&keep, cmd),
         BridgeCmd::Runs(cmd) => super::run_cli::run(&keep, cmd),
+        BridgeCmd::Messages(cmd) => super::message_cli::run(&keep, cmd),
         BridgeCmd::Config {
             command: ConfigCmd::Check { repo },
         } => {
@@ -194,6 +197,11 @@ fn run_status(keep: &std::path::Path, cwd: Option<&std::path::Path>, as_json: bo
     } else {
         (0, 0, 0, 0, 0)
     };
+    let db_bytes = match std::fs::metadata(&db_path) {
+        Ok(metadata) => metadata.len(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
+        Err(error) => return Err(error.into()),
+    };
 
     if as_json {
         let out = json!({
@@ -208,6 +216,7 @@ fn run_status(keep: &std::path::Path, cwd: Option<&std::path::Path>, as_json: bo
             "items": items,
             "pending": pending,
             "stop_blocks": stop_blocks,
+            "db_bytes": db_bytes,
         });
         println!("{}", serde_json::to_string_pretty(&out)?);
     } else {
@@ -232,6 +241,7 @@ fn run_status(keep: &std::path::Path, cwd: Option<&std::path::Path>, as_json: bo
         println!(
             "  store: {sessions} active session(s), {items} item(s), {pending} pending, {stop_blocks} stop block(s)"
         );
+        println!("  bridge.db: {db_bytes} bytes");
     }
     Ok(())
 }

@@ -141,12 +141,13 @@ impl<'a> Room<'a> {
                     .as_str()
                     .filter(|_| self.has_peer)
                 {
-                    sanitized(self.store.record_turn_reply(
+                    sanitized(self.store.record_turn_reply_at(
                         self.room,
                         self.origin,
                         turn,
                         reply,
                         at,
+                        self.now,
                     ))?
                     .unwrap_or_default()
                 } else {
@@ -164,12 +165,13 @@ impl<'a> Room<'a> {
                 match item["type"].as_str() {
                     Some("AgentMessage") if self.has_peer && item["phase"] != "commentary" => {
                         if let Some(reply) = extract_message_text(&item["content"]) {
-                            let created = sanitized(self.store.record_turn_reply(
+                            let created = sanitized(self.store.record_turn_reply_at(
                                 self.room,
                                 self.origin,
                                 turn,
                                 &reply,
                                 at,
+                                self.now,
                             ))?
                             .unwrap_or_default();
                             return Ok(usize::from(created));
@@ -226,8 +228,11 @@ impl<'a> Room<'a> {
                     observed_at: at,
                     ttl_secs: None,
                 };
-                if sanitized(self.store.publish_in_turn(req, Some(self.keep), turn))?
-                    .is_some_and(|outcome| outcome.created)
+                if sanitized(
+                    self.store
+                        .publish_at(req, Some(self.keep), Some(turn), self.now),
+                )?
+                .is_some_and(|outcome| outcome.created)
                 {
                     published += 1;
                 }

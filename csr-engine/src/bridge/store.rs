@@ -22,9 +22,7 @@ use super::item::{
 };
 use super::sanitize::{sanitize_body, sanitize_data, sanitize_summary};
 use super::scope;
-use super::{
-    DEFAULT_TTL_SECS, MAX_CHAIN_LEN, MAX_TOTAL_BODY_BYTES, PULL_PAGE_BYTES, PUSH_MAX_ITEMS, SCHEMA,
-};
+use super::{MAX_CHAIN_LEN, PULL_PAGE_BYTES, PUSH_MAX_ITEMS, PUSH_WINDOW_SECS, SCHEMA};
 use crate::companion::{private, wake};
 
 /// Default database file name inside `<keep>`.
@@ -336,6 +334,7 @@ CREATE TABLE IF NOT EXISTS bridge_sessions (
 );
 
 CREATE TABLE IF NOT EXISTS bridge_session_models (session TEXT PRIMARY KEY, model TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS bridge_maintenance (name TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS bridge_items (
     seq INTEGER PRIMARY KEY AUTOINCREMENT,
     id TEXT NOT NULL UNIQUE,
@@ -405,8 +404,11 @@ CREATE TABLE IF NOT EXISTS bridge_turn_guards (
 CREATE INDEX IF NOT EXISTS idx_bridge_sessions_room ON bridge_sessions(room);
 CREATE INDEX IF NOT EXISTS idx_bridge_sessions_pid ON bridge_sessions(agent_pid);
 CREATE INDEX IF NOT EXISTS idx_bridge_items_room_seq ON bridge_items(room, seq DESC);
+CREATE INDEX IF NOT EXISTS idx_bridge_items_room_time ON bridge_items(room, observed_at);
+CREATE INDEX IF NOT EXISTS idx_bridge_items_parent ON bridge_items(room, caused_by);
 CREATE INDEX IF NOT EXISTS idx_bridge_items_expires ON bridge_items(expires_at);
 CREATE INDEX IF NOT EXISTS idx_bridge_inbox_recipient_state ON bridge_inbox(recipient, state);
+CREATE INDEX IF NOT EXISTS idx_bridge_inbox_item ON bridge_inbox(item_id);
 CREATE INDEX IF NOT EXISTS idx_bridge_subscriptions_source ON bridge_subscriptions(source_session);
 "#;
 
@@ -468,6 +470,7 @@ impl BridgeStore {
                 [],
             );
         }
+        retention::migrate(&mut conn)?;
         tighten_db_files(path);
         Ok(Self {
             path: path.to_path_buf(),
@@ -689,7 +692,18 @@ impl BridgeStore {
         req: PublishRequest,
         keep_for_wake: Option<&Path>,
     ) -> Result<PublishOutcome> {
-        self.publish_with_turn(req, keep_for_wake, None, false)
+        let now = req.observed_at;
+        self.publish_with_turn(req, keep_for_wake, None, false, now)
+    }
+
+    pub(super) fn publish_at(
+        &self,
+        req: PublishRequest,
+        keep_for_wake: Option<&Path>,
+        turn_key: Option<&str>,
+        now: f64,
+    ) -> Result<PublishOutcome> {
+        self.publish_with_turn(req, keep_for_wake, turn_key, false, now)
     }
 
     pub fn publish_in_turn(
@@ -698,7 +712,8 @@ impl BridgeStore {
         keep_for_wake: Option<&Path>,
         turn_key: &str,
     ) -> Result<PublishOutcome> {
-        self.publish_with_turn(req, keep_for_wake, Some(turn_key), false)
+        let now = req.observed_at;
+        self.publish_at(req, keep_for_wake, Some(turn_key), now)
     }
 
     fn publish_with_turn(
@@ -707,6 +722,7 @@ impl BridgeStore {
         keep_for_wake: Option<&Path>,
         turn_key: Option<&str>,
         peer_reply: bool,
+        now: f64,
     ) -> Result<PublishOutcome> {
         if !peer_reply && req.kind == ItemKind::Turn && req.data["channel"] == "peer_reply" {
             bail!("peer replies must use the hook-observed reply channel");
@@ -723,8 +739,7 @@ impl BridgeStore {
             None => None,
         };
 
-        let ttl = req.ttl_secs.unwrap_or(DEFAULT_TTL_SECS).max(1.0);
-        let expires_at = req.observed_at + ttl;
+        let expires_at = retention::expires_at(req.kind, req.observed_at, req.ttl_secs)?;
         let id = item_id(&req.room, &req.origin.session, req.kind, &req.event_key);
 
         let (outcome, wake_sids, addressed_sids, reaped) = self.with_conn(|conn| {
@@ -794,17 +809,21 @@ impl BridgeStore {
 
             // Reap dead PID-bound sessions in this room before fan-out so exited
             // peers get left_at set, their stale inbox rows cleared, and 0 new rows.
-            let reaped = reap_dead_sessions_tx(&tx, Some(&item.room), req.observed_at)?;
+            let reaped = reap_dead_sessions_tx(&tx, Some(&item.room), now)?;
 
             // Fan out inbox rows atomically to enrolled, active, unmuted peers in the same room.
             // For stream-only kinds (`turn`), if no active subscriber exists, write ZERO rows
             // (no bridge_items row, no bridge_bodies row, no wake).
-            let recipients = if peer_reply {
-                select_peer_recipients(&tx, &item, req.observed_at)?
+            let fresh = item.observed_at > now - PUSH_WINDOW_SECS
+                && item.expires_at.is_none_or(|at| at > now);
+            let recipients = if !fresh {
+                Vec::new()
+            } else if peer_reply {
+                select_peer_recipients(&tx, &item, now)?
             } else {
-                select_fanout_recipients(&tx, &item, req.observed_at)?
+                select_fanout_recipients(&tx, &item, now)?
             };
-            if item.kind.is_stream_only() && recipients.is_empty() {
+            if item.kind.is_stream_only() && recipients.is_empty() && (fresh || !peer_reply) {
                 tx.commit()?;
                 return Ok((
                     PublishOutcome {
@@ -819,33 +838,7 @@ impl BridgeStore {
                 ));
             }
 
-            let data_json = serde_json::to_string(&item.data)?;
-            let chain_json = serde_json::to_string(&item.chain)?;
-            tx.execute(
-                "INSERT INTO bridge_items (
-                    id, room, origin_session, origin_provider, kind, summary, data,
-                    to_session, trust, chain, caused_by, body_kind, body_bytes,
-                    observed_at, expires_at, origin_worktree
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
-                params![
-                    item.id,
-                    item.room,
-                    item.origin.session,
-                    item.origin.provider.as_str(),
-                    item.kind.as_str(),
-                    item.summary,
-                    data_json,
-                    item.to,
-                    item.trust.as_str(),
-                    chain_json,
-                    item.caused_by,
-                    item.body.as_ref().map(|b| b.kind.as_str()),
-                    item.body.as_ref().map(|b| b.bytes as i64),
-                    item.observed_at,
-                    item.expires_at,
-                    item.origin.worktree,
-                ],
-            )?;
+            retention::insert_item(&tx, &item)?;
             item.seq = tx.last_insert_rowid();
             super::runs::record(&tx, &mut item, &recipients)?;
             turns::link_item(&tx, &item, turn_key, peer_reply)?;
@@ -866,7 +859,6 @@ impl BridgeStore {
                 )?;
             }
 
-            prune_tx(&tx, req.observed_at)?;
             tx.commit()?;
 
             let addressed_sids = if item.to.is_some() && !item.kind.is_stream_only() {
@@ -947,10 +939,11 @@ impl BridgeStore {
                    AND b.state = 'pending'
                    AND i.room = ?2
                    AND i.expires_at > ?3
+                   AND i.observed_at > ?4
                  ORDER BY i.seq ASC",
             )?;
             let candidates = stmt
-                .query_map(params![recipient, sess.room, now], row_to_item)?
+                .query_map(params![recipient, sess.room, now, now - PUSH_WINDOW_SECS], row_to_item)?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             let candidates = delivery::filter_live_context_state(conn, candidates, now)?;
 
@@ -1014,7 +1007,26 @@ impl BridgeStore {
         limit: usize,
         now: f64,
     ) -> Result<Vec<ItemView>> {
-        let limit = limit.clamp(1, 50);
+        self.pull_filtered(
+            recipient,
+            room,
+            &PullOptions {
+                since_seq,
+                kinds,
+                limit,
+                ..Default::default()
+            },
+            now,
+        )
+    }
+
+    pub(crate) fn pull_filtered(
+        &self,
+        recipient: &str,
+        room: &str,
+        options: &PullOptions<'_>,
+        now: f64,
+    ) -> Result<Vec<ItemView>> {
         self.with_conn(|conn| {
             let Some(sess) = conn
                 .query_row(
@@ -1034,10 +1046,22 @@ impl BridgeStore {
                 return Ok(Vec::new());
             }
 
-            let since = since_seq.unwrap_or(0);
+            let since = options.since.unwrap_or_else(|| {
+                if options.opens_history() { f64::NEG_INFINITY } else { now - PUSH_WINDOW_SECS }
+            });
             let all = {
                 let mut stmt = conn.prepare(
-                    "SELECT seq, id, room, origin_session, origin_provider, kind,
+                    "WITH RECURSIVE thread_items(id) AS (
+                         SELECT ?7 WHERE ?7 IS NOT NULL
+                         UNION
+                         SELECT id FROM bridge_items WHERE room = ?1 AND json_extract(data, '$.thread') = ?7
+                           AND (to_session IS NULL OR to_session = ?4 OR origin_session = ?4)
+                         UNION
+                         SELECT i.id FROM bridge_items i JOIN thread_items t ON i.caused_by = t.id
+                         WHERE i.room = ?1
+                           AND (i.to_session IS NULL OR i.to_session = ?4 OR i.origin_session = ?4)
+                     )
+                     SELECT seq, id, room, origin_session, origin_provider, kind,
                             summary, data, to_session, trust, chain, caused_by,
                             body_kind, body_bytes, observed_at, expires_at,
                             COALESCE(NULLIF(origin_worktree, ''), (SELECT s.worktree FROM bridge_sessions s WHERE s.session = bridge_items.origin_session), '')
@@ -1046,10 +1070,13 @@ impl BridgeStore {
                        AND seq > ?2
                        AND expires_at > ?3
                        AND (to_session IS NULL OR to_session = ?4 OR origin_session = ?4)
+                       AND observed_at >= ?5 AND observed_at < ?6
+                       AND (?7 IS NULL OR id IN (SELECT id FROM thread_items))
                      ORDER BY seq ASC",
                 )?;
                 let rows = stmt
-                    .query_map(params![room, since, now, recipient], row_to_item)?
+                    .query_map(params![room, options.since_seq.unwrap_or(0), now, recipient,
+                        since, options.before.unwrap_or(f64::INFINITY), options.thread], row_to_item)?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
                 rows
             };
@@ -1075,20 +1102,25 @@ impl BridgeStore {
                 .filter(|item| {
                     if item.kind.is_stream_only() && !item.is_peer_reply() {
                         let explicit_self = item.origin.session == recipient
-                            && kinds.is_some_and(|ks| ks.contains(&item.kind));
+                            && options.kinds.is_some_and(|ks| ks.contains(&item.kind));
                         return explicit_self
                             || subscribed_turn_sources.contains(&item.origin.session);
                     }
                     true
                 })
-                .filter(|item| kinds.map(|ks| ks.contains(&item.kind)).unwrap_or(true))
+                .filter(|item| options.kinds.is_none_or(|ks| ks.contains(&item.kind)))
                 .filter(|item| {
                     // Never return items echoed back through our own chain, except
                     // explicit replies addressed directly to `recipient`.
                     item.origin.session == recipient || !is_chain_echo_for(item, recipient)
                 })
-                .take(limit)
                 .collect();
+            // The live feed and cursor reads keep their existing sequence
+            // order. A history query without a cursor uses decay ranking.
+            if options.opens_history() && options.since_seq.is_none() {
+                history::rank(conn, room, Some(recipient), &mut filtered, now)?;
+            }
+            filtered.truncate(options.limit.clamp(1, 50));
 
             if !filtered.is_empty() {
                 let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -1152,7 +1184,7 @@ impl BridgeStore {
             let Some(item) = load_item_by_id(conn, item_id)? else {
                 return Ok(None);
             };
-            if item.room != room || item.expires_at <= now {
+            if item.room != room || item.expires_at.is_some_and(|at| at <= now) {
                 return Ok(None);
             }
             if item.kind.is_stream_only() && !item.is_peer_reply() && item.origin.session != recipient {
@@ -1220,7 +1252,7 @@ impl BridgeStore {
                 return Ok(None);
             };
             if item.room != room
-                || item.expires_at <= now
+                || item.expires_at.is_some_and(|at| at <= now)
                 || (item.kind.is_stream_only() && !item.is_peer_reply())
             {
                 return Ok(None);
@@ -1276,9 +1308,9 @@ impl BridgeStore {
                 "SELECT COUNT(*), SUM(CASE WHEN state='acked' THEN 1 ELSE 0 END)
                  FROM bridge_inbox b
                  JOIN bridge_items i ON i.id = b.item_id
-                 WHERE i.room = ?1
+                 WHERE i.room = ?1 AND i.expires_at > ?2 AND i.observed_at > ?3
                    AND (i.kind != 'turn' OR json_extract(i.data, '$.channel') = 'peer_reply')",
-                params![room],
+                params![room, now, now - PUSH_WINDOW_SECS],
                 |r| Ok((r.get(0)?, r.get::<_, Option<i64>>(1)?.unwrap_or(0))),
             )?;
             let pidless_cutoff = now - PIDLESS_IDLE_SECS;
@@ -1401,8 +1433,8 @@ impl BridgeStore {
             let pending: i64 = conn.query_row(
                 "SELECT COUNT(*) FROM bridge_inbox b
                  JOIN bridge_items i ON i.id = b.item_id
-                 WHERE i.expires_at > ?1 AND b.state IN ('pending', 'pushed')",
-                params![now],
+                 WHERE i.expires_at > ?1 AND i.observed_at > ?2 AND b.state IN ('pending', 'pushed')",
+                params![now, now - PUSH_WINDOW_SECS],
                 |r| r.get(0),
             )?;
             Ok((
@@ -1654,60 +1686,13 @@ fn has_pending_addressed_conn(conn: &Connection, recipient: &str, now: f64) -> R
                AND i.to_session = ?1
                AND i.kind != 'turn'
                AND i.expires_at > ?2
+               AND i.observed_at > ?3
              LIMIT 1",
-            params![recipient, now],
+            params![recipient, now, now - PUSH_WINDOW_SECS],
             |r| r.get(0),
         )
         .optional()?;
     Ok(exists.is_some())
-}
-
-fn prune_tx(tx: &Connection, now: f64) -> Result<()> {
-    turns::prune(tx, now)?;
-    tx.execute(
-        "DELETE FROM bridge_turn_guards WHERE updated_at <= ?1",
-        params![now - DEFAULT_TTL_SECS],
-    )?;
-    tx.execute(
-        "DELETE FROM bridge_inbox WHERE item_id IN (SELECT id FROM bridge_items WHERE expires_at <= ?1)",
-        params![now],
-    )?;
-    tx.execute(
-        "DELETE FROM bridge_bodies WHERE item_id IN (SELECT id FROM bridge_items WHERE expires_at <= ?1)",
-        params![now],
-    )?;
-    tx.execute(
-        "DELETE FROM bridge_items WHERE expires_at <= ?1",
-        params![now],
-    )?;
-
-    let total_bytes: i64 = tx.query_row(
-        "SELECT COALESCE(SUM(bytes), 0) FROM bridge_bodies",
-        [],
-        |r| r.get(0),
-    )?;
-    if total_bytes as usize > MAX_TOTAL_BODY_BYTES {
-        let mut over = (total_bytes as usize) - MAX_TOTAL_BODY_BYTES;
-        let mut stmt =
-            tx.prepare("SELECT item_id, bytes FROM bridge_bodies ORDER BY created_at ASC")?;
-        let rows = stmt
-            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        drop(stmt);
-        for (id, bytes) in rows {
-            tx.execute("DELETE FROM bridge_bodies WHERE item_id = ?1", params![id])?;
-            tx.execute(
-                "UPDATE bridge_items SET body_kind = NULL, body_bytes = NULL WHERE id = ?1",
-                params![id],
-            )?;
-            let b = usize::try_from(bytes).unwrap_or(0);
-            if b >= over {
-                break;
-            }
-            over -= b;
-        }
-    }
-    Ok(())
 }
 
 fn load_item_by_id(conn: &Connection, id: &str) -> Result<Option<BridgeItem>> {
@@ -1882,7 +1867,7 @@ fn row_to_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<BridgeItem> {
         chain,
         caused_by: row.get(11)?,
         observed_at: row.get(14)?,
-        expires_at: row.get(15)?,
+        expires_at: Some(row.get::<_, f64>(15)?).filter(|at| *at != f64::INFINITY),
     })
 }
 
@@ -1947,7 +1932,12 @@ pub fn explicit_join(
 
 #[path = "store_delivery.rs"]
 mod delivery;
+#[path = "store_history.rs"]
+mod history;
+pub(crate) use history::PullOptions;
 
+#[path = "store_retention.rs"]
+pub(super) mod retention;
 #[path = "store_room.rs"]
 mod room;
 pub(crate) use room::{read_room_peers, PaneAttention, PaneRoomItems};

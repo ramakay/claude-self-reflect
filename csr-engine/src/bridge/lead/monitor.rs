@@ -33,6 +33,7 @@ fn poll(keep: &Path, projects: &Path, now: f64) {
     if !scope::is_enabled(keep) {
         return;
     }
+    super::super::maintain_retention(keep, now);
     let Ok(entries) = fs::read_dir(keep.join("bridge-leads")) else {
         return;
     };

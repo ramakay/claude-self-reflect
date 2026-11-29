@@ -377,11 +377,11 @@ impl BridgeStore {
                    AND i.room = ?2
                    AND i.to_session = ?1
                    AND i.kind != 'turn'
-                   AND i.expires_at > ?3
+                   AND i.expires_at > ?3 AND i.observed_at > ?4
                  ORDER BY i.seq ASC",
             )?;
             let candidates = stmt
-                .query_map(params![recipient, sess.room, now], row_to_item)?
+                .query_map(params![recipient, sess.room, now, now - super::PUSH_WINDOW_SECS], row_to_item)?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             Ok(candidates
                 .into_iter()
@@ -488,11 +488,11 @@ impl BridgeStore {
                    AND i.room = ?2
                    AND i.to_session = ?1
                    AND i.kind != 'turn'
-                   AND i.expires_at > ?3
+                   AND i.expires_at > ?3 AND i.observed_at > ?4
                  ORDER BY i.seq ASC",
             )?;
             let candidates = stmt
-                .query_map(params![recipient, sess.room, now], row_to_item)?
+                .query_map(params![recipient, sess.room, now, now - super::PUSH_WINDOW_SECS], row_to_item)?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             Ok(candidates.into_iter().find(|item| {
                 !is_chain_echo_for(item, recipient)

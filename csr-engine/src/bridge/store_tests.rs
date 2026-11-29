@@ -20,6 +20,9 @@ fn enroll(store: &BridgeStore, provider: Provider, session: &str, room: &str, no
     explicit_join(store, room, &origin, None, now).unwrap();
 }
 
+#[path = "store_retention_tests.rs"]
+mod retention_tests;
+
 #[test]
 fn pane_context_updates_never_count_as_unread_or_hide_older_tasks() {
     use crate::bridge::store::read_room_peers;

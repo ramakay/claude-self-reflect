@@ -1,7 +1,7 @@
 use super::{
-    load_deliveries, load_item_by_id, reap_dead_sessions_conn, row_to_item, row_to_session, scope,
-    BridgeStore, Connection, ItemView, OptionalExtension, PaneTurn, Result, RoomSnapshot,
-    SessionRecord, TurnActivity, HOOK_BUSY, PIDLESS_IDLE_SECS,
+    history, load_deliveries, load_item_by_id, reap_dead_sessions_conn, row_to_item,
+    row_to_session, scope, BridgeStore, Connection, ItemView, OptionalExtension, PaneTurn, Result,
+    RoomSnapshot, SessionRecord, TurnActivity, HOOK_BUSY, PIDLESS_IDLE_SECS, PUSH_WINDOW_SECS,
 };
 use anyhow::Context;
 use rusqlite::{params, OpenFlags};
@@ -113,17 +113,18 @@ impl BridgeStore {
                      WHERE b.recipient = ?1
                        AND i.room = ?2
                        AND i.expires_at > ?3
+                       AND i.observed_at > ?5
                        AND i.kind != 'context_state'
                        AND (i.kind != 'turn' OR (?4 != 0 AND json_extract(i.data, '$.channel') = 'peer_reply'))
                        AND b.state != 'acked'",
-                    params![viewer, room, now, for_pane],
+                    params![viewer, room, now, for_pane, now - PUSH_WINDOW_SECS],
                     |r| r.get(0),
                 )?;
                 usize::try_from(all).unwrap_or(0)
             } else {
                 0
             };
-            let mut items = room_items(&read, room, now, limit, for_pane)?;
+            let mut items = room_items(&read, room, viewer, now, limit, for_pane)?;
             let card = if for_pane {
                 let mut card = pane_items(&read, room, viewer, now, &peers, &mut items)?;
                 (card.turns, card.activity) = super::turns::room_turns(&read, room, viewer, &peers, now)?;
@@ -153,25 +154,39 @@ impl BridgeStore {
 fn room_items(
     conn: &Connection,
     room: &str,
+    viewer: Option<&str>,
     now: f64,
     limit: usize,
     for_pane: bool,
 ) -> Result<Vec<ItemView>> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
     let mut stmt = conn.prepare(
         "SELECT seq, id, room, origin_session, origin_provider, kind,
                 summary, data, to_session, trust, chain, caused_by,
                 body_kind, body_bytes, observed_at, expires_at,
                 COALESCE(NULLIF(origin_worktree, ''), (SELECT s.worktree FROM bridge_sessions s WHERE s.session = bridge_items.origin_session), '')
          FROM bridge_items
-         WHERE room = ?1 AND expires_at > ?2
+         WHERE room = ?1 AND expires_at > ?2 AND observed_at > ?5
            AND (?4 = 0 OR kind != 'context_state')
            AND (kind != 'turn' OR (?4 != 0 AND json_extract(data, '$.channel') = 'peer_reply'))
          ORDER BY seq DESC
          LIMIT ?3",
     )?;
+    let (sql_limit, cutoff) = if for_pane {
+        (-1, f64::NEG_INFINITY)
+    } else {
+        (limit as i64, now - PUSH_WINDOW_SECS)
+    };
+    let mut ranked = stmt
+        .query_map(params![room, now, sql_limit, for_pane, cutoff], row_to_item)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if for_pane {
+        history::rank(conn, room, viewer, &mut ranked, now)?;
+    }
     let mut items = Vec::new();
-    for item in stmt.query_map(params![room, now, limit as i64, for_pane], row_to_item)? {
-        let item = item?;
+    for item in ranked.into_iter().take(limit) {
         let deliveries = load_deliveries(conn, &item.id, now)?;
         items.push(ItemView { item, deliveries });
     }
@@ -192,13 +207,13 @@ fn pane_items(
     let mut requests = conn.prepare(
         "SELECT i.id, i.origin_session, i.observed_at, b.state != 'acked' FROM bridge_items i
          JOIN bridge_inbox b ON b.item_id = i.id AND b.recipient = i.to_session
-         WHERE i.room = ?1 AND i.expires_at > ?2 AND i.to_session = ?3
+         WHERE i.room = ?1 AND i.expires_at > ?2 AND i.to_session = ?3 AND i.observed_at > ?4
            AND i.origin_session != ?3 AND i.kind IN ('ask','task','decision','blocker')
            AND i.id NOT IN (SELECT caused_by FROM bridge_items
                WHERE room = ?1 AND origin_session = ?3 AND kind = 'answer' AND caused_by IS NOT NULL)
          ORDER BY i.seq DESC",
     )?;
-    for request in requests.query_map(params![room, now, viewer], |r| {
+    for request in requests.query_map(params![room, now, viewer, now - PUSH_WINDOW_SECS], |r| {
         Ok((
             r.get::<_, String>(0)?,
             r.get::<_, String>(1)?,
@@ -223,25 +238,26 @@ fn pane_items(
     let arrival: Option<String> = conn
         .query_row(
             "SELECT id FROM bridge_items
-         WHERE room = ?1 AND expires_at > ?2 AND to_session = ?3
+         WHERE room = ?1 AND expires_at > ?2 AND to_session = ?3 AND observed_at > ?4
            AND origin_session != ?3 AND kind NOT IN ('turn', 'context_state')
-         ORDER BY seq DESC LIMIT 1",
-            params![room, now, viewer],
+         ORDER BY observed_at DESC, seq DESC LIMIT 1",
+            params![room, now, viewer, now - PUSH_WINDOW_SECS],
             |r| r.get(0),
         )
         .optional()?;
     let mut recent_stmt = conn.prepare(
         "SELECT id FROM bridge_items
-         WHERE room = ?1 AND expires_at > ?2 AND kind != 'context_state'
+         WHERE room = ?1 AND expires_at > ?2 AND kind != 'context_state' AND observed_at > ?5
            AND (kind != 'turn' OR json_extract(data, '$.channel') = 'peer_reply')
            AND id IS NOT ?3 AND origin_session IS NOT ?4
            AND (to_session IS NULL OR to_session = ?4)
-         ORDER BY seq DESC",
+         ORDER BY observed_at DESC, seq DESC",
     )?;
     let recent: Vec<String> = recent_stmt
-        .query_map(params![room, now, waiting, viewer], |r| {
-            r.get::<_, String>(0)
-        })?
+        .query_map(
+            params![room, now, waiting, viewer, now - PUSH_WINDOW_SECS],
+            |r| r.get::<_, String>(0),
+        )?
         .filter(|id| !id.as_ref().is_ok_and(|id| attention.earlier.contains(id)))
         .take(2)
         .collect::<rusqlite::Result<_>>()?;
@@ -256,8 +272,6 @@ fn pane_items(
             }
         }
     }
-    items.sort_by_key(|v| std::cmp::Reverse(v.item.seq));
-
     let folded_updates: i64 = conn.query_row(
         "SELECT COUNT(*) FROM bridge_items
          WHERE room = ?1 AND expires_at > ?2 AND kind = 'context_state'",

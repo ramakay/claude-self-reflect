@@ -23,6 +23,7 @@ mod launch;
 pub(crate) mod lead;
 mod loop_guard;
 pub(crate) mod loop_watch;
+mod message_cli;
 pub mod offer;
 mod pane_start;
 mod read_watch;
@@ -37,20 +38,36 @@ pub mod setup_agy;
 pub mod store;
 mod verify;
 
+fn maintain_retention(keep: &std::path::Path, now: f64) {
+    let Some(data_dir) = keep.parent() else {
+        return;
+    };
+    let archive = data_dir.join("bridge-archive/archive.db");
+    let db = store::default_path(keep);
+    if db.exists() || archive.exists() {
+        match store::BridgeStore::open(&db)
+            .and_then(|store| store.maintain_retention(&archive, now))
+        {
+            Ok(0) => {}
+            Ok(imported) => tracing::info!(imported, "imported bridge archive"),
+            Err(error) => {
+                tracing::warn!(error = %store::safe_err(&error), "bridge retention maintenance failed")
+            }
+        }
+    }
+}
+
 /// Frozen schema version string for all live bridge items.
 pub const SCHEMA: &str = "csr.bridge.item.v1";
 
-/// Default expiry window for published items (24 hours).
-pub const DEFAULT_TTL_SECS: f64 = 86_400.0;
+/// Maximum age of a bridge hook delivery (24 hours).
+pub const PUSH_WINDOW_SECS: f64 = 86_400.0;
 
 /// Maximum UTF-8 byte length of a single-line item summary.
 pub const MAX_SUMMARY_BYTES: usize = 240;
 
 /// Maximum UTF-8 byte length of an optional item body (64 KiB).
 pub const MAX_BODY_BYTES: usize = 64 * 1024;
-
-/// Maximum total stored body bytes in `bridge.db` before oldest-first pruning (64 MiB).
-pub const MAX_TOTAL_BODY_BYTES: usize = 64 * 1024 * 1024;
 
 /// Maximum provenance hop chain length (anti-echo guard).
 pub const MAX_CHAIN_LEN: usize = 3;

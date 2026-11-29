@@ -213,6 +213,9 @@ struct Fixture {
     policy: String,
 }
 
+#[path = "support/bridge_cli_messages.rs"]
+mod messages;
+
 #[test]
 fn status_shows_the_owner_auto_handoff_setting() {
     let f = Fixture::new();

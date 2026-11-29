@@ -6,7 +6,7 @@ use serde_json::json;
 use super::{
     load_deliveries, load_item_by_id, sanitize_body, sanitize_summary, BridgeItem, BridgeStore,
     Connection, ItemKind, ItemView, OptionalExtension, Origin, Provider, PublishRequest, Result,
-    SessionRecord, Trust, DEFAULT_TTL_SECS,
+    SessionRecord, Trust, PUSH_WINDOW_SECS,
 };
 use crate::bridge::item::{turn_summary_from_prompt, BodyKind};
 
@@ -128,6 +128,18 @@ impl BridgeStore {
         reply: &str,
         now: f64,
     ) -> Result<bool> {
+        self.record_turn_reply_at(room, origin, key, reply, now, now)
+    }
+
+    pub(in crate::bridge) fn record_turn_reply_at(
+        &self,
+        room: &str,
+        origin: &Origin,
+        key: &str,
+        reply: &str,
+        observed_at: f64,
+        now: f64,
+    ) -> Result<bool> {
         let (body, _) = sanitize_body(reply, false)?;
         if body.trim().is_empty() {
             return Ok(false);
@@ -146,12 +158,13 @@ impl BridgeStore {
                 trust: Trust::Observed,
                 event_key: format!("peer-reply:{key}"),
                 caused_by: None,
-                observed_at: now,
+                observed_at,
                 ttl_secs: None,
             },
             self.path.parent(),
             Some(key),
             true,
+            now,
         )
         .map(|out| out.created)
     }
@@ -268,7 +281,7 @@ pub(super) fn link_item(
 pub(super) fn prune(conn: &Connection, now: f64) -> Result<()> {
     conn.execute(
         "DELETE FROM bridge_turns WHERE updated_at <= ?1",
-        params![now - DEFAULT_TTL_SECS],
+        params![now - PUSH_WINDOW_SECS],
     )?;
     Ok(())
 }
@@ -297,7 +310,7 @@ pub(super) fn room_turns(
              WHERE room = ?1 AND updated_at > ?2
              ORDER BY updated_at DESC, id DESC",
         )?;
-        for row in recent.query_map(params![room, now - DEFAULT_TTL_SECS], |r| {
+        for row in recent.query_map(params![room, now - PUSH_WINDOW_SECS], |r| {
             Ok((
                 r.get::<_, i64>(0)?,
                 r.get::<_, String>(1)?,
@@ -350,7 +363,7 @@ pub(super) fn room_turns(
          ) DESC, (t.ended_at IS NULL) DESC, t.updated_at DESC, t.id DESC
          LIMIT 50",
     )?;
-    let turns = stmt.query_map(params![room, now - DEFAULT_TTL_SECS, viewer, now], |row| {
+    let turns = stmt.query_map(params![room, now - PUSH_WINDOW_SECS, viewer, now], |row| {
         let provider: String = row.get(2)?;
         Ok(PaneTurn {
             id: row.get(0)?,
