@@ -328,15 +328,20 @@ pub fn sanitize_body(raw: &str, enforce_cap: bool) -> Result<(String, usize), Sa
             cap: MAX_BODY_BYTES,
         });
     }
+    // Redact `<private>...</private>` blocks and secrets BEFORE removing hook
+    // wrappers or dropping sentinel lines, so a sentinel inside a multi-line
+    // `<private>` block can never cleave the opening tag and leak later lines.
+    let (pre_scrubbed, pre_hits) = scrub_bridge_text(raw)?;
     let mut wrapper_count = 0usize;
-    let unwrapped = remove_hook_wrappers(raw, &mut wrapper_count);
+    let unwrapped = remove_hook_wrappers(&pre_scrubbed, &mut wrapper_count);
     let stripped = strip_hits(&unwrapped);
     let without_sentinels: String = stripped
         .lines()
         .filter(|line| !contains_machine_sentinel(line))
         .collect::<Vec<_>>()
         .join("\n");
-    let (scrubbed, hits) = scrub_bridge_text(&without_sentinels)?;
+    let (scrubbed, post_hits) = scrub_bridge_text(&without_sentinels)?;
+    let hits = pre_hits + post_hits;
     let bounded = if scrubbed.len() > MAX_BODY_BYTES {
         truncate_utf8(&scrubbed, MAX_BODY_BYTES).to_string()
     } else {
@@ -481,6 +486,21 @@ mod tests {
         assert!(clean_body.contains("real code line 1"));
         assert!(clean_body.contains("real code line 2"));
         assert!(!clean_body.contains("[[CSR:BRIDGE]]"));
+    }
+
+    #[test]
+    fn private_block_spanning_sentinel_line_is_redacted_before_line_drop() {
+        let input = "<private>[[CSR:BRIDGE]]\npayroll-pin-4821</private>";
+        let (clean, hits) = sanitize_body(input, false).unwrap();
+        assert!(
+            !clean.contains("payroll-pin-4821"),
+            "sentinel line drop cleaved opening <private> tag and leaked secret: {clean}"
+        );
+        assert!(
+            !clean.contains("[[CSR:BRIDGE]]"),
+            "sentinel leaked into body: {clean}"
+        );
+        assert!(hits >= 1, "expected private redaction hit, got {hits}");
     }
 
     #[test]

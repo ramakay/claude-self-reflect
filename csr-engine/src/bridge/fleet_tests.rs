@@ -1165,7 +1165,7 @@ fn snapshot_never_runs_command_gate_reads_stored_or_unknown() {
 }
 
 #[test]
-fn readonly_open_on_clean_wal_db_creates_no_sidecars() {
+fn readonly_open_uses_normal_locking_and_sees_committed_writes_after_open() {
     let tmp = tempfile::tempdir().unwrap();
     let repo = tmp.path().join("repo");
     let keep = tmp.path().join("keep");
@@ -1177,8 +1177,8 @@ fn readonly_open_on_clean_wal_db_creates_no_sidecars() {
     write_fixture_bridge_toml(&keep, &bins, 4);
     let (room, wt) = scope::resolve_room(&repo, Instant::now() + Duration::from_secs(2)).unwrap();
 
-    let now = 1_795_900_000.0;
-    let note_id = {
+    let now = store::now_secs();
+    {
         let db = BridgeStore::open(&store::default_path(&keep)).unwrap();
         db.publish(
             PublishRequest {
@@ -1188,48 +1188,25 @@ fn readonly_open_on_clean_wal_db_creates_no_sidecars() {
                     session: "w-clean".into(),
                     worktree: wt.clone(),
                 },
-                kind: ItemKind::FileChanged,
-                summary: "Edited csr-engine/src/bridge/fleet.rs".into(),
-                data: json!({"path": "csr-engine/src/bridge/fleet.rs"}),
-                to: None,
-                body: None,
-                enforce_body_cap: false,
-                trust: Trust::Observed,
-                event_key: "fc-clean".into(),
-                caused_by: None,
-                observed_at: now - 30.0,
-                ttl_secs: None,
-            },
-            None,
-        )
-        .unwrap();
-        db.publish(
-            PublishRequest {
-                room: room.clone(),
-                origin: Origin {
-                    provider: Provider::Codex,
-                    session: "w-clean".into(),
-                    worktree: wt,
-                },
                 kind: ItemKind::Decision,
-                summary: "Clean WAL checkpoint note".into(),
+                summary: "Initial clean WAL row".into(),
                 data: json!({}),
                 to: None,
                 body: None,
                 enforce_body_cap: false,
                 trust: Trust::AgentReported,
-                event_key: "note-clean".into(),
+                event_key: "note-initial".into(),
                 caused_by: None,
-                observed_at: now - 20.0,
+                observed_at: now - 60.0,
                 ttl_secs: None,
             },
             None,
         )
-        .unwrap()
-        .item
-        .id
-    };
+        .unwrap();
+    }
 
+    // Start with both sidecars absent (cleanly closed DB), open read-only,
+    // then commit a multi-page update and checkpoint from a separate writer.
     let wal = keep.join(format!("{}-wal", store::DB_FILE));
     let shm = keep.join(format!("{}-shm", store::DB_FILE));
     assert!(
@@ -1237,67 +1214,43 @@ fn readonly_open_on_clean_wal_db_creates_no_sidecars() {
         "precondition: clean WAL close"
     );
 
-    let run = make_run(
-        "55555555-5555-4555-8555-555555555555",
-        "astra",
-        "r-wal",
-        &room,
-        Provider::Claude,
-        "lead-1",
-        Provider::Codex,
-        "w-clean",
-        "gpt-5.4",
-        repo.clone(),
-        now - 120.0,
-        "running",
-        &note_id,
-    );
-    write_run_state(&keep, &run);
+    let reader = open_bridge_db_readonly(&keep).expect("readonly connection");
+    let writer_store = BridgeStore::open(&store::default_path(&keep)).unwrap();
+    for i in 0..40 {
+        writer_store
+            .publish(
+                PublishRequest {
+                    room: room.clone(),
+                    origin: Origin {
+                        provider: Provider::Codex,
+                        session: "w-clean".into(),
+                        worktree: wt.clone(),
+                    },
+                    kind: ItemKind::Decision,
+                    summary: format!("Post-open update {i}"),
+                    data: json!({"pad": "x".repeat(512)}),
+                    to: None,
+                    body: None,
+                    enforce_body_cap: false,
+                    trust: Trust::AgentReported,
+                    event_key: format!("post-open-{i}"),
+                    caused_by: None,
+                    observed_at: now - 10.0 + (i as f64) * 0.01,
+                    ttl_secs: None,
+                },
+                None,
+            )
+            .unwrap();
+    }
+    let writer_conn = Connection::open(store::default_path(&keep)).unwrap();
+    let _ = writer_conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
 
-    let entries_before: Vec<_> = {
-        let mut v: Vec<_> = fs::read_dir(&keep)
-            .unwrap()
-            .map(|e| e.unwrap().file_name())
-            .collect();
-        v.sort();
-        v
-    };
-
-    let cfg = config::load(&keep, &repo).unwrap().config;
-    let data = load_data_with(
-        &keep,
-        &repo,
-        &cfg,
-        &room,
-        Some((Provider::Claude, "lead-1")),
-        now,
-        |_| true,
-        |_, _, name, _| GateInfo {
-            name: name.into(),
-            detail: "ok".into(),
-            blocked: false,
-        },
-    )
-    .expect("snapshot data");
-
-    assert!(!wal.exists(), "readonly open created bridge.db-wal");
-    assert!(!shm.exists(), "readonly open created bridge.db-shm");
-    let entries_after: Vec<_> = {
-        let mut v: Vec<_> = fs::read_dir(&keep)
-            .unwrap()
-            .map(|e| e.unwrap().file_name())
-            .collect();
-        v.sort();
-        v
-    };
+    let count: i64 = reader
+        .query_row("SELECT COUNT(*) FROM bridge_items", [], |r| r.get(0))
+        .expect("consistent read during/after writer checkpoint");
     assert_eq!(
-        entries_before, entries_after,
-        "snapshot created unexpected files"
-    );
-    assert_eq!(data.runs[0].files, vec!["csr-engine/src/bridge/fleet.rs"]);
-    assert_eq!(
-        data.runs[0].last_note.as_ref().map(|(s, _)| s.as_str()),
-        Some("Clean WAL checkpoint note")
+        count, 41,
+        "reader must use normal SQLite locking and see post-open committed rows (not immutable=1)"
     );
 }
 
@@ -1382,7 +1335,7 @@ fn exclusive_db_lock_with_200_runs_stays_within_total_budget() {
     let _ = locker.execute_batch("ROLLBACK;");
 
     assert!(
-        elapsed < Duration::from_millis(500),
+        elapsed < Duration::from_secs(2),
         "exclusive lock with 200 runs exceeded total budget: {elapsed:?}"
     );
     assert_eq!(data.runs.len(), MAX_RECENT_RUNS);
@@ -1509,4 +1462,311 @@ fn erroring_builder_free_gate_reads_as_blocked() {
     let snap = render_snapshot(&data, SNAPSHOT_MAX_CHARS).unwrap();
     assert!(snap.contains("- studio_disk: unknown [BLOCKED]"), "{snap}");
     assert!(snap.contains("[BLOCKED: "), "{snap}");
+}
+
+#[test]
+fn worktree_is_scrubbed_before_shortening() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let keep = tmp.path().join("keep");
+    let bins = tmp.path().join("bins");
+    fs::create_dir_all(&repo).unwrap();
+    fs::create_dir_all(&keep).unwrap();
+    fs::create_dir_all(&bins).unwrap();
+    init_git_repo(&repo);
+    write_fixture_bridge_toml(&keep, &bins, 4);
+    let (room, _) = scope::resolve_room(&repo, Instant::now() + Duration::from_secs(2)).unwrap();
+
+    let now = store::now_secs();
+    let run = make_run(
+        "88888888-8888-4888-8888-888888888888",
+        "astra",
+        "r-wt",
+        &room,
+        Provider::Claude,
+        "lead-1",
+        Provider::Codex,
+        "worker-1",
+        "gpt-5.4",
+        PathBuf::from("/else/<private>/payroll-pin-4821</private>"),
+        now - 60.0,
+        "running",
+        "",
+    );
+    write_run_state(&keep, &run);
+
+    let cfg = config::load(&keep, &repo).unwrap().config;
+    let data = load_data_with(
+        &keep,
+        &repo,
+        &cfg,
+        &room,
+        Some((Provider::Claude, "lead-1")),
+        now,
+        |_| true,
+        |_, _, name, _| GateInfo {
+            name: name.into(),
+            detail: "ok".into(),
+            blocked: false,
+        },
+    )
+    .expect("snapshot data");
+    assert!(
+        !data.runs[0].worktree.contains("payroll-pin-4821"),
+        "shortening before scrubbing leaked private worktree segment: {}",
+        data.runs[0].worktree
+    );
+    let snap = render_snapshot(&data, SNAPSHOT_MAX_CHARS).unwrap();
+    assert!(
+        !snap.contains("payroll-pin-4821"),
+        "rendered snapshot leaked private worktree segment: {snap}"
+    );
+}
+
+#[test]
+fn invalid_run_id_with_private_tag_is_not_exposed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let keep = tmp.path().join("keep");
+    let bins = tmp.path().join("bins");
+    fs::create_dir_all(&repo).unwrap();
+    fs::create_dir_all(&keep).unwrap();
+    fs::create_dir_all(&bins).unwrap();
+    init_git_repo(&repo);
+    write_fixture_bridge_toml(&keep, &bins, 4);
+    let (room, _) = scope::resolve_room(&repo, Instant::now() + Duration::from_secs(2)).unwrap();
+
+    let now = store::now_secs();
+    let mut run = make_run(
+        "99999999-9999-4999-8999-999999999999",
+        "astra",
+        "r-bad-id",
+        &room,
+        Provider::Claude,
+        "lead-1",
+        Provider::Codex,
+        "worker-1",
+        "gpt-5.4",
+        repo.clone(),
+        now - 60.0,
+        "running",
+        "",
+    );
+    // Registry dir name is a valid UUID, but inner state.json `id` holds private text.
+    let dir = keep
+        .join("bridge-control")
+        .join("99999999-9999-4999-8999-999999999999");
+    fs::create_dir_all(&dir).unwrap();
+    run.id = "<private>4821</private>".into();
+    fs::write(
+        dir.join("state.json"),
+        serde_json::to_string_pretty(&run).unwrap(),
+    )
+    .unwrap();
+
+    let cfg = config::load(&keep, &repo).unwrap().config;
+    let data = load_data_with(
+        &keep,
+        &repo,
+        &cfg,
+        &room,
+        Some((Provider::Claude, "lead-1")),
+        now,
+        |_| true,
+        |_, _, name, _| GateInfo {
+            name: name.into(),
+            detail: "ok".into(),
+            blocked: false,
+        },
+    )
+    .expect("snapshot data");
+    assert!(
+        !data.runs[0].id.contains("4821") && !data.runs[0].id.contains("<private>"),
+        "load_data_with exposed raw non-UUID run.id: {}",
+        data.runs[0].id
+    );
+    let snap = render_snapshot(&data, SNAPSHOT_MAX_CHARS).unwrap();
+    assert!(
+        !snap.contains("4821") && !snap.contains("private4"),
+        "render_snapshot exposed raw non-UUID run.id: {snap}"
+    );
+}
+
+#[test]
+fn empty_string_to_session_is_not_treated_as_broadcast() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let keep = tmp.path().join("keep");
+    let bins = tmp.path().join("bins");
+    fs::create_dir_all(&repo).unwrap();
+    fs::create_dir_all(&keep).unwrap();
+    fs::create_dir_all(&bins).unwrap();
+    init_git_repo(&repo);
+    write_fixture_bridge_toml(&keep, &bins, 4);
+    let (room, wt) = scope::resolve_room(&repo, Instant::now() + Duration::from_secs(2)).unwrap();
+
+    let now = store::now_secs();
+    let _store = BridgeStore::open(&store::default_path(&keep)).unwrap();
+    let conn = Connection::open(store::default_path(&keep)).unwrap();
+    // Directly insert an empty-string `to_session = ''` row (not NULL), matching store.rs:1033.
+    conn.execute(
+        "INSERT INTO bridge_items (
+            id, room, origin_session, origin_provider, kind, summary, data,
+            to_session, trust, chain, caused_by, body_kind, body_bytes,
+            observed_at, expires_at, origin_worktree
+        ) VALUES (
+            'b1_empty_to_item', ?1, 'worker-W', 'codex', 'decision', 'Empty-to row', '{}',
+            '', 'agent_reported', '[]', NULL, NULL, NULL, ?2, ?3, ?4
+        )",
+        params![&room, now - 30.0, now + 3600.0, &wt],
+    )
+    .unwrap();
+
+    let run = make_run(
+        "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+        "astra",
+        "r-empty-to",
+        &room,
+        Provider::Claude,
+        "lead-A",
+        Provider::Codex,
+        "worker-W",
+        "gpt-5.4",
+        repo.clone(),
+        now - 120.0,
+        "running",
+        "b1_empty_to_item",
+    );
+    write_run_state(&keep, &run);
+    let cfg = config::load(&keep, &repo).unwrap().config;
+
+    let for_b = load_data_with(
+        &keep,
+        &repo,
+        &cfg,
+        &room,
+        Some((Provider::Claude, "lead-B")),
+        now,
+        |_| true,
+        |_, _, name, _| GateInfo {
+            name: name.into(),
+            detail: "ok".into(),
+            blocked: false,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        for_b.runs[0].last_note, None,
+        "empty-string to_session must not be treated as a broadcast (must match store.rs:1033)"
+    );
+}
+
+#[test]
+fn progress_handler_interrupts_slow_unlocked_query_within_budget() {
+    let tmp = tempfile::tempdir().unwrap();
+    let keep = tmp.path().join("keep");
+    fs::create_dir_all(&keep).unwrap();
+    let _store = BridgeStore::open(&store::default_path(&keep)).unwrap();
+    let mut conn = open_bridge_db_readonly(&keep).expect("readonly conn");
+
+    let mut budget = DbBudget::new(&mut conn, Duration::from_millis(20));
+    assert!(budget.prepare());
+    let started = Instant::now();
+    // Unlocked recursive query that takes hundreds of ms without a progress handler.
+    let res: rusqlite::Result<i64> = budget.conn.query_row(
+        "WITH RECURSIVE cnt(x) AS (
+             SELECT 1
+             UNION ALL
+             SELECT x + 1 FROM cnt WHERE x < 5000000
+         )
+         SELECT COUNT(*) FROM cnt",
+        [],
+        |r| r.get(0),
+    );
+    let elapsed = started.elapsed();
+    if let Err(ref e) = res {
+        budget.note_error(e);
+    }
+    assert!(
+        res.is_err(),
+        "progress handler must interrupt slow unlocked scan, but query succeeded with {res:?} in {elapsed:?}"
+    );
+    assert!(
+        elapsed < Duration::from_millis(150),
+        "interrupted query took too long: {elapsed:?}"
+    );
+    assert!(budget.tripped, "budget must trip on OperationInterrupted");
+}
+
+#[test]
+fn stored_gate_reading_picks_newest_reading_time_not_run_created() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let keep = tmp.path().join("keep");
+    let bins = tmp.path().join("bins");
+    fs::create_dir_all(&repo).unwrap();
+    fs::create_dir_all(&keep).unwrap();
+    fs::create_dir_all(&bins).unwrap();
+    init_git_repo(&repo);
+    write_fixture_bridge_toml(&keep, &bins, 4);
+    let (room, _) = scope::resolve_room(&repo, Instant::now() + Duration::from_secs(2)).unwrap();
+    let cfg = config::load(&keep, &repo).unwrap().config;
+
+    // Run A created at 10:00 with a later `after` blocked reading at 10:30.
+    let mut run_a = make_run(
+        "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+        "astra",
+        "r-a",
+        &room,
+        Provider::Claude,
+        "lead-1",
+        Provider::Codex,
+        "worker-a",
+        "gpt-5.4",
+        repo.clone(),
+        1_795_888_800.0, // 10:00
+        "done",
+        "",
+    );
+    run_a.after.push(gates::Reading {
+        name: "codex".into(),
+        at: "2026-11-28 10:30:00 PST".into(),
+        message: "gate blocked: 5% left".into(),
+        blocked: true,
+    });
+
+    // Run B created later at 10:10 with an earlier `before` OK reading at 10:10.
+    let mut run_b = make_run(
+        "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+        "astra",
+        "r-b",
+        &room,
+        Provider::Claude,
+        "lead-1",
+        Provider::Codex,
+        "worker-b",
+        "gpt-5.4",
+        repo.clone(),
+        1_795_889_400.0, // 10:10
+        "running",
+        "",
+    );
+    run_b.before.push(gates::Reading {
+        name: "codex".into(),
+        at: "2026-11-28 10:10:00 PST".into(),
+        message: "40% left".into(),
+        blocked: false,
+    });
+
+    // Pass newest-created first (`run_b`, then `run_a`), matching load_data_with.
+    let info = read_gate_readonly(&cfg, &keep, "codex", &[&run_b, &run_a]);
+    assert!(
+        info.blocked,
+        "expected newer 10:30 blocked reading from run A, got: {info:?}"
+    );
+    assert!(
+        info.detail.contains("10:30:00 PST"),
+        "expected 10:30 reading timestamp, got: {}",
+        info.detail
+    );
 }

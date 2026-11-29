@@ -192,48 +192,30 @@ fn open_bridge_db_readonly(keep: &Path) -> Option<Connection> {
     {
         return None;
     }
-    let wal_exists = parent.join(format!("{}-wal", store::DB_FILE)).exists();
-    let shm_exists = parent.join(format!("{}-shm", store::DB_FILE)).exists();
-    if wal_exists && shm_exists {
-        Connection::open_with_flags(
-            &canonical,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-        )
-        .ok()
-    } else if !wal_exists && !shm_exists {
-        // Cleanly closed WAL database without sidecars: open immutable so
-        // SQLite creates no `-wal` or `-shm` files on disk.
-        let path_str = canonical.to_str()?;
-        let encoded = path_str
-            .replace('%', "%25")
-            .replace('?', "%3F")
-            .replace('#', "%23");
-        let uri = format!("file:{encoded}?immutable=1");
-        Connection::open_with_flags(
-            uri,
-            OpenFlags::SQLITE_OPEN_READ_ONLY
-                | OpenFlags::SQLITE_OPEN_URI
-                | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-        )
-        .ok()
-    } else {
-        // Half-closed WAL state (one sidecar missing): skip rather than
-        // triggering WAL recovery or creating the missing sidecar.
-        None
-    }
+    // Always open with normal SQLite read locking so concurrent writers and
+    // WAL checkpoints stay consistent (never use `immutable=1`).
+    Connection::open_with_flags(
+        &canonical,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .ok()
 }
 
 struct DbBudget<'a> {
-    conn: &'a Connection,
+    conn: &'a mut Connection,
     deadline: Instant,
     tripped: bool,
 }
 
 impl<'a> DbBudget<'a> {
-    fn new(conn: &'a Connection, budget: Duration) -> Self {
+    fn new(conn: &'a mut Connection, budget: Duration) -> Self {
+        let deadline = Instant::now() + budget;
+        // Enforce the total deadline inside SQLite's bytecode VM so a slow
+        // unlocked scan is interrupted cleanly even without lock contention.
+        let _ = conn.progress_handler(1_000, Some(move || Instant::now() >= deadline));
         Self {
             conn,
-            deadline: Instant::now() + budget,
+            deadline,
             tripped: false,
         }
     }
@@ -255,17 +237,25 @@ impl<'a> DbBudget<'a> {
     }
 
     fn note_error(&mut self, err: &rusqlite::Error) {
-        let busy = matches!(
+        let stop = matches!(
             err,
             rusqlite::Error::SqliteFailure(f, _)
                 if matches!(
                     f.code,
-                    rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+                    rusqlite::ErrorCode::DatabaseBusy
+                        | rusqlite::ErrorCode::DatabaseLocked
+                        | rusqlite::ErrorCode::OperationInterrupted
                 )
         );
-        if busy || Instant::now() >= self.deadline {
+        if stop || Instant::now() >= self.deadline {
             self.tripped = true;
         }
+    }
+}
+
+impl Drop for DbBudget<'_> {
+    fn drop(&mut self) {
+        let _ = self.conn.progress_handler(0, None::<fn() -> bool>);
     }
 }
 
@@ -305,84 +295,68 @@ fn touched_files_for_run(
     let mut out = Vec::new();
 
     if db.prepare() {
-        match db.conn.prepare(
-            "SELECT data, summary FROM bridge_items
-             WHERE kind = 'file_changed'
-               AND origin_session = ?1
-               AND room = ?2
-               AND observed_at >= ?3
-               AND (
-                   to_session IS NULL
-                   OR to_session = ''
-                   OR (?4 != '' AND (to_session = ?4 OR origin_session = ?4))
-               )
-             ORDER BY seq DESC
-             LIMIT 32",
-        ) {
-            Ok(mut stmt) => match stmt.query_map(params![sid, room, since, viewer], |r| {
+        let res: rusqlite::Result<()> = (|| {
+            let mut stmt = db.conn.prepare(
+                "SELECT data, summary FROM bridge_items
+                 WHERE kind = 'file_changed'
+                   AND origin_session = ?1
+                   AND room = ?2
+                   AND observed_at >= ?3
+                   AND (
+                       to_session IS NULL
+                       OR (?4 != '' AND (to_session = ?4 OR origin_session = ?4))
+                   )
+                 ORDER BY seq DESC
+                 LIMIT 32",
+            )?;
+            let rows = stmt.query_map(params![sid, room, since, viewer], |r| {
                 Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-            }) {
-                Ok(rows) => {
-                    for row in rows {
-                        match row {
-                            Ok((data_raw, summary)) => {
-                                let from_data =
-                                    serde_json::from_str::<serde_json::Value>(&data_raw)
-                                        .ok()
-                                        .and_then(|v| v["path"].as_str().map(str::to_owned));
-                                let path = from_data.or_else(|| {
-                                    summary
-                                        .strip_prefix("Edited ")
-                                        .or_else(|| summary.strip_prefix("Wrote "))
-                                        .map(str::trim)
-                                        .filter(|s| !s.is_empty())
-                                        .map(str::to_owned)
-                                });
-                                if let Some(p) = path.filter(|s| !s.is_empty()) {
-                                    if seen.insert(p.clone()) {
-                                        out.push(p);
-                                    }
-                                }
-                            }
-                            Err(e) => {
-                                db.note_error(&e);
-                                break;
-                            }
-                        }
+            })?;
+            for row in rows {
+                let (data_raw, summary) = row?;
+                let from_data = serde_json::from_str::<serde_json::Value>(&data_raw)
+                    .ok()
+                    .and_then(|v| v["path"].as_str().map(str::to_owned));
+                let path = from_data.or_else(|| {
+                    summary
+                        .strip_prefix("Edited ")
+                        .or_else(|| summary.strip_prefix("Wrote "))
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                });
+                if let Some(p) = path.filter(|s| !s.is_empty()) {
+                    if seen.insert(p.clone()) {
+                        out.push(p);
                     }
                 }
-                Err(e) => db.note_error(&e),
-            },
-            Err(e) => db.note_error(&e),
+            }
+            Ok(())
+        })();
+        if let Err(e) = res {
+            db.note_error(&e);
         }
     }
 
     if out.is_empty() && db.prepare() {
-        match db.conn.prepare(
-            "SELECT path FROM bridge_session_files
-             WHERE session = ?1 AND edited_at >= ?2
-             ORDER BY edited_at DESC
-             LIMIT 32",
-        ) {
-            Ok(mut stmt) => match stmt.query_map(params![sid, since], |r| r.get::<_, String>(0)) {
-                Ok(rows) => {
-                    for row in rows {
-                        match row {
-                            Ok(p) => {
-                                if !p.is_empty() && seen.insert(p.clone()) {
-                                    out.push(p);
-                                }
-                            }
-                            Err(e) => {
-                                db.note_error(&e);
-                                break;
-                            }
-                        }
-                    }
+        let res: rusqlite::Result<()> = (|| {
+            let mut stmt = db.conn.prepare(
+                "SELECT path FROM bridge_session_files
+                 WHERE session = ?1 AND edited_at >= ?2
+                 ORDER BY edited_at DESC
+                 LIMIT 32",
+            )?;
+            let rows = stmt.query_map(params![sid, since], |r| r.get::<_, String>(0))?;
+            for row in rows {
+                let p = row?;
+                if !p.is_empty() && seen.insert(p.clone()) {
+                    out.push(p);
                 }
-                Err(e) => db.note_error(&e),
-            },
-            Err(e) => db.note_error(&e),
+            }
+            Ok(())
+        })();
+        if let Err(e) = res {
+            db.note_error(&e);
         }
     }
 
@@ -406,7 +380,6 @@ fn last_note_for_run(
                        AND room = ?2
                        AND (
                            to_session IS NULL
-                           OR to_session = ''
                            OR (?3 != '' AND (to_session = ?3 OR origin_session = ?3))
                        )",
                     params![&run.last_item, room, viewer],
@@ -435,7 +408,6 @@ fn last_note_for_run(
                            AND kind IN ('decision', 'ask', 'answer', 'blocker', 'waiting_on')
                            AND (
                                to_session IS NULL
-                               OR to_session = ''
                                OR (?3 != '' AND (to_session = ?3 OR origin_session = ?3))
                            )
                          ORDER BY seq DESC
@@ -478,19 +450,70 @@ fn observed_state(run: &Run, live: bool) -> String {
     }
 }
 
-fn latest_stored_reading<'a>(room_runs: &[&'a Run], name: &str) -> Option<&'a gates::Reading> {
-    for run in room_runs {
-        if let Some(r) = run
-            .after
-            .iter()
-            .rev()
-            .chain(run.before.iter().rev())
-            .find(|r| r.name == name)
-        {
-            return Some(r);
+fn tz_offset_secs(tz: &str) -> Option<i64> {
+    match tz {
+        "UTC" | "GMT" | "Z" => Some(0),
+        "PST" => Some(-8 * 3600),
+        "PDT" | "MST" => Some(-7 * 3600),
+        "MDT" | "CST" => Some(-6 * 3600),
+        "CDT" | "EST" => Some(-5 * 3600),
+        "EDT" => Some(-4 * 3600),
+        _ => {
+            let (sign, rest) = if let Some(r) = tz.strip_prefix('+') {
+                (1i64, r)
+            } else {
+                let r = tz.strip_prefix('-')?;
+                (-1i64, r)
+            };
+            let digits: String = rest.chars().filter(|c| *c != ':').collect();
+            if digits.len() != 4 {
+                return None;
+            }
+            let hours: i64 = digits[..2].parse().ok()?;
+            let mins: i64 = digits[2..].parse().ok()?;
+            Some(sign * (hours * 3600 + mins * 60))
         }
     }
-    None
+}
+
+fn parse_reading_at(at: &str) -> Option<i64> {
+    let trimmed = at.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(trimmed) {
+        return Some(dt.timestamp());
+    }
+    if let Some((dt_part, tz_part)) = trimmed.rsplit_once(' ') {
+        if let (Ok(naive), Some(offset)) = (
+            chrono::NaiveDateTime::parse_from_str(dt_part.trim(), "%Y-%m-%d %H:%M:%S"),
+            tz_offset_secs(tz_part.trim()),
+        ) {
+            return Some(naive.and_utc().timestamp() - offset);
+        }
+    }
+    chrono::NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M:%S")
+        .ok()
+        .map(|naive| naive.and_utc().timestamp())
+}
+
+fn latest_stored_reading<'a>(room_runs: &[&'a Run], name: &str) -> Option<&'a gates::Reading> {
+    let mut best = None;
+    for run in room_runs {
+        let created_ms = (run.created * 1_000.0).round() as i64;
+        for (phase_rank, list) in [(0u8, &run.before), (1u8, &run.after)] {
+            for (idx, r) in list.iter().enumerate() {
+                if r.name != name {
+                    continue;
+                }
+                let key = (parse_reading_at(&r.at), created_ms, phase_rank, idx);
+                if best.as_ref().is_none_or(|(best_key, _)| key > *best_key) {
+                    best = Some((key, r));
+                }
+            }
+        }
+    }
+    best.map(|(_, r)| r)
 }
 
 fn read_gate_readonly(cfg: &Config, keep: &Path, name: &str, room_runs: &[&Run]) -> GateInfo {
@@ -639,8 +662,8 @@ where
     recent_entries.sort_by(|a, b| a.1.total_cmp(&b.1));
     recent_entries.truncate(MAX_RECENT_RUNS);
 
-    let conn = open_bridge_db_readonly(keep);
-    let mut db_budget = conn.as_ref().map(|c| DbBudget::new(c, DB_TOTAL_BUDGET));
+    let mut conn = open_bridge_db_readonly(keep);
+    let mut db_budget = conn.as_mut().map(|c| DbBudget::new(c, DB_TOTAL_BUDGET));
     let viewer = lead_hint.map(|(_, s)| s).unwrap_or("");
 
     let lead = match lead_hint {
@@ -690,8 +713,17 @@ where
             }
             None => None,
         };
+        let id = match uuid::Uuid::parse_str(&run.id) {
+            Ok(u) => u.to_string(),
+            Err(_) => {
+                let _ = scrub_text(&run.id)?;
+                "invalid".to_string()
+            }
+        };
+        let scrubbed_wt = scrub_text(&run.worktree.to_string_lossy())?;
+        let worktree = short_worktree(Path::new(&scrubbed_wt), repo);
         runs.push(RunInfo {
-            id: run.id.clone(),
+            id,
             label: scrub_text(&run.label)?,
             lane: scrub_text(&run.lane)?,
             provider: run.provider,
@@ -699,7 +731,7 @@ where
             state: scrub_text(&observed_state(run, live))?,
             live,
             age_secs,
-            worktree: scrub_text(&short_worktree(&run.worktree, repo))?,
+            worktree,
             files,
             last_note,
         });
@@ -755,7 +787,13 @@ where
 
 fn format_run_line(run: &RunInfo) -> Option<String> {
     let tag = if run.live { "LIVE" } else { "recent" };
-    let short_id = item::short_sid(&run.id);
+    let short_id = match uuid::Uuid::parse_str(&run.id) {
+        Ok(u) => item::short_sid(&u.to_string()),
+        Err(_) => {
+            let _ = scrub_text(&run.id)?;
+            "invalid".to_string()
+        }
+    };
     let label_src = if run.label.is_empty() {
         short_id.as_str()
     } else {

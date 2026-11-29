@@ -48,8 +48,11 @@ pub trait Outside: Send + Sync {
     async fn brief(&self, cwd: &str, session: &str, now: f64) -> Option<String>;
 
     /// Whether the live bridge is currently opted in (checked before any cache).
+    /// Defaults to the real `bridge::scope::is_enabled` check so any custom
+    /// `Outside` overriding only `fleet_snapshot` keeps working.
     fn bridge_enabled(&self) -> bool {
-        false
+        let paths = Paths::from_env();
+        !paths.home.as_os_str().is_empty() && crate::bridge::scope::is_enabled(&paths.keep)
     }
 
     /// Read-only plain-text snapshot of the live bridge fleet for this repo, or `None` when
@@ -170,11 +173,6 @@ impl Outside for Here {
         let (cwd, session) = (cwd.to_string(), session.to_string());
         let work = tokio::task::spawn_blocking(move || brief_of(&cwd, &session, now));
         work.await.ok().flatten()
-    }
-
-    fn bridge_enabled(&self) -> bool {
-        let paths = Paths::from_env();
-        !paths.home.as_os_str().is_empty() && crate::bridge::scope::is_enabled(&paths.keep)
     }
 
     async fn fleet_snapshot(&self, cwd: &str, session: &str, now: f64) -> Option<String> {
