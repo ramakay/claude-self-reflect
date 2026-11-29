@@ -221,7 +221,6 @@ pub fn create(
     {
         writeln!(file, "\n/.csr/bridge-runs/")?;
     }
-    let b = &c.builders[&l.builder];
     state::write(&r, "brief.md", &text)?;
     let contact=format!("The lead is {} session {}. Work in {}. Read {}. Use csr-engine companion bridge ask and note to contact the lead.",r.lead.provider.as_str(),r.lead.session,r.worktree.display(),r.directory.join("brief.md").display());
     for (dest, contents) in [("RULES.md", rules), ("KICKOFF.md", kickoff)] {
@@ -231,17 +230,33 @@ pub fn create(
             &format!("{}\n\n{contact}\n", expand(&contents, &r)),
         )?;
     }
-    let guide=format!(concat!(
-        "# Building on {}\n\n",
-        "Run cargo, clippy, format checks and installer tests on {}. The build root is {}. ",
-        "The bridge checks available disk, syncs this worktree, and runs the command in a build slot. ",
-        "If the disk gate blocks, ask the lead.\n\n",
-        "Use csr-engine companion bridge build -- cargo test --release --lib --locked.\n\n",
-        "Use csr-engine companion bridge commit --message FILE PATH... to copy selected paths into a temporary worktree in {}. ",
-        "The pre-commit hook must pass. The bridge compares file contents before fast-forwarding the local branch.\n\n",
-        "Use csr-engine companion bridge release from a clean tip. The builder records the release in {} with its SHA-256.\n"
-    ),l.builder,b.host,b.remote_root,b.commit_repo,expand(&b.release_dir,&r));
-    state::write(&r, "STUDIO.md", &guide)?;
+    if let Some(builder_name) = &l.builder {
+        let b = &c.builders[builder_name];
+        let guide=format!(concat!(
+            "# Building on {}\n\n",
+            "Run cargo, clippy, format checks and installer tests on {}. The build root is {}. ",
+            "The bridge checks available disk, syncs this worktree, and runs the command in a build slot. ",
+            "If the disk gate blocks, ask the lead.\n\n",
+            "Use csr-engine companion bridge build -- cargo test --release --lib --locked.\n\n",
+            "Use csr-engine companion bridge commit --message FILE PATH... to copy selected paths into a temporary worktree in {}. ",
+            "The pre-commit hook must pass. The bridge compares file contents before fast-forwarding the local branch.\n\n",
+            "Use csr-engine companion bridge release from a clean tip. The builder records the release in {} with its SHA-256.\n"
+        ),builder_name,b.host,b.remote_root,b.commit_repo,expand(&b.release_dir,&r));
+        state::write(&r, "STUDIO.md", &guide)?;
+    } else {
+        let guide = format!(
+            concat!(
+                "# Local Worktree Guide\n\n",
+                "Work directly in {}. This lane has no remote builder.\n\n",
+                "Run this repository's local checks and tests directly in the worktree.\n\n",
+                "Use `csr-engine companion bridge commit --message FILE PATH...` to commit selected paths with `git -C {} commit` through this repository's own hooks. Never use `--no-verify`.\n\n",
+                "`csr-engine companion bridge build` and `csr-engine companion bridge release` are not available on this lane.\n"
+            ),
+            r.worktree.display(),
+            r.worktree.display()
+        );
+        state::write(&r, "LOCAL.md", &guide)?;
+    }
     super::lead::register_run(keep, &r)?;
     Ok(r)
 }
@@ -459,6 +474,8 @@ fn capture(
     bound: &mut bool,
     line: &str,
     safety: &super::schema::Safety,
+    watch: &mut super::read_watch::ReadWatch,
+    timezone: &str,
 ) -> Result<()> {
     let Ok(event) = serde_json::from_str::<Value>(line) else {
         return Ok(());
@@ -493,6 +510,10 @@ fn capture(
             })?;
             *bound = true;
         }
+    }
+    watch.observe(r.provider, &event, timezone);
+    if *bound || r.conversation.is_some() {
+        watch.flush(keep, id);
     }
     let observed_command = event
         .get("item")
@@ -579,6 +600,14 @@ fn gate_names(c: &Config, lane: &Lane, r: &Run) -> Vec<String> {
         )
     }) {
         for g in &l.gates {
+            if lane.builder.is_none()
+                && matches!(
+                    c.gates.get(g),
+                    Some(super::schema::Gate::BuilderFree { .. })
+                )
+            {
+                continue;
+            }
             if !names.contains(g) {
                 names.push(g.clone())
             }
@@ -647,10 +676,19 @@ pub fn supervise(keep: &Path, id: &str, message: Option<String>) -> Result<()> {
         println!("{}", json!({"run":id,"pid":r.pid,"log":log}));
         std::io::stdout().flush()?;
         let mut bound = false;
+        let mut watch = super::read_watch::ReadWatch::default();
         for line in BufReader::new(child.stdout.take().unwrap()).lines() {
             let line = line?;
             writeln!(log_file, "{line}")?;
-            capture(keep, &r, &mut bound, &line, &c.safety)?;
+            capture(
+                keep,
+                &r,
+                &mut bound,
+                &line,
+                &c.safety,
+                &mut watch,
+                &c.defaults.timezone,
+            )?;
         }
         let status = child.wait()?;
         let stall = if r.provider == item::Provider::Agy {

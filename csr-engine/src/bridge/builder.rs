@@ -107,11 +107,12 @@ fn status(cmd: &mut Command) -> Result<()> {
 impl<'a> Remote<'a> {
     fn open(c: &'a Config, r: &'a Run, keep: &Path) -> Result<Self> {
         let lane = c.lanes.get(&r.lane).context("lane was removed")?;
-        let b = &c.builders[&lane.builder];
+        let builder_name = lane.builder.as_deref().context("lane has no builder")?;
+        let b = &c.builders[builder_name];
         let names: Vec<_> = c
             .gates
             .iter()
-            .filter(|(_, g)| matches!(g,Gate::BuilderFree{builder,..} if builder==&lane.builder))
+            .filter(|(_, g)| matches!(g,Gate::BuilderFree{builder,..} if builder == builder_name))
             .map(|(n, _)| n.clone())
             .collect();
         gates::passed(&gates::readings(c, keep, &names, &r.label, "now")?)?;
@@ -170,41 +171,8 @@ impl<'a> Remote<'a> {
         status(&mut self.slot(&dir, &script)?)
     }
     fn commit(&self, msg: &str, files: &[PathBuf]) -> Result<()> {
-        ensure!(!msg.trim().is_empty(), "empty commit message");
         let w = &self.r.worktree;
-        ensure!(
-            state::git(w, &["diff", "--cached", "--name-only"])?.is_empty(),
-            "commit requires an empty local index"
-        );
-        let mut existing = Vec::new();
-        let mut removed = Vec::new();
-        for f in files {
-            ensure!(
-                f.components()
-                    .all(|p| matches!(p,Component::Normal(s) if !s.eq_ignore_ascii_case(".git")))
-                    && !f.starts_with(".csr")
-                    && !f.starts_with(".agents"),
-                "invalid commit path {}",
-                f.display()
-            );
-            let raw = f.to_str().context("non-UTF8 commit path")?;
-            ensure!(
-                !raw.starts_with(['-', ':']) && !raw.contains(['\n', '\r']),
-                "invalid git path"
-            );
-            let path = w.join(f);
-            if path.try_exists()? {
-                ensure!(
-                    path.is_file() && !path.is_symlink() && path.canonicalize()?.starts_with(w),
-                    "unsupported file {}",
-                    path.display()
-                );
-                existing.push(raw)
-            } else {
-                state::git(w, &["ls-files", "--error-unmatch", "--", raw])?;
-                removed.push(raw)
-            }
-        }
+        let (existing, removed) = validate_commit_files(w, msg, files)?;
         let base = state::git(w, &["rev-parse", "HEAD"])?;
         let prefix = launch::expand(&self.b.commit_branch_prefix, self.r);
         state::valid_name(&prefix)?;
@@ -381,6 +349,88 @@ pub struct Report {
     pub path: String,
     pub builder: String,
 }
+fn validate_commit_files<'a>(
+    w: &Path,
+    msg: &str,
+    files: &'a [PathBuf],
+) -> Result<(Vec<&'a str>, Vec<&'a str>)> {
+    ensure!(!msg.trim().is_empty(), "empty commit message");
+    ensure!(
+        state::git(w, &["diff", "--cached", "--name-only"])?.is_empty(),
+        "commit requires an empty local index"
+    );
+    let w_canon = w.canonicalize()?;
+    let mut existing = Vec::new();
+    let mut removed = Vec::new();
+    for f in files {
+        ensure!(
+            f.components()
+                .all(|p| matches!(p, Component::Normal(s) if !s.eq_ignore_ascii_case(".git")))
+                && !f.starts_with(".csr")
+                && !f.starts_with(".agents"),
+            "invalid commit path {}",
+            f.display()
+        );
+        let raw = f.to_str().context("non-UTF8 commit path")?;
+        ensure!(
+            !raw.starts_with(['-', ':']) && !raw.contains(['\n', '\r']),
+            "invalid git path"
+        );
+        let path = w.join(f);
+        if path.try_exists()? {
+            ensure!(
+                path.is_file() && !path.is_symlink() && path.canonicalize()?.starts_with(&w_canon),
+                "unsupported file {}",
+                path.display()
+            );
+            existing.push(raw);
+        } else {
+            state::git(w, &["ls-files", "--error-unmatch", "--", raw])?;
+            removed.push(raw);
+        }
+    }
+    Ok((existing, removed))
+}
+
+fn local_commit(r: &Run, msg: &str, files: &[PathBuf]) -> Result<()> {
+    let w = &r.worktree;
+    let (existing, removed) = validate_commit_files(w, msg, files)?;
+    if !removed.is_empty() {
+        let mut args = vec!["rm", "--"];
+        args.extend(removed.iter().copied());
+        state::git(w, &args)?;
+    }
+    if !existing.is_empty() {
+        let mut args = vec!["add", "--"];
+        args.extend(existing.iter().copied());
+        state::git(w, &args)?;
+    }
+    let mut child = Command::new("git")
+        .arg("-C")
+        .arg(w)
+        .args(["commit", "-F", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    child.stdin.take().unwrap().write_all(msg.as_bytes())?;
+    let out = child.wait_with_output()?;
+    if !out.status.success() {
+        let mut reset_args = vec!["reset", "-q", "HEAD", "--"];
+        reset_args.extend(removed.iter().copied());
+        reset_args.extend(existing.iter().copied());
+        if state::git(w, &reset_args).is_err() {
+            let _ = state::git(w, &["reset", "-q"]);
+        }
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        let detail = if !stderr.is_empty() { stderr } else { stdout };
+        bail!("local commit failed ({}): {detail}", out.status);
+    }
+    println!("{}", state::git(w, &["rev-parse", "HEAD"])?);
+    Ok(())
+}
+
 pub fn run(keep: &Path, cmd: &Commands) -> Result<()> {
     let id = std::env::var("CSR_BRIDGE_RUN").context("agent commands require CSR_BRIDGE_RUN")?;
     let r = state::read(keep, &id)?;
@@ -390,6 +440,29 @@ pub fn run(keep: &Path, cmd: &Commands) -> Result<()> {
         Commands::Note { slug, file } => post(keep, &id, slug, file, false),
         _ => {
             let c = config::load(keep, &config::repo_root(&r.worktree)?)?.config;
+            let lane = c.lanes.get(&r.lane).context("lane was removed")?;
+            if lane.builder.is_none() {
+                return match cmd {
+                    Commands::Build { .. } => {
+                        bail!(
+                            "bridge build is not available: lane {} has no builder",
+                            r.lane
+                        )
+                    }
+                    Commands::Release => {
+                        bail!(
+                            "bridge release is not available: lane {} has no builder",
+                            r.lane
+                        )
+                    }
+                    Commands::Commit { message, files } => {
+                        let guard = state::lock(&state::control(keep, &id)?.join("builder.lock"))?;
+                        fs2::FileExt::lock_exclusive(&guard)?;
+                        local_commit(&r, &state::input(message)?, files)
+                    }
+                    _ => unreachable!(),
+                };
+            }
             let builder = Remote::open(&c, &r, keep)?;
             let guard = state::lock(&state::control(keep, &id)?.join("builder.lock"))?;
             fs2::FileExt::lock_exclusive(&guard)?;

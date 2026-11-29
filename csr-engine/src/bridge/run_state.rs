@@ -5,7 +5,7 @@ use super::{
     store::{self, BridgeStore, PublishRequest},
 };
 use crate::companion::private;
-use anyhow::{ensure, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
@@ -14,7 +14,7 @@ use std::{
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     process::Command,
-    time::{Duration, Instant},
+    time::Instant,
 };
 use uuid::Uuid;
 
@@ -161,7 +161,7 @@ pub fn git(w: &Path, args: &[&str]) -> Result<String> {
     gates::output(Command::new("git").arg("-C").arg(w).args(args))
 }
 pub fn identity(w: &Path, keep: &Path, explicit: Option<&str>) -> Result<(String, Origin)> {
-    let (room, worktree) = scope::resolve_room(w, Instant::now() + Duration::from_secs(2))
+    let (room, worktree) = scope::resolve_room(w, Instant::now() + crate::process::GIT_TIMEOUT)
         .context("worktree has no bridge room")?;
     let db = BridgeStore::open(&store::default_path(keep))?;
     let origin = if let Some(spec) = explicit {
@@ -174,11 +174,24 @@ pub fn identity(w: &Path, keep: &Path, explicit: Option<&str>) -> Result<(String
         };
         if let Some(existing) = db.session_by_id(session)? {
             ensure!(
-                existing.room == room && existing.provider == origin.provider,
-                "lead belongs to another room or provider"
+                existing.room == room,
+                "lead session {session} is in room {}, not this repository's room ({room})",
+                existing.room
+            );
+            ensure!(
+                existing.provider == origin.provider,
+                "lead session {session} is enrolled as {}, not {}",
+                existing.provider.as_str(),
+                origin.provider.as_str()
+            );
+            ensure!(
+                existing.left_at.is_none(),
+                "lead session {session} already left room ({room})"
             );
         } else {
-            store::explicit_join(&db, &room, &origin, None, store::now_secs())?;
+            bail!(
+                "lead session {session} is not enrolled in this repository's room ({room}); start a session in this repository or run `csr-engine companion bridge join`"
+            );
         }
         origin
     } else {

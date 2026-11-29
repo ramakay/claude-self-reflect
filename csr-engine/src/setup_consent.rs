@@ -239,6 +239,7 @@ pub(super) fn consent_steps(storage: &Storage) -> Result<()> {
         &mut ask_yes_default_no,
     );
     if bridge_on == Some(true) {
+        let _ = crate::bridge::kits::ensure_plain(&keep);
         if let (Some(h), Ok(exe)) = (home.as_deref(), std::env::current_exe()) {
             if crate::hooks::install_codex::install_if_codex_present(h, &exe).unwrap_or(false) {
                 eprintln!("  {}", crate::hooks::install_codex::TRUST_NOTICE);

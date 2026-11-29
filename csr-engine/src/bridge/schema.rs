@@ -125,7 +125,8 @@ pub struct Lane {
     #[serde(default)]
     pub env_unset: Vec<String>,
     pub gates: Vec<String>,
-    pub builder: String,
+    #[serde(default)]
+    pub builder: Option<String>,
     pub kit: String,
     pub max_live: usize,
     #[serde(default)]

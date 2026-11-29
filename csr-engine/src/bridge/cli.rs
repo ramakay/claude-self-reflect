@@ -1,7 +1,7 @@
 //! CLI entry points mounted at `csr-engine companion bridge <subcommand>`.
 
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use anyhow::{bail, Result};
 use clap::{Args, Subcommand};
@@ -155,7 +155,7 @@ fn run_status(keep: &std::path::Path, cwd: Option<&std::path::Path>, as_json: bo
         .or_else(|| std::env::current_dir().ok());
     let room = dir
         .as_deref()
-        .and_then(|d| scope::resolve_room(d, Instant::now() + Duration::from_secs(2)));
+        .and_then(|d| scope::resolve_room(d, Instant::now() + crate::process::GIT_TIMEOUT));
     let now = store::now_secs();
     let db_path = store::default_path(keep);
 
@@ -214,6 +214,7 @@ fn run_toggle(keep: &std::path::Path, on: bool) -> Result<()> {
         .unwrap_or_default();
     scope::set_enabled(keep, on, "cli", &vendors)?;
     if on {
+        let _ = super::kits::ensure_plain(keep);
         println!(
             "Live bridge turned on ({}). CSR_NO_BRIDGE=1 or `csr-engine companion bridge off` disables it.",
             scope::vendor_disclosure(&vendors)
@@ -250,7 +251,8 @@ fn run_join(
         Some(p) => p.to_path_buf(),
         None => std::env::current_dir()?,
     };
-    let Some((room, worktree)) = scope::resolve_room(&dir, Instant::now() + Duration::from_secs(2))
+    let Some((room, worktree)) =
+        scope::resolve_room(&dir, Instant::now() + crate::process::GIT_TIMEOUT)
     else {
         bail!("{} is not inside a git repository", dir.display());
     };

@@ -199,6 +199,20 @@ fn validate(c: &Config, src: &BTreeMap<String, String>) -> Result<()> {
             "empty command or forbidden argument",
         )
     };
+    for (name, k) in &c.kits {
+        for (field, v) in [("rules", &k.rules), ("kickoff", &k.kickoff)] {
+            check(
+                format!("kits.{name}.{field}"),
+                Path::new(v).is_absolute(),
+                "expected absolute local path",
+            )?;
+        }
+        check(
+            format!("kits.{name}.studio"),
+            matches!(k.studio.as_str(), "builder" | "none"),
+            "expected builder or none",
+        )?;
+    }
     for (name, l) in &c.lanes {
         let k = |s: &str| format!("lanes.{name}.{s}");
         check(
@@ -206,17 +220,42 @@ fn validate(c: &Config, src: &BTreeMap<String, String>) -> Result<()> {
             executable(&l.binary),
             "expected executable on disk",
         )?;
-        check(
-            k("builder"),
-            c.builders.contains_key(&l.builder),
-            "unknown builder",
-        )?;
+        if let Some(builder) = &l.builder {
+            check(
+                k("builder"),
+                c.builders.contains_key(builder),
+                "unknown builder",
+            )?;
+        }
         check(k("kit"), c.kits.contains_key(&l.kit), "unknown kit")?;
+        let kit = &c.kits[&l.kit];
+        if l.builder.is_some() {
+            check(
+                k("kit"),
+                kit.studio == "builder",
+                "lane with builder requires a kit with studio = \"builder\"",
+            )?;
+        } else {
+            check(
+                k("kit"),
+                kit.studio == "none",
+                "lane without builder requires a kit with studio = \"none\"",
+            )?;
+        }
         check(
             k("gates"),
             l.gates.iter().all(|g| c.gates.contains_key(g)),
             "unknown gate",
         )?;
+        if l.builder.is_none() {
+            check(
+                k("gates"),
+                !l.gates
+                    .iter()
+                    .any(|g| matches!(c.gates.get(g), Some(Gate::BuilderFree { .. }))),
+                "builder_free gate is not allowed on a lane without a builder",
+            )?;
+        }
         check(
             k("args"),
             !l.args.iter().any(|a| {
@@ -291,20 +330,6 @@ fn validate(c: &Config, src: &BTreeMap<String, String>) -> Result<()> {
                 "expected remote path",
             )?;
         }
-    }
-    for (name, k) in &c.kits {
-        for (field, v) in [("rules", &k.rules), ("kickoff", &k.kickoff)] {
-            check(
-                format!("kits.{name}.{field}"),
-                Path::new(v).is_absolute(),
-                "expected absolute local path",
-            )?;
-        }
-        check(
-            format!("kits.{name}.studio"),
-            k.studio == "builder",
-            "expected builder",
-        )?;
     }
     for (name, r) in &c.recipes {
         let k = |s: &str| format!("recipes.{name}.{s}");
