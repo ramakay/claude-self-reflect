@@ -268,7 +268,7 @@ pub(super) fn draw_bridge_page(
         t.quiet,
         A::R,
     );
-    let mut at = y + 44.;
+    let mut at = y + node_map::PAGE_INSET;
     at += node_map::draw_router_map(canvas, f, b, at, now, t);
     for window in window_lines(b, now) {
         canvas.text(f, &window, IX, at + 12., sans(12., t.medium), t.quiet, A::L);

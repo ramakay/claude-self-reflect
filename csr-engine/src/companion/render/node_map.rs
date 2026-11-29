@@ -8,6 +8,29 @@ use crate::companion::bridge_view::{BridgeNode, BridgeSnapshot};
 
 pub(super) const SINGLE_MAP_H: f32 = 104.;
 pub(super) const FULL_MAP_H: f32 = 196.;
+pub(crate) const PAGE_INSET: f32 = 44.;
+const HUB_Y: f32 = 36.;
+const BUS_Y: f32 = HUB_Y + 46.;
+const PEER_Y: f32 = BUS_Y + 30.;
+
+pub(crate) fn hub_index(b: &BridgeSnapshot) -> usize {
+    bridge_card::viewer_node(b).unwrap_or(0)
+}
+
+pub(crate) fn node_center(b: &BridgeSnapshot, top: f32, index: usize) -> (f32, f32) {
+    let hub = hub_index(b);
+    if index == hub {
+        (IX + IW / 2., top + HUB_Y)
+    } else {
+        let column = index - usize::from(index > hub);
+        let width = IW / (b.card.nodes.len() - 1) as f32;
+        (IX + width * (column as f32 + 0.5), top + PEER_Y)
+    }
+}
+
+pub(crate) fn bus_y(top: f32) -> f32 {
+    top + BUS_Y
+}
 
 #[derive(Clone, Debug)]
 pub(super) struct DetailBlock {
@@ -111,18 +134,7 @@ pub(super) fn draw_router_map(
     if b.card.nodes.is_empty() {
         return 12.;
     }
-    let hub_idx = b
-        .card
-        .nodes
-        .iter()
-        .position(|n| n.is_self)
-        .or_else(|| {
-            b.card
-                .nodes
-                .iter()
-                .position(|n| n.lane == b.card.viewer_lane())
-        })
-        .unwrap_or(0);
+    let hub_idx = hub_index(b);
     let hub = &b.card.nodes[hub_idx];
     let peers: Vec<(usize, &BridgeNode)> = b
         .card
@@ -132,8 +144,7 @@ pub(super) fn draw_router_map(
         .filter(|(i, _)| *i != hub_idx)
         .collect();
 
-    let hub_x = IX + IW / 2.;
-    let hub_y = y + 36.;
+    let (hub_x, hub_y) = node_center(b, y, hub_idx);
     let hub_ink = bridge_card::color(hub.lane, t);
     let cap_bold = sans(theme::row_caption_size(), t.bold);
     let cap_med = sans(theme::row_caption_size(), t.medium);
@@ -172,22 +183,21 @@ pub(super) fn draw_router_map(
         return SINGLE_MAP_H;
     }
 
-    let bus_y = hub_y + 46.;
-    let peer_y = bus_y + 30.;
+    let bus_y = bus_y(y);
     let count = peers.len();
     let col_w = IW / count as f32;
     let max_w = (col_w - 6.).max(24.);
 
     canvas.line(hub_x, hub_y + 38., hub_x, bus_y, 1.5, t.track);
-    let first_px = IX + col_w * 0.5;
-    let last_px = IX + col_w * (count as f32 - 0.5);
+    let first_px = node_center(b, y, peers[0].0).0;
+    let last_px = node_center(b, y, peers[count - 1].0).0;
     if count > 1 {
         canvas.line(first_px, bus_y, last_px, bus_y, 1.5, t.track);
     }
 
     let total_nodes = b.card.nodes.len();
-    for (col_idx, (orig_idx, peer)) in peers.iter().enumerate() {
-        let px = IX + col_w * (col_idx as f32 + 0.5);
+    for (orig_idx, peer) in peers {
+        let (px, peer_y) = node_center(b, y, orig_idx);
         let ink = bridge_card::color(peer.lane, t);
         canvas.line(px, bus_y, px, peer_y - 18., 1.5, t.track);
         canvas.rrect(

@@ -10,7 +10,7 @@ mod instrument_icons;
 mod instrument_mood;
 mod instrument_soak;
 pub mod kitty;
-mod node_map;
+pub(crate) mod node_map;
 pub mod observation;
 pub mod pictures;
 pub mod raster;

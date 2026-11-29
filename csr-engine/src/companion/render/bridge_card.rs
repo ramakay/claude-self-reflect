@@ -8,7 +8,7 @@ use crate::companion::bridge_view::{BridgeLane, BridgeNode, BridgeRow, BridgeSna
 use chrono::{Local, TimeZone};
 
 pub(crate) const TITLE: &str = "Bridge overview";
-pub(crate) const NODE_Y: f32 = 64.;
+const NODE_Y: f32 = 64.;
 pub(super) const ROW_TOP: f32 = 176.;
 const ITEM_H: f32 = 26.;
 
@@ -177,16 +177,23 @@ pub(super) fn color(lane: BridgeLane, t: &Tokens) -> Rgba {
     }
 }
 
-pub(crate) fn center(b: &BridgeSnapshot, index: usize) -> f32 {
+pub(crate) fn node_center(b: &BridgeSnapshot, top: f32, index: usize) -> (f32, f32) {
     let count = b.card.nodes.len().max(1);
     let col_w = IW / count as f32;
-    IX + col_w * (index as f32 + 0.5)
+    (IX + col_w * (index as f32 + 0.5), top + NODE_Y)
 }
 
-/// The link the arrival dot travels, in layout coordinates.
-pub(crate) fn route(b: &BridgeSnapshot, row: &BridgeRow, top: f32) -> Option<(f32, f32, f32)> {
-    let from = b
-        .card
+pub(crate) fn viewer_node(b: &BridgeSnapshot) -> Option<usize> {
+    b.card.nodes.iter().position(|n| n.is_self).or_else(|| {
+        b.card
+            .nodes
+            .iter()
+            .position(|n| n.lane == b.card.viewer_lane())
+    })
+}
+
+pub(crate) fn row_origin(b: &BridgeSnapshot, row: &BridgeRow) -> Option<usize> {
+    b.card
         .nodes
         .iter()
         .position(|n| n.sessions.contains(&row.origin_session))
@@ -195,13 +202,7 @@ pub(crate) fn route(b: &BridgeSnapshot, row: &BridgeRow, top: f32) -> Option<(f3
                 .nodes
                 .iter()
                 .position(|n| n.name.starts_with(&row.origin_label))
-        })?;
-    let to = b
-        .card
-        .nodes
-        .iter()
-        .position(|n| n.is_self || n.lane == b.card.viewer_lane())?;
-    (from != to).then(|| (center(b, from), center(b, to), top + NODE_Y))
+        })
 }
 
 pub(super) fn node_subline(n: &BridgeNode, is_last: bool, folded_nodes: usize) -> String {
@@ -345,12 +346,13 @@ pub(super) fn draw_nodes(
     t: &Tokens,
     node_hits: &mut Vec<(f32, f32, f32, f32)>,
 ) {
-    let cy = y + NODE_Y;
     let total = b.card.nodes.len();
     let col_w = IW / total.max(1) as f32;
     let max_text = (col_w - 4.).max(24.);
     if total > 1 {
-        canvas.line(center(b, 0), cy, center(b, total - 1), cy, 2., t.track);
+        let (first, cy) = node_center(b, y, 0);
+        let (last, _) = node_center(b, y, total - 1);
+        canvas.line(first, cy, last, cy, 2., t.track);
     }
     let name_bold = sans(theme::row_caption_size(), t.bold);
     let name_med = sans(theme::row_caption_size(), t.medium);
@@ -365,7 +367,7 @@ pub(super) fn draw_nodes(
         f.width(raw, name_med) > max_text && raw.contains(" (")
     });
     for (i, n) in b.card.nodes.iter().enumerate() {
-        let x = center(b, i);
+        let (x, cy) = node_center(b, y, i);
         let col_x = IX + col_w * i as f32;
         let ink = color(n.lane, t);
         canvas.rrect(x - 16., cy - 16., 32., 32., 8., mix(t.ground, ink, 0.15));
