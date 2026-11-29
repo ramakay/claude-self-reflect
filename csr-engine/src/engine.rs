@@ -3524,6 +3524,7 @@ mod tests {
 
     #[test]
     fn vector_gen_kill_switch_ignores_the_watermark() {
+        let _guard = crate::daemon::dream_cadence::env_test_guard();
         let (_tmp, index_dir, storage) = vg_fixture(true);
         let off = load_reconciled_gated(false, &storage, &index_dir, VG_N, 1, true, None)
             .unwrap()
@@ -3534,7 +3535,6 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(on.search.is_generation_served());
-        // The switch itself: CSR_NO_VECTOR_GEN=1 (only the value "1") turns it off.
         std::env::set_var("CSR_NO_VECTOR_GEN", "1");
         assert!(vector_gen_disabled());
         let by_env = load_reconciled_expecting(&storage, &index_dir, VG_N, 1, true, None)
