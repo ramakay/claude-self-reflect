@@ -23,6 +23,18 @@ pub struct Config {
 pub struct Defaults {
     pub timezone: String,
     pub watch_poll_secs: u64,
+    #[serde(default = "auto_handoff_enabled")]
+    pub auto_handoff: bool,
+    #[serde(default = "auto_handoff_margin")]
+    pub auto_handoff_margin_pct: f64,
+}
+
+fn auto_handoff_enabled() -> bool {
+    true
+}
+
+fn auto_handoff_margin() -> f64 {
+    5.
 }
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -76,6 +88,8 @@ pub enum Gate {
         unknown_exit: i32,
         on_unknown: Unknown,
         when: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        min_left_pct: Option<f64>,
     },
     Reading {
         group: String,

@@ -1,17 +1,38 @@
 use super::*;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 
-// The pane relay runs outside model calls. Serialize meter transitions across
-// panes and persist an idempotency key before advancing the observed state.
-pub(in crate::bridge) fn poll(keep: &Path, now: f64) {
-    static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
-    let Ok(mut last) = LAST.try_lock() else {
-        return;
-    };
-    if last.is_some_and(|at| at.elapsed().as_secs() < 60) {
+const POLL_SECS: u64 = 60;
+
+pub(crate) fn spawn_for_daemon(
+    keep: PathBuf,
+    projects: PathBuf,
+    shutdown: Arc<AtomicBool>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            if shutdown.load(Ordering::SeqCst) {
+                return;
+            }
+            let (keep, projects) = (keep.clone(), projects.clone());
+            let _ = tokio::task::spawn_blocking(move || poll(&keep, &projects, store::now_secs()))
+                .await;
+            for _ in 0..POLL_SECS {
+                if shutdown.load(Ordering::SeqCst) {
+                    return;
+                }
+                tokio::time::sleep(crate::runtime::loop_tick(1)).await;
+            }
+        }
+    })
+}
+
+fn poll(keep: &Path, projects: &Path, now: f64) {
+    if !scope::is_enabled(keep) {
         return;
     }
-    *last = Some(std::time::Instant::now());
-    drop(last);
     let Ok(entries) = fs::read_dir(keep.join("bridge-leads")) else {
         return;
     };
@@ -26,18 +47,22 @@ pub(in crate::bridge) fn poll(keep: &Path, now: f64) {
         else {
             continue;
         };
-        if state.room.is_empty() || state.ended || now - state.checked_at < 60. {
+        if state.room.is_empty() || !due(&state, now) {
             continue;
         }
-        if let Err(e) = refresh(keep, &state.room, now) {
+        if let Err(e) = refresh(keep, projects, &state.room, now) {
             eprintln!("bridge: checking lead: {e}");
         }
     }
 }
 
-fn refresh(keep: &Path, room: &str, now: f64) -> Result<()> {
-    let Some(mut state) = record(keep, room)?.filter(|s| !s.ended && now - s.checked_at >= 60.)
-    else {
+fn due(state: &RoomLead, now: f64) -> bool {
+    !state.ended
+        && (now - state.checked_at >= POLL_SECS as f64 || (state.automatic && !state.announced))
+}
+
+fn refresh(keep: &Path, projects: &Path, room: &str, now: f64) -> Result<()> {
+    let Some(state) = record(keep, room)?.filter(|s| due(s, now)) else {
         return Ok(());
     };
     let db = BridgeStore::open_for_hook(&store::default_path(keep))?;
@@ -50,31 +75,208 @@ fn refresh(keep: &Path, room: &str, now: f64) -> Result<()> {
         return ended(keep, room, &state.lead.session);
     }
     let root = config::repo_root(Path::new(&state.lead.worktree))?;
-    let info = identity::load_with_keep(keep, &db, None, &state.lead)?;
-    state
-        .labels
-        .insert(state.lead.provider.as_str().into(), info.label.clone());
-    state.info = Some(info);
+    let info = identity::load_with_keep(keep, &db, Some(projects), &state.lead)?;
+    let mut labels = state.labels.clone();
+    labels.insert(state.lead.provider.as_str().into(), info.label.clone());
     let cfg = config::load(keep, &root)?.config;
-    let quota = report::quotas(&cfg, keep, None, &state.labels)?;
-    let _guard = room_lock(keep, room, true)?;
-    let Some(mut latest) = record(keep, room)?
-        .filter(|s| !s.ended && s.since == state.since && s.checked_at == state.checked_at)
-    else {
+    let quota = report::quotas_at(&cfg, keep, None, &labels, now)?;
+    let _take = take_lock(keep, room, false)?;
+    let guard = room_lock(keep, room, true)?;
+    let Some(mut state) = record(keep, room)?.filter(|latest| {
+        due(latest, now)
+            && latest.lead == state.lead
+            && latest.since == state.since
+            && latest.checked_at == state.checked_at
+            && scope::is_enabled(keep)
+    }) else {
         return Ok(());
     };
-    latest.labels = state.labels;
-    latest.info = state.info;
-    let mut state = latest;
-    for (lane, available) in quota.available {
-        if available && state.available.get(&lane) == Some(&false) {
-            let left = quota.left[&lane];
-            let display = state.labels.get(&lane).cloned().unwrap_or_else(|| {
-                Provider::parse(&lane).map_or_else(|| lane.clone(), |p| label(p, None))
+    state.labels = labels;
+    state.info = Some(info);
+    if state.automatic && !state.announced {
+        let runs = run_state::list(keep)?;
+        let caller = BoundCaller {
+            room: room.into(),
+            origin: state.lead.clone(),
+        };
+        announce(keep, &db, &caller, &mut state, &runs)?;
+        drop(guard);
+        return sync_states(keep, &runs, &state);
+    }
+    notify_recovery(keep, &db, &mut state, &quota, now)?;
+    let provider = state.lead.provider;
+    let margin = cfg.defaults.auto_handoff_margin_pct;
+    let headroom = quota.headroom.get(provider.as_str());
+    if headroom.is_some_and(|left| *left >= margin)
+        && quota.available.get(provider.as_str()) == Some(&true)
+    {
+        state.force_hold = false;
+        state.blocked_since = None;
+    }
+    if cfg.defaults.auto_handoff && !state.force_hold && headroom.is_some_and(|left| *left < margin)
+    {
+        let runs = run_state::list(keep)?;
+        if let Some(candidate) = best_candidate(keep, &state, &quota, &runs, now)? {
+            let current_left = display_percent(quota.left[provider.as_str()]);
+            let next_left = display_percent(quota.left[candidate.provider.as_str()]);
+            let current_name = provider.display_name();
+            let next_name = candidate.provider.display_name();
+            let message = format!(
+                "lead moved from {current_name} ({current_left}% left) to {next_name} ({next_left}% left); {current_name} now observes"
+            );
+            let caller = BoundCaller {
+                room: room.into(),
+                origin: candidate,
+            };
+            let mut labels = state.labels.clone();
+            labels.insert(
+                caller.origin.provider.as_str().into(),
+                identity::load(&db, &caller.origin)?.label,
+            );
+            let state = Transfer {
+                keep,
+                projects,
+                db: &db,
+                caller: &caller,
+                runs: &runs,
+                prior: Some(state),
+            }
+            .record(
+                now,
+                labels,
+                quota,
+                &message,
+                TakeMode::Automatic {
+                    recovery_at: margin,
+                },
+            )?;
+            drop(guard);
+            return sync_states(keep, &runs, &state);
+        }
+        if state.blocked_since.is_none() {
+            post_blocker(keep, &db, &state, &quota, now)?;
+            state.blocked_since = Some(now);
+        }
+    }
+    state.checked_at = now;
+    save(keep, room, &state)
+}
+
+fn best_candidate(
+    keep: &Path,
+    state: &RoomLead,
+    quota: &report::Quotas,
+    runs: &[Run],
+    now: f64,
+) -> Result<Option<Origin>> {
+    Ok(
+        store::read_room_peers(&store::default_path(keep), &state.room, now)?
+            .into_iter()
+            .filter(|peer| {
+                let lane = peer.provider.as_str();
+                peer.provider != state.lead.provider
+                    && !state.recovering.contains_key(lane)
+                    && quota.available.get(lane) == Some(&true)
+                    && quota.headroom.get(lane).is_some_and(|left| *left > 0.)
+                    && peer
+                        .agent_pid
+                        .zip(peer.agent_started_at)
+                        .is_some_and(|(pid, start)| {
+                            let chain = scope::ancestor_chain(pid);
+                            chain
+                                .first()
+                                .is_some_and(|p| p.pid == pid && p.started_at_us == start)
+                                && !worker_session(runs, &peer.session, &chain)
+                        })
+            })
+            .max_by(|a, b| {
+                quota.left[a.provider.as_str()]
+                    .total_cmp(&quota.left[b.provider.as_str()])
+                    .then_with(|| a.last_seen.total_cmp(&b.last_seen))
+                    .then_with(|| b.session.cmp(&a.session))
+            })
+            .map(|p| Origin {
+                provider: p.provider,
+                session: p.session,
+                worktree: p.worktree,
+            }),
+    )
+}
+
+fn post_blocker(
+    keep: &Path,
+    db: &BridgeStore,
+    state: &RoomLead,
+    quota: &report::Quotas,
+    now: f64,
+) -> Result<()> {
+    let details: Vec<_> = [Provider::Claude, Provider::Codex, Provider::Agy]
+        .into_iter()
+        .map(|provider| {
+            let lane = provider.as_str();
+            let left = quota.left.get(lane).map_or_else(
+                || "unknown quota".into(),
+                |left| format!("{}% left", display_percent(*left)),
+            );
+            let reset = quota
+                .resets
+                .get(lane)
+                .map(String::as_str)
+                .unwrap_or("unknown");
+            format!("{} ({left}, resets {reset})", provider.display_name())
+        })
+        .collect();
+    db.publish(
+        PublishRequest {
+            room: state.room.clone(),
+            origin: state.lead.clone(),
+            to: None,
+            kind: ItemKind::Blocker,
+            summary: format!("No live lead candidate. {}", details.join(", ")),
+            data: serde_json::json!({"auto_handoff":true}),
+            trust: Trust::Observed,
+            body: None,
+            event_key: format!(
+                "auto-lead-blocked:{}:{}",
+                state.since.to_bits(),
+                state.checked_at.to_bits()
+            ),
+            caused_by: None,
+            observed_at: now,
+            ttl_secs: None,
+            enforce_body_cap: true,
+        },
+        Some(keep),
+    )?;
+    Ok(())
+}
+
+fn display_percent(value: f64) -> String {
+    format!("{value:.1}").trim_end_matches(".0").to_owned()
+}
+
+fn notify_recovery(
+    keep: &Path,
+    db: &BridgeStore,
+    state: &mut RoomLead,
+    quota: &report::Quotas,
+    now: f64,
+) -> Result<()> {
+    for (lane, available) in &quota.available {
+        let Some(left) = quota.left.get(lane) else {
+            continue;
+        };
+        let pending = state.recovering.get(lane);
+        let recovered = pending.map_or(state.available.get(lane) == Some(&false), |margin| {
+            quota.headroom.get(lane).is_some_and(|left| left >= margin)
+        });
+        if *available && recovered {
+            let display = state.labels.get(lane).cloned().unwrap_or_else(|| {
+                Provider::parse(lane).map_or_else(|| lane.clone(), |p| label(p, None))
             });
             db.publish(
                 PublishRequest {
-                    room: room.into(),
+                    room: state.room.clone(),
                     origin: state.lead.clone(),
                     to: Some(state.lead.session.clone()),
                     kind: ItemKind::ContextState,
@@ -82,7 +284,11 @@ fn refresh(keep: &Path, room: &str, now: f64) -> Result<()> {
                     data: serde_json::json!({"local_weekly_gate":true}),
                     trust: Trust::Observed,
                     body: None,
-                    event_key: format!("weekly-gate:{room}:{lane}:{}", state.checked_at.to_bits()),
+                    event_key: format!(
+                        "weekly-gate:{}:{lane}:{}",
+                        state.room,
+                        state.checked_at.to_bits()
+                    ),
                     caused_by: None,
                     observed_at: now,
                     ttl_secs: None,
@@ -90,11 +296,11 @@ fn refresh(keep: &Path, room: &str, now: f64) -> Result<()> {
                 },
                 Some(keep),
             )?;
+            state.recovering.remove(lane);
         }
-        state.available.insert(lane, available);
+        state.available.insert(lane.clone(), *available);
     }
-    state.checked_at = now;
-    save(keep, room, &state)
+    Ok(())
 }
 
 pub(in crate::bridge) struct Duty {
@@ -146,6 +352,10 @@ impl Drop for Duty {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "auto_tests.rs"]
+mod auto_tests;
 
 #[cfg(test)]
 mod tests {
@@ -216,7 +426,7 @@ mod tests {
         assert!(refreshed.contains("Read the updated manifest."));
         assert!(!refreshed.contains("Always check the export."));
         for at in [now, now + 61.] {
-            refresh(&keep, &room, at).unwrap();
+            refresh(&keep, &projects, &room, at).unwrap();
         }
         let rows = db
             .pull_list(&owner.session, &room, None, None, 20, now)
@@ -251,7 +461,7 @@ mod tests {
         );
         save(&keep, &room, &active).unwrap();
         store::explicit_join(&db, &room, &owner, Some((u32::MAX, 1)), now).unwrap();
-        refresh(&keep, &room, now + 122.).unwrap();
+        refresh(&keep, &projects, &room, now + 122.).unwrap();
         assert!(current(&keep, &room).is_none());
         let closed = record(&keep, &room).unwrap().unwrap();
         assert!(closed.ended && closed.closing_note.contains("Verify running on 33554092"));

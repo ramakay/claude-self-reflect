@@ -1,7 +1,6 @@
 use super::schema::{Builder, Config, Gate, Unknown};
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use std::{
     path::Path,
     process::{Command, Output},
@@ -71,6 +70,45 @@ pub struct Reading {
     pub message: String,
     pub blocked: bool,
 }
+
+pub(super) struct LocalReading {
+    pub left: f64,
+    pub age: f64,
+    pub resets: Option<f64>,
+}
+
+pub(super) fn local_reading(
+    keep: &Path,
+    group: &str,
+    window: &str,
+    max_age_secs: u64,
+    now: f64,
+) -> Option<LocalReading> {
+    let (at, left, resets) = if group == "Claude" && window == "weekly" {
+        use crate::companion::forecast;
+        let sample = forecast::last_of(&keep.join(forecast::FILE), "seven_day")?;
+        (sample.at, 100. - sample.used, Some(sample.resets))
+    } else {
+        let r = crate::companion::paths::read_json(&keep.join("agy-usage.json"));
+        let group = r["groups"]
+            .as_array()?
+            .iter()
+            .find(|g| g["name"] == group)?;
+        let bucket = group["buckets"]
+            .as_array()?
+            .iter()
+            .find(|b| b["window"] == window)?;
+        (
+            r["at"].as_f64()?,
+            100. * bucket["left"].as_f64()?,
+            bucket["resets"].as_f64(),
+        )
+    };
+    let age = now - at;
+    ((0.0..=100.0).contains(&left) && (0.0..=max_age_secs as f64).contains(&age))
+        .then_some(LocalReading { left, age, resets })
+}
+
 pub fn readings(
     c: &Config,
     keep: &Path,
@@ -91,6 +129,7 @@ pub fn readings(
                 on_unknown,
                 block_exit,
                 unknown_exit,
+                ..
             } => {
                 if phase != "now" && !when.iter().any(|p| p == phase) {
                     continue;
@@ -141,36 +180,11 @@ pub fn readings(
                 max_age_secs,
                 min_left_pct,
             } => {
-                let r = crate::companion::paths::read_json(&keep.join("agy-usage.json"));
-                let bucket = r["groups"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .find(|g| g["name"].as_str() == Some(group))
-                    .and_then(|g| g["buckets"].as_array())
-                    .into_iter()
-                    .flatten()
-                    .find(|b| b["window"].as_str() == Some(window));
-                let reading = if group == "Claude" && window == "weekly" {
-                    use crate::companion::forecast;
-                    forecast::last_of(&keep.join(forecast::FILE), "seven_day")
-                        .map(|s| (s.at, 1. - s.used / 100.))
-                } else {
-                    r["at"]
-                        .as_f64()
-                        .zip(bucket.and_then(|b| Value::as_f64(&b["left"])))
-                };
-                let age = super::store::now_secs() - reading.map_or(0., |(at, _)| at);
-                match reading.map(|(_, left)| left) {
-                    Some(v)
-                        if (0.0..=1.0).contains(&v)
-                            && (0.0..=*max_age_secs as f64).contains(&age) =>
-                    {
-                        (
-                            v * 100.0 < *min_left_pct,
-                            format!("{:.1}% left, {age:.0}s old", v * 100.0),
-                        )
-                    }
+                match local_reading(keep, group, window, *max_age_secs, super::store::now_secs()) {
+                    Some(LocalReading { left, age, .. }) => (
+                        left < *min_left_pct,
+                        format!("{left:.1}% left, {age:.0}s old"),
+                    ),
                     _ => (true, "gate unknown: missing or stale reading".into()),
                 }
             }

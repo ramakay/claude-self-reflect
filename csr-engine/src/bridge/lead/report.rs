@@ -37,6 +37,31 @@ pub(super) struct Quotas {
     pub summary: String,
     pub available: BTreeMap<String, bool>,
     pub left: BTreeMap<String, f64>,
+    pub headroom: BTreeMap<String, f64>,
+    pub resets: BTreeMap<String, String>,
+}
+
+fn command_floor(provider: Provider, argv: &[String]) -> Option<f64> {
+    match (provider, Path::new(argv.first()?).file_name()?.to_str()?) {
+        (Provider::Codex, "codex-job.sh") if argv.get(1).is_some_and(|s| s == "usage") => {
+            let ceiling = std::env::var("CODEX_USAGE_CEILING").unwrap_or_else(|_| "90".into());
+            let ceiling: f64 = ceiling.parse().ok()?;
+            (0.0..=100.0).contains(&ceiling).then_some(100. - ceiling)
+        }
+        (Provider::Claude, "claude-usage.sh") => {
+            let cap: f64 = argv.windows(2).find(|args| args[0] == "--cap")?[1]
+                .parse()
+                .ok()?;
+            (0.0..=100.0).contains(&cap).then_some(100. - cap)
+        }
+        _ => None,
+    }
+}
+
+fn command_reset(message: &str) -> Option<String> {
+    let (_, reset) = message.split_once("; resets ")?;
+    let reset = reset.split(';').next()?.trim();
+    (reset != "?" && !reset.is_empty()).then(|| item::truncate_utf8(&clean(reset), 36).to_owned())
 }
 
 pub(super) fn quotas(
@@ -45,9 +70,21 @@ pub(super) fn quotas(
     taker: Option<Provider>,
     labels: &BTreeMap<String, String>,
 ) -> Result<Quotas> {
+    quotas_at(cfg, keep, taker, labels, store::now_secs())
+}
+
+pub(super) fn quotas_at(
+    cfg: &Config,
+    keep: &Path,
+    taker: Option<Provider>,
+    labels: &BTreeMap<String, String>,
+    now: f64,
+) -> Result<Quotas> {
     let mut rows = Vec::new();
     let mut available = BTreeMap::new();
     let mut percentages = BTreeMap::new();
+    let mut headroom = BTreeMap::new();
+    let mut resets = BTreeMap::new();
     for provider in [Provider::Claude, Provider::Codex, Provider::Agy] {
         let display = labels
             .get(provider.as_str())
@@ -80,19 +117,68 @@ pub(super) fn quotas(
                 names.insert(key.clone());
             }
         }
-        let readings = gates::readings(
-            cfg,
-            keep,
-            &names.into_iter().collect::<Vec<_>>(),
-            "lead handoff",
-            "now",
-        )?;
-        let left = readings
-            .iter()
-            .filter_map(|r| percent_left(&r.message))
-            .reduce(f64::min);
-        let allowed = left.is_some_and(|pct| provider != Provider::Claude || pct > 20.)
-            && readings.iter().all(|r| !r.blocked);
+        let mut tightest: Option<(f64, Option<String>)> = None;
+        let mut margin = None::<f64>;
+        let mut allowed = true;
+        let mut missing = false;
+        for name in names {
+            let (left, reset, floor, blocked) = match &cfg.gates[&name] {
+                Gate::Reading {
+                    group,
+                    window,
+                    min_left_pct,
+                    max_age_secs,
+                } => {
+                    let reading = gates::local_reading(keep, group, window, *max_age_secs, now)
+                        .filter(|reading| reading.resets.is_none_or(|reset| reset > now));
+                    let reset = reading
+                        .as_ref()
+                        .and_then(|reading| reading.resets)
+                        .and_then(|at| chrono::DateTime::from_timestamp(at as i64, 0))
+                        .map(|at| {
+                            at.with_timezone(&chrono::Local)
+                                .format("%a %b %d %H:%M %Z")
+                                .to_string()
+                        });
+                    let left = reading.map(|reading| reading.left);
+                    (
+                        left,
+                        reset,
+                        Some(*min_left_pct),
+                        left.is_none_or(|pct| pct <= *min_left_pct),
+                    )
+                }
+                Gate::Command {
+                    argv, min_left_pct, ..
+                } => {
+                    let readings = gates::readings(cfg, keep, &[name], "lead handoff", "now")?;
+                    let reading = &readings[0];
+                    let left = percent_left(&reading.message);
+                    let floor = min_left_pct.or_else(|| command_floor(provider, argv));
+                    (
+                        left,
+                        command_reset(&reading.message),
+                        floor,
+                        reading.blocked,
+                    )
+                }
+                Gate::BuilderFree { .. } => continue,
+            };
+            allowed &= !blocked;
+            if let Some(left) = left {
+                if tightest.as_ref().is_none_or(|(pct, _)| left < *pct) {
+                    tightest = Some((left, reset));
+                }
+                if let Some(floor) = floor {
+                    margin = Some(margin.map_or(left - floor, |m| m.min(left - floor)));
+                    allowed &= left > floor;
+                }
+            } else if floor.is_some() {
+                missing = true;
+            }
+        }
+        let (left, reset) = tightest.unzip();
+        let allowed = allowed && left.is_some() && !missing;
         let amount = left
             .map(|v| format!("{v:.1}% left"))
             .unwrap_or_else(|| "weekly quota unknown".into());
@@ -103,21 +189,33 @@ pub(super) fn quotas(
         if let Some(left) = left {
             let lane = provider.as_str().to_owned();
             available.insert(lane.clone(), allowed);
-            percentages.insert(lane, left);
+            if !missing {
+                percentages.insert(lane.clone(), left);
+                if let Some(margin) = margin {
+                    headroom.insert(lane.clone(), margin);
+                }
+                if let Some(reset) = reset.flatten() {
+                    resets.insert(lane, reset);
+                }
+            }
         }
-        let duty = if provider == Provider::Claude && !allowed {
-            " (review or retrieval only)"
-        } else if !allowed {
-            " (unavailable for assignment)"
-        } else {
-            ""
-        };
+        // Keep the conservative assignment advice in the handoff report.
+        let duty =
+            if provider == Provider::Claude && (!allowed || left.is_some_and(|pct| pct <= 20.)) {
+                " (review or retrieval only)"
+            } else if !allowed {
+                " (unavailable for assignment)"
+            } else {
+                ""
+            };
         rows.push(format!("{display} {amount}{duty}"));
     }
     Ok(Quotas {
         summary: rows.join(", "),
         available,
         left: percentages,
+        headroom,
+        resets,
     })
 }
 
