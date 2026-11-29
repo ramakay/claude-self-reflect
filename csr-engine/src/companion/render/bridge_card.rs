@@ -4,16 +4,36 @@ use super::instrument::{panel, single, IW, IX, P};
 use super::instrument_gfx::*;
 use super::observation::ObsCard;
 use super::theme::{self, Tokens, S2};
+use crate::companion::bridge_view::node_status;
 use crate::companion::bridge_view::{BridgeLane, BridgeNode, BridgeRow, BridgeSnapshot};
 use chrono::{Local, TimeZone};
 
 pub(crate) const TITLE: &str = "Bridge overview";
-pub(crate) const NODE_Y: f32 = 64.;
+const NODE_Y: f32 = 64.;
 pub(super) const ROW_TOP: f32 = 176.;
 const ITEM_H: f32 = 26.;
+const NEXT_ROW: f32 = 16.;
+const STOP_ROW: f32 = 16.;
+
+fn has_next(b: &BridgeSnapshot) -> bool {
+    b.card
+        .nodes
+        .iter()
+        .any(|node| b.card.next_for(node).is_some())
+}
+
+fn node_bottom(b: &BridgeSnapshot) -> f32 {
+    let stops = b
+        .card
+        .nodes
+        .iter()
+        .filter(|node| manual_stop_attribution(node).is_some())
+        .count();
+    ROW_TOP + if has_next(b) { NEXT_ROW } else { 0. } + STOP_ROW * stops as f32
+}
 
 pub(crate) fn compact(b: &BridgeSnapshot) -> bool {
-    if b.card.has_live_run {
+    if b.card.has_live_run || has_next(b) {
         return false;
     }
     let non_neon: usize = b
@@ -92,13 +112,13 @@ pub(crate) fn reading_age(at: f64, now: f64) -> String {
 
 pub(super) fn deadlines(b: &BridgeSnapshot, context_at: Option<f64>, now: f64, due: &mut Vec<f64>) {
     let minute = |at: f64| at + 60. * (((now - at).max(0.) / 60.).floor() + 1.);
-    due.extend(
-        b.card
-            .nodes
-            .iter()
-            .filter_map(|n| n.working_since)
-            .map(minute),
-    );
+    for node in &b.card.nodes {
+        if uses_peer_status(b, node) {
+            node_status::deadlines(node, now, due);
+        } else if let Some(at) = node.working_since {
+            due.push(minute(at));
+        }
+    }
     for at in context_at
         .into_iter()
         .chain(b.context_windows.iter().map(|w| w.observed_at))
@@ -165,7 +185,7 @@ pub(super) fn height(b: &BridgeSnapshot) -> f32 {
     if compact(b) {
         return 8. + meters + 2. + theme::row_body_line() + 4.;
     }
-    ROW_TOP + 10. + meters + 8. + list_height(b) + 28.
+    node_bottom(b) + 10. + meters + 8. + list_height(b) + 28.
 }
 
 pub(super) fn color(lane: BridgeLane, t: &Tokens) -> Rgba {
@@ -177,16 +197,23 @@ pub(super) fn color(lane: BridgeLane, t: &Tokens) -> Rgba {
     }
 }
 
-pub(crate) fn center(b: &BridgeSnapshot, index: usize) -> f32 {
+pub(crate) fn node_center(b: &BridgeSnapshot, top: f32, index: usize) -> (f32, f32) {
     let count = b.card.nodes.len().max(1);
     let col_w = IW / count as f32;
-    IX + col_w * (index as f32 + 0.5)
+    (IX + col_w * (index as f32 + 0.5), top + NODE_Y)
 }
 
-/// The link the arrival dot travels, in layout coordinates.
-pub(crate) fn route(b: &BridgeSnapshot, row: &BridgeRow, top: f32) -> Option<(f32, f32, f32)> {
-    let from = b
-        .card
+pub(crate) fn viewer_node(b: &BridgeSnapshot) -> Option<usize> {
+    b.card.nodes.iter().position(|n| n.is_self).or_else(|| {
+        b.card
+            .nodes
+            .iter()
+            .position(|n| n.lane == b.card.viewer_lane())
+    })
+}
+
+pub(crate) fn row_origin(b: &BridgeSnapshot, row: &BridgeRow) -> Option<usize> {
+    b.card
         .nodes
         .iter()
         .position(|n| n.sessions.contains(&row.origin_session))
@@ -195,20 +222,24 @@ pub(crate) fn route(b: &BridgeSnapshot, row: &BridgeRow, top: f32) -> Option<(f3
                 .nodes
                 .iter()
                 .position(|n| n.name.starts_with(&row.origin_label))
-        })?;
-    let to = b
-        .card
-        .nodes
-        .iter()
-        .position(|n| n.is_self || n.lane == b.card.viewer_lane())?;
-    (from != to).then(|| (center(b, from), center(b, to), top + NODE_Y))
+        })
 }
 
-pub(super) fn node_subline(n: &BridgeNode, is_last: bool, folded_nodes: usize) -> String {
+pub(super) fn node_subline(
+    n: &BridgeNode,
+    is_last: bool,
+    folded_nodes: usize,
+    bridge: bool,
+) -> String {
     let fold = n
         .fold_words()
         .or_else(|| (is_last && folded_nodes > 0).then(|| format!("+{folded_nodes} more")));
-    match (n.role.as_deref(), fold) {
+    let role = if bridge {
+        n.routing_role.map(|job| job.label()).or(n.role.as_deref())
+    } else {
+        n.role.as_deref()
+    };
+    match (role, fold) {
         (Some(role), Some(f)) => format!("{role} · {f}"),
         (Some(role), None) => role.to_owned(),
         (None, Some(f)) => f,
@@ -217,7 +248,36 @@ pub(super) fn node_subline(n: &BridgeNode, is_last: bool, folded_nodes: usize) -
     }
 }
 
-pub(super) fn activity(n: &BridgeNode, now: f64) -> String {
+fn next_line(b: &BridgeSnapshot, n: &BridgeNode) -> Option<String> {
+    b.card.next_for(n).map(|task| format!("next: {task}"))
+}
+
+pub(super) fn routing_line(b: &BridgeSnapshot, n: &BridgeNode) -> Option<String> {
+    if let Some(next) = next_line(b, n) {
+        return Some(next);
+    }
+    if let Some(rank) = n.routing_rank {
+        let suffix = match (rank % 100, rank % 10) {
+            (11..=13, _) => "th",
+            (_, 1) => "st",
+            (_, 2) => "nd",
+            (_, 3) => "rd",
+            _ => "th",
+        };
+        return Some(format!("{rank}{suffix}"));
+    }
+    n.routing_reason.clone()
+}
+
+pub(super) fn uses_peer_status(b: &BridgeSnapshot, n: &BridgeNode) -> bool {
+    b.enabled && !n.is_self
+}
+
+pub(super) fn manual_stop_attribution(n: &BridgeNode) -> Option<&str> {
+    n.state.starts_with("stopped by ").then_some(&n.state)
+}
+
+fn legacy_activity(n: &BridgeNode, now: f64) -> String {
     if let Some(elapsed) = n.compacting_seconds {
         format!("Compacting · {elapsed}s")
     } else if let Some(at) = n.working_since {
@@ -229,30 +289,63 @@ pub(super) fn activity(n: &BridgeNode, now: f64) -> String {
     }
 }
 
-pub(super) fn node_state_line(n: &BridgeNode, now: f64) -> String {
-    let act = activity(n, now);
-    if n.state == "running" && !act.is_empty() && act != "idle" {
-        return act;
-    }
-    if !n.state.is_empty() && !act.is_empty() && act != "idle" && n.state != act {
-        format!("{} · {act}", n.state)
-    } else if !n.state.is_empty() {
-        n.state.clone()
+pub(super) fn legacy_state_line(n: &BridgeNode, now: f64) -> String {
+    let activity = legacy_activity(n, now);
+    let active = !activity.is_empty() && activity != "idle";
+    if n.state.is_empty() || (n.state == "running" && active) {
+        activity
+    } else if active && n.state != activity {
+        format!("{} · {activity}", n.state)
     } else {
-        act
+        n.state.clone()
     }
 }
 
-pub(super) fn node_lines(b: &BridgeSnapshot, now: f64) -> Vec<String> {
+fn legacy_draw_lines(n: &BridgeNode, now: f64) -> [Option<String>; 2] {
+    let activity = legacy_activity(n, now);
+    let show_state =
+        !n.state.is_empty() && !(n.state == "running" && activity.starts_with("working"));
+    let show_activity =
+        !activity.is_empty() && activity != n.state && (activity != "idle" || !show_state);
+    [
+        show_state.then(|| n.state.clone()),
+        show_activity.then_some(activity),
+    ]
+}
+
+pub(super) fn node_display_lines(
+    b: &BridgeSnapshot,
+    n: &BridgeNode,
+    now: f64,
+) -> impl Iterator<Item = String> {
+    let lines = if uses_peer_status(b, n) {
+        let (state, time) = node_status::lines(n, now);
+        let context = || {
+            (n.state.starts_with("window ") || n.state.starts_with("context "))
+                .then(|| n.state.clone())
+        };
+        [Some(state), time.or_else(context)]
+    } else {
+        legacy_draw_lines(n, now)
+    };
+    lines.into_iter().flatten().filter(|s| !s.is_empty())
+}
+
+pub(super) fn node_lines(b: &BridgeSnapshot, now: f64, bridge: bool) -> Vec<String> {
     let mut lines = Vec::new();
     let total = b.card.nodes.len();
     for (index, n) in b.card.nodes.iter().enumerate() {
-        let sub = node_subline(n, index + 1 == total, b.card.folded_nodes);
-        let state = node_state_line(n, now);
+        let sub = node_subline(n, index + 1 == total, b.card.folded_nodes, bridge);
         let title = if n.name.is_empty() {
             n.harness.as_str()
         } else {
             n.name.as_str()
+        };
+        let peer_status = uses_peer_status(b, n);
+        let state = if peer_status {
+            String::new()
+        } else {
+            legacy_state_line(n, now)
         };
         lines.push(
             [title, sub.as_str(), state.as_str()]
@@ -261,6 +354,14 @@ pub(super) fn node_lines(b: &BridgeSnapshot, now: f64) -> Vec<String> {
                 .collect::<Vec<_>>()
                 .join(" · "),
         );
+        if peer_status {
+            lines.extend(node_display_lines(b, n, now));
+        }
+        lines.extend(if bridge {
+            routing_line(b, n)
+        } else {
+            next_line(b, n)
+        });
     }
     lines
 }
@@ -275,7 +376,7 @@ pub(super) fn text_rows(b: &BridgeSnapshot, cols: usize, now: f64) -> Vec<String
             .collect();
     }
     lines.push(format!("Bridge · {}", header(b)));
-    lines.extend(node_lines(b, now));
+    lines.extend(node_lines(b, now, false));
     lines.push(state_words(b));
     if b.enabled {
         if let Some(r) = b.card.first_waiting().and_then(|i| b.rows.get(i)) {
@@ -345,12 +446,13 @@ pub(super) fn draw_nodes(
     t: &Tokens,
     node_hits: &mut Vec<(f32, f32, f32, f32)>,
 ) {
-    let cy = y + NODE_Y;
     let total = b.card.nodes.len();
     let col_w = IW / total.max(1) as f32;
     let max_text = (col_w - 4.).max(24.);
     if total > 1 {
-        canvas.line(center(b, 0), cy, center(b, total - 1), cy, 2., t.track);
+        let (first, cy) = node_center(b, y, 0);
+        let (last, _) = node_center(b, y, total - 1);
+        canvas.line(first, cy, last, cy, 2., t.track);
     }
     let name_bold = sans(theme::row_caption_size(), t.bold);
     let name_med = sans(theme::row_caption_size(), t.medium);
@@ -365,11 +467,14 @@ pub(super) fn draw_nodes(
         f.width(raw, name_med) > max_text && raw.contains(" (")
     });
     for (i, n) in b.card.nodes.iter().enumerate() {
-        let x = center(b, i);
+        let (x, cy) = node_center(b, y, i);
         let col_x = IX + col_w * i as f32;
         let ink = color(n.lane, t);
+        let next = next_line(b, n);
         canvas.rrect(x - 16., cy - 16., 32., 32., 8., mix(t.ground, ink, 0.15));
-        if n.is_self || n.working_since.is_some() {
+        if next.is_some() {
+            canvas.rrect_line(x - 20., cy - 20., 40., 40., 10., t.asked, 2.5);
+        } else if n.is_self || n.working_since.is_some() {
             canvas.rrect_line(x - 20., cy - 20., 40., 40., 10., ink, 1.5);
         }
         super::vendor_marks::centered(canvas, n.lane.into(), x, cy, 32., t);
@@ -422,7 +527,7 @@ pub(super) fn draw_nodes(
             );
             next_y += 17.;
         }
-        let sub = node_subline(n, i + 1 == total, b.card.folded_nodes);
+        let sub = node_subline(n, i + 1 == total, b.card.folded_nodes, false);
         if !sub.is_empty() {
             canvas.text(
                 f,
@@ -435,27 +540,19 @@ pub(super) fn draw_nodes(
             );
             next_y += 16.;
         }
-        let act = activity(n, now);
-        let mut state_lines: Vec<String> = Vec::new();
-        if !n.state.is_empty() && !(n.state == "running" && act.starts_with("working")) {
-            let s = if f.width(&n.state, meta_st) <= max_text {
-                n.state.clone()
-            } else {
-                n.state
-                    .strip_prefix("Neon ")
+        for line in node_display_lines(b, n, now) {
+            let display = if manual_stop_attribution(n) == Some(line.as_str()) {
+                "stopped"
+            } else if n.lane == BridgeLane::Neon && f.width(&line, meta_st) > max_text {
+                line.strip_prefix("Neon ")
                     .and_then(|s| s.split(" · ").next())
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| n.state.clone())
+                    .unwrap_or(&line)
+            } else {
+                &line
             };
-            state_lines.push(s);
-        }
-        if !act.is_empty() && !(act == "idle" && !state_lines.is_empty()) && act != n.state {
-            state_lines.push(act);
-        }
-        for line in state_lines.into_iter().take(2) {
             canvas.text(
                 f,
-                &f.fit(&line, meta_st, max_text),
+                &f.fit(display, meta_st, max_text),
                 x,
                 next_y,
                 meta_st,
@@ -463,6 +560,17 @@ pub(super) fn draw_nodes(
                 A::M,
             );
             next_y += 15.;
+        }
+        if let Some(next) = next {
+            canvas.text(
+                f,
+                &f.fit(&next, role_st, max_text),
+                x,
+                next_y,
+                role_st,
+                t.asked,
+                A::M,
+            );
         }
     }
 }
@@ -547,7 +655,22 @@ pub(super) fn draw(
     draw_nodes(canvas, f, b, y, now, t, node_hits);
 
     let extra = (h - min_h).max(0.);
-    let meter_y = y + ROW_TOP + 6.;
+    let meter_y = y + node_bottom(b) + 6.;
+    let stops =
+        b.card.nodes.iter().rev().filter_map(|node| {
+            manual_stop_attribution(node).map(|attribution| (node, attribution))
+        });
+    for (index, (node, attribution)) in stops.enumerate() {
+        let at = meter_y - 8. - STOP_ROW * index as f32;
+        let attribution_width = f.width(attribution, cap_st).min(IW);
+        let label_width = IW - attribution_width - S2;
+        if label_width > 0. {
+            let label = f.fit(&node.full_label(), cap_st, label_width);
+            canvas.text(f, &label, IX, at, cap_st, color(node.lane, t), A::L);
+        }
+        let attribution = f.fit(attribution, cap_st, IW);
+        canvas.text(f, &attribution, IX + IW, at, cap_st, t.quiet, A::R);
+    }
     canvas.line(IX, meter_y, IX + IW, meter_y, 1., t.track);
     let meter_h = home_meters::draw(
         canvas,

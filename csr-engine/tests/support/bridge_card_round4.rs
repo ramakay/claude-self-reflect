@@ -161,7 +161,7 @@ fn solo_live_and_off_home_render_the_right_words_at_both_sizes_and_themes() {
 fn empty_sections_and_missing_node_context_take_no_row() {
     set_cell_override(Some((26, 58)));
     let room = Room::new(false);
-    store::explicit_join(&room.store, &room.room, &room.peer, None, NOW).unwrap();
+    store::explicit_join(&room.store, &room.room, &room.peer, None, NOW - 120.).unwrap();
     let mut pane = room.pane(30, Theme::Dark);
     pane.frame(35, 30, NOW);
     let home = words(&pane);
@@ -171,14 +171,27 @@ fn empty_sections_and_missing_node_context_take_no_row() {
     );
     let m = pane.instrument_metrics.as_ref().unwrap();
     let name = m.text_runs.iter().find(|r| r.4 == "Codex").unwrap();
-    let idle = m
+    let in_node_column =
+        |r: &&(f32, f32, f32, f32, String)| ((r.0 + r.2) / 2. - (name.0 + name.2) / 2.).abs() < 20.;
+    let away = m
         .text_runs
         .iter()
-        .find(|r| r.4 == "idle" && (r.0 - name.0).abs() < 20.)
-        .unwrap();
+        .filter(in_node_column)
+        .find(|r| r.4 == "away")
+        .unwrap_or_else(|| panic!("{home}"));
+    let seen = m
+        .text_runs
+        .iter()
+        .filter(in_node_column)
+        .find(|r| r.4 == "seen 2m ago")
+        .unwrap_or_else(|| panic!("{home}"));
     assert!(
-        idle.1 > name.1 && idle.1 - name.1 < 23.,
-        "{name:?} {idle:?}"
+        away.1 > name.1 && away.1 - name.1 < 23.,
+        "{name:?} {away:?}"
+    );
+    assert!(
+        seen.1 > away.1 && seen.1 - away.1 < 23.,
+        "{away:?} {seen:?}"
     );
     set_cell_override(None);
 }

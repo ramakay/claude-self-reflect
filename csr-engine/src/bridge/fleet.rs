@@ -18,6 +18,7 @@ use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use super::{
     config, gates,
     item::{self, Provider},
+    routing,
     run_state::{self, Run},
     sanitize,
     schema::{Config, Gate, Model, Provider as SchemaProvider, Unknown},
@@ -100,9 +101,10 @@ pub struct FleetSnapshotData {
     pub lanes: Vec<LaneInfo>,
     pub gates: Vec<GateInfo>,
     pub runs: Vec<RunInfo>,
+    pub routing_lines: Vec<String>,
 }
 
-fn schema_provider(p: &SchemaProvider) -> Provider {
+pub(super) fn schema_provider(p: &SchemaProvider) -> Provider {
     match p {
         SchemaProvider::Claude => Provider::Claude,
         SchemaProvider::Codex => Provider::Codex,
@@ -174,7 +176,7 @@ fn scrub_text(raw: &str) -> Option<String> {
         .map(|(cleaned, _)| cleaned)
 }
 
-fn open_bridge_db_readonly(keep: &Path) -> Option<Connection> {
+pub(super) fn open_bridge_db_readonly(keep: &Path) -> Option<Connection> {
     let db_path = store::default_path(keep);
     if !std::fs::symlink_metadata(&db_path)
         .ok()?
@@ -201,14 +203,14 @@ fn open_bridge_db_readonly(keep: &Path) -> Option<Connection> {
     .ok()
 }
 
-struct DbBudget<'a> {
+pub(super) struct DbBudget<'a> {
     conn: &'a mut Connection,
     deadline: Instant,
     tripped: bool,
 }
 
 impl<'a> DbBudget<'a> {
-    fn new(conn: &'a mut Connection, budget: Duration) -> Self {
+    pub(super) fn new(conn: &'a mut Connection, budget: Duration) -> Self {
         let deadline = Instant::now() + budget;
         // Enforce the total deadline inside SQLite's bytecode VM so a slow
         // unlocked scan is interrupted cleanly even without lock contention.
@@ -218,6 +220,10 @@ impl<'a> DbBudget<'a> {
             deadline,
             tripped: false,
         }
+    }
+
+    pub(super) fn connection(&mut self) -> Option<&Connection> {
+        self.prepare().then_some(&*self.conn)
     }
 
     fn prepare(&mut self) -> bool {
@@ -476,7 +482,7 @@ fn tz_offset_secs(tz: &str) -> Option<i64> {
     }
 }
 
-fn parse_reading_at(at: &str) -> Option<i64> {
+pub(crate) fn parse_reading_at(at: &str) -> Option<i64> {
     let trimmed = at.trim();
     if trimmed.is_empty() {
         return None;
@@ -497,7 +503,10 @@ fn parse_reading_at(at: &str) -> Option<i64> {
         .map(|naive| naive.and_utc().timestamp())
 }
 
-fn latest_stored_reading<'a>(room_runs: &[&'a Run], name: &str) -> Option<&'a gates::Reading> {
+pub(crate) fn latest_stored_reading<'a>(
+    room_runs: &[&'a Run],
+    name: &str,
+) -> Option<&'a gates::Reading> {
     let mut best = None;
     for run in room_runs {
         let created_ms = (run.created * 1_000.0).round() as i64;
@@ -618,6 +627,7 @@ where
     let mut lane_last_model: BTreeMap<String, String> = BTreeMap::new();
     let mut live_total = 0usize;
     let mut room_runs: Vec<&Run> = Vec::new();
+    let mut live_runs = Vec::new();
     let mut live_entries: Vec<(&Run, f64)> = Vec::new();
     let mut recent_entries: Vec<(&Run, f64)> = Vec::new();
     let mut fallback_lead: Option<LeadInfo> = None;
@@ -627,6 +637,7 @@ where
     for run in &raw_runs {
         let live = is_alive(run);
         if live {
+            live_runs.push(run);
             live_total += 1;
             *lane_live.entry(run.lane.clone()).or_insert(0) += 1;
         }
@@ -737,6 +748,33 @@ where
         });
     }
 
+    // Give the existing overlap evidence first use of the shared SQLite budget.
+    let routing = db_budget.as_mut().and_then(|db| {
+        routing::Inputs {
+            keep,
+            cfg,
+            room,
+            viewer,
+            room_runs: &room_runs,
+            live_runs: &live_runs,
+            codex_week: None,
+            now,
+        }
+        .read(db)
+    });
+    let routing_lines = match routing {
+        Some(mut routing) => {
+            if let Some(label) = &mut routing.next_label {
+                *label = collapse_one_line(&scrub_text(label)?, 80);
+            }
+            routing
+                .prompt_lines()
+                .map(|line| Some(collapse_one_line(&scrub_text(&line)?, 180)))
+                .collect::<Option<Vec<_>>>()?
+        }
+        None => vec![],
+    };
+
     let mut gate_map: BTreeMap<String, GateInfo> = BTreeMap::new();
     for name in cfg.gates.keys() {
         let mut info = read_gate(cfg, keep, name, &room_runs);
@@ -782,6 +820,7 @@ where
         lanes,
         gates: gate_map.into_values().collect(),
         runs,
+        routing_lines,
     })
 }
 
@@ -869,6 +908,12 @@ pub fn render_snapshot(data: &FleetSnapshotData, max_chars: usize) -> Option<Str
     if let Some(lead) = &data.lead {
         let session = scrub_text(&lead.session)?;
         lines.push(format!("Lead: {} {session}", lead.provider.as_str()));
+    }
+    if !data.routing_lines.is_empty() {
+        lines.push("Routing:".to_string());
+        for line in &data.routing_lines {
+            lines.push(format!("- {}", collapse_one_line(&scrub_text(line)?, 180)));
+        }
     }
 
     let global_cap = if data.max_live_runs > 0 && data.live_total >= data.max_live_runs {

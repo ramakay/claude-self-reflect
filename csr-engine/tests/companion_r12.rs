@@ -464,8 +464,14 @@ fn bridge_off_vendor_usage_and_room_now_labels_and_tap_to_bridge_work() {
         gm.cards
     );
     assert!(gwords.contains("you are here"), "{gwords}");
-    assert!(gwords.contains("r12-pane · running"), "{gwords}");
-    assert!(gwords.contains("Milestone: Lead label"), "{gwords}");
+    assert!(
+        gm.text_runs.windows(2).any(|rows| {
+            rows[0].4 == "running r12-pane · 3m"
+                && rows[1].4 == "Lead label"
+                && rows[1].1 > rows[0].1
+        }),
+        "{gwords}"
+    );
     let title_run = gm
         .text_runs
         .iter()
@@ -636,6 +642,132 @@ fn pane_w_key_turns_bridge_on_but_never_turns_bridge_off() {
     );
 
     set_cell_override(None);
+}
+
+#[test]
+fn view1_a2_routes_the_same_queued_build_in_home_bridge_and_dreamer() {
+    use csr_engine::companion::app::dreamer::text::with_fleet_orders;
+    use csr_engine::companion::render::theme::Theme;
+
+    let room = R12Room::new("02-running");
+    fs::write(
+        room.paths.keep.join("bridge.toml"),
+        include_str!("../src/bridge/bridge.toml").replace("lanes = {}", "")
+            + r#"
+[kits.test]
+rules = "/dev/null"
+studio = "none"
+kickoff = "/dev/null"
+
+[lanes.sol]
+provider = "codex"
+binary = "/usr/bin/true"
+model = "test-sol"
+gates = []
+kit = "test"
+max_live = 2
+
+[lanes.neon]
+provider = "agy"
+binary = "/usr/bin/true"
+model = "test-neon"
+gates = ["neon"]
+kit = "test"
+max_live = 1
+"#,
+    )
+    .unwrap();
+    write_json(
+        &room.paths.keep.join("agy-usage.json"),
+        &json!({
+            "at": NOW - 15.,
+            "groups": [{"name": "Gemini Models", "buckets": [{"window": "weekly", "left": 0.12}]}]
+        }),
+    );
+    room.write_lead("sess-now", Provider::Claude, "Claude Code", Some("Opus"));
+    let sol = Origin {
+        provider: Provider::Codex,
+        session: "fixture-sol".into(),
+        worktree: room.worktree.clone(),
+    };
+    store::explicit_join(&room.store, &room.room, &sol, None, NOW - 10.).unwrap();
+    room.write_worker_run(WorkerRunSpec {
+        id: "93b99e52-e66c-4765-b654-b2eae3398998",
+        lane: "sol",
+        label: "Synthetic work",
+        provider: Provider::Codex,
+        model: "test-sol",
+        session: &sol.session,
+        state: "running",
+        brief: "Synthetic work",
+        outbox_note: None,
+    });
+    for (task, origin, target) in [
+        ("private-fixture", sol, Some("different-session".to_owned())),
+        ("E2E1", room.host.clone(), None),
+    ] {
+        room.store
+            .publish(
+                PublishRequest {
+                    room: room.room.clone(),
+                    origin,
+                    kind: ItemKind::Task,
+                    summary: "Run the synthetic build".into(),
+                    data: json!({"task": task, "status": "queued", "kind": "build"}),
+                    to: target,
+                    body: None,
+                    enforce_body_cap: true,
+                    trust: Trust::Observed,
+                    event_key: format!("view1-a2-fixture-queue-{task}"),
+                    caused_by: None,
+                    observed_at: NOW - 5.,
+                    ttl_secs: None,
+                },
+                None,
+            )
+            .unwrap();
+    }
+
+    let fleet = csr_engine::bridge::fleet::snapshot_for_session(
+        &room.paths.keep,
+        &room.repo,
+        "sess-now",
+        Provider::Claude,
+        NOW,
+    )
+    .unwrap();
+    let dreamer = with_fleet_orders("Fixture prompt", &fleet);
+    assert!(!dreamer.contains("private-fixture"), "{dreamer}");
+    let shots = std::env::var_os("CSR_VIEW1_A2_SHOTS").map(PathBuf::from);
+    set_cell_override(Some((16, 34)));
+    let mut rendered = Vec::new();
+    for (theme, name) in [(Theme::Dark, "dark"), (Theme::Light, "light")] {
+        let mut pane = room.pane("sess-now", 30);
+        pane.theme = theme;
+        pane.frame(35, 30, NOW);
+        let home = words(pane.instrument_metrics.as_ref().unwrap());
+        if let Some(dir) = &shots {
+            fs::create_dir_all(dir).unwrap();
+            fs::write(dir.join(format!("home-{name}.png")), &pane.placed[0].png).unwrap();
+        }
+        pane.key("g");
+        pane.frame(35, 30, NOW + 0.1);
+        let bridge = words(pane.instrument_metrics.as_ref().unwrap());
+        if let Some(dir) = &shots {
+            fs::write(dir.join(format!("bridge-{name}.png")), &pane.placed[0].png).unwrap();
+        }
+        rendered.push((home, bridge));
+    }
+    set_cell_override(None);
+    for (home, bridge) in rendered {
+        assert!(
+            home.contains("next: E2E1")
+                && bridge.contains("next: E2E1")
+                && bridge.contains("quota 12%")
+                && dreamer.contains("Queued E2E1 · Assign: sol"),
+            "home: {home}\nbridge: {bridge}\ndreamer: {dreamer}"
+        );
+    }
 }
 
 #[test]

@@ -85,7 +85,7 @@ pub struct Reading {
     pub blocked: bool,
 }
 
-pub(super) struct LocalReading {
+pub(crate) struct LocalReading {
     pub left: f64,
     pub age: f64,
     pub resets: Option<f64>,
@@ -119,7 +119,7 @@ pub(super) fn provider_reading(
     })
 }
 
-pub(super) fn local_reading(
+pub(crate) fn local_reading(
     keep: &Path,
     group: &str,
     window: &str,
@@ -149,7 +149,7 @@ pub(super) fn local_reading(
     checked_reading(now, max_age_secs, at, left, resets)
 }
 
-fn checked_reading(
+pub(crate) fn checked_reading(
     now: f64,
     max_age_secs: u64,
     at: f64,

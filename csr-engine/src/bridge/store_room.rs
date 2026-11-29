@@ -51,7 +51,7 @@ pub(crate) fn read_room_peers(path: &Path, room: &str, now: f64) -> Result<Vec<S
     Ok(peers)
 }
 
-fn room_peers(conn: &Connection, room: &str, now: f64) -> Result<Vec<SessionRecord>> {
+pub(crate) fn room_peers(conn: &Connection, room: &str, now: f64) -> Result<Vec<SessionRecord>> {
     let mut stmt = conn.prepare(
         "SELECT session, provider, room, worktree, agent_pid, agent_started_at, last_seen, muted_until, left_at
          FROM bridge_sessions

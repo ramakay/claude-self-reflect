@@ -402,9 +402,10 @@ pub fn fleet_block(snapshot: &str, for_ysk: bool) -> String {
          Step in if: <concrete triggers: e.g. no note for 40 minutes, state `stalled-background` or `denied`, a gate drops under its floor, or a file outside the brief's scope>\n\
          Command: `<exact command, e.g. csr-engine companion bridge run <lane> --brief <path> --new-worktree <branch> --from <sha>, or csr-engine companion bridge steer <run> <file>, or the exact lead command when assigned to the lead itself>`\n\n\
          Rules:\n\
-         * Never assign a lane marked `[BLOCKED]` or whose gate is under its floor.\n\
+         * For work matching the queued task in `Routing:`, copy the listed `Assign:` destination. If it is `unassigned`, leave the task queued and explain what has to clear before it can run. When `Routing:` lists picks by task kind, use the matching pick.\n\
+         * Never assign a lane marked `[BLOCKED]` or whose gate is under its floor when there is no applicable routing result.\n\
          * Never run two implementers on overlapping files. If target files overlap a LIVE run, wait (`after <run label> lands`) or steer that live run.\n\
-         * If every eligible non-blocked worker lane is `FULL` or the fleet is `AT GLOBAL CAP`, queue it (`When: after <run label> lands`) on the best-fitting non-blocked lane — do not hand >5-minute implementation work to the lead.\n\
+         * If there is no applicable routing result and every eligible non-blocked worker lane is `FULL` or the fleet is `AT GLOBAL CAP`, queue it (`When: after <run label> lands`) on the best-fitting non-blocked lane — do not hand >5-minute implementation work to the lead.\n\
          * Only name lanes, run labels, run IDs, files, and quotas shown in `{FLEET_HEAD}` above; use `<path>`, `<branch>`, `<sha>`, `<run>` for values not yet created.\n"
     )
 }

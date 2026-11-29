@@ -144,6 +144,8 @@ pub enum Model {
 #[serde(deny_unknown_fields)]
 pub struct Lane {
     pub provider: Provider,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job: Option<super::routing::Job>,
     #[serde(default)]
     pub allow_unguarded: bool,
     pub binary: String,

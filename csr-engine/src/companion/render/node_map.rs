@@ -8,32 +8,68 @@ use crate::companion::bridge_view::{BridgeNode, BridgeSnapshot};
 
 pub(super) const SINGLE_MAP_H: f32 = 104.;
 pub(super) const FULL_MAP_H: f32 = 196.;
+pub(crate) const PAGE_INSET: f32 = 44.;
+const HUB_Y: f32 = 36.;
+const BUS_Y: f32 = HUB_Y + 46.;
+const PEER_Y: f32 = BUS_Y + 30.;
+const ROUTING_ROW: f32 = 15.;
+
+pub(crate) fn hub_index(b: &BridgeSnapshot) -> usize {
+    bridge_card::viewer_node(b).unwrap_or(0)
+}
+
+pub(crate) fn node_center(b: &BridgeSnapshot, top: f32, index: usize) -> (f32, f32) {
+    let hub = hub_index(b);
+    if index == hub {
+        (IX + IW / 2., top + HUB_Y)
+    } else {
+        let column = index - usize::from(index > hub);
+        let width = IW / (b.card.nodes.len() - 1) as f32;
+        (IX + width * (column as f32 + 0.5), top + PEER_Y)
+    }
+}
+
+pub(crate) fn bus_y(top: f32) -> f32 {
+    top + BUS_Y
+}
 
 #[derive(Clone, Debug)]
 pub(super) struct DetailBlock {
     pub title: String,
     pub status: String,
+    pub secondary: Option<String>,
     pub last_note: Option<String>,
     pub milestone: Option<String>,
     pub progress: Option<(usize, usize)>,
     pub lane: crate::companion::bridge_view::BridgeLane,
+    peer_status: bool,
 }
 
 impl DetailBlock {
-    pub(super) fn from_node(node: &BridgeNode, now: f64) -> Self {
+    fn from_node(b: &BridgeSnapshot, node: &BridgeNode, now: f64) -> Self {
         let mut title = node.full_label();
         if let Some(fold) = node.fold_words() {
             title.push_str(&format!(" · {fold}"));
         }
-        let status = if let Some(run) = &node.run {
-            format!("{} · {}", run.label, run.state)
+        let peer_status = bridge_card::uses_peer_status(b, node);
+        let attribution = bridge_card::manual_stop_attribution(node);
+        let (status, secondary) = if let Some(attribution) = attribution {
+            ("stopped".to_owned(), Some(attribution.to_owned()))
+        } else if peer_status {
+            let mut lines = bridge_card::node_display_lines(b, node, now);
+            (lines.next().unwrap_or_default(), lines.next())
         } else {
-            let s = bridge_card::node_state_line(node, now);
-            if s.is_empty() {
-                "idle".to_owned()
+            let status = if let Some(run) = &node.run {
+                format!("{} · {}", run.label, run.state)
             } else {
-                s
-            }
+                let line = bridge_card::legacy_state_line(node, now);
+                if line.is_empty() {
+                    "idle".to_owned()
+                } else {
+                    line
+                }
+            };
+            (status, None)
         };
         let last_note = node
             .run
@@ -41,6 +77,7 @@ impl DetailBlock {
             .and_then(|r| r.last_note.clone())
             .or_else(|| node.last_note.clone());
         let milestone = node.run.as_ref().and_then(|r| r.current_milestone.clone());
+        let secondary = secondary.filter(|line| Some(line) != milestone.as_ref());
         let progress = node.run.as_ref().and_then(|r| {
             let done = r.done_count?;
             let total = r.milestones.len();
@@ -49,15 +86,20 @@ impl DetailBlock {
         Self {
             title,
             status,
+            secondary,
             last_note,
             milestone,
             progress,
             lane: node.lane,
+            peer_status,
         }
     }
 
     pub(super) fn height(&self) -> f32 {
         let mut h = 42.;
+        if self.secondary.is_some() {
+            h += 18.;
+        }
         if self.last_note.is_some() {
             h += 18.;
         }
@@ -69,6 +111,7 @@ impl DetailBlock {
 
     pub(super) fn text_lines(&self) -> Vec<String> {
         let mut out = vec![format!("{} · {}", self.title, self.status)];
+        out.extend(self.secondary.iter().cloned());
         if let Some(note) = &self.last_note {
             out.push(format!("Note: {note}"));
         }
@@ -88,7 +131,7 @@ pub(super) fn detail_blocks(b: &BridgeSnapshot, now: f64) -> Vec<DetailBlock> {
     b.card
         .nodes
         .iter()
-        .map(|node| DetailBlock::from_node(node, now))
+        .map(|node| DetailBlock::from_node(b, node, now))
         .collect()
 }
 
@@ -96,7 +139,10 @@ pub(super) fn map_height(b: &BridgeSnapshot) -> f32 {
     if b.card.nodes.len() <= 1 {
         SINGLE_MAP_H
     } else {
-        FULL_MAP_H
+        let has_peer_routing = b.card.nodes.iter().enumerate().any(|(index, node)| {
+            index != hub_index(b) && (node.routing_rank.is_some() || node.routing_reason.is_some())
+        });
+        FULL_MAP_H + if has_peer_routing { ROUTING_ROW } else { 0. }
     }
 }
 
@@ -111,18 +157,7 @@ pub(super) fn draw_router_map(
     if b.card.nodes.is_empty() {
         return 12.;
     }
-    let hub_idx = b
-        .card
-        .nodes
-        .iter()
-        .position(|n| n.is_self)
-        .or_else(|| {
-            b.card
-                .nodes
-                .iter()
-                .position(|n| n.lane == b.card.viewer_lane())
-        })
-        .unwrap_or(0);
+    let hub_idx = hub_index(b);
     let hub = &b.card.nodes[hub_idx];
     let peers: Vec<(usize, &BridgeNode)> = b
         .card
@@ -132,12 +167,13 @@ pub(super) fn draw_router_map(
         .filter(|(i, _)| *i != hub_idx)
         .collect();
 
-    let hub_x = IX + IW / 2.;
-    let hub_y = y + 36.;
+    let (hub_x, hub_y) = node_center(b, y, hub_idx);
     let hub_ink = bridge_card::color(hub.lane, t);
     let cap_bold = sans(theme::row_caption_size(), t.bold);
     let cap_med = sans(theme::row_caption_size(), t.medium);
     let cap_reg = sans(theme::row_caption_size(), t.regular);
+    let hub_route = bridge_card::routing_line(b, hub);
+    let hub_has_routing = hub.routing_role.is_some() || hub_route.is_some();
 
     canvas.text(
         f,
@@ -156,38 +192,68 @@ pub(super) fn draw_router_map(
         8.,
         mix(t.ground, hub_ink, 0.18),
     );
-    canvas.rrect_line(hub_x - 20., hub_y - 20., 40., 40., 10., hub_ink, 1.5);
+    let hub_next = b.card.next_for(hub).is_some();
+    let (ring, width) = if hub_next {
+        (t.asked, 2.5)
+    } else {
+        (hub_ink, 1.5)
+    };
+    canvas.rrect_line(hub_x - 20., hub_y - 20., 40., 40., 10., ring, width);
     super::vendor_marks::centered(canvas, hub.lane.into(), hub_x, hub_y, 32., t);
+    if hub.routing_reason.is_some() {
+        canvas.rrect(hub_x - 16., hub_y - 16., 32., 32., 8., al(t.ground, 0.45));
+    }
+    let hub_name = if hub_has_routing && !hub.name.is_empty() {
+        hub.name.clone()
+    } else {
+        hub.full_label()
+    };
     canvas.text(
         f,
-        &f.fit(&hub.full_label(), cap_bold, IW - 24.),
+        &f.fit(&hub_name, cap_bold, IW - 24.),
         hub_x,
-        hub_y + 34.,
+        hub_y + if hub_has_routing { 29. } else { 34. },
         cap_bold,
         t.ink,
         A::M,
     );
-
+    if hub_has_routing {
+        let role = bridge_card::node_subline(hub, false, 0, true);
+        let line = match hub_route {
+            Some(route) if !role.is_empty() => format!("{role} · {route}"),
+            Some(route) => route,
+            None => role,
+        };
+        canvas.text(
+            f,
+            &f.fit(&line, cap_med, IW - 24.),
+            hub_x,
+            hub_y + 43.,
+            cap_med,
+            if hub_next { t.asked } else { t.quiet },
+            A::M,
+        );
+    }
     if peers.is_empty() {
         return SINGLE_MAP_H;
     }
 
-    let bus_y = hub_y + 46.;
-    let peer_y = bus_y + 30.;
+    let bus_y = bus_y(y);
     let count = peers.len();
     let col_w = IW / count as f32;
     let max_w = (col_w - 6.).max(24.);
 
-    canvas.line(hub_x, hub_y + 38., hub_x, bus_y, 1.5, t.track);
-    let first_px = IX + col_w * 0.5;
-    let last_px = IX + col_w * (count as f32 - 0.5);
+    let stem_y = hub_y + if hub_has_routing { 45. } else { 38. };
+    canvas.line(hub_x, stem_y, hub_x, bus_y, 1.5, t.track);
+    let first_px = node_center(b, y, peers[0].0).0;
+    let last_px = node_center(b, y, peers[count - 1].0).0;
     if count > 1 {
         canvas.line(first_px, bus_y, last_px, bus_y, 1.5, t.track);
     }
 
     let total_nodes = b.card.nodes.len();
-    for (col_idx, (orig_idx, peer)) in peers.iter().enumerate() {
-        let px = IX + col_w * (col_idx as f32 + 0.5);
+    for (orig_idx, peer) in peers {
+        let (px, peer_y) = node_center(b, y, orig_idx);
         let ink = bridge_card::color(peer.lane, t);
         canvas.line(px, bus_y, px, peer_y - 18., 1.5, t.track);
         canvas.rrect(
@@ -198,10 +264,16 @@ pub(super) fn draw_router_map(
             8.,
             mix(t.ground, ink, 0.15),
         );
-        if peer.working_since.is_some() {
+        let next = b.card.next_for(peer).is_some();
+        if next {
+            canvas.rrect_line(px - 20., peer_y - 20., 40., 40., 10., t.asked, 2.5);
+        } else if peer.working_since.is_some() {
             canvas.rrect_line(px - 20., peer_y - 20., 40., 40., 10., ink, 1.5);
         }
         super::vendor_marks::centered(canvas, peer.lane.into(), px, peer_y, 32., t);
+        if peer.routing_reason.is_some() {
+            canvas.rrect(px - 16., peer_y - 16., 32., 32., 8., al(t.ground, 0.45));
+        }
 
         let name = if peer.name.is_empty() {
             peer.harness.as_str()
@@ -214,29 +286,65 @@ pub(super) fn draw_router_map(
             px,
             peer_y + 34.,
             cap_bold,
-            t.ink,
+            if peer.routing_reason.is_some() {
+                t.quiet
+            } else {
+                t.ink
+            },
             A::M,
         );
-        let sub = bridge_card::node_subline(peer, orig_idx + 1 == total_nodes, b.card.folded_nodes);
-        let has_sub = !sub.is_empty();
-        let sub_or_state = if has_sub {
-            sub
+        let sub =
+            bridge_card::node_subline(peer, orig_idx + 1 == total_nodes, b.card.folded_nodes, true);
+        let peer_status = bridge_card::uses_peer_status(b, peer);
+        let (sub, style, color) = if sub.is_empty() && !peer_status {
+            (bridge_card::legacy_state_line(peer, now), cap_reg, t.quiet)
         } else {
-            bridge_card::node_state_line(peer, now)
+            (sub, cap_med, ink)
         };
-        if !sub_or_state.is_empty() {
+        let mut next_y = peer_y + if peer_status { 49. } else { 50. };
+        if !sub.is_empty() {
             canvas.text(
                 f,
-                &f.fit(&sub_or_state, cap_med, max_w),
+                &f.fit(&sub, cap_med, max_w),
                 px,
-                peer_y + 50.,
-                if has_sub { cap_med } else { cap_reg },
-                if has_sub { ink } else { t.quiet },
+                next_y,
+                style,
+                color,
                 A::M,
             );
+            next_y += ROUTING_ROW;
+        }
+        if let Some(route) = bridge_card::routing_line(b, peer) {
+            canvas.text(
+                f,
+                &f.fit(&route, cap_med, max_w),
+                px,
+                next_y,
+                cap_med,
+                if next { t.asked } else { t.quiet },
+                A::M,
+            );
+            next_y += ROUTING_ROW;
+        }
+        for line in bridge_card::node_display_lines(b, peer, now).filter(|_| peer_status) {
+            let display = if bridge_card::manual_stop_attribution(peer) == Some(line.as_str()) {
+                "stopped"
+            } else {
+                &line
+            };
+            canvas.text(
+                f,
+                &f.fit(display, cap_reg, max_w),
+                px,
+                next_y,
+                cap_reg,
+                t.quiet,
+                A::M,
+            );
+            next_y += ROUTING_ROW;
         }
     }
-    FULL_MAP_H
+    map_height(b)
 }
 
 pub(super) fn draw_detail_block(
@@ -251,7 +359,6 @@ pub(super) fn draw_detail_block(
     canvas.rrect(IX - 3., at, IW + 6., h - 6., 8., al(t.quiet, 0.08));
     canvas.rrect(IX + 4., at + 7., 3., h - 20., 1.5, ink);
 
-    let title_st = sans(theme::row_caption_size(), t.bold);
     let body_st = sans(theme::row_caption_size(), t.regular);
     single(
         canvas,
@@ -264,17 +371,38 @@ pub(super) fn draw_detail_block(
         t.ink,
         t,
     );
-    let status_w = f.width(&block.status, body_st).min(IW * 0.40);
+    let (status_w, status_st) = if block.peer_status {
+        (IW * 0.38, body_st)
+    } else {
+        (
+            f.width(&block.status, body_st).min(IW * 0.40),
+            sans(theme::row_caption_size(), t.bold),
+        )
+    };
     canvas.text(
         f,
         &f.fit(&block.status, body_st, status_w),
         IX + IW - 6.,
         at + 19.,
-        title_st,
+        status_st,
         ink,
         A::R,
     );
     let mut cursor = at + 37.;
+    if let Some(line) = &block.secondary {
+        single(
+            canvas,
+            f,
+            line,
+            IX + 14.,
+            cursor,
+            IW - 24.,
+            theme::row_caption_size(),
+            t.quiet,
+            t,
+        );
+        cursor += 18.;
+    }
     if let Some(note) = &block.last_note {
         single(
             canvas,

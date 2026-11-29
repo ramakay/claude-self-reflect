@@ -29,6 +29,10 @@ struct Room {
 
 impl Room {
     fn new(peer_present: bool) -> Self {
+        Self::with_node_times(peer_present, NOW - 12., NOW - 360.)
+    }
+
+    fn with_node_times(peer_present: bool, joined_at: f64, active_at: f64) -> Self {
         let (home, paths) = state_home("02-running");
         let file = paths.keep.join("usage/sess-now.json");
         let mut reading: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
@@ -82,9 +86,9 @@ impl Room {
             session: "0a21f000-fixture-codex".into(),
             worktree,
         };
-        store::explicit_join(&store, &room, &host, None, NOW - 12.).unwrap();
+        store::explicit_join(&store, &room, &host, None, joined_at).unwrap();
         if peer_present {
-            store::explicit_join(&store, &room, &peer, None, NOW - 12.).unwrap();
+            store::explicit_join(&store, &room, &peer, None, joined_at).unwrap();
             store
                 .begin_turn(
                     &room,
@@ -109,7 +113,7 @@ impl Room {
                     &peer,
                     "active",
                     Some("Build the Bridge card"),
-                    NOW - 360.,
+                    active_at,
                 )
                 .unwrap();
         }
@@ -717,7 +721,7 @@ fn old_meter_uses_the_muted_ink_and_a_missing_meter_draws_no_number() {
 }
 
 fn turn_activity_traffic(interval: i32, bridge_page: bool) {
-    let room = Room::new(true);
+    let room = Room::with_node_times(true, NOW, NOW);
     let mut pane = room.pane(30, Theme::Dark);
     if bridge_page {
         pane.key("g");
@@ -760,7 +764,8 @@ fn turn_activity_traffic(interval: i32, bridge_page: bool) {
     let mut flash_bytes = 0;
     for sec in 1..=60 {
         let event = sec % interval == 0;
-        let mut at = NOW + f64::from(sec);
+        // All 60 samples and their flashes fit within the first displayed working minute.
+        let mut at = NOW + f64::from(sec) - 0.5;
         if event {
             room.publish(
                 ItemKind::Decision,

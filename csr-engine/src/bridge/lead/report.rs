@@ -18,7 +18,7 @@ pub(super) fn clean(raw: &str) -> String {
         .unwrap_or_else(|| "Details withheld".into())
 }
 
-fn percent_left(message: &str) -> Option<f64> {
+pub(crate) fn percent_left(message: &str) -> Option<f64> {
     let (prefix, suffix) = message.split_once('%')?;
     let pct: f64 = prefix.split_whitespace().last()?.parse().ok()?;
     if !(0.0..=100.0).contains(&pct) {
@@ -58,7 +58,7 @@ fn command_floor(provider: Provider, argv: &[String]) -> Option<f64> {
     }
 }
 
-fn command_reset(message: &str) -> Option<String> {
+pub(crate) fn command_reset(message: &str) -> Option<String> {
     let (_, reset) = message.split_once("; resets ")?;
     let reset = reset.split(';').next()?.trim();
     (reset != "?" && !reset.is_empty()).then(|| item::truncate_utf8(&clean(reset), 36).to_owned())

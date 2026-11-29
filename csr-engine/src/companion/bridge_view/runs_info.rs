@@ -4,14 +4,19 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::Path;
+use std::time::UNIX_EPOCH;
 
 use rusqlite::{params, Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::bridge::item::Provider;
+use crate::bridge::routing::{self, Job, Routing};
 use crate::bridge::run_state::{self, Run};
-use crate::bridge::schema::Model;
+use crate::bridge::schema::{Model, Provider as LaneProvider};
 use crate::bridge::{config, scope, store};
+
+use super::node_status::{lane_quotas, LiveRun, Quota, CEILING_SECS};
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct BridgeRunDetail {
@@ -32,11 +37,19 @@ pub struct BridgeRunDetail {
 #[derive(Clone, Debug)]
 pub(super) struct WorkerRunInfo {
     pub provider: Provider,
-    pub recent_stop: bool,
+    pub manual_stop_until: Option<f64>,
+    pub loop_stop_until: Option<f64>,
+    pub ceiling_until: Option<f64>,
     pub model: Option<String>,
     pub role: &'static str,
-    pub working_since: Option<f64>,
     pub detail: BridgeRunDetail,
+}
+
+#[derive(Default)]
+pub(super) struct LaneStatus {
+    pub running: Option<LiveRun>,
+    pub ceiling_until: Option<f64>,
+    pub quota: Vec<Option<Quota>>,
 }
 
 #[derive(Default)]
@@ -45,6 +58,27 @@ pub(super) struct RoomContext {
     pub workers: HashMap<String, WorkerRunInfo>,
     pub ducks: HashSet<String>,
     pub session_models: HashMap<String, String>,
+    pub lanes: HashMap<(Provider, String), LaneStatus>,
+    pub routing: Option<Routing>,
+    configured: Vec<(Provider, String, Job)>,
+}
+
+impl RoomContext {
+    pub fn lane(&self, provider: Provider, sid: &str) -> Option<&str> {
+        if let Some(worker) = self.workers.get(sid).filter(|w| w.provider == provider) {
+            return Some(&worker.detail.lane);
+        }
+        let mut matches = self.configured.iter().filter(|(p, _, _)| *p == provider);
+        let (_, name, _) = matches.next()?;
+        matches.next().is_none().then_some(name.as_str())
+    }
+
+    pub fn job(&self, provider: Provider, lane: &str) -> Option<Job> {
+        self.configured
+            .iter()
+            .find(|(p, name, _)| *p == provider && name == lane)
+            .map(|(_, _, job)| *job)
+    }
 }
 
 fn is_run_live(r: &Run) -> bool {
@@ -70,19 +104,11 @@ fn observed_run_state(r: &Run) -> String {
     }
 }
 
-fn recently_stopped(r: &Run) -> bool {
-    match r.state.as_str() {
-        "stopped" => r
-            .stopped_by
-            .as_ref()
-            .is_some_and(|actor| (0. ..600.).contains(&(store::now_secs() - actor.at))),
-        "looping, stopped" => fs::metadata(r.directory.join("state.json"))
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|m| m.elapsed().ok())
-            .is_some_and(|age| age.as_secs() < 600),
-        _ => false,
-    }
+fn manual_stop_until(r: &Run, now: f64) -> Option<f64> {
+    r.stopped_by
+        .as_ref()
+        .filter(|actor| r.state == "stopped" && (0. ..600.).contains(&(now - actor.at)))
+        .map(|actor| actor.at + 600.)
 }
 
 pub(super) fn parse_build_milestones(brief: &str) -> Vec<String> {
@@ -225,41 +251,84 @@ fn read_outbox_notes(run_dir: &Path) -> (Option<String>, Vec<String>) {
     (last_note, texts)
 }
 
-pub(super) fn load_room_context(keep: &Path, repo: &Path, room: &str) -> RoomContext {
+pub(super) fn load_room_context(
+    keep: &Path,
+    repo: &Path,
+    room: &str,
+    viewer: &str,
+    data: &Value,
+    now: f64,
+) -> RoomContext {
     let mut ctx = RoomContext::default();
-    let lane_models: HashMap<String, String> = config::load(keep, repo)
-        .map(|cfg| {
-            cfg.config
-                .lanes
-                .into_iter()
-                .filter_map(|(name, lane)| match lane.model {
-                    Model::Literal(m) if !m.trim().is_empty() => Some((name, m)),
-                    _ => None,
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-
-    if let Ok(runs) = run_state::list(keep) {
-        let mut newest: HashMap<String, Run> = HashMap::new();
-        for r in runs.into_iter().filter(|r| r.room == room) {
-            if is_run_live(&r) {
-                ctx.has_live_run = true;
-            }
-            if let Some(sid) = r.conversation.clone().filter(|s| !s.is_empty()) {
-                match newest.get(&sid) {
-                    Some(prev) if prev.created > r.created => {}
-                    _ => {
-                        newest.insert(sid, r);
-                    }
-                }
-            }
+    let cfg = config::load(keep, repo)
+        .ok()
+        .map(|resolved| resolved.config);
+    let runs = run_state::list(keep).unwrap_or_default();
+    let room_runs: Vec<_> = runs.iter().filter(|r| r.room == room).collect();
+    if let Some(cfg) = &cfg {
+        ctx.routing = routing::load(
+            keep,
+            cfg,
+            room,
+            viewer,
+            &runs,
+            data["codex"].get("week"),
+            now,
+        );
+        for (name, lane) in &cfg.lanes {
+            let provider = match lane.provider {
+                LaneProvider::Claude => Provider::Claude,
+                LaneProvider::Codex => Provider::Codex,
+                LaneProvider::Agy => Provider::Agy,
+            };
+            let key = (provider, name.clone());
+            ctx.configured
+                .push((provider, name.clone(), routing::lane_job(name, lane)));
+            ctx.lanes.entry(key).or_default().quota =
+                lane_quotas(cfg, &lane.gates, keep, data, &room_runs, now);
         }
-        for (sid, r) in newest {
+    }
+    // The registry is ordered by creation. Keep the newest live run for each lane
+    // and the newest run detail for each conversation.
+    for r in room_runs.into_iter().rev() {
+        let live = is_run_live(r);
+        ctx.has_live_run |= live;
+        let stopped_at = (r.state == "looping, stopped")
+            .then(|| {
+                fs::metadata(r.directory.join("state.json"))
+                    .ok()?
+                    .modified()
+                    .ok()?
+                    .duration_since(UNIX_EPOCH)
+                    .ok()
+                    .map(|t| t.as_secs_f64())
+            })
+            .flatten()
+            .filter(|at| *at <= now);
+        let loop_stop_until = stopped_at.map(|at| at + 600.).filter(|until| *until > now);
+        let lane = ctx.lanes.entry((r.provider, r.lane.clone())).or_default();
+        let ceiling_until = stopped_at
+            .filter(|_| {
+                r.detail.ends_with("input token ceiling")
+                    || r.detail.ends_with("output token ceiling")
+            })
+            .map(|at| at + CEILING_SECS)
+            .filter(|until| *until > now);
+        if let Some(until) = ceiling_until {
+            lane.ceiling_until = Some(lane.ceiling_until.map_or(until, |old| old.max(until)));
+        }
+        let sid = r
+            .conversation
+            .as_ref()
+            .filter(|sid| !sid.is_empty() && !ctx.workers.contains_key(*sid));
+        if sid.is_some() || (live && lane.running.is_none()) {
             let role = if r.lane == "orch" { "orch" } else { "worker" };
             let model = (!r.model.trim().is_empty())
                 .then(|| r.model.clone())
-                .or_else(|| lane_models.get(&r.lane).cloned());
+                .or_else(|| match &cfg.as_ref()?.lanes.get(&r.lane)?.model {
+                    Model::Literal(model) if !model.trim().is_empty() => Some(model.clone()),
+                    _ => None,
+                });
             let brief = fs::read_to_string(r.directory.join("brief.md")).unwrap_or_default();
             let milestones = parse_build_milestones(&brief);
             let (outbox_note, outbox_texts) = read_outbox_notes(&r.directory);
@@ -274,28 +343,36 @@ pub(super) fn load_room_context(keep: &Path, repo: &Path, room: &str) -> RoomCon
                 let item = r.last_item.trim();
                 (!item.is_empty()).then(|| item.to_owned())
             });
-            let live = is_run_live(&r);
-            let state = observed_run_state(&r);
-            ctx.workers.insert(
-                sid,
-                WorkerRunInfo {
-                    provider: r.provider,
-                    recent_stop: recently_stopped(&r),
-                    model,
-                    role,
-                    working_since: live.then_some(r.created),
-                    detail: BridgeRunDetail {
-                        run_id: r.id,
-                        lane: r.lane,
-                        label: r.label,
-                        state,
-                        last_note,
-                        milestones,
-                        done_count,
-                        current_milestone,
+            if live && lane.running.is_none() {
+                lane.running = Some(LiveRun {
+                    label: r.label.clone(),
+                    since: r.created,
+                    milestone: current_milestone.clone(),
+                });
+            }
+            if let Some(sid) = sid {
+                ctx.workers.insert(
+                    sid.clone(),
+                    WorkerRunInfo {
+                        provider: r.provider,
+                        manual_stop_until: manual_stop_until(r, now),
+                        loop_stop_until,
+                        ceiling_until,
+                        model,
+                        role,
+                        detail: BridgeRunDetail {
+                            run_id: r.id.clone(),
+                            lane: r.lane.clone(),
+                            label: r.label.clone(),
+                            state: observed_run_state(r),
+                            last_note,
+                            milestones,
+                            done_count,
+                            current_milestone,
+                        },
                     },
-                },
-            );
+                );
+            }
         }
     }
 

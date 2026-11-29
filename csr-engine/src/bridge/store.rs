@@ -1940,7 +1940,7 @@ pub(crate) use history::PullOptions;
 pub(super) mod retention;
 #[path = "store_room.rs"]
 mod room;
-pub(crate) use room::{read_room_peers, PaneAttention, PaneRoomItems};
+pub(crate) use room::{read_room_peers, room_peers, PaneAttention, PaneRoomItems};
 
 #[path = "store_turns.rs"]
 mod turns;
