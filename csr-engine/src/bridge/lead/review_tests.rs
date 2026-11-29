@@ -567,3 +567,62 @@ max_live=1
             .contains("is leading and was active"));
     });
 }
+
+#[test]
+fn claude_lead_without_model_record_reads_claude_code_not_model_unknown() {
+    assert_eq!(label(Provider::Claude, None), "Claude Code");
+    assert_eq!(
+        label(Provider::Claude, Some("claude-opus-5-5")),
+        "Claude Code (Opus)"
+    );
+    assert_eq!(
+        format_node_label(Provider::Claude, None, Some("lead")),
+        "Claude Code · lead"
+    );
+    assert_eq!(
+        format_node_label(Provider::Claude, Some("claude-opus-5-5"), Some("lead")),
+        "Claude Code (Opus) · lead"
+    );
+    assert_eq!(
+        format_node_label(Provider::Codex, Some("gpt-5.3-astra"), Some("worker")),
+        "Codex (Astra) · worker"
+    );
+    assert_eq!(
+        format_node_label(Provider::Agy, Some("gemini-4-neon-high"), Some("orch")),
+        "AGY (Neon) · orch"
+    );
+}
+
+#[test]
+fn claude_lead_recovers_opus_from_transcript_or_usage_on_register_run_and_current() {
+    let r = Room::new();
+    // 1. Legacy/partial RoomLead on disk with no info -> current() recovers from transcript.
+    let p = r.projects.join("fixture");
+    fs::create_dir_all(&p).unwrap();
+    fs::write(
+        p.join(format!("{}.jsonl", r.lead.session)),
+        json!({"cwd":r.repo,"type":"assistant","message":{"role":"assistant","model":"claude-opus-5-5","content":[]}})
+            .to_string()
+            + "\n",
+    )
+    .unwrap();
+    let info = current(&r.keep, &r.key).expect("lead info");
+    assert_eq!(info.label, "Claude Code (Opus)");
+    assert_eq!(info.model.as_deref(), Some("claude-opus-5-5"));
+
+    // 2. When no transcript exists, recover from <keep>/usage/<session>.json on register_run.
+    let r2 = Room::new();
+    let usage_dir = r2.keep.join("usage");
+    fs::create_dir_all(&usage_dir).unwrap();
+    fs::write(
+        usage_dir.join(format!("{}.json", r2.lead.session)),
+        json!({"at": r2.now, "model": {"id": "claude-opus-5-5"}}).to_string(),
+    )
+    .unwrap();
+    let mut run = r2.run();
+    run.state = "running".into();
+    register_run(&r2.keep, &run).unwrap();
+    let info2 = current(&r2.keep, &r2.key).expect("recovered from usage");
+    assert_eq!(info2.label, "Claude Code (Opus)");
+    assert_eq!(info2.model.as_deref(), Some("claude-opus-5-5"));
+}

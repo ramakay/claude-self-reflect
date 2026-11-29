@@ -23,7 +23,7 @@ pub(crate) mod report;
 #[cfg(test)]
 mod review_tests;
 pub(super) use identity::observe as observe_model;
-pub(crate) use identity::{label, LeadInfo};
+pub(crate) use identity::{format_node_label, label, LeadInfo};
 mod monitor;
 pub(super) use monitor::poll;
 pub(super) use monitor::Duty;
@@ -99,11 +99,35 @@ pub(crate) fn current(keep: &Path, room: &str) -> Option<LeadInfo> {
     if !scope::is_enabled(keep) {
         return None;
     }
-    record(keep, room)
-        .ok()
-        .flatten()
-        .filter(|r| !r.ended)
-        .and_then(|r| r.info)
+    let lead = record(keep, room).ok().flatten().filter(|r| !r.ended)?;
+    if let Some(mut info) = lead.info.clone().filter(|i| i.model.is_some()) {
+        info.label = identity::label(info.origin.provider, info.model.as_deref());
+        return Some(info);
+    }
+    recover_origin_info(keep, &lead.lead).or_else(|| {
+        lead.info.map(|mut info| {
+            info.label = identity::label(info.origin.provider, info.model.as_deref());
+            info
+        })
+    })
+}
+
+pub(crate) fn recover_origin_info(keep: &Path, origin: &Origin) -> Option<LeadInfo> {
+    let db_path = store::default_path(keep);
+    if !db_path.exists() {
+        let model = (origin.provider == Provider::Claude)
+            .then(|| identity::recover_claude_from_usage(keep, &origin.session))
+            .flatten();
+        return Some(LeadInfo {
+            origin: origin.clone(),
+            harness: identity::harness(origin.provider).into(),
+            role: "lead".into(),
+            label: identity::label(origin.provider, model.as_deref()),
+            model,
+        });
+    }
+    let db = BridgeStore::open_for_hook(&db_path).ok()?;
+    identity::load_with_keep(keep, &db, None, origin).ok()
 }
 
 /// Existing shells can still operate legacy rooms. After a handoff, a
@@ -173,10 +197,8 @@ pub(super) fn register_run(keep: &Path, run: &Run) -> Result<()> {
             .unwrap_or_else(|| new_record(run.lead.clone(), run.created)),
     };
     room.room.clone_from(&run.room);
-    room.info = Some(identity::load(
-        &BridgeStore::open(&store::default_path(keep))?,
-        &room.lead,
-    )?);
+    let db = BridgeStore::open(&store::default_path(keep))?;
+    room.info = Some(identity::load_with_keep(keep, &db, None, &room.lead)?);
     ensure!(
         !room.ended && room.lead.session == run.lead.session,
         "The room lead changed. Take the lead before launching a worker."
@@ -321,7 +343,7 @@ pub(crate) fn take(
         None => legacy(&runs, &caller.room)?,
     };
     if let Some(old) = &prior {
-        identity::recover_claude(db, projects, &old.lead)?;
+        let _ = identity::recover_claude_with_keep(db, Some(keep), Some(projects), &old.lead);
         if old.lead.session == caller.origin.session && !old.ended && !old.handoff.is_empty() {
             let mut state = prior.expect("room just matched");
             announce(keep, db, caller, &mut state, &runs)?;
@@ -335,7 +357,7 @@ pub(crate) fn take(
     }
     drop(guard);
     let root = config::repo_root(Path::new(&caller.origin.worktree))?;
-    identity::recover_claude(db, projects, &caller.origin)?;
+    let _ = identity::recover_claude_with_keep(db, Some(keep), Some(projects), &caller.origin);
     let cfg = config::load(keep, &root)?.config;
     let live: Vec<_> = runs
         .iter()
