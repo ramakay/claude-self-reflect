@@ -63,6 +63,20 @@ pub fn time(zone: &str) -> Result<String> {
     )
 }
 
+pub(super) fn pacific_time_at(at: f64) -> Option<String> {
+    let timestamp = chrono::DateTime::from_timestamp(at as i64, 0)?;
+    let mut cmd = Command::new("date");
+    cmd.env("TZ", "America/Los_Angeles");
+    if cfg!(target_os = "macos") {
+        cmd.args(["-r", &timestamp.timestamp().to_string()]);
+    } else {
+        cmd.args(["-d", &format!("@{}", timestamp.timestamp())]);
+    }
+    output(cmd.arg("+%Y-%m-%d %H:%M:%S %Z"))
+        .ok()
+        .or_else(|| Some(timestamp.to_rfc3339()))
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct Reading {
     pub name: String,

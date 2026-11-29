@@ -30,6 +30,7 @@ mod recipe;
 mod run_cli;
 pub(crate) mod run_state;
 pub(crate) mod runs;
+mod sandbox_watch;
 pub mod sanitize;
 pub mod schema;
 pub mod scope;

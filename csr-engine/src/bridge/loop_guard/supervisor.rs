@@ -228,6 +228,9 @@ fn stop_owned(run: &Run, child: &mut Child) -> Result<ExitStatus> {
 
 fn record(keep: &Path, run: &Run, incident: &Incident, stopped: &Result<ExitStatus>) -> Result<()> {
     run_state::update(keep, &run.id, |run| {
+        if run.state == "stopped" {
+            return Ok(());
+        }
         let action = incident.state(stopped.is_ok());
         let report = incident.report(run, action);
         run.state = action.into();

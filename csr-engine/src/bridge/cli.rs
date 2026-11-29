@@ -181,6 +181,11 @@ fn run_status(keep: &std::path::Path, cwd: Option<&std::path::Path>, as_json: bo
         .and_then(|d| scope::resolve_room(d, Instant::now() + crate::process::GIT_TIMEOUT));
     let now = store::now_secs();
     let db_path = store::default_path(keep);
+    let agy = if crate::companion::agy::enabled() {
+        crate::companion::paths::read_json(&keep.join(crate::companion::agy::FILE))
+    } else {
+        serde_json::Value::Null
+    };
 
     let (sessions, items, pending, stop_blocks, room_peers) = if db_path.exists() {
         let store = BridgeStore::open(&db_path)?;
@@ -208,6 +213,7 @@ fn run_status(keep: &std::path::Path, cwd: Option<&std::path::Path>, as_json: bo
             "items": items,
             "pending": pending,
             "stop_blocks": stop_blocks,
+            "agy": agy,
         });
         println!("{}", serde_json::to_string_pretty(&out)?);
     } else {
@@ -232,8 +238,43 @@ fn run_status(keep: &std::path::Path, cwd: Option<&std::path::Path>, as_json: bo
         println!(
             "  store: {sessions} active session(s), {items} item(s), {pending} pending, {stop_blocks} stop block(s)"
         );
+        print_agy_status(&agy);
     }
     Ok(())
+}
+
+fn print_agy_status(agy: &serde_json::Value) {
+    use super::gates::{self, AGY_CLAUDE_GPT, AGY_GEMINI};
+
+    let Some(at) = agy["at"]
+        .as_f64()
+        .filter(|at| *at > 0.)
+        .and_then(gates::pacific_time_at)
+    else {
+        println!("  agy usage: unknown");
+        return;
+    };
+    for name in [AGY_GEMINI, AGY_CLAUDE_GPT] {
+        let buckets = agy["groups"]
+            .as_array()
+            .and_then(|groups| groups.iter().find(|g| g["name"] == name))
+            .and_then(|group| group["buckets"].as_array());
+        let left = |window: &str| {
+            buckets
+                .and_then(|buckets| buckets.iter().find(|b| b["window"] == window))
+                .and_then(|b| b["left"].as_f64())
+                .filter(|left| (0. ..=1.).contains(left))
+                .map_or_else(
+                    || "unknown".to_owned(),
+                    |left| format!("{:.1}% left", left * 100.),
+                )
+        };
+        println!(
+            "  agy {name}: weekly {}, 5h {} (read {at})",
+            left("weekly"),
+            left("5h")
+        );
+    }
 }
 
 fn run_toggle(keep: &std::path::Path, on: bool) -> Result<()> {

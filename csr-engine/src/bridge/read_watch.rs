@@ -22,6 +22,7 @@ pub(super) struct ReadWatch {
     seen: HashSet<(String, String)>,
     pending: Vec<(String, AccessKind, String)>,
     seq: usize,
+    sandbox: super::sandbox_watch::SandboxWatch,
 }
 
 /// Match `.env*` and common credential-file paths (aligns with `hooks::post_tool_use`).
@@ -472,6 +473,7 @@ impl ReadWatch {
     pub(super) fn observe(&mut self, provider: Provider, event: &Value, timezone: &str) {
         let (step_key, hits) = match provider {
             Provider::Agy => {
+                self.sandbox.observe(event);
                 let Some(step) = event.get("step_update") else {
                     return;
                 };
@@ -547,6 +549,7 @@ impl ReadWatch {
     }
 
     pub(super) fn flush(&mut self, keep: &Path, run_id: &str) {
+        self.sandbox.flush(keep, run_id);
         if self.pending.is_empty() {
             return;
         }

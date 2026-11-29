@@ -142,15 +142,19 @@ fn watch(keep: &Path, id: &str, until: &Until) -> Result<()> {
             lead = r.lead.clone();
         }
         let status = observed(&r);
-        if let Some(incident) = &r.guard_incident {
+        if let Some(incident) = r.guard_incident.as_ref().filter(|_| status != "stopped") {
             println!("{status} {}", incident.reason);
             return Ok(());
         }
         if (matches!(status, "done" | "denied" | "error" | "stalled-background")
-            || state::guard_terminal(status))
+            || state::supervisor_terminal(status))
             && !state::alive(&r)
         {
-            println!("{status} {}", r.detail);
+            if r.stopped_by.is_some() {
+                println!("{}", r.detail);
+            } else {
+                println!("{status} {}", r.detail);
+            }
             return Ok(());
         }
         if matches!(until, Until::Ready) && out.join("ready-for-review.md").is_file() {
@@ -239,7 +243,6 @@ pub(super) fn run_with_message_io(
     match cmd {
         Commands::Grant { run, .. }
         | Commands::Steer { run, .. }
-        | Commands::Stop { run }
         | Commands::Answer { run, .. }
         | Commands::Resume { run, .. } => {
             super::lead::require_current(keep, &state::read(keep, run)?.room)?;
@@ -302,7 +305,7 @@ pub(super) fn run_with_message_io(
             for row in &rows {
                 if !as_json {
                     println!(
-                        "{} {} pid={} {} ({}s) lead={} {} {}",
+                        "{} {} pid={} {} ({}s) lead={} {} sandbox_bypasses={} {}",
                         row["lane"].as_str().unwrap_or(""),
                         row["run"].as_str().unwrap_or(""),
                         row["pid"],
@@ -310,6 +313,7 @@ pub(super) fn run_with_message_io(
                         row["age_secs"],
                         row["lead_label"].as_str().unwrap_or(""),
                         row["lead"]["session"].as_str().unwrap_or(""),
+                        row["sandbox_bypasses"],
                         row
                     );
                 }
@@ -320,7 +324,10 @@ pub(super) fn run_with_message_io(
             Ok(())
         }
         Commands::Watch { run, until } => watch(keep, run, until),
-        Commands::Stop { run } => state::stop(&state::read(keep, run)?),
+        Commands::Stop { run } => {
+            println!("{}", state::stop_by_caller(keep, run)?);
+            Ok(())
+        }
         Commands::Gate { names } => {
             let c = config::load(keep, &main_tree()?)?.config;
             let readings = gates::readings(&c, keep, names, "manual", "now")?;
@@ -419,6 +426,7 @@ pub(crate) fn ps_rows(keep: &Path) -> Result<Vec<serde_json::Value>> {
         let reason = r
             .guard_incident
             .as_ref()
+            .filter(|_| r.state != "stopped")
             .map(|i| i.reason.as_str())
             .or(reason.as_deref())
             .unwrap_or(&r.detail);
@@ -443,6 +451,8 @@ pub(crate) fn ps_rows(keep: &Path) -> Result<Vec<serde_json::Value>> {
             "state": observed(&r),
             "unguarded": r.unguarded,
             "reason": reason,
+            "stopped_by": r.stopped_by,
+            "sandbox_bypasses": r.sandbox_bypasses.len(),
             "age_secs": (super::store::now_secs() - r.created) as u64,
             "last_item": r.last_item,
             "before": r.before,
@@ -505,6 +515,8 @@ mod tests {
                 argv: String::new(),
                 state: "done".into(),
                 detail: String::new(),
+                stopped_by: None,
+                sandbox_bypasses: Default::default(),
                 last_item: String::new(),
                 grants: vec![],
                 unguarded: false,

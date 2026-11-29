@@ -409,7 +409,7 @@ impl Daemon {
             })
         };
         tracing::info!("consolidation loop started (Layer 4 — Dreamer v1)");
-
+        let agy_meter = crate::companion::agy::spawn_for_daemon(&data_dir, &shutdown);
         let bridge_lead_handle = crate::bridge::lead::spawn_for_daemon(
             data_dir.join("csr-companion"),
             self.projects_dir.clone(),
@@ -1652,8 +1652,8 @@ impl Daemon {
         // most its unfinished cycle, the same as before with a 5 s timeout.
         use stop_joins::Join;
         let mut joins = vec![
-            // First: stop admitting prompt requests and remove the socket.
             Join::new("prompt", false, prompt_handle),
+            Join::new("agy_meter", false, agy_meter),
             Join::new("index_sync", true, index_sync_handle),
             Join::new("extraction", false, extraction_handle),
             Join::new("consolidation", false, consolidation_handle),

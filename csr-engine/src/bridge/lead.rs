@@ -196,13 +196,27 @@ pub(super) fn require_current(keep: &Path, room: &str) -> Result<()> {
     ensure!(
         caller.room == room
             && caller.origin.session == state.lead.session
-            && scope::ancestor_chain(scope::current_ppid())
-                .iter()
-                .any(|p| Some(p.pid) == session.agent_pid
-                    && Some(p.started_at_us) == session.agent_started_at),
+            && caller_has_ancestor(&session),
         "{name} is the room lead."
     );
     Ok(())
+}
+
+pub(super) fn verified_origin(keep: &Path, room: &str) -> Option<Origin> {
+    let db = BridgeStore::open(&store::default_path(keep)).ok()?;
+    let scope::BindResult::Bound(caller) = scope::bind_mcp(&db) else {
+        return None;
+    };
+    let session = db.session_by_id(&caller.origin.session).ok()??;
+    (caller.room == room && caller_has_ancestor(&session)).then_some(caller.origin)
+}
+
+fn caller_has_ancestor(session: &super::store::SessionRecord) -> bool {
+    scope::ancestor_chain(scope::current_ppid())
+        .iter()
+        .any(|p| {
+            Some(p.pid) == session.agent_pid && Some(p.started_at_us) == session.agent_started_at
+        })
 }
 
 pub(super) fn require_cwd(keep: &Path, cwd: &Path) -> Result<()> {

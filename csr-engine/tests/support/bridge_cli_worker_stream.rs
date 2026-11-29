@@ -357,6 +357,142 @@ touch "$HOME/natural-exit""#
 }
 
 #[test]
+fn ops1_stop_records_the_lead_and_preserves_the_terminal_state() {
+    for verified in [true, false] {
+        check_stop_attribution(verified);
+    }
+}
+
+fn check_stop_attribution(verified: bool) {
+    let f = Fixture::new();
+    if verified {
+        f.call(&[
+            "join",
+            "--provider",
+            "agy",
+            "--session",
+            "test-lead",
+            "--pid",
+            &std::process::id().to_string(),
+        ]);
+    }
+    fs::write(f.root.join("hold"), "").unwrap();
+    let id = f.id("neon", &f.repo);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let run: Value =
+            serde_json::from_slice(&fs::read(f.run_dir(&id).join("state.json")).unwrap()).unwrap();
+        if run["conversation"] == "agy-worker" {
+            break;
+        }
+        assert!(Instant::now() < deadline, "worker did not bind: {run}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let line = f.call(&["stop", &id]);
+    fs::remove_file(f.root.join("hold")).unwrap();
+    let state = f.wait(&id);
+    assert_eq!(state["state"], "stopped");
+    assert_eq!(line.lines().count(), 1);
+    let description = if verified {
+        assert_eq!(state["stopped_by"]["session"], "test-lead");
+        assert_eq!(state["stopped_by"]["provider"], "agy");
+        "stopped by agy:test-lead"
+    } else {
+        assert!(state["stopped_by"].get("session").is_none());
+        assert!(state["stopped_by"].get("provider").is_none());
+        "stopped by an unattributed shell"
+    };
+    assert!(line.contains(description) && line.contains(&id), "{line}");
+    assert!(state["stopped_by"]["at"].as_f64().unwrap() > 0.);
+    let log = fs::read_to_string(f.run_dir(&id).join("log/supervisor.log")).unwrap();
+    let receipt: Value = log
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find(|row| row["run"] == id && row["state"] == "stopped")
+        .expect("stop receipt in supervisor log");
+    assert_eq!(receipt["stopped_by"], state["stopped_by"]);
+    assert!(receipt["message"].as_str().unwrap().contains(description));
+    assert!(f.call(&["watch", &id]).contains(description));
+
+    let paths = csr_engine::companion::paths::Paths::new(f.root.clone());
+    let now = csr_engine::bridge::store::now_secs();
+    let pane =
+        csr_engine::companion::bridge_view::load_snapshot(&f.keep, &f.repo, "agy:test-lead", now)
+            .with_card(
+                &paths,
+                &f.repo,
+                "agy:test-lead",
+                &Value::Null,
+                &Value::Null,
+                now,
+            );
+    assert!(
+        pane.card.nodes.iter().any(|node| node.state == description),
+        "{:?}",
+        pane.card.nodes
+    );
+}
+
+#[test]
+fn ops1_agy_bypass_watch_is_deduplicated_and_never_stops_the_worker() {
+    let f = Fixture::new();
+    script(
+        &f.root.join("agy"),
+        r#"printf '%s\n' '{"event":"init","conversation_id":"agy-bypass-watch"}'
+printf '%s\n' '{"step_update":{"step_index":3,"state":"ACTIVE","tool_name":"run_command","tool_info":{"parameters":{"CommandLine":"printf ok","BypassSandbox":true}}}}'
+printf '%s\n' '{"step_update":{"step_index":3,"state":"DONE"}}'
+printf '%s\n' '{"step_update":{"step_index":4,"state":"DONE","tool_info":{"name":"run_command","parameters":{"CommandLine":"printf ok","BypassSandbox":true}}}}'
+printf '%s\n' '{"step_update":{"step_index":5,"state":"DONE","tool_name":"run_command","tool_info":{"parameters":{"CommandLine":"printf normal","BypassSandbox":false}}}}'
+printf '%s\n' '{"step_update":{"step_index":6,"state":"DONE","tool_name":"run_command","tool_info":{"parameters":{"CommandLine":"printf normal","BypassSandbox":"true"}}}}'
+sleep 0.5
+touch "$HOME/natural-exit""#,
+    );
+    let id = f.id("neon", &f.repo);
+    assert_eq!(f.wait(&id)["state"], "done");
+    assert!(f.root.join("natural-exit").is_file());
+    f.call(&["resume", &id]);
+    let state = f.wait(&id);
+    assert_eq!(state["attempt"], 2);
+    assert_eq!(state["state"], "done");
+    let db = rusqlite::Connection::open(f.keep.join("bridge.db")).unwrap();
+    let items: Vec<String> = db
+        .prepare("select b.text from bridge_run_items r join bridge_items i on i.id=r.item join bridge_bodies b on b.item_id=i.id where r.run=? and i.kind='context_state' and i.to_session='test-lead'")
+        .unwrap()
+        .query_map([&id], |row| row.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(items.len(), 1, "{items:?}");
+    assert!(
+        items[0].contains(&id) && items[0].contains("step 3") && items[0].contains("printf ok")
+    );
+    let rows: Value = serde_json::from_str(&f.call(&["ps", "--json"])).unwrap();
+    assert_eq!(rows[0]["sandbox_bypasses"], 1, "{rows}");
+    assert!(f.call(&["ps"]).contains("sandbox_bypasses=1"));
+}
+
+#[test]
+fn ops1_status_prints_each_agy_bucket_and_the_read_time() {
+    let f = Fixture::new();
+    fs::write(
+        f.keep.join("agy-usage.json"),
+        r#"{"at":1795650000,"groups":[{"name":"Gemini Models","buckets":[{"window":"weekly","left":0.75},{"window":"5h","left":0.96}]},{"name":"Claude and GPT models","buckets":[{"window":"weekly","left":0.99},{"window":"5h","left":0.88}]}]}"#,
+    )
+    .unwrap();
+    let status = f.call(&["status"]);
+    for expected in [
+        "agy Gemini Models: weekly 75.0% left, 5h 96.0% left",
+        "agy Claude and GPT models: weekly 99.0% left, 5h 88.0% left",
+        "read 2026-11-25 15:40:00 PST",
+    ] {
+        assert!(status.contains(expected), "{status}");
+    }
+    let status: Value = serde_json::from_str(&f.call(&["status", "--json"])).unwrap();
+    assert_eq!(status["agy"]["at"], 1795650000);
+    assert_eq!(status["agy"]["groups"].as_array().unwrap().len(), 2);
+}
+
+#[test]
 fn read_watch_posts_context_state_for_env_reads_and_never_blocks_run() {
     let f = Fixture::new();
     let agy_exe = f.root.join("agy");
