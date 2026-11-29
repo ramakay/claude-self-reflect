@@ -9,11 +9,74 @@ use serde_json::Value;
 
 use super::{
     clear_addressed_signal, has_pending_addressed_conn, is_chain_echo_for, load_deliveries,
-    normalize_subscription_kinds, row_to_item, row_to_session, subscription_matches, BridgeStore,
-    ItemView, Subscription,
+    normalize_subscription_kinds, row_to_item, row_to_session, scope, subscription_matches,
+    BridgeStore, ItemView, Subscription, PIDLESS_IDLE_SECS,
 };
-use crate::bridge::item::{format_injection, BridgeItem, ItemKind};
+use crate::bridge::item::{format_injection, BridgeItem, ItemKind, Trust};
 use crate::bridge::MID_TURN_MAX_PER_TURN;
+
+const CONTEXT_STATE_STALE_SECS: f64 = 600.0;
+
+pub(super) fn filter_live_context_state(
+    conn: &rusqlite::Connection,
+    candidates: Vec<BridgeItem>,
+    now: f64,
+) -> Result<Vec<BridgeItem>> {
+    use std::collections::HashMap;
+    let mut live_cache: HashMap<String, bool> = HashMap::new();
+    let mut latest_seq: HashMap<String, i64> = HashMap::new();
+    for item in &candidates {
+        if item.kind != ItemKind::ContextState
+            || (item.trust == Trust::Observed && item.data["local_weekly_gate"] == true)
+        {
+            continue;
+        }
+        if (now - item.observed_at) > CONTEXT_STATE_STALE_SECS {
+            continue;
+        }
+        let origin = &item.origin.session;
+        let is_live = if let Some(&cached) = live_cache.get(origin) {
+            cached
+        } else {
+            let sess = conn
+                .query_row(
+                    "SELECT session, provider, room, worktree, agent_pid, agent_started_at, last_seen, muted_until, left_at
+                     FROM bridge_sessions WHERE session = ?1",
+                    params![origin],
+                    row_to_session,
+                )
+                .optional()?;
+            let ok = sess.is_some_and(|s| {
+                s.left_at.is_none()
+                    && match s.agent_pid {
+                        Some(pid) => scope::is_agent_process_alive(pid, s.agent_started_at),
+                        None => (now - s.last_seen) <= PIDLESS_IDLE_SECS,
+                    }
+            });
+            live_cache.insert(origin.clone(), ok);
+            ok
+        };
+        if is_live {
+            latest_seq
+                .entry(origin.clone())
+                .and_modify(|s| *s = (*s).max(item.seq))
+                .or_insert(item.seq);
+        }
+    }
+    Ok(candidates
+        .into_iter()
+        .filter(|item| {
+            if item.kind != ItemKind::ContextState
+                || (item.trust == Trust::Observed && item.data["local_weekly_gate"] == true)
+            {
+                return true;
+            }
+            (now - item.observed_at) <= CONTEXT_STATE_STALE_SECS
+                && live_cache.get(&item.origin.session) == Some(&true)
+                && latest_seq.get(&item.origin.session) == Some(&item.seq)
+        })
+        .collect())
+}
 
 impl BridgeStore {
     /// Subscribe `subscriber_session` to items from `source_session` (for rubber-duck

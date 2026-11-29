@@ -240,6 +240,7 @@ pub fn tail_once(keep: &Path, codex_dir: &Path, now: f64) -> Result<usize> {
     }
     let store = BridgeStore::open_for_hook(&db_path)?;
     let _ = store.reap_dead_sessions(None, now);
+    let runs = super::run_state::list(keep).unwrap_or_default();
     let mut total_published = 0usize;
     let mut remaining_budget = TAIL_READ_BUDGET_BYTES;
 
@@ -287,6 +288,9 @@ pub fn tail_once(keep: &Path, codex_dir: &Path, now: f64) -> Result<usize> {
         let mut had_error = false;
         let mut cached_room: Option<(String, String)> = None;
         let mut turn_hint: Option<String> = None;
+        let mut latest_ctx: Option<(&'static str, i64)> = None;
+        let mut dead_worker_checked = false;
+        let mut dead_worker = false;
 
         while remaining_budget > 0 {
             raw_buf.clear();
@@ -376,6 +380,25 @@ pub fn tail_once(keep: &Path, codex_dir: &Path, now: f64) -> Result<usize> {
             else {
                 continue;
             };
+            if !dead_worker_checked {
+                dead_worker_checked = true;
+                let matching: Vec<_> = runs
+                    .iter()
+                    .filter(|r| r.conversation.as_deref() == Some(sid))
+                    .collect();
+                if !matching.is_empty()
+                    && !matching.iter().any(|r| {
+                        super::run_state::alive(r)
+                            || r.supervisor
+                                .is_some_and(|(p, s)| scope::is_agent_process_alive(p, Some(s)))
+                    })
+                {
+                    dead_worker = true;
+                    let _ = store.mark_session_left(sid, now);
+                    cursor = file_len;
+                    break;
+                }
+            }
             if cached_room.is_none() {
                 cached_room = scope::resolve_room(Path::new(cwd_str), Instant::now() + ROOM_BUDGET);
             }
@@ -512,7 +535,7 @@ pub fn tail_once(keep: &Path, codex_dir: &Path, now: f64) -> Result<usize> {
                 }
             }
 
-            // 3. `token_count` -> amber/red context_state advisory (full sentence).
+            // 3. `token_count` -> amber/red context_state advisory (coalesced to latest per rollout).
             if has_peer && rec_type == "event_msg" && payload["type"] == "token_count" {
                 let used = payload["info"]["last_token_usage"]["total_tokens"].as_f64();
                 let win = payload["info"]["model_context_window"].as_f64();
@@ -527,25 +550,7 @@ pub fn tail_once(keep: &Path, codex_dir: &Path, now: f64) -> Result<usize> {
                             None
                         };
                         if let Some(sev) = sev {
-                            let rounded = pct.round() as i64;
-                            let req = PublishRequest {
-                                room: room.clone(),
-                                origin: origin.clone(),
-                                kind: ItemKind::ContextState,
-                                summary: format!("Codex is at {rounded}% of its window"),
-                                data: json!({ "sev": sev, "pct": rounded }),
-                                to: None,
-                                body: None,
-                                enforce_body_cap: false,
-                                trust: Trust::Observed,
-                                event_key: format!("codex:ctx:{sev}:{rounded}"),
-                                caused_by: None,
-                                observed_at: now,
-                                ttl_secs: None,
-                            };
-                            if store.publish(req, Some(keep)).is_ok_and(|o| o.created) {
-                                total_published += 1;
-                            }
+                            latest_ctx = Some((sev, pct.round() as i64));
                         }
                     }
                 }
@@ -602,6 +607,40 @@ pub fn tail_once(keep: &Path, codex_dir: &Path, now: f64) -> Result<usize> {
                 };
                 if store.publish(req, Some(keep)).is_ok_and(|o| o.created) {
                     total_published += 1;
+                }
+            }
+        }
+
+        if !dead_worker {
+            if let (Some((sev, rounded)), Some(sid), Some((ref room, ref worktree))) = (
+                latest_ctx.filter(|_| (now - file_mtime) <= 120.0),
+                header.session_id.as_deref(),
+                cached_room.as_ref(),
+            ) {
+                let origin = Origin {
+                    provider: Provider::Codex,
+                    session: sid.to_string(),
+                    worktree: worktree.clone(),
+                };
+                if store.has_other_active_peer(room, sid, now).unwrap_or(false) {
+                    let req = PublishRequest {
+                        room: room.clone(),
+                        origin,
+                        kind: ItemKind::ContextState,
+                        summary: format!("Codex is at {rounded}% of its window"),
+                        data: json!({ "sev": sev, "pct": rounded }),
+                        to: None,
+                        body: None,
+                        enforce_body_cap: false,
+                        trust: Trust::Observed,
+                        event_key: format!("codex:ctx:{sev}:{rounded}"),
+                        caused_by: None,
+                        observed_at: now,
+                        ttl_secs: None,
+                    };
+                    if store.publish(req, Some(keep)).is_ok_and(|o| o.created) {
+                        total_published += 1;
+                    }
                 }
             }
         }

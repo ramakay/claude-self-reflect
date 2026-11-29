@@ -50,7 +50,7 @@ fn refresh(keep: &Path, room: &str, now: f64) -> Result<()> {
         return ended(keep, room, &state.lead.session);
     }
     let root = config::repo_root(Path::new(&state.lead.worktree))?;
-    let info = identity::load(&db, &state.lead)?;
+    let info = identity::load_with_keep(keep, &db, None, &state.lead)?;
     state
         .labels
         .insert(state.lead.provider.as_str().into(), info.label.clone());

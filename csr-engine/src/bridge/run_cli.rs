@@ -296,36 +296,21 @@ pub(super) fn run_with_message_io(
             launch::supervise(keep, run, serde_json::from_reader(std::io::stdin())?)
         }
         Commands::Ps { json: as_json } => {
-            let mut rows = Vec::new();
-            for r in state::list(keep)? {
-                let reason = r
-                    .detail
-                    .strip_prefix("observed Codex command: ")
-                    .map(|old| format!("observed: {old}"));
-                let reason = r
-                    .guard_incident
-                    .as_ref()
-                    .map(|i| i.reason.as_str())
-                    .or(reason.as_deref())
-                    .unwrap_or(&r.detail);
-                let lead_label = super::lead::current(keep, &r.room)
-                    .filter(|i| i.origin.session == r.lead.session)
-                    .map_or_else(|| super::lead::label(r.lead.provider, None), |i| i.label);
-                let row = json!({"lane":r.lane,"run":r.id,"lead":r.lead,"lead_label":lead_label,"worker":r.provider,"worker_label":super::lead::label(r.provider,Some(&r.model)),"pid":r.pid,"live":state::alive(&r),"state":observed(&r),"unguarded":r.unguarded,"reason":reason,"age_secs":(super::store::now_secs()-r.created) as u64,"last_item":r.last_item,"before":r.before,"after":r.after});
+            let rows = ps_rows(keep)?;
+            for row in &rows {
                 if !as_json {
                     println!(
                         "{} {} pid={} {} ({}s) lead={} {} {}",
-                        r.lane,
-                        r.id,
-                        r.pid,
+                        row["lane"].as_str().unwrap_or(""),
+                        row["run"].as_str().unwrap_or(""),
+                        row["pid"],
                         row["state"],
                         row["age_secs"],
-                        lead_label,
-                        r.lead.session,
+                        row["lead_label"].as_str().unwrap_or(""),
+                        row["lead"]["session"].as_str().unwrap_or(""),
                         row
                     );
                 }
-                rows.push(row);
             }
             if *as_json {
                 println!("{}", serde_json::to_string_pretty(&rows)?);
@@ -420,4 +405,137 @@ fn write_lead_message(keep: &Path, r: &mut Run, text: &str, question: Option<&st
         r.last_item = state::emit_locked(keep, r, ItemKind::Decision, text, false, None)?;
     }
     Ok(())
+}
+
+pub(crate) fn ps_rows(keep: &Path) -> Result<Vec<serde_json::Value>> {
+    let mut rows = Vec::new();
+    for r in state::list(keep)? {
+        let reason = r
+            .detail
+            .strip_prefix("observed Codex command: ")
+            .map(|old| format!("observed: {old}"));
+        let reason = r
+            .guard_incident
+            .as_ref()
+            .map(|i| i.reason.as_str())
+            .or(reason.as_deref())
+            .unwrap_or(&r.detail);
+        let lead_info = super::lead::current(keep, &r.room)
+            .filter(|i| i.origin.session == r.lead.session)
+            .or_else(|| super::lead::recover_origin_info(keep, &r.lead));
+        let lead_model = lead_info.as_ref().and_then(|i| i.model.as_deref());
+        let lead_label = super::lead::format_node_label(r.lead.provider, lead_model, Some("lead"));
+        let worker_role = if r.lane == "orch" { "orch" } else { "worker" };
+        let worker_model = (!r.model.is_empty()).then_some(r.model.as_str());
+        let worker_label =
+            super::lead::format_node_label(r.provider, worker_model, Some(worker_role));
+        rows.push(json!({
+            "lane": r.lane,
+            "run": r.id,
+            "lead": r.lead,
+            "lead_label": lead_label,
+            "worker": r.provider,
+            "worker_label": worker_label,
+            "pid": r.pid,
+            "live": state::alive(&r),
+            "state": observed(&r),
+            "unguarded": r.unguarded,
+            "reason": reason,
+            "age_secs": (super::store::now_secs() - r.created) as u64,
+            "last_item": r.last_item,
+            "before": r.before,
+            "after": r.after,
+        }));
+    }
+    Ok(rows)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bridge::item::{Origin, Provider};
+
+    #[test]
+    fn ps_rows_labels_claude_lead_and_workers_without_model_unknown() {
+        let tmp = tempfile::tempdir().unwrap();
+        let keep = tmp.path().join(".claude-self-reflect/csr-companion");
+        let worktree = tmp.path().join("repo");
+        fs::create_dir_all(&worktree).unwrap();
+        super::super::scope::set_enabled(&keep, true, "test", &[Provider::Claude]).unwrap();
+        let lead_no_model = Origin {
+            provider: Provider::Claude,
+            session: uuid::Uuid::new_v4().to_string(),
+            worktree: worktree.to_string_lossy().into_owned(),
+        };
+        let lead_opus = Origin {
+            provider: Provider::Claude,
+            session: uuid::Uuid::new_v4().to_string(),
+            worktree: worktree.to_string_lossy().into_owned(),
+        };
+        fs::create_dir_all(keep.join("usage")).unwrap();
+        fs::write(
+            keep.join("usage")
+                .join(format!("{}.json", lead_opus.session)),
+            json!({"at": 100.0, "model": {"id": "claude-opus-5-5"}}).to_string(),
+        )
+        .unwrap();
+
+        let save_run = |id: &str, lane: &str, provider: Provider, model: &str, lead: &Origin| {
+            let dir = keep.join("bridge-control").join(id);
+            fs::create_dir_all(&dir).unwrap();
+            let run = Run {
+                supervisor: None,
+                id: id.into(),
+                lane: lane.into(),
+                worktree: worktree.clone(),
+                directory: dir,
+                label: lane.into(),
+                room: "r_test".into(),
+                lead: lead.clone(),
+                task_key: id.into(),
+                conversation: None,
+                provider,
+                model: model.into(),
+                created: 100.0,
+                pid: 0,
+                start: 0,
+                argv: String::new(),
+                state: "done".into(),
+                detail: String::new(),
+                last_item: String::new(),
+                grants: vec![],
+                unguarded: false,
+                guard_incident: None,
+                before: vec![],
+                after: vec![],
+                attempt: 1,
+            };
+            state::save(&keep, &run).unwrap();
+        };
+
+        let id1 = uuid::Uuid::new_v4().to_string();
+        let id2 = uuid::Uuid::new_v4().to_string();
+        save_run(
+            &id1,
+            "astra",
+            Provider::Codex,
+            "gpt-5.3-astra",
+            &lead_no_model,
+        );
+        save_run(
+            &id2,
+            "orch",
+            Provider::Agy,
+            "gemini-4-neon-high",
+            &lead_opus,
+        );
+
+        let rows = ps_rows(&keep).unwrap();
+        let r1 = rows.iter().find(|r| r["run"] == id1).unwrap();
+        assert_eq!(r1["lead_label"], "Claude Code · lead");
+        assert_eq!(r1["worker_label"], "Codex (Astra) · worker");
+        let r2 = rows.iter().find(|r| r["run"] == id2).unwrap();
+        assert_eq!(r2["lead_label"], "Claude Code (Opus) · lead");
+        assert_eq!(r2["worker_label"], "AGY (Neon) · orch");
+    }
 }

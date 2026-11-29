@@ -1713,3 +1713,53 @@ fn dead_pid_bound_session_is_reaped_from_peers_publish_and_status() {
         "relay timer must reap dead PID-bound sessions even with no Codex rollouts"
     );
 }
+
+#[test]
+fn dead_or_stale_context_state_items_never_relay_and_live_coalesces_to_latest() {
+    let (_dir, _, store) = test_store();
+    let room = room_id("/repo-ctx");
+    let now = 1_800_000_000.;
+    enroll(&store, Provider::Claude, "claude-viewer", &room, now);
+    enroll(&store, Provider::Codex, "01a223b3-dead", &room, now);
+    enroll(&store, Provider::Codex, "codex-live", &room, now);
+
+    for (i, pct) in [87, 89, 92].iter().enumerate() {
+        let mut req = make_req(
+            &room,
+            Provider::Codex,
+            "01a223b3-dead",
+            ItemKind::ContextState,
+            &format!("Codex is at {pct}% of its window"),
+            &format!("codex:ctx:amber:{pct}"),
+            now + i as f64,
+        );
+        req.data = json!({ "sev": "amber", "pct": pct });
+        store.publish(req, None).unwrap();
+    }
+    for (i, pct) in [80, 91].iter().enumerate() {
+        let mut req = make_req(
+            &room,
+            Provider::Codex,
+            "codex-live",
+            ItemKind::ContextState,
+            &format!("Codex is at {pct}% of its window"),
+            &format!("codex:ctx:live:{pct}"),
+            now + i as f64,
+        );
+        req.data = json!({ "sev": "amber", "pct": pct });
+        store.publish(req, None).unwrap();
+    }
+
+    // Dead session leaves: its pending context_state rows must NOT relay.
+    store.mark_session_left("01a223b3-dead", now + 5.0).unwrap();
+
+    // Live session relays ONLY its newest context_state (91%), never stale 80%.
+    let pushed = store.select_for_push("claude-viewer", now + 10.0).unwrap();
+    assert_eq!(pushed.len(), 1, "{pushed:?}");
+    assert_eq!(pushed[0].origin.session, "codex-live");
+    assert_eq!(pushed[0].summary, "Codex is at 91% of its window");
+
+    // Once context_state ages past 10 minutes, it must not relay either.
+    let stale_pushed = store.select_for_push("claude-viewer", now + 700.0).unwrap();
+    assert!(stale_pushed.is_empty(), "{stale_pushed:?}");
+}

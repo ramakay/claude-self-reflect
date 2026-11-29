@@ -1,0 +1,320 @@
+//! Router-style node map and per-node detail blocks (run state, last note, milestones)
+//! for the Bridge page (`g`). Uses the same per-lane colors as the Home card.
+use super::bridge_card;
+use super::instrument::{single, IW, IX};
+use super::instrument_gfx::*;
+use super::theme::{self, Tokens};
+use crate::companion::bridge_view::{BridgeNode, BridgeSnapshot};
+
+pub(super) const SINGLE_MAP_H: f32 = 104.;
+pub(super) const FULL_MAP_H: f32 = 196.;
+
+#[derive(Clone, Debug)]
+pub(super) struct DetailBlock {
+    pub title: String,
+    pub status: String,
+    pub last_note: Option<String>,
+    pub milestone: Option<String>,
+    pub progress: Option<(usize, usize)>,
+    pub lane: crate::companion::bridge_view::BridgeLane,
+}
+
+impl DetailBlock {
+    pub(super) fn from_node(node: &BridgeNode, now: f64) -> Self {
+        let mut title = node.full_label();
+        if let Some(fold) = node.fold_words() {
+            title.push_str(&format!(" · {fold}"));
+        }
+        let status = if let Some(run) = &node.run {
+            format!("{} · {}", run.label, run.state)
+        } else {
+            let s = bridge_card::node_state_line(node, now);
+            if s.is_empty() {
+                "idle".to_owned()
+            } else {
+                s
+            }
+        };
+        let last_note = node
+            .run
+            .as_ref()
+            .and_then(|r| r.last_note.clone())
+            .or_else(|| node.last_note.clone());
+        let milestone = node.run.as_ref().and_then(|r| r.current_milestone.clone());
+        let progress = node.run.as_ref().and_then(|r| {
+            let done = r.done_count?;
+            let total = r.milestones.len();
+            (total > 0).then_some((done.min(total), total))
+        });
+        Self {
+            title,
+            status,
+            last_note,
+            milestone,
+            progress,
+            lane: node.lane,
+        }
+    }
+
+    pub(super) fn height(&self) -> f32 {
+        let mut h = 42.;
+        if self.last_note.is_some() {
+            h += 18.;
+        }
+        if self.milestone.is_some() {
+            h += if self.progress.is_some() { 32. } else { 18. };
+        }
+        h + 6.
+    }
+
+    pub(super) fn text_lines(&self) -> Vec<String> {
+        let mut out = vec![format!("{} · {}", self.title, self.status)];
+        if let Some(note) = &self.last_note {
+            out.push(format!("Note: {note}"));
+        }
+        if let Some(m) = &self.milestone {
+            if let Some((done, total)) = self.progress {
+                let pct = (done * 100) / total.max(1);
+                out.push(format!("Milestone: {m} ({done}/{total} · {pct}%)"));
+            } else {
+                out.push(format!("Milestone: {m}"));
+            }
+        }
+        out
+    }
+}
+
+pub(super) fn detail_blocks(b: &BridgeSnapshot, now: f64) -> Vec<DetailBlock> {
+    b.card
+        .nodes
+        .iter()
+        .map(|node| DetailBlock::from_node(node, now))
+        .collect()
+}
+
+pub(super) fn map_height(b: &BridgeSnapshot) -> f32 {
+    if b.card.nodes.len() <= 1 {
+        SINGLE_MAP_H
+    } else {
+        FULL_MAP_H
+    }
+}
+
+pub(super) fn draw_router_map(
+    canvas: &mut Canvas,
+    f: &Fonts,
+    b: &BridgeSnapshot,
+    y: f32,
+    now: f64,
+    t: &Tokens,
+) -> f32 {
+    if b.card.nodes.is_empty() {
+        return 12.;
+    }
+    let hub_idx = b
+        .card
+        .nodes
+        .iter()
+        .position(|n| n.is_self)
+        .or_else(|| {
+            b.card
+                .nodes
+                .iter()
+                .position(|n| n.lane == b.card.viewer_lane())
+        })
+        .unwrap_or(0);
+    let hub = &b.card.nodes[hub_idx];
+    let peers: Vec<(usize, &BridgeNode)> = b
+        .card
+        .nodes
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| *i != hub_idx)
+        .collect();
+
+    let hub_x = IX + IW / 2.;
+    let hub_y = y + 36.;
+    let hub_ink = bridge_card::color(hub.lane, t);
+    let cap_bold = sans(theme::row_caption_size(), t.bold);
+    let cap_med = sans(theme::row_caption_size(), t.medium);
+    let cap_reg = sans(theme::row_caption_size(), t.regular);
+
+    canvas.text(
+        f,
+        "you are here",
+        hub_x,
+        hub_y - 24.,
+        cap_bold,
+        hub_ink,
+        A::M,
+    );
+    canvas.rrect(
+        hub_x - 16.,
+        hub_y - 16.,
+        32.,
+        32.,
+        8.,
+        mix(t.ground, hub_ink, 0.18),
+    );
+    canvas.rrect_line(hub_x - 20., hub_y - 20., 40., 40., 10., hub_ink, 1.5);
+    super::vendor_marks::centered(canvas, hub.lane.into(), hub_x, hub_y, 32., t);
+    canvas.text(
+        f,
+        &f.fit(&hub.full_label(), cap_bold, IW - 24.),
+        hub_x,
+        hub_y + 34.,
+        cap_bold,
+        t.ink,
+        A::M,
+    );
+
+    if peers.is_empty() {
+        return SINGLE_MAP_H;
+    }
+
+    let bus_y = hub_y + 46.;
+    let peer_y = bus_y + 30.;
+    let count = peers.len();
+    let col_w = IW / count as f32;
+    let max_w = (col_w - 6.).max(24.);
+
+    canvas.line(hub_x, hub_y + 38., hub_x, bus_y, 1.5, t.track);
+    let first_px = IX + col_w * 0.5;
+    let last_px = IX + col_w * (count as f32 - 0.5);
+    if count > 1 {
+        canvas.line(first_px, bus_y, last_px, bus_y, 1.5, t.track);
+    }
+
+    let total_nodes = b.card.nodes.len();
+    for (col_idx, (orig_idx, peer)) in peers.iter().enumerate() {
+        let px = IX + col_w * (col_idx as f32 + 0.5);
+        let ink = bridge_card::color(peer.lane, t);
+        canvas.line(px, bus_y, px, peer_y - 18., 1.5, t.track);
+        canvas.rrect(
+            px - 16.,
+            peer_y - 16.,
+            32.,
+            32.,
+            8.,
+            mix(t.ground, ink, 0.15),
+        );
+        if peer.working_since.is_some() {
+            canvas.rrect_line(px - 20., peer_y - 20., 40., 40., 10., ink, 1.5);
+        }
+        super::vendor_marks::centered(canvas, peer.lane.into(), px, peer_y, 32., t);
+
+        let name = if peer.name.is_empty() {
+            peer.harness.as_str()
+        } else {
+            peer.name.as_str()
+        };
+        canvas.text(
+            f,
+            &f.fit(name, cap_bold, max_w),
+            px,
+            peer_y + 34.,
+            cap_bold,
+            t.ink,
+            A::M,
+        );
+        let sub = bridge_card::node_subline(peer, orig_idx + 1 == total_nodes, b.card.folded_nodes);
+        let has_sub = !sub.is_empty();
+        let sub_or_state = if has_sub {
+            sub
+        } else {
+            bridge_card::node_state_line(peer, now)
+        };
+        if !sub_or_state.is_empty() {
+            canvas.text(
+                f,
+                &f.fit(&sub_or_state, cap_med, max_w),
+                px,
+                peer_y + 50.,
+                if has_sub { cap_med } else { cap_reg },
+                if has_sub { ink } else { t.quiet },
+                A::M,
+            );
+        }
+    }
+    FULL_MAP_H
+}
+
+pub(super) fn draw_detail_block(
+    canvas: &mut Canvas,
+    f: &Fonts,
+    block: &DetailBlock,
+    at: f32,
+    t: &Tokens,
+) -> f32 {
+    let h = block.height();
+    let ink = bridge_card::color(block.lane, t);
+    canvas.rrect(IX - 3., at, IW + 6., h - 6., 8., al(t.quiet, 0.08));
+    canvas.rrect(IX + 4., at + 7., 3., h - 20., 1.5, ink);
+
+    let title_st = sans(theme::row_caption_size(), t.bold);
+    let body_st = sans(theme::row_caption_size(), t.regular);
+    single(
+        canvas,
+        f,
+        &block.title,
+        IX + 14.,
+        at + 19.,
+        IW * 0.58,
+        theme::row_caption_size(),
+        t.ink,
+        t,
+    );
+    let status_w = f.width(&block.status, body_st).min(IW * 0.40);
+    canvas.text(
+        f,
+        &f.fit(&block.status, body_st, status_w),
+        IX + IW - 6.,
+        at + 19.,
+        title_st,
+        ink,
+        A::R,
+    );
+    let mut cursor = at + 37.;
+    if let Some(note) = &block.last_note {
+        single(
+            canvas,
+            f,
+            note,
+            IX + 14.,
+            cursor,
+            IW - 24.,
+            theme::row_caption_size(),
+            t.quiet,
+            t,
+        );
+        cursor += 18.;
+    }
+    if let Some(m) = &block.milestone {
+        let label = if let Some((done, total)) = block.progress {
+            format!("Milestone: {m} · {done}/{total} done")
+        } else {
+            format!("Milestone: {m}")
+        };
+        single(
+            canvas,
+            f,
+            &label,
+            IX + 14.,
+            cursor,
+            IW - 24.,
+            theme::row_caption_size(),
+            t.ink,
+            t,
+        );
+        cursor += 8.;
+        if let Some((done, total)) = block.progress {
+            let bar_w = IW - 24.;
+            canvas.rrect(IX + 14., cursor, bar_w, 5., 2.5, t.track);
+            let fill = (done as f32 / total.max(1) as f32).clamp(0., 1.) * bar_w;
+            if fill > 0. {
+                canvas.rrect(IX + 14., cursor, fill, 5., 2.5, ink);
+            }
+        }
+    }
+    h
+}

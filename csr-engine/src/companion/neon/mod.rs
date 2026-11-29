@@ -6,6 +6,7 @@ use super::{
 use serde_json::{json, Value};
 use std::{collections::BTreeSet, path::PathBuf};
 
+pub(crate) mod reasons;
 mod seat;
 mod view;
 pub(crate) use seat::READER_BUSY;
@@ -55,8 +56,15 @@ pub(super) fn pane_reader(paths: &Paths, sid: &str, records: &[Value]) -> Value 
         .then_some(outcome)
     });
     let neon = selected(paths);
-    let mut reader =
-        json!({"neon": neon, "denied": outcome.is_some_and(|s| s.starts_with("neon-denied"))});
+    let denied_or_err =
+        outcome.filter(|s| s.starts_with("neon-denied") || s.starts_with("neon-error"));
+    let mut reader = json!({
+        "neon": neon,
+        "denied": outcome.is_some_and(|s| s.starts_with("neon-denied")),
+    });
+    if let Some(reason) = denied_or_err {
+        reader["denied_reason"] = json!(reason);
+    }
     if neon && claude_dream_writer(paths) {
         reader["split"] = json!(true);
     }

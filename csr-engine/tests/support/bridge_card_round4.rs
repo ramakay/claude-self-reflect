@@ -85,10 +85,10 @@ fn solo_live_and_off_home_render_the_right_words_at_both_sizes_and_themes() {
                 assert!(footer.contains(&format!("g bridge ({count})")), "{footer}");
                 if mode == "solo" {
                     for label in [
-                        "Claude 90% left",
-                        "Codex 59% left",
-                        "Gemini 39% left · 1d",
-                        "No other agents here · g bridge",
+                        "Claude · 90% of the week left",
+                        "Codex · 59% of the week left",
+                        "Gemini · 39% of the week left",
+                        "Bridge on · no other agents in this repo · g opens Bridge",
                     ] {
                         assert!(home.contains(label), "{label}: {home}");
                     }
@@ -101,15 +101,16 @@ fn solo_live_and_off_home_render_the_right_words_at_both_sizes_and_themes() {
                         .iter()
                         .find(|card| card.title == "Bridge overview")
                         .unwrap();
-                    assert!(card.height * (rows - 1) as f32 / metrics.height <= 3.);
+                    assert!(card.height >= 120., "{}", card.height);
                 } else if mode == "live" {
                     for label in [
-                        "Codex ×2",
-                        "Claude",
-                        "Neon",
+                        "Codex",
+                        "+1 more",
+                        "Claude Code",
+                        "AGY (Neon)",
                         "working · 6m",
                         "window 84% full",
-                        "59% left",
+                        "59% of the week left",
                         "1 for Claude",
                         "For Claude",
                         "Choose a test fixture",
@@ -122,7 +123,8 @@ fn solo_live_and_off_home_render_the_right_words_at_both_sizes_and_themes() {
                     );
                 } else {
                     assert!(
-                        home.contains("Bridge is off · w turns it on") && home.contains("59% left"),
+                        home.contains("Bridge off · w turns it on")
+                            && home.contains("59% of the week left"),
                         "{home}"
                     );
                     assert!(

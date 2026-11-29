@@ -11,9 +11,6 @@
   "12": {
     "key": "instrument:changes"
   },
-  "17": {
-    "key": "instrument:agents"
-  },
   "2": {
     "dream": "newest",
     "key": "dream:newest",
@@ -40,6 +37,9 @@
         "ask_claude"
       ]
     ]
+  },
+  "22": {
+    "key": "instrument:agents"
   },
   "29": {
     "key": "legend",

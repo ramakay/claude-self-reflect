@@ -6,14 +6,14 @@ fn the_first_peer_expands_the_strip_and_flashes_without_posting() {
     let room = Room::new(false);
     let mut pane = room.pane(30, Theme::Dark);
     pane.frame(35, 30, NOW);
-    assert!(words(&pane).contains("No other agents here"));
+    assert!(words(&pane).contains("no other agents in this repo"));
     assert!(pane.arrival_overlays().is_empty());
 
     let mut at = NOW + 1.;
     store::explicit_join(&room.store, &room.room, &room.peer, None, at).unwrap();
     pane.frame(35, 30, at);
     let home = words(&pane);
-    assert!(!home.contains("No other agents here") && home.contains("Codex"));
+    assert!(!home.contains("no other agents in this repo") && home.contains("Codex"));
     let expanded = pane.placed.clone();
     assert_eq!(pane.arrival_overlays().len(), 1);
     let builds = pane.data_builds;

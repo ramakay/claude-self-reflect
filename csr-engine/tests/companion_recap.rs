@@ -38,7 +38,7 @@ fn empty_cards_stack_at_s3_and_the_final_card_owns_surplus_height() {
                 (first_gap - 12.).abs() < 0.1 && (second_gap - 12.).abs() < 0.1,
                 "{first_gap} vs {second_gap}"
             );
-            assert!(bridge.height <= 80. && m.dash.is_none());
+            assert!(bridge.height <= 125. && m.dash.is_none());
             assert!((m.last_card_gap_px - 12.).abs() <= 2.);
         }
     }

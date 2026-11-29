@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 pub const FOLDER: &str = "usage";
 
 /// The fields of a `session.measure` event that the masthead reads.
-const KEPT: [&str; 4] = ["context", "rateLimits", "cost", "dreamsStopped"];
+const KEPT: [&str; 5] = ["context", "rateLimits", "cost", "dreamsStopped", "model"];
 
 /// The event with `dreamsStopped: true` added while `CSR_NO_DREAMING` is set where Claude Code
 /// runs. The terminal pane is another process and cannot see that variable, so the usage file

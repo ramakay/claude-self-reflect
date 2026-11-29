@@ -15,15 +15,15 @@ Text parity is ready for review.
 ~ reader.rs · read ⌗8e4e3f27
 + render/instrument.rs · meta ⌗7625eed7
 ! render/instrument.rs · draw unverified
-Bridge · 3 agents · 0 for Claude
-Codex ×2 · idle · 59% left · 3d 22h
-Claude · context 19% · idle · 48% left · 3d
+Claude · 48% of the week left · resets in 3d
 22h
-Bridge is off · w turns it on
-
-
-
-
+Codex · 59% of the week left · resets in 3d
+22h
+Gemini · no reading
+Bridge · 3 agents · 0 for Claude
+Claude Code · this session · context 19%
+Codex · +1 more · idle
+Bridge off · w turns it on
 
 
 

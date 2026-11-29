@@ -703,7 +703,7 @@ fn text_facts_stay_whole_at_60_and_80_columns_and_footer_uses_terminal_height() 
                     .filter(|line| {
                         starters |= line.as_str() == "Try a question";
                         starters &=
-                            !(line.starts_with("Bridge ·") || line.starts_with("Claude left"));
+                            !(line.starts_with("Bridge ·") || line.starts_with("Claude · "));
                         !starters
                     })
                     .collect::<Vec<_>>();
@@ -3119,7 +3119,7 @@ const DASHBOARD_ONLY: [&str; 8] = [
     "CSR performance",
     "Where the work stands",
     "CTX ",
-    "Claude left",
+    "Claude · ",
     "Bridge ·",
     "1 helpful",
 ];
@@ -3200,14 +3200,14 @@ fn each_page_holds_only_its_own_content() {
             pane.key(key);
             let back = plain_rows(&mut pane, cols, rows).join(" ");
             assert!(
-                back.contains("Bridge ·") || back.contains("Claude left"),
+                back.contains("Bridge ·") || back.contains("Claude · "),
                 "{back}"
             );
             pane.key(key);
             pane.key("escape");
             let back = plain_rows(&mut pane, cols, rows).join(" ");
             assert!(
-                back.contains("Bridge ·") || back.contains("Claude left"),
+                back.contains("Bridge ·") || back.contains("Claude · "),
                 "{back}"
             );
         }

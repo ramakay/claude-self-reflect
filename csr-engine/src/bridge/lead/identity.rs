@@ -13,7 +13,7 @@ pub(crate) struct LeadInfo {
 pub(crate) fn label(provider: Provider, model: Option<&str>) -> String {
     let harness = harness(provider);
     let Some(model) = model.and_then(safe_model) else {
-        return format!("{harness} (model unknown)");
+        return harness.to_owned();
     };
     let lower = model.to_ascii_lowercase();
     let family = [
@@ -34,7 +34,19 @@ pub(crate) fn label(provider: Provider, model: Option<&str>) -> String {
     format!("{harness} ({})", family.unwrap_or(&model))
 }
 
-pub(super) fn harness(provider: Provider) -> &'static str {
+pub(crate) fn format_node_label(
+    provider: Provider,
+    model: Option<&str>,
+    role: Option<&str>,
+) -> String {
+    let base = label(provider, model);
+    match role.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(role) => format!("{base} · {role}"),
+        None => base,
+    }
+}
+
+pub(crate) fn harness(provider: Provider) -> &'static str {
     match provider {
         Provider::Agy => "AGY",
         Provider::Codex => "Codex",
@@ -73,18 +85,30 @@ pub(in crate::bridge) fn observe(
     })
 }
 
-pub(super) fn recover_claude(db: &BridgeStore, projects: &Path, origin: &Origin) -> Result<()> {
+pub(crate) fn recover_claude_from_usage(keep: &Path, session: &str) -> Option<String> {
+    if !crate::companion::paths::valid_id(session) {
+        return None;
+    }
+    let path = keep
+        .join(crate::companion::usage::FOLDER)
+        .join(format!("{session}.json"));
+    let v = crate::companion::paths::read_json(&path);
+    v["model"]["id"]
+        .as_str()
+        .or_else(|| v["model"]["display_name"].as_str())
+        .or_else(|| v["model"].as_str())
+        .and_then(safe_model)
+}
+
+pub(super) fn claude_transcript_model(projects: &Path, session: &str) -> Result<Option<String>> {
     use std::io::{Read, Seek, SeekFrom};
-    if origin.provider != Provider::Claude
-        || load(db, origin)?.model.is_some()
-        || !crate::companion::paths::valid_id(&origin.session)
-    {
-        return Ok(());
+    if !crate::companion::paths::valid_id(session) {
+        return Ok(None);
     }
     let crate::mcp::tools::ConversationLookup::Found(path, _) =
-        crate::mcp::tools::find_conversation_file(projects, &origin.session, None)
+        crate::mcp::tools::find_conversation_file(projects, session, None)
     else {
-        return Ok(());
+        return Ok(None);
     };
     let mut file = File::open(path)?;
     let len = file.metadata()?.len();
@@ -96,12 +120,73 @@ pub(super) fn recover_claude(db: &BridgeStore, projects: &Path, origin: &Origin)
             continue;
         };
         if v["type"] == "assistant" && v["isSidechain"] != true {
-            if let Some(model) = v["message"]["model"].as_str() {
-                return observe(db, origin, Some(model));
+            if let Some(model) = v["message"]["model"].as_str().and_then(safe_model) {
+                return Ok(Some(model));
             }
         }
     }
-    Ok(())
+    Ok(None)
+}
+
+pub(super) fn projects_dirs(keep: &Path) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(data) = keep.parent() {
+        if let Some(home) = data.parent() {
+            dirs.push(home.join(".claude/projects"));
+        }
+        dirs.push(data.join("projects"));
+    }
+    if let Some(home) = dirs::home_dir() {
+        let p = home.join(".claude/projects");
+        if !dirs.contains(&p) {
+            dirs.push(p);
+        }
+    }
+    dirs
+}
+
+pub(super) fn recover_claude_with_keep(
+    db: &BridgeStore,
+    keep: Option<&Path>,
+    projects: Option<&Path>,
+    origin: &Origin,
+) -> Result<Option<String>> {
+    if origin.provider != Provider::Claude {
+        return Ok(None);
+    }
+    if let Some(model) = load(db, origin)?.model {
+        return Ok(Some(model));
+    }
+    let mut found = None;
+    if let Some(projects) = projects {
+        found = claude_transcript_model(projects, &origin.session)
+            .ok()
+            .flatten();
+    }
+    if found.is_none() {
+        if let Some(keep) = keep {
+            for dir in projects_dirs(keep) {
+                if dir.is_dir() {
+                    if let Some(model) = claude_transcript_model(&dir, &origin.session)
+                        .ok()
+                        .flatten()
+                    {
+                        found = Some(model);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if found.is_none() {
+        if let Some(keep) = keep {
+            found = recover_claude_from_usage(keep, &origin.session);
+        }
+    }
+    if let Some(ref model) = found {
+        let _ = observe(db, origin, Some(model));
+    }
+    Ok(found)
 }
 
 pub(super) fn load(db: &BridgeStore, origin: &Origin) -> Result<LeadInfo> {
@@ -120,4 +205,20 @@ pub(super) fn load(db: &BridgeStore, origin: &Origin) -> Result<LeadInfo> {
         label: label(origin.provider, model.as_deref()),
         model,
     })
+}
+
+pub(crate) fn load_with_keep(
+    keep: &Path,
+    db: &BridgeStore,
+    projects: Option<&Path>,
+    origin: &Origin,
+) -> Result<LeadInfo> {
+    let mut info = load(db, origin)?;
+    if info.model.is_none() && origin.provider == Provider::Claude {
+        if let Some(model) = recover_claude_with_keep(db, Some(keep), projects, origin)? {
+            info.label = label(origin.provider, Some(&model));
+            info.model = Some(model);
+        }
+    }
+    Ok(info)
 }

@@ -261,3 +261,46 @@ impl Pane {
         true
     }
 }
+
+pub(super) fn register_bridge_node_hits(
+    acts: &mut BTreeMap<usize, Value>,
+    hits: &[(f32, f32, f32, f32)],
+    to_row: impl Fn(f32) -> usize,
+) {
+    for &(_x, y, _w, h) in hits {
+        for row in to_row(y)..=to_row(y + h) {
+            acts.insert(row, json!({"key": "instrument:bridge"}));
+        }
+    }
+}
+
+pub(super) fn register_gauge_taps(
+    acts: &mut BTreeMap<usize, Value>,
+    gauges: &[crate::companion::render::instrument_gfx::QuotaGauge],
+    cols: usize,
+    to_col: impl Fn(f32) -> f32,
+    to_row: impl Fn(f32) -> usize,
+) {
+    let mut taps: BTreeMap<usize, Vec<Value>> = BTreeMap::new();
+    for gauge in gauges {
+        let Some((x0, y0, x1, y1)) = gauge.tap else {
+            continue;
+        };
+        let span = json!([
+            to_col(x0).ceil().max(0.) as usize,
+            (to_col(x1).floor().max(0.) as usize).min(cols),
+            gauge.code
+        ]);
+        for row in to_row(y0)..=to_row(y1) {
+            taps.entry(row).or_default().push(span.clone());
+        }
+    }
+    for (row, spans) in taps {
+        if let Some(act) = acts
+            .get_mut(&row)
+            .filter(|a| a["key"] == "instrument:figure")
+        {
+            act["gauges"] = json!(spans);
+        }
+    }
+}

@@ -285,7 +285,12 @@ fn qualified_vendor_panes_read_the_selected_session_and_address_its_viewer() {
         pane.frame(35, 30, NOW);
         assert_eq!(fs::read_to_string(pane.transcript().unwrap()).unwrap(), row);
         let home = words(&pane);
-        for expected in [format!("1 for {label}"), format!("{label} · you")] {
+        let who = if label == "Neon" { "AGY" } else { label };
+        for expected in [
+            format!("1 for {who}"),
+            who.to_owned(),
+            "this session".to_owned(),
+        ] {
             assert!(home.contains(&expected), "{expected}: {home}");
         }
         a.page = "usage".into();
@@ -350,7 +355,6 @@ fn weekly_labels_end_before_the_next_vendor_mark() {
             .iter()
             .find(|c| c.title == "Bridge overview")
             .unwrap();
-        let mut right = None;
         for (name, left, days) in [
             ("Claude", "90%", "3d"),
             ("Codex", "59%", "3d"),
@@ -359,16 +363,24 @@ fn weekly_labels_end_before_the_next_vendor_mark() {
             let run = metrics
                 .text_runs
                 .iter()
-                .find(|r| r.1 >= card.top && r.3 <= card.top + card.height && r.4.starts_with(name))
+                .find(|r| {
+                    r.1 >= card.top
+                        && r.3 <= card.top + card.height
+                        && r.4.starts_with(name)
+                        && r.4.contains("week left")
+                })
                 .unwrap();
-            assert!(run.4.contains(left) && run.4.contains(days), "{}", run.4);
-            if let Some(previous) = right {
-                assert!(
-                    previous < run.0 - 20.,
-                    "{rows} rows: {previous} reaches {name}"
-                );
-            }
-            right = Some(run.2);
+            assert!(
+                run.4.contains(left) && run.4.contains(days),
+                "{rows} rows: {}",
+                run.4
+            );
+            assert!(
+                run.2 <= 574.,
+                "{rows} rows: {} overflows card right edge ({})",
+                run.4,
+                run.2
+            );
         }
     }
     set_cell_override(None);
@@ -394,18 +406,18 @@ fn home_and_usage_show_measured_words_in_both_themes_and_heights() {
                 let home = words(&pane);
                 let required = if mode == "no peers" {
                     &[
-                        "Claude 90% left",
-                        "Codex 59% left",
-                        "Gemini 39% left · 1d",
-                        "No other agents here · g bridge",
+                        "Claude · 90% of the week left",
+                        "Codex · 59% of the week left",
+                        "Gemini · 39% of the week left",
+                        "Bridge on · no other agents in this repo · g opens Bridge",
                     ][..]
                 } else {
                     &[
                         "Bridge",
                         "Claude",
                         "Neon",
-                        "90% left",
-                        "39% left · 1d 0h",
+                        "90% of the week left",
+                        "39% of the week left",
                         "for Claude",
                     ]
                 };
@@ -439,7 +451,7 @@ fn home_and_usage_show_measured_words_in_both_themes_and_heights() {
                     }
                 } else if mode == "off" {
                     assert!(
-                        home.contains("Bridge is off · w turns it on") && home.contains("Codex"),
+                        home.contains("Bridge off · w turns it on") && home.contains("Codex"),
                         "{home}"
                     );
                 } else {
@@ -465,7 +477,7 @@ fn home_and_usage_show_measured_words_in_both_themes_and_heights() {
                     1
                 );
                 let bridge = words(&pane);
-                for required in ["Bridge", "Claude", "Neon", "90% left", "for Claude"] {
+                for required in ["Bridge", "Claude", "Neon", "you are here", "for Claude"] {
                     assert!(bridge.contains(required), "{required}: {bridge}");
                 }
                 if mode == "on" {
@@ -488,7 +500,7 @@ fn home_and_usage_show_measured_words_in_both_themes_and_heights() {
                             && !bridge.contains("Now ·"),
                         "{bridge}"
                     );
-                    assert!(home.contains("59% left"), "{home}");
+                    assert!(home.contains("59% of the week left"), "{home}");
                     assert!(
                         !home
                             .split_whitespace()
@@ -524,7 +536,7 @@ fn home_and_usage_show_measured_words_in_both_themes_and_heights() {
                 pane.key("v");
                 pane.frame(35, rows, NOW);
                 assert!(words(&pane).contains(if mode == "no peers" {
-                    "No other agents here"
+                    "no other agents in this repo"
                 } else {
                     "0 for Claude"
                 }));
@@ -660,7 +672,7 @@ fn old_meter_uses_the_muted_ink_and_a_missing_meter_draws_no_number() {
         let run = metrics
             .text_runs
             .iter()
-            .find(|r| r.4 == "39% left · 1d 0h")
+            .find(|r| r.4.starts_with("Gemini") && r.4.contains("39%"))
             .expect("stale gauge label");
         let png = image::load_from_memory(&pane.placed[0].png)
             .unwrap()

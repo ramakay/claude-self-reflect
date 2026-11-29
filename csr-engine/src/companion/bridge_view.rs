@@ -58,7 +58,9 @@ pub(super) fn attach_running_tool(
 }
 
 mod card;
+mod runs_info;
 pub use card::{BridgeCardSnapshot, BridgeGauge, BridgeLane, BridgeNode};
+pub use runs_info::BridgeRunDetail;
 mod turns;
 pub use turns::{BridgeContextWindow, BridgeTurnStatus, BridgeTurnView};
 
@@ -391,7 +393,8 @@ pub fn load_snapshot(keep: &Path, repo: &Path, viewer_sid: &str, now: f64) -> Br
             })
         })
         .collect();
-    let card = BridgeCardSnapshot::from_room(qualified, &snap.peers, card_items, &rows, now);
+    let mut card = BridgeCardSnapshot::from_room(qualified, &snap.peers, card_items, &rows, now);
+    card.item_count = rows.len() + card.folded_updates;
     BridgeSnapshot {
         action_notice: None,
         enabled: true,
@@ -665,12 +668,19 @@ pub fn popup_view(item: &Value) -> super::handed::View {
     }
 }
 
-/// Toggle the live bridge on/off from the pane (`w` key).
-pub fn toggle_bridge(keep: &Path, home: &Path) -> Result<bool, String> {
-    let next = !scope::is_enabled(keep);
+/// CLI command hint displayed when pressing `w` while the bridge is already enabled.
+pub const BRIDGE_OFF_CLI_HINT: &str =
+    "To turn the bridge off, run `csr-engine companion bridge off` in a terminal.";
+
+/// Enable the live bridge from the pane (`w` key). Never disables an enabled bridge.
+/// Returns `Ok(true)` if turned on, or `Ok(false)` if it was already enabled.
+pub fn enable_bridge(keep: &Path, home: &Path) -> Result<bool, String> {
+    if scope::is_enabled(keep) {
+        return Ok(false);
+    }
     let vendors = scope::installed_vendors(home);
-    scope::set_enabled(keep, next, "pane", &vendors).map_err(|e| format!("{e}"))?;
-    Ok(next)
+    scope::set_enabled(keep, true, "pane", &vendors).map_err(|e| format!("{e}"))?;
+    Ok(true)
 }
 
 /// Mute or unmute the first non-self peer in this repo's room (`u` key).

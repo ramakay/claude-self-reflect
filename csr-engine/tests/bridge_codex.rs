@@ -697,3 +697,129 @@ fn stale_codex_rollout_never_enrolls_and_pidless_session_expires_after_idle_wind
     assert_eq!(snap_with_pid.peers.len(), 1);
     assert_eq!(snap_with_pid.peers[0].session, "claude-pid");
 }
+
+#[test]
+fn dead_codex_run_and_multi_token_rollout_never_drip_stale_context_state() {
+    use std::time::SystemTime;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let keep = tmp.path().join("keep");
+    let codex_home = tmp.path().join("codex-home");
+    let rollout_dir = codex_home.join("sessions/2026/11/28");
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&rollout_dir).unwrap();
+    init_git_repo(&repo);
+    scope::set_enabled(&keep, true, "test", &[Provider::Claude, Provider::Codex]).unwrap();
+
+    let (room, worktree) =
+        scope::resolve_room(&repo, Instant::now() + Duration::from_secs(5)).unwrap();
+    let now = store::now_secs();
+    let store = BridgeStore::open(&store::default_path(&keep)).unwrap();
+    let claude = Origin {
+        provider: Provider::Claude,
+        session: "claude-peer".into(),
+        worktree: worktree.clone(),
+    };
+    store::explicit_join(&store, &room, &claude, None, now).unwrap();
+
+    // 1. Live rollout with 3 escalating token_count lines publishes ONLY the latest 1 item (92%).
+    let live_rollout = rollout_dir.join("rollout-live.jsonl");
+    let lines = [
+        json!({"type": "session_meta", "payload": {"id": "codex-live-ctx", "cwd": repo.to_string_lossy()}}),
+        json!({"type": "event_msg", "payload": {"type": "token_count", "info": {"last_token_usage": {"total_tokens": 87000}, "model_context_window": 100000}}}),
+        json!({"type": "event_msg", "payload": {"type": "token_count", "info": {"last_token_usage": {"total_tokens": 89000}, "model_context_window": 100000}}}),
+        json!({"type": "event_msg", "payload": {"type": "token_count", "info": {"last_token_usage": {"total_tokens": 92000}, "model_context_window": 100000}}}),
+    ];
+    fs::write(
+        &live_rollout,
+        lines
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n",
+    )
+    .unwrap();
+    let published = tail_once(&keep, &codex_home, now).unwrap();
+    assert_eq!(published, 1);
+    let pushed = store.select_for_push("claude-peer", now + 1.0).unwrap();
+    assert_eq!(pushed.len(), 1);
+    assert_eq!(pushed[0].summary, "Codex is at 92% of its window");
+
+    // 2. Rollout belonging to a dead Run marks the session left and publishes 0 items.
+    let dead_sid = "01a223b3-dead-run";
+    let run_id = uuid::Uuid::new_v4().to_string();
+    let run_dir = keep.join("bridge-control").join(&run_id);
+    fs::create_dir_all(&run_dir).unwrap();
+    fs::write(
+        run_dir.join("state.json"),
+        json!({
+            "id": run_id,
+            "lane": "astra",
+            "worktree": repo,
+            "directory": run_dir,
+            "label": "dead-codex",
+            "room": room,
+            "lead": claude,
+            "task_key": "dead-codex",
+            "conversation": dead_sid,
+            "provider": "codex",
+            "model": "gpt-5.3-astra",
+            "created": now - 300.0,
+            "pid": 0,
+            "start": 0,
+            "argv": "",
+            "state": "done",
+            "detail": "",
+            "last_item": "",
+            "grants": [],
+            "before": [],
+            "after": [],
+            "attempt": 1
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let dead_rollout = rollout_dir.join("rollout-dead.jsonl");
+    let dead_lines = [
+        json!({"type": "session_meta", "payload": {"id": dead_sid, "cwd": repo.to_string_lossy()}}),
+        json!({"type": "event_msg", "payload": {"type": "token_count", "info": {"last_token_usage": {"total_tokens": 90000}, "model_context_window": 100000}}}),
+    ];
+    fs::write(
+        &dead_rollout,
+        dead_lines
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n",
+    )
+    .unwrap();
+    let pub2 = tail_once(&keep, &codex_home, now).unwrap();
+    assert_eq!(pub2, 0);
+
+    // 3. A rollout whose mtime is > 120s old must not emit new context_state advisories.
+    let aged_rollout = rollout_dir.join("rollout-aged.jsonl");
+    let aged_lines = [
+        json!({"type": "session_meta", "payload": {"id": "codex-aged-ctx", "cwd": repo.to_string_lossy()}}),
+        json!({"type": "event_msg", "payload": {"type": "token_count", "info": {"last_token_usage": {"total_tokens": 88000}, "model_context_window": 100000}}}),
+    ];
+    fs::write(
+        &aged_rollout,
+        aged_lines
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n",
+    )
+    .unwrap();
+    OpenOptions::new()
+        .write(true)
+        .open(&aged_rollout)
+        .unwrap()
+        .set_modified(SystemTime::now() - Duration::from_secs(180))
+        .unwrap();
+    let pub3 = tail_once(&keep, &codex_home, now).unwrap();
+    assert_eq!(pub3, 0);
+}

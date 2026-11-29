@@ -22,7 +22,7 @@ pub mod offer;
 mod pane_start;
 mod recipe;
 mod run_cli;
-mod run_state;
+pub(crate) mod run_state;
 pub(crate) mod runs;
 pub mod sanitize;
 pub mod schema;

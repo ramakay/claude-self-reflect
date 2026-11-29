@@ -18,13 +18,13 @@ the conversation behind the code.
 Where did we fix this bug before?
 Find earlier attempts and the final
 fix.
-What did I ask the agent to
-remember? Look up saved
-instructions and preferences.
-Show the history of this function.
-Find prior edits and their context.
+Claude · 48% of the week left ·
+resets in 3d 22h
+Codex · 59% of the week left ·
+resets in 3d 22h
+Gemini · no reading
 Bridge · 3 agents · 0 for Claude
-Codex ×2 · idle · 59% left · 3d 22h
-Claude · idle · 48% left · 3d 22h
-Bridge is off · w turns it on
+Claude Code · this session · idle
+Codex · +1 more · idle
+Bridge off · w turns it on
  v usage g bridge (0) q close

@@ -1355,12 +1355,8 @@ fn a_short_pane_drops_the_card_rows_then_its_clock_and_keeps_the_headline() {
         c.bridge.card.nodes.push(BridgeNode {
             lane: BridgeLane::Codex,
             name: "Codex".into(),
-            state: String::new(),
-            gauge: None,
-            compacting_seconds: None,
             sessions: vec!["codex-peer".into()],
-            working_since: None,
-            event_id: None,
+            ..BridgeNode::default()
         });
         c.bridge.card.agent_count = 2;
         c.soak = Some(card);
