@@ -40,22 +40,37 @@ fn probe(pane: &Pane, page: bool, solo: bool, theme: Theme) {
         } else {
             label
         };
+        let compact = solo && !page;
         let runs = m.text_runs.iter().filter(|r| {
             r.1 >= card.top
-                && r.3 <= card.top + card.height.min(188.) // header and live strip
-                && if !page && solo {
-                    r.4.starts_with(&format!("{label} "))
+                && if compact {
+                    r.3 <= card.top + card.height && r.4.starts_with(&format!("{label} · "))
+                } else if page {
+                    r.1 >= card.top + 44.
+                        && r.3 <= card.top + 260.
+                        && (r.4 == label
+                            || (label == "Claude" && r.4.starts_with("Claude Code"))
+                            || (label == "Neon" && r.4.starts_with("AGY (Neon)")))
                 } else {
-                    r.4 == label
+                    r.3 <= card.top + 152.
+                        && (r.4 == label
+                            || (label == "Claude" && r.4.starts_with("Claude Code"))
+                            || (label == "Neon" && r.4.starts_with("AGY (Neon)")))
                 }
         });
         let mut marks = 0;
         for r in runs {
-            let compact = solo && !page;
             let (left, top, size) = if compact {
-                (r.0 - 23., (r.1 + r.3) / 2. - 11., 22.)
+                (r.0 - 20., (r.1 + r.3) / 2. - 9., 18.)
+            } else if page {
+                let cy = if label == "Claude" || solo {
+                    card.top + 44. + 36.
+                } else {
+                    card.top + 44. + 36. + 46. + 30.
+                };
+                ((r.0 + r.2) / 2. - 16., cy - 16., 32.)
             } else {
-                ((r.0 + r.2) / 2. - 16., card.top + 66. - 16., 32.)
+                ((r.0 + r.2) / 2. - 16., card.top + 64. - 16., 32.)
             };
             let side = (size * scale).ceil() as u32;
             let x = (offset + left * scale).round() as u32;
@@ -187,11 +202,11 @@ fn text_reader_follows_switch_and_last_nonquiet_attempt_in_this_session() {
         ("other", "neon-denied:busy", "powered by Neon"),
         (
             "sess-now",
-            "neon-denied:quota",
-            "powered by Neon · rate limited",
+            "neon-denied:rate limit",
+            "powered by Neon · reads every 3 min",
         ),
-        ("sess-now", "quiet", "powered by Neon · rate limited"),
-        ("other", "none", "powered by Neon · rate limited"),
+        ("sess-now", "quiet", "powered by Neon · reads every 3 min"),
+        ("other", "none", "powered by Neon · reads every 3 min"),
         ("sess-now", "none", "powered by Neon"),
     ] {
         writeln!(

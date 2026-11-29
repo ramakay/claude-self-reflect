@@ -26,7 +26,7 @@ pub enum Batch {
 #[derive(Clone, Debug)]
 pub struct DreamCard {
     pub reader: &'static str,
-    pub reader_status: &'static str,
+    pub reader_status: String,
     pub state: Batch,
     pub allowance: (usize, usize),
     pub handed: usize,
@@ -1015,7 +1015,7 @@ pub fn shift_row(v: &Value, expanded: bool) -> String {
 }
 /// Ages count in minutes: every repaint re-uploads the whole picture, so a seconds count would
 /// blank the pane once a second for the first minute after each refresh.
-fn age_span(seconds: f64) -> String {
+pub(super) fn age_span(seconds: f64) -> String {
     let seconds = seconds.max(0.);
     if seconds < 60. {
         "<1m".to_owned()
@@ -1023,46 +1023,7 @@ fn age_span(seconds: f64) -> String {
         masthead::span(seconds)
     }
 }
-pub(crate) fn status_line(c: &Composition) -> String {
-    if let Some(notice) = &c.offer_notice {
-        return dreams::status_words(notice, c.dream.state == Batch::Ready);
-    }
-    // Offer CTA owns the enable instruction; status stays empty while the offer is up.
-    if c.offer {
-        return String::new();
-    }
-    match c.dream.state {
-        Batch::Nothing if c.dream.looks > 0 => format!(
-            "The last look found nothing. {} of {} looks end this way.",
-            c.dream.none, c.dream.looks
-        ),
-        Batch::Nothing if c.dream.look.is_object() => {
-            "The dreamer looked; no open what-if remains.".into()
-        }
-        Batch::Nothing => "No open what-if yet.".into(),
-        Batch::Dreaming => {
-            let names = array(&c.dream.look["threads"])
-                .iter()
-                .filter_map(Value::as_str)
-                .collect::<Vec<_>>();
-            let age = c.dream.look["at"]
-                .as_f64()
-                .map(|at| format!("started {} ago", age_span(c.now - at)))
-                .unwrap_or_default();
-            if names.is_empty() {
-                age
-            } else {
-                format!(
-                    "Following {} threads: {} · {age}",
-                    names.len(),
-                    names.join(", ")
-                )
-            }
-        }
-        Batch::Empty => "It asks a what-if from your past sessions.".into(),
-        _ => String::new(),
-    }
-}
+pub(crate) use super::dreamer_heading::status_line;
 pub(crate) fn meta(c: &Composition) -> String {
     let d = &c.dream;
     let mut bits = vec![];
@@ -3259,7 +3220,7 @@ pub struct CardRegion {
     pub body_rows: usize,
 }
 impl CardRegion {
-    fn new(title: &'static str, top: f32, height: f32, body_rows: usize) -> Self {
+    pub(super) fn new(title: &'static str, top: f32, height: f32, body_rows: usize) -> Self {
         Self {
             title,
             top,
@@ -3360,6 +3321,7 @@ pub struct Metrics {
     pub last_card_gap_px: f32,
     pub height: f32,
     pub question_lines: Vec<String>,
+    pub bridge_node_hits: Vec<(f32, f32, f32, f32)>,
 }
 fn question_layout(f: &Fonts, q: &str, width: u32, t: &Tokens) -> (St, Vec<String>) {
     let size = (24. + (width as f32 - 704.) / 256. * 6.).clamp(22., 30.);
@@ -3401,7 +3363,7 @@ pub fn draw(
     let caption = sans(theme::CAPTION_SIZE, t.regular);
     let body = sans(theme::BODY_SIZE, t.regular);
     let title = heading(t);
-    let story_st = body;
+    let story_st = sans(theme::row_body_size(), t.regular);
     let story_lines_fit = if c.story.is_empty() {
         Vec::new()
     } else {
@@ -3419,63 +3381,65 @@ pub fn draw(
         }
         let shifts = shifts.min(story_shift_rows);
         P * 2.
-            + theme::TITLE_LINE
+            + theme::row_title_line()
             + S2
             + if story_age {
-                theme::CAPTION_LINE + S3
+                theme::row_caption_line() + S3
             } else {
                 0.
             }
             + (lines.min(story_line_rows) + usize::from(!c.learnt.is_empty())) as f32
-                * theme::BODY_LINE
+                * theme::row_body_line()
             + if shifts == 0 {
                 0.
             } else {
-                S3 + shifts as f32 * theme::CAPTION_LINE
+                S3 + shifts as f32 * theme::row_caption_line()
             }
     };
     let hcap = sans(theme::row_caption_size(), t.regular);
-    // The dreamer card. A question takes the big serif; every other state is two rows: the title
-    // with the state in words, and one meta row of the token ring, the budget and the status.
-    let compact_hero = !c.offer && c.dream.state != Batch::Ready;
+    let no_question = !c.offer && c.dream.state != Batch::Ready;
+    let compact_hero = no_question && !dreams::says_stopped(&c.offer_notice);
     let status = status_line(c);
-    let mut parts: Vec<String> = meta(c)
-        .split(" · ")
-        .filter(|p| !p.is_empty() && *p != "carried")
-        .map(str::to_owned)
-        .collect();
-    if compact_hero {
+    let mut parts: Vec<String> = if compact_hero {
+        Vec::new()
+    } else {
+        meta(c)
+            .split(" · ")
+            .filter(|p| !p.is_empty() && *p != "carried" && !p.starts_with("dreamer "))
+            .map(str::to_owned)
+            .collect()
+    };
+    if no_question && !compact_hero {
         let wrap = |s: &str| f.wrap(s, hcap, IW);
         parts.extend(dreams::meta_parts(&c.offer_notice, &status, wrap));
-        if parts.is_empty() {
-            parts.push("It asks a what-if from your past sessions.".into());
-        }
     }
     let mut meta_rows: Vec<Vec<String>> = vec![];
-    let mut row: Vec<String> = vec![];
-    let mut row_width = 0.;
-    for part in parts {
-        let part_width = meta_part_width(f, &part, t);
-        if !row.is_empty() && row_width + S3 + part_width > IW {
-            meta_rows.push(std::mem::take(&mut row));
-            row_width = 0.;
+    if !compact_hero {
+        let mut row: Vec<String> = vec![];
+        let mut row_width = 0.;
+        for part in parts.drain(..) {
+            let part_width = meta_part_width(f, &part, t);
+            if !row.is_empty() && row_width + S3 + part_width > IW {
+                meta_rows.push(std::mem::take(&mut row));
+                row_width = 0.;
+            }
+            if !row.is_empty() {
+                row_width += S3;
+            }
+            row_width += part_width;
+            row.push(part);
         }
         if !row.is_empty() {
-            row_width += S3;
+            meta_rows.push(row);
         }
-        row_width += part_width;
-        row.push(part);
     }
-    if !row.is_empty() {
-        meta_rows.push(row);
-    }
-    let mut status_lines = if compact_hero {
+    let mut status_lines = if no_question {
         vec![]
     } else {
         f.wrap(&status, hcap, IW)
     };
     let (qs, question) = question_layout(f, &c.question(), width, t);
-    let mut question = if compact_hero { vec![] } else { question };
+    let mut question = if no_question { vec![] } else { question };
     let question_line_height = (qs.size * 1.25).round();
     let has_answers = c.dream.state == Batch::Ready || c.offer;
     // The hero keeps to 30% of the pane-derived height: a long question or status loses its
@@ -3487,7 +3451,7 @@ pub fn draw(
             + if meta == 0 {
                 0.
             } else {
-                (if compact_hero { 0. } else { S3 }) + meta as f32 * theme::row_caption_line()
+                (if no_question { 0. } else { S3 }) + meta as f32 * theme::row_caption_line()
             }
             + if has_answers {
                 S1 + theme::row_caption_line()
@@ -3554,10 +3518,14 @@ pub fn draw(
             S2 + status_lines.len() as f32 * theme::row_caption_line()
         };
     let hero_full_h = hero_h;
-    let hero_h = if page { 0. } else { hero_full_h };
-    // What the hero gives up when the pane is too short for anything else to: a question's third
-    // line and every meta row but the first.
-    let hero_lean_cut = if page {
+    let hero_h = if page {
+        0.
+    } else if compact_hero {
+        P * 2. + theme::row_caption_line()
+    } else {
+        hero_full_h
+    };
+    let hero_lean_cut = if page || compact_hero {
         0.
     } else {
         question.len().saturating_sub(2) as f32 * question_line_height
@@ -3656,7 +3624,9 @@ pub fn draw(
     let (notice_full_h, notice_lean_h) = (notice_height(&notice_full), notice_height(&notice_lean));
     let notice_gap = if notice.is_some() { S3 } else { 0. };
     let ctx_missing = c.figure["ctx"]["tokens"].as_f64().is_none_or(|n| n <= 0.);
-    let mut dash = open.usage.then(|| dash_plan(f, c, t)).flatten();
+    let mut dash = (open.usage && usage_page::vendor_rows(c).is_none())
+        .then(|| dash_plan(f, c, t))
+        .flatten();
     // A new session with no reading yet: its dashboard has no chart to open, so `i` keeps the
     // figure's facts card under it, as it does for the quotas alone.
     let no_reading = dash.as_ref().is_some_and(|plan| plan.ctx.is_none());
@@ -4024,7 +3994,7 @@ pub fn draw(
         if meta_rows.len() > 1 {
             meta_rows.truncate(1);
             if let Some(last) = meta_rows.last_mut().and_then(|row| row.last_mut()) {
-                *last = dreams::cut_part(&c.offer_notice, &status, compact_hero);
+                *last = dreams::cut_part(&c.offer_notice, &status, no_question);
             }
         }
     }
@@ -4202,7 +4172,7 @@ pub fn draw(
     let card_gap = S3;
     let (figure_h, help_h) = if open.usage {
         let room = page_h - fig_detail_h - if fig_detail_h > 0. { S3 } else { 0. };
-        let height = if dash.is_none() && !quotas_only {
+        let height = if dash.is_none() && (!quotas_only || usage_page::vendor_rows(c).is_some()) {
             room
         } else {
             room.min(figure_richest.max(figure_closed_floor))
@@ -4211,14 +4181,12 @@ pub fn draw(
     } else if page {
         (0., 0.)
     } else {
-        (
-            home_card_h,
-            if empty_help > 0. {
-                (maxh - top_core - tail_core - key_gap - home_card_h).max(0.) + empty_help
-            } else {
-                0.
-            },
-        )
+        let surplus = (maxh - top_core - tail_core - key_gap - home_card_h).max(0.);
+        if empty_help > 0. {
+            (home_card_h, empty_help + surplus)
+        } else {
+            (home_card_h + surplus, 0.)
+        }
     };
     let height = maxh;
     let mut canvas = Canvas::pooled(W, height);
@@ -4230,170 +4198,171 @@ pub fn draw(
     let mut answer_spans = vec![];
     let mut offer_hit = None;
     let mut answer_y = None;
+    let mut observation_rows = vec![];
+    let mut bridge_node_hits = vec![];
+    let bridge_top = !page && c.bridge.enabled && c.bridge.card.has_live_run;
+    if bridge_top {
+        let h = super::bridge_card::draw_card(
+            &mut canvas,
+            f,
+            &c.bridge,
+            y,
+            figure_h,
+            t,
+            c.now,
+            &mut cards,
+            &mut observation_rows,
+            &mut bridge_node_hits,
+        );
+        y += h + card_gap;
+    }
     if !page {
         cards.push(CardRegion::new(
             "hero",
             y,
             hero_h,
-            if compact_hero {
-                meta_rows.len()
-            } else {
-                question.len()
-            },
+            if compact_hero { 1 } else { question.len() },
         ));
         panel(&mut canvas, y, hero_h, t);
-        super::dreamer_heading::draw(&mut canvas, f, c, y, t, compact_hero);
-        let mut cursor = y + P + theme::row_title_line() + S2;
-        for line in &question {
-            canvas.text(f, line, IX, cursor + f.cap(qs), qs, t.ink, A::L);
-            cursor += question_line_height;
-        }
-        if !meta_rows.is_empty() && !compact_hero {
-            cursor += S3;
-        }
-        for parts in &meta_rows {
-            let b = cursor + f.cap(hcap);
-            let mut x = IX;
-            for part in parts {
-                let mut shown: &str = part;
-                if let Some(rest) = part.strip_prefix("dreamer ") {
-                    // The dreamer's share of its token budget as a small ring.
-                    let spent = num(&c.dream.budget["spent"]);
-                    let cap = num(&c.dream.budget["cap"]).max(1.);
-                    let frac = (spent / cap).clamp(0., 1.) as f32;
-                    let cy = b - f.cap(hcap) / 2.;
-                    canvas.ring(
-                        x + budget_ring_r(),
-                        cy,
-                        budget_ring_r(),
-                        2.,
-                        t.track,
-                        &[(0., frac.max(4. / 360.), t.dream)],
-                    );
-                    x += 2. * budget_ring_r() + ICON_GAP;
-                    shown = rest;
-                }
-                let st = if shown.starts_with('⌗') {
-                    mono(theme::row_chip_size(), t.regular)
-                } else {
-                    hcap
-                };
-                let room = IX + IW - x;
-                let w = f.width(shown, st).min(room);
-                if shown.starts_with('⌗') {
-                    canvas.rrect(
-                        x - S1,
-                        b - f.cap(st) - S1 / 2.,
-                        w + S2,
-                        theme::row_chip_line(),
-                        S1,
-                        t.chip,
-                    );
-                    canvas.text(f, shown, x, b, st, t.dream, A::L);
-                } else {
-                    single(
-                        &mut canvas,
-                        f,
-                        shown,
-                        x,
-                        b,
-                        room,
-                        theme::row_caption_size(),
-                        t.quiet,
-                        t,
-                    );
-                }
-                x += w + S3;
+        if compact_hero {
+            super::dreamer_heading::draw_quiet_banner(&mut canvas, f, c, y, hero_h, t);
+        } else {
+            super::dreamer_heading::draw(&mut canvas, f, c, y, t, no_question);
+            let mut cursor = y + P + theme::row_title_line() + S2;
+            for line in &question {
+                canvas.text(f, line, IX, cursor + f.cap(qs), qs, t.ink, A::L);
+                cursor += question_line_height;
             }
-            cursor += theme::row_caption_line();
-        }
-        if has_answers {
-            cursor += S1;
-        }
-        if c.dream.state == Batch::Ready {
-            let b = cursor + f.cap(hcap);
-            answer_y = Some(b);
-            let mut x = IX;
-            for (label, answer) in [
-                (
-                    if c.bridge.card.first_waiting().is_some() {
-                        "y ✓ helpful"
-                    } else {
-                        "1 ✓ helpful"
-                    },
-                    "helpful",
-                ),
-                ("2 \u{e1c2} thought of it", "thought_of_it"),
-                ("3 ✗ not relevant", "not_relevant"),
-                ("4 → ask the agent", "ask_claude"),
-            ] {
-                let w = canvas.text(
-                    f,
-                    label,
-                    x,
-                    b,
-                    sans(theme::row_caption_size(), t.medium),
-                    if answer == "ask_claude" {
-                        t.asked
-                    } else {
-                        t.quiet
-                    },
-                    A::L,
-                );
-                answer_spans.push((x, x + w, answer.into()));
-                x += w + S3;
+            if !meta_rows.is_empty() && !no_question {
+                cursor += S3;
             }
-            cursor += theme::row_caption_line();
-        } else if c.offer {
-            let b = cursor + f.cap(hcap);
-            let mut x = IX;
-            x += canvas.text(f, "Press", x, b, hcap, t.quiet, A::L) + ICON_GAP;
-            let key = if c.bridge.card.first_waiting().is_some() {
-                "y"
-            } else {
-                "1"
-            };
-            let key_w = f.width(key, hcap);
-            canvas.rrect(
-                x - S1,
-                b - f.cap(hcap) - S1 / 2.,
-                key_w + S2,
-                theme::row_caption_line(),
-                S1,
-                t.chip,
-            );
-            canvas.text(f, key, x, b, hcap, t.dream, A::L);
-            x += key_w + ICON_GAP;
-            x += canvas.text(
-                f,
-                "to turn dreams on in all your sessions.",
-                x,
-                b,
-                hcap,
-                t.quiet,
-                A::L,
-            );
-            offer_hit = Some((b, IX, x));
-            cursor += theme::row_caption_line();
-        }
-        if !status_lines.is_empty() {
-            cursor += S2;
-            for line in &status_lines {
-                label(
-                    &mut canvas,
-                    f,
-                    line,
-                    IX,
-                    cursor + f.cap(hcap),
-                    theme::row_caption_size(),
-                    t.quiet,
-                    t.regular,
-                );
+            for parts in &meta_rows {
+                let b = cursor + f.cap(hcap);
+                let mut x = IX;
+                for part in parts {
+                    let shown: &str = part;
+                    let st = if shown.starts_with('⌗') {
+                        mono(theme::row_chip_size(), t.regular)
+                    } else {
+                        hcap
+                    };
+                    let room = IX + IW - x;
+                    let w = f.width(shown, st).min(room);
+                    if shown.starts_with('⌗') {
+                        canvas.rrect(
+                            x - S1,
+                            b - f.cap(st) - S1 / 2.,
+                            w + S2,
+                            theme::row_chip_line(),
+                            S1,
+                            t.chip,
+                        );
+                        canvas.text(f, shown, x, b, st, t.dream, A::L);
+                    } else {
+                        single(
+                            &mut canvas,
+                            f,
+                            shown,
+                            x,
+                            b,
+                            room,
+                            theme::row_caption_size(),
+                            t.quiet,
+                            t,
+                        );
+                    }
+                    x += w + S3;
+                }
                 cursor += theme::row_caption_line();
             }
-        }
-        if cursor + P > y + hero_h + 0.5 {
-            overdrawn.push(("hero", cursor + P, y + hero_h));
+            if has_answers {
+                cursor += S1;
+            }
+            if c.dream.state == Batch::Ready {
+                let b = cursor + f.cap(hcap);
+                answer_y = Some(b);
+                let mut x = IX;
+                for (label, answer) in [
+                    (
+                        if c.bridge.card.first_waiting().is_some() {
+                            "y ✓ helpful"
+                        } else {
+                            "1 ✓ helpful"
+                        },
+                        "helpful",
+                    ),
+                    ("2 \u{e1c2} thought of it", "thought_of_it"),
+                    ("3 ✗ not relevant", "not_relevant"),
+                    ("4 → ask the agent", "ask_claude"),
+                ] {
+                    let w = canvas.text(
+                        f,
+                        label,
+                        x,
+                        b,
+                        sans(theme::row_caption_size(), t.medium),
+                        if answer == "ask_claude" {
+                            t.asked
+                        } else {
+                            t.quiet
+                        },
+                        A::L,
+                    );
+                    answer_spans.push((x, x + w, answer.into()));
+                    x += w + S3;
+                }
+                cursor += theme::row_caption_line();
+            } else if c.offer {
+                let b = cursor + f.cap(hcap);
+                let mut x = IX;
+                x += canvas.text(f, "Press", x, b, hcap, t.quiet, A::L) + ICON_GAP;
+                let key = if c.bridge.card.first_waiting().is_some() {
+                    "y"
+                } else {
+                    "1"
+                };
+                let key_w = f.width(key, hcap);
+                canvas.rrect(
+                    x - S1,
+                    b - f.cap(hcap) - S1 / 2.,
+                    key_w + S2,
+                    theme::row_caption_line(),
+                    S1,
+                    t.chip,
+                );
+                canvas.text(f, key, x, b, hcap, t.dream, A::L);
+                x += key_w + ICON_GAP;
+                x += canvas.text(
+                    f,
+                    "to turn dreams on in all your sessions.",
+                    x,
+                    b,
+                    hcap,
+                    t.quiet,
+                    A::L,
+                );
+                offer_hit = Some((b, IX, x));
+                cursor += theme::row_caption_line();
+            }
+            if !status_lines.is_empty() {
+                cursor += S2;
+                for line in &status_lines {
+                    label(
+                        &mut canvas,
+                        f,
+                        line,
+                        IX,
+                        cursor + f.cap(hcap),
+                        theme::row_caption_size(),
+                        t.quiet,
+                        t.regular,
+                    );
+                    cursor += theme::row_caption_line();
+                }
+            }
+            if cursor + P > y + hero_h + 0.5 {
+                overdrawn.push(("hero", cursor + P, y + hero_h));
+            }
         }
     }
     if !page {
@@ -4408,7 +4377,6 @@ pub fn draw(
         stack_row = Some(draw_stack_row(&mut canvas, f, &stack_list, open_kind, y, t));
         y += STACK_H + card_gap;
     }
-    let mut observation_rows = vec![];
     let mut observation_titles = vec![];
     // The observation rows have their own popup: their cut rows are not recorded as shortened rows.
     let recording = std::mem::take(&mut canvas.cut_title);
@@ -4657,24 +4625,26 @@ pub fn draw(
                 + story_shift_cap.min(story_shift_rows),
         ));
         panel(&mut canvas, y, story_h, t);
+        let row_body = sans(theme::row_body_size(), t.regular);
+        let row_cap = sans(theme::row_caption_size(), t.regular);
         label(
             &mut canvas,
             f,
             story_title,
             IX,
-            y + P + f.cap(title),
-            theme::TITLE_SIZE,
+            y + P + f.cap(serif(theme::row_title_size(), t.bold)),
+            theme::row_title_size(),
             t.ink,
             t.bold,
         );
-        let mut cursor = y + P + theme::TITLE_LINE + S2;
+        let mut cursor = y + P + theme::row_title_line() + S2;
         if story_age {
             let x = if c.story_neon {
                 super::vendor_marks::before(
                     &mut canvas,
                     super::vendor_marks::Vendor::Antigravity,
                     IX + 22.,
-                    cursor + f.cap(caption) / 2.,
+                    cursor + f.cap(row_cap) / 2.,
                     18.,
                     t,
                 );
@@ -4687,13 +4657,13 @@ pub fn draw(
                 f,
                 &c.story_age,
                 x,
-                cursor + f.cap(caption),
+                cursor + f.cap(row_cap),
                 IW - (x - IX),
-                theme::CAPTION_SIZE,
+                theme::row_caption_size(),
                 t.quiet,
                 t,
             );
-            cursor += theme::CAPTION_LINE + S3;
+            cursor += theme::row_caption_line() + S3;
         }
         // The accordion may cut the story to fewer rows: its last row then ends in "…".
         let mut story_shown: Vec<String> = story_lines_fit
@@ -4703,7 +4673,7 @@ pub fn draw(
             .collect();
         if story_shown.len() < story_lines_fit.len() {
             if let Some(last) = story_shown.last_mut() {
-                *last = f.fit(&format!("{} …", last.trim_end_matches('…')), body, IW);
+                *last = f.fit(&format!("{} …", last.trim_end_matches('…')), row_body, IW);
                 if !last.ends_with('…') {
                     last.push('…');
                 }
@@ -4715,16 +4685,16 @@ pub fn draw(
         for line in &story_shown {
             if story_cut && !canvas.dry {
                 canvas.cuts.push(Cut {
-                    y: cursor + f.cap(body),
-                    size: theme::BODY_SIZE,
+                    y: cursor + f.cap(row_body),
+                    size: theme::row_body_size(),
                     title: "Where the work stands",
                     full: c.story.clone(),
                     lost: None,
                     handed: false,
                 });
             }
-            canvas.text(f, line, IX, cursor + f.cap(body), body, t.ink, A::L);
-            cursor += theme::BODY_LINE;
+            canvas.text(f, line, IX, cursor + f.cap(row_body), row_body, t.ink, A::L);
+            cursor += theme::row_body_line();
         }
         story_open = Some((y, cursor, story_title.into(), story_full(c)));
         if !c.learnt.is_empty() {
@@ -4733,21 +4703,21 @@ pub fn draw(
                 f,
                 &c.learnt.join(" · "),
                 IX,
-                cursor + f.cap(body),
+                cursor + f.cap(row_body),
                 IW,
-                theme::BODY_SIZE,
+                theme::row_body_size(),
                 t.mint,
                 t,
             );
-            cursor += theme::BODY_LINE;
+            cursor += theme::row_body_line();
         }
         let shifts_shown = story_shift_cap.min(story_shift_rows);
         if shifts_shown > 0 {
             cursor += S3;
         }
         for v in c.shifts.iter().take(shifts_shown) {
-            let b = cursor + f.cap(caption);
-            shift_hits.push(b - f.cap(caption) / 2.);
+            let b = cursor + f.cap(row_cap);
+            shift_hits.push(b - f.cap(row_cap) / 2.);
             canvas.cut_title = "A change";
             single_as(
                 &mut canvas,
@@ -4757,12 +4727,12 @@ pub fn draw(
                 IX,
                 b,
                 IW,
-                theme::CAPTION_SIZE,
+                theme::row_caption_size(),
                 if mark(v) == "!" { t.risk } else { t.mint },
                 t,
             );
             canvas.cut_title = recording;
-            cursor += theme::CAPTION_LINE;
+            cursor += theme::row_caption_line();
         }
         y += story_h + card_gap;
     }
@@ -4987,22 +4957,19 @@ pub fn draw(
     }
     let figure_draw_h = figure_h;
     let figure_layout_h = figure_h;
-    if !page {
-        super::bridge_card::draw(
+    if !page && !bridge_top {
+        super::bridge_card::draw_card(
             &mut canvas,
             f,
             &c.bridge,
             y,
+            figure_h,
             t,
             c.now,
+            &mut cards,
             &mut observation_rows,
+            &mut bridge_node_hits,
         );
-        cards.push(CardRegion::new(
-            super::bridge_card::TITLE,
-            y,
-            figure_h,
-            1 + c.bridge.card.recent.len(),
-        ));
     } else if open.usage {
         cards.push(CardRegion::new("Context", y, figure_h, 1));
     }
@@ -5041,7 +5008,11 @@ pub fn draw(
         ring_formula_avail = avail;
         mid_layout = mid;
     }
-    y += figure_draw_h;
+    if !bridge_top {
+        y += figure_draw_h;
+    } else {
+        y = (y - card_gap).max(M);
+    }
     let mut figure_bottom = if page && !open.usage { y - card_gap } else { y };
     let figure_detail_region = (fig_detail_h > 0.).then_some((y + card_gap, fig_detail_h));
     if fig_detail_h > 0. {
@@ -5393,6 +5364,7 @@ pub fn draw(
                 - last_card_bottom * content_h as f32 / height,
             height,
             question_lines: question,
+            bridge_node_hits,
         },
     ))
 }
@@ -5560,11 +5532,7 @@ fn figure(
     narrow: bool,
     dash_fit: DashFit,
 ) -> Option<FigureInfo> {
-    if let Some(rows) = usage_page::vendor_rows(data) {
-        panel(c, y, h, t);
-        for (i, row) in rows.iter().enumerate() {
-            single(c, f, row, IX, y + 28. + i as f32 * 22., IW, 15., t.ink, t);
-        }
+    if usage_page::draw_vendor(c, f, data, y, h, t) {
         return None;
     }
     let g = &data.figure;
@@ -6288,7 +6256,7 @@ impl FitStep {
 /// rows, the credit row and the full rings. Then it runs every step without the card, with one
 /// more try with the card at the Context card's lean layout. A session with no open threads lays
 /// out as it did before the card existed.
-const BASE_STEPS: [FitStep; 14] = [
+const BASE_STEPS: [FitStep; 16] = [
     step(2, usize::MAX, true, false, 0, false, false),
     step(1, usize::MAX, true, false, 0, false, false),
     step(0, usize::MAX, true, false, 0, false, false),
@@ -6307,6 +6275,8 @@ const BASE_STEPS: [FitStep; 14] = [
         false,
         false,
     )),
+    lean(step(0, 1, false, true, FOLD_LISTS | FOLD_STORY, true, true)),
+    bare(step(0, 1, false, true, FOLD_LISTS | FOLD_STORY, true, true)),
     lean(step(0, 1, false, true, FOLD_ALL, false, false)),
     bare(step(0, 1, false, true, FOLD_ALL, false, false)),
     bare(step(0, 1, false, true, FOLD_ALL, true, false)),

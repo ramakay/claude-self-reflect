@@ -97,7 +97,7 @@ fn a_figure_without_an_outlook_still_shows_its_windows_and_no_headline() {
 #[test]
 fn the_fit_drops_the_credit_row_after_the_lists_are_down_to_one_row_and_before_the_rings() {
     // perf rows, perf clock, lists to 3, lists to 1, credit, rings, the Context card's turn
-    // note and cache line, lists fold, story folds, performance folds.
+    // note and cache line, lists fold, story folds, section squeeze / Context bare, performance folds.
     let order: Vec<_> = BASE_STEPS
         .iter()
         .map(|s| (s.soak, s.cap, s.credit, s.compact, s.fold))
@@ -109,7 +109,7 @@ fn the_fit_drops_the_credit_row_after_the_lists_are_down_to_one_row_and_before_t
     );
     assert!(BASE_STEPS[lean_from..].iter().all(|s| s.lean));
     assert_eq!(
-        order[..11],
+        order[..13],
         [
             (2, usize::MAX, true, false, 0),
             (1, usize::MAX, true, false, 0),
@@ -121,9 +121,14 @@ fn the_fit_drops_the_credit_row_after_the_lists_are_down_to_one_row_and_before_t
             (0, 1, false, true, 0),
             (0, 1, false, true, FOLD_LISTS),
             (0, 1, false, true, FOLD_LISTS | FOLD_STORY),
+            (0, 1, false, true, FOLD_LISTS | FOLD_STORY),
+            (0, 1, false, true, FOLD_LISTS | FOLD_STORY),
             (0, 1, false, true, FOLD_ALL),
         ]
     );
+    assert!(BASE_STEPS[10].squeeze && BASE_STEPS[10].least && !BASE_STEPS[10].bare);
+    assert!(BASE_STEPS[11].squeeze && BASE_STEPS[11].least && BASE_STEPS[11].bare);
+    assert!(!BASE_STEPS[12].bare);
 }
 
 #[test]

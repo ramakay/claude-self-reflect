@@ -1,36 +1,56 @@
 //! The home Bridge card. Positions are in the instrument's layout points.
+use super::home_meters;
 use super::instrument::{panel, single, IW, IX, P};
 use super::instrument_gfx::*;
 use super::observation::ObsCard;
-use super::theme::Tokens;
-use crate::companion::bridge_view::{BridgeLane, BridgeRow, BridgeSnapshot};
+use super::theme::{self, Tokens, S2};
+use crate::companion::bridge_view::{BridgeLane, BridgeNode, BridgeRow, BridgeSnapshot};
 use chrono::{Local, TimeZone};
 
 pub(crate) const TITLE: &str = "Bridge overview";
-pub(crate) const NODE_Y: f32 = 66.;
-pub(super) const ROW_TOP: f32 = 188.;
-const ITEM_H: f32 = 25.;
-const LANES: [&str; 3] = ["Claude", "Codex", "Gemini"];
+pub(crate) const NODE_Y: f32 = 64.;
+pub(super) const ROW_TOP: f32 = 176.;
+const ITEM_H: f32 = 26.;
 
 pub(crate) fn compact(b: &BridgeSnapshot) -> bool {
-    b.card.nodes.iter().all(|n| match n.lane {
-        BridgeLane::Neon => true,
-        lane => lane == b.card.viewer_lane() && n.sessions.len() <= 1,
-    })
+    if b.card.has_live_run {
+        return false;
+    }
+    let non_neon: usize = b
+        .card
+        .nodes
+        .iter()
+        .filter(|n| n.lane != BridgeLane::Neon)
+        .map(BridgeNode::session_count)
+        .sum();
+    non_neon <= 1
 }
 
-const SOLO_NOTE: &str = "No other agents here · g bridge";
-fn vendor_view(b: &BridgeSnapshot) -> bool {
-    b.card.viewer() != crate::bridge::item::Provider::Claude
-}
-fn solo_note(b: &BridgeSnapshot) -> String {
-    if vendor_view(b) {
+pub(crate) fn state_words(b: &BridgeSnapshot) -> String {
+    if !b.enabled {
+        return "Bridge off · w turns it on".to_owned();
+    }
+    if let Some(notice) = &b.action_notice {
+        return notice.clone();
+    }
+    if compact(b) {
+        return "Bridge on · no other agents in this repo · g opens Bridge".to_owned();
+    }
+    let peers: usize = b
+        .card
+        .nodes
+        .iter()
+        .filter(|n| n.lane != BridgeLane::Neon)
+        .map(BridgeNode::session_count)
+        .sum();
+    if b.card.item_count > 0 {
         format!(
-            "{} · you · g bridge",
-            b.card.addressed_heading().trim_start_matches("For ")
+            "Bridge on · {peers} peers · {} item{} moved · g opens Bridge",
+            b.card.item_count,
+            if b.card.item_count == 1 { "" } else { "s" }
         )
     } else {
-        SOLO_NOTE.into()
+        format!("Bridge on · {peers} peers active · items relay automatically · g opens Bridge")
     }
 }
 
@@ -98,7 +118,6 @@ pub(super) fn deadlines(b: &BridgeSnapshot, context_at: Option<f64>, now: f64, d
         .chain(b.card.weekly.into_iter().flatten())
     {
         if let (Some(reset), Some((n, unit))) = (g.resets_at, g.reset_units(now)) {
-            // Whole-minute and whole-hour labels need at most the pane's normal probe cadence.
             due.push((reset - (n * unit) as f64 + 0.01).max(now + crate::companion::gate::PROBE));
         }
         let at = now - g.age_seconds;
@@ -124,30 +143,32 @@ fn overflow(b: &BridgeSnapshot) -> Option<String> {
     (hidden > 0).then(|| format!("+{hidden} more · g all"))
 }
 
-pub(super) fn height(b: &BridgeSnapshot) -> f32 {
-    if compact(b) {
-        return 72.;
+fn list_height(b: &BridgeSnapshot) -> f32 {
+    if !b.enabled {
+        return theme::row_body_line() + 6.;
     }
-    let list = if b.enabled {
-        let waiting_lines = b.card.waiting_rows.len().min(2);
-        [waiting_lines, b.card.recent.len()]
-            .into_iter()
-            .filter(|&n| n > 0)
-            .map(|n| 19. + ITEM_H * n as f32)
-            .sum()
+    let waiting_lines = b.card.waiting_rows.len().min(2);
+    let items: f32 = [waiting_lines, b.card.recent.len()]
+        .into_iter()
+        .filter(|&n| n > 0)
+        .map(|n| theme::row_caption_line() + 4. + ITEM_H * n as f32)
+        .sum();
+    if items > 0. {
+        items
     } else {
-        ITEM_H
-    };
-    let meter = if vendor_view(b) { 42. } else { 0. };
-    meter
-        + if b.enabled && list == 0. {
-            ROW_TOP
-        } else {
-            ROW_TOP + list + 32.
-        }
+        theme::row_body_line() + 6.
+    }
 }
 
-fn color(lane: BridgeLane, t: &Tokens) -> Rgba {
+pub(super) fn height(b: &BridgeSnapshot) -> f32 {
+    let meters = home_meters::min_height();
+    if compact(b) {
+        return 8. + meters + 2. + theme::row_body_line() + 4.;
+    }
+    ROW_TOP + 10. + meters + 8. + list_height(b) + 28.
+}
+
+pub(super) fn color(lane: BridgeLane, t: &Tokens) -> Rgba {
     match lane {
         BridgeLane::Claude => t.dream,
         BridgeLane::Codex => t.asked,
@@ -156,21 +177,10 @@ fn color(lane: BridgeLane, t: &Tokens) -> Rgba {
     }
 }
 
-/// Keep the local session at the middle even when just one side has a peer.
-fn slots(b: &BridgeSnapshot) -> (usize, usize) {
-    let here = b
-        .card
-        .nodes
-        .iter()
-        .position(|n| n.lane == b.card.viewer_lane())
-        .unwrap_or(0);
-    let half = here.max(b.card.nodes.len().saturating_sub(here + 1));
-    (2 * half + 1, half - here)
-}
-
 pub(crate) fn center(b: &BridgeSnapshot, index: usize) -> f32 {
-    let (count, offset) = slots(b);
-    IX + IW * (index as f32 + offset as f32 + 0.5) / count as f32
+    let count = b.card.nodes.len().max(1);
+    let col_w = IW / count as f32;
+    IX + col_w * (index as f32 + 0.5)
 }
 
 /// The link the arrival dot travels, in layout coordinates.
@@ -190,29 +200,24 @@ pub(crate) fn route(b: &BridgeSnapshot, row: &BridgeRow, top: f32) -> Option<(f3
         .card
         .nodes
         .iter()
-        .position(|n| n.lane == b.card.viewer_lane())?;
+        .position(|n| n.is_self || n.lane == b.card.viewer_lane())?;
     (from != to).then(|| (center(b, from), center(b, to), top + NODE_Y))
 }
 
-fn name(b: &BridgeSnapshot, index: usize) -> String {
-    let n = &b.card.nodes[index];
-    if b.card.folded_nodes > 0 && index + 1 == b.card.nodes.len() {
-        format!("{} +{}", n.name, b.card.folded_nodes)
-    } else {
-        if n.lane == b.card.viewer_lane()
-            && b.card.viewer() != crate::bridge::item::Provider::Claude
-        {
-            format!(
-                "{} · you",
-                b.card.addressed_heading().trim_start_matches("For ")
-            )
-        } else {
-            n.name.clone()
-        }
+pub(super) fn node_subline(n: &BridgeNode, is_last: bool, folded_nodes: usize) -> String {
+    let fold = n
+        .fold_words()
+        .or_else(|| (is_last && folded_nodes > 0).then(|| format!("+{folded_nodes} more")));
+    match (n.role.as_deref(), fold) {
+        (Some(role), Some(f)) => format!("{role} · {f}"),
+        (Some(role), None) => role.to_owned(),
+        (None, Some(f)) => f,
+        (None, None) if n.is_self => "this session".to_owned(),
+        (None, None) => String::new(),
     }
 }
 
-fn activity(n: &crate::companion::bridge_view::BridgeNode, now: f64) -> String {
+pub(super) fn activity(n: &BridgeNode, now: f64) -> String {
     if let Some(elapsed) = n.compacting_seconds {
         format!("Compacting · {elapsed}s")
     } else if let Some(at) = n.working_since {
@@ -224,18 +229,33 @@ fn activity(n: &crate::companion::bridge_view::BridgeNode, now: f64) -> String {
     }
 }
 
+pub(super) fn node_state_line(n: &BridgeNode, now: f64) -> String {
+    let act = activity(n, now);
+    if n.state == "running" && !act.is_empty() && act != "idle" {
+        return act;
+    }
+    if !n.state.is_empty() && !act.is_empty() && act != "idle" && n.state != act {
+        format!("{} · {act}", n.state)
+    } else if !n.state.is_empty() {
+        n.state.clone()
+    } else {
+        act
+    }
+}
+
 pub(super) fn node_lines(b: &BridgeSnapshot, now: f64) -> Vec<String> {
     let mut lines = Vec::new();
+    let total = b.card.nodes.len();
     for (index, n) in b.card.nodes.iter().enumerate() {
-        let gauge = n
-            .gauge
-            .as_ref()
-            .map(|g| g.node_label(now, |_| true))
-            .unwrap_or_else(|| "no reading".into());
-        let activity = activity(n, now);
-        let name = name(b, index);
+        let sub = node_subline(n, index + 1 == total, b.card.folded_nodes);
+        let state = node_state_line(n, now);
+        let title = if n.name.is_empty() {
+            n.harness.as_str()
+        } else {
+            n.name.as_str()
+        };
         lines.push(
-            [name.as_str(), &n.state, &activity, &gauge]
+            [title, sub.as_str(), state.as_str()]
                 .into_iter()
                 .filter(|s| !s.is_empty())
                 .collect::<Vec<_>>()
@@ -246,45 +266,17 @@ pub(super) fn node_lines(b: &BridgeSnapshot, now: f64) -> Vec<String> {
 }
 
 pub(super) fn text_rows(b: &BridgeSnapshot, cols: usize, now: f64) -> Vec<String> {
-    let mut lines = vec![];
-    if compact(b) || vendor_view(b) {
-        let width = cols.saturating_sub(2) / 3;
-        let mut labels = Vec::new();
-        let mut values = Vec::new();
-        for (name, gauge) in LANES.into_iter().zip(b.card.weekly) {
-            let value = gauge.map_or_else(
-                || if width >= 10 { "no reading" } else { "no data" }.into(),
-                |g| g.weekly_label(now, |label| label.chars().count() <= width),
-            );
-            let label = if width >= 11 {
-                format!("{name} left")
-            } else {
-                name.to_owned()
-            };
-            labels.push(format!("{label:<width$}"));
-            values.push(format!("{value:<width$}"));
-        }
-        let note = if vendor_view(b) {
-            solo_note(b)
-        } else if !b.enabled && cols >= 49 {
-            format!("{SOLO_NOTE} · Bridge off · w on")
-        } else if cols < SOLO_NOTE.chars().count() {
-            "Solo · g bridge".into()
-        } else {
-            SOLO_NOTE.into()
-        };
-        lines.extend(
-            [labels.join(" "), values.join(" ")]
-                .iter()
-                .map(|line| super::text::fit(line.trim_end(), cols)),
-        );
-        if compact(b) {
-            lines.push(super::text::fit(&note, cols));
-            return lines;
-        }
+    let mut lines: Vec<String> = home_meters::text_lines(b.card.weekly, now);
+    if compact(b) {
+        lines.push(state_words(b));
+        return lines
+            .into_iter()
+            .flat_map(|l| super::text::wrap(&l, cols.max(1), 1000))
+            .collect();
     }
     lines.push(format!("Bridge · {}", header(b)));
     lines.extend(node_lines(b, now));
+    lines.push(state_words(b));
     if b.enabled {
         if let Some(r) = b.card.first_waiting().and_then(|i| b.rows.get(i)) {
             lines.push(format!("{} · 1 {}", b.card.addressed_heading(), r.headline));
@@ -298,14 +290,18 @@ pub(super) fn text_rows(b: &BridgeSnapshot, cols: usize, now: f64) -> Vec<String
                 lines.push(r.headline.to_owned());
             }
         }
-        if b.card.first_waiting().is_some() || !b.card.recent.is_empty() {
-            if b.card.folded_updates > 0 {
-                lines.push(footer(b));
-            }
-            lines.push("g all · w off".into());
+        if (b.card.first_waiting().is_some() || !b.card.recent.is_empty())
+            && b.card.folded_updates > 0
+        {
+            lines.push(footer(b));
         }
-    } else {
-        lines.push("Bridge is off · w turns it on".into());
+        if b.card.first_waiting().is_some() || !b.card.recent.is_empty() {
+            if let Some(notice) = &b.action_notice {
+                lines.push(notice.clone());
+            } else {
+                lines.push("g opens Bridge".into());
+            }
+        }
     }
     lines
         .into_iter()
@@ -313,8 +309,7 @@ pub(super) fn text_rows(b: &BridgeSnapshot, cols: usize, now: f64) -> Vec<String
         .collect()
 }
 
-/// Bind the text fallback to the same popup indices as the picture. A wrapped
-/// headline is one target on every row it occupies.
+/// Bind the text fallback to the same popup indices as the picture.
 pub(crate) fn home_text_hits(
     b: &BridgeSnapshot,
     cols: usize,
@@ -348,203 +343,248 @@ pub(super) fn draw_nodes(
     y: f32,
     now: f64,
     t: &Tokens,
+    node_hits: &mut Vec<(f32, f32, f32, f32)>,
 ) {
     let cy = y + NODE_Y;
-    let width = IW / slots(b).0 as f32;
-    if b.card.nodes.len() > 1 {
-        canvas.line(
-            center(b, 0),
-            cy,
-            center(b, b.card.nodes.len() - 1),
-            cy,
-            2.,
-            t.track,
-        );
+    let total = b.card.nodes.len();
+    let col_w = IW / total.max(1) as f32;
+    let max_text = (col_w - 4.).max(24.);
+    if total > 1 {
+        canvas.line(center(b, 0), cy, center(b, total - 1), cy, 2., t.track);
     }
+    let name_bold = sans(theme::row_caption_size(), t.bold);
+    let name_med = sans(theme::row_caption_size(), t.medium);
+    let meta_st = sans(theme::row_caption_size(), t.regular);
+    let role_st = sans(theme::row_caption_size(), t.medium);
+    let two_line_names = b.card.nodes.iter().any(|n| {
+        let raw = if n.name.is_empty() {
+            n.harness.as_str()
+        } else {
+            n.name.as_str()
+        };
+        f.width(raw, name_med) > max_text && raw.contains(" (")
+    });
     for (i, n) in b.card.nodes.iter().enumerate() {
         let x = center(b, i);
+        let col_x = IX + col_w * i as f32;
         let ink = color(n.lane, t);
         canvas.rrect(x - 16., cy - 16., 32., 32., 8., mix(t.ground, ink, 0.15));
-        if n.lane == b.card.viewer_lane() || n.working_since.is_some() {
+        if n.is_self || n.working_since.is_some() {
             canvas.rrect_line(x - 20., cy - 20., 40., 40., 10., ink, 1.5);
         }
         super::vendor_marks::centered(canvas, n.lane.into(), x, cy, 32., t);
-        let name = name(b, i);
-        let st = sans(14., t.bold);
-        canvas.text(
-            f,
-            &f.fit(&name, st, width - 3.),
-            x,
-            cy + 36.,
-            st,
-            t.ink,
-            A::M,
-        );
-        let st = sans(12., t.regular);
-        let activity = activity(n, now);
-        let mut baseline = cy + 52.;
-        for line in [n.state.as_str(), &activity]
-            .into_iter()
-            .filter(|s| !s.is_empty())
-        {
+        node_hits.push((col_x, cy - 22., col_w, 114.));
+
+        let raw_name = if n.name.is_empty() {
+            n.harness.as_str()
+        } else {
+            n.name.as_str()
+        };
+        let mut next_y = cy + 36.;
+        let st = if f.width(raw_name, name_bold) <= max_text {
+            name_bold
+        } else {
+            name_med
+        };
+        if two_line_names {
+            if let Some((head, tail)) = raw_name.split_once(" (") {
+                canvas.text(f, &f.fit(head, st, max_text), x, next_y, st, t.ink, A::M);
+                canvas.text(
+                    f,
+                    &f.fit(&format!("({tail}"), name_med, max_text),
+                    x,
+                    next_y + 15.,
+                    name_med,
+                    t.ink,
+                    A::M,
+                );
+            } else {
+                canvas.text(
+                    f,
+                    &f.fit(raw_name, st, max_text),
+                    x,
+                    next_y,
+                    st,
+                    t.ink,
+                    A::M,
+                );
+            }
+            next_y += 32.;
+        } else {
             canvas.text(
                 f,
-                &f.fit(line, st, width - 3.),
+                &f.fit(raw_name, st, max_text),
                 x,
-                baseline,
+                next_y,
                 st,
+                t.ink,
+                A::M,
+            );
+            next_y += 17.;
+        }
+        let sub = node_subline(n, i + 1 == total, b.card.folded_nodes);
+        if !sub.is_empty() {
+            canvas.text(
+                f,
+                &f.fit(&sub, role_st, max_text),
+                x,
+                next_y,
+                role_st,
+                ink,
+                A::M,
+            );
+            next_y += 16.;
+        }
+        let act = activity(n, now);
+        let mut state_lines: Vec<String> = Vec::new();
+        if !n.state.is_empty() && !(n.state == "running" && act.starts_with("working")) {
+            let s = if f.width(&n.state, meta_st) <= max_text {
+                n.state.clone()
+            } else {
+                n.state
+                    .strip_prefix("Neon ")
+                    .and_then(|s| s.split(" · ").next())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| n.state.clone())
+            };
+            state_lines.push(s);
+        }
+        if !act.is_empty() && !(act == "idle" && !state_lines.is_empty()) && act != n.state {
+            state_lines.push(act);
+        }
+        for line in state_lines.into_iter().take(2) {
+            canvas.text(
+                f,
+                &f.fit(&line, meta_st, max_text),
+                x,
+                next_y,
+                meta_st,
                 t.quiet,
                 A::M,
             );
-            baseline += 15.;
+            next_y += 15.;
         }
-        let bar = (width - 16.).min(90.);
-        let bar_y = baseline - 7.;
-        canvas.rrect(x - bar / 2., bar_y, bar, 5., 2.5, t.track);
-        let (word, text_ink) = match &n.gauge {
-            Some(g) => {
-                let fill = bar * (100. - g.percent).clamp(0., 100.) as f32 / 100.;
-                let col = if g.stale() { t.faint } else { ink };
-                if fill > 0. {
-                    canvas.rrect(x - bar / 2., bar_y, fill, 5., 2.5, col);
-                }
-                (
-                    g.node_label(now, |s| f.width(s, st) <= width - 3.),
-                    if g.stale() { t.faint } else { t.ink },
-                )
-            }
-            None => ("no reading".into(), t.quiet),
-        };
-        canvas.text(f, &word, x, bar_y + 19., st, text_ink, A::M);
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(super) fn draw_card(
+    canvas: &mut Canvas,
+    f: &Fonts,
+    b: &BridgeSnapshot,
+    y: f32,
+    alloc_h: f32,
+    t: &Tokens,
+    now: f64,
+    cards: &mut Vec<super::instrument::CardRegion>,
+    hits: &mut Vec<(ObsCard, usize, f32)>,
+    node_hits: &mut Vec<(f32, f32, f32, f32)>,
+) -> f32 {
+    let h = alloc_h.max(height(b));
+    draw(canvas, f, b, y, h, t, now, hits, node_hits);
+    let body_rows = if compact(b) {
+        4
+    } else {
+        4 + b.card.nodes.len() + b.card.recent.len() + usize::from(b.card.first_waiting().is_some())
+    };
+    cards.push(super::instrument::CardRegion::new(TITLE, y, h, body_rows));
+    h
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn draw(
     canvas: &mut Canvas,
     f: &Fonts,
     b: &BridgeSnapshot,
     y: f32,
+    alloc_h: f32,
     t: &Tokens,
     now: f64,
     hits: &mut Vec<(ObsCard, usize, f32)>,
+    node_hits: &mut Vec<(f32, f32, f32, f32)>,
 ) {
-    let h = height(b);
+    let min_h = height(b);
+    let h = alloc_h.max(min_h);
     panel(canvas, y, h, t);
-    if compact(b) || vendor_view(b) {
-        let width = IW / 3.;
-        for (i, (name, gauge)) in LANES.into_iter().zip(b.card.weekly).enumerate() {
-            let x = IX + i as f32 * width;
-            let bar = width - 14.;
-            let ink = [t.dream, t.asked, t.sky][i];
-            let st = sans(13., t.medium);
-            let available = width - 24.;
-            canvas.rrect(x, y + 13., bar, 4., 2., t.track);
-            let mut text_ink = t.quiet;
-            let value = gauge.map_or_else(
-                || "no reading".into(),
-                |g| {
-                    text_ink = if g.stale() { t.faint } else { t.ink };
-                    let left = (100. - g.percent).clamp(0., 100.);
-                    if left > 0. {
-                        canvas.rrect(
-                            x,
-                            y + 13.,
-                            bar * left as f32 / 100.,
-                            4.,
-                            2.,
-                            if g.stale() { t.faint } else { ink },
-                        );
-                    }
-                    g.weekly_label(now, |value| {
-                        f.width(&format!("{name} {value}"), st) <= available
-                    })
-                },
-            );
-            let lane = [BridgeLane::Claude, BridgeLane::Codex, BridgeLane::Neon][i];
-            let left = x + 20.;
-            super::vendor_marks::before(
-                canvas,
-                lane.into(),
-                left,
-                y + 35. - f.cap(st) / 2.,
-                16.,
-                t,
-            );
-            canvas.text(
-                f,
-                &f.fit(&format!("{name} {value}"), st, available),
-                left,
-                y + 35.,
-                st,
-                text_ink,
-                A::L,
-            );
-        }
-    }
+    let body_st = sans(theme::row_body_size(), t.medium);
+    let cap_st = sans(theme::row_caption_size(), t.medium);
+    let cap_reg = sans(theme::row_caption_size(), t.regular);
+
     if compact(b) {
-        canvas.text(
+        let notice_lines = if b.enabled && b.action_notice.is_some() {
+            2.
+        } else {
+            1.
+        };
+        let state_h = theme::row_body_line() * notice_lines + 14.;
+        let avail_meters = (h - 14. - state_h).max(home_meters::min_height());
+        let drawn = home_meters::draw(
+            canvas,
             f,
-            &solo_note(b),
-            IX,
-            y + 59.,
-            sans(13., t.regular),
-            t.quiet,
-            A::L,
+            b.card.weekly,
+            now,
+            [IX, y + 14., IW, avail_meters],
+            t,
         );
-        if !b.enabled {
-            canvas.text(
-                f,
-                "Bridge is off · w turns it on",
-                IX + IW,
-                y + 59.,
-                sans(13., t.regular),
-                t.quiet,
-                A::R,
-            );
-        }
+        let div_y = (y + 14. + drawn + 4.).min(y + h - state_h);
+        canvas.line(IX, div_y, IX + IW, div_y, 1., t.track);
+        let state = state_words(b);
+        let base = div_y + S2 + f.cap(body_st) + 2.;
+        draw_state_lines(canvas, f, &state, base, body_st, t);
         return;
     }
-    let y = if vendor_view(b) { y + 42. } else { y };
-    canvas.text(f, "Bridge", IX, y + 31., serif(22.5, t.bold), t.ink, A::L);
+
     canvas.text(
         f,
-        &header(b),
-        IX + IW,
-        y + 31.,
-        sans(13.75, t.medium),
-        t.quiet,
-        A::R,
+        "Bridge",
+        IX,
+        y + 30.,
+        serif(theme::row_title_size(), t.bold),
+        t.ink,
+        A::L,
     );
-    draw_nodes(canvas, f, b, y, now, t);
-    let mut at = y + ROW_TOP;
-    if b.enabled {
-        let waiting = b.card.first_waiting();
-        if waiting.is_none() && b.card.recent.is_empty() {
-            return;
-        }
+    canvas.text(f, &header(b), IX + IW, y + 30., cap_st, t.quiet, A::R);
+    draw_nodes(canvas, f, b, y, now, t, node_hits);
+
+    let extra = (h - min_h).max(0.);
+    let meter_y = y + ROW_TOP + 6.;
+    canvas.line(IX, meter_y, IX + IW, meter_y, 1., t.track);
+    let meter_h = home_meters::draw(
+        canvas,
+        f,
+        b.card.weekly,
+        now,
+        [IX, meter_y + 8., IW, home_meters::min_height() + extra],
+        t,
+    );
+    let mut at = meter_y + 8. + meter_h + 6.;
+
+    let waiting = b.card.first_waiting();
+    if b.enabled && (waiting.is_some() || !b.card.recent.is_empty()) {
+        let addressed = b.card.addressed_heading();
         for (section, indices) in [
-            (b.card.addressed_heading(), waiting.as_slice()),
+            (addressed.as_str(), waiting.as_slice()),
             ("Recent", b.card.recent.as_slice()),
         ] {
             if indices.is_empty() {
                 continue;
             }
             canvas.line(IX, at, IX + IW, at, 1., t.track);
-            canvas.text(f, section, IX, at + 15., sans(12., t.medium), t.quiet, A::L);
-            at += 19.;
+            canvas.text(f, section, IX, at + 15., cap_st, t.quiet, A::L);
+            at += theme::row_caption_line() + 2.;
             for &idx in indices {
                 let Some(row) = b.rows.get(idx) else { continue };
-                let hot = section == b.card.addressed_heading();
+                let hot = section == addressed;
                 if hot {
                     canvas.rrect(IX, at, IW, ITEM_H - 2., 6., al(t.asked, 0.13));
                 }
-                canvas.circle(IX + 9., at + 11., 3., if hot { t.asked } else { t.quiet });
+                canvas.circle(IX + 9., at + 12., 3., if hot { t.asked } else { t.quiet });
                 let body = row
                     .headline
                     .strip_prefix(&row.origin_label)
                     .and_then(|s| s.strip_prefix(' '))
                     .unwrap_or(&row.headline);
-                let who = sans(13., t.bold);
+                let who = sans(theme::row_caption_size(), t.bold);
                 canvas.text(f, &row.origin_label, IX + 19., at + 16., who, t.ink, A::L);
                 let left = IX + 27. + f.width(&row.origin_label, who);
                 let right = IX + IW - if hot { 32. } else { 8. };
@@ -552,73 +592,103 @@ pub(super) fn draw(
                     .timestamp_opt(row.observed_at as i64, 0)
                     .single()
                     .map_or(String::new(), |ts| ts.format("%H:%M").to_string());
-                let clock = sans(12., t.regular);
-                canvas.text(f, &time, right, at + 16., clock, t.quiet, A::R);
+                canvas.text(f, &time, right, at + 16., cap_reg, t.quiet, A::R);
                 single(
                     canvas,
                     f,
                     body,
                     left,
                     at + 16.,
-                    right - f.width(&time, clock) - left - 9.,
-                    14.,
+                    right - f.width(&time, cap_reg) - left - 9.,
+                    theme::row_body_size(),
                     t.ink,
                     t,
                 );
                 if hot {
-                    canvas.rrect_line(IX + IW - 24., at + 2., 18., 18., 4., t.track, 1.);
+                    canvas.rrect_line(IX + IW - 24., at + 3., 18., 18., 4., t.track, 1.);
                     canvas.text(
                         f,
                         "1",
                         IX + IW - 15.,
-                        at + 15.,
-                        sans(12., t.bold),
+                        at + 16.,
+                        sans(theme::row_caption_size(), t.bold),
                         t.asked,
                         A::M,
                     );
                 }
-                hits.push((ObsCard::Bridge, idx, at + 11.));
+                hits.push((ObsCard::Bridge, idx, at + 12.));
                 at += ITEM_H;
             }
             if section == b.card.addressed_heading() {
                 if let Some(label) = overflow(b) {
-                    canvas.text(f, &label, IX, at + 16., sans(13., t.medium), t.quiet, A::L);
+                    canvas.text(f, &label, IX, at + 16., cap_st, t.quiet, A::L);
                     at += ITEM_H;
                 }
             }
         }
-        canvas.text(
-            f,
-            &footer(b),
-            IX,
-            y + h - P,
-            sans(12., t.regular),
-            t.quiet,
-            A::L,
-        );
+        if let Some(notice) = b.action_notice.as_deref() {
+            let lines = f.wrap(notice, cap_st, IW);
+            let line_h = theme::row_caption_line();
+            let start_y = y + h - P - (lines.len().min(2).saturating_sub(1) as f32) * line_h;
+            for (i, line) in lines.iter().take(2).enumerate() {
+                canvas.text(
+                    f,
+                    line,
+                    IX,
+                    start_y + i as f32 * line_h,
+                    cap_st,
+                    t.ink,
+                    A::L,
+                );
+            }
+        } else {
+            canvas.text(f, &footer(b), IX, y + h - P, cap_reg, t.quiet, A::L);
+            canvas.text(
+                f,
+                if b.enabled {
+                    "g opens Bridge"
+                } else {
+                    "g opens Bridge · w turns on"
+                },
+                IX + IW,
+                y + h - P,
+                cap_st,
+                t.quiet,
+                A::R,
+            );
+        }
     } else {
         canvas.line(IX, at, IX + IW, at, 1., t.track);
-        canvas.text(
-            f,
-            "Bridge is off · w turns it on",
-            IX,
-            at + 19.,
-            sans(14., t.regular),
-            t.ink,
-            A::L,
-        );
+        let state = state_words(b);
+        draw_state_lines(canvas, f, &state, at + f.cap(body_st) + 6., body_st, t);
     }
-    canvas.text(
-        f,
-        if b.enabled {
-            "g all · w off"
-        } else {
-            "g all · w on"
-        },
-        IX + IW,
-        y + h - P,
-        sans(12., t.medium),
-        t.quiet,
-        A::R,
-    );
+}
+
+fn draw_state_lines(canvas: &mut Canvas, f: &Fonts, state: &str, base: f32, st: St, t: &Tokens) {
+    let lines = f.wrap(state, st, IW);
+    if lines.len() <= 1 {
+        single(
+            canvas,
+            f,
+            state,
+            IX,
+            base,
+            IW,
+            theme::row_body_size(),
+            t.ink,
+            t,
+        );
+    } else {
+        for (i, line) in lines.iter().take(2).enumerate() {
+            canvas.text(
+                f,
+                line,
+                IX,
+                base + i as f32 * theme::row_body_line(),
+                st,
+                t.ink,
+                A::L,
+            );
+        }
+    }
 }

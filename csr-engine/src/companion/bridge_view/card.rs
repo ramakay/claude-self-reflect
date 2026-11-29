@@ -30,10 +30,19 @@ impl BridgeLane {
 
     fn name(self) -> &'static str {
         match self {
-            Self::Claude => "Claude",
+            Self::Claude => "Claude Code",
             Self::Codex => "Codex",
-            Self::Neon => "Neon",
-            Self::Agy => "agy",
+            Self::Neon => "AGY",
+            Self::Agy => "AGY",
+        }
+    }
+
+    fn provider(self) -> Option<Provider> {
+        match self {
+            Self::Claude => Some(Provider::Claude),
+            Self::Codex => Some(Provider::Codex),
+            Self::Agy => Some(Provider::Agy),
+            Self::Neon => None,
         }
     }
 }
@@ -51,14 +60,57 @@ pub struct BridgeNode {
     pub working_since: Option<f64>,
     #[serde(default)]
     pub event_id: Option<String>,
+    #[serde(default)]
+    pub harness: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_self: bool,
+    #[serde(default)]
+    pub more_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<super::runs_info::BridgeRunDetail>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_note: Option<String>,
+}
+
+impl Default for BridgeNode {
+    fn default() -> Self {
+        Self {
+            lane: BridgeLane::Claude,
+            name: String::new(),
+            state: String::new(),
+            gauge: None,
+            compacting_seconds: None,
+            sessions: Vec::new(),
+            working_since: None,
+            event_id: None,
+            harness: String::new(),
+            model: None,
+            role: None,
+            is_self: false,
+            more_count: 0,
+            run: None,
+            last_note: None,
+        }
+    }
 }
 
 impl BridgeNode {
     fn new(lane: BridgeLane, state: impl Into<String>, sessions: Vec<String>) -> Self {
-        let mut name = lane.name().to_owned();
-        if sessions.len() > 1 {
-            name.push_str(&format!(" ×{}", sessions.len()));
-        }
+        let harness = lane.name().to_owned();
+        let (name, model, role) = if lane == BridgeLane::Neon {
+            (
+                "AGY (Neon)".to_owned(),
+                Some("Neon".to_owned()),
+                Some("dreamer".to_owned()),
+            )
+        } else {
+            (harness.clone(), None, None)
+        };
+        let more_count = sessions.len().saturating_sub(1);
         Self {
             lane,
             name,
@@ -68,7 +120,48 @@ impl BridgeNode {
             sessions,
             working_since: None,
             event_id: None,
+            harness,
+            model,
+            role,
+            is_self: false,
+            more_count,
+            run: None,
+            last_note: None,
         }
+    }
+
+    pub(crate) fn full_label(&self) -> String {
+        let base = if !self.name.is_empty() {
+            self.name.clone()
+        } else if let Some(provider) = self.lane.provider() {
+            crate::bridge::lead::label(provider, self.model.as_deref())
+        } else {
+            "AGY (Neon)".to_owned()
+        };
+        match self
+            .role
+            .as_deref()
+            .map(str::trim)
+            .filter(|r| !r.is_empty())
+        {
+            Some(role) if !base.contains(" · ") => format!("{base} · {role}"),
+            _ => base,
+        }
+    }
+
+    pub(crate) fn fold_words(&self) -> Option<String> {
+        (self.more_count > 0).then(|| format!("+{} more", self.more_count))
+    }
+
+    pub(crate) fn session_count(&self) -> usize {
+        self.sessions.len().max(1 + self.more_count)
+    }
+
+    fn set_identity(&mut self, provider: Provider, model: Option<String>, role: Option<&str>) {
+        self.harness = crate::bridge::lead::harness(provider).to_owned();
+        self.model = model.filter(|m| !m.trim().is_empty());
+        self.name = crate::bridge::lead::label(provider, self.model.as_deref());
+        self.role = role.map(str::to_owned);
     }
 }
 
@@ -103,6 +196,23 @@ impl BridgeGauge {
         Some(((remaining / unit as f64).floor() as u64, unit))
     }
 
+    /// Human-readable reset countdown, or `None` when no reset timestamp is available.
+    pub(crate) fn reset_words(self, now: f64) -> Option<(String, String)> {
+        let (n, unit) = self.reset_units(now)?;
+        let short = match (unit, n) {
+            (3600, 24..) => format!("{}d", n / 24),
+            (3600, _) => format!("{n}h"),
+            _ => format!("{n}m"),
+        };
+        let duration = if unit == 3600 && n >= 24 {
+            format!("{short} {}h", n % 24)
+        } else {
+            short.clone()
+        };
+        Some((duration, short))
+    }
+
+    #[cfg(test)]
     pub(crate) fn weekly_label(self, now: f64, fits: impl Fn(&str) -> bool) -> String {
         let left = format!("{:.0}%", (100. - self.percent).clamp(0., 100.));
         if let Some((n, unit)) = self.reset_units(now) {
@@ -134,6 +244,7 @@ impl BridgeGauge {
         }
     }
 
+    #[cfg(test)]
     pub fn label(self) -> String {
         let left = (100. - self.percent).clamp(0., 100.);
         if self.age_seconds > 600. {
@@ -143,6 +254,7 @@ impl BridgeGauge {
             format!("{left:.0}% left")
         }
     }
+    #[cfg(test)]
     pub(crate) fn node_label(self, now: f64, fits: impl Fn(&str) -> bool) -> String {
         if self.reset_units(now).is_some() {
             self.weekly_label(now, |s| !s.ends_with(" to reset") && fits(s))
@@ -177,6 +289,10 @@ pub struct BridgeCardSnapshot {
     pub waiting_rows: Vec<usize>,
     pub recent: Vec<usize>,
     pub arrival: Option<usize>,
+    #[serde(default)]
+    pub has_live_run: bool,
+    #[serde(default)]
+    pub item_count: usize,
 }
 
 impl Default for BridgeCardSnapshot {
@@ -195,6 +311,8 @@ impl Default for BridgeCardSnapshot {
             waiting_rows: vec![],
             recent: vec![],
             arrival: None,
+            has_live_run: false,
+            item_count: 0,
         }
     }
 }
@@ -213,21 +331,34 @@ impl BridgeCardSnapshot {
         BridgeLane::for_provider(self.viewer())
     }
 
-    pub fn addressed_heading(&self) -> &'static str {
+    pub fn addressed_heading(&self) -> String {
         if self.viewer_is_lead {
-            match self.room_lead_label.as_deref() {
-                Some("AGY (Neon)") => return "For AGY (Neon) · lead",
-                Some("AGY (Orchestrator)") => return "For AGY (Orchestrator) · lead",
-                Some("Codex (Astra)") => return "For Codex (Astra) · lead",
-                Some("Claude Code (Opus)") => return "For Claude Code (Opus) · lead",
-                _ => return "For the room lead",
+            if let Some(label) = self
+                .room_lead_label
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return format!("For {label} · lead");
             }
+            return "For the room lead".to_owned();
         }
         match self.viewer() {
-            Provider::Claude => "For Claude",
-            Provider::Codex => "For Codex",
-            Provider::Agy => "For Neon",
+            Provider::Claude => "For Claude".to_owned(),
+            Provider::Codex => "For Codex".to_owned(),
+            Provider::Agy => "For AGY".to_owned(),
         }
+    }
+
+    fn latest_note_for(sessions: &[String], rows: &[BridgeRow]) -> Option<String> {
+        rows.iter()
+            .filter(|row| {
+                row.kind != "context_state"
+                    && !row.headline.trim().is_empty()
+                    && (sessions.is_empty() || sessions.iter().any(|s| s == &row.origin_session))
+            })
+            .max_by(|a, b| a.observed_at.total_cmp(&b.observed_at))
+            .map(|row| row.headline.clone())
     }
 
     pub(super) fn from_room(
@@ -262,55 +393,116 @@ impl BridgeCardSnapshot {
                 .collect(),
             recent: items.recent.iter().filter_map(|id| index(id)).collect(),
             arrival: items.arrival.as_deref().and_then(index),
+            item_count: rows.len() + items.folded_updates,
             ..Self::default()
         };
         card.nodes.clear();
-        for provider in [Provider::Claude, Provider::Codex, Provider::Agy] {
-            let mut sessions: Vec<_> = peers
-                .iter()
-                .filter(|p| p.provider == provider)
-                .map(|p| p.session.clone())
-                .collect();
-            if provider == card.viewer() {
-                if !viewer_sid.is_empty() && !sessions.iter().any(|s| s == viewer_sid) {
-                    sessions.push(viewer_sid.to_owned());
-                }
-            } else if sessions.is_empty() {
-                continue;
+        let mut seen = Vec::new();
+        for peer in peers {
+            if !seen.iter().any(|s| s == &peer.session) {
+                seen.push(peer.session.clone());
+                card.nodes.push(Self::build_session_node(
+                    peer.provider,
+                    Some(peer.session.as_str()),
+                    peer.session == viewer_sid,
+                    &items,
+                    rows,
+                    now,
+                ));
             }
-            let newest = sessions
-                .iter()
-                .filter_map(|sid| items.context_percent.get(sid))
-                .filter(|(at, _)| (0. ..=600.).contains(&(now - at)))
-                .max_by(|a, b| a.0.total_cmp(&b.0));
-            let state = newest.map_or_else(String::new, |(_, percent)| {
-                format!("window {percent:.0}% full")
-            });
-            card.nodes.push(BridgeNode::new(
-                BridgeLane::for_provider(provider),
-                state,
-                sessions,
+        }
+        let viewer_provider = card.viewer();
+        if viewer_sid.is_empty()
+            || !seen.iter().any(|s| s == viewer_sid)
+                && !peers.iter().any(|p| p.session == viewer_sid)
+        {
+            let sid = (!viewer_sid.is_empty()).then_some(viewer_sid);
+            card.nodes.push(Self::build_session_node(
+                viewer_provider,
+                sid,
+                true,
+                &items,
+                rows,
+                now,
             ));
         }
-        for node in &mut card.nodes {
-            let activity: Vec<_> = node
-                .sessions
-                .iter()
-                .filter_map(|sid| items.activity.get(sid))
-                .collect();
-            node.working_since = activity
-                .iter()
-                .filter_map(|turn| turn.working_since)
-                .max_by(f64::total_cmp);
-            let mut events: Vec<_> = activity
-                .iter()
-                .filter_map(|turn| turn.event_id.as_deref())
-                .collect();
-            events.sort_unstable();
-            node.event_id = (!events.is_empty()).then(|| events.join("|"));
-        }
+        card.merge_roleless_peers();
         card.arrange_nodes();
         card
+    }
+
+    fn build_session_node(
+        provider: Provider,
+        sid: Option<&str>,
+        is_self: bool,
+        items: &PaneRoomItems,
+        rows: &[BridgeRow],
+        now: f64,
+    ) -> BridgeNode {
+        let sessions: Vec<String> = sid.into_iter().map(str::to_owned).collect();
+        let state = sid
+            .and_then(|s| items.context_percent.get(s))
+            .filter(|(at, _)| (0. ..=600.).contains(&(now - at)))
+            .map_or_else(String::new, |(_, percent)| {
+                format!("window {percent:.0}% full")
+            });
+        let mut node = BridgeNode::new(BridgeLane::for_provider(provider), state, sessions);
+        node.is_self = is_self;
+        if let Some(turn) = sid.and_then(|s| items.activity.get(s)) {
+            node.working_since = turn.working_since;
+            node.event_id = turn.event_id.clone();
+        }
+        node.last_note = Self::latest_note_for(&node.sessions, rows);
+        node
+    }
+
+    fn merge_roleless_peers(&mut self) {
+        let existing = std::mem::take(&mut self.nodes);
+        for node in existing {
+            if node.lane == BridgeLane::Neon
+                || node.role.is_some()
+                || node.is_self
+                || node.run.is_some()
+            {
+                self.nodes.push(node);
+                continue;
+            }
+            if let Some(target) = self.nodes.iter_mut().find(|other| {
+                other.lane == node.lane
+                    && other.model == node.model
+                    && other.role.is_none()
+                    && !other.is_self
+                    && other.run.is_none()
+            }) {
+                for sid in node.sessions {
+                    if !target.sessions.iter().any(|s| s == &sid) {
+                        target.sessions.push(sid);
+                    }
+                }
+                if !node.state.is_empty() {
+                    target.state = node.state;
+                }
+                if let Some(ws) = node.working_since {
+                    target.working_since =
+                        Some(target.working_since.map_or(ws, |prev| prev.max(ws)));
+                }
+                if let Some(ev) = node.event_id {
+                    target.event_id = Some(match target.event_id.take() {
+                        Some(prev) if prev != ev => format!("{prev}|{ev}"),
+                        _ => ev,
+                    });
+                }
+                if target.last_note.is_none() {
+                    target.last_note = node.last_note;
+                }
+                target.more_count = target
+                    .more_count
+                    .saturating_add(1 + node.more_count)
+                    .max(target.sessions.len().saturating_sub(1));
+            } else {
+                self.nodes.push(node);
+            }
+        }
     }
 
     fn include_live_codex(&mut self, data: &Value, repo: &Path, viewer_sid: &str) {
@@ -323,50 +515,47 @@ impl BridgeCardSnapshot {
             let cwd = Path::new(row["cwd"].as_str()?);
             (!repo.as_os_str().is_empty() && cwd.starts_with(repo)).then_some(sid)
         });
-        if let Some(node) = self.nodes.iter_mut().find(|n| n.lane == BridgeLane::Codex) {
-            for sid in observed {
-                if !node.sessions.iter().any(|existing| existing == sid) {
-                    node.sessions.push(sid.to_owned());
-                }
+        for sid in observed {
+            if self
+                .nodes
+                .iter()
+                .any(|n| n.sessions.iter().any(|existing| existing == sid))
+            {
+                continue;
             }
-            node.name = if node.sessions.len() > 1 {
-                format!("Codex ×{}", node.sessions.len())
-            } else {
-                "Codex".into()
-            };
-        } else {
-            let sessions: Vec<_> = observed.map(str::to_owned).collect();
-            if !sessions.is_empty() {
-                self.nodes
-                    .push(BridgeNode::new(BridgeLane::Codex, "", sessions));
-            }
+            self.nodes
+                .push(BridgeNode::new(BridgeLane::Codex, "", vec![sid.to_owned()]));
         }
     }
 
     fn arrange_nodes(&mut self) {
-        self.agent_count = self
+        self.agent_count = self.nodes.iter().map(BridgeNode::session_count).sum();
+        self.nodes.sort_by_key(|n| {
+            let role_rank = match (n.role.as_deref(), n.is_self) {
+                (Some("lead"), _) => 0,
+                (Some("worker"), _) | (Some("orch"), _) => 1,
+                (Some("duck"), _) => 2,
+                (Some("dreamer"), _) => 5,
+                (_, true) => 3,
+                _ => 4,
+            };
+            let lane_rank = match n.lane {
+                BridgeLane::Claude => 0,
+                BridgeLane::Codex => 1,
+                BridgeLane::Agy => 2,
+                BridgeLane::Neon => 3,
+            };
+            (role_rank, lane_rank)
+        });
+        let kept_limit = 5usize;
+        let extra_nodes: usize = self
             .nodes
             .iter()
-            .map(|node| node.sessions.len().max(1))
+            .skip(kept_limit)
+            .map(BridgeNode::session_count)
             .sum();
-        self.nodes.sort_by_key(|n| match n.lane {
-            BridgeLane::Claude => 0,
-            BridgeLane::Codex => 1,
-            BridgeLane::Neon => 2,
-            BridgeLane::Agy => 3,
-        });
-        if self.nodes.len() > 2
-            || self
-                .nodes
-                .get(1)
-                .is_some_and(|n| n.lane == BridgeLane::Codex)
-        {
-            self.nodes.swap(0, 1);
-        }
-        // The +N label counts sessions beyond the three peer slots, even
-        // when those sessions are grouped by provider in the visible nodes.
-        self.folded_nodes = self.agent_count.saturating_sub(4);
-        self.nodes.truncate(4);
+        self.nodes.truncate(kept_limit);
+        self.folded_nodes = extra_nodes;
     }
 }
 
@@ -396,13 +585,152 @@ impl BridgeSnapshot {
                 viewer_sid,
                 &peers,
                 PaneRoomItems::default(),
-                &[],
+                &self.rows,
                 now,
             );
         }
         let bare =
             crate::companion::paths::vendor_session(viewer_sid).map_or(viewer_sid, |(_, id)| id);
         self.card.include_live_codex(data, repo, bare);
+
+        let room_ctx = self
+            .room
+            .as_deref()
+            .filter(|_| self.enabled)
+            .map(|room| super::runs_info::load_room_context(&paths.keep, repo, room))
+            .unwrap_or_default();
+        self.card.has_live_run = room_ctx.has_live_run;
+
+        let lead = self
+            .room
+            .as_deref()
+            .filter(|_| self.enabled)
+            .and_then(|room| crate::bridge::lead::current(&paths.keep, room));
+        self.card.room_lead = lead.as_ref().map(|o| o.origin.provider);
+        self.card.viewer_is_lead = lead.as_ref().is_some_and(|o| o.origin.session == bare);
+        self.card.room_lead_label = lead.as_ref().map(|info| info.label.clone());
+
+        let claude = claude_week(data, figure, now);
+        let week = &data["codex"]["week"];
+        let codex = BridgeGauge::from_reading(
+            week["percent"].as_f64(),
+            &week["at"],
+            &week["resets_at"],
+            now,
+        );
+        let gemini = gemini_week(&data["limits"], now);
+        self.card.weekly = [claude, codex, gemini];
+
+        // Expand non-Neon nodes to per-session entries so every role/model stays distinct,
+        // then re-fold only role-less peers that share the same (harness, model).
+        let viewer_lane = self.card.viewer_lane();
+        let existing = std::mem::take(&mut self.card.nodes);
+        for mut node in existing {
+            if node.lane == BridgeLane::Neon {
+                continue;
+            }
+            if node.sessions.len() <= 1 {
+                if node.sessions.is_empty() && node.lane == viewer_lane && !bare.is_empty() {
+                    node.sessions.push(bare.to_owned());
+                }
+                self.card.nodes.push(node);
+            } else {
+                let parent_ws = node.working_since;
+                let parent_ev = node.event_id.clone();
+                for (idx, sid) in node.sessions.iter().enumerate() {
+                    let mut single = BridgeNode::new(node.lane, "", vec![sid.clone()]);
+                    single.is_self = !bare.is_empty() && sid == bare;
+                    if let Some(cw) = self.context_windows.iter().find(|w| {
+                        w.session == *sid && (0. ..=600.).contains(&(now - w.observed_at))
+                    }) {
+                        single.state = format!("window {:.0}% full", cw.percent);
+                    }
+                    if idx == 0 {
+                        single.working_since = parent_ws;
+                        single.event_id = parent_ev.clone();
+                    }
+                    single.last_note =
+                        BridgeCardSnapshot::latest_note_for(&single.sessions, &self.rows);
+                    self.card.nodes.push(single);
+                }
+            }
+        }
+
+        for node in &mut self.card.nodes {
+            let sid = node.sessions.first().cloned().unwrap_or_default();
+            let sid = sid.as_str();
+            if (!bare.is_empty() && sid == bare)
+                || (node.sessions.is_empty() && node.lane == viewer_lane)
+            {
+                node.is_self = true;
+            }
+            let provider = node.lane.provider().unwrap_or(Provider::Agy);
+            let lead_hit = lead.as_ref().filter(|info| {
+                (!sid.is_empty() && info.origin.session == sid)
+                    || (node.is_self && info.origin.session == bare)
+                    || (sid.is_empty() && node.is_self && info.origin.provider == provider)
+            });
+            let worker_hit = (!sid.is_empty())
+                .then(|| room_ctx.workers.get(sid))
+                .flatten();
+            let is_duck = !sid.is_empty() && room_ctx.ducks.contains(sid);
+
+            let model = lead_hit
+                .and_then(|info| info.model.clone())
+                .or_else(|| worker_hit.and_then(|w| w.model.clone()))
+                .or_else(|| {
+                    (!sid.is_empty())
+                        .then(|| room_ctx.session_models.get(sid).cloned())
+                        .flatten()
+                })
+                .or_else(|| {
+                    (provider == Provider::Claude && !sid.is_empty())
+                        .then(|| crate::bridge::lead::recover_claude_from_usage(&paths.keep, sid))
+                        .flatten()
+                })
+                .or_else(|| node.model.clone());
+            let role = if lead_hit.is_some() {
+                Some("lead")
+            } else if let Some(worker) = worker_hit {
+                Some(worker.role)
+            } else if is_duck {
+                Some("duck")
+            } else {
+                node.role.as_deref()
+            }
+            .map(str::to_owned);
+            node.set_identity(provider, model, role.as_deref());
+
+            if let Some(worker) = worker_hit {
+                node.run = Some(worker.detail.clone());
+                if node.working_since.is_none() {
+                    node.working_since = worker.working_since;
+                }
+                if node.state.is_empty() {
+                    node.state = worker.detail.state.clone();
+                }
+                if node.last_note.is_none() {
+                    node.last_note = worker.detail.last_note.clone();
+                }
+            }
+            if node.last_note.is_none() && !sid.is_empty() {
+                node.last_note = BridgeCardSnapshot::latest_note_for(&node.sessions, &self.rows);
+            }
+            if node.is_self && provider == Provider::Claude {
+                if node.sessions.is_empty() && !viewer_sid.is_empty() {
+                    node.sessions.push(viewer_sid.to_owned());
+                }
+                let cs = claude_state(&figure["ctx"]);
+                if !cs.is_empty() {
+                    node.state = cs;
+                }
+                node.compacting_seconds =
+                    figure["compacting"]["elapsed"].as_f64().map(|s| s as u64);
+            }
+        }
+
+        self.card.merge_roleless_peers();
+
         if neon::selected(paths) {
             let receipt = neon::last(paths, viewer_sid);
             let state = neon_state(repo, &data["look"], &receipt, now);
@@ -415,44 +743,10 @@ impl BridgeSnapshot {
             }
             self.card.nodes.push(neon);
         }
-        let claude = claude_week(data, figure, now);
-        let week = &data["codex"]["week"];
-        let codex = BridgeGauge::from_reading(
-            week["percent"].as_f64(),
-            &week["at"],
-            &week["resets_at"],
-            now,
-        );
-        let gemini = gemini_week(&data["limits"], now);
-        self.card.weekly = [claude, codex, gemini];
-        let lead = self
-            .room
-            .as_deref()
-            .filter(|_| self.enabled)
-            .and_then(|room| crate::bridge::lead::current(&paths.keep, room));
-        self.card.room_lead = lead.as_ref().map(|o| o.origin.provider);
-        self.card.viewer_is_lead = lead.as_ref().is_some_and(|o| o.origin.session == bare);
-        self.card.room_lead_label = lead.as_ref().map(|info| info.label.clone());
-        let viewer_is_claude = self.card.viewer() == Provider::Claude;
+
         for node in &mut self.card.nodes {
-            if let Some(info) = lead
-                .as_ref()
-                .filter(|o| BridgeLane::for_provider(o.origin.provider) == node.lane)
-            {
-                node.name = format!("{} · lead", info.label);
-            }
             node.gauge = match node.lane {
-                BridgeLane::Claude => {
-                    if viewer_is_claude && node.sessions.is_empty() && !viewer_sid.is_empty() {
-                        node.sessions.push(viewer_sid.to_owned());
-                    }
-                    if viewer_is_claude {
-                        node.state = claude_state(&figure["ctx"]);
-                        node.compacting_seconds =
-                            figure["compacting"]["elapsed"].as_f64().map(|s| s as u64);
-                    }
-                    claude
-                }
+                BridgeLane::Claude => claude,
                 BridgeLane::Codex => codex,
                 BridgeLane::Neon | BridgeLane::Agy => gemini,
             };
@@ -516,12 +810,10 @@ fn neon_state(repo: &Path, look: &Value, receipt: &Value, now: f64) -> String {
             |name| format!("reading {}", name.to_string_lossy()),
         );
     }
-    if let Some(why) = receipt["outcome"].as_str().and_then(|outcome| {
-        outcome
-            .strip_prefix("neon-denied:")
-            .or_else(|| outcome.strip_prefix("neon-error:"))
-    }) {
-        return format!("paused: {why}");
+    if let Some(outcome) = receipt["outcome"].as_str() {
+        if let Some(reason) = neon::reasons::node_state(outcome, read_at, now) {
+            return reason;
+        }
     }
     read_at.map_or_else(
         || "waiting to read".to_owned(),
@@ -609,9 +901,19 @@ mod tests {
         );
         assert_eq!(card.agent_count, 4);
         assert_eq!(card.nodes.len(), 3);
-        assert_eq!(card.nodes[0].name, "Codex ×2");
-        assert_eq!(card.nodes[0].state, "window 84% full");
-        assert_eq!(card.nodes[1].lane, BridgeLane::Claude);
+        let codex = card
+            .nodes
+            .iter()
+            .find(|n| n.lane == BridgeLane::Codex)
+            .expect("codex node");
+        assert_eq!(codex.name, "Codex");
+        assert_eq!(codex.more_count, 1);
+        assert_eq!(codex.fold_words().as_deref(), Some("+1 more"));
+        assert_eq!(codex.state, "window 84% full");
+        assert!(card
+            .nodes
+            .iter()
+            .any(|n| n.lane == BridgeLane::Claude && n.is_self));
     }
 
     #[test]
@@ -627,8 +929,15 @@ mod tests {
         card.arrange_nodes();
         assert_eq!(card.agent_count, 6);
         assert_eq!(card.nodes.len(), 3);
-        assert_eq!(card.nodes[0].name, "Codex ×4");
-        assert_eq!(card.folded_nodes, 2);
+        let codex = card
+            .nodes
+            .iter()
+            .find(|n| n.lane == BridgeLane::Codex)
+            .expect("codex node");
+        assert_eq!(codex.name, "Codex");
+        assert_eq!(codex.more_count, 3);
+        assert_eq!(codex.fold_words().as_deref(), Some("+3 more"));
+        assert_eq!(card.folded_nodes, 0);
     }
 
     #[test]
@@ -686,7 +995,16 @@ mod tests {
                 &json!({"at": now - 1., "outcome": "neon-denied:reader busy"}),
                 now
             ),
-            "paused: reader busy"
+            "Neon reading another session"
+        );
+        assert_eq!(
+            neon_state(
+                repo,
+                &Value::Null,
+                &json!({"at": now - 60., "outcome": "neon-denied:rate limit"}),
+                now
+            ),
+            "Neon reads every 3 min · next in 2m"
         );
     }
 }

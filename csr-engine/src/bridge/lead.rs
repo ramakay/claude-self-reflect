@@ -23,7 +23,7 @@ pub(crate) mod report;
 #[cfg(test)]
 mod review_tests;
 pub(super) use identity::observe as observe_model;
-pub(crate) use identity::{format_node_label, label, LeadInfo};
+pub(crate) use identity::{format_node_label, harness, label, recover_claude_from_usage, LeadInfo};
 mod monitor;
 pub(super) use monitor::poll;
 pub(super) use monitor::Duty;

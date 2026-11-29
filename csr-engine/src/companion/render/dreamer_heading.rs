@@ -1,22 +1,161 @@
 use super::{
-    instrument::{label, single, Composition, IW, IX, P},
+    instrument::{label, single, Batch, Composition, IW, IX, P},
     instrument_gfx::*,
     theme::{self, Tokens, S2, S3},
     vendor_marks::{self, Vendor},
 };
 use crate::companion::contract::{dreamer_tag, dreamer_title};
+use crate::companion::dreams;
 
-pub(super) fn status(reader: &serde_json::Value) -> &'static str {
-    match (
+pub(super) fn status(reader: &serde_json::Value) -> String {
+    let reason = reader["denied_reason"]
+        .as_str()
+        .or_else(|| (reader["denied"] == true).then_some("neon-denied:rate limit"));
+    crate::companion::neon::reasons::heading_status(
         reader["neon"] == true,
         reader["split"] == true,
-        reader["denied"] == true,
-    ) {
-        (true, true, true) => " · dreams Claude · rate limited",
-        (true, true, false) => " · dreams Claude",
-        (true, false, true) => " · rate limited",
-        (false, _, true) => " · Neon rate limited",
-        _ => "",
+        reason,
+    )
+}
+
+/// Plain-word single-line summary for quiet Home state (never "0 of 20M" or a bare spinner).
+pub(super) fn quiet_summary(c: &Composition) -> String {
+    if dreams::says_stopped(&c.offer_notice) {
+        if let Some(notice) = &c.offer_notice {
+            return dreams::status_words(notice, false);
+        }
+    }
+    let reader = if c.dream.reader.is_empty() {
+        "Neon"
+    } else {
+        c.dream.reader
+    };
+    let agent = match c.bridge.card.viewer() {
+        crate::bridge::item::Provider::Claude => "Claude",
+        crate::bridge::item::Provider::Codex => "Codex",
+        crate::bridge::item::Provider::Agy => "AGY",
+    };
+    let handed = if c.dream.handed == 0 {
+        String::new()
+    } else if c.dream.handed == 1 {
+        format!(" 1 question went to {agent}.")
+    } else {
+        format!(" {} questions went to {agent}.", c.dream.handed)
+    };
+    let base = if c.dream.state == Batch::Dreaming {
+        format!("{reader} is reading this session now.{handed}")
+    } else if c.dream.looks > 0 {
+        let look_word = if c.dream.looks == 1 { "time" } else { "times" };
+        if c.dream.none > 0 {
+            format!(
+                "{reader} looked {} {look_word}; {} found nothing new.{handed}",
+                c.dream.looks, c.dream.none
+            )
+        } else {
+            format!("{reader} looked {} {look_word}.{handed}", c.dream.looks)
+        }
+    } else if !handed.is_empty() {
+        format!("{reader} watches as you work.{handed}")
+    } else if let Some(notice) = &c.offer_notice {
+        dreams::status_words(notice, false)
+    } else {
+        format!("{reader} watches as you work; no questions yet.")
+    };
+    base
+}
+
+pub(super) fn draw_quiet_banner(
+    canvas: &mut Canvas,
+    f: &Fonts,
+    c: &Composition,
+    y: f32,
+    h: f32,
+    t: &Tokens,
+) {
+    let cap_size = theme::row_caption_size();
+    let st = sans(cap_size, t.medium);
+    let stopped = dreams::says_stopped(&c.offer_notice);
+    let base = quiet_summary(c);
+    let status = c.dream.reader_status.trim();
+    let mut x = IX;
+    if !stopped {
+        let vendor = if c.dream.reader == "Neon" {
+            Vendor::Antigravity
+        } else {
+            Vendor::Claude
+        };
+        x += 20.;
+        vendor_marks::before(
+            canvas,
+            vendor,
+            x,
+            y + (h + f.cap(st)) / 2. - f.cap(st) / 2.,
+            16.,
+            t,
+        );
+    }
+    let avail = IX + IW - x;
+    let with_status = if !stopped && !status.is_empty() {
+        let candidate = format!("{base}{status}");
+        if f.width(&candidate, st) <= avail {
+            candidate
+        } else {
+            base
+        }
+    } else {
+        base
+    };
+    let line_base = y + (h + f.cap(st)) / 2.;
+    single(
+        canvas,
+        f,
+        &with_status,
+        x,
+        line_base,
+        avail,
+        cap_size,
+        if stopped { t.ink } else { t.quiet },
+        t,
+    );
+}
+
+pub(crate) fn status_line(c: &Composition) -> String {
+    if let Some(notice) = &c.offer_notice {
+        return dreams::status_words(notice, c.dream.state == Batch::Ready);
+    }
+    if c.offer {
+        return String::new();
+    }
+    match c.dream.state {
+        Batch::Nothing if c.dream.looks > 0 => format!(
+            "The last look found nothing. {} of {} looks end this way.",
+            c.dream.none, c.dream.looks
+        ),
+        Batch::Nothing if c.dream.look.is_object() => {
+            "The dreamer looked; no open what-if remains.".into()
+        }
+        Batch::Nothing => "No open what-if yet.".into(),
+        Batch::Dreaming => {
+            let names = crate::companion::array(&c.dream.look["threads"])
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .collect::<Vec<_>>();
+            let age = c.dream.look["at"]
+                .as_f64()
+                .map(|at| format!("started {} ago", super::instrument::age_span(c.now - at)))
+                .unwrap_or_default();
+            if names.is_empty() {
+                age
+            } else {
+                format!(
+                    "Following {} threads: {} · {age}",
+                    names.len(),
+                    names.join(", ")
+                )
+            }
+        }
+        Batch::Empty => "It asks a what-if from your past sessions.".into(),
+        _ => String::new(),
     }
 }
 

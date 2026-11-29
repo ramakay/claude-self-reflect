@@ -46,7 +46,7 @@ pub(crate) fn format_node_label(
     }
 }
 
-pub(super) fn harness(provider: Provider) -> &'static str {
+pub(crate) fn harness(provider: Provider) -> &'static str {
     match provider {
         Provider::Agy => "AGY",
         Provider::Codex => "Codex",

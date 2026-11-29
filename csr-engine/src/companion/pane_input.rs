@@ -124,21 +124,21 @@ impl Pane {
             {
                 if !self.exporting {
                     let now = paths::now();
-                    match bridge_view::toggle_bridge(&self.paths.keep, &self.paths.home) {
-                        Ok(on) => {
+                    match bridge_view::enable_bridge(&self.paths.keep, &self.paths.home) {
+                        Ok(turned_on) => {
                             self.bridge_look.set(None);
                             self.bridge_notice = Some((
-                                if on {
+                                if turned_on {
                                     "Live bridge turned on.".into()
                                 } else {
-                                    "Live bridge turned off.".into()
+                                    bridge_view::BRIDGE_OFF_CLI_HINT.into()
                                 },
                                 now + 6.0,
                             ));
                         }
                         Err(e) => {
                             self.bridge_notice =
-                                Some((format!("Couldn't switch bridge: {e}"), now + 6.0));
+                                Some((format!("Couldn't enable bridge: {e}"), now + 6.0));
                         }
                     }
                 }

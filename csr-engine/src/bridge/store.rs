@@ -590,6 +590,14 @@ impl BridgeStore {
                  WHERE recipient = ?1 AND state != 'acked'",
                 params![session, now],
             )?;
+            tx.execute(
+                "UPDATE bridge_inbox SET state = 'acked', acked_at = ?2
+                 WHERE state = 'pending'
+                   AND item_id IN (
+                       SELECT id FROM bridge_items WHERE origin_session = ?1 AND kind = 'context_state'
+                   )",
+                params![session, now],
+            )?;
             tx.commit()?;
             Ok(())
         })?;
@@ -638,6 +646,14 @@ impl BridgeStore {
             tx.execute(
                 "UPDATE bridge_inbox SET state = 'acked', acked_at = ?2
                  WHERE recipient = ?1 AND state != 'acked'",
+                params![session, now],
+            )?;
+            tx.execute(
+                "UPDATE bridge_inbox SET state = 'acked', acked_at = ?2
+                 WHERE state = 'pending'
+                   AND item_id IN (
+                       SELECT id FROM bridge_items WHERE origin_session = ?1 AND kind = 'context_state'
+                   )",
                 params![session, now],
             )?;
             tx.commit()?;
@@ -939,6 +955,7 @@ impl BridgeStore {
             let candidates = stmt
                 .query_map(params![recipient, sess.room, now], row_to_item)?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
+            let candidates = delivery::filter_live_context_state(conn, candidates, now)?;
 
             let mut ranked: Vec<(u8, i64, BridgeItem)> = Vec::new();
             for item in candidates {
@@ -1437,6 +1454,14 @@ fn mark_sessions_left_tx(tx: &Connection, sessions: &[String], now: f64) -> Resu
         tx.execute(
             "UPDATE bridge_inbox SET state = 'acked', acked_at = ?2
              WHERE recipient = ?1 AND state != 'acked'",
+            params![session, now],
+        )?;
+        tx.execute(
+            "UPDATE bridge_inbox SET state = 'acked', acked_at = ?2
+             WHERE state = 'pending'
+               AND item_id IN (
+                   SELECT id FROM bridge_items WHERE origin_session = ?1 AND kind = 'context_state'
+               )",
             params![session, now],
         )?;
     }

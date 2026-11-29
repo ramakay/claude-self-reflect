@@ -1462,8 +1462,10 @@ impl Pane {
                     let answer = self.acts.values().find(|a| a["dream"].is_string()).cloned();
                     self.acts.clear();
                     if metrics.dream > 0. && composition.dream.state == instrument::Batch::Ready {
-                        for row in 0..=to_row(metrics.dream + 16.) {
-                            self.acts.insert(row, json!({"key":"instrument:dreams"}));
+                        if let Some(hero) = metrics.cards.iter().find(|c| c.title == "hero") {
+                            for row in to_row(hero.top)..=to_row(hero.top + hero.height) {
+                                self.acts.insert(row, json!({"key":"instrument:dreams"}));
+                            }
                         }
                     }
                     if let Some((start, height)) = metrics.story_region {
@@ -1546,27 +1548,13 @@ impl Pane {
                             + x / instrument::LAYOUT_WIDTH * metrics.content_width)
                             * cols as f32
                     };
-                    let mut taps: BTreeMap<usize, Vec<Value>> = BTreeMap::new();
-                    for gauge in &metrics.quota_gauges {
-                        let Some((x0, y0, x1, y1)) = gauge.tap else {
-                            continue;
-                        };
-                        let span = json!([
-                            to_col(x0).ceil().max(0.) as usize,
-                            (to_col(x1).floor().max(0.) as usize).min(cols),
-                            gauge.code
-                        ]);
-                        for row in to_row(y0)..=to_row(y1) {
-                            taps.entry(row).or_default().push(span.clone());
-                        }
-                    }
-                    for (row, spans) in taps {
-                        if let Some(act) = self.acts.get_mut(&row) {
-                            if act["key"] == "instrument:figure" {
-                                act["gauges"] = json!(spans);
-                            }
-                        }
-                    }
+                    pane_click::register_gauge_taps(
+                        &mut self.acts,
+                        &metrics.quota_gauges,
+                        cols,
+                        to_col,
+                        to_row,
+                    );
                     // Every row drawn with a trailing "…" opens its words in full.
                     more.clear();
                     for cut in &metrics.cuts {
@@ -1598,25 +1586,25 @@ impl Pane {
                             more.push(item);
                             more.len() - 1
                         });
+                        let key = json!({"key": format!("observe:2:{index}")});
                         for row in to_row(cut.y - cut.size)..=to_row(cut.y + cut.size * 0.3) {
-                            self.acts
-                                .insert(row, json!({"key": format!("observe:2:{index}")}));
+                            self.acts.insert(row, key.clone());
                         }
                     }
                     // A row of text spans more than one terminal row on small cells: the whole
                     // line is the target.
                     let half = metrics.list_row_line / 2. - 0.5;
                     for (card, index, y) in &metrics.observation_rows {
+                        let key = json!({"key": format!("observe:{}:{index}", *card as usize)});
                         for row in to_row(*y - half)..=to_row(*y + half) {
-                            self.acts.insert(
-                                row,
-                                json!({"key": format!("observe:{}:{index}", *card as usize)}),
-                            );
+                            self.acts.insert(row, key.clone());
                         }
                     }
-                    // Two picture rows can share a terminal row, and `acts` holds one act per row:
-                    // each terminal row opens the picture row that fills most of it. The title
-                    // opens the card's first item and the story's title and text open the story.
+                    pane_click::register_bridge_node_hits(
+                        &mut self.acts,
+                        &metrics.bridge_node_hits,
+                        to_row,
+                    );
                     story = metrics.story_open.as_ref().map(|(_, _, title, full)| {
                         let item = json!({"title": title, "line": full});
                         more.iter().position(|m| *m == item).unwrap_or_else(|| {
