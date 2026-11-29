@@ -126,7 +126,7 @@ fn looks_like_high_entropy_token(value: &str) -> bool {
 /// Caller must check `redact::scrub_disabled()` first (fail-closed).
 fn scrub_once(text: &str) -> (String, usize) {
     let mut hits = 0usize;
-    let step1 = if PRIVATE_TAG_RE.is_match(text) {
+    let mut step1 = if PRIVATE_TAG_RE.is_match(text) {
         PRIVATE_TAG_RE
             .replace_all(text, |_: &Captures| {
                 hits += 1;
@@ -136,6 +136,13 @@ fn scrub_once(text: &str) -> (String, usize) {
     } else {
         text.to_string()
     };
+    // Match `crate::import::strip_private_tags` (S-3 fix): redact any unclosed
+    // `<private>` tag (case-insensitive) from the opening tag to end of input.
+    if let Some(pos) = step1.to_ascii_lowercase().find("<private>") {
+        step1.truncate(pos);
+        step1.push_str("[private redacted]");
+        hits += 1;
+    }
 
     let inline = redact::scrub_inline(&step1);
     let mut current = match inline {
@@ -501,6 +508,38 @@ mod tests {
             "sentinel leaked into body: {clean}"
         );
         assert!(hits >= 1, "expected private redaction hit, got {hits}");
+    }
+
+    #[test]
+    fn unclosed_private_tag_redacts_to_end_matching_importer_and_keeps_closed_pairs() {
+        let unclosed = "Check the invoice. <private>Client Northstar";
+        let (body, body_hits) = sanitize_body(unclosed, false).unwrap();
+        assert!(
+            !body.contains("Northstar"),
+            "sanitize_body leaked unclosed <private> content: {body}"
+        );
+        assert!(
+            body.contains("Check the invoice."),
+            "sanitize_body dropped prefix before unclosed <private>: {body}"
+        );
+        assert_eq!(body, "Check the invoice. [private redacted]");
+        assert!(body_hits >= 1);
+
+        let (scrubbed, scrub_hits) = scrub_bridge_text(unclosed).unwrap();
+        assert!(
+            !scrubbed.contains("Northstar"),
+            "scrub_bridge_text leaked unclosed <private> content: {scrubbed}"
+        );
+        assert_eq!(scrubbed, "Check the invoice. [private redacted]");
+        assert!(scrub_hits >= 1);
+
+        let mixed = "a <private>x</private> b <private>y";
+        let (mixed_body, mixed_hits) = sanitize_body(mixed, false).unwrap();
+        assert_eq!(mixed_body, "a [private redacted] b [private redacted]");
+        assert_eq!(mixed_hits, 2);
+
+        let (upper_body, _) = sanitize_body("ok <PRIVATE>Secret Tail", false).unwrap();
+        assert_eq!(upper_body, "ok [private redacted]");
     }
 
     #[test]
