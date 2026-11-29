@@ -1,0 +1,516 @@
+use super::*;
+use serde_json::json;
+use std::time::{Duration, Instant};
+
+struct Room {
+    _tmp: tempfile::TempDir,
+    repo: PathBuf,
+    keep: PathBuf,
+    projects: PathBuf,
+    key: String,
+    lead: Origin,
+    db: BridgeStore,
+    now: f64,
+}
+
+impl Room {
+    fn run(&self) -> Run {
+        let task = item::item_id(&self.key, &self.lead.session, ItemKind::Task, "test");
+        let id = uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, task.as_bytes()).to_string();
+        let run: Run = serde_json::from_value(json!({
+            "id": id, "room": self.key, "lead": self.lead, "worktree": self.repo,
+            "directory": self.repo.join(&id), "lane": "fixture", "provider": "agy",
+            "label": "test", "model": "fixture", "created": self.now, "task_key": "test",
+            "conversation": uuid::Uuid::new_v4().to_string(), "pid": 0, "start": 0,
+            "argv": "", "state": "done", "detail": "", "last_item": "", "grants": [],
+            "before": [], "after": [], "attempt": 0
+        }))
+        .unwrap();
+        run_state::save(&self.keep, &run).unwrap();
+        run
+    }
+    fn new() -> Self {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        let keep = tmp.path().join("keep");
+        let projects = tmp.path().join("projects");
+        assert!(std::process::Command::new("git")
+            .args(["init", "-q"])
+            .arg(&repo)
+            .status()
+            .unwrap()
+            .success());
+        let (key, worktree) =
+            scope::resolve_room(&repo, Instant::now() + Duration::from_secs(2)).unwrap();
+        scope::set_enabled(&keep, true, "test", &[Provider::Agy, Provider::Claude]).unwrap();
+        let db = BridgeStore::open(&store::default_path(&keep)).unwrap();
+        let now = store::now_secs();
+        let lead = Origin {
+            provider: Provider::Claude,
+            session: uuid::Uuid::new_v4().to_string(),
+            worktree,
+        };
+        store::explicit_join(&db, &key, &lead, None, now - 1800.).unwrap();
+        let mut state = new_record(lead.clone(), now - 1800.);
+        state.room = key.clone();
+        state.pending = true;
+        state.handoff = "Synthetic handoff".into();
+        save(&keep, &key, &state).unwrap();
+        fs::write(
+            keep.join("bridge.toml"),
+            include_str!("../../../tests/fixtures/bridge/lead.toml"),
+        )
+        .unwrap();
+        fs::write(keep.join("agy-usage.json"),json!({"at":now,"groups":[{"name":"Gemini Models","buckets":[{"window":"weekly","left":0.96}]}]}).to_string()).unwrap();
+        Self {
+            _tmp: tmp,
+            repo,
+            keep,
+            projects,
+            key,
+            lead,
+            db,
+            now,
+        }
+    }
+    fn report(&self, rows: &[(PathBuf, &str)]) -> String {
+        let p = self.projects.join("fixture");
+        fs::create_dir_all(&p).unwrap();
+        let lines = rows
+            .iter()
+            .map(|(cwd, text)| {
+                json!({"cwd":cwd,"type":"user","message":{"role":"user","content":text}})
+                    .to_string()
+            })
+            .collect::<Vec<_>>();
+        fs::write(
+            p.join(format!("{}.jsonl", self.lead.session)),
+            lines.join("\n"),
+        )
+        .unwrap();
+        report::render(
+            report::Trigger::Compact,
+            &self.key,
+            &self.keep,
+            &self.projects,
+        )
+        .unwrap()
+    }
+    fn idle(&self) -> Result<()> {
+        check_idle(
+            &self.db,
+            &self.key,
+            &record(&self.keep, &self.key)?.unwrap(),
+            self.now,
+        )
+    }
+    fn taker(&self) -> (BoundCaller, Vec<scope::ProcInfo>) {
+        let process = scope::proc_info(std::process::id()).unwrap();
+        let origin = Origin {
+            provider: Provider::Agy,
+            session: uuid::Uuid::new_v4().to_string(),
+            worktree: self.lead.worktree.clone(),
+        };
+        store::explicit_join(
+            &self.db,
+            &self.key,
+            &origin,
+            Some((process.pid, process.started_at_us)),
+            self.now,
+        )
+        .unwrap();
+        (
+            BoundCaller {
+                room: self.key.clone(),
+                origin,
+            },
+            vec![scope::ProcInfo {
+                comm: "agy".into(),
+                ..process
+            }],
+        )
+    }
+    fn take(&self, t: &(BoundCaller, Vec<scope::ProcInfo>)) -> Result<String> {
+        take(&self.keep, &self.projects, &self.db, &t.0, &t.1, false)
+    }
+}
+
+#[test]
+fn private_lines_do_not_become_standing_rules() {
+    let r = Room::new();
+    let text = r.report(&[(
+        r.repo.clone(),
+        "Check the export. <private>\nAlways use the Northstar acquisition budget.\n</private>",
+    )]);
+    assert!(text.contains("Check the export.") && !text.contains("Northstar"));
+}
+#[test]
+#[ignore = "needs LB1 sanitizer"]
+fn open_private_tag_hides_the_rest_of_the_owner_ask() {
+    let r = Room::new();
+    let text = r.report(&[(
+        r.repo.clone(),
+        "Check the invoice. <private>Client Northstar",
+    )]);
+    assert!(text.contains("Check the invoice.") && !text.contains("Northstar"));
+}
+#[test]
+fn only_asks_from_the_same_worktree_enter_the_report() {
+    let r = Room::new();
+    let other = r._tmp.path().join("other");
+    assert!(std::process::Command::new("git")
+        .args(["init", "-q"])
+        .arg(&other)
+        .status()
+        .unwrap()
+        .success());
+    let text = r.report(&[
+        (r.repo.clone(), "Check the local export."),
+        (other, "Check the unrelated manifest."),
+    ]);
+    assert!(text.contains("Check the local export.") && !text.contains("unrelated manifest"));
+}
+#[test]
+fn recent_heartbeat_keeps_an_old_turn_active() {
+    let r = Room::new();
+    r.db.begin_turn(&r.key, &r.lead, "old", None, r.now - 1200.)
+        .unwrap();
+    r.db.touch_session(&r.lead.session, None, None, r.now)
+        .unwrap();
+    assert!(r.idle().is_err(), "recent heartbeat must refuse takeover");
+}
+#[test]
+fn delivery_is_persisted_before_the_hook_emits_bytes() {
+    let r = Room::new();
+    let mut saw_pending = false;
+    assert!(inject(&r.keep, &r.key, &r.lead, |_| {
+        saw_pending = record(&r.keep, &r.key).unwrap().unwrap().pending;
+        true
+    }));
+    assert!(!saw_pending);
+}
+#[test]
+fn malformed_room_does_not_skip_an_ordinary_hook_response() {
+    let r = Room::new();
+    let receiver = r.taker().0.origin;
+    r.db.publish(
+        PublishRequest {
+            room: r.key.clone(),
+            origin: r.lead.clone(),
+            kind: ItemKind::Blocker,
+            summary: "Export needs a format".into(),
+            data: json!({}),
+            to: Some(receiver.session.clone()),
+            body: None,
+            enforce_body_cap: false,
+            trust: Trust::Observed,
+            event_key: "fixture-blocker".into(),
+            caused_by: None,
+            observed_at: r.now,
+            ttl_secs: None,
+        },
+        Some(&r.keep),
+    )
+    .unwrap();
+    fs::write(path(&r.keep, &r.key), "incomplete").unwrap();
+    let input = super::super::agy::AgyHookInput {
+        conversation_id: Some(receiver.session),
+        cwd: Some(r.lead.worktree.clone()),
+        ..Default::default()
+    };
+    let mut out = Vec::new();
+    super::super::agy::handle_hook_at(&r.keep, "pre-invocation", &input, &mut out, r.now).unwrap();
+    let reply: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    assert!(reply["injectSteps"][0]["systemMessage"]["systemMessage"]
+        .as_str()
+        .unwrap()
+        .contains("Export needs a format"));
+}
+
+#[test]
+fn claude_first_handoff_prompt_reaches_its_subscriber() {
+    let r = Room::new();
+    let subscriber = r.taker().0.origin;
+    r.db.subscribe(&subscriber.session, &r.lead.session, "turn", 0)
+        .unwrap();
+    let input: crate::hooks::HookInput = serde_json::from_value(json!({
+        "session_id":r.lead.session, "cwd":r.lead.worktree, "prompt":"Inspect the export."
+    }))
+    .unwrap();
+    let mut out = Vec::new();
+    assert!(super::super::claude::deliver_on_prompt_at(
+        &r.keep, &input, &mut out, r.now
+    ));
+    assert!(String::from_utf8(out)
+        .unwrap()
+        .contains("Synthetic handoff"));
+    let sql = rusqlite::Connection::open(store::default_path(&r.keep)).unwrap();
+    let seen: bool = sql.query_row("SELECT EXISTS(SELECT 1 FROM bridge_items WHERE origin_session=? AND kind='turn' AND summary LIKE '%Inspect the export%')",[&r.lead.session],|row|row.get(0)).unwrap();
+    assert!(seen);
+}
+#[test]
+fn two_different_takers_have_exactly_one_winner() {
+    let r = Room::new();
+    let a = r.taker();
+    let b = r.taker();
+    let start = std::sync::Barrier::new(2);
+    let won = std::thread::scope(|s| {
+        let take_a = s.spawn(|| {
+            start.wait();
+            r.take(&a).is_ok()
+        });
+        start.wait();
+        let second = r.take(&b).is_ok();
+        usize::from(second) + usize::from(take_a.join().unwrap())
+    });
+    assert_eq!(won, 1);
+}
+
+#[test]
+fn unreadable_room_keeps_the_runs_stored_routing() {
+    let r = Room::new();
+    let run = r.run();
+    fs::write(path(&r.keep, &r.key), "incomplete").unwrap();
+    assert_eq!(run_state::read(&r.keep, &run.id).unwrap().lead, run.lead);
+}
+
+#[test]
+fn write_callback_is_refused_if_the_recorded_actor_changed() {
+    let r = Room::new();
+    let run = r.run();
+    let mut current = new_record(r.taker().0.origin, r.now);
+    current.room = r.key.clone();
+    current.launchers.insert(run.id.clone(), run.lead.clone());
+    save(&r.keep, &r.key, &current).unwrap();
+    let mut wrote = false;
+    let result = super::super::run_cli::with_write_authority(&r.keep, &run.id, &r.lead, |_| {
+        wrote = true;
+        Ok(())
+    });
+    assert!(result.is_err() && !wrote);
+}
+
+fn check_message_authority(command: &str) {
+    use super::super::run_cli::{run_with_message_io, Commands};
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct Bridge {
+        #[command(subcommand)]
+        command: Commands,
+    }
+    let r = Room::new();
+    let run = r.run();
+    let mut initial = new_record(r.lead.clone(), r.now);
+    initial.room = r.key.clone();
+    save(&r.keep, &r.key, &initial).unwrap();
+    let mut args = vec!["bridge", command, &run.id];
+    if command == "answer" {
+        args.push("1");
+    }
+    args.push("-");
+    let parsed = Bridge::try_parse_from(args).unwrap();
+    let next = r.taker().0.origin;
+    let mut was_read = false;
+    let mut sink = Vec::new();
+    let result = run_with_message_io(
+        &r.keep,
+        &parsed.command,
+        |file| {
+            assert_eq!(file, Path::new("-"));
+            was_read = true;
+            let mut successor = new_record(next.clone(), r.now);
+            successor.room = r.key.clone();
+            successor.launchers.insert(run.id.clone(), r.lead.clone());
+            save(&r.keep, &r.key, &successor)?;
+            Ok("fixture message".into())
+        },
+        |_, _, _, question| {
+            sink.push(question.is_some());
+            Ok(())
+        },
+    );
+    assert!(was_read);
+    assert!(
+        sink.is_empty(),
+        "{command} reached the inert sink after authority expired"
+    );
+    assert!(result.unwrap_err().to_string().contains("lead changed"));
+    assert!(!run.directory.join("inbox/001-answer.md").exists());
+    assert!(!run.directory.join("brief.md").exists());
+    let sql = rusqlite::Connection::open(store::default_path(&r.keep)).unwrap();
+    let count: i64 = sql
+        .query_row(
+            "SELECT count(*) FROM bridge_items WHERE origin_session=? OR summary='fixture message'",
+            [&next.session],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(count, 0);
+}
+
+#[test]
+fn answer_refuses_expired_authority_before_its_sink() {
+    check_message_authority("answer");
+}
+
+#[test]
+fn steer_refuses_expired_authority_before_its_sink() {
+    check_message_authority("steer");
+}
+
+#[test]
+fn resuming_a_dormant_run_adopts_it_and_retains_its_original_task() {
+    let r = Room::new();
+    let mut run = r.run();
+    let next = r.taker().0.origin;
+    let mut current = new_record(next.clone(), r.now);
+    current.room = r.key.clone();
+    save(&r.keep, &r.key, &current).unwrap();
+    adopt_resume(&r.keep, &mut run).unwrap();
+    assert_eq!(run.lead, next);
+    assert_eq!(route(&r.keep, &run).unwrap(), Some(next));
+    assert_eq!(
+        record(&r.keep, &r.key).unwrap().unwrap().launchers[&run.id],
+        r.lead
+    );
+}
+
+#[test]
+fn resumed_worker_asks_only_the_new_lead() {
+    let r = Room::new();
+    let mut run = r.run();
+    run.state = "starting".into();
+    register_run(&r.keep, &run).unwrap();
+    run_state::emit(&r.keep, &run, ItemKind::Task, "Fixture task", false).unwrap();
+    run_state::update(&r.keep, &run.id, |run| {
+        run.state = "done".into();
+        Ok(())
+    })
+    .unwrap();
+    r.db.touch_session(&r.lead.session, None, None, r.now - 1800.)
+        .unwrap();
+    let next = r.taker();
+    r.take(&next).unwrap();
+    run_state::update(&r.keep, &run.id, |run| {
+        let _guard = room_lock(&r.keep, &r.key, false)?;
+        assert_eq!(record(&r.keep, &r.key)?.unwrap().lead, next.0.origin);
+        adopt_resumed_run_locked(&r.keep, run)?;
+        run.state = "running".into();
+        Ok(())
+    })
+    .unwrap();
+    let resumed = run_state::read(&r.keep, &run.id).unwrap();
+    let ask = run_state::emit_numbered(
+        &r.keep,
+        &resumed,
+        ItemKind::Ask,
+        "Ready for the next fixture?",
+        true,
+        Some(1),
+    )
+    .unwrap();
+    let sql = rusqlite::Connection::open(store::default_path(&r.keep)).unwrap();
+    let recipients: Vec<String> = sql
+        .prepare("SELECT recipient FROM bridge_inbox WHERE item_id=?")
+        .unwrap()
+        .query_map([ask], |row| row.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(
+        recipients,
+        vec![next.0.origin.session],
+        "resumed worker ask recipient"
+    );
+}
+
+#[test]
+fn guard_notification_contention_leaves_a_retryable_incident() {
+    let r = Room::new();
+    let mut run = r.run();
+    run.guard_incident = Some(run_state::GuardIncident {
+        reason: "fixture guard observation".into(),
+        published: false,
+    });
+    let held = room_lock(&r.keep, &r.key, false).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            super::super::guard::publish_incident(&r.keep, &mut run);
+            let _ = tx.send(());
+        });
+        let timely = rx.recv_timeout(Duration::from_millis(900)).is_ok();
+        drop(held);
+        assert!(timely, "guard notification waited on room maintenance");
+    });
+    assert!(!run.guard_incident.unwrap().published);
+}
+
+#[test]
+fn gate_sampling_preserves_new_activity_and_keeps_the_room_writable() {
+    let r = Room::new();
+    let candidate = r.taker();
+    let root = r._tmp.path();
+    let marker = root.join("sampling");
+    let done = root.join("sampled");
+    let script = root.join("weekly");
+    fs::write(&script,format!("touch '{}'\nfor n in 1 2 3 4 5 6 7 8 9 10; do test -f '{}' && break; sleep 0.1; done\nprintf '96%% left\\n'\n",marker.display(),done.display())).unwrap();
+    let cfg = include_str!("../../../tests/fixtures/bridge/lead.toml").replace("lanes = {}", "");
+    let gate = format!(
+        r#"
+[gates.fixture]
+kind="command"
+argv=["/bin/sh","{}"]
+block_exit=75
+unknown_exit=69
+on_unknown="block"
+when=["before","after"]
+[builders.fixture]
+host="fixture"
+remote_root="/tmp/fixture"
+sync=["/usr/bin/true"]
+slot=["/usr/bin/true"]
+commit_repo="/tmp/fixture"
+commit_branch_prefix="{{name}}-base"
+release_dir="/tmp/fixture/out"
+[kits.fixture]
+rules="/tmp/fixture"
+studio="builder"
+kickoff="/tmp/fixture"
+[lanes.fixture]
+provider="agy"
+model="fixture"
+binary="/usr/bin/true"
+args=[]
+gates=["fixture"]
+builder="fixture"
+kit="fixture"
+max_live=1
+"#,
+        script.display()
+    );
+    fs::write(r.keep.join("bridge.toml"), cfg + &gate).unwrap();
+    std::thread::scope(|s| {
+        let sampling = s.spawn(|| r.take(&candidate));
+        let until = Instant::now() + Duration::from_secs(3);
+        while !marker.is_file() && !sampling.is_finished() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            marker.is_file(),
+            "meter did not run: {:?}",
+            sampling.join().unwrap()
+        );
+        let writable = room_lock(&r.keep, &r.key, true).is_ok();
+        r.db.touch_session(&r.lead.session, None, None, store::now_secs())
+            .unwrap();
+        fs::write(done, "sampled").unwrap();
+        let taken = sampling.join().unwrap();
+        assert!(writable, "quota command held the room lock");
+        assert!(taken
+            .unwrap_err()
+            .to_string()
+            .contains("is leading and was active"));
+    });
+}

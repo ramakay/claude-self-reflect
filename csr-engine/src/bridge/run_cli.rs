@@ -184,7 +184,45 @@ fn evidence(r: &Run, name: &str, args: &[String]) -> Result<()> {
         &crate::redact::redact_private(&output),
     )
 }
+fn with_lead_input(
+    keep: &Path,
+    id: &str,
+    read: impl FnOnce() -> Result<String>,
+    write: impl FnOnce(&mut Run, &str) -> Result<()>,
+) -> Result<()> {
+    let expected = state::read(keep, id)?.lead;
+    let text = read()?;
+    with_write_authority(keep, id, &expected, |r| write(r, &text))
+}
+
+pub(super) fn with_write_authority(
+    keep: &Path,
+    id: &str,
+    expected: &super::item::Origin,
+    write: impl FnOnce(&mut Run) -> Result<()>,
+) -> Result<()> {
+    state::update(keep, id, |r| {
+        let _guard = super::lead::room_lock(keep, &r.room, false)?;
+        super::lead::require_current(keep, &r.room)?;
+        let recorded = super::lead::record(keep, &r.room)?;
+        ensure!(
+            recorded.as_ref().is_none_or(|s| &s.lead == expected) && &r.lead == expected,
+            "The room lead changed while reading the message."
+        );
+        write(r)
+    })
+}
+
 pub fn run(keep: &Path, cmd: &Commands) -> Result<()> {
+    run_with_message_io(keep, cmd, state::input, write_lead_message)
+}
+
+pub(super) fn run_with_message_io(
+    keep: &Path,
+    cmd: &Commands,
+    read: impl FnOnce(&Path) -> Result<String>,
+    write: impl FnOnce(&Path, &mut Run, &str, Option<&str>) -> Result<()>,
+) -> Result<()> {
     if std::env::var_os("CSR_BRIDGE_RUN").is_some()
         && !matches!(
             cmd,
@@ -249,11 +287,11 @@ pub fn run(keep: &Path, cmd: &Commands) -> Result<()> {
             )?;
             launch::detached(keep, &r, None)
         }
-        Commands::Resume { run, message } => launch::detached(
-            keep,
-            &state::read(keep, run)?,
-            message.as_deref().map(state::input).transpose()?,
-        ),
+        Commands::Resume { run, message } => {
+            let text = message.as_deref().map(state::input).transpose()?;
+            state::update(keep, run, |r| super::lead::adopt_resume(keep, r))?;
+            launch::detached(keep, &state::read(keep, run)?, text)
+        }
         Commands::Supervise { run } => {
             launch::supervise(keep, run, serde_json::from_reader(std::io::stdin())?)
         }
@@ -320,41 +358,23 @@ pub fn run(keep: &Path, cmd: &Commands) -> Result<()> {
             })?;
             launch::detached(keep, &state::read(keep, run)?, None)
         }
-        Commands::Steer { run, file } => {
-            let text = state::input(file)?;
-            state::update(keep, run, |r| {
-                let c = config::load(keep, &config::repo_root(&r.worktree)?)?.config;
-                let stamp = gates::time(&c.defaults.timezone)?;
-                crate::companion::private::append(
-                    &r.directory.join("brief.md"),
-                    &format!("\n## LEAD STEER {stamp}\n\n{text}\n"),
-                    &r.directory,
-                )?;
-                r.last_item = state::emit(keep, r, ItemKind::Decision, &text, false)?;
-                Ok(())
-            })
-        }
+        Commands::Steer { run, file } => with_lead_input(
+            keep,
+            run,
+            || read(file),
+            |r, text| write(keep, r, text, None),
+        ),
         Commands::Answer { run, number, file } => {
             ensure!(
                 (1..=3).contains(&number.len()) && number.bytes().all(|b| b.is_ascii_digit()),
                 "expected a question number of one to three digits"
             );
-            let text = state::input(file)?;
-            state::update(keep, run, |r| {
-                state::write(r, &format!("inbox/{number:0>3}-answer.md"), &text)?;
-                r.last_item = state::emit_numbered(
-                    keep,
-                    r,
-                    ItemKind::Answer,
-                    &text,
-                    false,
-                    Some(number.parse()?),
-                )?;
-                if r.state == "waiting on lead" {
-                    r.state = "running".into();
-                }
-                Ok(())
-            })
+            with_lead_input(
+                keep,
+                run,
+                || read(file),
+                |r, text| write(keep, r, text, Some(number)),
+            )
         }
         Commands::Evidence { run, name, command } => {
             if let Ok(worker) = std::env::var("CSR_BRIDGE_RUN") {
@@ -373,4 +393,31 @@ pub fn run(keep: &Path, cmd: &Commands) -> Result<()> {
             evidence(&state::read(keep, run)?, name, command)
         }
     }
+}
+
+fn write_lead_message(keep: &Path, r: &mut Run, text: &str, question: Option<&str>) -> Result<()> {
+    if let Some(number) = question {
+        state::write(r, &format!("inbox/{number:0>3}-answer.md"), text)?;
+        r.last_item = state::emit_locked(
+            keep,
+            r,
+            ItemKind::Answer,
+            text,
+            false,
+            Some(number.parse()?),
+        )?;
+        if r.state == "waiting on lead" {
+            r.state = "running".into();
+        }
+    } else {
+        let c = config::load(keep, &config::repo_root(&r.worktree)?)?.config;
+        let stamp = gates::time(&c.defaults.timezone)?;
+        crate::companion::private::append(
+            &r.directory.join("brief.md"),
+            &format!("\n## LEAD STEER {stamp}\n\n{text}\n"),
+            &r.directory,
+        )?;
+        r.last_item = state::emit_locked(keep, r, ItemKind::Decision, text, false, None)?;
+    }
+    Ok(())
 }

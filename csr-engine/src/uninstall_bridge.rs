@@ -127,9 +127,11 @@ fn agy_named_hook_is_ours(entry: &Value) -> bool {
             continue;
         };
         for group in groups {
-            let Some(hooks) = group.get("hooks").and_then(Value::as_array) else {
-                continue;
-            };
+            let hooks = group
+                .get("hooks")
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or_else(|| std::slice::from_ref(group));
             for h in hooks {
                 let Some(cmd) = h.get("command").and_then(Value::as_str) else {
                     return false;

@@ -66,6 +66,7 @@ async fn take_moves_three_live_runs_and_delivers_once_at_the_next_turn() {
         conversation_id: Some(new.session.clone()),
         workspace_paths: vec![worktree.clone()],
         model_name: Some("gemini-4-neon-high".into()),
+        last_user_input: Some("Continue the export.".into()),
         ..Default::default()
     };
     agy::handle_hook_at(&keep, "session-start", &input, &mut Vec::new(), now).unwrap();
@@ -75,9 +76,9 @@ async fn take_moves_three_live_runs_and_delivers_once_at_the_next_turn() {
         .join(format!("{}.jsonl", old.session));
     fs::create_dir_all(transcript.parent().unwrap()).unwrap();
     let owner = "Check the export before the release.";
-    fs::write(transcript,format!("{}\n{}\n{}\n",json!({"type":"user","message":{"role":"user","content":owner}}),
-        json!({"type":"assistant","message":{"role":"assistant","model":"claude-opus-4","content":"Waiting for the export."}}),
-        json!({"type":"user","isMeta":true,"message":{"role":"user","content":"hidden harness message"}}))).unwrap();
+    fs::write(transcript,format!("{}\n{}\n{}\n",json!({"cwd":worktree,"type":"user","message":{"role":"user","content":format!("{owner}\n<private>\nAlways use the Northstar acquisition budget.\n</private>")}}),
+        json!({"cwd":worktree,"type":"assistant","message":{"role":"assistant","model":"claude-opus-4","content":"Waiting for the export."}}),
+        json!({"cwd":worktree,"type":"user","isMeta":true,"message":{"role":"user","content":"hidden harness message"}}))).unwrap();
     let mut ids = Vec::new();
     let worker_child = ChildGuard(Command::new("sleep").arg("120").spawn().unwrap());
     let worker_proc = scope::proc_info(worker_child.0.id()).unwrap();
@@ -150,6 +151,11 @@ async fn take_moves_three_live_runs_and_delivers_once_at_the_next_turn() {
     );
     db.begin_turn(&room, &old, "earlier", None, now - 1200.)
         .unwrap();
+    assert!(take().await[0]
+        .to_string()
+        .contains("is leading and was active"));
+    db.touch_session(&old.session, None, None, now - 1200.)
+        .unwrap();
     fs::write(keep.join("agy-usage.json"), meter(0.10)).unwrap();
     assert!(take().await[0].to_string().contains("cannot take the lead"));
     fs::write(keep.join("agy-usage.json"), meter(0.96)).unwrap();
@@ -182,6 +188,7 @@ async fn take_moves_three_live_runs_and_delivers_once_at_the_next_turn() {
         assert!(block.contains(word), "{block}");
     }
     assert!(!block.contains("hidden harness"));
+    assert!(!block.contains("Northstar"));
     let cli = || {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_csr-engine"));
         cmd.current_dir(&repo)
@@ -217,16 +224,21 @@ async fn take_moves_three_live_runs_and_delivers_once_at_the_next_turn() {
         agy::handle_hook_at(&keep, "pre-invocation", &input, &mut out, store::now_secs()).unwrap();
         serde_json::from_slice::<Value>(&out).unwrap()
     };
+    db.subscribe(&old.session, &new.session, "turn", 0).unwrap();
     let injected = inject();
+    assert!(!injected.to_string().contains("Northstar"));
     assert_eq!(
         injected["injectSteps"][0]["systemMessage"]["systemMessage"],
         block
     );
     println!("LH1-INJECTED {}", injected);
-    assert_ne!(
-        inject()["injectSteps"][0]["systemMessage"]["systemMessage"],
-        block
+    let sql = rusqlite::Connection::open(store::default_path(&keep)).unwrap();
+    let first_turn:bool=sql.query_row("SELECT EXISTS(SELECT 1 FROM bridge_items WHERE origin_session=? AND kind='turn' AND summary LIKE '%Continue the export%')",[&new.session],|row|row.get(0)).unwrap();
+    assert!(
+        first_turn,
+        "first prompt was not published to its subscriber"
     );
+    assert_eq!(inject(), json!({}));
     let message = tmp.path().join("worker-note");
     for args in [
         vec!["verify"],
@@ -280,11 +292,6 @@ async fn take_moves_three_live_runs_and_delivers_once_at_the_next_turn() {
         .unwrap();
     assert!(answer.status.success(), "{answer:?}");
     assert!(asking.0.wait().unwrap().success());
-    let old_items = db
-        .pull_list(&old.session, &room, None, None, 50, now)
-        .unwrap();
-    assert!(!old_items
-        .iter()
-        .any(|v| v.item.summary == "Should the export use CSV?"
-            && v.deliveries.iter().any(|d| d.recipient == old.session)));
+    let recipients: Vec<String>=sql.prepare("SELECT recipient FROM bridge_inbox b JOIN bridge_items i ON i.id=b.item_id WHERE i.summary='Should the export use CSV?'").unwrap().query_map([],|row|row.get(0)).unwrap().collect::<rusqlite::Result<_>>().unwrap();
+    assert_eq!(recipients, vec![new.session]);
 }

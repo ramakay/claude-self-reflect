@@ -374,6 +374,15 @@ fn is_hook_receipt(value: &serde_json::Value) -> bool {
 fn stream_entries(
     reader: impl BufRead,
     opts: ParseOpts,
+    on_entry: impl FnMut(Entry),
+) -> StreamTally {
+    stream_entries_where(reader, opts, |_| true, on_entry)
+}
+
+fn stream_entries_where(
+    reader: impl BufRead,
+    opts: ParseOpts,
+    mut include: impl FnMut(&serde_json::Value) -> bool,
     mut on_entry: impl FnMut(Entry),
 ) -> StreamTally {
     let mut out = StreamTally::default();
@@ -408,6 +417,9 @@ fn stream_entries(
             }
         };
 
+        if !include(&value) {
+            continue;
+        }
         if is_hook_receipt(&value) {
             out.hook_receipts.push(turn);
         }
@@ -437,10 +449,49 @@ fn drop_full_payloads(entry: &mut Entry) {
 }
 
 fn parse_transcript_reader(reader: impl BufRead, opts: ParseOpts) -> ParsedTranscript {
+    parse_reader_where(reader, opts, |_| true)
+}
+
+pub(crate) fn worktree_history(path: &Path, worktree: &Path) -> Result<ParsedTranscript> {
+    let input: Box<dyn BufRead> = if is_mirror_file(path) {
+        Box::new(crate::mirror::open_transcript(path)?)
+    } else {
+        Box::new(BufReader::new(File::open(path)?))
+    };
+    let root = worktree.canonicalize()?;
+    let mut seen = std::collections::HashMap::<String, bool>::new();
+    Ok(parse_reader_where(
+        input,
+        ParseOpts::for_view(ViewKind::YourAsks),
+        |line| {
+            let Some(cwd) = line["cwd"]
+                .as_str()
+                .filter(|cwd| Path::new(cwd).is_absolute())
+            else {
+                return false;
+            };
+            *seen.entry(cwd.to_owned()).or_insert_with(|| {
+                let cwd = Path::new(cwd);
+                cwd == root
+                    || crate::bridge::scope::resolve_room(
+                        cwd,
+                        std::time::Instant::now() + std::time::Duration::from_millis(150),
+                    )
+                    .is_some_and(|(_, top)| Path::new(&top) == root)
+            })
+        },
+    ))
+}
+
+fn parse_reader_where(
+    reader: impl BufRead,
+    opts: ParseOpts,
+    include: impl FnMut(&serde_json::Value) -> bool,
+) -> ParsedTranscript {
     let mut entries: Vec<Entry> = Vec::new();
     // Indices of the entries that still hold full payloads, for `FullScope::Last`.
     let mut window: std::collections::VecDeque<usize> = std::collections::VecDeque::new();
-    let tally = stream_entries(reader, opts, |mut entry| {
+    let tally = stream_entries_where(reader, opts, include, |mut entry| {
         if opts.full_results {
             match opts.scope {
                 FullScope::All => {}

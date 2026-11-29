@@ -138,15 +138,7 @@ fn history(keep: &Path, projects: &Path, old: &Origin) -> History {
     else {
         return History::default();
     };
-    let opts = transcript::ParseOpts::for_view(transcript::ViewKind::YourAsks);
-    let parsed = if path
-        .extension()
-        .is_some_and(|ext| ext == "gz" || ext == "zst")
-    {
-        transcript::parse_mirrored_transcript_with(&path, opts)
-    } else {
-        transcript::parse_transcript_with(&path, opts)
-    };
+    let parsed = transcript::worktree_history(&path, Path::new(&old.worktree));
     parsed
         .map(|p| {
             let (asks, rules) = transcript::query::handoff_owner_quotes(&p);
@@ -275,7 +267,7 @@ pub(crate) fn render(
             let prev = Origin {
                 provider: source.provider,
                 session: source.session,
-                worktree: source.worktree,
+                worktree: state.lead.worktree.clone(),
             };
             let older = history(keep, projects, &prev);
             for rule in older.rules {

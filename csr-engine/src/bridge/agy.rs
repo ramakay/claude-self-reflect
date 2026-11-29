@@ -77,6 +77,7 @@ pub struct AgyHookInput {
     pub fully_idle: Option<bool>,
     pub is_subagent: Option<bool>,
     pub parent_conversation_id: Option<String>,
+    pub last_user_input: Option<String>,
     pub prompt: Option<String>,
     pub user_message: Option<String>,
     pub response: Option<String>,
@@ -92,6 +93,18 @@ fn is_subagent(input: &AgyHookInput) -> bool {
 }
 
 impl AgyHookInput {
+    fn prompt_text(&self) -> Option<&str> {
+        [
+            self.last_user_input.as_deref(),
+            self.prompt.as_deref(),
+            self.user_message.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .find(|text| !text.is_empty())
+    }
+
     fn workspace(&self) -> Option<&str> {
         self.cwd
             .as_deref()
@@ -356,33 +369,22 @@ fn handle_pre_invocation(
             store::ensure_enrolled(&store, &room, &origin, agent, now),
             Ok(true)
         );
-        let prompt = input.prompt.as_deref().or(input.user_message.as_deref());
+        let prompt = input.prompt_text();
         if enrolled {
             let _ = super::lead::observe_model(&store, &origin, input.model_name.as_deref());
             let _ = store.begin_turn(&room, &origin, &turn_key, prompt, now);
-            if super::lead::inject(keep, &room, &origin, |block| {
-                write_inject_steps(writer, block)
-            })? {
-                return Ok(true);
-            }
         }
         if enrolled
             && store
                 .has_subscriber(sid, ItemKind::Turn, now)
                 .unwrap_or(false)
         {
-            if let Some(prompt_text) = input
-                .prompt
-                .as_deref()
-                .or(input.user_message.as_deref())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
+            if let Some(prompt_text) = prompt {
                 let summary = turn_summary_from_prompt(prompt_text, "agy turn");
                 let body = format_turn_body(Some(prompt_text), None, &[]);
                 let req = PublishRequest {
                     room: room.clone(),
-                    origin,
+                    origin: origin.clone(),
                     kind: ItemKind::Turn,
                     summary,
                     data: json!({
@@ -400,6 +402,13 @@ fn handle_pre_invocation(
                 };
                 let _ = store.publish(req, Some(keep));
             }
+        }
+        if enrolled
+            && super::lead::inject(keep, &room, &origin, |block| {
+                write_inject_steps(writer, block)
+            })
+        {
+            return Ok(true);
         }
     }
 
@@ -645,12 +654,7 @@ fn handle_stop(keep: &Path, sid: &str, input: &AgyHookInput, agent: Option<(u32,
         .has_subscriber(sid, ItemKind::Turn, now)
         .unwrap_or(false)
     {
-        let prompt = input
-            .prompt
-            .as_deref()
-            .or(input.user_message.as_deref())
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
+        let prompt = input.prompt_text();
         let summary_src = prompt.or(reply).unwrap_or("agy turn");
         let summary = turn_summary_from_prompt(summary_src, "agy turn");
         let body = format_turn_body(prompt, reply, &[]);

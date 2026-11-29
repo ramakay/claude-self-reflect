@@ -521,15 +521,17 @@ fn setup_agy_merges_idempotently_and_uninstall_restores_cleanly() {
 
     let hooks_val: Value = serde_json::from_str(&hooks_after_first).unwrap();
     assert!(hooks_val.get("my-foreign-hook").is_some());
-    assert!(
-        hooks_val["csr-bridge"]["PreInvocation"][0]["hooks"][0]["command"]
-            .as_str()
-            .unwrap()
-            .contains("companion bridge hook agy pre-invocation")
+    assert!(hooks_val["csr-bridge"]["PreInvocation"][0]["command"]
+        .as_str()
+        .unwrap()
+        .contains("companion bridge hook agy pre-invocation"));
+    assert_eq!(
+        hooks_val["csr-bridge"]["PostToolUse"][0]["hooks"][0]["timeout"],
+        json!(5)
     );
-    for ev in ["SessionStart", "PreInvocation", "PostToolUse", "Stop"] {
+    for ev in ["SessionStart", "PreInvocation", "Stop"] {
         assert_eq!(
-            hooks_val["csr-bridge"][ev][0]["hooks"][0]["timeout"],
+            hooks_val["csr-bridge"][ev][0]["timeout"],
             json!(5),
             "each agy hook entry must carry explicit timeout: 5 ({ev})"
         );

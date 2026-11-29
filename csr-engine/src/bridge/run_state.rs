@@ -77,8 +77,10 @@ pub fn read(keep: &Path, id: &str) -> Result<Run> {
     let mut run: Run = serde_json::from_slice(
         &fs::read(dir.join("state.json")).with_context(|| format!("read run {id}"))?,
     )?;
-    if let Some(lead) = super::lead::route(keep, &run)? {
-        run.lead = lead;
+    match super::lead::route(keep, &run) {
+        Ok(Some(lead)) => run.lead = lead,
+        Ok(None) => {}
+        Err(e) => eprintln!("bridge: using the stored run lead: {e}"),
     }
     Ok(run)
 }
@@ -92,6 +94,14 @@ pub fn save(keep: &Path, r: &Run) -> Result<()> {
 pub fn update<T>(keep: &Path, id: &str, f: impl FnOnce(&mut Run) -> Result<T>) -> Result<T> {
     let guard = lock(&control(keep, id)?.join("state.lock"))?;
     fs2::FileExt::lock_exclusive(&guard)?;
+    update_locked(keep, id, f)
+}
+
+pub(super) fn update_locked<T>(
+    keep: &Path,
+    id: &str,
+    f: impl FnOnce(&mut Run) -> Result<T>,
+) -> Result<T> {
     let mut r = read(keep, id)?;
     let ret = f(&mut r)?;
     save(keep, &r)?;
@@ -199,6 +209,18 @@ pub fn emit_numbered(
 ) -> Result<String> {
     ensure!(scope::is_enabled(keep), "bridge disabled");
     let _guard = super::lead::room_lock(keep, &r.room, false)?;
+    emit_locked(keep, r, kind, text, agent, question)
+}
+
+pub(super) fn emit_locked(
+    keep: &Path,
+    r: &Run,
+    kind: ItemKind,
+    text: &str,
+    agent: bool,
+    question: Option<usize>,
+) -> Result<String> {
+    ensure!(scope::is_enabled(keep), "bridge disabled");
     let room = super::lead::record(keep, &r.room)?;
     let assignment = room
         .as_ref()

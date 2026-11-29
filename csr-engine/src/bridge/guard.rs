@@ -179,7 +179,18 @@ pub(super) fn observe_agy(keep: &Path, id: &str, line: &str) -> Result<()> {
     }
     let config = config::load(keep, &config::repo_root(&run.worktree)?)?.config;
     if let Some(reason) = reason(&config.safety, line) {
-        state::update(keep, id, |run| {
+        let control = state::control(keep, id)?;
+        let writer = state::lock(&control.join("state.lock"))?;
+        if fs2::FileExt::try_lock_exclusive(&writer).is_err() {
+            // One append per dropped hook observation. Never wait for a supervisor.
+            crate::companion::private::append(
+                &control.join("dropped-guard-observations"),
+                "1\n",
+                &control,
+            )?;
+            return Ok(());
+        }
+        state::update_locked(keep, id, |run| {
             run.unguarded = true;
             let reason = format!("unguarded: {reason}");
             if run
@@ -206,12 +217,16 @@ pub(super) fn publish_incident(keep: &Path, run: &mut state::Run) {
     if incident.published || run.conversation.is_none() {
         return;
     }
-    match state::emit(
+    let Ok(_guard) = super::lead::room_lock(keep, &run.room, true) else {
+        return;
+    };
+    match state::emit_locked(
         keep,
         run,
         super::item::ItemKind::Blocker,
         &incident.reason,
         true,
+        None,
     ) {
         Ok(id) => {
             run.last_item = id;

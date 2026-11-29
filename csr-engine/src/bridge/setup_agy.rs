@@ -84,9 +84,11 @@ fn agy_hook_entry_is_ours(entry: &Value) -> bool {
             continue;
         };
         for group in groups {
-            let Some(hooks) = group.get("hooks").and_then(Value::as_array) else {
-                continue;
-            };
+            let hooks = group
+                .get("hooks")
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or_else(|| std::slice::from_ref(group));
             for h in hooks {
                 let Some(cmd) = h.get("command").and_then(Value::as_str) else {
                     return false;
@@ -118,26 +120,20 @@ fn desired_agy_hook_block(binary: &Path) -> Value {
     let bin = quoted_binary(binary);
     json!({
         "SessionStart": [{
-            "hooks": [{
                 "type": "command",
                 "command": format!("{bin} companion bridge hook agy session-start"),
                 "timeout": 5
-            }]
         }],
         "PreInvocation": [{
-            "hooks": [{
                 "type": "command",
                 "command": format!("{bin} companion bridge hook agy pre-invocation"),
                 "timeout": 5
-            }]
         }],
         "PostToolUse": post_tool_use(binary),
         "Stop": [{
-            "hooks": [{
                 "type": "command",
                 "command": format!("{bin} companion bridge hook agy stop"),
                 "timeout": 5
-            }]
         }]
     })
 }

@@ -20,6 +20,8 @@ use std::{
 
 mod identity;
 pub(crate) mod report;
+#[cfg(test)]
+mod review_tests;
 pub(super) use identity::observe as observe_model;
 pub(crate) use identity::{label, LeadInfo};
 mod monitor;
@@ -196,6 +198,29 @@ fn in_progress(run: &Run) -> bool {
     }
 }
 
+pub(super) fn adopt_resume(keep: &Path, run: &mut Run) -> Result<()> {
+    let _guard = room_lock(keep, &run.room, false)?;
+    require_current(keep, &run.room)?;
+    adopt_resumed_run_locked(keep, run)
+}
+
+fn adopt_resumed_run_locked(keep: &Path, run: &mut Run) -> Result<()> {
+    let Some(mut state) = record(keep, &run.room)? else {
+        return Ok(());
+    };
+    ensure!(!state.ended, "The room lead ended. Take the lead first.");
+    state
+        .launchers
+        .entry(run.id.clone())
+        .or_insert_with(|| run.lead.clone());
+    run.lead = state.lead.clone();
+    if let Some(worker) = &run.conversation {
+        let db = BridgeStore::open(&store::default_path(keep))?;
+        super::runs::set_roles(&db, &run.id, &state.lead, run.provider, worker)?;
+    }
+    save(keep, &run.room, &state)
+}
+
 fn legacy(runs: &[Run], room: &str) -> Result<Option<RoomLead>> {
     let live: Vec<_> = runs
         .iter()
@@ -235,8 +260,8 @@ fn check_idle(db: &BridgeStore, room: &str, previous: &RoomLead, now: f64) -> Re
         )?)
     })?;
     let at = turn
-        .or_else(|| rec.map(|s| s.last_seen))
         .unwrap_or(previous.since)
+        .max(rec.map_or(previous.since, |s| s.last_seen))
         .max(previous.since);
     let age = (now - at).max(0.);
     ensure!(
@@ -277,6 +302,9 @@ pub(crate) fn take(
         "The bridge could not verify this session's process."
     );
     let guard = room_lock(keep, &caller.room, true)?;
+    let take_lock = run_state::lock(&path(keep, &caller.room).with_extension("take-lock"))?;
+    fs2::FileExt::try_lock_exclusive(&take_lock)
+        .context("Another take is in progress. Try again.")?;
     let runs = run_state::list(keep)?;
     ensure!(
         !runs.iter().any(
@@ -305,6 +333,7 @@ pub(crate) fn take(
             check_idle(db, &caller.room, old, now)?;
         }
     }
+    drop(guard);
     let root = config::repo_root(Path::new(&caller.origin.worktree))?;
     identity::recover_claude(db, projects, &caller.origin)?;
     let cfg = config::load(keep, &root)?.config;
@@ -327,6 +356,23 @@ pub(crate) fn take(
         );
     }
     let quotas = report::quotas(&cfg, keep, Some(caller.origin.provider), &labels)?;
+    let guard = room_lock(keep, &caller.room, true)?;
+    let runs = run_state::list(keep)?;
+    let latest = match record(keep, &caller.room)? {
+        Some(s) => Some(s),
+        None => legacy(&runs, &caller.room)?,
+    };
+    let version = |s: &RoomLead| (s.lead.session.clone(), s.since.to_bits());
+    ensure!(
+        prior.as_ref().map(version) == latest.as_ref().map(version),
+        "Room leadership changed. Try again."
+    );
+    let prior = latest;
+    let live: Vec<_> = runs
+        .iter()
+        .filter(|r| r.room == caller.room && in_progress(r))
+        .collect();
+    let old = prior.as_ref().map(|r| &r.lead);
     let old_name = old
         .map(|o| identity::load(db, o))
         .transpose()?
@@ -353,11 +399,11 @@ pub(crate) fn take(
     state.labels = labels;
     state.available = quotas.available;
     state.checked_at = now;
-    if let Some(previous) = prior {
-        state.launchers = previous.launchers;
-        state.previous = previous.previous;
+    if let Some(previous) = &prior {
+        state.launchers.clone_from(&previous.launchers);
+        state.previous.clone_from(&previous.previous);
         if !state.previous.contains(&previous.lead.session) {
-            state.previous.push(previous.lead.session);
+            state.previous.push(previous.lead.session.clone());
         }
     }
     for r in &live {
@@ -368,6 +414,12 @@ pub(crate) fn take(
     }
     state.pending = true;
     state.handoff = report;
+    if let Some(old) = prior
+        .as_ref()
+        .filter(|s| !force && s.lead.session != caller.origin.session)
+    {
+        check_idle(db, &caller.room, old, store::now_secs())?;
+    }
     save(keep, &caller.room, &state)?;
     announce(keep, db, caller, &mut state, &runs)?;
     drop(guard);
@@ -497,7 +549,23 @@ pub(crate) fn inject(
     room: &str,
     origin: &Origin,
     write: impl FnOnce(&str) -> bool,
-) -> Result<bool> {
+) -> bool {
+    match take_pending(keep, room, origin) {
+        Ok(Some(block)) => {
+            if !write(&block) {
+                eprintln!("bridge: handoff delivery did not flush");
+            }
+            true // The hook has attempted its one response.
+        }
+        Ok(None) => false,
+        Err(e) => {
+            eprintln!("bridge: skipping handoff injection: {e}");
+            false
+        }
+    }
+}
+
+fn take_pending(keep: &Path, room: &str, origin: &Origin) -> Result<Option<String>> {
     let pending = |s: &RoomLead| {
         s.pending
             && !s.ended
@@ -505,18 +573,15 @@ pub(crate) fn inject(
             && s.lead.provider == origin.provider
     };
     if !record(keep, room)?.as_ref().is_some_and(pending) {
-        return Ok(false);
+        return Ok(None);
     }
     let _guard = room_lock(keep, room, true)?;
     let Some(mut state) = record(keep, room)?.filter(pending) else {
-        return Ok(false);
+        return Ok(None);
     };
-    if !write(&state.handoff) {
-        bail!("handoff delivery did not flush");
-    }
     state.pending = false;
     save(keep, room, &state)?;
-    Ok(true)
+    Ok(Some(state.handoff))
 }
 
 pub(crate) fn ended(keep: &Path, room: &str, sid: &str) -> Result<()> {

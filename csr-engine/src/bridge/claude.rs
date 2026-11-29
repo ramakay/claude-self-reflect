@@ -540,13 +540,6 @@ pub fn deliver_on_prompt_at(
         if enrolled {
             let _ = super::lead::observe_model(&store, &origin, input.model.as_deref());
             let _ = store.begin_turn(&room, &origin, &turn_key, input.prompt.as_deref(), now);
-            if super::lead::inject(keep, &room, &origin, |block| {
-                writeln!(writer, "{block}").is_ok() && writer.flush().is_ok()
-            })
-            .unwrap_or(false)
-            {
-                return true;
-            }
         }
 
         // L005: capture `turn` prompt ONLY when an active subscriber exists.
@@ -564,8 +557,8 @@ pub fn deliver_on_prompt_at(
                 let summary = turn_summary_from_prompt(prompt, "User prompt");
                 let body = format_turn_body(Some(prompt), None, &[]);
                 let req = PublishRequest {
-                    room,
-                    origin,
+                    room: room.clone(),
+                    origin: origin.clone(),
                     kind: ItemKind::Turn,
                     summary,
                     data: json!({
@@ -583,6 +576,13 @@ pub fn deliver_on_prompt_at(
                 };
                 let _ = store.publish(req, Some(keep));
             }
+        }
+        if enrolled
+            && super::lead::inject(keep, &room, &origin, |block| {
+                writeln!(writer, "{block}").is_ok() && writer.flush().is_ok()
+            })
+        {
+            return true;
         }
     }
 

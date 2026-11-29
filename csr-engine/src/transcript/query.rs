@@ -1291,6 +1291,9 @@ pub(crate) fn handoff_owner_quotes(parsed: &ParsedTranscript) -> (Vec<String>, V
     let mut newest = Vec::new();
     let mut standing = Vec::new();
     for ask in asks {
+        let Ok((ask, _)) = crate::bridge::sanitize::sanitize_body(&ask, false) else {
+            continue;
+        };
         if newest.len() < 3 {
             newest.push(ask.clone());
         }

@@ -36,7 +36,6 @@ pub(in crate::bridge) fn poll(keep: &Path, now: f64) {
 }
 
 fn refresh(keep: &Path, room: &str, now: f64) -> Result<()> {
-    let guard = room_lock(keep, room, true)?;
     let Some(mut state) = record(keep, room)?.filter(|s| !s.ended && now - s.checked_at >= 60.)
     else {
         return Ok(());
@@ -48,7 +47,6 @@ fn refresh(keep: &Path, room: &str, now: f64) -> Result<()> {
                 .zip(s.agent_started_at)
                 .is_some_and(|(pid, start)| !scope::is_agent_process_alive(pid, Some(start)))
     }) {
-        drop(guard);
         return ended(keep, room, &state.lead.session);
     }
     let root = config::repo_root(Path::new(&state.lead.worktree))?;
@@ -59,6 +57,15 @@ fn refresh(keep: &Path, room: &str, now: f64) -> Result<()> {
     state.info = Some(info);
     let cfg = config::load(keep, &root)?.config;
     let quota = report::quotas(&cfg, keep, None, &state.labels)?;
+    let _guard = room_lock(keep, room, true)?;
+    let Some(mut latest) = record(keep, room)?
+        .filter(|s| !s.ended && s.since == state.since && s.checked_at == state.checked_at)
+    else {
+        return Ok(());
+    };
+    latest.labels = state.labels;
+    latest.info = state.info;
+    let mut state = latest;
     for (lane, available) in quota.available {
         if available && state.available.get(&lane) == Some(&false) {
             let left = quota.left[&lane];
@@ -196,8 +203,10 @@ mod tests {
         let log = projects
             .join("fixture")
             .join(format!("{}.jsonl", owner.session));
-        let owner_turn =
-            |s: &str| json!({"type":"user","message":{"role":"user","content":s}}).to_string();
+        let owner_turn = |s: &str| {
+            json!({"cwd":owner.worktree,"type":"user","message":{"role":"user","content":s}})
+                .to_string()
+        };
         fs::write(&log, owner_turn("Always check the export.")).unwrap();
         let compact = || report::render(report::Trigger::Compact, &room, &keep, &projects).unwrap();
         assert!(compact()

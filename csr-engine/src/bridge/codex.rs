@@ -728,7 +728,7 @@ pub fn handle_hook_at(
                     && super::lead::inject(keep, &room, &origin, |block| {
                         let payload = json!({"hookSpecificOutput":{"hookEventName":"UserPromptSubmit","additionalContext":block}});
                         writeln!(writer, "{payload}").is_ok() && writer.flush().is_ok()
-                    })?
+                    })
                 {
                     return Ok(true);
                 }
