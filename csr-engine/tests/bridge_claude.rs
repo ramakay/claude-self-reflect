@@ -341,7 +341,7 @@ fn post_tool_use_capture_subagent_skip_and_subscriber_gated_turn_capture() {
         1
     );
 
-    // Subagent edits MUST be skipped (0 items).
+    // A subagent edit publishes under its enrolled parent, naming the child (SUBAGENTS1 T3).
     let mut sub_input = edit_input.clone();
     sub_input.agent_id = Some("sub-42".into());
     assert_eq!(
@@ -351,13 +351,15 @@ fn post_tool_use_capture_subagent_skip_and_subscriber_gated_turn_capture() {
             &[file.to_string_lossy().into_owned()],
             103.0
         ),
-        0
+        1
     );
 
     let pulled = store
         .pull_list("peer-agy", &room, None, None, 20, 104.0)
         .unwrap();
-    assert_eq!(pulled.len(), 2);
+    assert_eq!(pulled.len(), 3);
+    assert_eq!(pulled[2].item.origin.session, "claude-main");
+    assert_eq!(pulled[2].item.data["agent"]["id"], "sub-42");
     assert!(pulled[0].item.body.is_some(), "Edit carries diff body");
     let body = store
         .pull_body("peer-agy", &room, &pulled[0].item.id, 0, 104.0)
