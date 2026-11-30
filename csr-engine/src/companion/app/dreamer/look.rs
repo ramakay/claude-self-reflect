@@ -489,6 +489,10 @@ async fn look(
         extra.insert("reader".into(), json!(reader));
         return look_came_to(cx, tenure, "quiet", &chapter, base, 0., None, extra).await;
     }
+    // With `ysk_watch` on: YSK's notes for this session, or CSR's heads up lens. Added to what the
+    // prompt reads, not to the brief the receipts are checked against.
+    let ysk = super::ysk_part::for_look(cx).await;
+    let prompt_brief = ysk.apply(&brief);
     let seen = strings(cx, MACHINE, "seenDreams");
     let known = strings(cx, MACHINE, "knownDreams");
     let threads = outside.quiet_threads(&session).await;
@@ -527,7 +531,7 @@ async fn look(
             let list = |xs: &[String]| xs.iter().map(|s| clean(s)).collect::<Vec<_>>();
             let fleet_clean = fleet.as_deref().map(clean);
             neon_dream_prompt_with_fleet(
-                &clean(&brief),
+                &clean(&prompt_brief),
                 &list(&seen),
                 &list(&known),
                 &list(&asked),
@@ -582,10 +586,17 @@ async fn look(
         && (reading.is_none() || (same(&chapter_of(cx).await?, &opening) && !is_busy(cx)))
     {
         let prompt = if reading.is_some() {
-            what_if_prompt_with_fleet(&brief, &seen, &known, &asked, &agents, fleet.as_deref())
+            what_if_prompt_with_fleet(
+                &prompt_brief,
+                &seen,
+                &known,
+                &asked,
+                &agents,
+                fleet.as_deref(),
+            )
         } else {
             dream_prompt_with_fleet(
-                &brief,
+                &prompt_brief,
                 &seen,
                 &known,
                 &asked,
@@ -721,7 +732,10 @@ async fn look(
             .retire_threads(&session, &sections["threads_done"], cx.clock.now() / 1000.)
             .await;
     }
-    let thread_record = thread_fields(asked_threads, named, &came_to);
+    let mut thread_record = thread_fields(asked_threads, named, &came_to);
+    if let Some(block) = ysk.block {
+        thread_record.insert("ysk_block".into(), json!(block));
+    }
     let dream_reply = if neon_writes { reply } else { &dream_reply };
     let found = (dream_reply["isAnswered"] == true)
         .then(|| dream_reply["text"].as_str())

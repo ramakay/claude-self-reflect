@@ -824,3 +824,35 @@ fn milestone_t2_3_next_prompt_carries_verdict_words_and_refuted_premises() {
         );
     }
 }
+
+#[tokio::test]
+async fn ysk_block_reaches_neons_prompt_when_opted_in() {
+    use crate::companion::ysk;
+    let t = Trial::new(true);
+    let paths = t.seat.paths.clone();
+    {
+        let mut world = t.r.fx.host.world.lock().unwrap();
+        let rows = json!([{ "key": "csr-companion.dreams", "value": true },
+            { "key": "csr-companion.ysk_watch", "value": true }]);
+        let list = world.script.entry("config.list".into()).or_default();
+        list.clear();
+        for _ in 0..3000 {
+            list.push_back(Ok(rows.clone()));
+        }
+    }
+    *t.r.out.folders.lock().unwrap() = Some(paths.clone());
+    let store = paths.home.join(".claude/plugins/store");
+    fs::create_dir_all(&store).unwrap();
+    fs::write(
+        store.join("cc-plugin-you-should-know_builtin-abc.json"),
+        json!({ "sessions": [{ "id": SID }] }).to_string(),
+    )
+    .unwrap();
+    let now = t.r.cx().clock.now() / 1000.;
+    let note = "Here is a note offered by a side agent:\n\n> Heads up · NEON-BLOCK-NOTE\n";
+    assert!(ysk::capture(&paths.keep, SID, note, now - 50.).unwrap());
+    t.look().await;
+    let input = t.output("stdin");
+    assert!(input.contains(ysk::BLOCK_LABEL), "{input}");
+    assert!(input.contains("NEON-BLOCK-NOTE"));
+}

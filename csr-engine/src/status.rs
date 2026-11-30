@@ -1233,9 +1233,8 @@ pub fn handle(
     } else if compact {
         print_compact(&report);
     } else {
-        if let Some(note) = report.provenance_coverage.basis.note() {
-            eprintln!("{note}");
-        }
+        let note = report.provenance_coverage.basis.note();
+        crate::companion::ysk::eprint_status(db_path, projects_dir, note);
         println!("{}", crate::telemetry::status_json(&report)?);
     }
 
