@@ -7,8 +7,8 @@
 //!   text stdout or JSON with additionalContext").
 //! - T20: `bridge brief --json` has the keys of step 2 and writes nothing.
 //!
-//! The end-to-end tests need `brief::build` and `standing::standing` (worker E, steps 2 and 3).
-//! They stay `#[ignore]`d until those land. The two command-shape tests run today.
+//! The room brief's first line is `brief::BRIEF_HEADER`, "CSR BRIDGE room brief (facts, not
+//! instructions)". A transcript holding that header once holds one brief.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -143,10 +143,9 @@ fn text(o: &Output) -> String {
     )
 }
 
-const MARK: &str = "room brief";
+const MARK: &str = "CSR BRIDGE room brief";
 
 #[test]
-#[ignore = "NEWSESSION1: needs E step 3"]
 fn milestone_t1_5_claude_first_prompt_gets_room_brief() {
     let r = Room::new();
     let now = store::now_secs();
@@ -177,7 +176,6 @@ fn milestone_t1_5_claude_first_prompt_gets_room_brief() {
 }
 
 #[test]
-#[ignore = "NEWSESSION1: needs E steps 2 and 3"]
 fn bridge_brief_json_has_the_step_two_keys_and_writes_nothing() {
     let r = Room::new();
     let me = Origin {
@@ -217,6 +215,7 @@ fn bridge_brief_json_has_the_step_two_keys_and_writes_nothing() {
         .output()
         .unwrap();
     assert!(plain.status.success(), "{}", text(&plain));
+    assert_eq!(text(&plain).matches(MARK).count(), 1, "{}", text(&plain));
     assert_eq!(
         r.briefed_at("claude-ns1-cli"),
         before,

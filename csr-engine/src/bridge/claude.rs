@@ -480,6 +480,31 @@ pub fn deliver_stop_urgent_at(
     matches!(result, Ok(Some(_)))
 }
 
+/// Whether a person or a script drives this Claude session (NEWSESSION1).
+///
+/// The hook input carries no such field (Claude Code 2.1.332 common input fields: session id,
+/// transcript path, cwd, event name). So the answer comes from the process. A managed run
+/// (`CSR_BRIDGE_RUN`) is headless. Else an agent process whose argv holds `-p` or `--print`
+/// is headless: `claude -p` is the non-interactive mode (Claude Code CLI reference, `--print`,
+/// `-p`). Headless only on that positive evidence. No agent process, or a failed `ps`, reads as
+/// interactive: a session the owner types in is never marked headless by a failed lookup.
+/// An interactive answer is cached in `bridge_presence`, so later prompts spawn nothing.
+fn prompt_mode(keep: &Path, room: &str, sid: &str, agent: Option<(u32, i64)>) -> store::Mode {
+    if std::env::var_os("CSR_BRIDGE_RUN").is_some() {
+        return store::Mode::Headless;
+    }
+    let cached = store::read_presence(&store::default_path(keep), room)
+        .ok()
+        .and_then(|rows| rows.into_iter().find(|p| p.session == sid));
+    if cached.is_some_and(|p| p.mode == store::Mode::Interactive) {
+        return store::Mode::Interactive;
+    }
+    // `process_mode` reads the agent's argv for `-p` or `--print`; unknown reads as interactive.
+    agent.map_or(store::Mode::Interactive, |(pid, _)| {
+        super::standing::process_mode(Provider::Claude, pid)
+    })
+}
+
 /// Tier 3 (`UserPromptSubmit`): enroll session, rebind any duck subscription on
 /// `/clear`, write turn key, capture subscriber-gated `turn` prompt if subscribed,
 /// and emit ≤ 2 items / ≤ 512 B `[[CSR:BRIDGE]]` block (flush BEFORE `mark_pushed`).
@@ -585,12 +610,16 @@ pub fn deliver_on_prompt_at(
                 let _ = store.publish(req, Some(keep));
             }
         }
-        if enrolled
-            && super::lead::inject(keep, &room, &origin, |block| {
+        if enrolled {
+            // NEWSESSION1: `deliver_once` stamps presence (an interactive prompt is the owner's
+            // window), runs a pending lead handoff first, else sends the room brief once per
+            // session id. On either, the 512 B push below does not run.
+            let mode = prompt_mode(keep, &room, sid, agent);
+            if super::brief::deliver_once(keep, &store, &room, &origin, mode, now, |block| {
                 writeln!(writer, "{block}").is_ok() && writer.flush().is_ok()
-            })
-        {
-            return true;
+            }) {
+                return true;
+            }
         }
     }
 
