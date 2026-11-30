@@ -40,6 +40,15 @@ fn prompt_submit(dir: &std::path::Path, session: &str, prompt: &str, extra: &[(&
     assert!(output.status.success(), "{output:?}");
 }
 
+/// The `ysk_watch` option on, in the settings.json of the home `prompt_submit` runs under.
+fn watch_on(dir: &std::path::Path) {
+    let claude = dir.join("home/.claude");
+    std::fs::create_dir_all(&claude).unwrap();
+    let settings = serde_json::json!({"pluginConfigs":
+        {"csr-companion@here": {"options": {"ysk_watch": true}}}});
+    std::fs::write(claude.join("settings.json"), settings.to_string()).unwrap();
+}
+
 fn kept(dir: &std::path::Path) -> Vec<serde_json::Value> {
     std::fs::read_to_string(dir.join("csr-companion/side-notes.jsonl"))
         .unwrap_or_default()
@@ -51,6 +60,11 @@ fn kept(dir: &std::path::Path) -> Vec<serde_json::Value> {
 #[test]
 fn a_pure_forward_through_the_real_hook_is_kept_as_the_watchers_words() {
     let dir = tempfile::tempdir().unwrap();
+    // With the watch off (no `ysk_watch` option), a forward is kept nowhere.
+    let unwatched = tempfile::tempdir().unwrap();
+    prompt_submit(unwatched.path(), "ysk-cap-0", FORWARD, &[]);
+    assert!(kept(unwatched.path()).is_empty());
+    watch_on(dir.path());
     prompt_submit(dir.path(), "ysk-cap-1", FORWARD, &[]);
     let notes = kept(dir.path());
     assert_eq!(notes.len(), 1, "{notes:?}");
@@ -66,10 +80,12 @@ fn a_pure_forward_through_the_real_hook_is_kept_as_the_watchers_words() {
     assert_eq!(kept(dir.path()).len(), 1);
     // An ordinary prompt keeps nothing.
     let other = tempfile::tempdir().unwrap();
+    watch_on(other.path());
     prompt_submit(other.path(), "ysk-cap-2", "please run the tests again", &[]);
     assert!(kept(other.path()).is_empty());
-    // The kill switch keeps nothing.
+    // The kill switch keeps nothing, even with the watch on.
     let off = tempfile::tempdir().unwrap();
+    watch_on(off.path());
     prompt_submit(
         off.path(),
         "ysk-cap-3",

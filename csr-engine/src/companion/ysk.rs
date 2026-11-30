@@ -6,8 +6,8 @@
 //! * **Capture** (`capture_forward`, called by the prompt-submit hook): a prompt that opens with
 //!   "Here is a note offered by a side agent:" (YSK) or "...by CSR (claude-self-reflect):" is a
 //!   forwarded note. Its quoted words are kept in `<keep>/side-notes.jsonl` with their source,
-//!   tagged as a watcher's words, never as the owner's. No model is called and the YSK store is
-//!   not read.
+//!   tagged as a watcher's words, never as the owner's. Only with the `ysk_watch` option on:
+//!   with it off nothing is kept. No model is called and the YSK store is not read.
 //! * **Presence** (`presence`): per session, from the YSK private store's `sessions[]` (only that
 //!   field is read; `seen` and `known` are not session-keyed and never reach a session) or a
 //!   forwarded YSK note in that session. Only the dreamer loop and `csr-engine status` read the
@@ -186,7 +186,14 @@ pub fn capture(keep: &Path, session: &str, prompt: &str, now: f64) -> io::Result
 }
 
 /// The prompt-submit hook's capture. Never fails the hook: no model, no store, no output.
+/// Only with the `ysk_watch` option on in settings.json: kept notes are for the watch, so with it
+/// off nothing is kept. The kill switch wins.
 pub fn capture_forward(data_dir: &Path, input: &HookInput) {
+    capture_forward_at(data_dir, input, dirs::home_dir().as_deref());
+}
+
+/// [`capture_forward`] with the home whose `.claude/settings.json` carries the option.
+pub fn capture_forward_at(data_dir: &Path, input: &HookInput, home: Option<&Path>) {
     if killed() || input.subagent().is_some() {
         return;
     }
@@ -198,6 +205,15 @@ pub fn capture_forward(data_dir: &Path, input: &HookInput) {
         .trim_start()
         .starts_with(crate::extraction::provenance::SIDE_AGENT_NOTE_PREFIX)
     {
+        return;
+    }
+    // Read only now, for a forwarded note: an ordinary prompt never costs a settings read.
+    let Some(home) = home else {
+        return;
+    };
+    if !watch_option(&super::paths::read_json(
+        &home.join(".claude/settings.json"),
+    )) {
         return;
     }
     let keep = data_dir.join("csr-companion");
@@ -568,14 +584,27 @@ mod tests {
             prompt: Some(ysk.clone()),
             ..Default::default()
         };
-        capture_forward(data.path(), &input);
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        std::fs::create_dir_all(home.join(".claude")).unwrap();
+        // With the watch off (no settings, then the option false), nothing is kept.
+        capture_forward_at(data.path(), &input, Some(home));
+        let off = json!({"pluginConfigs":{"csr-companion@here":{"options":{"ysk_watch":false}}}});
+        std::fs::write(home.join(".claude/settings.json"), off.to_string()).unwrap();
+        capture_forward_at(data.path(), &input, Some(home));
+        capture_forward_at(data.path(), &input, None);
+        assert!(read_notes(&data.path().join("csr-companion")).is_empty());
+        // With it on, the note is kept.
+        let on = json!({"pluginConfigs":{"csr-companion@here":{"options":{"ysk_watch":true}}}});
+        std::fs::write(home.join(".claude/settings.json"), on.to_string()).unwrap();
+        capture_forward_at(data.path(), &input, Some(home));
         assert_eq!(read_notes(&data.path().join("csr-companion")).len(), 1);
         let sub = HookInput {
             agent_id: Some("agent-1".into()),
             ..input
         };
         let other = tempfile::tempdir().unwrap();
-        capture_forward(other.path(), &sub);
+        capture_forward_at(other.path(), &sub, Some(home));
         assert!(read_notes(&other.path().join("csr-companion")).is_empty());
         assert!(killed_by(Some("1")) && killed_by(Some("TRUE")) && !killed_by(Some("0")));
     }
