@@ -15,6 +15,7 @@ use super::store::{self, SessionRecord};
 
 #[path = "routing_tasks.rs"]
 mod tasks;
+pub(crate) use tasks::open_tasks;
 use tasks::Task;
 
 const MAX_STORED_GATE_AGE: f64 = 3600.;

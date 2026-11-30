@@ -164,6 +164,36 @@ pub(super) fn oldest(
     Ok(queue.next())
 }
 
+/// The room's open tasks for the room brief (NEWSESSION1): the newest status per task, newest
+/// task first, skipping every status `completed` matches. Label and status, as recorded.
+pub(crate) fn open_tasks(
+    conn: &Connection,
+    room: &str,
+    now: f64,
+) -> anyhow::Result<Vec<(String, String)>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, data FROM bridge_items
+         WHERE room = ?1 AND kind = 'task' AND expires_at > ?2
+         ORDER BY seq",
+    )?;
+    let mut rows = stmt.query(params![room, now])?;
+    let mut queue = Queue::default();
+    while let Some(row) = rows.next()? {
+        let id: String = row.get(0)?;
+        let raw: String = row.get(1)?;
+        if let Ok(data) = serde_json::from_str(&raw) {
+            queue.record(&id, None, None, data);
+        }
+    }
+    Ok(queue
+        .tasks
+        .into_iter()
+        .rev()
+        .filter(|t| !completed(&t.status))
+        .map(|t| (t.label, t.status))
+        .collect())
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;

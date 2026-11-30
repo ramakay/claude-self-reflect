@@ -6,20 +6,174 @@
 //! quoted, 160 B each); one "next" line; `[[CSR:BRIDGE]]`. Facts, not orders. When the block is
 //! over budget, tasks give way first, then asks, then runs; the lead, owner and next lines never.
 //!
-//! No brief (`build` answers `None`) in a solo room, for a subagent or a managed run
-//! (`CSR_BRIDGE_RUN`), with the bridge off, or for a vendor not consented.
-#![allow(dead_code)] // I1: callers land in step 3 (E) and in K, CX and AG.
-
+//! No brief (`build` answers `None`) in a solo room, for a managed run (`CSR_BRIDGE_RUN`, or a
+//! session that is a run's conversation), with the bridge off, or for a vendor not consented.
+//! A subagent is the vendor hook's to skip: it never calls `deliver_once`.
+//!
+//! Every vendor's prompt hook calls [`deliver_once`] where it called `lead::inject` before. It
+//! records the session's presence (an interactive prompt stamps the owner's window), delivers a
+//! pending handoff or the one room brief, and answers whether it wrote a block. When it
+//! answers true, the hook skips the 512 B push on that prompt; its items stay pending.
+#![allow(dead_code)] // The vendor hooks call in from K (claude.rs), CX (codex.rs), AG (agy.rs).
 use super::{
-    item::Origin,
-    store::{BridgeStore, Mode},
+    item::{short_sid, truncate_utf8, Origin, Provider},
+    lead::{self, report::clean},
+    routing, run_state, scope,
+    standing::{self, Standing, Verdict},
+    store::{self, BridgeStore, Mode},
 };
+use crate::extraction::provenance::BRIDGE_SENTINEL;
 use anyhow::Result;
 use std::path::Path;
 
 /// The brief's byte cap. Under Claude Code's 10,000 characters and Codex's default of about
-/// 2,500 tokens per hook message. agy's cap is unverified (design A2).
+/// 2,500 tokens per hook message (CODEX-FACTS C4: 2,048 B passes whole on 0.170.0 and
+/// 0.172.0). agy's cap is unverified (design A2).
 pub(crate) const BRIEF_MAX_BYTES: usize = 2048;
+/// The block's first line. A transcript that holds it holds one room brief.
+pub(crate) const BRIEF_HEADER: &str = "CSR BRIDGE room brief (facts, not instructions)";
+const MAX_RUNS: usize = 3;
+const MAX_TASKS: usize = 5;
+const MAX_ASKS: usize = 3;
+const ASK_BYTES: usize = 160;
+/// A prompt Codex stores in place of the typed one (design M7). Never an owner's ask.
+const AGENTS_WRAPPER: &str = "# AGENTS.md instructions";
+
+/// A local clock time, `HH:MM TZ` (the owner reads Pacific; the machine runs in it).
+fn clock(at: f64) -> String {
+    chrono::DateTime::from_timestamp(at as i64, 0)
+        .map(|t| {
+            t.with_timezone(&chrono::Local)
+                .format("%H:%M %Z")
+                .to_string()
+        })
+        .unwrap_or_else(|| "unknown time".into())
+}
+
+fn who(provider: Provider, session: &str) -> String {
+    format!("{} {}", lead::label(provider, None), short_sid(session))
+}
+
+/// The owner's newest asks: distinct prompts typed in this room's interactive sessions that are
+/// not run workers, newest first.
+fn owner_asks(
+    db: &BridgeStore,
+    room: &str,
+    workers: &[String],
+    limit: usize,
+) -> Result<Vec<String>> {
+    db.with_conn(|c| {
+        let mut stmt = c.prepare(
+            "SELECT t.session, t.prompt FROM bridge_turns t
+             JOIN bridge_presence p ON p.session = t.session
+             WHERE t.room = ?1 AND p.mode = 'interactive'
+               AND t.prompt IS NOT NULL AND t.prompt != ''
+             ORDER BY COALESCE(t.started_at, t.updated_at) DESC LIMIT 200",
+        )?;
+        let rows = stmt
+            .query_map([room], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut asks: Vec<String> = Vec::new();
+        for (session, prompt) in rows {
+            if workers.contains(&session) || prompt.trim_start().starts_with(AGENTS_WRAPPER) {
+                continue;
+            }
+            let ask = truncate_utf8(&clean(&prompt), ASK_BYTES).to_owned();
+            if !asks.contains(&ask) {
+                asks.push(ask);
+            }
+            if asks.len() == limit {
+                break;
+            }
+        }
+        Ok(asks)
+    })
+}
+
+/// The live peers in `room` other than `me`.
+fn live_peers(db: &BridgeStore, room: &str, me: &str, now: f64) -> Result<usize> {
+    db.with_conn(|c| {
+        Ok(store::room_peers(c, room, now)?
+            .into_iter()
+            .filter(|p| p.session != me)
+            .filter(|p| {
+                p.agent_pid
+                    .is_none_or(|pid| scope::is_agent_process_alive(pid, p.agent_started_at))
+            })
+            .count())
+    })
+}
+
+/// The parts of one brief, before the budget.
+struct Parts {
+    head: Vec<String>,
+    runs: Vec<String>,
+    runs_more: usize,
+    tasks: Vec<String>,
+    asks: Vec<String>,
+    next: String,
+}
+
+impl Parts {
+    fn render(&self) -> String {
+        let mut out = String::new();
+        for line in &self.head {
+            out.push_str(line);
+            out.push('\n');
+        }
+        if !self.runs.is_empty() || self.runs_more > 0 {
+            out.push_str("Live runs: ");
+            out.push_str(&self.runs.join("; "));
+            let hidden = self.runs_more;
+            if hidden > 0 {
+                if !self.runs.is_empty() {
+                    out.push_str("; ");
+                }
+                out.push_str(&format!("{hidden} more (csr-engine companion bridge ps)"));
+            }
+            out.push('\n');
+        }
+        if !self.tasks.is_empty() {
+            out.push_str("Open tasks: ");
+            out.push_str(&self.tasks.join("; "));
+            out.push('\n');
+        }
+        if !self.asks.is_empty() {
+            out.push_str("Owner's newest asks: ");
+            out.push_str(&self.asks.join(" | "));
+            out.push('\n');
+        }
+        out.push_str(&self.next);
+        out.push('\n');
+        out.push_str(BRIDGE_SENTINEL);
+        out
+    }
+
+    /// Fit `BRIEF_MAX_BYTES`: tasks give way first, then asks, then runs.
+    fn fit(mut self) -> String {
+        loop {
+            let out = self.render();
+            if out.len() <= BRIEF_MAX_BYTES {
+                return out;
+            }
+            if self.tasks.pop().is_some() {
+                continue;
+            }
+            if self.asks.pop().is_some() {
+                continue;
+            }
+            if self.runs.pop().is_some() {
+                self.runs_more += 1;
+                continue;
+            }
+            // Only the fixed lines are left; each is already capped, so this cut is a guard.
+            let keep = BRIEF_MAX_BYTES - BRIDGE_SENTINEL.len() - 1;
+            return format!("{}\n{BRIDGE_SENTINEL}", truncate_utf8(&out, keep));
+        }
+    }
+}
 
 /// The room brief for `me`, or `None` when no brief is due (see the module notes). Reads only.
 pub(crate) fn build(
@@ -30,8 +184,141 @@ pub(crate) fn build(
     mode: Mode,
     now: f64,
 ) -> Result<Option<String>> {
-    let _ = (keep, db, room, me, mode, now);
-    todo!("NEWSESSION1 step 3: brief::build")
+    if !scope::is_enabled(keep)
+        || !scope::is_provider_enabled(keep, me.provider)
+        || std::env::var_os("CSR_BRIDGE_RUN").is_some()
+    {
+        return Ok(None);
+    }
+    let view = standing::standing(keep, db, room, now)?;
+    let tasks = db.with_conn(|c| routing::open_tasks(c, room, now))?;
+    let peers = live_peers(db, room, &me.session, now)?;
+    let all_runs = run_state::list(keep).unwrap_or_default();
+    let workers: Vec<String> = all_runs
+        .iter()
+        .filter(|r| r.room == room)
+        .filter_map(|r| r.conversation.clone())
+        .collect();
+    if workers.contains(&me.session) {
+        return Ok(None);
+    }
+    let runs: Vec<_> = all_runs
+        .iter()
+        .filter(|r| r.room == room && lead::in_progress(r))
+        .collect();
+    if view.is_none() && runs.is_empty() && tasks.is_empty() && peers == 0 {
+        return Ok(None);
+    }
+
+    let mut head = vec![
+        format!("{BRIEF_HEADER}, read {}", clock(now)),
+        format!(
+            "Room: {}. You: {} ({}).",
+            clean(
+                Path::new(&me.worktree)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(&me.worktree)
+            ),
+            who(me.provider, &me.session),
+            mode.as_str()
+        ),
+    ];
+    head.push(match &view {
+        None => "Lead: none recorded.".into(),
+        Some(v) => {
+            let standing = match v.standing {
+                Standing::Live => "live",
+                Standing::BetweenTurns => "between turns",
+                Standing::Gone => "gone",
+            };
+            let driver = v
+                .driver
+                .as_ref()
+                .map(|d| format!(", driven by {}", who(d.provider, &d.session)))
+                .unwrap_or_default();
+            format!(
+                "Lead: {} {}, {} ({}{driver}), last active {}.",
+                clean(&v.label),
+                short_sid(&v.origin.session),
+                standing,
+                v.mode.as_str(),
+                clock(v.last_active)
+            )
+        }
+    });
+    head.push(match db.human_window(room)? {
+        Some((session, at)) if session == me.session => {
+            format!("Owner's window: this session, last prompt {}.", clock(at))
+        }
+        Some((session, at)) => {
+            let provider = db
+                .session_by_id(&session)?
+                .map_or(Provider::Claude, |r| r.provider);
+            format!(
+                "Owner's window: {}, last prompt {}.",
+                who(provider, &session),
+                clock(at)
+            )
+        }
+        None => "Owner's window: not seen yet.".into(),
+    });
+    let shown: Vec<String> = runs
+        .iter()
+        .take(MAX_RUNS)
+        .map(|r| {
+            format!(
+                "{} ({}, {})",
+                clean(&r.label),
+                r.provider.as_str(),
+                clean(&r.state)
+            )
+        })
+        .collect();
+    let parts = Parts {
+        head,
+        runs_more: runs.len() - shown.len(),
+        runs: shown,
+        tasks: tasks
+            .iter()
+            .take(MAX_TASKS)
+            .map(|(label, status)| format!("{} ({})", clean(label), clean(status)))
+            .collect(),
+        asks: owner_asks(db, room, &workers, MAX_ASKS)?
+            .into_iter()
+            .map(|a| format!("\"{a}\""))
+            .collect(),
+        next: next_line(view.as_ref(), me, mode),
+    };
+    Ok(Some(parts.fit()))
+}
+
+fn next_line(view: Option<&standing::LeadView>, me: &Origin, mode: Mode) -> String {
+    let exe = std::env::current_exe()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| "csr-engine".into());
+    match standing::verdict(view, me, mode) {
+        Verdict::Follow => {
+            let lead = view.map(|v| clean(&v.label)).unwrap_or_default();
+            format!(
+                "Next: follow. {lead} keeps the lead; work on the open task or run above, \
+                 report to the room, and leave the lead alone (a take without --force is refused)."
+            )
+        }
+        Verdict::Take => format!(
+            "Next: take. The lead is {}. Take it with the MCP tool csr_bridge_take_lead, or run \
+             {exe} companion bridge lead take, then read the handoff and continue the open work. \
+             A refusal means another session took the lead first or the weekly gate is under its \
+             floor: then follow, and tell the owner the refusal line.",
+            if view.is_some() { "gone" } else { "unassigned" }
+        ),
+        Verdict::Resume => "Next: resume. This session is the recorded lead; continue the open \
+             work above."
+            .into(),
+        Verdict::HeadlessNoTake => {
+            "Next: headless: does not take. Report to the lead and finish this run's task.".into()
+        }
+    }
 }
 
 /// Deliver at most one block to `me` on this prompt, through `write` (the hook's own output;
@@ -49,10 +336,99 @@ pub(crate) fn deliver_once(
     now: f64,
     write: impl FnOnce(&str) -> bool,
 ) -> bool {
-    let _ = (keep, db, room, me, mode, now, write);
-    todo!("NEWSESSION1 step 3: brief::deliver_once")
+    if !scope::is_enabled(keep) {
+        return false;
+    }
+    // An interactive prompt is the person's: it stamps the owner's window.
+    if let Err(e) = db.note_presence(&me.session, mode, mode == Mode::Interactive, now) {
+        tracing::debug!(error = %store::safe_err(&e), "bridge presence skipped");
+    }
+    let mut write = Some(write);
+    if lead::inject(keep, room, me, |block| {
+        write.take().is_some_and(|w| w(block))
+    }) {
+        let _ = db.mark_briefed(&me.session, now);
+        return true;
+    }
+    if !matches!(db.briefed(&me.session), Ok(false)) {
+        return false;
+    }
+    let block = match build(keep, db, room, me, mode, now) {
+        Ok(Some(block)) => block,
+        Ok(None) => return false,
+        Err(e) => {
+            tracing::debug!(error = %store::safe_err(&e), "room brief skipped");
+            return false;
+        }
+    };
+    let Some(write) = write.take() else {
+        return false;
+    };
+    if write(&block) {
+        let _ = db.mark_briefed(&me.session, now);
+        return true;
+    }
+    false
 }
 
 #[cfg(test)]
 #[path = "brief_tests.rs"]
 mod tests;
+
+/// E's own check that the block builds and lands once; worker T owns the full table.
+#[cfg(test)]
+mod smoke {
+    use super::*;
+
+    fn origin(session: &str) -> Origin {
+        Origin {
+            provider: Provider::Claude,
+            session: session.into(),
+            worktree: "/repo/claude-self-reflect".into(),
+        }
+    }
+
+    #[test]
+    fn e_brief_lands_once_and_a_solo_room_gets_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let keep = dir.path().join("keep");
+        std::fs::create_dir_all(&keep).unwrap();
+        std::fs::write(
+            keep.join("bridge.json"),
+            r#"{"on":true,"vendors":["claude","codex","agy"]}"#,
+        )
+        .unwrap();
+        let db = BridgeStore::open(&store::default_path(&keep)).unwrap();
+        let now = store::now_secs();
+        store::explicit_join(&db, "room", &origin("me"), None, now).unwrap();
+        assert_eq!(
+            build(&keep, &db, "room", &origin("me"), Mode::Interactive, now).unwrap(),
+            None,
+            "a solo room gets no brief"
+        );
+        store::explicit_join(&db, "room", &origin("peer"), None, now).unwrap();
+        let block = build(&keep, &db, "room", &origin("me"), Mode::Interactive, now)
+            .unwrap()
+            .expect("a room with a peer gets a brief");
+        assert!(block.starts_with(BRIEF_HEADER), "{block}");
+        assert!(block.contains("Lead: none recorded."), "{block}");
+        assert!(block.contains("Next: take."), "{block}");
+        assert!(block.ends_with(BRIDGE_SENTINEL), "{block}");
+        assert!(block.len() <= BRIEF_MAX_BYTES);
+
+        let mut written = Vec::new();
+        let me = origin("me");
+        for _ in 0..3 {
+            let write = |b: &str| {
+                written.push(b.to_owned());
+                true
+            };
+            deliver_once(&keep, &db, "room", &me, Mode::Interactive, now, write);
+        }
+        assert_eq!(written.len(), 1, "one brief per session id");
+        assert_eq!(
+            db.human_window("room").unwrap().map(|(s, _)| s),
+            Some("me".into())
+        );
+    }
+}

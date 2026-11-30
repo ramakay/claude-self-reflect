@@ -298,7 +298,7 @@ pub(super) fn register_run(keep: &Path, run: &Run) -> Result<()> {
     run_state::save(keep, run)
 }
 
-fn in_progress(run: &Run) -> bool {
+pub(super) fn in_progress(run: &Run) -> bool {
     match run.state.as_str() {
         "starting" | "waiting on lead" => true,
         "done" | "error" => false,
