@@ -81,6 +81,30 @@ fn a_log_with_no_answers_draws_one_line_not_a_rate() {
 }
 
 #[test]
+fn a_many_line_reason_and_a_dream_title_stay_out_of_the_card_rows() {
+    let mut titled = dream("n1", 1.);
+    titled["title"] = json!("Secret title of the dream");
+    titled["text"] = json!("- Secret list item\n- another");
+    let reason = "- already\n  finished\n\n* twice\r\n";
+    let score = score_of(&[
+        titled,
+        json!({"kind":"answer","id":"n1","answer":"sent","at":NOW - DAY}),
+        json!({"kind":"answer","id":"n1","answer":"claude_rejected","label":"rejected",
+            "premise_wrong":false,"words":reason,"at":NOW - DAY}),
+    ]);
+    let rows = super::score_rows(&score);
+    // A heading, then one row per reader and window, and the one reasons row.
+    assert_eq!(rows.len(), 6, "{rows:?}");
+    assert!(rows.iter().all(|r| !r.contains(['\n', '\r'])), "{rows:?}");
+    assert!(rows.iter().all(|r| !r.contains("Secret")), "{rows:?}");
+    assert_eq!(rows[3], "Neon 30d said no: “already finished * twice” ×1");
+    let data = json!({"repo":"/fixture","dreams":[],"dream_score":score});
+    let words = page_words(&data, dreams_open());
+    assert!(words.contains(&rows[3]), "{words}");
+    assert!(!words.contains("Secret"), "{words}");
+}
+
+#[test]
 fn milestone_t2_4_dreams_page_draws_learn_score() {
     let score = seeded_log();
     let data = json!({"repo":"/fixture","dreams":[],"dreams_on":true,"dream_score":score});

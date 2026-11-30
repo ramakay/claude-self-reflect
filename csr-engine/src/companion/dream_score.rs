@@ -95,9 +95,11 @@ pub fn verdict_label(answer: &Value) -> Option<&'static str> {
     LABELS.into_iter().find(|known| *known == label)
 }
 
-/// A reason in a few words: whitespace folded, quote marks off, cut with "…".
+/// A reason in a few words, always one line: every whitespace run (newlines included) folded to
+/// one space, a leading list marker and the quote marks off, cut with "…".
 pub fn shorten(words: &str) -> String {
     let folded = words.split_whitespace().collect::<Vec<_>>().join(" ");
+    let folded = folded.trim_start_matches(['-', '*', '•', '–', '—', '>', ' ']);
     let folded = folded.trim_matches(|c: char| matches!(c, '"' | '\'' | '“' | '”' | '‘' | '’'));
     if folded.chars().count() <= REASON_CHARS {
         return folded.to_string();
@@ -265,7 +267,7 @@ pub fn reasons_line(score: &Score) -> Option<String> {
         return None;
     }
     let said: Vec<_> = (score.reasons.iter())
-        .map(|(words, n)| format!("“{words}” ×{n}"))
+        .map(|(words, n)| format!("“{}” ×{n}", shorten(words)))
         .collect();
     Some(format!(
         "{} {}d said no: {}",
