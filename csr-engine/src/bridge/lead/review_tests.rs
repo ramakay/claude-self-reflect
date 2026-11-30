@@ -661,3 +661,155 @@ fn claude_lead_recovers_opus_from_transcript_or_usage_on_register_run_and_curren
     assert_eq!(info2.label, "Claude Code (Opus)");
     assert_eq!(info2.model.as_deref(), Some("claude-opus-5-5"));
 }
+
+fn assistant_line(model: &str) -> String {
+    json!({"type":"assistant","message":{"role":"assistant","model":model,"content":[]}})
+        .to_string()
+        + "\n"
+}
+
+#[test]
+fn a_claude_lead_follows_what_it_runs_now_not_a_stored_row() {
+    let r = Room::new();
+    // A row from before a `/model` switch.
+    identity::observe(&r.db, &r.lead, Some("claude-fable-5-2")).unwrap();
+    assert_eq!(
+        identity::load_with_keep(&r.keep, &r.db, None, &r.lead)
+            .unwrap()
+            .label,
+        "Claude Code (Fable)",
+        "the row alone is the only source"
+    );
+    let p = r.projects.join("fixture");
+    fs::create_dir_all(&p).unwrap();
+    let path = p.join(format!("{}.jsonl", r.lead.session));
+    fs::write(
+        &path,
+        assistant_line("claude-fable-5-2") + &assistant_line("claude-opus-5-5"),
+    )
+    .unwrap();
+    let info = identity::load_with_keep(&r.keep, &r.db, Some(&r.projects), &r.lead).unwrap();
+    assert_eq!(info.label, "Claude Code (Opus)");
+    assert_eq!(info.model.as_deref(), Some("claude-opus-5-5"));
+    // A `<synthetic>` entry newest of all is not a model.
+    let mut text = fs::read_to_string(&path).unwrap();
+    text += &assistant_line("<synthetic>");
+    fs::write(&path, text).unwrap();
+    assert_eq!(
+        identity::current_claude_model(&r.keep, &r.lead.session).as_deref(),
+        Some("claude-opus-5-5")
+    );
+}
+
+#[test]
+fn the_room_lead_follows_its_files_over_the_stored_snapshot() {
+    let r = Room::new();
+    // The record on disk carries a snapshot from before a `/model` switch.
+    let mut state = record(&r.keep, &r.key).unwrap().unwrap();
+    state.info = Some(LeadInfo {
+        origin: r.lead.clone(),
+        harness: "Claude Code".into(),
+        model: Some("claude-fable-5-2".into()),
+        role: "lead".into(),
+        label: "Claude Code (Fable)".into(),
+    });
+    save(&r.keep, &r.key, &state).unwrap();
+    assert_eq!(
+        current(&r.keep, &r.key).unwrap().label,
+        "Claude Code (Fable)"
+    );
+    let p = r.projects.join("fixture");
+    fs::create_dir_all(&p).unwrap();
+    fs::write(
+        p.join(format!("{}.jsonl", r.lead.session)),
+        assistant_line("claude-fable-5-2") + &assistant_line("claude-opus-5-5"),
+    )
+    .unwrap();
+    let info = current(&r.keep, &r.key).unwrap();
+    assert_eq!(info.label, "Claude Code (Opus)");
+    assert_eq!(room_roles(&r.keep, &r.key).0.unwrap().label, info.label);
+}
+
+#[test]
+fn a_usage_alias_never_stands_over_the_transcript_or_alone() {
+    let r = Room::new();
+    let usage = |model: serde_json::Value| {
+        fs::create_dir_all(r.keep.join("usage")).unwrap();
+        fs::write(
+            r.keep
+                .join("usage")
+                .join(format!("{}.json", r.lead.session)),
+            json!({"at": r.now, "model": model}).to_string(),
+        )
+        .unwrap();
+    };
+    // The shape `session.model` answers with was never observed, so an alias names no model.
+    usage(json!({"id": "default"}));
+    assert_eq!(
+        identity::current_claude_model(&r.keep, &r.lead.session),
+        None
+    );
+    let p = r.projects.join("fixture");
+    fs::create_dir_all(&p).unwrap();
+    fs::write(
+        p.join(format!("{}.jsonl", r.lead.session)),
+        assistant_line("claude-fable-5-2"),
+    )
+    .unwrap();
+    assert_eq!(
+        identity::current_claude_model(&r.keep, &r.lead.session).as_deref(),
+        Some("claude-fable-5-2")
+    );
+    // A family in the usage file wins over the transcript.
+    usage(json!({"id": "claude-opus-5-5"}));
+    assert_eq!(
+        identity::current_claude_model(&r.keep, &r.lead.session).as_deref(),
+        Some("claude-opus-5-5")
+    );
+}
+
+#[test]
+fn a_claude_session_with_no_source_has_no_model() {
+    let r = Room::new();
+    assert_eq!(
+        identity::current_claude_model(&r.keep, &r.lead.session),
+        None
+    );
+    assert_eq!(
+        identity::load_with_keep(&r.keep, &r.db, Some(&r.projects), &r.lead)
+            .unwrap()
+            .label,
+        "Claude Code"
+    );
+}
+
+#[test]
+fn every_claude_prompt_that_carries_a_model_records_it() {
+    let r = Room::new();
+    let model_row = || -> Option<String> {
+        let sql = rusqlite::Connection::open(store::default_path(&r.keep)).unwrap();
+        sql.query_row(
+            "SELECT model FROM bridge_session_models WHERE session=?",
+            [&r.lead.session],
+            |row| row.get(0),
+        )
+        .ok()
+    };
+    let prompt = |model: Option<&str>, at: f64| {
+        let input: crate::hooks::HookInput = serde_json::from_value(json!({
+            "session_id": r.lead.session, "cwd": r.lead.worktree,
+            "prompt": "Keep going.", "model": model
+        }))
+        .unwrap();
+        let mut out = Vec::new();
+        super::super::claude::deliver_on_prompt_at(&r.keep, &input, &mut out, at);
+    };
+    prompt(None, r.now);
+    assert_eq!(model_row(), None, "a prompt with no model records none");
+    prompt(Some("claude-fable-5-2"), r.now + 1.);
+    assert_eq!(model_row().as_deref(), Some("claude-fable-5-2"));
+    prompt(Some("claude-opus-5-5"), r.now + 2.);
+    assert_eq!(model_row().as_deref(), Some("claude-opus-5-5"));
+    prompt(None, r.now + 3.);
+    assert_eq!(model_row().as_deref(), Some("claude-opus-5-5"));
+}

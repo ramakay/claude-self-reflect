@@ -23,7 +23,7 @@ pub(crate) mod report;
 #[cfg(test)]
 mod review_tests;
 pub(super) use identity::observe as observe_model;
-pub(crate) use identity::{format_node_label, harness, label, recover_claude_from_usage, LeadInfo};
+pub(crate) use identity::{current_claude_model, format_node_label, harness, label, LeadInfo};
 mod monitor;
 pub(crate) use monitor::spawn_for_daemon;
 pub(super) use monitor::Duty;
@@ -141,6 +141,22 @@ pub(crate) fn room_roles(
 }
 
 fn current_info(keep: &Path, lead: RoomLead) -> Option<LeadInfo> {
+    // A Claude lead's model is what its own files say now; the stored snapshot may be older.
+    let live = (lead.lead.provider == Provider::Claude)
+        .then(|| identity::current_claude_model(keep, &lead.lead.session))
+        .flatten();
+    if let Some(model) = live {
+        let mut info = lead.info.clone().unwrap_or_else(|| LeadInfo {
+            origin: lead.lead.clone(),
+            harness: identity::harness(Provider::Claude).into(),
+            role: "lead".into(),
+            label: String::new(),
+            model: None,
+        });
+        info.label = identity::label(Provider::Claude, Some(&model));
+        info.model = Some(model);
+        return Some(info);
+    }
     if let Some(mut info) = lead.info.clone().filter(|i| i.model.is_some()) {
         info.label = identity::label(info.origin.provider, info.model.as_deref());
         return Some(info);
@@ -157,7 +173,7 @@ pub(crate) fn recover_origin_info(keep: &Path, origin: &Origin) -> Option<LeadIn
     let db_path = store::default_path(keep);
     if !db_path.exists() {
         let model = (origin.provider == Provider::Claude)
-            .then(|| identity::recover_claude_from_usage(keep, &origin.session))
+            .then(|| identity::current_claude_model(keep, &origin.session))
             .flatten();
         return Some(LeadInfo {
             origin: origin.clone(),

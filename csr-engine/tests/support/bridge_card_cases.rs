@@ -19,6 +19,8 @@ mod bridge_flash_cases;
 mod bridge_folded_viewer;
 #[path = "bridge_legend_cases.rs"]
 mod bridge_legend_cases;
+#[path = "bridge_model_label.rs"]
+mod bridge_model_label;
 
 struct Room {
     _home: tempfile::TempDir,

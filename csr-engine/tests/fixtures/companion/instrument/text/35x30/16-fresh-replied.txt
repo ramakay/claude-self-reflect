@@ -7,14 +7,14 @@ Cut off before Claude finished
 answering: “wait, hold that”
 The last look found nothing. 0 of 1
 looks end this way.
-Claude · 48% of the week left ·
+Claude · 48% of the week left
 resets in 3d 22h
-Codex · 59% of the week left ·
+Codex · 59% of the week left
 resets in 3d 22h
 Gemini · no reading
 Bridge · 3 agents · 0 for Claude
-Claude Code · this session ·
-context 3%
+Claude Code (Sonnet) · this session
+· context 3%
 Codex · +1 more · idle
 Bridge off · w turns it on
 
