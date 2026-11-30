@@ -767,6 +767,36 @@ fn standing_still_answers_after_an_old_binary_dropped_mode_and_driver() {
     assert_eq!(r.view().unwrap().standing, Standing::BetweenTurns);
 }
 
+/// "The room always has a lead": an ended exec turn is not a gone lead. Its next turn (the same
+/// session, live again) reads live; between turns with a live driver it reads between turns.
+/// Either way the session itself resumes and others follow; only Gone means take.
+#[test]
+fn an_ended_exec_turn_is_still_the_lead_not_gone() {
+    let r = Room::new(false);
+    let lead = r.origin(Provider::Codex, "exec-lead");
+    let other = r.origin(Provider::Claude, "new-tui");
+    // The exec's next turn: its row is live again while the record still says ended.
+    r.enroll(&lead, true, r.now - 10.);
+    r.write(&lead, r.now - HOUR, true, &[], json!({"mode": "headless"}));
+    let v = r.view().unwrap();
+    assert_eq!(v.standing, Standing::Live);
+    assert_eq!(verdict(Some(&v), &lead, Mode::Headless), Verdict::Resume);
+    let follow = verdict(Some(&v), &other, Mode::Interactive);
+    assert_eq!(follow, Verdict::Follow);
+    // Between turns: the exec process is gone, its driver lives.
+    let r = Room::new(false);
+    let driver = r.origin(Provider::Claude, "driver");
+    r.enroll(&lead, false, r.now - HOUR);
+    r.enroll(&driver, true, r.now - 10.);
+    let extra = json!({"mode": "headless", "driver": driver});
+    r.write(&lead, r.now - HOUR, true, &[], extra);
+    let v = r.view().unwrap();
+    assert_eq!(v.standing, Standing::BetweenTurns);
+    assert_eq!(verdict(Some(&v), &lead, Mode::Headless), Verdict::Resume);
+    let follow = verdict(Some(&v), &other, Mode::Interactive);
+    assert_eq!(follow, Verdict::Follow);
+}
+
 // ---- T4, the Codex TUI on the shared daemon -------------------------------------------------
 
 /// A live process whose command line is `codex app-server`, the way `codex_host::shared_host`
