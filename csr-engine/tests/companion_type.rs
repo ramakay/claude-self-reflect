@@ -783,3 +783,83 @@ fn the_lost_and_found_card_is_one_row_that_opens_its_thread() {
     );
     set_cell_override(None);
 }
+
+/// 10.1.3 T3.5 through the pane itself: on Usage, a tap on the Self-Reflect row opens "What
+/// Self-Reflect used" (dreamer and pane runner first), `j` scrolls it, Esc closes it; the "CSR
+/// handed over" row still opens "What CSR told Claude".
+#[test]
+fn milestone_t3_5_a_tap_on_the_self_reflect_row_opens_what_self_reflect_used() {
+    use csr_engine::companion::csr_use::TITLE;
+    set_cell_override(Some(CELL));
+    let (_home, paths) = handed_home();
+    let mut pane = Pane::new(paths, &args("main", "sess-now", 35, 30));
+    pane.theme = Theme::Dark;
+    pane.pixels = true;
+    pane.enable_cards();
+    assert!(pane.key("v"));
+    pane.frame(35, 30, NOW);
+    let words = |p: &Pane| -> String {
+        p.instrument_metrics
+            .as_ref()
+            .unwrap()
+            .text_runs
+            .iter()
+            .map(|r| r.4.clone())
+            .collect::<Vec<_>>()
+            .join(" | ")
+    };
+    let page = words(&pane);
+    assert!(
+        pane.acts.values().any(|a| a["key"] == "observe:4:0"),
+        "{page}"
+    );
+    let rows: Vec<usize> = pane
+        .acts
+        .iter()
+        .filter(|(_, a)| {
+            a["key"]
+                .as_str()
+                .is_some_and(|k| k.starts_with("observe:2:"))
+        })
+        .map(|(r, _)| *r)
+        .collect();
+    let mut opened = None;
+    for row in rows {
+        pane.click(row, 4, NOW);
+        pane.frame(35, 30, NOW);
+        if words(&pane).contains(TITLE) {
+            opened = Some(row);
+            break;
+        }
+        pane.key("escape");
+        pane.frame(35, 30, NOW);
+    }
+    assert!(opened.is_some(), "no row opens {TITLE:?}: {page}");
+    let top = words(&pane);
+    for want in ["Dreamer", "primary role", "Pane runner"] {
+        assert!(top.contains(want), "{want:?} not in {top}");
+    }
+    if pane.instrument_metrics.as_ref().unwrap().popup_scroll_max > 0 {
+        pane.key("j");
+        pane.frame(35, 30, NOW);
+        assert_ne!(words(&pane), top, "j scrolled");
+    }
+    // `s` types nothing into Claude and `x` hides nothing: the popup is figures to read.
+    let sent = pane.sent.clone();
+    pane.key("s");
+    pane.key("x");
+    pane.frame(35, 30, NOW);
+    assert_eq!(pane.sent, sent, "s sent nothing");
+    assert!(words(&pane).contains(TITLE), "x left it open");
+    pane.key("escape");
+    pane.frame(35, 30, NOW);
+    assert!(!words(&pane).contains(TITLE), "Esc closed it");
+    // The row still opens it after all that.
+    let row = opened.unwrap();
+    pane.click(row, 4, NOW);
+    pane.frame(35, 30, NOW);
+    assert!(words(&pane).contains(TITLE), "the row opens it again");
+    pane.key("escape");
+    pane.frame(35, 30, NOW);
+    set_cell_override(None);
+}

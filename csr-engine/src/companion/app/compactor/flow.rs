@@ -322,6 +322,10 @@ async fn compaction(
     let mut outcome = "compacted";
     let mut reason: Option<String> = None;
     let mut after: Option<f64> = None;
+    // The summarizer's own request (ModelUsage, snake_case; claude-code.d.ts SessionCompacted
+    // `usage`), kept raw. Absent when a hook answered or a summary was reused: it stays null, so
+    // the usage page says "not recorded", never 0.
+    let mut usage = Value::Null;
     match cx
         .host
         .call(
@@ -338,7 +342,14 @@ async fn compaction(
                         .map_or_else(|| skip.to_string(), str::to_string),
                 );
             }
-            None => after = result["tokensAfter"].as_f64(),
+            None => {
+                after = result["tokensAfter"].as_f64();
+                usage = result
+                    .get("usage")
+                    .filter(|u| u.is_object())
+                    .cloned()
+                    .unwrap_or_default();
+            }
         },
         Err(error) => {
             // a turn ran, or the summary failed
@@ -371,6 +382,7 @@ async fn compaction(
         one("reason", json!(reason)),
         one("ctx_before", num(at.ctx)),
         one("ctx_after", after.map_or(Value::Null, num)),
+        one("usage", usage),
         one("floor", at.floor.map_or(Value::Null, num)),
         payback_fields(at.payback.as_ref()),
         one("took_ms", num(took)),

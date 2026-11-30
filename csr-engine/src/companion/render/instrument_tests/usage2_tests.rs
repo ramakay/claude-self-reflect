@@ -1,0 +1,186 @@
+//! 10.1.3 T3.3 to T3.5 on the picture: the usage page at the live pane's size (35 x 30 cells).
+use super::*;
+
+/// A 35 x 30 pane's picture: 16 px a column, 34 px a row, less the legend row.
+const LIVE: (u32, u32) = (35 * 16, 29 * 34);
+
+fn words(m: &Metrics) -> String {
+    m.text_runs
+        .iter()
+        .map(|r| r.4.as_str())
+        .collect::<Vec<_>>()
+        .join(" | ")
+}
+
+/// The dashboard with Codex unknown and agy's Gemini week read, and every vendor's week.
+fn vendors_composition() -> Composition {
+    let mut c = dash_composition("ok");
+    c.codex_week = Value::Null;
+    c.figure["vendors"] = json!([
+        {"vendor": "Codex", "kind": "codex:weekly", "code": "CX", "name": "Codex weekly",
+         "known": false, "used": null, "at": c.now - 2. * 86400., "sev": "quiet",
+         "line": "meter unknown · last read 2d 0h ago"},
+    ]);
+    let start = c.now - 2. * 86400.;
+    c.figure["series"] = json!([
+        {"vendor": "Claude", "start": start, "resets": start + 604800., "used": 45., "seen": 9,
+         "at_reset": 71., "points": [[start + 3600., 5.], [c.now - 3600., 44.]]},
+        {"vendor": "Gemini", "start": start - 86400., "resets": start + 518400., "used": 48.,
+         "seen": 1, "at_reset": 96., "points": []},
+    ]);
+    c
+}
+
+#[test]
+fn milestone_t3_3_the_usage_page_says_codex_is_unknown_not_zero_at_the_live_size() {
+    let c = vendors_composition();
+    let (_, m) = draw(&c, LIVE.0, LIVE.1, Theme::Dark, usage(false), false).expect("draws");
+    let d = m.dash.as_ref().expect("the dashboard");
+    assert!(d.limits.iter().any(|l| l.code == "CX"), "{:?}", d.limits);
+    let all = words(&m);
+    assert!(all.contains("?"), "{all}");
+    assert!(all.contains("Codex · meter unknown"), "{all}");
+    assert!(!all.contains("Codex 7D 0%"), "{all}");
+}
+
+#[test]
+fn milestone_t3_4_the_forecast_plot_draws_each_vendor_to_its_reset() {
+    let c = vendors_composition();
+    // A tall pane has the room under the rows.
+    let (_, m) = draw(&c, 560, 1600, Theme::Dark, usage(false), false).expect("draws");
+    let d = m.dash.as_ref().expect("the dashboard");
+    assert_eq!(
+        d.forecast,
+        ["Claude → ~71% (est.)", "Gemini → ~96% (est., 1 reading)"],
+        "{}",
+        words(&m)
+    );
+    let all = words(&m);
+    assert!(all.contains("Each vendor's week, to its reset"), "{all}");
+    assert!(all.contains("resets by"), "{all}");
+    assert!(all.contains("now"), "{all}");
+}
+
+#[test]
+fn milestone_t3_4_a_codex_sessions_usage_page_plots_every_vendor_and_says_it_in_words() {
+    let mut c = vendors_composition();
+    c.bridge.card.viewer_provider = Some(crate::bridge::item::Provider::Codex);
+    let (_, m) = draw(&c, LIVE.0, LIVE.1, Theme::Dark, usage(false), false).expect("draws");
+    let all = words(&m);
+    assert!(all.contains("Weekly limits"), "{all}");
+    assert!(all.contains("Each vendor's week, to its reset"), "{all}");
+    assert!(all.contains("Gemini → ~96% (est., 1 reading)"), "{all}");
+    let rows = text_rows(&c, 60, 80, usage(false)).join("\n");
+    assert!(
+        rows.contains("Forecast · Claude 45% now → ~71% at its reset"),
+        "{rows}"
+    );
+    assert!(rows.contains("Forecast · Gemini 48% now"), "{rows}");
+    // With no series the meters keep the whole card: nothing is plotted, nothing left blank.
+    c.figure["series"] = json!([]);
+    let (_, m) = draw(&c, LIVE.0, LIVE.1, Theme::Dark, usage(false), false).expect("draws");
+    assert!(!words(&m).contains("Each vendor's week"));
+}
+
+#[test]
+fn milestone_t3_5_the_self_reflect_row_is_a_tap_through_on_the_usage_page() {
+    let c = vendors_composition();
+    for (w, h) in [LIVE, (560, 1600)] {
+        let (_, m) = draw(&c, w, h, Theme::Dark, usage(false), false).expect("draws");
+        let cut = m
+            .cuts
+            .iter()
+            .find(|cut| cut.title == crate::companion::csr_use::TITLE)
+            .unwrap_or_else(|| panic!("{w}x{h}: no tap on the Self-Reflect row: {}", words(&m)));
+        // It opens "What Self-Reflect used", not "What CSR told Claude".
+        assert!(!cut.handed);
+    }
+}
+
+#[test]
+fn milestone_t3_5_the_usage_popup_draws_its_roles_at_the_live_size() {
+    let mut c = vendors_composition();
+    c.csr_cost.uses = json!({
+        "dreamer": {"claude": {"looks": 204, "called": 0}, "neon": {"looks": 0}},
+        "compactions": {"count": 0}, "narratives": [], "lookups": [], "routed": [],
+        "injections": {"recap": {"count": 1, "bytes": 2400}, "memory": {"count": 0, "bytes": 0}},
+    });
+    c.more = vec![
+        json!({"title": crate::companion::csr_use::TITLE, "line": "Self-Reflect this session"}),
+    ];
+    let open = Open {
+        popup: Some(PopupAt {
+            card: ObsCard::More,
+            index: 0,
+            copied: false,
+            note: None,
+            scroll: 0,
+        }),
+        ..usage(false)
+    };
+    let (_, m) = draw(&c, LIVE.0, LIVE.1, Theme::Dark, open, false).expect("draws");
+    let all = words(&m);
+    for want in [
+        crate::companion::csr_use::TITLE,
+        "Dreamer",
+        "Pane runner",
+        "primary role",
+    ] {
+        assert!(all.contains(want), "{want:?} not drawn: {all}");
+    }
+}
+
+/// The tap-through's picture for the record: `CSR_SHOTS_DIR=<dir> cargo test --lib -- --ignored
+/// usage_popup_shots` writes it at the live size, a page down too, with this week's B1 figures.
+#[test]
+#[ignore]
+fn usage_popup_shots() {
+    let Some(dir) = std::env::var_os("CSR_SHOTS_DIR").map(std::path::PathBuf::from) else {
+        return;
+    };
+    let mut c = vendors_composition();
+    c.csr_cost.uses = json!({
+        "dreamer": {"claude": {"looks": 204, "called": 0},
+                    "neon": {"looks": 51, "dreams": 12, "called": 51,
+                             "tokens": {"fresh": 1_025_767, "cached": 273_696, "out": 380_491}}},
+        "compactions": {"count": 16, "by": {"ceiling": 10, "unattended": 4, "countdown": 2},
+                        "ctx_before": 4_634_303., "recorded": 0},
+        "narratives": [
+            {"site": "story", "calls": 17, "tokens": {"fresh": 361_271, "cached": 16_035, "out": 20_489}},
+            {"site": "briefing", "calls": 2, "tokens": {"fresh": 29_083, "cached": 1_298, "out": 4_199}}],
+        "injections": {"recap": {"count": 23, "bytes": 42_616},
+                       "memory": {"count": 20, "bytes": 27_891}, "partial": false},
+        "lookups": [{"phase": "mcp_search", "items": 208, "sessions": 9},
+                    {"phase": "prompt_submit", "items": 87, "sessions": 14}],
+        "routed": [
+            {"lane": "neon", "vendor": "Gemini", "runs": 32, "models": ["gemini-pro-orchestrator-neon"],
+             "tokens": {"fresh": 27_600_000, "cached": 580_000_000, "out": 900_000},
+             "high": {"fresh": 67_400_000, "cached": 1_180_000_000, "out": 2_100_000}, "unread": 0},
+            {"lane": "sol", "vendor": "Codex", "runs": 51, "models": ["gpt-6.2-sol"],
+             "tokens": {"fresh": 8_041_170, "cached": 529_044_096, "out": 1_418_454}, "unread": 0}],
+    });
+    c.csr_cost.share = Some(0.003);
+    c.more = vec![
+        json!({"title": crate::companion::csr_use::TITLE, "line": "Self-Reflect this session"}),
+    ];
+    std::fs::create_dir_all(&dir).unwrap();
+    for (name, scroll) in [("usage-popup-35x30", 0), ("usage-popup-35x30-scrolled", 12)] {
+        let open = Open {
+            popup: Some(PopupAt {
+                card: ObsCard::More,
+                index: 0,
+                copied: false,
+                note: None,
+                scroll,
+            }),
+            ..usage(false)
+        };
+        let (pm, m) = draw(&c, LIVE.0, LIVE.1, Theme::Dark, open, false).expect("draws");
+        std::fs::write(
+            dir.join(format!("{name}.png")),
+            crate::companion::render::raster::png(&pm).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(dir.join(format!("{name}.txt")), words(&m)).unwrap();
+    }
+}

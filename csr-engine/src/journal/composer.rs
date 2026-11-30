@@ -85,10 +85,11 @@ const PLAN_PROMPT_CAP_BYTES: usize = 8 * 1024;
 /// multiplier)`. Ordered **most specific key first**: the match is a substring
 /// test, so `"opus-5-5"` must be tried before `"opus-5"` and `"haiku-4"`
 /// before `"haiku"`. A bare alias (`"haiku"`) resolves to the current model of
-/// that line, as `claude --model haiku` does. Rates as of 2026-10.
+/// that line, as `claude --model haiku` does. Rates as of 2026-11-30, from the
+/// prompt-caching pricing table (platform.claude.com/docs/en/build-with-claude/prompt-caching).
 ///
-/// Cache reads are 0.1× input except Opus 5.5 (0.05×) and Fable/Mythos 5.1
-/// (0.025×). Haiku 5.5 has a second card for prompts over 100K tokens, which
+/// Cache reads are 0.1× input except Opus 5.5 and Sonnet 5.5 (0.05×; Sonnet 5.5's
+/// since 2026-10-07) and Fable/Mythos 5.1 and 5.2 (0.025×). Haiku 5.5 has a second card for prompts over 100K tokens, which
 /// only [`list_cost`] can apply; see [`HAIKU_5_5_LONG`].
 ///
 /// This is a *list price* table, not a bill. `claude -p` may be served under
@@ -96,12 +97,14 @@ const PLAN_PROMPT_CAP_BYTES: usize = 8 * 1024;
 /// exactly why [`DreamSpend::cost_usd`] is presented as an at-list-price
 /// figure and never as "you were charged this".
 const MODEL_PRICES: &[(&str, f64, f64, f64)] = &[
+    ("mythos-5-2", 8.0, 40.0, 0.025),
+    ("fable-5-2", 8.0, 40.0, 0.025),
     ("mythos-5-1", 10.0, 50.0, 0.025),
     ("fable-5-1", 10.0, 50.0, 0.025),
     ("mythos-5", 10.0, 50.0, 0.1),
     ("fable-5", 10.0, 50.0, 0.1),
     ("opus-5-5", 4.0, 20.0, 0.05),
-    ("sonnet-5-5", 2.0, 10.0, 0.1),
+    ("sonnet-5-5", 2.0, 10.0, 0.05),
     ("haiku-5-5", 0.10, 0.50, 0.1),
     ("sonnet-5", 2.0, 10.0, 0.1),
     ("sonnet-4", 3.0, 15.0, 0.1),

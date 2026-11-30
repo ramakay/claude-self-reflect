@@ -637,7 +637,7 @@ impl Composition {
                     &data["forecast"],
                 ),
                 &data["rings"],
-                &data["native_window"],
+                data,
             ),
             tally: if notice
                 .as_deref()
@@ -672,7 +672,7 @@ impl Composition {
     }
     /// The popup's content for `at`, or `None` when that item is no longer on its card.
     pub fn detail(&self, at: PopupAt) -> Option<Detail> {
-        observation::detail(self.items(at.card), at)
+        crate::companion::csr_use::detail(self, at)
     }
     pub fn question(&self) -> String {
         match self.dream.state {
@@ -2279,7 +2279,7 @@ fn figure_facts(c: &Composition) -> (Vec<String>, Vec<String>) {
         .map(|q| {
             let line = quota_fact(q);
             if q["code"] == "7D" {
-                format!("{line} · CSR {} pts", c.csr_cost.share_label())
+                format!("{line} · CSR {} of week", c.csr_cost.week_label())
             } else {
                 line
             }
@@ -2313,9 +2313,9 @@ fn gauge_facts(c: &Composition, gauge: Gauge) -> Vec<String> {
         Gauge::Week => quota("7D")
             .map(|q| {
                 let mut out = vec![format!(
-                    "{} · CSR {} pts",
+                    "{} · CSR {} of week",
                     quota_fact(q),
-                    c.csr_cost.share_label()
+                    c.csr_cost.week_label()
                 )];
                 let money = money_fact(c);
                 if !money.is_empty() {
@@ -2474,7 +2474,7 @@ fn has_week(data: &Composition) -> bool {
 /// The same caption is used by every pixel quota layout.
 pub fn quota_caption(data: &Composition, q: &Value) -> String {
     if q["code"] == "7D" {
-        format!("7D · CSR {} pts", data.csr_cost.share_label())
+        format!("7D · CSR {} of week", data.csr_cost.week_label())
     } else {
         let pace = q["pace"]
             .as_f64()
@@ -4154,7 +4154,7 @@ pub fn draw(
         let height = if dash.is_none() && (!quotas_only || usage_page::vendor_rows(c).is_some()) {
             room
         } else {
-            room.min(figure_richest.max(figure_closed_floor))
+            usage_page::card_h(c, room, figure_richest.max(figure_closed_floor))
         };
         (height, 0.)
     } else if page {
@@ -5900,7 +5900,7 @@ struct DashPlan {
     credit: Vec<String>,
     credit_warns: bool,
     /// Every quota window, as the limits chart draws it (limits_chart.rs).
-    limits: Vec<crate::companion::contract::Limit>,
+    limits: limits_chart::Limits,
     ctx: Option<(f64, f64, &'static str)>,
     /// Claude Code's auto-compact buffer at the window's end, when its window is known.
     buffer: Option<f64>,
@@ -5925,8 +5925,6 @@ struct DashPlan {
     /// After a compact (or past the first replies) the start block is gone, but CSR's text is
     /// not: "CSR handed over: <clause>", above the Self-Reflect row.
     told_row: Option<Handed>,
-    /// CSR told this session something: the Self-Reflect rows open what it said.
-    has_handed: bool,
 }
 
 /// What a new session's Context card tells: what it started with, from real data only, and what
@@ -6427,7 +6425,7 @@ fn dash_plan(f: &Fonts, c: &Composition, t: &Tokens) -> Option<DashPlan> {
         .unwrap_or_default();
     // The windows (a figure with no outlook still shows its windows, with no pace), the Codex
     // week and agy's are worded once (contract.rs), for this pane and any other.
-    let limits = crate::companion::contract::limits(c);
+    let limits = limits_chart::Limits::of(c);
     let ctx_state = match string(&g["ctx"]["sev"]) {
         "red" => "red",
         "amber" => "amber",
@@ -6508,7 +6506,6 @@ fn dash_plan(f: &Fonts, c: &Composition, t: &Tokens) -> Option<DashPlan> {
         bare: false,
         status,
         told_row: start.is_none().then(|| told_row(c)).flatten(),
-        has_handed: !c.handed.is_empty(),
         start,
     })
 }
@@ -6736,7 +6733,7 @@ fn draw_dashboard(
     t: &Tokens,
 ) {
     let full = h + 0.5 >= dash_full_h(p);
-    let (head_h, limits_h, ctx_h, csr_h, total) = dash_heights(p, full);
+    let (head_h, _, ctx_h, _, total) = dash_heights(p, full);
     // A lean card cuts its headline to one line, but not when the card has room for the second:
     // a cut headline loses the words that say how it ends.
     let whole_head = p.lean && p.head.len() > 1 && h - total >= theme::row_title_line();
@@ -7165,14 +7162,14 @@ fn draw_dashboard(
         let rest = f.fit(&parts.join(" · "), st, IW - 10. - lead_w);
         c.text(f, &rest, IX + 10. + lead_w, base, st, t.ink, A::L);
         dash.csr_row = Some(format!("{lead}{rest}"));
-        if p.has_handed && !c.dry {
+        if !c.dry {
             c.cuts.push(Cut {
                 y: base - 4.,
                 size: 8.,
-                title: "Self-Reflect this session",
+                title: crate::companion::csr_use::TITLE,
                 full: format!("{lead}{rest}"),
                 lost: None,
-                handed: true,
+                handed: false,
             });
         }
         at += dash_lead_line();
@@ -7187,14 +7184,14 @@ fn draw_dashboard(
             t.ink,
             t.bold,
         );
-        if p.has_handed && !c.dry {
+        if !c.dry {
             c.cuts.push(Cut {
-                y: at + theme::row_title_line() / 2.,
-                size: theme::row_title_line() / 2.,
-                title: "Self-Reflect this session",
+                y: at + 4. + usage_page::csr_tap(p.csr_label_lines),
+                size: usage_page::csr_tap(p.csr_label_lines),
+                title: crate::companion::csr_use::TITLE,
                 full: "Self-Reflect this session".to_owned(),
                 lost: None,
-                handed: true,
+                handed: false,
             });
         }
         at += theme::row_title_line() + S2;
@@ -7278,7 +7275,7 @@ fn draw_dashboard(
         );
         at += drow() + S1;
     }
-    let _ = (head_h, limits_h, csr_h);
+    at = limits_chart::plot(c, f, t, &p.limits, (at, y + h - P - chart_room), &mut dash);
     dash.rows_bottom = at + P;
     dash.card_bottom = y + h;
     // E. the fresh tokens per turn, under it all

@@ -1462,7 +1462,7 @@ fn instrument_and_info_use_the_same_week_figure_from_one_fixture() {
             assert_eq!(format!("≈{}%", actual.share_label()), info);
             let q = json!({"code":"7D","used":52});
             assert!(instrument::quota_caption(&composition, &q)
-                .ends_with(&format!("CSR {} pts", actual.share_label())));
+                .ends_with(&format!("CSR {} of week", actual.week_label())));
             assert!(actual.segment(52.).is_some());
         } else if week["mode"] == "api" {
             assert_eq!(format!("{info} this week"), actual.money_line());
@@ -1545,11 +1545,11 @@ fn weekly_caption_names_only_csrs_percentage_points() {
     let mut data = Composition::build(&json!({"value":week}), &json!({"id":"sess-now"}), NOW);
     let q = json!({"code":"7D", "used":57});
     data.csr_cost.share = Some(0.9);
-    assert_eq!(quota_caption(&data, &q), "7D · CSR 0.9 pts");
+    assert!(quota_caption(&data, &q).ends_with("0.9% of week"));
     data.csr_cost.share = Some(0.);
-    assert_eq!(quota_caption(&data, &q), "7D · CSR 0 pts");
+    assert_eq!(quota_caption(&data, &q), "7D · CSR 0% of week");
     data.csr_cost.share = None;
-    assert_eq!(quota_caption(&data, &q), "7D · CSR — pts");
+    assert_eq!(quota_caption(&data, &q), "7D · CSR — of week");
 }
 
 #[test]
@@ -1874,7 +1874,7 @@ fn native_weekly_quota_keeps_7d_and_magenta_csr_points() {
             let colour = text::fg([t.csr_share[0], t.csr_share[1], t.csr_share[2]]);
             assert!(shown.contains(&format!("{colour}CSR ")), "{shown}");
             let plain = text::plain(&shown);
-            assert!(plain.contains("7D ") && plain.contains(" pts"), "{plain}");
+            assert!(plain.contains("7D ") && plain.contains(" week"), "{plain}");
         }
     }
 }

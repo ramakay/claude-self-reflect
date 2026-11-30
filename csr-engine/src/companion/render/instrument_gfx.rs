@@ -689,6 +689,9 @@ pub struct Dash {
     pub handed: Vec<String>,
     /// Whether the fresh-tokens chart was drawn under the rows.
     pub chart: bool,
+    /// The forecast plot's legend, a vendor each, when the plot was drawn (vendor_forecast.rs).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub forecast: Vec<String>,
     /// How many times the word "est." is on the card.
     pub est_marks: usize,
     /// Where the rows drawn end, with the card's bottom padding, and where the card ends, in

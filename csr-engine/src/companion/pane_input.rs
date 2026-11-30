@@ -444,6 +444,14 @@ impl Pane {
             return false;
         };
         let (card, at) = (popup.card, self.popup_place(&popup).unwrap_or(0));
+        // "What Self-Reflect used" (csr_use.rs) is a sectioned popup on the More card: it scrolls
+        // as "What CSR told Claude" does, and steps to no other item.
+        let sectioned = matches!(card, ObsCard::Handed | ObsCard::Bridge)
+            || (card == ObsCard::More
+                && self
+                    .more
+                    .get(at)
+                    .is_some_and(|m| m["title"] == crate::companion::csr_use::TITLE));
         let walk = self.walk((card, at));
         let step = |by: isize| {
             let here = walk.iter().position(|w| *w == (card, at)).unwrap_or(0);
@@ -463,18 +471,15 @@ impl Pane {
                     }
                 }
             }
+            // "What Self-Reflect used" is figures to read: nothing to type into Claude.
+            "s" if sectioned && card == ObsCard::More => {}
             "s" => self.send_popup(),
             // Resume: the same text `s` types, for the popup that has this key.
             "r" if card == ObsCard::Handed => self.send_popup(),
-            "j" | "down" if matches!(card, ObsCard::Handed | ObsCard::Bridge) => {
-                self.scroll_popup(1)
-            }
-            "k" | "up" if matches!(card, ObsCard::Handed | ObsCard::Bridge) => {
-                self.scroll_popup(-1)
-            }
+            "j" | "down" if sectioned => self.scroll_popup(1),
+            "k" | "up" if sectioned => self.scroll_popup(-1),
             "x" if card != ObsCard::Handed => self.dismiss_popup(),
-            "n" | "right" | "tab" | "p" | "left" | "shift+tab"
-                if matches!(card, ObsCard::Handed | ObsCard::Bridge) => {}
+            "n" | "right" | "tab" | "p" | "left" | "shift+tab" if sectioned => {}
             "j" | "down" | "n" | "right" | "tab" => {
                 if let Some((card, to)) = step(1) {
                     self.open_observation(card, to);

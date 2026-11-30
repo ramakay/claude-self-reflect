@@ -114,7 +114,8 @@ pub fn evaluate_handoff_offer_for_task(
         .iter()
         .filter_map(|l| {
             let (prov, label) = target_lane(l)?;
-            (l.used < TARGET_HEADROOM_MAX_USED_PCT && is_fresh(l.at, now))
+            // An unknown meter's `used` is no reading: it is never headroom.
+            (!l.unknown && l.used < TARGET_HEADROOM_MAX_USED_PCT && is_fresh(l.at, now))
                 .then_some((l, prov, label))
         })
         .min_by(|a, b| a.0.used.total_cmp(&b.0.used))?;

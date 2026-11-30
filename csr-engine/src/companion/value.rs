@@ -155,6 +155,23 @@ struct DreamerLine {
 struct DreamerLog {
     lines: Vec<DreamerLine>,
     answers: Vec<(Option<f64>, String, String)>,
+    /// Every look and dream (Neon's too) and each finished compaction, trimmed to what the usage
+    /// tap-through counts (csr_use.rs), from the same one parse.
+    uses: Vec<Value>,
+}
+/// The trimmed look, dream and compaction lines of the dreamer logs since `start` (csr_use.rs).
+pub fn use_lines(paths: &Paths, start: f64) -> Vec<Value> {
+    dream_logs(paths)
+        .iter()
+        .map(|p| dreamer_log(p))
+        .flat_map(|log| {
+            log.uses
+                .iter()
+                .filter(|r| num(&r["at"]) >= start)
+                .cloned()
+                .collect::<Vec<_>>()
+        })
+        .collect()
 }
 /// The log read once while it stays as it was (`memo`): it is megabytes, and a frame came every
 /// few seconds to parse it again.
@@ -162,7 +179,15 @@ fn dreamer_log(path: &Path) -> std::rc::Rc<DreamerLog> {
     super::memo::parsed(path, "week value", |path| {
         let mut log = DreamerLog::default();
         for r in log_lines(path) {
-            match string(&r["kind"]) {
+            let kind = string(&r["kind"]);
+            if matches!(kind, "look" | "dream") || (kind == "compact" && r["event"] == "compact") {
+                log.uses.push(json!({
+                    "kind": r["kind"], "at": float_of(&r["at"]), "reader": r["reader"],
+                    "usage": r["usage"], "dreamer_usage": r["dreamer_usage"], "tokens": r["tokens"],
+                    "outcome": r["outcome"], "by": r["by"], "ctx_before": r["ctx_before"],
+                }));
+            }
+            match kind {
                 "look" | "dream" if r["reader"] != "neon" => log.lines.push(DreamerLine {
                     at: float_of(&r["at"]),
                     called: called_model(&r),
@@ -344,6 +369,10 @@ pub fn week_data(
     now: f64,
 ) {
     let plan = plan_of(&data["claude_fields"], &data["limits"], now);
+    // Codex's weekly reading joins the usage history, for its pace and the forecast plot.
+    if persist {
+        super::vendor_meter::record_codex(&paths.keep, &data["codex"]["week"]);
+    }
     let week = if plan["mode"] == "plan" {
         plan["start"].clone()
     } else {
@@ -374,7 +403,9 @@ pub fn week_data(
         // would keep the pane busy for good.
         *spend_kept = None;
     }
+    let starts = super::csr_use::Starts::of(data, num(&plan["start"]));
     data["value"] = week_value(paths, &plan, &narrative, &spent);
+    data["value"]["uses"] = super::csr_use::gather(paths, db, starts, now, persist);
     data["plan"] = plan;
     data["narrative"] = narrative;
     data["spend"] = spent;
@@ -434,6 +465,8 @@ pub struct InstrumentCost {
     pub share: Option<f64>,
     pub bound: bool,
     pub calls: i64,
+    /// What Self-Reflect used, by role and vendor (csr_use.rs `gather`): the row's tap-through.
+    pub uses: Value,
 }
 impl InstrumentCost {
     pub fn from_week(week: &Value) -> Self {
@@ -449,6 +482,7 @@ impl InstrumentCost {
             },
             bound: figure["bound"] == true,
             calls: (num(&week["calls"]) + num(&week["looks"])) as i64,
+            uses: week["uses"].clone(),
         }
     }
     pub fn share_label(&self) -> String {
@@ -459,6 +493,15 @@ impl InstrumentCost {
                 .trim_start_matches('≈')
                 .trim_end_matches('%')
                 .into(),
+        }
+    }
+    /// The share as a percent of Claude's week, never "pts": "≈0.003%" ("≤…" a bound), "0%",
+    /// or "—" when it cannot be said.
+    pub fn week_label(&self) -> String {
+        match self.share {
+            None => "—".into(),
+            Some(0.) => "0%".into(),
+            Some(n) => share_text(Some(n), self.bound),
         }
     }
     pub fn money_line(&self) -> String {

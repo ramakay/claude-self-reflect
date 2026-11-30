@@ -1714,7 +1714,7 @@ impl Pane {
         let rgb = [token.quiet[0], token.quiet[1], token.quiet[2]];
         let ground = [token.ground[0], token.ground[1], token.ground[2]];
         let ink = [token.ink[0], token.ink[1], token.ink[2]];
-        let weekly_csr = format!("CSR {} pts", composition.csr_cost.share_label());
+        let weekly_csr = format!("CSR {} of week", composition.csr_cost.week_label());
         for line in &mut out {
             let padding = " ".repeat(cols.saturating_sub(text_cards::width(line)));
             if line.contains(&weekly_csr) {
