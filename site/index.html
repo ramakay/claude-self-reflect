@@ -1166,6 +1166,13 @@ mark.sr-hl { color: var(--tl-ink); background: linear-gradient(104deg, rgba(255,
   .sr-bridge .br-facts { grid-template-columns: minmax(0, 1fr); }
   .sr-bridge .br-facts > div:nth-child(2) { border-top: 1px solid var(--paper-rule); padding-top: 14px; }
 }
+
+/* New-release line under the nav: a plain sentence in the film's caption type. */
+.film-new { box-sizing: border-box; width: min(100%, var(--frame)); margin: calc(max(18px, env(safe-area-inset-top)) + 64px) auto 0; padding-inline: var(--gutter); font-size: clamp(15px, 1.15vw, 18px); line-height: 1.4; letter-spacing: -.01em; text-shadow: 0 1px 6px #100904; text-wrap: pretty; }
+.film-new a { white-space: nowrap; text-decoration: underline; text-decoration-color: var(--tl-lit); text-decoration-thickness: 2px; text-underline-offset: 4px; }
+.film-new a::after { content: " \2192"; }
+.film-new a:hover { text-decoration-color: #fffaf2; }
+@media (max-width: 600px) { .film-new { margin-top: calc(max(18px, env(safe-area-inset-top)) + 54px); padding-inline: 16px; font-size: 15px; } }
 </style>
 <section class="film" id="film" aria-label="Self-Reflect film">
   <picture class="film-poster" aria-hidden="true">
@@ -1187,6 +1194,7 @@ mark.sr-hl { color: var(--tl-ink); background: linear-gradient(104deg, rgba(255,
       <a class="film-install" href="#install">Install</a>
     </nav>
   </header>
+  <p class="film-new">New in 10.1.3: the Bridge puts your agents in one room, with a lead. <a href="docs/#/docs/whats-new">What&#x27;s new</a></p>
   <div class="film-intro"><h1><span>Your live sessions</span> <span>need a trusty sidekick.</span></h1></div>
   <div class="film-controls">
     <p class="film-caption"></p>
