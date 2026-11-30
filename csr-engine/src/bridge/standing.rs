@@ -268,7 +268,10 @@ pub(crate) enum Verdict {
 /// The decision for `me`, given the lead view. Pure.
 pub(crate) fn verdict(lead: Option<&LeadView>, me: &Origin, mode: Mode) -> Verdict {
     if let Some(lead) = lead {
-        if lead.origin.provider == me.provider && lead.origin.session == me.session {
+        if lead.origin.provider == me.provider
+            && lead.origin.session == me.session
+            && lead.standing != Standing::Gone
+        {
             return Verdict::Resume;
         }
         if lead.standing != Standing::Gone {

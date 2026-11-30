@@ -1950,7 +1950,7 @@ pub(crate) use history::PullOptions;
 #[path = "store_presence.rs"]
 mod presence;
 pub use presence::Mode;
-#[allow(unused_imports)] // I1: brief.rs reads them from step 3.
+#[allow(unused_imports)] // For S2's "you are here" and the CLI; no engine reader yet.
 pub(crate) use presence::{read_presence, Presence};
 #[path = "store_retention.rs"]
 pub(super) mod retention;

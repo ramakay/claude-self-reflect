@@ -1,5 +1,5 @@
 //! The provider owns the terminal. Hook stdin always carries the JSON event.
-use super::{item::Provider, scope};
+use super::{item::Provider, pane_seat, scope};
 use crate::companion::{
     app::pane_cmd,
     paths::{self, Paths},
@@ -9,7 +9,9 @@ use crate::process::CommandDeadline;
 use fs2::FileExt;
 use std::{path::Path, process::Command, time::Duration};
 
-fn interactive(provider: Provider, pid: u32) -> Option<bool> {
+/// Whether the agent process is a headless run (`codex exec`, `agy -p`); `None` when `ps`
+/// cannot say.
+fn headless(provider: Provider, pid: u32) -> Option<bool> {
     let output = Command::new("ps")
         .args(["-ww", "-p", &pid.to_string(), "-o", "command="])
         .output_with_deadline(Duration::from_millis(400))
@@ -18,13 +20,17 @@ fn interactive(provider: Provider, pid: u32) -> Option<bool> {
         return None;
     }
     let args = String::from_utf8(output.stdout).ok()?;
-    if args.split_whitespace().skip(1).any(|arg| match provider {
+    Some(args.split_whitespace().skip(1).any(|arg| match provider {
         Provider::Codex => arg == "exec",
         Provider::Agy => matches!(arg.split('=').next(), Some("-p" | "--print" | "--prompt")),
         _ => true,
-    }) {
-        return Some(false);
-    }
+    }))
+}
+
+/// Whether the agent process holds a terminal on stdin. A Codex 0.172.0 TUI on the shared
+/// app-server daemon does not: the daemon runs its hooks (CODEX-FACTS C1). That is no longer a
+/// stop; the seat finder then asks herdr instead of trusting the inherited `HERDR_*`.
+fn owns_tty(pid: u32) -> Option<bool> {
     #[cfg(target_os = "macos")]
     let path = {
         let out = Command::new("/usr/sbin/lsof")
@@ -65,11 +71,10 @@ pub(super) fn start(keep: &Path, provider: Provider, sid: Option<&str>, cwd: Opt
         .spawn(move || {
             let _ = std::panic::catch_unwind(|| {
                 let (pid, started) = scope::agent_process_for_join(provider)?;
-                if !interactive(provider, pid)?
-                    || !scope::is_agent_process_alive(pid, Some(started))
-                {
+                if headless(provider, pid)? || !scope::is_agent_process_alive(pid, Some(started)) {
                     return None;
                 }
+                let own_tty = owns_tty(pid).unwrap_or(false);
                 let paths = Paths::from_env();
                 let db = crate::storage::Storage::open_read_only(&paths.db).ok()?;
                 if !crate::import::agent_transcripts::indexed(&db, &paths.projects, Path::new(&cwd))
@@ -77,10 +82,13 @@ pub(super) fn start(keep: &Path, provider: Provider, sid: Option<&str>, cwd: Opt
                 {
                     return None;
                 }
+                let seat = pane_seat::find(provider, &sid, &cwd, own_tty, &pane_seat::RealHerdr);
                 let sid = format!("{}:{sid}", provider.as_str());
-                if let Some(id) = std::env::var_os("HERDR_PANE_ID") {
+                if let Some(seat) = seat {
                     // Serialize simultaneous starts through lookup, split and rename.
-                    let key = blake3::hash(id.as_encoded_bytes());
+                    let mut id = seat.socket.as_os_str().as_encoded_bytes().to_vec();
+                    id.extend_from_slice(seat.pane.as_bytes());
+                    let key = blake3::hash(&id);
                     let lock = private::open_private(
                         &keep.join(format!("pane-start/{key}.lock")),
                         true,
@@ -96,7 +104,12 @@ pub(super) fn start(keep: &Path, provider: Provider, sid: Option<&str>, cwd: Opt
                         .block_on(async {
                             tokio::time::timeout(
                                 Duration::from_secs(2),
-                                pane_cmd::open_herdr_pane(&sid, &pane_cmd::Real, &cwd, true),
+                                pane_cmd::open_herdr_pane(
+                                    &sid,
+                                    &pane_seat::Seated(seat),
+                                    &cwd,
+                                    true,
+                                ),
                             )
                             .await
                         })

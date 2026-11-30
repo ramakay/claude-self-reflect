@@ -50,7 +50,7 @@ impl Mode {
 }
 
 /// One `bridge_presence` row, joined to its room.
-#[allow(dead_code)] // I1: brief.rs reads it from step 3.
+#[allow(dead_code)] // For S2's "you are here" and the CLI; no engine reader yet.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Presence {
     pub session: String,
@@ -134,7 +134,7 @@ fn human_window_conn(conn: &Connection, room: &str) -> Result<Option<(String, f6
 
 /// Read every presence row of `room` without creating or migrating anything. A database with
 /// no `bridge_presence` table (an older binary made it) answers empty.
-#[allow(dead_code)] // I1: brief.rs reads it from step 3.
+#[allow(dead_code)] // For S2's "you are here" and the CLI; no engine reader yet.
 pub(crate) fn read_presence(db: &Path, room: &str) -> Result<Vec<Presence>> {
     // Canonicalize the parent so macOS's /var alias does not trip SQLITE_OPEN_NOFOLLOW.
     let parent = db

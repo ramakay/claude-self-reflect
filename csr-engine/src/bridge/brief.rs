@@ -245,6 +245,9 @@ pub(crate) struct BriefView {
     pub asks: Vec<String>,
     pub verdict: Verdict,
     pub next: String,
+    /// Codex and agy only: the command that opens the CSR pane in a second terminal, for a
+    /// session outside herdr (design section 5). Claude Code keeps its own pane.
+    pub pane: Option<String>,
 }
 
 /// The room brief for `me`, or `None` when no brief is due (see the module notes). Reads only.
@@ -303,6 +306,11 @@ pub(crate) fn render(v: &BriefView) -> String {
         ),
         None => "Owner's window: not seen yet.".into(),
     });
+    if let Some(pane) = &v.pane {
+        head.push(format!(
+            "Pane: outside herdr, {pane} opens the CSR pane in a second terminal."
+        ));
+    }
     let runs: Vec<String> = v
         .runs
         .iter()
@@ -395,6 +403,7 @@ pub(crate) fn view(
         mode,
         next: next_line(verdict, view.as_ref()),
         verdict,
+        pane: pane_command(me),
         lead,
         owner,
         runs_live: runs.len(),
@@ -419,10 +428,23 @@ pub(crate) fn view(
     }))
 }
 
-fn next_line(verdict: Verdict, view: Option<&standing::LeadView>) -> String {
-    let exe = std::env::current_exe()
+/// This engine's own absolute path: a stale `csr-engine` on PATH has misled a Codex lead.
+fn engine_path() -> String {
+    std::env::current_exe()
         .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_else(|_| "csr-engine".into());
+        .unwrap_or_else(|_| "csr-engine".into())
+}
+
+fn pane_command(me: &Origin) -> Option<String> {
+    let session = &me.session;
+    (me.provider != Provider::Claude && crate::companion::paths::valid_id(session)).then(|| {
+        let (exe, provider) = (engine_path(), me.provider.as_str());
+        format!("{exe} companion pane --watch --sid {provider}:{session}")
+    })
+}
+
+fn next_line(verdict: Verdict, view: Option<&standing::LeadView>) -> String {
+    let exe = engine_path();
     match verdict {
         Verdict::Follow => {
             let lead = view.map(|v| clean(&v.label)).unwrap_or_default();
