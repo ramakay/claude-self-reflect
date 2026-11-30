@@ -143,8 +143,9 @@ pub(crate) fn room_roles(
         return Default::default();
     };
     let observers = std::mem::take(&mut lead.observers);
-    let current = (!lead.ended).then(|| current_info(keep, lead)).flatten();
-    (current, observers)
+    // The room always has a lead. An ended record is the lead between turns (a headless
+    // `codex exec` lead ends after every turn) until another session takes the lead.
+    (current_info(keep, lead), observers)
 }
 
 fn current_info(keep: &Path, lead: RoomLead) -> Option<LeadInfo> {

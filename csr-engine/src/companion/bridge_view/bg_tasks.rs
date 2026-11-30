@@ -1,13 +1,22 @@
 //! Background shells and monitors a Claude session holds (SUBAGENTS1 S2b). Only a count is
 //! ever kept: no command, no summary, no output path leaves this module.
 //!
-//! Markers, checked against a real Claude Code 2.1.332 transcript:
+//! Markers, as read on Claude Code 2.1.332 (the latest release, CHANGELOG.md 2026-11-30):
 //! - start: a `user` entry whose `toolUseResult.backgroundTaskId` is the task id (Bash with
-//!   `run_in_background`, Monitor). Agent subagents carry `agentId` instead and are counted
-//!   from `bridge_agents`, not here.
+//!   `run_in_background`, Monitor). The Agent SDK reference documents that field on the Bash
+//!   tool output ("ID of the background task if command is running in background").
+//!   Agent subagents carry `agentId` instead and are counted from `bridge_agents`, not here.
+//! - start, moved: a command that ran past its timeout is moved to the background and its tool
+//!   result says `... was moved to the background (ID: <id>)`. UNVERIFIED in the docs: seen in
+//!   2.1.332 transcripts only.
 //! - end: a later `user` entry whose `message.content` is a `<task-notification>` holding that
-//!   `<task-id>` and a `<status>` (completed, failed, killed). A notification with no status
-//!   is a progress event, not an end.
+//!   `<task-id>` and a `<status>`. The SDK documents the notification (`task_notification`,
+//!   `origin.kind == "task-notification"`, status `completed | failed | stopped`); the XML form
+//!   in the transcript is UNVERIFIED in the docs, seen on 2.1.332 only. A notification with
+//!   no status is a progress event, not an end.
+//! - The official in-flight list is `background_tasks` on Stop hook input (code.claude.com
+//!   hooks reference, "Stop input"); it arrives only when a turn ends, so it cannot drive a
+//!   live count between turns.
 //!
 //! The transcript is read incrementally: the first read takes the last `TAIL_BYTES`, later
 //! reads only the bytes added since (at most `STEP_BYTES`). Never a full read on the draw path.
@@ -108,10 +117,12 @@ pub(crate) fn open_tasks(path: &Path, now: f64) -> Option<(usize, f64)> {
 
 fn apply(open: &mut BTreeSet<String>, line: &[u8]) {
     const START: &[u8] = b"\"backgroundTaskId\"";
+    const MOVED: &[u8] = b"moved to the background (ID: ";
     const END: &[u8] = b"<task-notification>";
     let has = |needle: &[u8]| line.windows(needle.len()).any(|w| w == needle);
     let is_start = has(START);
-    if !is_start && !has(END) {
+    let is_moved = has(MOVED);
+    if !is_start && !is_moved && !has(END) {
         return;
     }
     let Ok(entry) = serde_json::from_slice::<Value>(line) else {
@@ -126,6 +137,26 @@ fn apply(open: &mut BTreeSet<String>, line: &[u8]) {
             .filter(|id| valid(id))
         {
             if open.len() < MAX_OPEN {
+                open.insert(id.to_owned());
+            }
+        }
+    }
+    if is_moved {
+        // A command that ran past its timeout and was moved to the background: the id is only
+        // in the tool result's words.
+        let results = entry["message"]["content"].as_array().into_iter().flatten();
+        for block in results.filter(|b| b["type"] == "tool_result") {
+            let text = match &block["content"] {
+                Value::String(s) => s.clone(),
+                Value::Array(parts) => parts.iter().filter_map(|p| p["text"].as_str()).collect(),
+                _ => continue,
+            };
+            let id = text
+                .split_once("moved to the background (ID: ")
+                .and_then(|(_, rest)| rest.split_once(')'))
+                .map(|(id, _)| id.trim())
+                .filter(|id| valid(id));
+            if let Some(id) = id.filter(|_| open.len() < MAX_OPEN) {
                 open.insert(id.to_owned());
             }
         }

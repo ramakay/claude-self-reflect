@@ -103,14 +103,27 @@ fn crowded_bridge_puts_the_viewer_at_the_hub_and_omits_the_marker_for_an_absent_
                 if page == "bridge" && state == "crowded" {
                     assert_eq!(markers.len(), 1);
                     let marker = markers[0];
-                    let hub = metrics.text_runs.iter().find(|r| {
-                        r.4.starts_with("Claude")
+                    // The Codex lead is the root. The viewer is a child of it, and the marker
+                    // sits under the viewer's own name.
+                    let viewer_name = metrics.text_runs.iter().find(|r| {
+                        // A name too wide for its column draws the model word alone.
+                        (r.4.starts_with("Claude") || r.4 == "Opus")
                             && (r.0 + r.2 - marker.0 - marker.2).abs() < 12.
-                            && (45. ..75.).contains(&(r.1 - marker.1))
+                            && (0. ..30.).contains(&(marker.1 - r.1))
                     });
                     assert!(
-                        hub.is_some(),
-                        "the viewer marker must be above the Claude hub"
+                        viewer_name.is_some(),
+                        "the viewer marker must sit under the Claude viewer's name"
+                    );
+                    let lead_top = metrics
+                        .text_runs
+                        .iter()
+                        .filter(|r| r.4.starts_with("Codex (Sol)"))
+                        .map(|r| r.1)
+                        .fold(f32::MAX, f32::min);
+                    assert!(
+                        lead_top < marker.1,
+                        "the room lead is the root, above the viewer"
                     );
                 } else {
                     assert!(markers.is_empty(), "the page unexpectedly marked a viewer");
@@ -122,7 +135,7 @@ fn crowded_bridge_puts_the_viewer_at_the_hub_and_omits_the_marker_for_an_absent_
                 );
                 if state == "crowded" {
                     assert!(
-                        labels("Claude Code (Opus)") || labels("(Opus)"),
+                        labels("Claude Code (Opus)") || labels("(Opus)") || labels("Opus"),
                         "the Claude viewer label must fit"
                     );
                 }
