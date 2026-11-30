@@ -156,6 +156,11 @@ pub fn ingest_history(storage: &Storage, history_path: &Path) -> Result<IngestSt
     if parse_errors > 0 {
         let _ = storage.bump_aux_counter("history");
     }
+    // The pane's session names come from `<claude>/sessions/*.json`, an undocumented file: its
+    // misses count here, where the daemon holds a writable store (`aux_schema_miss:cc_session_name`).
+    if let Some(claude_dir) = history_path.parent() {
+        crate::bridge::team::count_claude_name_misses(storage, claude_dir);
+    }
 
     Ok(stats)
 }

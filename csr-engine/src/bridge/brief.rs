@@ -245,6 +245,8 @@ pub(crate) struct BriefView {
     pub asks: Vec<String>,
     pub verdict: Verdict,
     pub next: String,
+    /// Every session in the room, lead first (`team::roster`): data only, not in the block.
+    pub team: Vec<super::team::TeamMember>,
 }
 
 /// The room brief for `me`, or `None` when no brief is due (see the module notes). Reads only.
@@ -416,6 +418,18 @@ pub(crate) fn view(
             })
             .collect(),
         asks: owner_asks(db, room, &workers, MAX_ASKS)?,
+        team: super::team::roster(
+            keep,
+            db,
+            room,
+            super::team::Viewer {
+                session: &me.session,
+                provider: Some(me.provider),
+                ..Default::default()
+            },
+            now,
+        )
+        .unwrap_or_default(),
     }))
 }
 

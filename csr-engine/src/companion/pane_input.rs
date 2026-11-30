@@ -48,6 +48,16 @@ impl Pane {
                 self.bridge_action(key, false);
                 return true;
             }
+            // T (or a tap on the header): the Team sheet, every session in the room.
+            "T" if self.view == "main" => {
+                let team = bridge_view::TEAM_ID;
+                if let Some(at) =
+                    (self.obs_lines[ObsCard::Bridge as usize].iter()).position(|id| id == team)
+                {
+                    self.open_observation(ObsCard::Bridge, at);
+                }
+                return true;
+            }
             "o" if self.view == "main" => {
                 if let Some(card) = self.first_card() {
                     self.open_observation(card, 0);

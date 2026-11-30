@@ -3,6 +3,7 @@ pub(crate) mod bridge_section;
 mod bufpool;
 pub mod cards;
 mod dreamer_heading;
+mod header;
 mod home_meters;
 pub mod instrument;
 pub(super) mod instrument_gfx;
@@ -18,6 +19,7 @@ pub(super) mod resample;
 pub mod text;
 pub mod text_cards;
 pub mod theme;
+mod time_label;
 mod vendor_marks;
 
 /// How long a pane paints no picture before its frame caches go.

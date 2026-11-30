@@ -19,7 +19,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-mod identity;
+pub(super) mod identity;
 pub(crate) mod report;
 #[cfg(test)]
 mod review_tests;

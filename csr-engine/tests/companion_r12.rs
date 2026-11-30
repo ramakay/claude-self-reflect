@@ -427,7 +427,7 @@ fn bridge_off_vendor_usage_and_room_now_labels_and_tap_to_bridge_work() {
 
     // Bridge-on-top when a live run is active (Item 8).
     assert_eq!(
-        m.cards.first().map(|c| c.title),
+        m.cards.get(1).map(|c| c.title),
         Some("Bridge overview"),
         "expected Bridge card on top when live run is active: {:?}",
         m.cards

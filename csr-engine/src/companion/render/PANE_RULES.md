@@ -12,8 +12,10 @@ is checked by `tests/pane_contract.rs` for every fixture, pane size and theme. A
    not fit gives way (rule 4); it never shrinks the type. The dreamer card keeps to 30% of that
    height: a long question or status loses its last lines ("…"), never grows the canvas.
 3. **Tiers.** T0 is never folded: the dreamer card (hero), the home Bridge card, the Context card on Usage, an open section or
-   page, the stack row and the open accordion card. T1 never folds and stays small: notice,
-   agents bar, empty-session help. T2 folds into the stack: the two lists (What confused the agent,
+   page, the stack row and the open accordion card. T1 never folds and stays small: the
+   header (HEADER1: one row naming this pane's session and its `ctx N%` on every page, a second row
+   with the room's lead, team and asks while the bridge has another session; a tap or `T` opens the
+   Team sheet; every card starts under it), notice, agents bar, empty-session help. T2 folds into the stack: the two lists (What confused the agent,
    Should be a skill / memory / tool), the Lost and found card (one row: this session's newest open
    thread, drawn only while one is open, after Should be and before the story; it folds with the
    lists and a tap on it opens that thread's handoff popup), the story (Where the work stands) and

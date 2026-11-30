@@ -1846,7 +1846,7 @@ fn repository_history_fills_the_last_card_without_expanding_card_gaps() {
                 .iter()
                 .find(|card| card.title == "Bridge overview")
                 .unwrap();
-            assert!((bridge.top - (16. + m.dream) - 12.).abs() < 0.1);
+            assert!((bridge.top - (m.cards[1].top + m.dream) - 12.).abs() < 0.1);
             let (help_y, help_h) = m.help_region.unwrap();
             assert!((help_y - (bridge.top + bridge.height) - 12.).abs() < 0.1);
             assert!(m.history_rows >= 5, "{cols}x{rows}: {}", m.history_rows);
@@ -2253,7 +2253,7 @@ fn l_t_v_and_i_each_change_the_picture_through_the_keys_the_footer_names() {
         let m = pane.instrument_metrics.as_ref().unwrap();
         assert_eq!(
             m.cards.iter().map(|c| c.title).collect::<Vec<_>>(),
-            ["Context"]
+            ["header", "Context"]
         );
         assert!(m.dash.is_some(), "{cols}x{rows}: Usage shows the outlook");
         assert!(pane.key("i"));
@@ -2579,7 +2579,7 @@ fn a_click_on_row_n_of_five_opens_n_of_five_in_the_text_and_the_picture() {
         pane.click(row, 4, NOW);
         let copy = opened_at(&mut pane, cols, rows);
         pane.key("escape");
-        if let Some(copy) = copy {
+        if let Some(copy) = copy.filter(|c| !c.contains("\tyou\t")) {
             if !copy.contains(" row number ") {
                 // The Lost and found card and the Context card's rows open a handoff (a thread's
                 // or what CSR told Claude): both are "## Pick up a quiet thread: ..." prompts and
@@ -3103,7 +3103,7 @@ fn text_stays_at_the_width_fit_until_nothing_else_can_go_and_freed_room_is_used(
 }
 
 fn card_titles(shot: &OwnerShot) -> Vec<&'static str> {
-    shot.metrics.cards.iter().map(|c| c.title).collect()
+    shot.metrics.cards[1..].iter().map(|c| c.title).collect()
 }
 fn legend_keys(pane: &Pane, rows: usize) -> Vec<String> {
     pane.acts[&(rows - 1)]["keys"]
@@ -3140,7 +3140,7 @@ fn l_and_t_open_pages_that_differ_from_each_other_and_from_the_dashboard() {
             assert_eq!(card_titles(&changes), ["Changes"], "{at}");
             assert_eq!(card_titles(&monologue), ["Monologue"], "{at}");
             for page in [&changes, &monologue] {
-                let card = &page.metrics.cards[0];
+                let card = &page.metrics.cards[1];
                 assert!(card.body_rows >= 3, "{at}: {} rows", card.body_rows);
                 // The page fills the pane down to the key row's gap.
                 assert!(

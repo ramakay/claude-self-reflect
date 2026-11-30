@@ -55,6 +55,19 @@ pub enum BridgeCmd {
         #[arg(long)]
         json: bool,
     },
+    /// List every session in this folder's room: name, vendor, role, context, state and id.
+    /// Read-only; run it instead of asking peers to broadcast who they are.
+    Team {
+        /// Folder inside the repository (default: current directory).
+        #[arg(long)]
+        cwd: Option<PathBuf>,
+        /// The asking session's id, marked `you`.
+        #[arg(long)]
+        session: Option<String>,
+        /// Print JSON output.
+        #[arg(long)]
+        json: bool,
+    },
     /// Name a folder that is not a git repository so it gets its own room.
     Room {
         #[command(subcommand)]
@@ -169,6 +182,11 @@ pub fn run(args: &BridgeArgs) -> Result<()> {
             Ok(())
         }
         BridgeCmd::Status { cwd, json: as_json } => run_status(&keep, cwd.as_deref(), *as_json),
+        BridgeCmd::Team {
+            cwd,
+            session,
+            json: as_json,
+        } => super::team::run_cli(&keep, cwd.as_deref(), session.as_deref(), *as_json),
         BridgeCmd::Room { command } => run_room(&keep, command),
         BridgeCmd::SetupHandoffState { enabling_bridge } => {
             if scope::consent_state(&keep).unwrap_or(*enabling_bridge) {
