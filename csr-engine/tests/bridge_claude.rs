@@ -95,6 +95,9 @@ fn flush_failure_never_marks_pushed_and_all_three_delivery_tiers_obey_limits() {
         100.0,
     )
     .unwrap();
+    // claude-host is past its first prompt: the room brief is spent, so the prompt tier below
+    // carries the 512 B push this test measures.
+    store.mark_briefed("claude-host", 100.0).unwrap();
 
     // Publish 4 addressed items to claude-host (4th is urgent) + 1 broadcast blocker.
     for i in 0..4 {

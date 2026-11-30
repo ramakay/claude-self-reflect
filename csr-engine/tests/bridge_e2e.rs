@@ -81,6 +81,9 @@ fn enroll(
             true,
         )
         .unwrap();
+    // These sessions are past their first prompt: the room brief (NEWSESSION1) is spent, so each
+    // prompt below carries the 512 B push this file tests.
+    store.mark_briefed(session, now).unwrap();
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -52,7 +52,17 @@ fn start(
         )
         .unwrap();
     }
-    let event = serde_json::json!({"session_id":"fixture", "conversationId":"fixture", "cwd":repo});
+    let mut event =
+        serde_json::json!({"session_id":"fixture", "conversationId":"fixture", "cwd":repo});
+    if provider == "codex" {
+        // Codex reads an interactive session from its rollout's `session_meta.originator`
+        // (NEWSESSION1 design M6); the pane opens only for `codex-tui`.
+        let rollout = home.join("rollout-fixture.jsonl");
+        let meta = serde_json::json!({"type":"session_meta",
+            "payload":{"id":"fixture","originator":"codex-tui","cwd":repo}});
+        fs::write(&rollout, format!("{meta}\n")).unwrap();
+        event["transcript_path"] = serde_json::json!(rollout);
+    }
     fs::write(home.join("event"), event.to_string()).unwrap();
     let shell = home.join(provider);
     fs::copy(std::env::current_exe().unwrap(), &shell).unwrap();
@@ -80,10 +90,14 @@ esac"#).unwrap();
     .env("CSR_TEST_PROVIDER", provider)
     .env("HERDR_BIN_PATH", &herdr)
     .env_remove("HERDR_PANE_ID")
+    .env_remove("HERDR_SOCKET_PATH")
     .env_remove("CSR_NO_PANE")
     .env_remove("CSR_BRIDGE_RUN");
     if let Some(cols) = cols {
+        // The seat finder takes the hook's own pane only with both herdr variables set; a run
+        // outside herdr must not depend on the caller's.
         cmd.env("HERDR_PANE_ID", "parent")
+            .env("HERDR_SOCKET_PATH", home.join("herdr.sock"))
             .env("COLS", cols.to_string());
     }
     let mut master = -1;
@@ -126,6 +140,9 @@ fn only_interactive_indexed_provider_sessions_split_once() {
     for (provider, headless) in [("codex", "exec"), ("agy", "-p")] {
         let (log, err) = start(provider, None, true, false, true, Some(160));
         assert!(!log.is_empty(), "{provider}: {err}");
+        // NEWSESSION1: no width gate; a 108-column herdr tab gets the pane too.
+        let (log, err) = start(provider, None, true, false, true, Some(108));
+        assert!(!log.is_empty(), "{provider} at 108 columns: {err}");
         let (log, err) = start(provider, None, true, false, true, None);
         assert!(log.is_empty());
         assert!(err.contains(&format!(
@@ -136,11 +153,13 @@ fn only_interactive_indexed_provider_sessions_split_once() {
             (None, false, false, true, 160),
             (None, true, true, true, 160),
             (None, true, false, false, 160),
-            (None, true, false, true, 143),
         ] {
-            assert!(start(provider, mode, tty, reader, indexed, Some(width))
-                .0
-                .is_empty());
+            assert!(
+                start(provider, mode, tty, reader, indexed, Some(width))
+                    .0
+                    .is_empty(),
+                "{provider} {mode:?} tty={tty} reader={reader} indexed={indexed}"
+            );
         }
     }
 }
