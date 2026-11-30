@@ -324,15 +324,17 @@ pub(crate) fn scan(projects: &Path, store: &BridgeStore, room: Option<&str>, now
     wrote
 }
 
-/// Found `subagents` folders, and misses with their time, per `(projects, parent)`.
+/// The project folder holding each parent's transcript, and misses with their time, per
+/// `(projects, parent)`.
 type DirCache = HashMap<(PathBuf, String), (Option<PathBuf>, f64)>;
 static DIRS: OnceLock<Mutex<DirCache>> = OnceLock::new();
-/// A parent with no `subagents` folder is looked for again after this long.
+/// A parent with no transcript in any project folder is looked for again after this long.
 const MISS_RETRY_SECS: f64 = 30.0;
 
-/// `<projects>/<any project>/<parent>/subagents`. A hit is kept while the folder exists; a
-/// miss is kept for `MISS_RETRY_SECS`, so the 2 s timer does not list the projects folder
-/// for every parent on every tick.
+/// `<project>/<parent>/subagents`, where `<project>` holds `<parent>.jsonl` (or the
+/// `<parent>` folder). The project folder is cached; the `subagents` folder is stat'ed on
+/// every call, so a session's first child shows on the next tick. A parent with no
+/// transcript yet is looked for again after `MISS_RETRY_SECS`.
 fn subagents_dir(projects: &Path, parent: &str, now: f64) -> Option<PathBuf> {
     let cache = DIRS.get_or_init(Mutex::default);
     let key = (projects.to_path_buf(), parent.to_owned());
@@ -341,22 +343,25 @@ fn subagents_dir(projects: &Path, parent: &str, now: f64) -> Option<PathBuf> {
         .unwrap_or_else(|e| e.into_inner())
         .get(&key)
         .cloned();
-    match cached {
-        Some((Some(dir), _)) if dir.is_dir() => return Some(dir),
+    let project = match cached {
+        Some((Some(project), _)) if project.is_dir() => Some(project),
         Some((None, at)) if (now - at).abs() < MISS_RETRY_SECS => return None,
-        _ => {}
-    }
-    let found = fs::read_dir(projects)
-        .ok()?
-        .flatten()
-        .map(|e| e.path().join(parent).join("subagents"))
-        .find(|dir| dir.is_dir());
-    let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
-    if cache.len() > 4096 {
-        cache.clear();
-    }
-    cache.insert(key, (found.clone(), now));
-    found
+        _ => {
+            let found = fs::read_dir(projects)
+                .ok()?
+                .flatten()
+                .map(|e| e.path())
+                .find(|p| p.join(format!("{parent}.jsonl")).is_file() || p.join(parent).is_dir());
+            let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
+            if cache.len() > 4096 {
+                cache.clear();
+            }
+            cache.insert(key, (found.clone(), now));
+            found
+        }
+    };
+    let dir = project?.join(parent).join("subagents");
+    dir.is_dir().then_some(dir)
 }
 
 #[cfg(test)]

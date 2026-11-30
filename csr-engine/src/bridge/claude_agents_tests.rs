@@ -543,3 +543,18 @@ fn a_parent_that_left_ends_its_children_and_depth_two_keeps_its_parent_agent() {
     // A scan finds no live parent and writes nothing.
     assert_eq!(scan(&rig.projects, &rig.store, None, NOW + 61.0), 0);
 }
+
+#[test]
+fn a_sessions_first_child_shows_on_the_next_scan() {
+    let rig = rig();
+    enroll_lead(&rig);
+    // The lead's transcript exists; its `subagents` folder does not yet.
+    let project = rig.projects.join("-private-tmp-throwaway-p1");
+    fs::create_dir_all(&project).unwrap();
+    fs::write(project.join(format!("{LEAD}.jsonl")), "{}\n").unwrap();
+    assert_eq!(scan(&rig.projects, &rig.store, None, NOW), 0);
+    // The first spawn writes the folder and the meta file; the next 2 s tick finds it.
+    write_meta(&rig, LEAD, CHILD, opus_meta());
+    set_mtime(&meta_path(&rig, LEAD, CHILD), NOW + 1.0);
+    assert_eq!(scan(&rig.projects, &rig.store, None, NOW + 2.0), 1);
+}
