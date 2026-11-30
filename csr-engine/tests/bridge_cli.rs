@@ -392,6 +392,11 @@ grants.command=["git -C {{worktree}} status"]
             .env("HERDR_TAB_ID", "inherited-tab")
             .env("HERDR_WORKSPACE_ID", "inherited-workspace")
             .env("CSR_NO_PANE", "0")
+            // A CI runner has no git identity, and HOME here is the fixture root.
+            .env("GIT_AUTHOR_NAME", "Fixture")
+            .env("GIT_AUTHOR_EMAIL", "fixture@invalid")
+            .env("GIT_COMMITTER_NAME", "Fixture")
+            .env("GIT_COMMITTER_EMAIL", "fixture@invalid")
             .env("CLAUDE_CODE_SESSION_ID", "must-be-unset")
             .env("CODEX_COMPANION_SESSION_ID", "must-be-unset");
         cmd
