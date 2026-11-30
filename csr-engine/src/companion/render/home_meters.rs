@@ -11,8 +11,30 @@ const LANES: [(Vendor, &str); 3] = [
     (Vendor::Antigravity, "Gemini"),
 ];
 
+const MIN_PITCH: f32 = 25.;
+/// Row pitch the compact Home card asks for (`roomy_height`): the label's cap height and
+/// descender, 7 pt to the bar, the bar and 3 pt before the next label.
+const ROOMY_PITCH: f32 = 28.;
+
 pub(super) fn min_height() -> f32 {
-    3. * 25. + 4.
+    3. * MIN_PITCH + 4.
+}
+
+/// The height of the stacked meters with full spacing, for a card that can spend it.
+pub(super) fn roomy_height() -> f32 {
+    3. * ROOMY_PITCH + 4.
+}
+
+/// Space above a label's cap height, the distance from its baseline to the top of its bar and
+/// the bar's height, for a row of `row_pitch` pt. The gap to the bar is more than the label's
+/// descender (about 0.22 of its size, 3.6 pt), so the bar never touches the letters; a row
+/// under `ROOMY_PITCH` (the card at its least height) takes a point off the top and the bar.
+fn row_spacing(row_pitch: f32) -> (f32, f32, f32) {
+    match row_pitch {
+        p if p >= 48. => (2., 7., 7.),
+        p if p >= ROOMY_PITCH => (2., 7., 5.),
+        _ => (1., 7., 4.),
+    }
 }
 
 pub(super) fn label_for(
@@ -81,20 +103,19 @@ pub(super) fn draw(
     t: &Tokens,
 ) -> f32 {
     let [x, y, w, avail_h] = rect;
-    let row_pitch = (avail_h / 3.).clamp(25., 76.);
+    let row_pitch = (avail_h / 3.).clamp(MIN_PITCH, 76.);
     let body_size = theme::row_body_size();
     let st = sans(body_size, t.medium);
     let icon_size = 18.;
     let text_x = x + 22.;
     let avail_w = (w - 22.).max(40.);
     let colors = [t.dream, t.asked, t.sky];
-    let bar_h = if row_pitch >= 48. { 7. } else { 5. };
-    let bar_gap = if row_pitch >= 34. { 7. } else { 4. };
+    let (top_pad, bar_gap, bar_h) = row_spacing(row_pitch);
     let cap_h = f.cap(st);
 
     for (i, ((vendor, name), gauge)) in LANES.into_iter().zip(weekly).enumerate() {
         let row_y = y + i as f32 * row_pitch;
-        let baseline = row_y + cap_h + 2.;
+        let baseline = row_y + cap_h + top_pad;
         let (text, left, stale, missing) =
             label_for(name, gauge, now, |s| f.width(s, st) <= avail_w);
         vendor_marks::before(canvas, vendor, text_x, baseline - cap_h / 2., icon_size, t);
