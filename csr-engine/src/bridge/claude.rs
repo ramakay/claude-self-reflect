@@ -19,7 +19,8 @@
 //!   prompt if subscribed, and emits ≤ 2 items / ≤ 512 B `[[CSR:BRIDGE]]` block,
 //!   marking `pushed` ONLY after stdout flush succeeds.
 //!
-//! Always fail-open, 10 ms SQLite busy wait, subagents skipped everywhere.
+//! Always fail-open, 10 ms SQLite busy wait. A subagent's `PostToolUse` branches to
+//! `claude_agents` (child capture and child delivery); every other path skips subagents.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -294,6 +295,9 @@ pub fn on_post_tool_use_at(
     touched_paths: &[String],
     now: f64,
 ) -> usize {
+    if input.subagent().is_some() {
+        return super::claude_agents::on_post_tool_use(keep, input, touched_paths, now);
+    }
     let Some(sid) = session_id(input) else {
         return 0;
     };
@@ -398,6 +402,9 @@ pub fn deliver_mid_turn_at(
     writer: &mut impl Write,
     now: f64,
 ) -> bool {
+    if input.subagent().is_some() {
+        return super::claude_agents::deliver_mid_turn(keep, input, writer, now);
+    }
     let Some(sid) = session_id(input) else {
         return false;
     };

@@ -497,3 +497,33 @@ fn open_adds_the_table_to_a_database_without_it() {
         .upsert_agent(&child("lead", "a1", &room, NOW))
         .unwrap());
 }
+
+#[test]
+fn a_hook_reopened_row_beats_an_older_finish() {
+    let (_dir, _keep, store) = test_store();
+    let room = room_id("/repo");
+    enroll(&store, "lead", &room, NOW);
+    // The meta file says finished at +10.
+    let mut meta = child("lead", "a1", &room, NOW);
+    meta.last_seen = NOW + 10.0;
+    meta.finished_at = Some(NOW + 10.0);
+    assert!(store.upsert_agent(&meta).unwrap());
+    // A hook event at +100: the child was resumed.
+    assert!(store
+        .upsert_agent(&child("lead", "a1", &room, NOW + 100.0))
+        .unwrap());
+    assert_eq!(only(&store, &room, NOW + 100.0).finished_at, None);
+    // The scan reads the same stale meta file again: its finish is older than the last write.
+    assert!(!store.upsert_agent(&meta).unwrap());
+    let got = only(&store, &room, NOW + 101.0);
+    assert_eq!(got.finished_at, None);
+    assert_eq!(got.last_seen, NOW + 100.0);
+    // A finish at or after the last write still lands.
+    meta.last_seen = NOW + 200.0;
+    meta.finished_at = Some(NOW + 200.0);
+    assert!(store.upsert_agent(&meta).unwrap());
+    assert_eq!(
+        only(&store, &room, NOW + 201.0).finished_at,
+        Some(NOW + 200.0)
+    );
+}
