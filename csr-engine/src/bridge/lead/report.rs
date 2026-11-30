@@ -69,8 +69,9 @@ pub(super) fn quotas(
     keep: &Path,
     taker: Option<Provider>,
     labels: &BTreeMap<String, String>,
+    lead_gone: bool,
 ) -> Result<Quotas> {
-    quotas_at(cfg, keep, taker, labels, store::now_secs())
+    quotas_with(cfg, keep, taker, labels, store::now_secs(), lead_gone)
 }
 
 pub(super) fn quotas_at(
@@ -79,6 +80,19 @@ pub(super) fn quotas_at(
     taker: Option<Provider>,
     labels: &BTreeMap<String, String>,
     now: f64,
+) -> Result<Quotas> {
+    quotas_with(cfg, keep, taker, labels, now, false)
+}
+
+/// `lead_gone`: the old lead is gone or absent, so an unknown meter does not refuse the take
+/// (NEWSESSION1). A known reading under the floor still does.
+fn quotas_with(
+    cfg: &Config,
+    keep: &Path,
+    taker: Option<Provider>,
+    labels: &BTreeMap<String, String>,
+    now: f64,
+    lead_gone: bool,
 ) -> Result<Quotas> {
     let mut rows = Vec::new();
     let mut available = BTreeMap::new();
@@ -121,6 +135,7 @@ pub(super) fn quotas_at(
         let mut margin = None::<f64>;
         let mut allowed = true;
         let mut missing = false;
+        let mut known_low = false;
         for name in names {
             let (left, reset, floor, blocked) = match &cfg.gates[&name] {
                 Gate::Reading {
@@ -165,6 +180,8 @@ pub(super) fn quotas_at(
                 Gate::BuilderFree { .. } => continue,
             };
             allowed &= !blocked;
+            // A refusal the meter actually read, as opposed to a meter nobody could read.
+            known_low |= blocked && left.is_some();
             if let Some(left) = left {
                 if tightest.as_ref().is_none_or(|(pct, _)| left < *pct) {
                     tightest = Some((left, reset));
@@ -172,6 +189,7 @@ pub(super) fn quotas_at(
                 if let Some(floor) = floor {
                     margin = Some(margin.map_or(left - floor, |m| m.min(left - floor)));
                     allowed &= left > floor;
+                    known_low |= left <= floor;
                 }
             } else if floor.is_some() {
                 missing = true;
@@ -183,7 +201,7 @@ pub(super) fn quotas_at(
             .map(|v| format!("{v:.1}% left"))
             .unwrap_or_else(|| "weekly quota unknown".into());
         ensure!(
-            Some(provider) != taker || allowed,
+            Some(provider) != taker || allowed || (lead_gone && !known_low),
             "{display} cannot take the lead. {amount}. Check the weekly gate."
         );
         if let Some(left) = left {
@@ -348,7 +366,7 @@ pub(crate) fn render(
             let cfg = config::load(keep, &root)?.config;
             (
                 "Room handoff after compaction".into(),
-                quotas(&cfg, keep, None, &state.labels)?.summary,
+                quotas(&cfg, keep, None, &state.labels, false)?.summary,
                 state.lead.provider,
             )
         }

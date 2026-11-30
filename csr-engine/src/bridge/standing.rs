@@ -6,11 +6,15 @@
 #![allow(dead_code)] // I1: callers land in steps 2 and 3.
 
 use super::{
-    item::Origin,
-    store::{BridgeStore, Mode},
+    item::{Origin, Provider},
+    lead::{self, RoomLead},
+    scope,
+    store::{BridgeStore, Mode, SessionRecord},
 };
+use crate::process::CommandDeadline;
 use anyhow::Result;
-use std::path::Path;
+use rusqlite::OptionalExtension;
+use std::{path::Path, time::Duration};
 
 /// Where the recorded lead stands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,6 +43,13 @@ pub(crate) struct LeadView {
     pub driver: Option<Origin>,
 }
 
+/// A lead with no tty of its own (a Codex TUI on the shared daemon, or a row with no pid) is
+/// live while it shows a sign of life inside this window.
+const SHARED_HOST_QUIET_SECS: f64 = 1800.;
+/// A headless lead with no known driver reads as between turns this long after its last sign of
+/// life. Also the pidless window. Same 15 minutes as `lead::check_idle`.
+const NO_DRIVER_SECS: f64 = 900.;
+
 /// Read the room's lead record and say where it stands. `None`: no record.
 pub(crate) fn standing(
     keep: &Path,
@@ -46,8 +57,197 @@ pub(crate) fn standing(
     room: &str,
     now: f64,
 ) -> Result<Option<LeadView>> {
-    let _ = (keep, db, room, now);
-    todo!("NEWSESSION1 step 2: standing()")
+    let Some(rec) = lead::record(keep, room)? else {
+        return Ok(None);
+    };
+    of_record(db, room, &rec, now).map(Some)
+}
+
+/// `standing()` for a record already read (the take path holds it under the room lock).
+pub(super) fn of_record(
+    db: &BridgeStore,
+    room: &str,
+    rec: &RoomLead,
+    now: f64,
+) -> Result<LeadView> {
+    let origin = rec.lead.clone();
+    let row = db.session_by_id(&origin.session)?;
+    let turn: Option<f64> = db.with_conn(|c| {
+        Ok(c.query_row(
+            "SELECT MAX(updated_at) FROM bridge_turns WHERE room = ?1 AND session = ?2",
+            rusqlite::params![room, origin.session],
+            |r| r.get(0),
+        )?)
+    })?;
+    let last_active = turn
+        .unwrap_or(rec.since)
+        .max(row.as_ref().map_or(rec.since, |r| r.last_seen))
+        .max(rec.since);
+    let mode = match rec.mode {
+        Some(mode) => mode,
+        None => presence_mode(db, &origin.session)?.unwrap_or(match origin.provider {
+            // An older record says nothing: a Claude lead is a person's session; a Codex or
+            // agy lead that ended is a headless run between turns (the owner's Codex exec lead).
+            Provider::Claude => Mode::Interactive,
+            Provider::Codex | Provider::Agy if rec.ended => Mode::Headless,
+            Provider::Codex | Provider::Agy => Mode::Interactive,
+        }),
+    };
+    let quiet = (now - last_active).max(0.);
+    let alive = match &row {
+        None => !rec.ended && quiet < NO_DRIVER_SECS,
+        Some(r) if r.left_at.is_some() => false,
+        Some(r) => match r.agent_pid {
+            Some(pid) if origin.provider == Provider::Codex && codex_shared_host(pid) => {
+                !rec.ended && quiet < SHARED_HOST_QUIET_SECS
+            }
+            Some(pid) => scope::is_agent_process_alive(pid, r.agent_started_at),
+            None => !rec.ended && quiet < NO_DRIVER_SECS,
+        },
+    };
+    let mut driver = None;
+    let standing = if rec.ended && mode == Mode::Interactive {
+        // A person's session that ended (quit, /clear) is gone even if its process lives on.
+        Standing::Gone
+    } else if alive {
+        Standing::Live
+    } else if mode == Mode::Interactive {
+        Standing::Gone
+    } else {
+        match &rec.driver {
+            Some(d) => {
+                if live_session(db, &d.session)?.is_some() {
+                    driver = Some(d.clone());
+                    Standing::BetweenTurns
+                } else {
+                    Standing::Gone
+                }
+            }
+            None => {
+                // An older record: the newest live session that led before drives it.
+                for sid in rec.previous.iter().rev().filter(|s| **s != origin.session) {
+                    if let Some(r) = live_session(db, sid)? {
+                        driver = Some(Origin {
+                            provider: r.provider,
+                            session: r.session,
+                            worktree: r.worktree,
+                        });
+                        break;
+                    }
+                }
+                if driver.is_some() || quiet < NO_DRIVER_SECS {
+                    Standing::BetweenTurns
+                } else {
+                    Standing::Gone
+                }
+            }
+        }
+    };
+    let label = rec
+        .info
+        .as_ref()
+        .map(|i| i.label.clone())
+        .filter(|l| !l.is_empty())
+        .unwrap_or_else(|| lead::label(origin.provider, None));
+    Ok(LeadView {
+        origin,
+        label,
+        standing,
+        last_active,
+        mode,
+        driver,
+    })
+}
+
+fn presence_mode(db: &BridgeStore, session: &str) -> Result<Option<Mode>> {
+    db.with_conn(|c| {
+        Ok(c.query_row(
+            "SELECT mode FROM bridge_presence WHERE session = ?1",
+            [session],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?
+        .map(|m| Mode::parse(&m)))
+    })
+}
+
+/// The session's row when it has not left and its own process is alive.
+fn live_session(db: &BridgeStore, session: &str) -> Result<Option<SessionRecord>> {
+    Ok(db.session_by_id(session)?.filter(|r| {
+        r.left_at.is_none()
+            && r.agent_pid
+                .is_some_and(|pid| scope::is_agent_process_alive(pid, r.agent_started_at))
+    }))
+}
+
+/// The command line of `pid`, or `None` when `ps` cannot say in time.
+fn command_line(pid: u32) -> Option<String> {
+    let out = std::process::Command::new("ps")
+        .args(["-ww", "-p", &pid.to_string(), "-o", "command="])
+        .output_with_deadline(Duration::from_millis(400))
+        .ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+}
+
+/// Whether a Codex agent pid is the shared `codex app-server` daemon (Codex 0.172.0 TUIs attach
+/// to it; every TUI thread then has the daemon's pid, so the pid says nothing about a thread).
+fn codex_shared_host(pid: u32) -> bool {
+    command_line(pid).is_some_and(|args| args.split_whitespace().any(|a| a == "app-server"))
+}
+
+/// How the agent process `pid` runs: a script (`codex exec`, `agy -p`, `claude -p`) or a
+/// person's terminal. Unknown reads as interactive, the old behavior.
+pub(super) fn process_mode(provider: Provider, pid: u32) -> Mode {
+    let Some(args) = command_line(pid) else {
+        return Mode::Interactive;
+    };
+    let headless = args.split_whitespace().skip(1).any(|arg| {
+        let flag = arg.split('=').next().unwrap_or(arg);
+        match provider {
+            Provider::Codex => arg == "exec",
+            Provider::Agy => matches!(flag, "-p" | "--print" | "--prompt"),
+            Provider::Claude => matches!(flag, "-p" | "--print"),
+        }
+    });
+    if headless {
+        Mode::Headless
+    } else {
+        Mode::Interactive
+    }
+}
+
+/// The live, enrolled session in `room` that started this headless process: the first process
+/// above the agent host in `chain` that is a live row of the room other than `me`.
+pub(super) fn driver_from_chain(
+    db: &BridgeStore,
+    room: &str,
+    me: &str,
+    chain: &[scope::ProcInfo],
+) -> Result<Option<Origin>> {
+    let Some(host) = chain
+        .iter()
+        .position(|p| scope::provider_of_comm(&p.comm).is_some())
+    else {
+        return Ok(None);
+    };
+    for p in &chain[host + 1..] {
+        let found = db.sessions_for_pid(p.pid)?.into_iter().find(|r| {
+            r.room == room
+                && r.session != me
+                && r.left_at.is_none()
+                && r.agent_started_at == Some(p.started_at_us)
+        });
+        if let Some(r) = found {
+            return Ok(Some(Origin {
+                provider: r.provider,
+                session: r.session,
+                worktree: r.worktree,
+            }));
+        }
+    }
+    Ok(None)
 }
 
 /// What a session should do next.

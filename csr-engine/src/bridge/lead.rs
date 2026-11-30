@@ -6,6 +6,7 @@ use super::{
     item::{self, ItemKind, Origin, Provider, Trust},
     run_state::{self, Run},
     scope::{self, BoundCaller},
+    standing::Standing,
     store::{self, BridgeStore, PublishRequest},
 };
 use crate::companion::private;
@@ -32,10 +33,10 @@ pub(super) use monitor::Duty;
 pub(super) struct RoomLead {
     pub lead: Origin,
     #[serde(default)]
-    info: Option<LeadInfo>,
+    pub(super) info: Option<LeadInfo>,
     pub launchers: BTreeMap<String, Origin>,
-    since: f64,
-    ended: bool,
+    pub(super) since: f64,
+    pub(super) ended: bool,
     closing_note: String,
     handoff: String,
     pending: bool,
@@ -52,7 +53,7 @@ pub(super) struct RoomLead {
     #[serde(default)]
     labels: BTreeMap<String, String>,
     #[serde(default)]
-    previous: Vec<String>,
+    pub(super) previous: Vec<String>,
     #[serde(default)]
     observers: BTreeMap<String, LeadInfo>,
     #[serde(default)]
@@ -351,19 +352,21 @@ fn legacy(runs: &[Run], room: &str) -> Result<Option<RoomLead>> {
 }
 
 fn check_idle(db: &BridgeStore, room: &str, previous: &RoomLead, now: f64) -> Result<()> {
-    if previous.ended {
-        return Ok(());
+    // NEWSESSION1: a gone lead is taken; a headless lead between turns is followed.
+    let view = super::standing::of_record(db, room, previous, now)?;
+    match view.standing {
+        Standing::Gone => return Ok(()),
+        Standing::BetweenTurns => bail!(
+            "{} is leading and is between turns{}. Follow it, or take the lead with --force.",
+            view.label,
+            view.driver
+                .map(|d| format!(" (driven by {})", identity::harness(d.provider)))
+                .unwrap_or_default()
+        ),
+        Standing::Live => {}
     }
     let origin = &previous.lead;
     let rec = db.session_by_id(&origin.session)?;
-    if rec.as_ref().is_some_and(|s| {
-        s.left_at.is_some()
-            || s.agent_pid
-                .zip(s.agent_started_at)
-                .is_some_and(|(pid, start)| !scope::is_agent_process_alive(pid, Some(start)))
-    }) {
-        return Ok(());
-    }
     let turn: Option<f64> = db.with_conn(|c| {
         Ok(c.query_row(
             "SELECT MAX(updated_at) FROM bridge_turns WHERE room=? AND session=?",
@@ -476,7 +479,19 @@ pub(crate) fn take(
             identity::load(db, origin)?.label,
         );
     }
-    let quotas = report::quotas(&cfg, keep, Some(caller.origin.provider), &labels)?;
+    // An unknown meter refuses only while the old lead still stands (NEWSESSION1).
+    let lead_gone = match &prior {
+        Some(p) => super::standing::of_record(db, &caller.room, p, now)?.standing == Standing::Gone,
+        None => true,
+    };
+    let quotas = report::quotas(&cfg, keep, Some(caller.origin.provider), &labels, lead_gone)?;
+    let taker = super::standing::process_mode(caller.origin.provider, host.pid);
+    let driver = match taker {
+        store::Mode::Headless => {
+            super::standing::driver_from_chain(db, &caller.room, &caller.origin.session, chain)?
+        }
+        store::Mode::Interactive => None,
+    };
     let guard = room_lock(keep, &caller.room, !force)?;
     let runs = run_state::list(keep)?;
     let latest = match record(keep, &caller.room)? {
@@ -508,15 +523,26 @@ pub(crate) fn take(
         runs: &runs,
         prior: latest,
     };
-    let state = transfer.record(now, labels, quotas, &message, TakeMode::Manual { force })?;
+    let mode = TakeMode::Manual {
+        force,
+        taker,
+        driver,
+    };
+    let state = transfer.record(now, labels, quotas, &message, mode)?;
     drop(guard);
     sync_states(keep, &runs, &state)?;
     Ok(state.handoff)
 }
 
 enum TakeMode {
-    Manual { force: bool },
-    Automatic { recovery_at: f64 },
+    Manual {
+        force: bool,
+        taker: store::Mode,
+        driver: Option<Origin>,
+    },
+    Automatic {
+        recovery_at: f64,
+    },
 }
 
 struct Transfer<'a> {
@@ -589,8 +615,14 @@ impl Transfer<'_> {
         state.pending = true;
         state.handoff = report;
         match mode {
-            TakeMode::Manual { force } => {
+            TakeMode::Manual {
+                force,
+                taker,
+                driver,
+            } => {
                 state.force_hold = force;
+                state.mode = Some(taker);
+                state.driver = driver;
                 if let Some(old) = prior
                     .as_ref()
                     .filter(|s| !force && s.lead.session != caller.origin.session)
