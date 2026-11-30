@@ -473,7 +473,7 @@ pub fn rows(d: &Detail, cols: usize) -> Vec<String> {
         // Pieces of one word each fill a row, so the wrap puts them on rows of their own.
         text::wrap(&spread.join(" "), width, 1000)
     };
-    if d.card == ObsCard::More {
+    if d.card == ObsCard::More && d.handed.is_none() {
         let mut out = wrap(&d.heading);
         out.extend(wrap(&d.line));
         if d.copied {
@@ -1425,11 +1425,12 @@ pub fn overlay(
     shown: f32,
     t: &Tokens,
 ) -> Vec<KeyBox> {
-    if d.card == ObsCard::More {
-        return overlay_more(canvas, f, d, height, shown, t);
-    }
+    // A sectioned view first: "What Self-Reflect used" rides the More card (csr_use.rs).
     if d.handed.is_some() {
         return overlay_handed(canvas, f, d, height, t).0;
+    }
+    if d.card == ObsCard::More {
+        return overlay_more(canvas, f, d, height, shown, t);
     }
     if d.lost.is_some() {
         return overlay_lost(canvas, f, d, height, t);

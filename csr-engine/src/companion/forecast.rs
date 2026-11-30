@@ -26,17 +26,28 @@ pub(super) fn pane_outlook(
     persist: bool,
 ) -> Value {
     let session = &kept["fields"]["rate_limits"];
+    // agy's kept reading joins the account's limits later in the frame (claude_quota.rs): read
+    // it here too, for its meter (vendor_meter.rs decides whether it is fresh).
+    let mut account = if limits.is_object() {
+        limits.clone()
+    } else {
+        json!({})
+    };
+    if account["agy"].is_null() && super::agy::enabled() {
+        account["agy"] = super::paths::read_json(&keep.join(super::agy::FILE));
+    }
     if persist {
         if let Some(at) = kept["at"].as_f64() {
             record(keep, at, session);
         }
+        super::vendor_meter::record_agy(keep, &account["agy"]);
     }
     let rates = if session.as_object().is_some_and(|v| !v.is_empty()) {
         session
     } else {
         limits
     };
-    outlook(keep, rates, (now / 60.).floor() * 60.)
+    outlook_with(keep, rates, &account, (now / 60.).floor() * 60.)
 }
 
 /// The least readings of the current window a forecast stands on.
@@ -113,10 +124,6 @@ pub(super) fn should_record(at: f64, last_at: f64, same: bool) -> bool {
 /// skipped. A reading equal to the window's last line, or too soon after it to say more, is not
 /// written.
 pub fn record(keep: &Path, at: f64, rate_limits: &Value) {
-    let path = keep.join(FILE);
-    let Ok(mut memo) = MEMO.lock() else {
-        return;
-    };
     for (_, kind, _) in WINDOWS {
         let window = &rate_limits[kind];
         let (Some(used), Some(resets)) = (
@@ -127,29 +134,39 @@ pub fn record(keep: &Path, at: f64, rate_limits: &Value) {
         ) else {
             continue;
         };
-        if !at.is_finite() || at <= 0. {
-            continue;
+        record_one(keep, at, kind, used, resets);
+    }
+}
+
+/// Append one reading of one window of any vendor (`kind` names it: `seven_day`, `codex:weekly`,
+/// `agy:Gemini Models:weekly`), by the same rules as `record`.
+pub(super) fn record_one(keep: &Path, at: f64, kind: &str, used: f64, resets: f64) {
+    if !at.is_finite() || at <= 0. || !used.is_finite() || used < 0. || !resets.is_finite() {
+        return;
+    }
+    let path = keep.join(FILE);
+    let Ok(mut memo) = MEMO.lock() else {
+        return;
+    };
+    let now = Sample { at, used, resets };
+    let key = (path.clone(), kind.to_owned());
+    let last = memo.get(&key).copied().or_else(|| last_of(&path, kind));
+    if let Some(last) = last {
+        let same = last.used == used && (last.resets - resets).abs() < SAME_WINDOW;
+        if !should_record(at, last.at, same) {
+            memo.insert(key, last);
+            return;
         }
-        let now = Sample { at, used, resets };
-        let key = (path.clone(), kind.to_owned());
-        let last = memo.get(&key).copied().or_else(|| last_of(&path, kind));
-        if let Some(last) = last {
-            let same = last.used == used && (last.resets - resets).abs() < SAME_WINDOW;
-            if !should_record(at, last.at, same) {
-                memo.insert(key, last);
-                continue;
-            }
-        }
-        let line = format!("{}\n", line_of(kind, &now));
-        if private::append(&path, &line, keep).is_ok() {
-            memo.insert(key, now);
-        }
+    }
+    let line = format!("{}\n", line_of(kind, &now));
+    if private::append(&path, &line, keep).is_ok() {
+        memo.insert(key, now);
     }
 }
 
 /// Every line of the file in the last nine days, by window kind. The parse is kept until the file
 /// changes, so a frame that asks again reads nothing.
-fn history(keep: &Path, now: f64) -> Vec<(String, Sample)> {
+pub(super) fn history(keep: &Path, now: f64) -> Vec<(String, Sample)> {
     type Hit = (std::time::SystemTime, u64, Vec<(String, Sample)>);
     static CACHE: LazyLock<Mutex<HashMap<PathBuf, Hit>>> =
         LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -402,22 +419,97 @@ impl Past {
     }
 }
 
-/// One window as the card says it.
-struct Row {
-    code: &'static str,
-    name: &'static str,
-    used: f64,
-    resets: f64,
+/// One window as the card says it: Claude's, or another vendor's (vendor_meter.rs).
+#[derive(Clone, Debug)]
+pub(super) struct Row {
+    pub(super) code: String,
+    pub(super) name: String,
+    /// The window's length in seconds.
+    pub(super) len: f64,
+    pub(super) used: f64,
+    pub(super) resets: f64,
     /// The figure the card stands on. `None` while the window is early: nothing is projected.
-    estimate: Option<Estimate>,
-    early: bool,
+    pub(super) estimate: Option<Estimate>,
+    pub(super) early: bool,
     past: Option<Past>,
+    /// How many readings of this window the history holds (the newest included).
+    pub(super) seen: usize,
 }
 
 impl Row {
+    /// The row for one window of `kind` read at `used` with its reset at `resets`, from the
+    /// history `rows`; `None` when the reset is past or further off than the window is long.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn of(
+        rows: &[(String, Sample)],
+        kind: &str,
+        code: &str,
+        name: &str,
+        len: f64,
+        used: f64,
+        resets: f64,
+        now: f64,
+    ) -> Option<Row> {
+        if !(used.is_finite() && used >= 0. && resets.is_finite()) {
+            return None;
+        }
+        if resets <= now || resets - now > len {
+            return None;
+        }
+        // Readings of this window by the second they were taken: two panes writing the same
+        // reading are one reading.
+        let seen = rows
+            .iter()
+            .filter(|(k, s)| {
+                k == kind && (s.resets - resets).abs() < SAME_WINDOW && s.at <= now + 60.
+            })
+            .map(|(_, s)| s.at.floor() as i64)
+            .collect::<std::collections::BTreeSet<_>>()
+            .len()
+            .max(1);
+        let done = finished(rows, kind, len, resets, now);
+        let peaks: Vec<f64> = done.iter().map(|d| d.1).collect();
+        let early = is_early(1. - (resets - now) / len);
+        Some(Row {
+            code: code.to_owned(),
+            name: name.to_owned(),
+            len,
+            used,
+            resets,
+            // The math runs for every window, but an early one shows no figure from it.
+            estimate: estimate(len, used, resets, now, seen, &peaks).filter(|_| !early),
+            early,
+            past: Past::of(&done, len, resets),
+            seen,
+        })
+    }
+
+    /// Which window's words `Past` speaks in: a week's or a 5-hour window's.
+    fn span(&self) -> &'static str {
+        if self.len >= 86400. {
+            "7D"
+        } else {
+            "5H"
+        }
+    }
+
+    /// The row as the outlook's JSON has it.
+    pub(super) fn json(&self, now: f64) -> Value {
+        json!({
+            "code": self.code,
+            "name": self.name,
+            "used": self.used,
+            "sev": self.sev(),
+            "tick": self.estimate.map(|e| e.at_reset.clamp(0., 100.).round()),
+            "early": self.early,
+            "blended": self.estimate.is_some_and(|e| e.blended),
+            "line": self.line(now),
+        })
+    }
+
     /// The colour of its state by what it has used and where it is headed: amber from 75%, red
     /// from 90% or when it fills before its reset.
-    fn sev(&self) -> &'static str {
+    pub(super) fn sev(&self) -> &'static str {
         let reach = self
             .estimate
             .map_or(self.used, |e| e.at_reset.max(self.used));
@@ -431,7 +523,7 @@ impl Row {
         }
     }
 
-    fn line(&self, now: f64) -> String {
+    pub(super) fn line(&self, now: f64) -> String {
         let left = until(self.resets - now);
         if self.used >= 100. {
             return format!("Limit reached · resets in {left}");
@@ -440,7 +532,7 @@ impl Row {
         // that it is too soon. A prior is never worded as a measured pace.
         if self.early {
             return match self.past {
-                Some(past) => format!("Early · {} · resets in {left}", past.words(self.code)),
+                Some(past) => format!("Early · {} · resets in {left}", past.words(self.span())),
                 None => format!("Too early to tell · resets in {left}"),
             };
         }
@@ -462,8 +554,24 @@ impl Row {
 
 /// The sentence that heads the card and the colour it is in. It stands on the windows that are
 /// past their early stretch; an early window adds only what it has already used, never a guess.
-fn headline(rows: &[Row], now: f64) -> Option<(String, &'static str)> {
-    let first = rows.first()?;
+///
+/// The warnings stand on every vendor's windows (`vendors`: Codex, agy's groups), named as each
+/// vendor's (`Codex weekly`); with no warning the calm sentence is Claude's own, in Claude's words,
+/// and another vendor's only when no Claude window was read.
+pub(super) fn headline(
+    claude: &[Row],
+    vendors: &[Row],
+    now: f64,
+) -> Option<(String, &'static str)> {
+    let all: Vec<Row> = claude.iter().chain(vendors).cloned().collect();
+    if let Some(warning) = warning(&all, now) {
+        return Some(warning);
+    }
+    calm(if claude.is_empty() { vendors } else { claude }, now)
+}
+
+/// The red and amber sentences, from the window closest to its limit.
+fn warning(rows: &[Row], now: f64) -> Option<(String, &'static str)> {
     let soonest = rows
         .iter()
         .filter_map(|r| Some((r, r.estimate?.runs_out?)))
@@ -531,6 +639,17 @@ fn headline(rows: &[Row], now: f64) -> Option<(String, &'static str)> {
             ));
         }
     }
+    None
+}
+
+/// The quiet and calm sentences, when no window warns.
+fn calm(rows: &[Row], now: f64) -> Option<(String, &'static str)> {
+    let first = rows.first()?;
+    let reach = |r: &Row| r.estimate.map_or(r.used, |e| e.at_reset.max(r.used));
+    let worst = rows
+        .iter()
+        .filter(|r| !r.early)
+        .max_by(|a, b| reach(a).total_cmp(&reach(b)));
     if rows.iter().all(|r| r.estimate.is_none()) {
         // Every window is early, or has no pace yet: no verdict, only where it stands.
         if rows.iter().all(|r| r.early) {
@@ -573,6 +692,13 @@ fn headline(rows: &[Row], now: f64) -> Option<(String, &'static str)> {
 /// per window with its tick, and, for the layouts that still draw circles, the short caption
 /// under each as `{"5H": {"text", "out"}}` in `quota`. A window with no readings is not there.
 pub fn outlook(keep: &Path, rate_limits: &Value, now: f64) -> Value {
+    outlook_with(keep, rate_limits, &Value::Null, now)
+}
+
+/// `outlook`, with the other vendors' meters beside Claude's: the account reading `account`
+/// carries agy's (`agy`), the history file Codex's (vendor_meter.rs). Adds `vendors` (each other
+/// vendor's window, read or unknown) and `series` (each vendor's week, for the forecast plot).
+pub(super) fn outlook_with(keep: &Path, rate_limits: &Value, account: &Value, now: f64) -> Value {
     let rows = history(keep, now);
     let mut windows = vec![];
     for (code, kind, len) in WINDOWS {
@@ -585,57 +711,28 @@ pub fn outlook(keep: &Path, rate_limits: &Value, now: f64) -> Value {
         ) else {
             continue;
         };
-        if resets <= now || resets - now > len {
-            continue;
-        }
-        // Readings of this window by the second they were taken: two panes writing the same
-        // reading are one reading.
-        let seen = rows
-            .iter()
-            .filter(|(k, s)| {
-                k == kind && (s.resets - resets).abs() < SAME_WINDOW && s.at <= now + 60.
-            })
-            .map(|(_, s)| s.at.floor() as i64)
-            .collect::<std::collections::BTreeSet<_>>()
-            .len();
-        let done = finished(&rows, kind, len, resets, now);
-        let peaks: Vec<f64> = done.iter().map(|d| d.1).collect();
-        let early = is_early(1. - (resets - now) / len);
-        windows.push(Row {
-            code,
-            name: if code == "5H" { "5 Hour" } else { "Weekly" },
-            used,
-            resets,
-            // The math runs for every window, but an early one shows no figure from it.
-            estimate: estimate(len, used, resets, now, seen, &peaks).filter(|_| !early),
-            early,
-            past: Past::of(&done, len, resets),
-        });
+        let name = if code == "5H" { "5 Hour" } else { "Weekly" };
+        windows.extend(Row::of(&rows, kind, code, name, len, used, resets, now));
     }
     let mut quota = serde_json::Map::new();
     for r in &windows {
         if let Some(e) = r.estimate {
             let (text, out) = caption(&e, now);
             quota.insert(
-                r.code.into(),
+                r.code.clone(),
                 json!({"text": text::one_line(&text, 40), "out": out}),
             );
         }
     }
-    let head = headline(&windows, now);
+    let vendors = super::vendor_meter::meters(&rows, account, now);
+    let read: Vec<Row> = vendors.iter().filter_map(|m| m.row.clone()).collect();
+    let head = headline(&windows, &read, now);
     json!({
         "headline": head.map(|(text, sev)| json!({"text": text, "sev": sev})),
-        "windows": windows.iter().map(|r| json!({
-            "code": r.code,
-            "name": r.name,
-            "used": r.used,
-            "sev": r.sev(),
-            "tick": r.estimate.map(|e| e.at_reset.clamp(0., 100.).round()),
-            "early": r.early,
-            "blended": r.estimate.is_some_and(|e| e.blended),
-            "line": r.line(now),
-        })).collect::<Vec<_>>(),
+        "windows": windows.iter().map(|r| r.json(now)).collect::<Vec<_>>(),
         "quota": quota,
+        "vendors": vendors.iter().map(|m| m.json(now)).collect::<Vec<_>>(),
+        "series": super::vendor_meter::series(&rows, &windows, &vendors),
     })
 }
 

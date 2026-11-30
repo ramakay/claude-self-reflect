@@ -232,6 +232,7 @@ fn make_limit(group: &str, code: &str, label: &str, used: f64, at: Option<f64>) 
         label: label.to_string(),
         parts: Vec::new(),
         at,
+        unknown: false,
     }
 }
 

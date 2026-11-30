@@ -111,15 +111,16 @@ The main view is a stack of cards, top to bottom:
 | **Should be a skill / memory / tool** | Something you keep asking for, and where it could live | `o` |
 | **Lost and found** | Requests left open in this session and earlier ones | Click a row |
 | **Where the work stands** | The session story, refreshed as you work, and the files it touched | — |
-| **Usage and context** | Pace against your usage limits, and what fills the context window | `i` for the figure's facts |
+| **Usage and context** | Pace against each vendor's own weekly limit (Claude, Codex, Gemini), a forecast line per vendor to its reset, and what fills the context window | `i` for the figure's facts |
 
-The last two rows of the context card, **CSR handed over** and **Self-Reflect this session**, open **What CSR told Claude**.
+The **CSR handed over** row opens **What CSR told Claude**. The **Self-Reflect this session** row opens **What Self-Reflect used**.
 
 ### The pages behind the cards
 
 - **Monologue** (`t`): the session thinking out loud, newest first. Each row has a word for what happened: asked, tinkered, landed, delegated, heard back, made room (a compaction), wondered (a dream), left open. Click a left-open row for its handoff. `j`/`k` scroll; `t` or Esc goes back.
 - **Changes** (`l`): commits that changed files from your past work. When Claude opens one of those files, Self-Reflect can point to them. The key shows only when there are commits.
 - **What CSR told Claude**: every block Self-Reflect put in front of Claude this run, with its size in tokens. Claude reads it as history, not as tasks. `r` resumes from it, `c` copies it, Esc closes it.
+- **What Self-Reflect used**: what Self-Reflect spent or caused, by role. The dreamer and the pane runner come first; the pane runner makes no model calls. Then narratives, the compactions Self-Reflect started, what it injected into Claude's turns, its own lookups, and the bridge runs it routed to each lane and vendor. Each vendor is counted in its own week, with tokens split into fresh, cached and output. Every number is marked M (measured) or E (estimated, with its basis). Anything nobody counted says "not recorded", never 0. `j`/`k` scroll it.
 - **Should be a skill / memory / tool** (`o`): one proposal at a time, with your own words as evidence. `s` sends it to Claude, `c` copies it, `x` hides it, Tab shows the next one.
 
 ![The Monologue page](images/pane-monologue-10.webp)

@@ -1018,7 +1018,7 @@ fn the_csr_row_drops_each_part_that_has_no_data() {
     })
     .unwrap();
     assert!(
-        only_share.contains("0.4 pts of the weekly limit"),
+        only_share.contains("≈0.4% of Claude's week"),
         "{only_share}"
     );
     let none = row(&|c| {
@@ -1196,7 +1196,7 @@ fn csr_this_session_is_a_ring_to_each_measured_value_with_its_words_under_it() {
                     ("2", "2 compactions"),
                     ("~851k", "~851k tokens saved (est.)"),
                     ("4", "4 recalls used"),
-                    ("0.4", "0.4 pts of the weekly limit"),
+                    ("0.4%", "≈0.4% of Claude's week"),
                 ],
                 "{at}"
             );

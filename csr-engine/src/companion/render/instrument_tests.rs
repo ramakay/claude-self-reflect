@@ -466,3 +466,6 @@ mod mixed_tests;
 
 #[path = "instrument_tests/card_pane_tests.rs"]
 mod card_pane_tests;
+
+#[path = "instrument_tests/usage2_tests.rs"]
+mod usage2_tests;

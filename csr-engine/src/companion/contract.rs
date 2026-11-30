@@ -132,6 +132,18 @@ pub struct Limit {
     pub parts: Vec<(String, f64)>,
     /// Epoch seconds when this limit reading was observed (`None` when unknown).
     pub at: Option<f64>,
+    /// The vendor's meter has no current reading: `used` means nothing and is drawn as "?",
+    /// never as 0 (vendor_meter.rs).
+    pub unknown: bool,
+}
+
+/// What a column says of itself: its percent, or "unknown".
+pub fn used_text(l: &Limit) -> String {
+    if l.unknown {
+        "unknown".into()
+    } else {
+        format!("{:.0}%", l.used.round())
+    }
 }
 
 /// A window's state from its percent used: red from 90, amber from 75.
@@ -156,19 +168,111 @@ pub fn limits(c: &Composition) -> Vec<Limit> {
         c.figure["scoped_at"].as_f64().filter(|t| *t > 0.),
         c.now,
     );
-    out.extend(codex(c).map(|(n, line)| Limit {
-        code: "CX".into(),
-        name: "Codex 7D".into(),
-        used: n,
-        sev: sev_for(n),
-        line,
-        group: "Codex".into(),
-        label: "Weekly".into(),
-        at: c.codex_week["at"].as_f64().filter(|t| *t > 0.),
-        ..Limit::default()
-    }));
-    out.extend(super::agy::limits(&c.figure["agy"], c.now));
+    let vendors = array(&c.figure["vendors"]);
+    let meter = |code: &str| vendors.iter().find(|v| v["code"] == code);
+    match codex(c) {
+        Some((n, line)) => {
+            let mut limit = Limit {
+                code: "CX".into(),
+                name: "Codex 7D".into(),
+                used: n,
+                sev: sev_for(n),
+                line,
+                group: "Codex".into(),
+                label: "Weekly".into(),
+                at: c.codex_week["at"].as_f64().filter(|t| *t > 0.),
+                ..Limit::default()
+            };
+            if let Some(v) = meter("CX").filter(|v| v["known"] == true) {
+                // The pace and the projected tick are the forecast's, worded as Claude's are.
+                limit.tick = v["tick"].as_f64();
+                limit.sev = string(&v["sev"]).to_owned();
+                limit.line = format!("Codex · {}", string(&v["line"]));
+            }
+            out.push(limit);
+        }
+        // No rollout reading this frame: the history's, when its week is still running.
+        None => out.extend(meter("CX").map(|v| match v["used"].as_f64() {
+            Some(used) => Limit {
+                code: "CX".into(),
+                name: "Codex 7D".into(),
+                used,
+                sev: string(&v["sev"]).to_owned(),
+                tick: v["tick"].as_f64(),
+                line: format!("Codex · {}", string(&v["line"])),
+                group: "Codex".into(),
+                label: "Weekly".into(),
+                at: v["at"].as_f64(),
+                ..Limit::default()
+            },
+            None => unknown_limit(v, "Codex", "Codex 7D", c.now),
+        })),
+    }
+    let mut agy = super::agy::limits(&c.figure["agy"], c.now);
+    if agy.is_empty() {
+        for v in vendors
+            .iter()
+            .filter(|v| string(&v["code"]).starts_with("AGY-") && v["known"] == false)
+        {
+            let vendor = string(&v["vendor"]);
+            out.push(unknown_limit(
+                v,
+                &format!("agy {vendor}"),
+                &format!("agy {vendor} 7D"),
+                c.now,
+            ));
+        }
+    }
+    for limit in &mut agy {
+        let Some(v) = meter(&limit.code).filter(|v| v["known"] == true) else {
+            continue;
+        };
+        limit.tick = v["tick"].as_f64();
+        if v["tick"].is_number() {
+            limit.sev = string(&v["sev"]).to_owned();
+        }
+    }
+    // The group's one line (on its tightest column) adds where its week is headed.
+    for limit in agy.iter_mut().filter(|l| !l.line.is_empty()) {
+        let week = format!(
+            "{}-7D",
+            limit.code.trim_end_matches("-5H").trim_end_matches("-7D")
+        );
+        if let Some(at) = meter(&week).and_then(|v| v["at_reset"].as_f64()) {
+            if meter(&week).is_some_and(|v| v["runs_out"].is_number()) {
+                limit
+                    .line
+                    .push_str(" · on pace to run out before its weekly reset");
+            } else {
+                limit.line.push_str(&format!(
+                    " · on pace for ~{}% by its weekly reset",
+                    at.min(100.).round() as i64
+                ));
+            }
+        }
+    }
+    out.extend(agy);
     out
+}
+
+/// A vendor installed and seen before whose meter has no current reading: a column that says
+/// "unknown", never a 0.
+fn unknown_limit(v: &serde_json::Value, group: &str, name: &str, now: f64) -> Limit {
+    Limit {
+        code: string(&v["code"]).to_owned(),
+        name: name.to_owned(),
+        used: 0.,
+        sev: "quiet".into(),
+        line: format!(
+            "{group} · {}",
+            super::vendor_meter::unknown_line(v["at"].as_f64(), now)
+        ),
+        group: group.to_owned(),
+        label: "Weekly".into(),
+        at: v["at"].as_f64(),
+        unknown: true,
+        ..Limit::default()
+    }
 }
 
 /// Claude's windows: the forecast's, or with no outlook the bare quotas, with no pace.
@@ -193,6 +297,7 @@ fn claude_limits(c: &Composition) -> Vec<Limit> {
                 label: string(&w["name"]).to_owned(),
                 parts: vec![],
                 at: w["at"].as_f64().filter(|t| *t > 0.).or(claude_at),
+                unknown: false,
             })
             .collect();
     }
@@ -225,6 +330,7 @@ fn claude_limits(c: &Composition) -> Vec<Limit> {
                 label: name.to_owned(),
                 parts: vec![],
                 at: q["at"].as_f64().filter(|t| *t > 0.).or(claude_at),
+                unknown: false,
             }
         })
         .collect()
@@ -269,13 +375,17 @@ pub fn csr_parts(c: &Composition) -> Vec<(String, String, Option<f64>)> {
         ));
     }
     if let Some(share) = c.csr_cost.share.filter(|s| *s > 0.) {
-        let label = c.csr_cost.share_label();
-        // The share of the weekly limit is a real fraction of a real ring.
+        // The share of Claude's weekly limit is a real fraction of a real ring. It is the week's,
+        // not this session's, so its words name their own scope; never "pts" (10.1.3 T3.2).
         out.push((
-            label.clone(),
-            format!("{label} pts of the weekly limit"),
+            format!("{}%", c.csr_cost.share_label()),
+            format!("{} of Claude's week", c.csr_cost.week_label()),
             Some(share / 100.),
         ));
+    }
+    if out.is_empty() && c.csr_cost.uses.is_object() {
+        // Nothing measured for the session yet: the row still opens what Self-Reflect used.
+        out.push(("→".into(), "What it used, by role".into(), None));
     }
     out
 }
@@ -420,8 +530,12 @@ fn limits_card(c: &Composition) -> Option<Card> {
         .iter()
         .map(|w| Row {
             label: w.name.clone(),
-            value: (w.used / 100.).clamp(0., 1.),
-            text: format!("{:.0}%", w.used.round()),
+            value: if w.unknown {
+                0.
+            } else {
+                (w.used / 100.).clamp(0., 1.)
+            },
+            text: used_text(w),
             tone: w.sev.clone(),
         })
         .collect();
