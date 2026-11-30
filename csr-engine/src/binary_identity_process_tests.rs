@@ -104,6 +104,19 @@ fn registry_preserves_a_live_engine_with_a_superseded_identity() {
     // The OS reports the executable name, independently of the registry.
     let executable = dir.path().join("csr-engine");
     std::fs::copy("/bin/sleep", &executable).unwrap();
+    // The copy keeps Apple's platform signature, which macOS rejects outside a system
+    // path: it kills the process at exec and writes a crash report. Sign it ad hoc.
+    #[cfg(target_os = "macos")]
+    assert!(
+        std::process::Command::new("/usr/bin/codesign")
+            .args(["-s", "-", "-f"])
+            .arg(&executable)
+            .output()
+            .unwrap()
+            .status
+            .success(),
+        "ad-hoc signing the copied sleep failed"
+    );
     let old = dir.path().join("old");
     std::fs::write(&old, b"superseded image").unwrap();
     let old_identity = FileIdentity::capture(&old).unwrap();
@@ -111,7 +124,7 @@ fn registry_preserves_a_live_engine_with_a_superseded_identity() {
     // On Linux a parallel test can fork while the copy's write handle is still
     // open, so exec briefly fails with ETXTBSY. Retry that one error only.
     let mut attempt = 0;
-    let child = loop {
+    let mut child = loop {
         match std::process::Command::new(&executable)
             .arg("60")
             .stdin(std::process::Stdio::null())
@@ -127,6 +140,13 @@ fn registry_preserves_a_live_engine_with_a_superseded_identity() {
             Err(e) => panic!("spawn copied sleep: {e}"),
         }
     };
+    // A copy macOS refuses to run is killed at exec. Without this check the test
+    // would then be judged on a dead process.
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    assert!(
+        matches!(child.0.try_wait(), Ok(None)),
+        "the copied sleep must still be running"
+    );
     let pid = child.id();
     let path = write_record(dir.path(), pid, old_identity);
     let servers = live_mcp_servers(dir.path());
