@@ -45,6 +45,8 @@ pub(super) struct Room<'a> {
     origin: &'a Origin,
     now: f64,
     has_peer: bool,
+    /// A helper thread's id and its `data.agent` tag. Its edits are the parent's items.
+    agent: Option<(&'a str, Value)>,
 }
 
 impl<'a> Room<'a> {
@@ -63,7 +65,15 @@ impl<'a> Room<'a> {
             origin,
             now,
             has_peer,
+            agent: None,
         }
+    }
+
+    /// Publish this room's edits for helper thread `id`, tagged `data.agent = tag`, with an event
+    /// key that holds the helper id and no turn link (the turn is the helper's, not the parent's).
+    pub(super) fn for_agent(mut self, id: &'a str, tag: Value) -> Self {
+        self.agent = Some((id, tag));
+        self
     }
 
     pub(super) fn prompt(&self, text: &str, record: &Value, turn: Option<&str>) -> Result<()> {
@@ -190,7 +200,7 @@ impl<'a> Room<'a> {
         Ok(0)
     }
 
-    fn file_changes(
+    pub(super) fn file_changes(
         &self,
         item: &Value,
         turn: &str,
@@ -213,26 +223,31 @@ impl<'a> Room<'a> {
                 files.push(rel.clone());
             }
             if self.has_peer {
+                let mut data = json!({"path": rel, "tool": "apply_patch", "type": change["type"]});
+                let (event_key, turn) = match &self.agent {
+                    Some((agent_id, tag)) => {
+                        data["agent"] = tag.clone();
+                        (format!("codex:agent:{agent_id}:change:{id}:{rel}"), None)
+                    }
+                    None => (format!("codex:change:{id}:{rel}"), Some(turn)),
+                };
                 let req = PublishRequest {
                     room: self.room.into(),
                     origin: self.origin.clone(),
                     kind: ItemKind::FileChanged,
                     summary: format!("Edited {rel}"),
-                    data: json!({"path": rel, "tool": "apply_patch", "type": change["type"]}),
+                    data,
                     to: None,
                     body: change_diff(&rel, change).map(|diff| (BodyKind::Diff, diff)),
                     enforce_body_cap: false,
                     trust: Trust::Observed,
-                    event_key: format!("codex:change:{id}:{rel}"),
+                    event_key,
                     caused_by: None,
                     observed_at: at,
                     ttl_secs: None,
                 };
-                if sanitized(
-                    self.store
-                        .publish_at(req, Some(self.keep), Some(turn), self.now),
-                )?
-                .is_some_and(|outcome| outcome.created)
+                if sanitized(self.store.publish_at(req, Some(self.keep), turn, self.now))?
+                    .is_some_and(|outcome| outcome.created)
                 {
                     published += 1;
                 }
