@@ -1011,6 +1011,9 @@ fn model_price_matches_bare_aliases_and_full_ids_alike() {
     assert_eq!(model_price("claude-sonnet-5-5"), Some((2.0, 10.0)));
     assert_eq!(model_price("claude-haiku-5-5"), Some((0.10, 0.50)));
     assert_eq!(model_price("claude-fable-5-1"), Some((10.0, 50.0)));
+    // Fable 5.2 has its own card; it must not fall through to Fable 5's.
+    assert_eq!(model_price("claude-fable-5-2"), Some((8.0, 40.0)));
+    assert_eq!(model_price("claude-mythos-5-2"), Some((8.0, 40.0)));
     assert_eq!(model_price("haiku"), Some((0.10, 0.50)));
     assert_eq!(model_price("opus"), Some((4.0, 20.0)));
     assert_eq!(model_price("unknown"), None);
@@ -1029,8 +1032,9 @@ fn list_cost_uses_each_models_cache_read_rate() {
     assert!(close(list_cost_summed("claude-haiku-5-5", read_only), 0.01));
     assert!(close(
         list_cost_summed("claude-sonnet-5-5", read_only),
-        0.20
+        0.10
     ));
+    assert!(close(list_cost_summed("claude-fable-5-2", read_only), 0.20));
     assert!(close(list_cost_summed("claude-opus-5-5", read_only), 0.20));
     assert!(close(list_cost_summed("claude-fable-5-1", read_only), 0.25));
     assert!(close(list_cost_summed("claude-opus-5", read_only), 0.50));

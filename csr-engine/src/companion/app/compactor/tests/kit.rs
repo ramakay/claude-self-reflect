@@ -233,7 +233,9 @@ impl TestHost {
                 if let Some(skip) = s.skip {
                     return Ok(json!({ "skip": skip }));
                 }
-                Ok(json!({ "tokensBefore": s.ctx as u64, "tokensAfter": 21_000 }))
+                let usage = json!({ "input_tokens": 1_200, "output_tokens": 9_000,
+                    "cache_read_input_tokens": 190_000, "cache_creation_input_tokens": 0 });
+                Ok(json!({ "tokensBefore": s.ctx as u64, "tokensAfter": 21_000, "usage": usage }))
             }
             "session.append" => {
                 let text = first["message"]["content"][0]["text"]

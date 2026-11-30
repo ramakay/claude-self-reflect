@@ -175,6 +175,9 @@ async fn attended_at_a_seam_a_20_s_countdown_with_compact_now_and_cancel_then_th
         "per_turn": 17 });
     assert!(has(&last, want));
     assert!(last["took_ms"].is_number());
+    // T3.5: the summarizer's own request, kept as the host gave it.
+    assert_eq!(last["usage"]["output_tokens"], 9_000);
+    assert_eq!(last["usage"]["cache_read_input_tokens"], 190_000);
     let seam = json!({ "is": true, "why": "commit 6369e6b landed", "commit": "6369e6b" });
     assert!(has(&last["seam"], seam));
     let notice = "CSR compacted at 214k → 65k · pays back in ~8 API calls (~1 prompt) · kept: \
