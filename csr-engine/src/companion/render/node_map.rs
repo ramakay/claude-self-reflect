@@ -15,7 +15,7 @@ const PEER_Y: f32 = BUS_Y + 30.;
 const ROUTING_ROW: f32 = 15.;
 
 pub(crate) fn hub_index(b: &BridgeSnapshot) -> usize {
-    bridge_card::viewer_node(b).unwrap_or(0)
+    b.card.room_viewer_index().unwrap_or(0)
 }
 
 pub(crate) fn node_center(b: &BridgeSnapshot, top: f32, index: usize) -> (f32, f32) {
@@ -157,7 +157,8 @@ pub(super) fn draw_router_map(
     if b.card.nodes.is_empty() {
         return 12.;
     }
-    let hub_idx = hub_index(b);
+    let viewer = b.card.room_viewer_index();
+    let hub_idx = viewer.unwrap_or(0);
     let hub = &b.card.nodes[hub_idx];
     let peers: Vec<(usize, &BridgeNode)> = b
         .card
@@ -175,15 +176,17 @@ pub(super) fn draw_router_map(
     let hub_route = bridge_card::routing_line(b, hub);
     let hub_has_routing = hub.routing_role.is_some() || hub_route.is_some();
 
-    canvas.text(
-        f,
-        "you are here",
-        hub_x,
-        hub_y - 24.,
-        cap_bold,
-        hub_ink,
-        A::M,
-    );
+    if viewer.is_some() {
+        canvas.text(
+            f,
+            "you are here",
+            hub_x,
+            hub_y - 24.,
+            cap_bold,
+            hub_ink,
+            A::M,
+        );
+    }
     canvas.rrect(
         hub_x - 16.,
         hub_y - 16.,

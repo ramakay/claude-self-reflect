@@ -15,6 +15,8 @@ use std::{
 mod bridge_action_cases;
 #[path = "bridge_flash_cases.rs"]
 mod bridge_flash_cases;
+#[path = "bridge_folded_viewer.rs"]
+mod bridge_folded_viewer;
 #[path = "bridge_legend_cases.rs"]
 mod bridge_legend_cases;
 

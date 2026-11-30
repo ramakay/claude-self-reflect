@@ -279,6 +279,9 @@ impl BridgeGauge {
 pub struct BridgeCardSnapshot {
     #[serde(default)]
     pub viewer_provider: Option<Provider>,
+    /// The enrolled viewer. The Home card can also show a local session outside the room.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    room_viewer: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub room_lead: Option<Provider>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -315,6 +318,7 @@ impl Default for BridgeCardSnapshot {
         Self {
             weekly: [None; 3],
             viewer_provider: None,
+            room_viewer: None,
             room_lead: None,
             viewer_is_lead: false,
             room_lead_label: None,
@@ -336,6 +340,13 @@ impl Default for BridgeCardSnapshot {
 }
 
 impl BridgeCardSnapshot {
+    pub(crate) fn room_viewer_index(&self) -> Option<usize> {
+        let viewer = self.room_viewer.as_ref()?;
+        self.nodes
+            .iter()
+            .position(|node| node.sessions.contains(viewer))
+    }
+
     pub(crate) fn next_for(&self, node: &BridgeNode) -> Option<&str> {
         if node.routing_rank == Some(1) {
             self.next_task.as_deref()
@@ -492,6 +503,9 @@ impl BridgeCardSnapshot {
     ) -> Self {
         let explicit = crate::companion::paths::vendor_session(viewer_sid);
         let viewer_sid = explicit.map_or(viewer_sid, |(_, id)| id);
+        let viewer_peer = peers
+            .iter()
+            .find(|p| !viewer_sid.is_empty() && p.session == viewer_sid);
         let indices: HashMap<_, _> = rows
             .iter()
             .enumerate()
@@ -499,12 +513,10 @@ impl BridgeCardSnapshot {
             .collect();
         let index = |id: &str| indices.get(id).copied();
         let mut card = Self {
-            viewer_provider: explicit.map(|(provider, _)| provider).or_else(|| {
-                peers
-                    .iter()
-                    .find(|p| p.session == viewer_sid)
-                    .map(|p| p.provider)
-            }),
+            viewer_provider: explicit
+                .map(|(provider, _)| provider)
+                .or_else(|| viewer_peer.map(|p| p.provider)),
+            room_viewer: viewer_peer.map(|p| p.session.clone()),
             waiting_deadline: items.attention.next_change,
             folded_updates: items.folded_updates,
             waiting_rows: items
@@ -553,10 +565,7 @@ impl BridgeCardSnapshot {
             }
         }
         let viewer_provider = card.viewer();
-        if viewer_sid.is_empty()
-            || !seen.iter().any(|s| s == viewer_sid)
-                && !peers.iter().any(|p| p.session == viewer_sid)
-        {
+        if viewer_peer.is_none() {
             let sid = (!viewer_sid.is_empty()).then_some(viewer_sid);
             card.nodes.push(Self::build_session_node(
                 viewer_provider,
@@ -701,11 +710,14 @@ impl BridgeCardSnapshot {
         });
         self.folded_nodes = 0;
         while self.nodes.len() > 5 {
-            let index = self
+            let Some(index) = self
                 .nodes
                 .iter()
                 .rposition(|n| !n.is_self && n.routing_rank != Some(1))
-                .unwrap_or(self.nodes.len() - 1);
+                .or_else(|| self.nodes.iter().rposition(|n| !n.is_self))
+            else {
+                break;
+            };
             self.folded_nodes += self.nodes.remove(index).session_count();
         }
     }
@@ -1153,6 +1165,30 @@ mod tests {
         assert_eq!(codex.more_count, 3);
         assert_eq!(codex.fold_words().as_deref(), Some("+3 more"));
         assert_eq!(card.folded_nodes, 0);
+    }
+
+    #[test]
+    fn crowded_bridge_folding_keeps_the_viewer_even_if_every_peer_has_routing_precedence() {
+        let mut card = BridgeCardSnapshot::default();
+        card.nodes.clear();
+        for i in 0..8 {
+            let mut peer = BridgeNode::new(BridgeLane::Codex, "", vec![format!("peer-{i}")]);
+            peer.role = Some(if i == 0 { "lead" } else { "worker" }.to_owned());
+            peer.routing_rank = Some(1);
+            card.nodes.push(peer);
+        }
+        let mut viewer = BridgeNode::new(BridgeLane::Claude, "", vec!["viewer".to_owned()]);
+        viewer.is_self = true;
+        card.nodes.push(viewer);
+        card.arrange_nodes();
+        assert_eq!(card.agent_count, 9);
+        assert_eq!(card.folded_nodes, 4);
+        assert_eq!(card.nodes.len(), 5);
+        for (i, peer) in card.nodes[..4].iter().enumerate() {
+            assert_eq!(peer.sessions[0], format!("peer-{i}"));
+            assert_eq!(peer.routing_rank, Some(1));
+        }
+        assert!(card.nodes[4].is_self, "the fold dropped the viewer");
     }
 
     #[test]

@@ -33,6 +33,10 @@ fn fixture() -> Composition {
         ..BridgeNode::default()
     })
     .collect();
+    // The Bridge map resolves its hub from the enrolled session ID.
+    let mut card = serde_json::to_value(&c.bridge.card).unwrap();
+    card["room_viewer"] = json!("Claude");
+    c.bridge.card = serde_json::from_value(card).unwrap();
     c
 }
 
