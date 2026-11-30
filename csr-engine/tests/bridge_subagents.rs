@@ -1,9 +1,11 @@
 //! SUBAGENTS1 S3: a subagent row is safe on a live bridge (DESIGN.md section 6, tests T10 to T17).
 //!
-//! Real at the interface commit (I1): T10, T11 (frozen old SELECTs, fixture writer), T13, T14
-//! (bridge off), T16, T17 (store level). Tests marked `#[ignore = "needs SUBAGENTS1 ..."]` state
-//! the design's behavior for work that lands later: O step 2 is the Claude PostToolUse child
-//! capture, O step 3 the scan, S2 the pane and `ps`. Run them after integration with `--ignored`.
+//! T10 to T17 here; T18 (delivery into a child's turn) and T19 (the stamp) in
+//! `support/bridge_subagents_delivery.rs`. All run, except the two that need S2 (the pane and
+//! `ps`): `t12_pane_and_ps_...` and `t17_the_canary_is_absent_from_the_pane_text_and_ps`. They
+//! are `#[ignore = "needs SUBAGENTS1 S2"]`; run them after integration with `--ignored`.
+//! `t14_scan_inner` is the inner half of `t14_bridge_off_scan_writes_nothing` and is ignored on
+//! purpose, as is the fixture writer.
 //!
 //! The T11 byte-equal render against the installed binary is a shell run on the Studio; the
 //! `t11_fixture_writer` test below only writes the databases it reads (`S3_FIXTURE_DIR`).
@@ -265,6 +267,10 @@ fn child_input(fx: &Fx, tool: &str, file: &Path) -> HookInput {
         ..Default::default()
     }
 }
+
+/// T18 (delivery into a child's turn) and T19 (the stamp); they share this file's rig.
+#[path = "support/bridge_subagents_delivery.rs"]
+mod delivery_cases;
 
 // ---------------------------------------------------------------------------------------------
 // T10: the table appears once, in place, under WAL, while a reader is mid-transaction.
@@ -921,7 +927,6 @@ fn t13_twenty_child_items_leave_run_tables_and_run_files_alone() {
 
 /// The same property through the hook: a child edit publishes under the parent and the runs stay.
 #[test]
-#[ignore = "needs SUBAGENTS1 O step 2"]
 fn t13_child_hook_events_leave_run_tables_alone() {
     let fx = Fx::new(store::now_secs());
     let control = open_run(&fx);
@@ -942,6 +947,16 @@ fn t13_child_hook_events_leave_run_tables_alone() {
             "child edit {n} must publish one file_changed under the parent"
         );
     }
+    let tagged: i64 = fx
+        .raw()
+        .query_row(
+            "SELECT COUNT(*) FROM bridge_items
+             WHERE origin_session = ?1 AND json_extract(data, '$.agent.id') = 'a1b2c3'",
+            [LEAD],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(tagged, 20, "20 child items under the parent");
     assert_eq!(run_state(&fx.raw()), before);
     assert_eq!(tree(&control), files);
 }
@@ -1088,10 +1103,10 @@ fn t14_kill_switch_child_hook_in_a_subprocess_creates_no_bridge_file() {
 /// The retired `hook subagent-stop` must stay a silent no-op: run
 /// `cargo test --test hooks_integration retired_subagent_stop_hook_is_a_silent_noop` unchanged.
 #[test]
-#[ignore = "needs SUBAGENTS1 O step 3"]
 fn t14_bridge_off_scan_writes_nothing() {
+    // The scan reads `$CLAUDE_CONFIG_DIR/projects`, and the environment is process-wide, so the
+    // checks run in a child process of this test binary with the variable set for it alone.
     let fx = Fx::new(store::now_secs());
-    let now = store::now_secs();
     let meta = fx
         .home
         .join(".claude/projects/-work")
@@ -1099,22 +1114,51 @@ fn t14_bridge_off_scan_writes_nothing() {
         .join("subagents/agent-a1b2c3.meta.json");
     fs::create_dir_all(meta.parent().unwrap()).unwrap();
     fs::write(&meta, r#"{"agentType":"general-purpose","description":"Reel worker","model":"claude-opus-5-5","requestShape":"background"}"#).unwrap();
-    scope::set_enabled(&fx.keep, false, "test", &[Provider::Claude]).unwrap();
-    let before = tree(&fx.home);
-    let wrote = csr_engine::bridge::agents::scan_claude(&fx.keep, &fx.store, None, now);
-    assert_eq!(wrote, 0);
-    assert_eq!(
-        tree(&fx.home),
-        before,
-        "the scan wrote a file while the bridge was off"
+    let out = Command::new(std::env::current_exe().unwrap())
+        .args(["t14_scan_inner", "--exact", "--ignored", "--nocapture"])
+        .env("CLAUDE_CONFIG_DIR", fx.home.join(".claude"))
+        .env("S3_SCAN_KEEP", &fx.keep)
+        .env_remove("CSR_NO_BRIDGE")
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success() && said.contains("scan-inner-ok"),
+        "{said}\n{}",
+        String::from_utf8_lossy(&out.stderr)
     );
-    assert!(fx.store.room_agents(None, now).unwrap().is_empty());
-    // Control: the bridge on, the same meta file becomes one child row.
-    scope::set_enabled(&fx.keep, true, "test", &[Provider::Claude]).unwrap();
-    assert_eq!(
-        csr_engine::bridge::agents::scan_claude(&fx.keep, &fx.store, None, now),
-        1
-    );
+}
+
+/// Inner half of `t14_bridge_off_scan_writes_nothing`; it needs the variables the outer sets.
+#[test]
+#[ignore = "inner half of t14_bridge_off_scan_writes_nothing"]
+fn t14_scan_inner() {
+    let keep = PathBuf::from(std::env::var("S3_SCAN_KEEP").expect("S3_SCAN_KEEP"));
+    let home = keep.parent().unwrap().parent().unwrap().to_path_buf();
+    let store = BridgeStore::open(&store::default_path(&keep)).unwrap();
+    let now = store::now_secs();
+    let scan = || csr_engine::bridge::agents::scan_claude(&keep, &store, None, now);
+
+    // Off, then on for another vendor only: the meta file is there and the scan stays out.
+    for vendors in [None, Some(&[Provider::Codex][..])] {
+        match vendors {
+            None => scope::set_enabled(&keep, false, "test", &[Provider::Claude]).unwrap(),
+            Some(v) => scope::set_enabled(&keep, true, "test", v).unwrap(),
+        }
+        let before = tree(&home);
+        assert_eq!(scan(), 0, "vendors {vendors:?}");
+        assert_eq!(
+            tree(&home),
+            before,
+            "the scan wrote a file with the bridge off"
+        );
+        assert!(store.room_agents(None, now).unwrap().is_empty());
+    }
+    // Control: Claude consented, the same meta file becomes one child row.
+    scope::set_enabled(&keep, true, "test", &[Provider::Claude]).unwrap();
+    assert_eq!(scan(), 1, "control: the scan must find the child");
+    assert_eq!(store.room_agents(None, now).unwrap().len(), 1);
+    println!("scan-inner-ok");
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1122,7 +1166,6 @@ fn t14_bridge_off_scan_writes_nothing() {
 // ---------------------------------------------------------------------------------------------
 
 #[test]
-#[ignore = "needs SUBAGENTS1 O step 2"]
 fn t15_child_events_stay_under_25ms_p99_and_the_miss_path_opens_no_sqlite() {
     // Miss path: bridge on, parent enrolled elsewhere, nothing addressed. The database does not
     // exist, so any open would create it.
@@ -1133,7 +1176,6 @@ fn t15_child_events_stay_under_25ms_p99_and_the_miss_path_opens_no_sqlite() {
     let repo = home.join("work");
     init_git_repo(&repo);
     scope::set_enabled(&keep, true, "test", &[Provider::Claude]).unwrap();
-    let file = repo.join("src/part.rs");
     let input = HookInput {
         session_id: Some(LEAD.into()),
         cwd: Some(repo.to_string_lossy().into_owned()),
@@ -1161,25 +1203,51 @@ fn t15_child_events_stay_under_25ms_p99_and_the_miss_path_opens_no_sqlite() {
     miss.sort();
     let miss_p99 = percentile(&miss, 0.99);
 
-    // Capture path: enrolled parent, one live peer, 1,000 child edits.
+    // Capture path: enrolled parent, one live peer, 1,000 parent edits, then 1,000 child edits.
+    // "Added" is the child's p99 over the parent's. Every event must publish its one item, or a
+    // fast no-op would pass.
     let fx = Fx::new(store::now_secs());
     let now = store::now_secs();
-    let mut times = Vec::with_capacity(1000);
-    let paths = [file.to_string_lossy().into_owned()];
-    let child = child_input(&fx, "Edit", &file);
-    for i in 0..1000 {
-        let t0 = Instant::now();
-        let _ = on_post_tool_use_at(&fx.keep, &child, &paths, now + i as f64);
-        times.push(t0.elapsed());
-    }
-    times.sort();
-    let p99 = percentile(&times, 0.99);
-    println!("t15 receipt: miss_p99={miss_p99:?} capture_p99={p99:?}");
+    let run = |agent: bool, tag: &str| {
+        let mut times = Vec::with_capacity(1000);
+        for i in 0..1000 {
+            let file = fx.repo.join(format!("src/{tag}{i}.rs"));
+            let mut input = child_input(&fx, "Edit", &file);
+            if !agent {
+                input.agent_id = None;
+                input.agent_type = None;
+            }
+            let paths = [file.to_string_lossy().into_owned()];
+            let t0 = Instant::now();
+            let n = on_post_tool_use_at(&fx.keep, &input, &paths, now + i as f64 * 0.001);
+            times.push(t0.elapsed());
+            assert_eq!(n, 1, "{tag} edit {i} must publish one file_changed");
+        }
+        times.sort();
+        percentile(&times, 0.99)
+    };
+    let parent_p99 = run(false, "parent");
+    let child_p99 = run(true, "child");
+    let children: i64 = fx
+        .raw()
+        .query_row(
+            "SELECT COUNT(*) FROM bridge_items WHERE json_extract(data, '$.agent.id') = 'a1b2c3'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(children, 1000);
+    println!(
+        "t15 receipt: miss_p99={miss_p99:?} parent_p99={parent_p99:?} child_p99={child_p99:?}"
+    );
     assert!(
         miss_p99 <= Duration::from_millis(25),
         "miss p99 {miss_p99:?}"
     );
-    assert!(p99 <= Duration::from_millis(25), "capture p99 {p99:?}");
+    assert!(
+        child_p99 <= parent_p99 + Duration::from_millis(25),
+        "child p99 {child_p99:?} vs parent {parent_p99:?}"
+    );
 }
 
 // ---------------------------------------------------------------------------------------------

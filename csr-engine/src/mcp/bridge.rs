@@ -8,7 +8,8 @@
 
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::CallToolResult;
-use rmcp::{tool, tool_router};
+use rmcp::service::RequestContext;
+use rmcp::{tool, tool_router, RoleServer};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -26,7 +27,7 @@ pub struct BridgePublishParams {
     pub kind: String,
     /// Single-line summary (at most 240 UTF-8 bytes; secrets are redacted fail-closed)
     pub summary: String,
-    /// Optional structured JSON object payload (default: {})
+    /// Optional structured JSON object payload (default: {}). To address one subagent of a peer, set `to` to that peer's session and `to_agent` here to the subagent id shown as `agent.id` on its items.
     pub data: Option<Value>,
     /// Optional target session id to address a specific peer directly
     pub to: Option<String>,
@@ -196,9 +197,22 @@ impl CsrServer {
     async fn bridge_publish(
         &self,
         params: Parameters<BridgePublishParams>,
+        context: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
         let (keep, store, caller) = self.open_bound_bridge()?;
-        tool_result(Ok(publish(&keep, &store, caller, params.0)?))
+        // Claude Code names the tool call, not the caller (probe P2): the stamp looks it up.
+        let tool_use = context
+            .meta
+            .get("claudecode/toolUseId")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        tool_result(Ok(publish_with_tool_use(
+            &keep,
+            &store,
+            caller,
+            params.0,
+            tool_use.as_deref(),
+        )?))
     }
 
     #[tool(
@@ -286,6 +300,20 @@ pub(crate) fn publish(
     caller: BoundCaller,
     p: BridgePublishParams,
 ) -> Result<String, rmcp::ErrorData> {
+    publish_with_tool_use(keep, store, caller, p, None)
+}
+
+/// [`publish`] for a caller that may be a subagent. Only CSR writes `data.agent`: a
+/// model-supplied one is always removed, and the stamp adds the real one when `tool_use_id`
+/// (the request's `_meta["claudecode/toolUseId"]`) is found in exactly one live child's
+/// sidechain tail.
+pub(crate) fn publish_with_tool_use(
+    keep: &std::path::Path,
+    store: &BridgeStore,
+    caller: BoundCaller,
+    p: BridgePublishParams,
+    tool_use_id: Option<&str>,
+) -> Result<String, rmcp::ErrorData> {
     let Some(kind) = ItemKind::parse(&p.kind) else {
         return Err(rmcp::ErrorData::invalid_params(
             format!("unknown bridge item kind: {}", p.kind),
@@ -298,7 +326,24 @@ pub(crate) fn publish(
             None,
         ));
     }
-    let data = p.data.unwrap_or_else(|| json!({}));
+    let mut data = p.data.unwrap_or_else(|| json!({}));
+    if let Some(fields) = data.as_object_mut() {
+        fields.remove("agent");
+        if let Some(tag) = tool_use_id
+            .filter(|_| caller.origin.provider == crate::bridge::item::Provider::Claude)
+            .and_then(|id| {
+                crate::bridge::agent_delivery::stamp_for(
+                    store,
+                    &caller.origin.session,
+                    &caller.room,
+                    id,
+                    store::now_secs(),
+                )
+            })
+        {
+            fields.insert("agent".into(), tag);
+        }
+    }
     let body = match p.body {
         Some(text) => {
             let bk = match p.body_kind.as_deref() {

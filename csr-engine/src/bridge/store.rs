@@ -889,6 +889,9 @@ impl BridgeStore {
             for sid in &addressed_sids {
                 touch_addressed_signal(keep, sid);
             }
+            if !addressed_sids.is_empty() {
+                super::agent_delivery::mark_item_for_child(keep, &outcome.item);
+            }
             for sid in &wake_sids {
                 let _ = wake::notify(keep, sid, wake::Kind::Now);
             }
@@ -929,7 +932,7 @@ impl BridgeStore {
                 rows.into_iter().collect()
             };
 
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare(&format!(
                 "SELECT i.seq, i.id, i.room, i.origin_session, i.origin_provider, i.kind,
                         i.summary, i.data, i.to_session, i.trust, i.chain, i.caused_by,
                         i.body_kind, i.body_bytes, i.observed_at, i.expires_at,
@@ -941,8 +944,10 @@ impl BridgeStore {
                    AND i.room = ?2
                    AND i.expires_at > ?3
                    AND i.observed_at > ?4
+                   {}
                  ORDER BY i.seq ASC",
-            )?;
+                delivery::not_held_for_live_child()
+            ))?;
             let candidates = stmt
                 .query_map(params![recipient, sess.room, now, now - PUSH_WINDOW_SECS], row_to_item)?
                 .collect::<rusqlite::Result<Vec<_>>>()?;

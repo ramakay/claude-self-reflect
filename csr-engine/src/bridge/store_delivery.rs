@@ -17,6 +17,20 @@ use crate::bridge::MID_TURN_MAX_PER_TURN;
 
 const CONTEXT_STATE_STALE_SECS: f64 = 600.0;
 
+/// SQL tail for a query over `bridge_inbox b` + `bridge_items i` whose `?3` is `now`: an item
+/// addressed to a live child of its recipient (`to = parent`, `data.to_agent = child`) waits
+/// for that child, so the parent's own tiers skip it. A finished, stale or unknown child hands
+/// it back. `agent_delivery.rs` is the child's side.
+pub(super) fn not_held_for_live_child() -> String {
+    format!(
+        "AND NOT EXISTS (SELECT 1 FROM bridge_agents a
+            WHERE a.parent_session = i.to_session
+              AND a.agent_id = json_extract(i.data, '$.to_agent')
+              AND a.finished_at IS NULL AND a.last_seen > ?3 - {})",
+        crate::bridge::agents::STALE_SECS
+    )
+}
+
 pub(super) fn filter_live_context_state(
     conn: &rusqlite::Connection,
     candidates: Vec<BridgeItem>,
@@ -365,7 +379,7 @@ impl BridgeStore {
             if used >= MID_TURN_MAX_PER_TURN {
                 return Ok(None);
             }
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare(&format!(
                 "SELECT i.seq, i.id, i.room, i.origin_session, i.origin_provider, i.kind,
                         i.summary, i.data, i.to_session, i.trust, i.chain, i.caused_by,
                         i.body_kind, i.body_bytes, i.observed_at, i.expires_at,
@@ -378,8 +392,10 @@ impl BridgeStore {
                    AND i.to_session = ?1
                    AND i.kind != 'turn'
                    AND i.expires_at > ?3 AND i.observed_at > ?4
+                   {}
                  ORDER BY i.seq ASC",
-            )?;
+                not_held_for_live_child()
+            ))?;
             let candidates = stmt
                 .query_map(params![recipient, sess.room, now, now - super::PUSH_WINDOW_SECS], row_to_item)?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -476,7 +492,7 @@ impl BridgeStore {
             if blocked >= 1 {
                 return Ok(None);
             }
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare(&format!(
                 "SELECT i.seq, i.id, i.room, i.origin_session, i.origin_provider, i.kind,
                         i.summary, i.data, i.to_session, i.trust, i.chain, i.caused_by,
                         i.body_kind, i.body_bytes, i.observed_at, i.expires_at,
@@ -489,8 +505,10 @@ impl BridgeStore {
                    AND i.to_session = ?1
                    AND i.kind != 'turn'
                    AND i.expires_at > ?3 AND i.observed_at > ?4
+                   {}
                  ORDER BY i.seq ASC",
-            )?;
+                not_held_for_live_child()
+            ))?;
             let candidates = stmt
                 .query_map(params![recipient, sess.room, now, now - super::PUSH_WINDOW_SECS], row_to_item)?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -544,6 +562,123 @@ impl BridgeStore {
             }
         }
         Ok(updated)
+    }
+
+    /// Select the one pending item addressed to child `agent` of `parent` (`to = parent`,
+    /// `data.to_agent = agent`) for delivery into the child's turn. `None` when the parent
+    /// left or is muted, the child's run budget (`max_per_run`, guard key `agent:<id>`) is
+    /// spent, or nothing qualifies. An item the child itself published (`data.agent`) and an
+    /// echo (the parent is in its `chain`) never qualify. Does NOT mark `pushed`: flush
+    /// first, then [`Self::mark_mid_turn_pushed`] with `agent_delivery::guard_key(agent)`.
+    pub(crate) fn prepare_child_push(
+        &self,
+        parent: &str,
+        agent: &str,
+        max_per_run: i64,
+        now: f64,
+    ) -> Result<Option<(String, String)>> {
+        let item = self.with_conn(|conn| {
+            let Some(sess) = conn
+                .query_row(
+                    "SELECT session, provider, room, worktree, agent_pid, agent_started_at, last_seen, muted_until, left_at
+                     FROM bridge_sessions WHERE session = ?1",
+                    params![parent],
+                    row_to_session,
+                )
+                .optional()?
+            else {
+                return Ok(None);
+            };
+            if sess.left_at.is_some() || sess.muted_until.is_some_and(|u| u > now) {
+                return Ok(None);
+            }
+            let used: i64 = conn
+                .query_row(
+                    "SELECT mid_turn_count FROM bridge_turn_guards
+                     WHERE session = ?1 AND turn_key = ?2",
+                    params![parent, crate::bridge::agent_delivery::guard_key(agent)],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .unwrap_or(0);
+            if used >= max_per_run {
+                return Ok(None);
+            }
+            let mut stmt = conn.prepare(
+                "SELECT i.seq, i.id, i.room, i.origin_session, i.origin_provider, i.kind,
+                        i.summary, i.data, i.to_session, i.trust, i.chain, i.caused_by,
+                        i.body_kind, i.body_bytes, i.observed_at, i.expires_at,
+                        COALESCE(NULLIF(i.origin_worktree, ''), (SELECT s.worktree FROM bridge_sessions s WHERE s.session = i.origin_session), '')
+                 FROM bridge_inbox b
+                 JOIN bridge_items i ON i.id = b.item_id
+                 WHERE b.recipient = ?1
+                   AND b.state = 'pending'
+                   AND i.room = ?2
+                   AND i.to_session = ?1
+                   AND json_extract(i.data, '$.to_agent') = ?5
+                   AND i.kind != 'turn'
+                   AND i.expires_at > ?3 AND i.observed_at > ?4
+                 ORDER BY i.seq ASC",
+            )?;
+            let candidates = stmt
+                .query_map(
+                    params![parent, sess.room, now, now - super::PUSH_WINDOW_SECS, agent],
+                    row_to_item,
+                )?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(candidates.into_iter().find(|item| {
+                !is_chain_echo_for(item, parent)
+                    && item.origin.session != parent
+                    && item.data.get("agent").is_none()
+            }))
+        })?;
+        let Some(item) = item else {
+            return Ok(None);
+        };
+        let Some(text) = format_injection(std::slice::from_ref(&item)) else {
+            return Ok(None);
+        };
+        Ok(Some((text, item.id)))
+    }
+
+    /// True while child `agent` of `parent` has a pending item addressed to it and run budget
+    /// left: the child's marker stays until this is false.
+    pub(crate) fn child_backlog(
+        &self,
+        parent: &str,
+        agent: &str,
+        max_per_run: i64,
+        now: f64,
+    ) -> Result<bool> {
+        self.with_conn(|conn| {
+            let used: i64 = conn
+                .query_row(
+                    "SELECT mid_turn_count FROM bridge_turn_guards
+                     WHERE session = ?1 AND turn_key = ?2",
+                    params![parent, crate::bridge::agent_delivery::guard_key(agent)],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .unwrap_or(0);
+            if used >= max_per_run {
+                return Ok(false);
+            }
+            let found: Option<i64> = conn
+                .query_row(
+                    "SELECT 1 FROM bridge_inbox b
+                     JOIN bridge_items i ON i.id = b.item_id
+                     WHERE b.recipient = ?1 AND b.state = 'pending'
+                       AND i.to_session = ?1
+                       AND json_extract(i.data, '$.to_agent') = ?2
+                       AND i.kind != 'turn'
+                       AND i.expires_at > ?3 AND i.observed_at > ?4
+                     LIMIT 1",
+                    params![parent, agent, now, now - super::PUSH_WINDOW_SECS],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            Ok(found.is_some())
+        })
     }
 
     /// Count of recorded Tier 2 Stop blocks (across all sessions or one session).
