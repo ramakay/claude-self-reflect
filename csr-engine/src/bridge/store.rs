@@ -445,6 +445,7 @@ impl BridgeStore {
         conn.execute_batch(SCHEMA_SQL)?;
         conn.execute_batch(turns::SCHEMA_SQL)?;
         conn.execute_batch(turn_tools::SCHEMA_SQL)?;
+        conn.execute_batch(agents::SCHEMA_SQL)?;
         super::runs::initialize(&conn)?;
         // A legacy left_at could be a reap or an explicit leave. Keep it sticky
         // until an explicit join. Only a reap recorded from now on is revivable.
@@ -1326,7 +1327,8 @@ impl BridgeStore {
                 peer_count = (peer_count - dead.len() as i64).max(0);
             }
             let turn_sig = turns::room_turn_fingerprint(conn, room)?;
-            (max_seq, count, inbox_sig, peer_count, turn_sig).hash(&mut h);
+            let agent_sig = agents::room_agent_sig(conn, room, now)?;
+            (max_seq, count, inbox_sig, peer_count, turn_sig, agent_sig).hash(&mut h);
             Ok((h.finish(), dead, persisted))
         })?;
         if persisted {
@@ -1930,6 +1932,10 @@ pub fn explicit_join(
     Ok(())
 }
 
+#[path = "store_agents.rs"]
+mod agents;
+#[allow(unused_imports)] // TODO(SUBAGENTS1 S2): the pane's off card reads children.
+pub(crate) use agents::read_room_agents;
 #[path = "store_delivery.rs"]
 mod delivery;
 #[path = "store_history.rs"]

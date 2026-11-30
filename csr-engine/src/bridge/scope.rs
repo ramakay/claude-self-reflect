@@ -5,8 +5,9 @@
 //! - Opt-in, default off (`<keep>/bridge.json`); `CSR_NO_BRIDGE=1` kills all
 //!   capture and delivery immediately.
 //! - Room identity is `GitPlace.common_dir` (`extraction::repo_root`), so main
-//!   checkouts and linked worktrees share one room while other repos and
-//!   non-git folders have no room.
+//!   checkouts and linked worktrees share one room while other repos have
+//!   their own. A non-git folder has no room unless the person named it
+//!   (`bridge room add`, see `folder_rooms`); git always wins over a name.
 //! - MCP caller identity is NEVER read from tool arguments and NEVER guessed
 //!   from rollout mtimes. Binding stops at the nearest recognized agent and
 //!   verifies BOTH `agent_pid` AND `agent_started_at` (process start time from
@@ -170,14 +171,26 @@ pub fn vendor_disclosure(providers: &[Provider]) -> String {
     }
 }
 
-/// Resolve `(room_id, canonical_worktree_toplevel)` for `cwd`. Returns `None`
-/// outside any git repository.
+#[path = "folder_rooms.rs"]
+pub mod folder_rooms;
+
+/// Resolve `(room_id, canonical_worktree_toplevel)` for `cwd`. A git repository
+/// always wins; outside git, a folder the person named with
+/// `bridge room add` gives the room (its folder is the toplevel). Returns
+/// `None` for any other directory.
 pub fn resolve_room(cwd: &Path, deadline: Instant) -> Option<(String, String)> {
-    let place = git_place_cached(cwd, deadline)?;
-    Some((
-        room_id(&place.common_dir),
-        place.toplevel.to_string_lossy().into_owned(),
-    ))
+    resolve_room_in(&private::default_root(), cwd, deadline)
+}
+
+/// [`resolve_room`] against an explicit `<keep>` (tests point it at a temp dir).
+pub fn resolve_room_in(keep: &Path, cwd: &Path, deadline: Instant) -> Option<(String, String)> {
+    if let Some(place) = git_place_cached(cwd, deadline) {
+        return Some((
+            room_id(&place.common_dir),
+            place.toplevel.to_string_lossy().into_owned(),
+        ));
+    }
+    folder_rooms::named_room(keep, cwd)
 }
 
 /// Verified OS process metadata for ancestor correlation and PID-reuse defense.
@@ -531,7 +544,9 @@ pub fn bind_mcp_with(
                     }
                 }
                 return BindResult::Unbound {
-                    reason: "Current Claude session is not inside a git repository.".into(),
+                    reason:
+                        "Current Claude session is not inside a git repository or a named folder."
+                            .into(),
                 };
             }
         }

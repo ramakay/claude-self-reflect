@@ -6,6 +6,8 @@
 //! the `[[CSR:BRIDGE]]` echo guard registered in `extraction::provenance` and
 //! `import::contamination`.
 
+pub mod agent_delivery;
+pub mod agents;
 pub mod agy;
 mod budget;
 mod builder;
