@@ -446,6 +446,7 @@ impl BridgeStore {
         conn.execute_batch(turns::SCHEMA_SQL)?;
         conn.execute_batch(turn_tools::SCHEMA_SQL)?;
         conn.execute_batch(agents::SCHEMA_SQL)?;
+        conn.execute_batch(presence::SCHEMA_SQL)?;
         super::runs::initialize(&conn)?;
         // A legacy left_at could be a reap or an explicit leave. Keep it sticky
         // until an explicit join. Only a reap recorded from now on is revivable.
@@ -1946,6 +1947,11 @@ mod delivery;
 mod history;
 pub(crate) use history::PullOptions;
 
+#[path = "store_presence.rs"]
+mod presence;
+pub use presence::Mode;
+#[allow(unused_imports)] // For S2's "you are here" and the CLI; no engine reader yet.
+pub(crate) use presence::{read_presence, Presence};
 #[path = "store_retention.rs"]
 pub(super) mod retention;
 #[path = "store_room.rs"]

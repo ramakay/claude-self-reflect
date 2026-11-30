@@ -211,16 +211,8 @@ pub(crate) async fn open_herdr_pane(
             }
         }
     }
-    if automatic_agent {
-        let layout = run(&["pane", "layout", "--pane", &me]).await;
-        let width = layout
-            .filter(|r| r.code == 0)
-            .and_then(|r| serde_json::from_str::<Value>(&r.stdout).ok())
-            .and_then(|v| v["result"]["layout"]["area"]["width"].as_u64());
-        if width.is_none_or(|w| w < 144) {
-            return false;
-        }
-    }
+    // NEWSESSION1: a Codex or agy pane follows the Claude rule, a split at any width (herdr tabs
+    // here are 108 columns; the old 144 gate refused every one).
     let split = run(&[
         "pane",
         "split",

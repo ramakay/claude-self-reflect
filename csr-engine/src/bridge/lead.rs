@@ -6,6 +6,7 @@ use super::{
     item::{self, ItemKind, Origin, Provider, Trust},
     run_state::{self, Run},
     scope::{self, BoundCaller},
+    standing::Standing,
     store::{self, BridgeStore, PublishRequest},
 };
 use crate::companion::private;
@@ -32,10 +33,10 @@ pub(super) use monitor::Duty;
 pub(super) struct RoomLead {
     pub lead: Origin,
     #[serde(default)]
-    info: Option<LeadInfo>,
+    pub(super) info: Option<LeadInfo>,
     pub launchers: BTreeMap<String, Origin>,
-    since: f64,
-    ended: bool,
+    pub(super) since: f64,
+    pub(super) ended: bool,
     closing_note: String,
     handoff: String,
     pending: bool,
@@ -52,7 +53,7 @@ pub(super) struct RoomLead {
     #[serde(default)]
     labels: BTreeMap<String, String>,
     #[serde(default)]
-    previous: Vec<String>,
+    pub(super) previous: Vec<String>,
     #[serde(default)]
     observers: BTreeMap<String, LeadInfo>,
     #[serde(default)]
@@ -63,6 +64,12 @@ pub(super) struct RoomLead {
     blocked_since: Option<f64>,
     #[serde(default)]
     recovering: BTreeMap<String, f64>,
+    /// NEWSESSION1: how the lead runs, written only by `take`. An older record has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) mode: Option<store::Mode>,
+    /// NEWSESSION1: the live session that started a headless lead, written only by `take`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) driver: Option<Origin>,
 }
 
 fn take_lock(keep: &Path, room: &str, force: bool) -> Result<File> {
@@ -267,6 +274,8 @@ fn new_record(lead: Origin, since: f64) -> RoomLead {
         force_hold: false,
         blocked_since: None,
         recovering: BTreeMap::new(),
+        mode: None,
+        driver: None,
     }
 }
 
@@ -289,7 +298,7 @@ pub(super) fn register_run(keep: &Path, run: &Run) -> Result<()> {
     run_state::save(keep, run)
 }
 
-fn in_progress(run: &Run) -> bool {
+pub(super) fn in_progress(run: &Run) -> bool {
     match run.state.as_str() {
         "starting" | "waiting on lead" => true,
         "done" | "error" => false,
@@ -343,19 +352,21 @@ fn legacy(runs: &[Run], room: &str) -> Result<Option<RoomLead>> {
 }
 
 fn check_idle(db: &BridgeStore, room: &str, previous: &RoomLead, now: f64) -> Result<()> {
-    if previous.ended {
-        return Ok(());
+    // NEWSESSION1: a gone lead is taken; a headless lead between turns is followed.
+    let view = super::standing::of_record(db, room, previous, now)?;
+    match view.standing {
+        Standing::Gone => return Ok(()),
+        Standing::BetweenTurns => bail!(
+            "{} is leading and is between turns{}. Follow it, or take the lead with --force.",
+            view.label,
+            view.driver
+                .map(|d| format!(" (driven by {})", identity::harness(d.provider)))
+                .unwrap_or_default()
+        ),
+        Standing::Live => {}
     }
     let origin = &previous.lead;
     let rec = db.session_by_id(&origin.session)?;
-    if rec.as_ref().is_some_and(|s| {
-        s.left_at.is_some()
-            || s.agent_pid
-                .zip(s.agent_started_at)
-                .is_some_and(|(pid, start)| !scope::is_agent_process_alive(pid, Some(start)))
-    }) {
-        return Ok(());
-    }
     let turn: Option<f64> = db.with_conn(|c| {
         Ok(c.query_row(
             "SELECT MAX(updated_at) FROM bridge_turns WHERE room=? AND session=?",
@@ -422,11 +433,23 @@ pub(crate) fn take(
         !worker_session(&runs, &caller.origin.session, chain),
         "A worker session cannot take the lead."
     );
+    // NEWSESSION1: a headless session (codex exec, agy -p, claude -p) takes only when told to.
+    let taker =
+        super::standing::caller_mode(db, caller.origin.provider, &caller.origin.session, host.pid)?;
     let now = store::now_secs();
     let prior = match record(keep, &caller.room)? {
         Some(state) => Some(state),
         None => legacy(&runs, &caller.room)?,
     };
+    // A headless lead taking its own record back (its next turn) needs no --force.
+    ensure!(
+        force
+            || taker == store::Mode::Interactive
+            || prior
+                .as_ref()
+                .is_some_and(|p| p.lead.session == caller.origin.session),
+        "A headless session takes the lead only with --force."
+    );
     if let Some(old) = &prior {
         let _ = identity::recover_claude_with_keep(db, Some(keep), Some(projects), &old.lead);
         if old.lead.session == caller.origin.session && !old.ended && !old.handoff.is_empty() {
@@ -468,7 +491,18 @@ pub(crate) fn take(
             identity::load(db, origin)?.label,
         );
     }
-    let quotas = report::quotas(&cfg, keep, Some(caller.origin.provider), &labels)?;
+    // An unknown meter refuses only while the old lead still stands (NEWSESSION1).
+    let lead_gone = match &prior {
+        Some(p) => super::standing::of_record(db, &caller.room, p, now)?.standing == Standing::Gone,
+        None => true,
+    };
+    let quotas = report::quotas(&cfg, keep, Some(caller.origin.provider), &labels, lead_gone)?;
+    let driver = match taker {
+        store::Mode::Headless => {
+            super::standing::driver_from_chain(db, &caller.room, &caller.origin.session, chain)?
+        }
+        store::Mode::Interactive => None,
+    };
     let guard = room_lock(keep, &caller.room, !force)?;
     let runs = run_state::list(keep)?;
     let latest = match record(keep, &caller.room)? {
@@ -500,15 +534,26 @@ pub(crate) fn take(
         runs: &runs,
         prior: latest,
     };
-    let state = transfer.record(now, labels, quotas, &message, TakeMode::Manual { force })?;
+    let mode = TakeMode::Manual {
+        force,
+        taker,
+        driver,
+    };
+    let state = transfer.record(now, labels, quotas, &message, mode)?;
     drop(guard);
     sync_states(keep, &runs, &state)?;
     Ok(state.handoff)
 }
 
 enum TakeMode {
-    Manual { force: bool },
-    Automatic { recovery_at: f64 },
+    Manual {
+        force: bool,
+        taker: store::Mode,
+        driver: Option<Origin>,
+    },
+    Automatic {
+        recovery_at: f64,
+    },
 }
 
 struct Transfer<'a> {
@@ -581,8 +626,14 @@ impl Transfer<'_> {
         state.pending = true;
         state.handoff = report;
         match mode {
-            TakeMode::Manual { force } => {
+            TakeMode::Manual {
+                force,
+                taker,
+                driver,
+            } => {
                 state.force_hold = force;
+                state.mode = Some(taker);
+                state.driver = driver;
                 if let Some(old) = prior
                     .as_ref()
                     .filter(|s| !force && s.lead.session != caller.origin.session)

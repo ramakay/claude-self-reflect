@@ -9,6 +9,7 @@
 pub mod agent_delivery;
 pub mod agents;
 pub mod agy;
+pub(crate) mod brief;
 mod budget;
 mod builder;
 pub mod claude;
@@ -28,6 +29,7 @@ mod loop_guard;
 pub(crate) mod loop_watch;
 mod message_cli;
 pub mod offer;
+pub(crate) mod pane_seat;
 mod pane_start;
 mod read_watch;
 mod recipe;
@@ -41,6 +43,7 @@ pub mod schema;
 pub mod scope;
 pub mod setup_agy;
 pub(crate) mod setup_vendors;
+pub(crate) mod standing;
 pub mod store;
 mod verify;
 
