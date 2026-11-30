@@ -175,6 +175,66 @@ fn milestone_t1_5_claude_first_prompt_gets_room_brief() {
     assert_eq!(other.matches(MARK).count(), 1, "new session: {other}");
 }
 
+/// The prompt that carries the room brief skips the 512 B push; the addressed ask stays
+/// pending and arrives on the next prompt, with no second brief.
+#[test]
+fn milestone_t1_5_claude_brief_prompt_skips_the_push_and_the_ask_waits() {
+    let r = Room::new();
+    let now = store::now_secs();
+    let sid = "claude-ns1-push";
+    let db = BridgeStore::open(&store::default_path(&r.keep)).unwrap();
+    let me = Origin {
+        provider: Provider::Claude,
+        session: sid.into(),
+        worktree: r.worktree.clone(),
+    };
+    store::explicit_join(&db, &r.room, &me, None, now).unwrap();
+    db.publish(
+        PublishRequest {
+            room: r.room.clone(),
+            origin: Origin {
+                provider: Provider::Agy,
+                session: "neon-peer".into(),
+                worktree: r.worktree.clone(),
+            },
+            kind: ItemKind::Ask,
+            summary: "Review the pending edit".into(),
+            data: json!({}),
+            to: Some(sid.into()),
+            body: None,
+            enforce_body_cap: true,
+            trust: Trust::AgentReported,
+            event_key: "ns1-pending-edit".into(),
+            caused_by: None,
+            observed_at: now,
+            ttl_secs: None,
+        },
+        Some(&r.keep),
+    )
+    .unwrap();
+    assert!(db.prepare_push(sid, now).unwrap().is_some(), "ask queued");
+
+    let first = r.prompt(sid, 1, now + 1.0);
+    assert_eq!(first.matches(MARK).count(), 1, "brief prompt: {first}");
+    assert!(
+        !first.contains("Review the pending edit"),
+        "no push on the brief prompt: {first}"
+    );
+    assert!(r.briefed_at(sid).is_some(), "marked after flush");
+    assert!(
+        db.prepare_push(sid, now + 1.0).unwrap().is_some(),
+        "the ask stays pending"
+    );
+
+    let second = r.prompt(sid, 2, now + 2.0);
+    assert_eq!(second.matches(MARK).count(), 0, "no second brief: {second}");
+    assert!(
+        second.contains("Review the pending edit"),
+        "push on the next prompt: {second}"
+    );
+    assert!(db.prepare_push(sid, now + 3.0).unwrap().is_none());
+}
+
 #[test]
 fn bridge_brief_json_has_the_step_two_keys_and_writes_nothing() {
     let r = Room::new();

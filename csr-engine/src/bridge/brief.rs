@@ -14,7 +14,6 @@
 //! records the session's presence (an interactive prompt stamps the owner's window), delivers a
 //! pending handoff or the one room brief, and answers whether it wrote a block. When it
 //! answers true, the hook skips the 512 B push on that prompt; its items stay pending.
-#![allow(dead_code)] // The vendor hooks call in from K (claude.rs), CX (codex.rs), AG (agy.rs).
 use super::{
     item::{short_sid, truncate_utf8, Origin, Provider},
     lead::{self, report::clean},
@@ -287,6 +286,7 @@ pub(crate) fn sample_view() -> BriefView {
         verdict: Verdict::Follow,
         next: "Next: follow the lead.".into(),
         pane: None,
+        team: Vec::new(),
     }
 }
 
