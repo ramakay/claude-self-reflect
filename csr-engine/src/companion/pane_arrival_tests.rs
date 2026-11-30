@@ -120,10 +120,10 @@ fn arrival_rings_center_on_all_four_icons() {
                 let peer_x = |column: f32| left + width / 3. * (column + 0.5);
                 // Bridge page title + map inset. The peer rail sits below the hub.
                 vec![
-                    (peer_x(0.), scene.top + 156.),
+                    (peer_x(0.), scene.top + 162.),
                     (left + width / 2., scene.top + 80.),
-                    (peer_x(1.), scene.top + 156.),
-                    (peer_x(2.), scene.top + 156.),
+                    (peer_x(1.), scene.top + 162.),
+                    (peer_x(2.), scene.top + 162.),
                 ]
             } else {
                 home_hits
@@ -132,7 +132,7 @@ fn arrival_rings_center_on_all_four_icons() {
                     .collect()
             };
             let [start, hub] = [expected[0], expected[1]];
-            let bus = if page { scene.top + 126. } else { start.1 };
+            let bus = if page { scene.top + 132. } else { start.1 };
             let waypoints = [start, (start.0, bus), (hub.0, bus), hub];
             for ((x, y), (expected_x, expected_y)) in
                 scene.route(&incoming).unwrap().into_iter().zip(waypoints)

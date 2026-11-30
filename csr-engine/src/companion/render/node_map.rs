@@ -8,15 +8,26 @@ use crate::companion::bridge_view::children::{self, ChildRow};
 use crate::companion::bridge_view::{BridgeNode, BridgeSnapshot};
 
 pub(super) const SINGLE_MAP_H: f32 = 104.;
-pub(super) const FULL_MAP_H: f32 = 196.;
+pub(super) const FULL_MAP_H: f32 = 202.;
 pub(crate) const PAGE_INSET: f32 = 44.;
 const HUB_Y: f32 = 36.;
-const BUS_Y: f32 = HUB_Y + 46.;
+const BUS_Y: f32 = HUB_Y + 52.;
 const PEER_Y: f32 = BUS_Y + 30.;
 const ROUTING_ROW: f32 = 15.;
 
+/// The root of the map: the room lead, and the viewer only when it leads or no node does.
 pub(crate) fn hub_index(b: &BridgeSnapshot) -> usize {
-    b.card.room_viewer_index().unwrap_or(0)
+    b.card
+        .nodes
+        .iter()
+        .position(|n| n.role.as_deref() == Some("lead"))
+        .or_else(|| b.card.room_viewer_index())
+        .unwrap_or(0)
+}
+
+/// The viewer's node when it is a child of the map, not its root.
+fn viewer_peer(b: &BridgeSnapshot) -> Option<usize> {
+    b.card.room_viewer_index().filter(|i| *i != hub_index(b))
 }
 
 pub(crate) fn node_center(b: &BridgeSnapshot, top: f32, index: usize) -> (f32, f32) {
@@ -176,7 +187,14 @@ pub(super) fn map_height(b: &BridgeSnapshot) -> f32 {
         let has_peer_routing = b.card.nodes.iter().enumerate().any(|(index, node)| {
             index != hub_index(b) && (node.routing_rank.is_some() || node.routing_reason.is_some())
         });
-        FULL_MAP_H + if has_peer_routing { ROUTING_ROW } else { 0. }
+        // A viewer that is a child carries its `you are here` line.
+        FULL_MAP_H
+            + if has_peer_routing { ROUTING_ROW } else { 0. }
+            + if viewer_peer(b).is_some() {
+                ROUTING_ROW
+            } else {
+                0.
+            }
     }
 }
 
@@ -192,7 +210,7 @@ pub(super) fn draw_router_map(
         return 12.;
     }
     let viewer = b.card.room_viewer_index();
-    let hub_idx = viewer.unwrap_or(0);
+    let hub_idx = hub_index(b);
     let hub = &b.card.nodes[hub_idx];
     let peers: Vec<(usize, &BridgeNode)> = b
         .card
@@ -208,9 +226,12 @@ pub(super) fn draw_router_map(
     let cap_med = sans(theme::row_caption_size(), t.medium);
     let cap_reg = sans(theme::row_caption_size(), t.regular);
     let hub_route = bridge_card::routing_line(b, hub);
-    let hub_has_routing = hub.routing_role.is_some() || hub_route.is_some();
+    let hub_counts = children::with_count(b, hub, String::new());
+    // A second line under the name: the routing role, or the subagent and bg counts.
+    let hub_has_routing =
+        hub.routing_role.is_some() || hub_route.is_some() || !hub_counts.is_empty();
 
-    if viewer.is_some() {
+    if viewer == Some(hub_idx) {
         canvas.text(
             f,
             "you are here",
@@ -240,15 +261,6 @@ pub(super) fn draw_router_map(
     if hub.routing_reason.is_some() {
         canvas.rrect(hub_x - 16., hub_y - 16., 32., 32., 8., al(t.ground, 0.45));
     }
-    draw_badge(
-        canvas,
-        f,
-        children::count(b, hub),
-        hub_x + 29.,
-        hub_y,
-        hub_ink,
-        t,
-    );
     let hub_name = if hub_has_routing && !hub.name.is_empty() {
         hub.name.clone()
     } else {
@@ -258,13 +270,13 @@ pub(super) fn draw_router_map(
         f,
         &f.fit(&hub_name, cap_bold, IW - 24.),
         hub_x,
-        hub_y + if hub_has_routing { 29. } else { 34. },
+        hub_y + if hub_has_routing { 33. } else { 34. },
         cap_bold,
         t.ink,
         A::M,
     );
     if hub_has_routing {
-        let role = bridge_card::node_subline(hub, false, 0, true);
+        let role = children::with_count(b, hub, bridge_card::node_subline(hub, false, 0, true));
         let line = match hub_route {
             Some(route) if !role.is_empty() => format!("{role} · {route}"),
             Some(route) => route,
@@ -274,7 +286,7 @@ pub(super) fn draw_router_map(
             f,
             &f.fit(&line, cap_med, IW - 24.),
             hub_x,
-            hub_y + 43.,
+            hub_y + 47.,
             cap_med,
             if hub_next { t.asked } else { t.quiet },
             A::M,
@@ -289,7 +301,7 @@ pub(super) fn draw_router_map(
     let col_w = IW / count as f32;
     let max_w = (col_w - 6.).max(24.);
 
-    let stem_y = hub_y + if hub_has_routing { 45. } else { 38. };
+    let stem_y = hub_y + if hub_has_routing { 51. } else { 38. };
     canvas.line(hub_x, stem_y, hub_x, bus_y, 1.5, t.track);
     let first_px = node_center(b, y, peers[0].0).0;
     let last_px = node_center(b, y, peers[count - 1].0).0;
@@ -321,15 +333,6 @@ pub(super) fn draw_router_map(
         if peer.routing_reason.is_some() {
             canvas.rrect(px - 16., peer_y - 16., 32., 32., 8., al(t.ground, 0.45));
         }
-        draw_badge(
-            canvas,
-            f,
-            children::count(b, peer),
-            px + 29.,
-            peer_y,
-            ink,
-            t,
-        );
 
         let name = if peer.name.is_empty() {
             peer.harness.as_str()
@@ -362,7 +365,13 @@ pub(super) fn draw_router_map(
             Some(id) => format!("{sub} · {id}"),
             None => sub,
         };
+        let sub = children::with_count(b, peer, sub);
         let mut next_y = peer_y + if peer_status { 49. } else { 50. };
+        if viewer == Some(orig_idx) {
+            // The viewer is a child here, not the root: say where it is.
+            canvas.text(f, "you are here", px, next_y, cap_bold, ink, A::M);
+            next_y += ROUTING_ROW;
+        }
         if !sub.is_empty() {
             canvas.text(
                 f,
@@ -427,17 +436,6 @@ fn draw_child_row(canvas: &mut Canvas, f: &Fonts, row: &ChildRow, base: f32, t: 
         }
     };
     canvas.text(f, &label, IX + 14., base, st, t.ink, A::L);
-}
-
-/// The count of a node's subagents on the corner of its icon.
-fn draw_badge(canvas: &mut Canvas, f: &Fonts, count: usize, x: f32, y: f32, ink: Rgba, t: &Tokens) {
-    if count == 0 {
-        return;
-    }
-    canvas.circle(x, y, 8., t.ground);
-    canvas.circle(x, y, 7., ink);
-    let st = sans(10., t.bold);
-    canvas.text(f, &count.to_string(), x, y + 3.5, st, t.ground, A::M);
 }
 
 pub(super) fn draw_detail_block(

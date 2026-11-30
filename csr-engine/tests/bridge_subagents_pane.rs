@@ -372,21 +372,11 @@ fn t8_children_never_change_the_drawn_nodes() {
     let (home4, bridge4) = pages(&fx, Theme::Dark, "nodes4");
     assert!(home4.iter().any(|s| s.ends_with(" · 4 sub")), "{home4:?}");
     assert!(
-        bridge4.iter().any(|s| s == "4"),
-        "the lead's icon carries a count badge: {bridge4:?}"
+        bridge4.iter().any(|s| s == "lead · 4 sub"),
+        "the Bridge map's lead line carries the count: {bridge4:?}"
     );
-    // The badge is the one new run on the node map.
-    let without_badge = |shown: Vec<String>| -> Vec<String> {
-        let mut shown = shown;
-        shown.retain(|s| s != "4");
-        shown
-    };
     assert_eq!(strip(home0), strip(home4), "Home nodes changed");
-    assert_eq!(
-        strip(bridge0),
-        strip(without_badge(bridge4)),
-        "Bridge nodes changed"
-    );
+    assert_eq!(strip(bridge0), strip(bridge4), "Bridge nodes changed");
 }
 
 #[test]
@@ -646,8 +636,8 @@ fn s2b_bg_shells_count_on_the_lead_line_and_never_show_a_command() {
             "Home lacks `lead · 2 sub · 2 bg`: {home:?}"
         );
         assert!(
-            bridge.iter().any(|s| s == "2"),
-            "Bridge keeps the sub badge: {bridge:?}"
+            bridge.iter().any(|s| s == "lead · 2 sub · 2 bg"),
+            "the Bridge page draws `2 bg` on the lead's role line: {bridge:?}"
         );
         for run in home.iter().chain(&bridge) {
             assert!(!run.contains(SECRET), "a command reached the pane: {run}");
@@ -735,6 +725,51 @@ fn s2b_the_room_lead_draws_lead_and_the_viewer_does_not() {
     let fx = Fx::new(&[("peer-codex", Provider::Codex)]);
     codex_lead(&fx);
     check_codex_lead(&fx, "lead-codex");
+}
+
+/// The top of the first run with these words on the Bridge page.
+fn top_of(pane: &Pane, words: &str) -> f32 {
+    pane.instrument_metrics
+        .as_ref()
+        .unwrap()
+        .text_runs
+        .iter()
+        .filter(|run| run.4 == words)
+        .map(|run| run.1)
+        .fold(f32::MAX, f32::min)
+}
+
+#[test]
+fn s2b_the_room_lead_is_the_root_and_the_viewer_a_child_you_are_here() {
+    let fx = Fx::new(&[("peer-codex", Provider::Codex)]);
+    codex_lead(&fx);
+    for theme in [Theme::Dark, Theme::Light] {
+        let mut pane = fx.pane(theme);
+        pane.key("g");
+        let shown = runs(&mut pane, fx.now);
+        let (lead, viewer) = (top_of(&pane, "Codex (Astra)"), top_of(&pane, "Claude Code"));
+        let here = top_of(&pane, "you are here");
+        assert!(
+            lead < viewer,
+            "the Codex lead is the root, above the viewer ({lead} vs {viewer}): {shown:?}"
+        );
+        assert!(
+            here > lead && (here - viewer).abs() < 40.,
+            "`you are here` marks the viewer below the lead ({lead} {here} {viewer}): {shown:?}"
+        );
+    }
+    kitty::set_cell_override(None);
+    // The viewer leads: it stays the root.
+    let fx = Fx::new(&[("peer-codex", Provider::Codex)]);
+    fx.viewer_leads();
+    let mut pane = fx.pane(Theme::Dark);
+    pane.key("g");
+    runs(&mut pane, fx.now);
+    assert!(
+        top_of(&pane, "you are here") < top_of(&pane, "Codex"),
+        "the viewer that leads is the root"
+    );
+    kitty::set_cell_override(None);
 }
 
 #[test]
