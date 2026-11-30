@@ -588,12 +588,9 @@ impl Pane {
             "forecast": forecast,
             "rings": self.rings,
             "sts": masthead::csr_status_at(&self.paths, now),
-            "compacting": claude_session.then(|| masthead::compacting_info(
-                &self.paths,
-                &self.sid,
-                now,
-                self.persist,
-            )),
+            "compacting": claude_session
+                .then(|| masthead::compacting_info(&self.paths, &self.sid, now, self.persist)),
+            "dream_score": super::dream_score::read(&self.paths, now),
         });
         if let Some(session) = self.session.as_mut() {
             session.read_transcript(&self.paths);

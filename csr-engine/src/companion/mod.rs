@@ -17,6 +17,7 @@ mod compaction_scan;
 pub mod contract;
 pub mod db;
 pub mod dormant;
+pub mod dream_score;
 pub mod dreams;
 mod envelopes;
 pub mod feed;
