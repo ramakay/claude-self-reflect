@@ -7,14 +7,16 @@
 //! parent as origin and carry `data.agent`; the parent's turn key, guards and inbox are never
 //! touched here.
 
+use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 
-use super::agents::{self, valid_id, AgentKey, AgentRecord, TOUCH_SECS};
+use super::agents::{self, valid_id, AgentKey, AgentRecord, SCAN_WINDOW_SECS, TOUCH_SECS};
 use super::claude::{body_from_tool_input, relative_to_worktree};
 use super::item::{ItemKind, Origin, Provider, Trust};
 use super::scope;
@@ -261,6 +263,100 @@ pub(crate) fn deliver_mid_turn(
         Some(key) => super::agent_delivery::deliver_to_child(keep, &key, writer, now),
         None => false,
     }
+}
+
+/// `$CLAUDE_CONFIG_DIR/projects`, else `~/.claude/projects`.
+pub(crate) fn projects_dir() -> Option<PathBuf> {
+    match std::env::var_os("CLAUDE_CONFIG_DIR") {
+        Some(dir) if !dir.is_empty() => Some(PathBuf::from(dir).join("projects")),
+        _ => dirs::home_dir().map(|home| home.join(".claude").join("projects")),
+    }
+}
+
+/// Upsert a row for every recent `agent-<id>.meta.json` under each live Claude parent in
+/// `room` (`None`: all rooms). Files with no write in `SCAN_WINDOW_SECS` are only stat'ed.
+/// Returns the rows written; an unchanged child writes nothing.
+pub(crate) fn scan(projects: &Path, store: &BridgeStore, room: Option<&str>, now: f64) -> usize {
+    let Ok(parents) = store.live_parents(Provider::Claude, room) else {
+        return 0;
+    };
+    let mut wrote = 0;
+    for (parent, room) in parents {
+        if !valid_id(&parent) {
+            continue;
+        }
+        let Some(dir) = subagents_dir(projects, &parent, now) else {
+            continue;
+        };
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(id) = name
+                .to_str()
+                .and_then(|n| n.strip_prefix("agent-")?.strip_suffix(".meta.json"))
+            else {
+                continue;
+            };
+            if !valid_id(id) {
+                continue;
+            }
+            let newest = [entry.path(), dir.join(format!("agent-{id}.jsonl"))]
+                .iter()
+                .filter_map(|p| fs::metadata(p).ok()?.modified().ok())
+                .map(secs)
+                .fold(0.0, f64::max);
+            if newest < now - SCAN_WINDOW_SECS {
+                continue;
+            }
+            let key = AgentKey {
+                parent_session: parent.clone(),
+                agent_id: id.to_owned(),
+            };
+            if let Some(rec) = record_from_files(&key, &room, &dir) {
+                if store.upsert_agent(&rec).unwrap_or(false) {
+                    wrote += 1;
+                }
+            }
+        }
+    }
+    wrote
+}
+
+/// Found `subagents` folders, and misses with their time, per `(projects, parent)`.
+type DirCache = HashMap<(PathBuf, String), (Option<PathBuf>, f64)>;
+static DIRS: OnceLock<Mutex<DirCache>> = OnceLock::new();
+/// A parent with no `subagents` folder is looked for again after this long.
+const MISS_RETRY_SECS: f64 = 30.0;
+
+/// `<projects>/<any project>/<parent>/subagents`. A hit is kept while the folder exists; a
+/// miss is kept for `MISS_RETRY_SECS`, so the 2 s timer does not list the projects folder
+/// for every parent on every tick.
+fn subagents_dir(projects: &Path, parent: &str, now: f64) -> Option<PathBuf> {
+    let cache = DIRS.get_or_init(Mutex::default);
+    let key = (projects.to_path_buf(), parent.to_owned());
+    let cached = cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .cloned();
+    match cached {
+        Some((Some(dir), _)) if dir.is_dir() => return Some(dir),
+        Some((None, at)) if (now - at).abs() < MISS_RETRY_SECS => return None,
+        _ => {}
+    }
+    let found = fs::read_dir(projects)
+        .ok()?
+        .flatten()
+        .map(|e| e.path().join(parent).join("subagents"))
+        .find(|dir| dir.is_dir());
+    let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if cache.len() > 4096 {
+        cache.clear();
+    }
+    cache.insert(key, (found.clone(), now));
+    found
 }
 
 #[cfg(test)]
