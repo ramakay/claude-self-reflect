@@ -94,7 +94,7 @@ function buildRelease({ setupWrites, setupRecordsEnv, handoffState, bridgePrompt
   if (handoffState || setupRecordsEnv) {
     if (handoffState) assert.match(handoffState, /^(off|on)$/);
     const prompt = bridgePrompt ??
-      'initial|claude\n  The live bridge shares summaries, edit diffs, written file contents, transcript excerpts and tool output.\n  Receiving vendors: Anthropic (Claude Code).';
+      'initial|claude\n  Live bridge: on by default. Your Claude Code, Codex and agy sessions in one repo share notes: summaries, diffs, file contents, transcript excerpts and tool output, secrets scrubbed first.\n  It writes CSR hooks and a marked csr:bridge block into: /home/x/.codex/hooks.json, /home/x/.claude/CLAUDE.md.\n  Turn it off with `csr-engine companion bridge off` (or CSR_NO_BRIDGE=1).';
     assert.doesNotMatch(prompt, /'/);
     body +=
       '  companion)\n' +
@@ -1025,8 +1025,10 @@ describe('install.sh: consent pass-through to setup', { skip: !HAVE_SH && 'no /b
 
   for (const [label, answer, want] of [
     ['y', DARWIN ? 'y\nn\ny\n' : 'y\ny\n', 'bridge=yes'],
-    ['an empty answer (the no default)', DARWIN ? 'y\nn\n\n' : 'y\n\n', 'bridge=no'],
-    ['EOF (no answer)', DARWIN ? 'y\nn\n' : 'y\n', 'bridge=no'],
+    ['an empty answer (the yes default)', DARWIN ? 'y\nn\n\n' : 'y\n\n', 'bridge=yes'],
+    ['EOF (no answer)', DARWIN ? 'y\nn\n' : 'y\n', 'bridge=yes'],
+    ['n', DARWIN ? 'y\nn\nn\n' : 'y\nn\n', 'bridge=no'],
+    ['no', DARWIN ? 'y\nn\nno\n' : 'y\nno\n', 'bridge=no'],
   ]) {
     test(`live bridge prompt: ${label} reaches setup as ${want}`, () => {
       const { dirs } = buildRelease({ setupRecordsEnv: true });
@@ -1036,14 +1038,28 @@ describe('install.sh: consent pass-through to setup', { skip: !HAVE_SH && 'no /b
 
       assert.equal(result.status, 0, result.stderr + result.stdout);
       const prompt = readFileSync(tty, 'utf8');
-      assert.match(prompt, /Turn on the live bridge\? \[y\/N\]/);
-      assert.match(prompt, /Anthropic \(Claude Code\)/);
-      assert.match(prompt, /written file contents, transcript excerpts and tool output/);
+      assert.match(prompt, /Keep the live bridge on\? \[Y\/n\]/);
       assert.match(prompt, /Antigravity \(agy\) sessions\n  by default\. CSR_NO_MIRROR=1/);
       assert.equal(bridgeConsent(dirs), want);
       assert.equal(readFileSync(join(dirs.home, 'setup-bridge-vendors.txt'), 'utf8').trim(), 'vendors=claude');
     });
   }
+
+  test('the default-on bridge notice is on the first screen, before "Run setup now?"', () => {
+    const { dirs } = buildRelease({ setupRecordsEnv: true });
+    const tty = answerFile('n\n');
+
+    const result = runInstall({ dirs, extraEnv: { CSR_TTY: tty } });
+
+    assert.equal(result.status, 0, result.stderr + result.stdout);
+    const prompt = readFileSync(tty, 'utf8');
+    const notice = prompt.indexOf('Live bridge: on by default.');
+    assert.ok(notice >= 0, prompt);
+    assert.ok(notice < prompt.indexOf('Run setup now?'), prompt);
+    assert.match(prompt, /It writes CSR hooks and a marked csr:bridge block into: \/home\/x\/\.codex\/hooks\.json, \/home\/x\/\.claude\/CLAUDE\.md\./);
+    assert.match(prompt, /Turn it off with `csr-engine companion bridge off` \(or CSR_NO_BRIDGE=1\)\./);
+    assert.doesNotMatch(prompt, /Keep the live bridge on/, 'no setup, no bridge question');
+  });
 
   test('live bridge prompt is not asked again when bridge.json is already on file', () => {
     const { dirs } = buildRelease({ setupRecordsEnv: true });
@@ -1055,7 +1071,7 @@ describe('install.sh: consent pass-through to setup', { skip: !HAVE_SH && 'no /b
     const result = runInstall({ dirs, extraEnv: { CSR_TTY: tty } });
 
     assert.equal(result.status, 0, result.stderr + result.stdout);
-    assert.doesNotMatch(readFileSync(tty, 'utf8'), /Turn on the live bridge/);
+    assert.doesNotMatch(readFileSync(tty, 'utf8'), /Keep the live bridge on|Live bridge: on by default/);
     assert.equal(bridgeConsent(dirs), 'bridge=<unset>');
   });
 
@@ -1066,7 +1082,7 @@ describe('install.sh: consent pass-through to setup', { skip: !HAVE_SH && 'no /b
     const result = runInstall({ dirs, extraEnv: { CSR_AUTO_SETUP: '1', CSR_TTY: tty } });
 
     assert.equal(result.status, 0, result.stderr);
-    assert.doesNotMatch(readFileSync(tty, 'utf8'), /Turn on the live bridge/);
+    assert.doesNotMatch(readFileSync(tty, 'utf8'), /Keep the live bridge on/);
     assert.equal(bridgeConsent(dirs), 'bridge=<unset>');
     assert.equal(readFileSync(join(dirs.home, 'setup-bridge-vendors.txt'), 'utf8').trim(), 'vendors=<unset>');
     assert.doesNotMatch(readFileSync(tty, 'utf8'), /Move the lead to another agent/);
@@ -1087,7 +1103,7 @@ describe('install.sh: consent pass-through to setup', { skip: !HAVE_SH && 'no /b
       const prompt = readFileSync(tty, 'utf8');
       assert.match(prompt, /Add these vendors to the live bridge\? \[y\/N\]/);
       assert.equal((prompt.match(/Google \(agy \/ Neon\)/g) || []).length, 1);
-      assert.doesNotMatch(prompt, /Turn on the live bridge/);
+      assert.doesNotMatch(prompt, /Keep the live bridge on|Live bridge: on by default/);
       assert.equal(bridgeConsent(dirs), `bridge=${want}`);
       assert.equal(readFileSync(join(dirs.home, 'setup-bridge-vendors.txt'), 'utf8').trim(), 'vendors=agy');
     });
@@ -1118,7 +1134,7 @@ describe('install.sh: consent pass-through to setup', { skip: !HAVE_SH && 'no /b
 
     assert.equal(result.status, 0, result.stderr + result.stdout);
     const prompt = readFileSync(tty, 'utf8');
-    assert.doesNotMatch(prompt, /Turn on the live bridge/);
+    assert.doesNotMatch(prompt, /Keep the live bridge on/);
     assert.match(prompt, /Current setting: on/);
     assert.equal(readFileSync(join(dirs.home, 'setup-handoff.txt'), 'utf8').trim(), 'handoff=yes');
   });

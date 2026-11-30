@@ -2,7 +2,7 @@
 title: The Bridge
 ---
 
-The Bridge lets the coding agents on your machine pass short notes to each other. It works with Claude Code, Codex and Antigravity (`agy`). It is off until you turn it on.
+The Bridge lets the coding agents on your machine pass short notes to each other. It works with Claude Code, Codex and Antigravity (`agy`). It is on by default; you can turn it off at any time.
 
 ## What it does
 
@@ -23,9 +23,9 @@ The Bridge lets the coding agents on your machine pass short notes to each other
 - **On request.** An agent reads the whole note, including any attached body, with the MCP tool `csr_bridge_pull`.
 - Only notes from the last 24 hours are pushed.
 
-## Turn it on
+## On by default
 
-The installer and `csr-engine setup` ask once: "Turn on the live bridge? [y/N]". The answer is no unless you type yes. A setup run with no terminal to ask on leaves the Bridge off.
+The Bridge is on by default. The installer's first screen and `csr-engine setup` show a 3-line notice: what the Bridge shares, every file it writes (for the agents installed here: Codex's `hooks.json`, agy's `~/.gemini/config/hooks.json` and `mcp_config.json`, and a marked `csr:bridge` block in `~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md` and `~/.gemini/GEMINI.md`), and how to turn it off. Claude Code gets no new hook entries. The question "Keep the live bridge on? [Y/n]" keeps it on unless you type `n`; a setup run with no terminal turns it on and prints the notice. To keep it off, answer `n`, run `csr-engine companion bridge off` at any time, or set `CSR_NO_BRIDGE=1` (at install, setup then records off and writes no files). An answer on file is kept: an upgrade never turns on a Bridge you turned off.
 
 You can also turn it on or off at any time:
 

@@ -391,6 +391,9 @@ fn run_toggle(keep: &std::path::Path, on: bool) -> Result<()> {
             super::setup_vendors::install(h, &exe, &vendors);
         }
     }
+    if let Some(h) = home.as_deref() {
+        super::instructions::sync(keep, h, |notice| println!("{notice}"));
+    }
     Ok(())
 }
 

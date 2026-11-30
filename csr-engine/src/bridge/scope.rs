@@ -2,7 +2,9 @@
 //! verification, and strict MCP caller binding.
 //!
 //! Security invariants:
-//! - Opt-in, default off (`<keep>/bridge.json`); `CSR_NO_BRIDGE=1` kills all
+//! - Consent lives in `<keep>/bridge.json`. Setup writes it on by default (a
+//!   notice names the files written; only an explicit no or `CSR_NO_BRIDGE`
+//!   records off); with no file the bridge is off. `CSR_NO_BRIDGE=1` kills all
 //!   capture and delivery immediately.
 //! - Room identity is `GitPlace.common_dir` (`extraction::repo_root`), so main
 //!   checkouts and linked worktrees share one room while other repos have

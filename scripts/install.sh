@@ -34,10 +34,12 @@
 # Answering yes at the "Run setup now?" prompt also gives setup its consent for
 # dreams (CSR_DREAMS_CONSENT=yes), so setup does not ask a second time. On
 # macOS a yes is followed by the model limits question (default no), passed to
-# setup as CSR_MODEL_LIMITS_CONSENT=yes|no, and the live bridge question
-# (default no), passed to setup as CSR_BRIDGE_CONSENT=yes|no. When the live
-# bridge is enabled, the auto hand-off answer reaches setup as
-# CSR_AUTO_HANDOFF_CONSENT=yes|no.
+# setup as CSR_MODEL_LIMITS_CONSENT=yes|no. The live bridge is on by default:
+# the first screen shows its notice (the files it writes and how to turn it
+# off), and "Keep the live bridge on? [Y/n]" passes CSR_BRIDGE_CONSENT=yes on
+# Enter or no answer, =no only on "n"/"no". CSR_NO_BRIDGE=1 skips the question
+# and setup records off. When the live bridge is enabled, the auto hand-off
+# answer reaches setup as CSR_AUTO_HANDOFF_CONSENT=yes|no.
 
 set -e
 
@@ -837,6 +839,7 @@ build, so the engine cannot be built for this platform either."
     MODEL_LIMITS=""
     BRIDGE_CONSENT=""
     BRIDGE_CONSENT_VENDORS=""
+    BRIDGE_MODE=""
     AUTO_HANDOFF_CONSENT=""
     TTY_DEV="${CSR_TTY:-/dev/tty}"
     if [ "${CSR_SKIP_SETUP:-}" = "1" ]; then
@@ -849,6 +852,7 @@ build, so the engine cannot be built for this platform either."
     # Appends (`>>`), so a regular file standing in for the terminal keeps the
     # answer that is waiting in it.
     elif [ -r "$TTY_DEV" ] && ( : >> "$TTY_DEV" ) 2>/dev/null; then
+        load_bridge_prompt
         {
             printf '\n  Setup registers the MCP server, installs 8 Claude Code hooks\n'
             printf '  (on 7 events) into ~/.claude/settings.json, imports your conversations\n'
@@ -861,6 +865,10 @@ build, so the engine cannot be built for this platform either."
             printf '  CSR_NO_AI_NARRATIVES=1 and CSR_NO_DREAMING=1 switch them off.\n\n'
             printf '  The daemon keeps local scrubbed copies of Antigravity (agy) sessions\n'
             printf '  by default. CSR_NO_MIRROR=1 stops transcript mirroring.\n\n'
+            # The bridge's default-on notice belongs on this first screen.
+            if [ "$BRIDGE_MODE" = "initial" ]; then
+                printf '%s\n\n' "$bridge_disclosure"
+            fi
             printf '  \033[1mRun setup now? [Y/n]\033[0m '
         } >> "$TTY_DEV"
         answer=""
@@ -944,27 +952,51 @@ build, so the engine cannot be built for this platform either."
     fi
 }
 
-# Use the same vendor detection and disclosure as direct setup. Pass back the
-# exact names shown, even if setup detects more vendors by the time it runs.
-ask_bridge_consent() {
+# Use the same vendor detection and disclosure as direct setup. The engine
+# prints nothing when an answer is on file (or CSR_NO_BRIDGE is set), so then
+# no question is asked. `initial` = never answered: the default-on notice;
+# `add` = on, with vendors not yet approved.
+load_bridge_prompt() {
+    BRIDGE_MODE=""
     bridge_prompt=$("${INSTALL_DIR}/${BINARY_NAME}" companion bridge setup-consent-prompt 2>/dev/null) || return 0
     bridge_header=${bridge_prompt%%'
 '*}
     case "$bridge_header" in
-        initial\|*) bridge_question='Turn on the live bridge?' ;;
-        add\|*)     bridge_question='Add these vendors to the live bridge?' ;;
+        initial\|*) BRIDGE_MODE=initial ;;
+        add\|*)     BRIDGE_MODE=add ;;
         *)          return 0 ;;
     esac
-    BRIDGE_CONSENT_VENDORS=${bridge_header#*|}
+    bridge_vendors=${bridge_header#*|}
     bridge_disclosure=${bridge_prompt#*'
 '}
-    printf '\n%s\n\n  \033[1m%s [y/N]\033[0m ' "$bridge_disclosure" "$bridge_question" >> "$TTY_DEV"
-    bridge_ans=""
-    read -r bridge_ans <&3 || bridge_ans=""
-    case "$bridge_ans" in
-        [Yy]|[Yy][Ee][Ss]) BRIDGE_CONSENT=yes ;;
-        *)                 BRIDGE_CONSENT=no ;;
+}
+
+# Pass back the exact names shown, even if setup detects more vendors by the
+# time it runs. A first answer defaults to on: only "n"/"no" is off, and Enter
+# or a failed read keeps it on. Adding vendors later stays opt-in.
+ask_bridge_consent() {
+    case "$BRIDGE_MODE" in
+        initial)
+            printf '\n  \033[1mKeep the live bridge on? [Y/n]\033[0m ' >> "$TTY_DEV"
+            bridge_ans=""
+            read -r bridge_ans <&3 || bridge_ans=""
+            case "$bridge_ans" in
+                [Nn]|[Nn][Oo]) BRIDGE_CONSENT=no ;;
+                *)             BRIDGE_CONSENT=yes ;;
+            esac
+            ;;
+        add)
+            printf '\n%s\n\n  \033[1mAdd these vendors to the live bridge? [y/N]\033[0m ' "$bridge_disclosure" >> "$TTY_DEV"
+            bridge_ans=""
+            read -r bridge_ans <&3 || bridge_ans=""
+            case "$bridge_ans" in
+                [Yy]|[Yy][Ee][Ss]) BRIDGE_CONSENT=yes ;;
+                *)                 BRIDGE_CONSENT=no ;;
+            esac
+            ;;
+        *) return 0 ;;
     esac
+    BRIDGE_CONSENT_VENDORS="$bridge_vendors"
 }
 
 # Ask only when the bridge is on or being enabled. The installed engine reads

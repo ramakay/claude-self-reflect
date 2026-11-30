@@ -124,6 +124,7 @@ pub fn run(args: &UninstallArgs, db_path: &Path) -> i32 {
     ok &= codex_step(&home, apply, &mut out);
     ok &= bridge_clean::codex_bridge_hooks_step(&home, apply, &mut out);
     ok &= bridge_clean::agy_step(&home, apply, &mut out);
+    ok &= bridge_clean::instructions_step(&home, apply, &mut out);
     let plugin_gone = plugin_step(apply, &mut out);
     ok &= plugin_gone;
     ok &= residue::plugin_cache_step(&home, apply, plugin_gone, &mut out);

@@ -644,6 +644,7 @@ fn setup_agy_merges_idempotently_and_uninstall_restores_cleanly() {
         .env("HOME", &home)
         .env("PATH", format!("{}:/usr/bin:/bin", fakebin.display()))
         .env_remove("CODEX_HOME")
+        .env_remove("CLAUDE_CONFIG_DIR")
         .env_remove("XDG_CACHE_HOME")
         .output()
         .unwrap();
@@ -815,6 +816,7 @@ fn agy_session_enrolled_via_bridge_join_receives_addressed_item_on_next_pre_invo
         .env("HOME", &home)
         .env("CODEX_HOME", home.join(".codex"))
         .env("PATH", home.join("bin"))
+        .env_remove("CLAUDE_CONFIG_DIR")
         .env_remove("CSR_NO_BRIDGE")
         .output()
         .unwrap();

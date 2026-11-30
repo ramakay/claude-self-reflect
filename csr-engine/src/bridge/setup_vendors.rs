@@ -1,5 +1,8 @@
 //! Shared vendor disclosure, hook installation and upgrade notices.
-use std::{fs, path::Path};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
 use crate::{companion::private, hooks::install_codex};
 
@@ -25,7 +28,29 @@ pub(crate) fn install(home: &Path, binary: &Path, vendors: &[Provider]) {
     });
 }
 
-fn install_with_notice(
+/// The hook files [`install_with_notice`] writes for `vendors` (Claude Code gets none: the bridge
+/// uses the hooks setup already installs). Same path functions as the writers.
+pub(crate) fn hook_files(home: &Path, codex_dir: &Path, vendors: &[Provider]) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    if vendors.contains(&Provider::Codex) {
+        files.push(install_codex::hooks_file(codex_dir));
+    }
+    if vendors.contains(&Provider::Agy) {
+        files.push(setup_agy::hooks_file(home));
+    }
+    files
+}
+
+/// The MCP server files [`install_with_notice`] writes for `vendors` (agy only).
+pub(crate) fn mcp_files(home: &Path, vendors: &[Provider]) -> Vec<PathBuf> {
+    if vendors.contains(&Provider::Agy) {
+        vec![setup_agy::mcp_file(home)]
+    } else {
+        Vec::new()
+    }
+}
+
+pub(crate) fn install_with_notice(
     home: &Path,
     codex_dir: &Path,
     binary: &Path,
