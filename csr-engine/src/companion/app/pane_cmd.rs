@@ -392,6 +392,7 @@ fn on_start_late(outside: Arc<dyn Outside>) -> Handler {
             if !cfg!(test) {
                 cx.every(2_000., move |_cx| async move {
                     let _ = tokio::task::spawn_blocking(crate::bridge::codex::tail_default).await;
+                    let _ = tokio::task::spawn_blocking(crate::bridge::agents::scan_default).await;
                 });
             }
             if cx.respawn {

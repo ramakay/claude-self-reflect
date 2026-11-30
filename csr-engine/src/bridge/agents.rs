@@ -26,6 +26,8 @@ pub const TOUCH_SECS: f64 = 30.0;
 pub const MAX_DESCRIPTION_BYTES: usize = 80;
 /// `agent_type`, `model` and `last_note` are cut to this many bytes.
 pub const MAX_FIELD_BYTES: usize = 160;
+/// A child with no write in this window cannot be visible, so a scan skips its files.
+pub const SCAN_WINDOW_SECS: f64 = KEEP_DONE_SECS + STALE_SECS;
 
 /// Vendor identity of one child: its parent's session id and the vendor's agent id.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -149,14 +151,33 @@ pub(crate) fn valid_id(id: &str) -> bool {
 }
 
 /// Scan Claude Code `subagents/agent-<id>.meta.json` files under enrolled parents in `room`
-/// (`None`: every room) and upsert their rows. Returns the rows written.
-pub fn scan_claude(_keep: &Path, _store: &BridgeStore, _room: Option<&str>, _now: f64) -> usize {
-    // TODO(SUBAGENTS1 step 3): scan and relay timer.
-    0
+/// (`None`: every room) and upsert their rows. Returns the rows written. Bridge off or Claude
+/// not consented: returns before it reads a projects folder.
+pub fn scan_claude(keep: &Path, store: &BridgeStore, room: Option<&str>, now: f64) -> usize {
+    if !super::scope::is_provider_enabled(keep, Provider::Claude) {
+        return 0;
+    }
+    match super::claude_agents::projects_dir() {
+        Some(projects) if projects.is_dir() => {
+            super::claude_agents::scan(&projects, store, room, now)
+        }
+        _ => 0,
+    }
 }
 
-/// The relay's 2 s timer: scan every provider under the default keep. Returns rows written.
+/// The relay's 2 s timer: scan for Claude children under the default keep. Returns rows
+/// written. Opens nothing when the bridge is off, and never creates `bridge.db`.
 pub fn scan_default() -> usize {
-    // TODO(SUBAGENTS1 step 3): scan and relay timer.
-    0
+    let keep = crate::companion::private::default_root();
+    if !super::scope::is_provider_enabled(&keep, Provider::Claude) {
+        return 0;
+    }
+    let db = super::store::default_path(&keep);
+    if !db.is_file() {
+        return 0;
+    }
+    match BridgeStore::open_for_hook(&db) {
+        Ok(store) => scan_claude(&keep, &store, None, super::store::now_secs()),
+        Err(_) => 0,
+    }
 }

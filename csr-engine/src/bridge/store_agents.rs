@@ -13,7 +13,7 @@ use rusqlite::{params, OpenFlags, OptionalExtension};
 use super::{scope, BridgeStore, Connection, Result, HOOK_BUSY};
 use crate::bridge::agents::{
     clean_text, valid_id, AgentKey, AgentRecord, KEEP_DONE_SECS, MAX_DESCRIPTION_BYTES,
-    MAX_FIELD_BYTES, STALE_SECS, TOUCH_SECS,
+    MAX_FIELD_BYTES, SCAN_WINDOW_SECS, STALE_SECS, TOUCH_SECS,
 };
 use crate::bridge::item::Provider;
 
@@ -22,7 +22,7 @@ const PRUNE_SECS: f64 = 7.0 * 86_400.0;
 
 /// Rows older than this cannot be visible: a child is done at the latest `STALE_SECS` after
 /// its last write, and stays visible `KEEP_DONE_SECS` after that.
-const VISIBLE_SECS: f64 = KEEP_DONE_SECS + STALE_SECS;
+const VISIBLE_SECS: f64 = SCAN_WINDOW_SECS;
 
 pub(super) const SCHEMA_SQL: &str = "
 CREATE TABLE IF NOT EXISTS bridge_agents (
@@ -107,11 +107,32 @@ impl BridgeStore {
     pub fn room_agents(&self, room: Option<&str>, now: f64) -> Result<Vec<AgentRecord>> {
         self.with_conn(|conn| query_agents(conn, room, now))
     }
+
+    /// `(session, room)` of every `provider` session that has not left, in `room` or all
+    /// rooms: the parents a scan may find children under. Read-only.
+    pub(crate) fn live_parents(
+        &self,
+        provider: Provider,
+        room: Option<&str>,
+    ) -> Result<Vec<(String, String)>> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT session, room FROM bridge_sessions
+                 WHERE provider = ?1 AND left_at IS NULL AND (?2 IS NULL OR room = ?2)
+                 ORDER BY session",
+            )?;
+            let rows = stmt
+                .query_map(params![provider.as_str(), room], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        })
+    }
 }
 
 /// Read-only `room_agents` for one room: no migration, no reap. A database without the
 /// table, or no database file, reads as empty.
-#[allow(dead_code)] // TODO(SUBAGENTS1 S2): the pane's off card reads this.
 pub(crate) fn read_room_agents(db: &Path, room: &str, now: f64) -> Result<Vec<AgentRecord>> {
     if !db.exists() {
         return Ok(Vec::new());
@@ -217,7 +238,9 @@ fn merge(old: &AgentRecord, new: &AgentRecord) -> Option<AgentRecord> {
     let mut next = old.clone();
     let mut changed = false;
     match (old.finished_at, new.finished_at) {
-        (None, Some(at)) => {
+        // A finish older than the row's last write is stale: a hook event reopened the
+        // child after the meta file said `finished` (a resume, until probe P3 says more).
+        (None, Some(at)) if at >= old.last_seen => {
             next.finished_at = Some(at);
             changed = true;
         }

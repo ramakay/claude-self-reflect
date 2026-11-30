@@ -483,7 +483,13 @@ fn home_and_usage_show_measured_words_in_both_themes_and_heights() {
                     1
                 );
                 let bridge = words(&pane);
-                for required in ["Bridge", "Claude", "Neon", "you are here", "for Claude"] {
+                for required in [
+                    "Bridge",
+                    "Claude",
+                    "Neon",
+                    "you are here",
+                    "waiting for you",
+                ] {
                     assert!(bridge.contains(required), "{required}: {bridge}");
                 }
                 if mode == "on" {

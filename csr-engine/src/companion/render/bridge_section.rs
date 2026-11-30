@@ -20,7 +20,7 @@ enum PageEntry<'a> {
 }
 
 fn header(b: &BridgeSnapshot) -> String {
-    bridge_card::header(b)
+    bridge_card::page_header(b)
 }
 
 fn section(turn: &BridgeTurnView, b: &BridgeSnapshot) -> String {

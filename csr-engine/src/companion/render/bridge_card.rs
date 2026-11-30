@@ -5,7 +5,7 @@ use super::instrument_gfx::*;
 use super::observation::ObsCard;
 use super::theme::{self, Tokens, S2};
 use crate::companion::bridge_view::node_status;
-use crate::companion::bridge_view::{BridgeLane, BridgeNode, BridgeRow, BridgeSnapshot};
+use crate::companion::bridge_view::{children, BridgeLane, BridgeNode, BridgeRow, BridgeSnapshot};
 use chrono::{Local, TimeZone};
 
 pub(crate) const TITLE: &str = "Bridge overview";
@@ -33,7 +33,7 @@ fn node_bottom(b: &BridgeSnapshot) -> f32 {
 }
 
 pub(crate) fn compact(b: &BridgeSnapshot) -> bool {
-    if b.card.has_live_run || has_next(b) {
+    if b.card.has_live_run || has_next(b) || children::any_attached(b) {
         return false;
     }
     let non_neon: usize = b
@@ -84,6 +84,17 @@ pub(super) fn header(b: &BridgeSnapshot) -> String {
     )
 }
 
+/// The Bridge page's header, in plain words. `waiting_rows` are the unread requests addressed
+/// to this session. (The Home card keeps `header`: 216 frame goldens hold its words.)
+pub(super) fn page_header(b: &BridgeSnapshot) -> String {
+    let n = b.card.agent_count;
+    format!(
+        "{n} agent{} · {} waiting for you",
+        if n == 1 { "" } else { "s" },
+        b.card.waiting_rows.len(),
+    )
+}
+
 /// Only the displayed age and the grey threshold affect cached pictures.
 pub(super) fn quantize_ages(b: &mut BridgeSnapshot, now: f64) {
     for g in b
@@ -100,6 +111,7 @@ pub(super) fn quantize_ages(b: &mut BridgeSnapshot, now: f64) {
             age => (age / 60.).floor() * 60. + 0.01,
         };
     }
+    children::quantize(b, now);
 }
 
 pub(crate) fn reading_age(at: f64, now: f64) -> String {
@@ -130,6 +142,7 @@ pub(super) fn deadlines(b: &BridgeSnapshot, context_at: Option<f64>, now: f64, d
         });
     }
     due.extend(b.card.waiting_deadline);
+    children::deadlines(b, now, due);
     for g in b
         .card
         .nodes
@@ -335,7 +348,11 @@ pub(super) fn node_lines(b: &BridgeSnapshot, now: f64, bridge: bool) -> Vec<Stri
     let mut lines = Vec::new();
     let total = b.card.nodes.len();
     for (index, n) in b.card.nodes.iter().enumerate() {
-        let sub = node_subline(n, index + 1 == total, b.card.folded_nodes, bridge);
+        let sub = children::with_count(
+            b,
+            n,
+            node_subline(n, index + 1 == total, b.card.folded_nodes, bridge),
+        );
         let title = if n.name.is_empty() {
             n.harness.as_str()
         } else {
@@ -527,7 +544,11 @@ pub(super) fn draw_nodes(
             );
             next_y += 17.;
         }
-        let sub = node_subline(n, i + 1 == total, b.card.folded_nodes, false);
+        let sub = children::with_count(
+            b,
+            n,
+            node_subline(n, i + 1 == total, b.card.folded_nodes, false),
+        );
         if !sub.is_empty() {
             canvas.text(
                 f,

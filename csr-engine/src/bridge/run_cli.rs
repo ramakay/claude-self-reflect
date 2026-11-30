@@ -302,7 +302,11 @@ pub(super) fn run_with_message_io(
                 .map_err(super::sanitize::scrub_diagnostic)
         }
         Commands::Ps { json: as_json } => {
-            let rows = ps_rows(keep)?;
+            let mut rows = ps_rows(keep)?;
+            // Subagents print after the runs. They are built here and never enter `ps_rows()`,
+            // so nothing that counts live runs can see one.
+            let children =
+                crate::companion::bridge_view::children::ps_rows(keep, super::store::now_secs());
             for row in &rows {
                 if !as_json {
                     println!(
@@ -320,7 +324,12 @@ pub(super) fn run_with_message_io(
                 }
             }
             if *as_json {
+                rows.extend(children);
                 println!("{}", serde_json::to_string_pretty(&rows)?);
+            } else {
+                for row in &children {
+                    println!("{}", crate::companion::bridge_view::children::ps_line(row));
+                }
             }
             Ok(())
         }

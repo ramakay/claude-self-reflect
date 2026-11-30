@@ -1934,7 +1934,6 @@ pub fn explicit_join(
 
 #[path = "store_agents.rs"]
 mod agents;
-#[allow(unused_imports)] // TODO(SUBAGENTS1 S2): the pane's off card reads children.
 pub(crate) use agents::read_room_agents;
 #[path = "store_delivery.rs"]
 mod delivery;
