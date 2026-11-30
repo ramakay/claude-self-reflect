@@ -71,6 +71,42 @@ fn whose(node: &BridgeNode) -> Option<String> {
     (!node.is_self && node.more_count == 0).then(|| sid.chars().take(8).collect())
 }
 
+/// A one-session node's words as the header and the Team sheet say them (T1.6 roster): the
+/// session's name for the caption, and "vendor · model" for the smaller line. `None` for a node
+/// that folds several sessions or whose session is not in the roster.
+pub(super) fn roster_words(b: &BridgeSnapshot, node: &BridgeNode) -> Option<(String, String)> {
+    let [sid] = node.sessions.as_slice() else {
+        return None;
+    };
+    let sid = crate::bridge::team::bare(sid);
+    let m = b.team.iter().find(|m| m.session == sid)?;
+    // The roster's model, else the node's own (its transcript): the name caption replaces the
+    // `Harness (Model)` label, so the model word moves to this line (S2's model word).
+    let model = if m.model.is_empty() {
+        node.model
+            .as_deref()
+            .map(crate::bridge::team::model_word)
+            .unwrap_or_default()
+    } else {
+        m.model.clone()
+    };
+    let kind = if model.is_empty() {
+        m.vendor().to_owned()
+    } else {
+        format!("{} · {model}", m.vendor())
+    };
+    Some((m.name.clone(), kind))
+}
+
+/// The smaller line under a named node: "vendor · model", then what the line said before.
+fn with_kind(words: &Option<(String, String)>, line: String) -> String {
+    match words {
+        Some((_, kind)) if line.is_empty() => kind.clone(),
+        Some((_, kind)) => format!("{kind} · {line}"),
+        None => line,
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct DetailBlock {
     pub title: String,
@@ -97,8 +133,14 @@ impl DetailBlock {
         if let Some(fold) = node.fold_words() {
             title.push_str(&format!(" · {fold}"));
         }
-        if let Some(id) = whose(node) {
-            title.push_str(&format!(" · {id}"));
+        // The session's name first, as the map, header and Team sheet say it (T1.6).
+        match roster_words(b, node) {
+            Some((name, _)) => title = format!("{name} · {title}"),
+            None => {
+                if let Some(id) = whose(node) {
+                    title.push_str(&format!(" · {id}"));
+                }
+            }
         }
         let peer_status = bridge_card::uses_peer_status(b, node);
         let attribution = bridge_card::manual_stop_attribution(node);
@@ -309,27 +351,34 @@ pub(super) fn draw_router_map(
     if hub.routing_reason.is_some() {
         canvas.rrect(hub_x - 16., hub_y - 16., 32., 32., 8., al(t.ground, 0.45));
     }
-    let hub_name = if hub_has_routing && !hub.name.is_empty() {
-        hub.name.clone()
-    } else {
-        hub.full_label()
+    let hub_words = roster_words(b, hub);
+    let two_lines = hub_has_routing || hub_words.is_some();
+    let hub_name = match &hub_words {
+        Some((name, _)) => name.clone(),
+        None if hub_has_routing && !hub.name.is_empty() => hub.name.clone(),
+        None => hub.full_label(),
     };
     canvas.text(
         f,
         &f.fit(&hub_name, cap_bold, IW - 24.),
         hub_x,
-        hub_y + if hub_has_routing { 33. } else { 34. },
+        hub_y + if two_lines { 33. } else { 34. },
         cap_bold,
         t.ink,
         A::M,
     );
-    if hub_has_routing {
-        let role = children::with_count(b, hub, bridge_card::node_subline(hub, false, 0, true));
+    if two_lines {
+        let role = if hub_has_routing {
+            children::with_count(b, hub, bridge_card::node_subline(hub, false, 0, true))
+        } else {
+            String::new()
+        };
         let line = match hub_route {
             Some(route) if !role.is_empty() => format!("{role} · {route}"),
             Some(route) => route,
             None => role,
         };
+        let line = with_kind(&hub_words, line);
         canvas.text(
             f,
             &f.fit(&line, cap_med, IW - 24.),
@@ -349,7 +398,7 @@ pub(super) fn draw_router_map(
     let col_w = IW / count as f32;
     let max_w = (col_w - 6.).max(24.);
 
-    let stem_y = hub_y + if hub_has_routing { 51. } else { 38. };
+    let stem_y = hub_y + if two_lines { 51. } else { 38. };
     canvas.line(hub_x, stem_y, hub_x, bus_y, 1.5, t.track);
     let first_px = node_center(b, y, peers[0].0).0;
     let last_px = node_center(b, y, peers[count - 1].0).0;
@@ -382,10 +431,11 @@ pub(super) fn draw_router_map(
             canvas.rrect(px - 16., peer_y - 16., 32., 32., 8., al(t.ground, 0.45));
         }
 
-        let name = if peer.name.is_empty() {
-            peer.harness.as_str()
-        } else {
-            peer.name.as_str()
+        let words = roster_words(b, peer);
+        let name = match &words {
+            Some((name, _)) => name.as_str(),
+            None if peer.name.is_empty() => peer.harness.as_str(),
+            None => peer.name.as_str(),
         };
         canvas.text(
             f,
@@ -408,10 +458,11 @@ pub(super) fn draw_router_map(
         } else {
             (sub, cap_med, ink)
         };
-        let sub = match whose(peer) {
-            Some(id) if sub.is_empty() => id,
-            Some(id) => format!("{sub} · {id}"),
-            None => sub,
+        let sub = match (&words, whose(peer)) {
+            (Some(_), _) => with_kind(&words, sub),
+            (None, Some(id)) if sub.is_empty() => id,
+            (None, Some(id)) => format!("{sub} · {id}"),
+            (None, None) => sub,
         };
         let sub = children::with_count(b, peer, sub);
         let mut next_y = peer_y + if peer_status { 49. } else { 50. };

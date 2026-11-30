@@ -92,7 +92,15 @@ fn readme_names_every_card_the_pane_draws() {
     let readme = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../README.md"))
         .expect("read README.md");
     // Region names that are layout parts, not cards a person sees.
-    let not_cards = ["hero", "stack", "figure facts", "notice", "agents", "help"];
+    let not_cards = [
+        "header",
+        "hero",
+        "stack",
+        "figure facts",
+        "notice",
+        "agents",
+        "help",
+    ];
     let mut missing = vec![];
     let mut checked = 0;
     for spec in CARD_REGISTRY {

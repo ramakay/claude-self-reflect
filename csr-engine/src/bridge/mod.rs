@@ -46,6 +46,7 @@ pub mod setup_agy;
 pub(crate) mod setup_vendors;
 pub(crate) mod standing;
 pub mod store;
+pub mod team;
 mod verify;
 
 fn maintain_retention(keep: &std::path::Path, now: f64) {

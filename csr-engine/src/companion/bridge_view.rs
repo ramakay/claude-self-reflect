@@ -68,7 +68,9 @@ pub use card::{BridgeCardSnapshot, BridgeGauge, BridgeLane, BridgeNode};
 pub use children::BridgeChild;
 pub use runs_info::BridgeRunDetail;
 pub use teams::BridgeTeam;
+mod team_view;
 mod turns;
+pub use team_view::{attach_team, team_item, team_view, TEAM_ID};
 pub use turns::{BridgeContextWindow, BridgeTurnStatus, BridgeTurnView};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -113,6 +115,10 @@ pub struct BridgeSnapshot {
     pub turns: Vec<BridgeTurnView>,
     #[serde(default)]
     pub context_windows: Vec<BridgeContextWindow>,
+    /// Every session in the room, lead first, this pane's own session always in it: the
+    /// header's row 2 and the Team sheet (HEADER1). Set by `attach_team`.
+    #[serde(default)]
+    pub team: Vec<crate::bridge::team::TeamMember>,
 }
 
 pub fn provider_display(provider: Provider) -> &'static str {
@@ -430,7 +436,14 @@ pub fn load_snapshot(keep: &Path, repo: &Path, viewer_sid: &str, now: f64) -> Br
         .collect();
     let mut card = BridgeCardSnapshot::from_room(qualified, &snap.peers, card_items, &rows, now);
     card.item_count = rows.len() + card.folded_updates;
+    let team_viewer = crate::bridge::team::Viewer {
+        session: qualified,
+        ..Default::default()
+    };
+    let team =
+        crate::bridge::team::roster(keep, &store, &room, team_viewer, now).unwrap_or_default();
     BridgeSnapshot {
+        team,
         action_notice: None,
         enabled: true,
         room: Some(room),
@@ -534,6 +547,8 @@ pub fn popup_items_stub_for(bridge: &BridgeSnapshot) -> Vec<Value> {
             "turn_detail": turn.detail,
         })
     }));
+    // The Team sheet comes last, so the rows' and turns' indices stay where they were.
+    out.push(team_item(&bridge.team));
     out
 }
 
@@ -613,6 +628,9 @@ pub fn hydrate_popup_items(keep: &Path, items: &[Value], open_id: &str, now: f64
 /// Build the scrollable `handed::View` for an `ObsCard::Bridge` popup.
 pub fn popup_view(item: &Value) -> super::handed::View {
     use super::handed::{Look, Row, Section, View};
+    if item["kind"] == "team" {
+        return team_view(item);
+    }
     let origin = item["origin_label"].as_str().unwrap_or("Peer");
     let kind = item["kind"].as_str().unwrap_or("update").replace('_', " ");
     let caption = item["caption"].as_str().unwrap_or("");

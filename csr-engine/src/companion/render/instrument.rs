@@ -99,32 +99,7 @@ fn river_row(at: f64, kind: RiverKind, lead: &'static str, line: String) -> Rive
     }
 }
 pub use super::instrument_mood::{mood, started_lead, thread_mood};
-/// A timeline row's time against `now`, in `tz`: "just now" under a minute, "N min ago" under an
-/// hour, "HH:MM" on the same local day, else "Mon D HH:MM".
-pub fn time_label_in<Tz: chrono::TimeZone>(at: f64, now: f64, tz: &Tz) -> String
-where
-    Tz::Offset: std::fmt::Display,
-{
-    let ago = now - at;
-    if ago < 60. {
-        return "just now".into();
-    }
-    if ago < 3600. {
-        return format!("{} min ago", (ago / 60.).floor() as i64);
-    }
-    let Some(then) = tz.timestamp_opt(at.floor() as i64, 0).single() else {
-        return String::new();
-    };
-    let today = tz.timestamp_opt(now.floor() as i64, 0).single();
-    if today.is_some_and(|t| t.date_naive() == then.date_naive()) {
-        then.format("%H:%M").to_string()
-    } else {
-        then.format("%b %-d %H:%M").to_string()
-    }
-}
-pub fn time_label(at: f64, now: f64) -> String {
-    time_label_in(at, now, &chrono::Local)
-}
+pub use super::time_label::{time_label, time_label_in};
 /// The latest edit of the one file in this session that `scope` names. `s["edit_at"]` maps each
 /// edited path to its last edit time; a scope matches a path equal to it or ending in `/scope`.
 /// Two files answering to one scope is ambiguous, so it dates nothing.
@@ -1061,6 +1036,7 @@ pub struct CardSpec {
 }
 /// Every card the picture draws. A card not listed here fails the pane contract suite.
 pub const CARD_REGISTRY: &[CardSpec] = &[
+    super::header::SPEC,
     CardSpec {
         titles: &["hero"],
         tier: 0,
@@ -3356,6 +3332,8 @@ pub fn draw(
     let page = open.threads || open.changes || open.bridge || open.usage;
     let ratio = width as f32 / (W * S);
     let raw_h = available_height as f32 / (S * ratio);
+    let top_bar = super::header::Head::for_pane(c, raw_h); // the cards start under it (HEADER1)
+    let m_top = top_bar.top_margin();
     let maxh = raw_h.max(800.);
     // A pane at the layout's height floor cannot hold the larger rows: it keeps the sizes it had.
     let _rows = theme::RowsGuard::new(raw_h > 800.5);
@@ -3747,7 +3725,7 @@ pub fn draw(
     };
     let top_with =
         |observed_h: f32, story_h: f32, soak_h: f32, stack_h: f32, notice_h: f32, bare: bool| {
-            M + hero_h - if bare { hero_lean_cut } else { 0. }
+            m_top + hero_h - if bare { hero_lean_cut } else { 0. }
                 + S3
                 + stack_h
                 + observed_h
@@ -4036,13 +4014,15 @@ pub fn draw(
     // A page keeps at least the rows its heading promises, whatever the pane.
     let maxh = if page {
         maxh.max(
-            (M + if open.threads {
-                P * 2. + MONOLOGUE_H + (PAGE_MIN_ROWS as f32 * ROW_PITCH - ROW_GAP) + DRILL_LINE
-            } else if open.bridge {
-                super::bridge_section::MIN_HEIGHT + DRILL_LINE
-            } else {
-                P * 2. + MONOLOGUE_H + DRILL_MIN_LINES as f32 * DRILL_LINE
-            }) / (1. - S3 / available_height as f32),
+            (m_top
+                + if open.threads {
+                    P * 2. + MONOLOGUE_H + (PAGE_MIN_ROWS as f32 * ROW_PITCH - ROW_GAP) + DRILL_LINE
+                } else if open.bridge {
+                    super::bridge_section::MIN_HEIGHT + DRILL_LINE
+                } else {
+                    P * 2. + MONOLOGUE_H + DRILL_MIN_LINES as f32 * DRILL_LINE
+                })
+                / (1. - S3 / available_height as f32),
         )
     } else {
         maxh
@@ -4092,7 +4072,7 @@ pub fn draw(
     };
     // A page is one card to the bottom of the pane. It shows the rows that fit and scrolls through
     // the rest with j and k: (the first row shown, the most the first row may be, a footer).
-    let page_h = if page { maxh - M - key_gap } else { 0. };
+    let page_h = if page { maxh - m_top - key_gap } else { 0. };
     let (page_rows, page_from, page_scroll_max, page_footer) = if open.threads {
         let spine = page_h - P * 2. - MONOLOGUE_H;
         let total = c.river.len();
@@ -4191,8 +4171,9 @@ pub fn draw(
     let mut canvas = Canvas::pooled(W, height);
     canvas.output_scale = (width as f32 / W).min(available_height as f32 / height);
     canvas.background(t);
-    let mut y = M;
     let mut cards: Vec<CardRegion> = vec![];
+    top_bar.draw(&mut canvas, f, c, t, &mut cards);
+    let mut y = m_top;
     let mut overdrawn: Vec<(&'static str, f32, f32)> = vec![];
     let mut answer_spans = vec![];
     let mut offer_hit = None;
@@ -5010,7 +4991,7 @@ pub fn draw(
     if !bridge_top {
         y += figure_draw_h;
     } else {
-        y = (y - card_gap).max(M);
+        y = (y - card_gap).max(m_top);
     }
     let mut figure_bottom = if page && !open.usage { y - card_gap } else { y };
     let figure_detail_region = (fig_detail_h > 0.).then_some((y + card_gap, fig_detail_h));

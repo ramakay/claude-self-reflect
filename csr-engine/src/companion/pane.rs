@@ -190,23 +190,7 @@ fn action_texts(detail: Option<&observation::Detail>) -> (Option<String>, Option
     let keep = |text: &str| (!text.is_empty()).then(|| text.to_owned());
     detail.map_or((None, None), |d| (keep(&d.copy), keep(&d.send)))
 }
-/// The row where the text Lost and found card's thread starts. The card draws last, so the last
-/// match wins over the observation lists above it, which can wrap to the same words. The whole
-/// thread must follow the title, so a thread that repeats the title is not its own card. A card
-/// cut short still has its title and first line.
-fn lost_card_first_row(rows: &[String], title: &[String], wrapped: &[String]) -> Option<usize> {
-    if title.is_empty() || wrapped.is_empty() {
-        return None;
-    }
-    let with_lines = |lines: usize| {
-        rows.windows(title.len() + lines).rposition(|w| {
-            w[..title.len()] == *title && Some(&w[title.len()..]) == wrapped.get(..lines)
-        })
-    };
-    with_lines(wrapped.len())
-        .or_else(|| with_lines(1))
-        .map(|row| row + title.len())
-}
+use pane_click::lost_card_first_row;
 /// The gate's name for the rollout files' fingerprint.
 const CODEX_ROLLOUTS: &str = "codex rollouts";
 /// The gate's name for `bridge.db` room changes.
@@ -796,6 +780,7 @@ impl Pane {
             self.bridge_turn_keys = bridge.turns.iter().map(|turn| turn.popup_index).collect();
             composition.bridge_items = super::bridge_view::popup_items_stub_for(&bridge);
             composition.bridge = bridge;
+            super::bridge_view::attach_team(&mut composition, &self.paths, &self.sid, s);
             if self.composing {
                 self.composition = Some(composition);
                 return vec![];
@@ -1536,6 +1521,7 @@ impl Pane {
                             );
                         }
                     }
+                    pane_click::register_header_taps(&mut self.acts, &metrics, picture_h, cell.1);
                     // A scroll never runs past the page's last row.
                     if let Some(max) = metrics.page_scroll_max {
                         self.instrument_open.scroll = self.instrument_open.scroll.min(max);

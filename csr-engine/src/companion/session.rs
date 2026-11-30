@@ -282,6 +282,10 @@ impl Session {
         if kind == "ai-title" && e["aiTitle"].is_string() {
             self.data["title"] = e["aiTitle"].clone();
         }
+        // `/rename` writes this line (the header's name when the session registry has none).
+        if kind == "custom-title" && e["customTitle"].is_string() {
+            self.data["custom_title"] = e["customTitle"].clone();
+        }
         if self.track_readings {
             self.read_readings(raw, &e, when.unwrap_or(0.));
         }

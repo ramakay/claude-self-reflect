@@ -950,8 +950,9 @@ fn the_changes_page_replaces_the_dashboard_and_keeps_every_change() {
     // Nothing of the dashboard is drawn or clickable on it.
     assert!(open.observation_rows.is_empty());
     assert!(open.story_region.is_none());
+    // The header (HEADER1) tops every page; under it, the page alone.
     let titles: Vec<_> = open.cards.iter().map(|c| c.title).collect();
-    assert_eq!(titles, vec![CHANGES], "{titles:?}");
+    assert_eq!(titles, vec!["header", CHANGES], "{titles:?}");
 }
 
 #[test]

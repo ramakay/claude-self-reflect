@@ -118,6 +118,7 @@ impl Pane {
                 "agents" => "a",
                 "bridge" => "g",
                 "handoff" => "h",
+                "team" => "T",
                 _ => "escape",
             });
         }
@@ -274,6 +275,33 @@ pub(super) fn register_bridge_node_hits(
     }
 }
 
+/// A tap on the header opens the Team sheet. Registered after the cards under it: a terminal row
+/// the header covers at least half of is the header's. A short pane's one-line header covers
+/// less than a row and leaves it to the card under it; `T` still opens the sheet.
+pub(super) fn register_header_taps(
+    acts: &mut BTreeMap<usize, Value>,
+    metrics: &crate::companion::render::instrument::Metrics,
+    picture_h: u32,
+    cell_h: u32,
+) {
+    let Some(head) = metrics.cards.iter().find(|c| c.title == "header") else {
+        return;
+    };
+    let row_pt = cell_h as f32 * metrics.height / picture_h.max(1) as f32;
+    if row_pt <= 0. {
+        return;
+    }
+    let (top, bottom) = (head.top, head.top + head.height);
+    let first = (top / row_pt).floor().max(0.) as usize;
+    let last = (bottom / row_pt).floor().max(0.) as usize;
+    for row in first..=last {
+        let (from, to) = (row as f32 * row_pt, (row + 1) as f32 * row_pt);
+        if bottom.min(to) - top.max(from) >= row_pt / 2. {
+            acts.insert(row, json!({"key": "instrument:team"}));
+        }
+    }
+}
+
 pub(super) fn register_gauge_taps(
     acts: &mut BTreeMap<usize, Value>,
     gauges: &[crate::companion::render::instrument_gfx::QuotaGauge],
@@ -303,4 +331,26 @@ pub(super) fn register_gauge_taps(
             act["gauges"] = json!(spans);
         }
     }
+}
+
+/// The row where the text Lost and found card's thread starts. The card draws last, so the last
+/// match wins over the observation lists above it, which can wrap to the same words. The whole
+/// thread must follow the title, so a thread that repeats the title is not its own card. A card
+/// cut short still has its title and first line.
+pub(super) fn lost_card_first_row(
+    rows: &[String],
+    title: &[String],
+    wrapped: &[String],
+) -> Option<usize> {
+    if title.is_empty() || wrapped.is_empty() {
+        return None;
+    }
+    let with_lines = |lines: usize| {
+        rows.windows(title.len() + lines).rposition(|w| {
+            w[..title.len()] == *title && Some(&w[title.len()..]) == wrapped.get(..lines)
+        })
+    };
+    with_lines(wrapped.len())
+        .or_else(|| with_lines(1))
+        .map(|row| row + title.len())
 }

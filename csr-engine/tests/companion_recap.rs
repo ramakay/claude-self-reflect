@@ -32,7 +32,9 @@ fn empty_cards_stack_at_s3_and_the_final_card_owns_surplus_height() {
                 .iter()
                 .find(|c| c.title == "Bridge overview")
                 .unwrap();
-            let first_gap = bridge.top - (16. + m.dream);
+            // The hero comes after the header (HEADER1).
+            assert_eq!(m.cards[1].title, "hero");
+            let first_gap = bridge.top - (m.cards[1].top + m.dream);
             let second_gap = help_y - (bridge.top + bridge.height);
             assert!(
                 (first_gap - 12.).abs() < 0.1 && (second_gap - 12.).abs() < 0.1,

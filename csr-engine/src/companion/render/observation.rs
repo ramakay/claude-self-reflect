@@ -414,7 +414,13 @@ pub fn detail(items: &[Value], at: PopupAt) -> Option<Detail> {
         }
         ObsCard::More => string(&item["title"]).to_owned(),
         ObsCard::Lost => ObsCard::Lost.title().to_owned(),
+        // The Team sheet rides the Bridge popup: its own title, and `c` copies the roster.
+        ObsCard::Bridge if item["kind"] == "team" => "Team".to_owned(),
         card => card.title().to_owned(),
+    };
+    let copy = match item["copy"].as_str() {
+        Some(roster) if at.card == ObsCard::Bridge => roster.to_owned(),
+        _ => copy,
     };
     let send = handoff
         .or(resume)

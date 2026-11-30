@@ -372,7 +372,7 @@ fn t8_children_never_change_the_drawn_nodes() {
     let (home4, bridge4) = pages(&fx, Theme::Dark, "nodes4");
     assert!(home4.iter().any(|s| s.ends_with(" · 4 sub")), "{home4:?}");
     assert!(
-        bridge4.iter().any(|s| s == "lead · 4 sub"),
+        bridge4.iter().any(|s| s.ends_with("lead · 4 sub")),
         "the Bridge map's lead line carries the count: {bridge4:?}"
     );
     assert_eq!(strip(home0), strip(home4), "Home nodes changed");
@@ -635,8 +635,9 @@ fn s2b_bg_shells_count_on_the_lead_line_and_never_show_a_command() {
             home.iter().any(|s| s == "lead · 2 sub · 2 bg"),
             "Home lacks `lead · 2 sub · 2 bg`: {home:?}"
         );
+        // The map's smaller line opens with "vendor · model" for a named session (T1.6).
         assert!(
-            bridge.iter().any(|s| s == "lead · 2 sub · 2 bg"),
+            bridge.iter().any(|s| s.ends_with("lead · 2 sub · 2 bg")),
             "the Bridge page draws `2 bg` on the lead's role line: {bridge:?}"
         );
         for run in home.iter().chain(&bridge) {
@@ -744,12 +745,15 @@ fn check_codex_lead(fx: &Fx, case: &str) {
     for theme in [Theme::Dark, Theme::Light] {
         let (home, bridge) = pages(fx, theme, case);
         assert!(
-            bridge.iter().any(|s| s == "Codex (Astra) · lead"),
+            bridge.iter().any(|s| s.ends_with("Codex (Astra) · lead")),
             "the Codex lead needs its lead word in Nodes: {bridge:?}"
         );
         assert!(bridge.iter().any(|s| s == "you are here"), "{bridge:?}");
+        // A named node's map line is "<vendor> · <model> · lead" (T1.6).
         assert_eq!(
-            bridge.iter().filter(|s| *s == "lead").count(),
+            (bridge.iter())
+                .filter(|s| *s == "lead" || s.ends_with(" · lead") && !s.contains(" (Astra)"))
+                .count(),
             1,
             "one lead marker on the map, on the Codex node: {bridge:?}"
         );
@@ -812,7 +816,13 @@ fn milestone_t1_2_lead_root_you_are_here() {
         let mut pane = fx.pane(theme);
         pane.key("g");
         let shown = runs(&mut pane, fx.now);
-        let (lead, viewer) = (top_of(&pane, "Codex (Astra)"), top_of(&pane, "Claude Code"));
+        // Map nodes are captioned by session name (T1.6). The header names the viewer too, at
+        // the top of the page, so the viewer's map caption is its lowest run.
+        let lead = top_of(&pane, "codex-peer");
+        let viewer = (pane.instrument_metrics.as_ref().unwrap().text_runs.iter())
+            .filter(|run| run.4 == "claude-view")
+            .map(|run| run.1)
+            .fold(f32::MIN, f32::max);
         let here = top_of(&pane, "you are here");
         assert!(
             lead < viewer,
@@ -830,7 +840,12 @@ fn milestone_t1_2_lead_root_you_are_here() {
     let mut pane = fx.pane(Theme::Dark);
     pane.key("g");
     let shown = runs(&mut pane, fx.now);
-    let (here, lead) = (top_of(&pane, "you are here"), top_of(&pane, "lead"));
+    // A named node's role line opens with "vendor · model" (T1.6): "Claude · Opus · lead".
+    let here = top_of(&pane, "you are here");
+    let lead = (pane.instrument_metrics.as_ref().unwrap().text_runs.iter())
+        .filter(|run| run.4 == "lead" || run.4.ends_with(" · lead"))
+        .map(|run| run.1)
+        .fold(f32::MAX, f32::min);
     assert!(
         here < top_of(&pane, "Codex"),
         "the viewer that leads is the root: {shown:?}"
@@ -991,9 +1006,12 @@ fn s2c_a_cut_label_draws_the_model_word_alone_on_the_node_map() {
     model_transcript(&fx, opus, "claude-opus-5-5");
     for theme in [Theme::Dark, Theme::Light] {
         let (_, bridge) = pages(&fx, theme, "model-word");
+        // A named node (T1.6) carries the model word on its "vendor · model" line.
         for word in ["Fable", "Opus"] {
             assert!(
-                bridge.iter().any(|s| s == word),
+                bridge
+                    .iter()
+                    .any(|s| s == word || s.ends_with(&format!(" · {word}"))),
                 "{word} missing: {bridge:?}"
             );
         }
@@ -1025,8 +1043,9 @@ fn s2b_the_header_says_what_it_counts() {
 fn s2b_a_claude_peer_row_says_whose_it_is() {
     let fx = Fx::new(&[("e06aaf1b-1111-2222-3333-444455556666", Provider::Claude)]);
     let (_, bridge) = pages(&fx, Theme::Dark, "whose");
+    // Its roster name (T1.6; with no registry entry, the short-id fallback) names it.
     assert!(
-        bridge.iter().any(|s| s.ends_with(" · e06aaf1b")),
+        bridge.iter().any(|s| s == "claude-e06a"),
         "the other Claude session is not named: {bridge:?}"
     );
     assert!(

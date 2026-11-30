@@ -104,10 +104,10 @@ fn crowded_bridge_puts_the_viewer_at_the_hub_and_omits_the_marker_for_an_absent_
                     assert_eq!(markers.len(), 1);
                     let marker = markers[0];
                     // The Codex lead is the root. The viewer is a child of it, and the marker
-                    // sits under the viewer's own name.
+                    // sits under the viewer's own name. A named session draws its session
+                    // name (T1.6); a name too wide for its column draws the model word alone.
                     let viewer_name = metrics.text_runs.iter().find(|r| {
-                        // A name too wide for its column draws the model word alone.
-                        (r.4.starts_with("Claude") || r.4 == "Opus")
+                        (r.4.starts_with("Claude") || r.4.starts_with("claude-") || r.4 == "Opus")
                             && (r.0 + r.2 - marker.0 - marker.2).abs() < 12.
                             && (0. ..30.).contains(&(marker.1 - r.1))
                     });
@@ -118,7 +118,10 @@ fn crowded_bridge_puts_the_viewer_at_the_hub_and_omits_the_marker_for_an_absent_
                     let lead_top = metrics
                         .text_runs
                         .iter()
-                        .filter(|r| r.4.starts_with("Codex (Sol)"))
+                        // The lead's label, or its "vendor · model" line under a session name.
+                        .filter(|r| {
+                            r.4.starts_with("Codex (Sol)") || r.4.starts_with("Codex · Sol")
+                        })
                         .map(|r| r.1)
                         .fold(f32::MAX, f32::min);
                     assert!(
@@ -128,7 +131,12 @@ fn crowded_bridge_puts_the_viewer_at_the_hub_and_omits_the_marker_for_an_absent_
                 } else {
                     assert!(markers.is_empty(), "the page unexpectedly marked a viewer");
                 }
-                let labels = |expected: &str| metrics.text_runs.iter().any(|r| r.4 == expected);
+                // A named node reads "<name> · <label>" in Nodes and "<vendor> · <model>" in the
+                // map (T1.6), so a label may end a run.
+                let labels = |expected: &str| {
+                    (metrics.text_runs.iter())
+                        .any(|r| r.4 == expected || r.4.ends_with(&format!(" · {expected}")))
+                };
                 assert!(
                     labels("Codex (Sol)") || labels("(Sol)") || labels("Codex (Sol) · lead"),
                     "the Codex lead label must fit"
