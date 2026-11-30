@@ -184,6 +184,9 @@ fn five_invocations_deliver_one_broadcast_at_zero_and_cap_addressed_mid_turn_at_
         worktree: worktree.clone(),
     };
     store::explicit_join(&store, &room, &claude, None, now).unwrap();
+    // This test is about the Tier 3 push. Since NEWSESSION1 the room brief wins the first
+    // call of a non-solo room (bridge_newsession_agy.rs covers it), so start already briefed.
+    store.mark_briefed("agy-conv-1", now).unwrap();
     store
         .publish(
             PublishRequest {

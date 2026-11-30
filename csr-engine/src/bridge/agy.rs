@@ -1,22 +1,27 @@
-//! Antigravity (`agy` 1.5.18+) hook adapter for the CSR live bridge.
+//! Antigravity (`agy` 1.5.18–1.5.20) hook adapter for the CSR live bridge.
 //!
-//! Reads camelCase hook JSON on stdin (`conversationId`, `cwd`, `invocationNum`,
-//! `toolCall`, `terminationReason`, `fullyIdle`) and ALWAYS emits valid JSON on
+//! Reads camelCase protojson hook JSON on stdin (`conversationId`, `cwd`,
+//! `lastUserInput`, `invocationNum`, `toolCall`, `terminationReason`,
+//! `fullyIdle` — agy CHANGELOG 1.4.7 line 450, 1.5.4 line 310, 1.5.20 line 7;
+//! shipped `hooks.md` lines 149-167, 297-310) and ALWAYS emits valid JSON on
 //! stdout (`{"injectSteps":[{"systemMessage":{"systemMessage":"..."}}]}` when
-//! injecting, or `{}` when nothing is injected).
+//! injecting — CHANGELOG 1.4.11 line 401, shipped `hooks.md` lines 314-335 —
+//! or `{}` when nothing is injected).
 //!
 //! Critical Probe 1 & L006 invariants enforced here:
 //! - Room resolution ALWAYS uses stdin `cwd` (never `std::env::current_dir()`,
 //!   because agy runs hooks from `.agents/` or `~/.gemini/config/`).
 //! - `invocationNum` is 0-indexed:
 //!   - `invocationNum == 0`: enrolls/refreshes `(agy_pid, started_at_us)` + git
-//!     room, stores the turn key, captures subscriber-gated `turn` prompt when
-//!     subscribed, and delivers Tier 3 push (≤ 2 items, ≤ 512 B, addressed +
-//!     eligible broadcasts).
+//!     room, records presence (`note_presence`) with `mode()`, stores the turn
+//!     key, captures subscriber-gated `turn` prompt when subscribed, delivers a
+//!     pending lead handoff or once-per-session room brief via
+//!     `brief::deliver_once`, and otherwise delivers Tier 3 push (≤ 2 items,
+//!     ≤ 512 B, addressed + eligible broadcasts).
 //!   - `invocationNum > 0`: Tier 1 mid-turn delivery ONLY for items addressed
 //!     `to` this session — checks `<keep>/bridge-pending/<hash>` via one
 //!     `stat(2)` first (zero SQLite opens on miss), emits ≤ 1 item/invocation,
-//!     ≤ 3/turn, ≤ 512 B, and NEVER delivers broadcasts mid-turn.
+//!     ≤ 3/turn, ≤ 512 B, and NEVER delivers broadcasts or the room brief mid-turn.
 //! - Marks `pushed` ONLY AFTER stdout flush succeeds (crash/broken-pipe safe).
 //! - `PostToolUse`: captures `edit_file` (unified diff ≤ 64 KiB), `write_file`
 //!   (file body ≤ 64 KiB), and `run_command` (best-effort `bash_writes`,
@@ -40,7 +45,7 @@ use super::item::{
     Provider, Trust,
 };
 use super::scope;
-use super::store::{self, BridgeStore, PublishRequest};
+use super::store::{self, BridgeStore, Mode, PublishRequest};
 use super::MAX_BODY_BYTES;
 use crate::hooks::bash_writes::bash_writes;
 
@@ -93,6 +98,148 @@ fn is_subagent(input: &AgyHookInput) -> bool {
             .is_some_and(|s| !s.trim().is_empty())
 }
 
+/// Classify whether the agy session is interactive or headless (`-p`/`--print`).
+///
+/// AGY-FACTS A4: agy's hook stdin schema has no documented headless-mode field
+/// (`~/.gemini/antigravity-cli/cache/CHANGELOG.md` newest entry 1.5.20 line 7;
+/// hook stdin fields added in 1.4.7 line 450 and 1.5.4 line 310; shipped
+/// `hooks.md` lines 154-167). Read the agy process's own argv by pid instead,
+/// verifying `started_at_us` before and after to guard against PID reuse.
+/// Unknown = `Mode::Interactive`.
+pub fn mode(input: &AgyHookInput, agent: Option<(u32, i64)>) -> Mode {
+    let _ = input;
+    let Some((pid, started)) = agent else {
+        return Mode::Interactive;
+    };
+    if !scope::is_agent_process_alive(pid, Some(started)) {
+        return Mode::Interactive;
+    }
+    let Some(argv) = process_argv(pid) else {
+        return Mode::Interactive;
+    };
+    if !scope::is_agent_process_alive(pid, Some(started)) {
+        return Mode::Interactive;
+    }
+    mode_from_argv(&argv)
+}
+
+/// Inspect `argv[1..]` for agy print/headless flags:
+/// - `-p` / `--print` / `--prompt` (CHANGELOG 1.1.20 line 1006, 1.2.11 line 738,
+///   1.5.20 line 13)
+/// - `--input-format stream-json` (CHANGELOG 1.1.15 line 1063, 1.5.20 line 13)
+///
+/// `--prompt-interactive` (CHANGELOG 1.1.12 line 1135) does not match `--prompt`.
+fn mode_from_argv(argv: &[String]) -> Mode {
+    let mut args = argv.iter().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == "--" {
+            break;
+        }
+        let flag = arg.split('=').next().unwrap_or(arg.as_str());
+        if matches!(flag, "-p" | "--print" | "--prompt") {
+            return Mode::Headless;
+        }
+        if arg == "--input-format=stream-json"
+            || (arg == "--input-format" && args.next().is_some_and(|v| v == "stream-json"))
+        {
+            return Mode::Headless;
+        }
+    }
+    Mode::Interactive
+}
+
+#[cfg(target_os = "macos")]
+fn process_argv(pid: u32) -> Option<Vec<String>> {
+    let pid_c = libc::c_int::try_from(pid).ok()?;
+    if pid_c <= 0 {
+        return None;
+    }
+    let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid_c];
+    let mut size: libc::size_t = 0;
+    let ret = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            mib.len() as libc::c_uint,
+            std::ptr::null_mut(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if ret != 0 || size < std::mem::size_of::<i32>() {
+        return None;
+    }
+    let mut buf = vec![0u8; size];
+    let ret = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            mib.len() as libc::c_uint,
+            buf.as_mut_ptr().cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if ret != 0 || size < std::mem::size_of::<i32>() {
+        return None;
+    }
+    buf.truncate(size);
+    parse_procargs2(&buf)
+}
+
+#[cfg(target_os = "macos")]
+fn parse_procargs2(buf: &[u8]) -> Option<Vec<String>> {
+    let argc = i32::from_ne_bytes(buf.get(..4)?.try_into().ok()?);
+    if argc <= 0 {
+        return None;
+    }
+    let mut i = 4;
+    // Skip exec_path and any NUL padding bytes before argv[0].
+    while i < buf.len() && buf[i] != 0 {
+        i += 1;
+    }
+    while i < buf.len() && buf[i] == 0 {
+        i += 1;
+    }
+    let mut args = Vec::with_capacity((argc as usize).min(64));
+    for _ in 0..(argc as usize) {
+        if i >= buf.len() {
+            break;
+        }
+        let start = i;
+        while i < buf.len() && buf[i] != 0 {
+            i += 1;
+        }
+        args.push(String::from_utf8_lossy(&buf[start..i]).into_owned());
+        if i < buf.len() {
+            i += 1;
+        }
+    }
+    Some(args)
+}
+
+#[cfg(target_os = "linux")]
+fn process_argv(pid: u32) -> Option<Vec<String>> {
+    if pid == 0 {
+        return None;
+    }
+    let raw = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+    if raw.is_empty() {
+        return None;
+    }
+    let raw = raw.strip_suffix(&[0]).unwrap_or(&raw);
+    Some(
+        raw.split(|&b| b == 0)
+            .map(|s| String::from_utf8_lossy(s).into_owned())
+            .collect(),
+    )
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn process_argv(_pid: u32) -> Option<Vec<String>> {
+    None
+}
+
 impl AgyHookInput {
     fn prompt_text(&self) -> Option<&str> {
         [
@@ -125,6 +272,9 @@ fn write_empty(writer: &mut impl Write) {
     let _ = writer.flush();
 }
 
+/// Emit one `PreInvocation` `injectSteps` `systemMessage` (nested object per
+/// shipped agy 1.5.20 `hooks.md` lines 314-335; CHANGELOG 1.4.11 line 401,
+/// 1.5.20 line 7). Returns `true` only after stdout flushes cleanly.
 fn write_inject_steps(writer: &mut impl Write, block: &str) -> bool {
     let payload = json!({
         "injectSteps": [
@@ -269,6 +419,7 @@ pub fn handle_hook_at(
                             &origin,
                             input.model_name.as_deref(),
                         );
+                        let _ = store.note_presence(sid, mode(input, agent), false, now);
                     }
                 }
             }
@@ -319,6 +470,7 @@ fn handle_pre_invocation(
                         store::ensure_enrolled(&store, &room, &origin, agent, now),
                         Ok(true)
                     ) {
+                        let _ = store.note_presence(sid, mode(input, agent), false, now);
                         store::touch_enrolled_marker(keep, sid);
                     }
                 }
@@ -362,9 +514,13 @@ fn handle_pre_invocation(
         return Ok(true);
     }
 
-    // Tier 3 (turn start, invocationNum == 0): start a fresh turn key, enroll/refresh
-    // from stdin `cwd`, capture subscriber-gated `turn` prompt if subscribed, and
-    // deliver ≤ 2 items / ≤ 512 B (addressed first, then eligible broadcasts).
+    // Turn start (invocationNum == 0): start a fresh turn key, enroll/refresh
+    // from stdin `cwd`, record presence (`note_presence`), capture
+    // subscriber-gated `turn` prompt if subscribed, deliver a pending lead
+    // handoff or once-per-session room brief via `brief::deliver_once` in ONE
+    // `injectSteps` systemMessage (AGY-FACTS A2/A3; shipped `hooks.md` lines
+    // 297-335; CHANGELOG 1.4.11 line 401, 1.5.20 line 7), and otherwise
+    // deliver Tier 3 push (≤ 2 items / ≤ 512 B, addressed + eligible broadcasts).
     let steps = input.initial_num_steps.unwrap_or(0);
     let turn_key = format!("agy:{sid}:s{steps}:{}", (now * 1000.0) as u64);
     write_turn_key(keep, sid, &turn_key);
@@ -384,9 +540,13 @@ fn handle_pre_invocation(
             store::ensure_enrolled(&store, &room, &origin, agent, now),
             Ok(true)
         );
+        let session_mode = mode(input, agent);
         let prompt = input.prompt_text();
         if enrolled {
             let _ = super::lead::observe_model(&store, &origin, input.model_name.as_deref());
+            // Only an interactive turn is the owner's window; a headless `agy -p` run is not.
+            let human = session_mode == Mode::Interactive;
+            let _ = store.note_presence(sid, session_mode, human, now);
             let _ = store.begin_turn(&room, &origin, &turn_key, prompt, now);
         }
         if enrolled
@@ -419,9 +579,15 @@ fn handle_pre_invocation(
             }
         }
         if enrolled
-            && super::lead::inject(keep, &room, &origin, |block| {
-                write_inject_steps(writer, block)
-            })
+            && super::brief::deliver_once(
+                keep,
+                &store,
+                &room,
+                &origin,
+                session_mode,
+                now,
+                |block| write_inject_steps(writer, block),
+            )
         {
             return Ok(true);
         }
@@ -694,5 +860,76 @@ fn handle_stop(keep: &Path, sid: &str, input: &AgyHookInput, agent: Option<(u32,
             ttl_secs: None,
         };
         let _ = store.publish(req, Some(keep));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn argv(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn mode_from_argv_classifies_print_and_stream_json_as_headless() {
+        assert_eq!(mode_from_argv(&argv(&["agy", "-p", "hi"])), Mode::Headless);
+        assert_eq!(
+            mode_from_argv(&argv(&["agy", "--print", "hi"])),
+            Mode::Headless
+        );
+        assert_eq!(
+            mode_from_argv(&argv(&["agy", "--print=hi"])),
+            Mode::Headless
+        );
+        assert_eq!(
+            mode_from_argv(&argv(&["agy", "--prompt", "hi"])),
+            Mode::Headless
+        );
+        assert_eq!(
+            mode_from_argv(&argv(&["agy", "--input-format", "stream-json"])),
+            Mode::Headless
+        );
+        assert_eq!(
+            mode_from_argv(&argv(&["agy", "--input-format=stream-json"])),
+            Mode::Headless
+        );
+    }
+
+    #[test]
+    fn mode_from_argv_keeps_interactive_and_ignores_post_separator_args() {
+        assert_eq!(mode_from_argv(&argv(&[])), Mode::Interactive);
+        assert_eq!(mode_from_argv(&argv(&["agy"])), Mode::Interactive);
+        assert_eq!(
+            mode_from_argv(&argv(&["agy", "--model", "neon", "-r", "conv-1"])),
+            Mode::Interactive
+        );
+        assert_eq!(
+            mode_from_argv(&argv(&["agy", "--prompt-interactive", "check -p"])),
+            Mode::Interactive
+        );
+        assert_eq!(
+            mode_from_argv(&argv(&["agy", "--input-format", "text"])),
+            Mode::Interactive
+        );
+        assert_eq!(
+            mode_from_argv(&argv(&["agy", "--", "-p"])),
+            Mode::Interactive
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn parse_procargs2_reads_exact_argc_and_stops_before_envp() {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&3i32.to_ne_bytes());
+        buf.extend_from_slice(b"/usr/local/bin/agy\0\0\0");
+        buf.extend_from_slice(b"agy\0--model\0neon\0");
+        // Trailing environment entries must not be parsed as argv.
+        buf.extend_from_slice(b"EXTRA=-p\0-p\0");
+
+        let parsed = parse_procargs2(&buf).expect("valid procargs2 buffer");
+        assert_eq!(parsed, argv(&["agy", "--model", "neon"]));
+        assert_eq!(mode_from_argv(&parsed), Mode::Interactive);
     }
 }
