@@ -306,11 +306,15 @@ pub(crate) fn render(v: &BriefView) -> String {
         ),
         None => "Owner's window: not seen yet.".into(),
     });
-    if let Some(pane) = &v.pane {
-        head.push(format!(
-            "Pane: outside herdr, {pane} opens the CSR pane in a second terminal."
-        ));
-    }
+    // The block ends with the pane command (design section 5): it closes the next line, after
+    // the take tool and the take command, so the next line stays the block's last line.
+    let next = match &v.pane {
+        Some(pane) => format!(
+            "{} Pane, outside herdr: {pane} opens the CSR pane in a second terminal.",
+            v.next
+        ),
+        None => v.next.clone(),
+    };
     let runs: Vec<String> = v
         .runs
         .iter()
@@ -326,7 +330,7 @@ pub(crate) fn render(v: &BriefView) -> String {
             .map(|t| format!("{} ({})", t.task, t.status))
             .collect(),
         asks: v.asks.iter().map(|a| format!("\"{a}\"")).collect(),
-        next: v.next.clone(),
+        next,
     }
     .fit()
 }

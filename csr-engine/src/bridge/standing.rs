@@ -198,6 +198,17 @@ fn codex_shared_host(pid: u32) -> bool {
     command_line(pid).is_some_and(|args| args.split_whitespace().any(|a| a == "app-server"))
 }
 
+/// How a session that wants the lead runs: its `bridge_presence` row (the vendor hook wrote it
+/// from the hook input) wins; with no row, the agent process's arguments.
+pub(super) fn caller_mode(
+    db: &BridgeStore,
+    provider: Provider,
+    session: &str,
+    pid: u32,
+) -> Result<Mode> {
+    Ok(presence_mode(db, session)?.unwrap_or_else(|| process_mode(provider, pid)))
+}
+
 /// How the agent process `pid` runs: a script (`codex exec`, `agy -p`, `claude -p`) or a
 /// person's terminal. Unknown reads as interactive, the old behavior.
 pub(super) fn process_mode(provider: Provider, pid: u32) -> Mode {
@@ -268,11 +279,14 @@ pub(crate) enum Verdict {
 /// The decision for `me`, given the lead view. Pure.
 pub(crate) fn verdict(lead: Option<&LeadView>, me: &Origin, mode: Mode) -> Verdict {
     if let Some(lead) = lead {
-        if lead.origin.provider == me.provider
-            && lead.origin.session == me.session
-            && lead.standing != Standing::Gone
-        {
-            return Verdict::Resume;
+        if lead.origin.provider == me.provider && lead.origin.session == me.session {
+            // Its own record that reads gone (it ended, or its row left) refuses lead commands
+            // until it is taken back; a take of one's own record needs no --force.
+            return if lead.standing == Standing::Gone {
+                Verdict::Take
+            } else {
+                Verdict::Resume
+            };
         }
         if lead.standing != Standing::Gone {
             return Verdict::Follow;

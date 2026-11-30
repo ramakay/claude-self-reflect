@@ -433,11 +433,23 @@ pub(crate) fn take(
         !worker_session(&runs, &caller.origin.session, chain),
         "A worker session cannot take the lead."
     );
+    // NEWSESSION1: a headless session (codex exec, agy -p, claude -p) takes only when told to.
+    let taker =
+        super::standing::caller_mode(db, caller.origin.provider, &caller.origin.session, host.pid)?;
     let now = store::now_secs();
     let prior = match record(keep, &caller.room)? {
         Some(state) => Some(state),
         None => legacy(&runs, &caller.room)?,
     };
+    // A headless lead taking its own record back (its next turn) needs no --force.
+    ensure!(
+        force
+            || taker == store::Mode::Interactive
+            || prior
+                .as_ref()
+                .is_some_and(|p| p.lead.session == caller.origin.session),
+        "A headless session takes the lead only with --force."
+    );
     if let Some(old) = &prior {
         let _ = identity::recover_claude_with_keep(db, Some(keep), Some(projects), &old.lead);
         if old.lead.session == caller.origin.session && !old.ended && !old.handoff.is_empty() {
@@ -485,7 +497,6 @@ pub(crate) fn take(
         None => true,
     };
     let quotas = report::quotas(&cfg, keep, Some(caller.origin.provider), &labels, lead_gone)?;
-    let taker = super::standing::process_mode(caller.origin.provider, host.pid);
     let driver = match taker {
         store::Mode::Headless => {
             super::standing::driver_from_chain(db, &caller.room, &caller.origin.session, chain)?
