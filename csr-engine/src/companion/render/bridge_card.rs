@@ -193,11 +193,28 @@ fn list_height(b: &BridgeSnapshot) -> f32 {
     }
 }
 
+/// The compact card (Bridge off, or nothing to show): meters from `COMPACT_TOP` under the card's
+/// top, `COMPACT_GAP` between the last bar and the divider, then the state words. `height` and
+/// `draw` both read these, so the divider falls below the last bar, never across its label.
+const COMPACT_TOP: f32 = 14.;
+const COMPACT_GAP: f32 = 2.;
+
+/// From the divider to the card's bottom: the first line sits `S2 + cap + 2` below the divider,
+/// then the line advance for each further line, the descenders and a bottom margin.
+fn compact_state_h(b: &BridgeSnapshot) -> f32 {
+    let lines = if b.enabled && b.action_notice.is_some() {
+        2.
+    } else {
+        1.
+    };
+    theme::row_body_line() * lines + 11.
+}
+
 pub(super) fn height(b: &BridgeSnapshot) -> f32 {
-    let meters = home_meters::min_height();
     if compact(b) {
-        return 8. + meters + 2. + theme::row_body_line() + 4.;
+        return COMPACT_TOP + home_meters::roomy_height() + COMPACT_GAP + compact_state_h(b);
     }
+    let meters = home_meters::min_height();
     node_bottom(b) + 10. + meters + 8. + list_height(b) + 28.
 }
 
@@ -640,22 +657,18 @@ pub(super) fn draw(
     let cap_reg = sans(theme::row_caption_size(), t.regular);
 
     if compact(b) {
-        let notice_lines = if b.enabled && b.action_notice.is_some() {
-            2.
-        } else {
-            1.
-        };
-        let state_h = theme::row_body_line() * notice_lines + 14.;
-        let avail_meters = (h - 14. - state_h).max(home_meters::min_height());
+        let state_h = compact_state_h(b);
+        let avail_meters =
+            (h - COMPACT_TOP - COMPACT_GAP - state_h).max(home_meters::roomy_height());
         let drawn = home_meters::draw(
             canvas,
             f,
             b.card.weekly,
             now,
-            [IX, y + 14., IW, avail_meters],
+            [IX, y + COMPACT_TOP, IW, avail_meters],
             t,
         );
-        let div_y = (y + 14. + drawn + 4.).min(y + h - state_h);
+        let div_y = (y + COMPACT_TOP + drawn + COMPACT_GAP).min(y + h - state_h);
         canvas.line(IX, div_y, IX + IW, div_y, 1., t.track);
         let state = state_words(b);
         let base = div_y + S2 + f.cap(body_st) + 2.;
