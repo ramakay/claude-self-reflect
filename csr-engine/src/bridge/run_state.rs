@@ -117,7 +117,31 @@ pub fn read(keep: &Path, id: &str) -> Result<Run> {
 }
 pub fn save(keep: &Path, r: &Run) -> Result<()> {
     let dir = control(keep, &r.id)?;
-    let data = serde_json::to_string_pretty(r)?;
+    let mut value = serde_json::to_value(r)?;
+    value["argv"] = json!(if r.argv.is_empty() || r.argv.starts_with("blake3:") {
+        r.argv.clone()
+    } else {
+        argv_digest(&r.argv)
+    });
+    let clean = |s: &mut Value| -> Result<()> {
+        if let Some(text) = s.as_str() {
+            *s = json!(super::sanitize::scrub_bridge_text(text)?.0);
+        }
+        Ok(())
+    };
+    for key in ["detail", "label"] {
+        clean(&mut value[key])?;
+    }
+    if let Some(incident) = value.get_mut("guard_incident").filter(|v| v.is_object()) {
+        clean(&mut incident["reason"])?;
+    }
+    for readings in [&r.before, &r.after].into_iter().zip(["before", "after"]) {
+        for (i, reading) in readings.0.iter().enumerate() {
+            value[readings.1][i]["message"] =
+                json!(super::sanitize::scrub_bridge_text(&reading.message)?.0);
+        }
+    }
+    let data = serde_json::to_string_pretty(&value)?;
     private::write_atomic(&dir.join("state.json"), &data, &dir)?;
     private::write_atomic(&r.directory.join("state.json"), &data, &r.directory)?;
     Ok(())
@@ -185,7 +209,8 @@ pub fn input(file: &Path) -> Result<String> {
     }
 }
 pub fn write(r: &Run, relative: &str, text: &str) -> Result<()> {
-    private::write_atomic(&r.directory.join(relative), text, &r.directory)?;
+    let (text, _) = super::sanitize::scrub_bridge_text(text)?;
+    private::write_atomic(&r.directory.join(relative), &text, &r.directory)?;
     Ok(())
 }
 pub(super) fn scrub_git_repo_env(cmd: &mut Command) -> &mut Command {
@@ -417,9 +442,15 @@ pub fn alive(r: &Run) -> bool {
 pub fn argv(pid: u32) -> Result<String> {
     gates::output(Command::new("ps").args(["-ww", "-p", &pid.to_string(), "-o", "command="]))
 }
+fn argv_digest(argv: &str) -> String {
+    format!("blake3:{}", blake3::hash(argv.as_bytes()))
+}
 pub(super) fn same_process(pid: u32, start: i64, expected: &str) -> bool {
     let alive = || pid > 0 && scope::proc_info(pid).is_some_and(|p| p.started_at_us == start);
-    alive() && !expected.is_empty() && argv(pid).is_ok_and(|s| s == expected) && alive()
+    alive()
+        && !expected.is_empty()
+        && argv(pid).is_ok_and(|s| s == expected || argv_digest(&s) == expected)
+        && alive()
 }
 pub fn stop(r: &Run) -> Result<()> {
     ensure!(

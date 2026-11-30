@@ -1,6 +1,6 @@
 use std::{
     fs::File,
-    io::{BufRead, BufReader, Read, Seek, SeekFrom},
+    io::{BufRead, BufReader, Read, Write},
     path::Path,
     process::{Child, ExitStatus},
     sync::mpsc::{self, RecvTimeoutError},
@@ -17,11 +17,52 @@ use crate::bridge::{
     item::{self, BodyKind, ItemKind, Origin, Trust},
     lead,
     run_state::{self, Run},
+    sanitize::StreamScrub,
     scope,
     store::{self, BridgeStore, PublishRequest},
 };
 
 const POLL: Duration = Duration::from_millis(100);
+const STDERR_TAIL: usize = 4096;
+
+#[derive(Default)]
+struct StderrCapture {
+    pending: Vec<u8>,
+    tail: Vec<u8>,
+    scrub: StreamScrub,
+}
+
+impl StderrCapture {
+    fn chunk(&mut self, bytes: &[u8], log: &mut File) -> Result<()> {
+        self.tail.extend_from_slice(bytes);
+        self.tail
+            .drain(..self.tail.len().saturating_sub(STDERR_TAIL));
+        self.pending.extend_from_slice(bytes);
+        let mut lines = self.pending.split_inclusive(|&byte| byte == b'\n');
+        while let Some(line) = lines.next().filter(|line| line.ends_with(b"\n")) {
+            let text = self
+                .scrub
+                .text(&String::from_utf8_lossy(&line[..line.len() - 1]))?;
+            writeln!(log, "{text}")?;
+        }
+        if let Some(end) = self.pending.iter().rposition(|&byte| byte == b'\n') {
+            self.pending.drain(..=end);
+        }
+        ensure!(
+            self.pending.len() <= 1024 * 1024,
+            "oversized worker diagnostic"
+        );
+        Ok(())
+    }
+
+    fn finish(&mut self, log: &mut File) -> Result<()> {
+        if !self.pending.is_empty() {
+            let text = self.scrub.text(&String::from_utf8_lossy(&self.pending))?;
+            writeln!(log, "{text}")?;
+        }
+        Ok(())
+    }
+}
 
 #[cfg(test)]
 mod tests;
@@ -73,11 +114,11 @@ pub(in crate::bridge) fn supervise_stream(
     keep: &Path,
     run: &Run,
     child: &mut Child,
-    stderr: (&Path, u64),
+    stderr_log: &mut File,
     limits: LoopLimits,
     mut codex_usage: Option<CodexUsage>,
-    mut capture: impl FnMut(&str, Option<&Value>) -> Result<()>,
-) -> Result<ExitStatus> {
+    mut capture: impl FnMut(&str, Option<&Value>) -> Result<bool>,
+) -> Result<(ExitStatus, Vec<u8>)> {
     let stdout = child.stdout.take().expect("supervisor pipes stdout");
     let (send, recv) = mpsc::sync_channel(8);
     thread::Builder::new()
@@ -90,21 +131,34 @@ pub(in crate::bridge) fn supervise_stream(
                 }
             }
         })?;
+    let mut stderr = child.stderr.take().expect("supervisor pipes stderr");
+    let (send_diagnostic, diagnostics) = mpsc::sync_channel(8);
+    thread::Builder::new()
+        .name("bridge-stderr".into())
+        .spawn(move || {
+            let mut chunk = [0; 8192];
+            loop {
+                let read = stderr.read(&mut chunk);
+                let end = matches!(read, Ok(0) | Err(_));
+                if matches!(read, Ok(0))
+                    || send_diagnostic
+                        .send(read.map(|n| chunk[..n].to_vec()))
+                        .is_err()
+                    || end
+                {
+                    break;
+                }
+            }
+        })?;
     let mut guard = Guard::new(limits);
     let mut budget = run
         .budget
         .clone()
         .map(|budget| Monitor::new(budget, Instant::now()));
-    let mut diagnostics = if run.provider == Provider::Agy {
-        let mut file = File::open(stderr.0)?;
-        file.seek(SeekFrom::Start(stderr.1))?;
-        Some((file, Vec::new()))
-    } else {
-        None
-    };
-    let mut next_stderr = Instant::now();
+    let mut stderr = StderrCapture::default();
     let mut eof = false;
     let mut tripped = false;
+    let mut redacted = false;
     loop {
         let now = Instant::now();
         let mut trip = None;
@@ -115,7 +169,7 @@ pub(in crate::bridge) fn supervise_stream(
                 Ok(line) => {
                     let line = line?;
                     let event = serde_json::from_str(&line).ok();
-                    capture(&line, event.as_ref())?;
+                    redacted |= capture(&line, event.as_ref())?;
                     if !tripped {
                         if let (Some(usage), Some(event)) = (&mut codex_usage, &event) {
                             usage.bind(event);
@@ -123,6 +177,11 @@ pub(in crate::bridge) fn supervise_stream(
                         trip = event
                             .as_ref()
                             .and_then(|event| guard.event(run.provider, event));
+                        // Raw deltas still drive loop detection. Their preview can
+                        // come from inside a span opened by an earlier delta.
+                        if let Some(trip) = trip.as_mut().filter(|_| redacted) {
+                            trip.repeated_line = None;
+                        }
                     }
                 }
                 Err(RecvTimeoutError::Timeout) => {}
@@ -135,16 +194,20 @@ pub(in crate::bridge) fn supervise_stream(
                 trip = usage.poll(&guard, now, finished.is_some());
             }
         }
-        if !tripped && trip.is_none() && (now >= next_stderr || finished.is_some()) {
-            next_stderr = now + POLL;
-            if let Some((file, tail)) = &mut diagnostics {
-                let prior = tail.len();
-                file.take(64 * 1024).read_to_end(tail)?;
-                if tail.len() > prior {
-                    trip = guard.discard(&String::from_utf8_lossy(tail));
-                }
-                tail.drain(..tail.len().saturating_sub(128));
+        for _ in 0..if finished.is_some() { 128 } else { 8 } {
+            let chunk = if finished.is_some() {
+                diagnostics.recv_timeout(POLL).ok()
+            } else {
+                diagnostics.try_recv().ok()
+            };
+            let Some(chunk) = chunk else { break };
+            let chunk = chunk?;
+            if run.provider == Provider::Agy && !tripped && trip.is_none() {
+                let mut raw = stderr.tail[stderr.tail.len().saturating_sub(128)..].to_vec();
+                raw.extend_from_slice(&chunk);
+                trip = guard.discard(&String::from_utf8_lossy(&raw));
             }
+            stderr.chunk(&chunk, stderr_log)?;
         }
         let mut incident = trip.map(Incident::Loop);
         if !tripped && incident.is_none() && finished.is_none() {
@@ -160,11 +223,13 @@ pub(in crate::bridge) fn supervise_stream(
             tripped = true;
             let stopped = handle_incident(keep, run, child, &incident)?;
             if let Ok(status) = stopped {
-                return Ok(status);
+                stderr.finish(stderr_log)?;
+                return Ok((status, stderr.tail));
             }
         }
         if let Some(status) = finished {
-            return Ok(status);
+            stderr.finish(stderr_log)?;
+            return Ok((status, stderr.tail));
         }
     }
 }
@@ -240,7 +305,11 @@ fn record(keep: &Path, run: &Run, incident: &Incident, stopped: &Result<ExitStat
         }
         match publish(keep, run, &report, incident.data(run)) {
             Ok(id) => run.last_item = id,
-            Err(e) => eprintln!("bridge: loop blocker for {}: {e:#}", run.id),
+            Err(e) => eprintln!(
+                "bridge: loop blocker for {}: {}",
+                run.id,
+                crate::bridge::sanitize::scrub_diagnostic(e)
+            ),
         }
         Ok(())
     })

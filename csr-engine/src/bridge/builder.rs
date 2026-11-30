@@ -11,7 +11,7 @@ use clap::Subcommand;
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
-    io::Write,
+    io::{BufRead, BufReader, Read, Write},
     path::{Component, Path, PathBuf},
     process::{Command, Stdio},
     time::{Duration, Instant},
@@ -82,7 +82,8 @@ fn post(keep: &Path, id: &str, slug: &str, file: &Path, ask: bool) -> Result<()>
         let deadline = Instant::now() + Duration::from_secs(240);
         while Instant::now() < deadline {
             if answer.try_exists()? {
-                print!("{}", fs::read_to_string(answer)?);
+                let (text, _) = super::sanitize::scrub_bridge_text(&fs::read_to_string(answer)?)?;
+                print!("{text}");
                 return Ok(());
             }
             std::thread::sleep(Duration::from_millis(500));
@@ -99,9 +100,76 @@ struct Remote<'a> {
     name: String,
     root: String,
 }
-fn status(cmd: &mut Command) -> Result<()> {
-    let code = cmd.status()?;
-    ensure!(code.success(), "{:?} exited {code}", cmd.get_program());
+fn scrub_output(input: impl Read, mut output: impl Write) -> Result<()> {
+    const MAX_LINE: u64 = 2 * 1024 * 1024;
+    let mut input = BufReader::new(input);
+    let mut scrub = super::sanitize::StreamScrub::default();
+    let mut bytes = Vec::new();
+    while (&mut input)
+        .take(MAX_LINE + 1)
+        .read_until(b'\n', &mut bytes)?
+        != 0
+    {
+        ensure!(
+            bytes.len() as u64 <= MAX_LINE,
+            "oversized builder diagnostic"
+        );
+        let newline = bytes.last() == Some(&b'\n');
+        if newline {
+            bytes.pop();
+        }
+        let line = String::from_utf8_lossy(&bytes);
+        let text = match serde_json::from_str::<serde_json::Value>(&line) {
+            Ok(event) => serde_json::to_string(&scrub.event(&event)?)?,
+            Err(_) => scrub.text(&line)?,
+        };
+        output.write_all(text.as_bytes())?;
+        if newline {
+            output.write_all(b"\n")?;
+        }
+        output.flush()?;
+        bytes.clear();
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn builder_output_scrubs_private_spans_and_credentials() {
+    let private = "synthetic-build-body-916";
+    let credential = "Synthetic_Build-568";
+    let input = format!(
+        "compiled\n<private>\n{private}\n</private>\n{{\"api_key\":\"{credential}\"}}\nerror API_TOKEN={credential} visible"
+    );
+    let mut output = Vec::new();
+    scrub_output(input.as_bytes(), &mut output).unwrap();
+    let output = String::from_utf8(output).unwrap();
+    assert!(!output.contains(private), "private builder text persisted");
+    assert!(!output.contains(credential), "builder credential persisted");
+    assert!(output.starts_with("compiled\n"));
+    assert!(output.ends_with(" visible"));
+}
+
+fn builder_status(cmd: &mut Command, input: Option<&str>) -> Result<()> {
+    if input.is_some() {
+        cmd.stdin(Stdio::piped());
+    }
+    let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    let stdout = child.stdout.take().context("missing builder stdout")?;
+    let stderr = child.stderr.take().context("missing builder stderr")?;
+    let code = std::thread::scope(|scope| -> Result<_> {
+        let out = scope.spawn(|| scrub_output(stdout, std::io::stdout().lock()));
+        let err = scope.spawn(|| scrub_output(stderr, std::io::stderr().lock()));
+        let write = input.map(|text| child.stdin.take().unwrap().write_all(text.as_bytes()));
+        let code = child.wait();
+        out.join()
+            .map_err(|_| anyhow::anyhow!("builder stdout reader failed"))??;
+        err.join()
+            .map_err(|_| anyhow::anyhow!("builder stderr reader failed"))??;
+        write.transpose()?;
+        Ok(code?)
+    })?;
+    ensure!(code.success(), "builder command exited {code}");
     Ok(())
 }
 impl<'a> Remote<'a> {
@@ -140,11 +208,12 @@ impl<'a> Remote<'a> {
             .iter()
             .map(|s| launch::expand(s, self.r))
             .collect();
-        status(
+        builder_status(
             Command::new(&a[0])
                 .args(&a[1..])
                 .env("STUDIO_REQUIRED", "1")
                 .env("STUDIO_HOST", self.host),
+            None,
         )
     }
     fn slot(&self, dir: &str, script: &str) -> Result<Command> {
@@ -168,7 +237,7 @@ impl<'a> Remote<'a> {
             self.root.clone()
         };
         let script = cmd.iter().map(|s| quote(s)).collect::<Vec<_>>().join(" ");
-        status(&mut self.slot(&dir, &script)?)
+        builder_status(&mut self.slot(&dir, &script)?, None)
     }
     fn commit(&self, msg: &str, files: &[PathBuf]) -> Result<()> {
         let w = &self.r.worktree;
@@ -218,11 +287,13 @@ impl<'a> Remote<'a> {
                 .args(&existing)
                 .stdout(Stdio::piped())
                 .spawn()?;
-            let copy = gates::ssh(self.host, &format!("tar -xf - -C {dir}"))
-                .stdin(tar.stdout.take().unwrap())
-                .status();
+            let copy = builder_status(
+                gates::ssh(self.host, &format!("tar -xf - -C {dir}"))
+                    .stdin(tar.stdout.take().unwrap()),
+                None,
+            );
             ensure!(
-                tar.wait()?.success() && copy?.success(),
+                tar.wait()?.success() && copy.is_ok(),
                 "file transfer failed"
             );
         }
@@ -241,9 +312,8 @@ impl<'a> Remote<'a> {
             script.push_str(&format!("git add -- {}\n", words(&existing)));
         }
         script.push_str("git diff --cached --check\ntest -x \"$(git rev-parse --git-path hooks/pre-commit)\"\ngit commit -F -");
-        let mut child = self.slot(&remote, &script)?.stdin(Stdio::piped()).spawn()?;
-        child.stdin.take().unwrap().write_all(msg.as_bytes())?;
-        ensure!(child.wait()?.success(), "commit failed in {remote}");
+        builder_status(&mut self.slot(&remote, &script)?, Some(msg))
+            .with_context(|| format!("commit failed in {remote}"))?;
         state::git(w, &["fetch", &dest, &branch])?;
         let tip = state::git(w, &["rev-parse", "FETCH_HEAD"])?;
         ensure!(
@@ -494,6 +564,7 @@ fn local_commit(r: &Run, msg: &str, files: &[PathBuf]) -> Result<()> {
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
         let stdout = String::from_utf8_lossy(&out.stdout).trim().to_owned();
         let detail = if !stderr.is_empty() { stderr } else { stdout };
+        let (detail, _) = super::sanitize::scrub_bridge_text(&detail)?;
         bail!("local commit failed ({}): {detail}", out.status);
     }
     println!("{}", state::git(w, &["rev-parse", "HEAD"])?);
@@ -501,6 +572,10 @@ fn local_commit(r: &Run, msg: &str, files: &[PathBuf]) -> Result<()> {
 }
 
 pub fn run(keep: &Path, cmd: &Commands) -> Result<()> {
+    run_command(keep, cmd).map_err(super::sanitize::scrub_diagnostic)
+}
+
+fn run_command(keep: &Path, cmd: &Commands) -> Result<()> {
     let id = std::env::var("CSR_BRIDGE_RUN").context("agent commands require CSR_BRIDGE_RUN")?;
     let r = state::read(keep, &id)?;
     ensure!(super::scope::is_enabled(keep), "bridge disabled");

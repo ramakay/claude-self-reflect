@@ -298,7 +298,8 @@ pub(super) fn run_with_message_io(
             launch::detached(keep, &state::read(keep, run)?, text)
         }
         Commands::Supervise { run } => {
-            launch::supervise(keep, run, serde_json::from_reader(std::io::stdin())?)
+            (|| launch::supervise(keep, run, serde_json::from_reader(std::io::stdin())?))()
+                .map_err(super::sanitize::scrub_diagnostic)
         }
         Commands::Ps { json: as_json } => {
             let rows = ps_rows(keep)?;
@@ -337,6 +338,10 @@ pub(super) fn run_with_message_io(
             gates::passed(&readings)
         }
         Commands::Grant { run, grant } => {
+            ensure!(
+                super::sanitize::scrub_bridge_text(grant)?.1 == 0,
+                "grant contains private text"
+            );
             let (kind, v) = launch::parse_grant(grant)?;
             state::update(keep, run, |r| {
                 ensure!(!state::alive(r), "worker is still live");
@@ -390,13 +395,14 @@ pub(super) fn run_with_message_io(
 }
 
 fn write_lead_message(keep: &Path, r: &mut Run, text: &str, question: Option<&str>) -> Result<()> {
+    let (text, _) = super::sanitize::scrub_bridge_text(text)?;
     if let Some(number) = question {
-        state::write(r, &format!("inbox/{number:0>3}-answer.md"), text)?;
+        state::write(r, &format!("inbox/{number:0>3}-answer.md"), &text)?;
         r.last_item = state::emit_locked(
             keep,
             r,
             ItemKind::Answer,
-            text,
+            &text,
             false,
             Some(number.parse()?),
         )?;
@@ -411,7 +417,7 @@ fn write_lead_message(keep: &Path, r: &mut Run, text: &str, question: Option<&st
             &format!("\n## LEAD STEER {stamp}\n\n{text}\n"),
             &r.directory,
         )?;
-        r.last_item = state::emit_locked(keep, r, ItemKind::Decision, text, false, None)?;
+        r.last_item = state::emit_locked(keep, r, ItemKind::Decision, &text, false, None)?;
     }
     Ok(())
 }

@@ -9,7 +9,7 @@ use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Value};
 use std::{
     fs::{self, OpenOptions},
-    io::{BufRead, BufReader, Read, Seek, SeekFrom, Write},
+    io::{BufRead, BufReader, Read, Write},
     os::unix::process::CommandExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -97,7 +97,7 @@ pub fn create(
     let c = config::load(keep, &root)?.config;
     let l = c.lanes.get(&options.lane).context("unknown lane")?;
     let unguarded = unguarded(l)?;
-    let text = fs::read_to_string(&options.brief)?;
+    let text = super::sanitize::scrub_bridge_text(&fs::read_to_string(&options.brief)?)?.0;
     let kit = &c.kits[&l.kit];
     let rules = fs::read_to_string(&kit.rules)?;
     let kickoff = fs::read_to_string(&kit.kickoff)?;
@@ -142,7 +142,8 @@ pub fn create(
         supervisor: None,
         id,
         lane: options.lane.clone(),
-        label: options.label.as_ref().unwrap_or(&options.lane).clone(),
+        label: super::sanitize::scrub_bridge_text(options.label.as_ref().unwrap_or(&options.lane))?
+            .0,
         directory,
         worktree,
         room,
@@ -287,7 +288,16 @@ pub fn detached(keep: &Path, r: &Run, message: Option<String>) -> Result<()> {
     BufReader::new(child.stdout.take().unwrap()).read_line(&mut ack)?;
     if ack.trim().is_empty() {
         let _ = child.wait();
-        let reason = fs::read_to_string(r.directory.join("log/supervisor.log"))?;
+        // Older attempts may have persisted diagnostics before the scrub.
+        let mut bytes = Vec::new();
+        fs::File::open(r.directory.join("log/supervisor.log"))?
+            .take(4097)
+            .read_to_end(&mut bytes)?;
+        let reason = if bytes.len() <= 4096 {
+            super::sanitize::scrub_bridge_text(&String::from_utf8_lossy(&bytes))?.0
+        } else {
+            "supervisor diagnostic exceeds limit".into()
+        };
         state::update(keep, &r.id, |run| {
             if run.attempt == 0 {
                 run.state = "error".into();
@@ -298,10 +308,7 @@ pub fn detached(keep: &Path, r: &Run, message: Option<String>) -> Result<()> {
         bail!(
             "run {}: {}",
             r.id,
-            fs::read_to_string(r.directory.join("log/supervisor.log"))?
-                .lines()
-                .last()
-                .unwrap_or("supervisor exited")
+            reason.lines().last().unwrap_or("supervisor exited")
         )
     }
     print!("{ack}");
@@ -317,6 +324,10 @@ fn grants(c: &Config, r: &Run) -> Result<Vec<String>> {
         .collect();
     all.extend(r.grants.clone());
     for g in &all {
+        ensure!(
+            super::sanitize::scrub_bridge_text(g)?.1 == 0,
+            "grant contains private text"
+        );
         let (kind, v) = parse_grant(g)?;
         ensure!(config::valid_grant(&c.safety, kind, v), "refused grant {g}");
     }
@@ -476,9 +487,9 @@ fn capture(
     r: &Run,
     bound: &mut bool,
     event: &Value,
-    safety: &super::schema::Safety,
+    clean_event: &Value,
     watch: &mut super::read_watch::ReadWatch,
-    timezone: &str,
+    config: &Config,
 ) -> Result<()> {
     let id = &r.id;
     if !*bound {
@@ -514,7 +525,7 @@ fn capture(
             *bound = true;
         }
     }
-    watch.observe(r.provider, event, timezone);
+    watch.observe(r.provider, event, &config.defaults.timezone);
     if *bound || r.conversation.is_some() {
         watch.flush(keep, id);
     }
@@ -524,8 +535,9 @@ fn capture(
         .and_then(|v| v["command"].as_str());
     let observation = observed_command
         .filter(|_| r.provider == item::Provider::Codex)
-        .and_then(|line| super::guard::reason(safety, line));
-    if let Some(reason) = denied(event) {
+        .and_then(|line| super::guard::reason(&config.safety, line));
+    if denied(event).is_some() {
+        let reason = denied(clean_event).unwrap_or_else(|| "permission check failed".into());
         state::update(keep, id, |r| {
             if state::supervisor_terminal(&r.state) {
                 return Ok(());
@@ -667,11 +679,12 @@ pub fn supervise(keep: &Path, id: &str, message: Option<String>) -> Result<()> {
         budget.prepare(keep, &c, lane, r.provider, &r.model)?;
     }
     settings(&c, &r)?;
-    let mut prompt = match message {
+    let prompt = match message {
         Some(s) => s,
         None if r.attempt > 0 => "Continue from the brief and inbox.".into(),
         None => fs::read_to_string(r.directory.join("KICKOFF.md"))?,
     };
+    let mut prompt = super::sanitize::scrub_bridge_text(&prompt)?.0;
     if r.state == "stalled-background" {
         prompt.push_str("\nThe previous agy run stalled waiting on a background task. Its output was lost. Run long commands in the foreground with a long timeout.");
     }
@@ -679,14 +692,13 @@ pub fn supervise(keep: &Path, id: &str, message: Option<String>) -> Result<()> {
     let log = r.directory.join(format!("log/agent-{}.jsonl", r.attempt));
     let mut log_file = private::open_private(&log, false, &r.directory)?;
     let mut cmd = command(&c, &r, &prompt)?;
-    let err_path = r.directory.join("log/agent.stderr");
-    let err_file = private::open_private(&err_path, true, &r.directory)?;
-    let err_start = err_file.metadata()?.len();
+    let mut err_file =
+        private::open_private(&r.directory.join("log/agent.stderr"), true, &r.directory)?;
     let codex_usage = loop_guard::CodexUsage::before_start(&r);
     let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(err_file)
+        .stderr(Stdio::piped())
         .spawn()?;
     let result = (|| -> Result<()> {
         r.pid = child.id();
@@ -706,31 +718,31 @@ pub fn supervise(keep: &Path, id: &str, message: Option<String>) -> Result<()> {
         std::io::stdout().flush()?;
         let mut bound = false;
         let mut watch = super::read_watch::ReadWatch::default();
-        let status = loop_guard::supervise_stream(
+        let mut scrub = super::sanitize::StreamScrub::default();
+        let (status, stderr_tail) = loop_guard::supervise_stream(
             keep,
             &r,
             &mut child,
-            (&err_path, err_start),
+            &mut err_file,
             c.safety.loop_guard,
             codex_usage,
             |line, event| {
-                writeln!(log_file, "{line}")?;
-                if let Some(event) = event {
-                    capture(
-                        keep,
-                        &r,
-                        &mut bound,
-                        event,
-                        &c.safety,
-                        &mut watch,
-                        &c.defaults.timezone,
-                    )?;
-                }
-                Ok(())
+                let redacted = if let Some(event) = event {
+                    let clean = scrub.event(event)?;
+                    serde_json::to_writer(&mut log_file, &clean)?;
+                    writeln!(log_file)?;
+                    capture(keep, &r, &mut bound, event, &clean, &mut watch, &c)?;
+                    clean != *event
+                } else {
+                    let clean = scrub.text(line)?;
+                    writeln!(log_file, "{clean}")?;
+                    clean != line
+                };
+                Ok(redacted)
             },
         )?;
         let stall = if r.provider == item::Provider::Agy {
-            background_stall(&err_path, err_start)?
+            background_stall(&stderr_tail)
         } else {
             None
         };
@@ -776,15 +788,9 @@ pub fn supervise(keep: &Path, id: &str, message: Option<String>) -> Result<()> {
     result
 }
 
-/// Read only the tail written by this attempt, including a final unterminated line.
-fn background_stall(path: &Path, start: u64) -> Result<Option<String>> {
-    let mut f = fs::File::open(path)?;
-    f.seek(SeekFrom::Start(
-        start.max(f.metadata()?.len().saturating_sub(4096)),
-    ))?;
-    let mut bytes = Vec::new();
-    f.take(4096).read_to_end(&mut bytes)?;
-    let text = String::from_utf8_lossy(&bytes);
+/// Inspect this attempt's raw tail, including a final unterminated line.
+fn background_stall(tail: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(tail);
     let last = text
         .lines()
         .rev()
@@ -795,5 +801,5 @@ fn background_stall(path: &Path, start: u64) -> Result<Option<String>> {
         .strip_prefix("root agent idle; waiting for ")
         .and_then(|s| s.strip_suffix(" background task(s) to finish"))
         .and_then(|s| s.parse::<usize>().ok());
-    Ok(count.filter(|n| *n > 0).map(|_| last.to_owned()))
+    count.filter(|n| *n > 0).map(|_| last.to_owned())
 }

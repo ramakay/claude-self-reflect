@@ -104,6 +104,120 @@ fn is_credential_key(key: &str) -> bool {
     CREDENTIAL_KEY_RE.is_match(key)
 }
 
+/// Private spans can continue in the next line or event. Keep that state per
+/// stream and apply the same credential scrubber used by the bridge database.
+#[derive(Default)]
+pub(super) struct StreamScrub {
+    private: bool,
+    private_key: bool,
+    partial_tags: std::collections::BTreeMap<String, String>,
+}
+
+impl StreamScrub {
+    pub(super) fn text(&mut self, text: &str) -> Result<String, SanitizeError> {
+        let mut visible = String::new();
+        let lower = text.to_ascii_lowercase();
+        let mut start = 0;
+        loop {
+            if self.private_key {
+                let Some(end) = redact::PRIVATE_KEY_END.find_at(text, start) else {
+                    break;
+                };
+                self.private_key = false;
+                start = end.end();
+                continue;
+            }
+            let tag = if self.private {
+                "</private>"
+            } else {
+                "<private>"
+            };
+            let next_tag = lower[start..].find(tag).map(|offset| start + offset);
+            if let Some(begin) = (!self.private)
+                .then(|| redact::PRIVATE_KEY_BEGIN.find_at(text, start))
+                .flatten()
+                .filter(|begin| next_tag.is_none_or(|tag| begin.start() < tag))
+            {
+                visible.push_str(&text[start..begin.start()]);
+                visible.push_str("[secret redacted: private_key_block]");
+                self.private_key = true;
+                start = begin.end();
+                continue;
+            }
+            let Some(end) = next_tag else {
+                if !self.private {
+                    visible.push_str(&text[start..]);
+                }
+                break;
+            };
+            if !self.private {
+                visible.push_str(&text[start..end]);
+                visible.push_str("[private redacted]");
+            }
+            self.private = !self.private;
+            start = end + tag.len();
+        }
+        scrub_bridge_text(&visible).map(|(clean, _)| clean)
+    }
+
+    pub(super) fn event(&mut self, event: &Value) -> Result<Value, SanitizeError> {
+        if redact::scrub_disabled() {
+            return Err(SanitizeError::ScrubDisabled);
+        }
+        self.event_at(event, "")
+    }
+
+    fn event_at(&mut self, event: &Value, path: &str) -> Result<Value, SanitizeError> {
+        match event {
+            Value::String(text) => {
+                // Provider deltas can split a tag across records in the same field.
+                let previous = self.partial_tags.remove(path).unwrap_or_default();
+                let text = previous + text;
+                let mut clean = self.text(&text)?;
+                let tag = if self.private {
+                    "</private>"
+                } else {
+                    "<private>"
+                };
+                if let Some(start) = text.rfind('<').filter(|_| !self.private_key) {
+                    let tail = &text[start..];
+                    if tag.starts_with(&tail.to_ascii_lowercase()) && tail.len() < tag.len() {
+                        if self.partial_tags.len() >= 256 {
+                            return Err(SanitizeError::InvalidData(
+                                "too many partial stream tags".into(),
+                            ));
+                        }
+                        self.partial_tags.insert(path.into(), tail.into());
+                        if clean.ends_with(tail) {
+                            clean.truncate(clean.len() - tail.len());
+                        }
+                    }
+                }
+                Ok(Value::String(clean))
+            }
+            Value::Array(values) => values
+                .iter()
+                .enumerate()
+                .map(|(i, value)| self.event_at(value, &format!("{path}[{i}]")))
+                .collect(),
+            Value::Object(values) => values
+                .iter()
+                .map(|(key, value)| {
+                    let clean_key = scrub_bridge_text(key)?.0;
+                    let clean_value = if is_credential_key(key) && !value.is_null() {
+                        Value::String("[secret redacted: credential_field]".into())
+                    } else {
+                        self.event_at(value, &format!("{path}/{key:?}"))?
+                    };
+                    Ok((clean_key, clean_value))
+                })
+                .collect::<Result<serde_json::Map<_, _>, _>>()
+                .map(Value::Object),
+            _ => Ok(event.clone()),
+        }
+    }
+}
+
 fn looks_like_high_entropy_token(value: &str) -> bool {
     if value.starts_with("[secret") || value.starts_with("[redacted") {
         return false;
@@ -208,6 +322,12 @@ pub fn scrub_bridge_text(text: &str) -> Result<(String, usize), SanitizeError> {
         return Err(SanitizeError::UnredactableSecret);
     }
     Ok((cleaned, hits))
+}
+
+pub(super) fn scrub_diagnostic(err: anyhow::Error) -> anyhow::Error {
+    let detail = scrub_bridge_text(&format!("{err:#}"))
+        .map_or_else(|_| "bridge diagnostic withheld".into(), |(text, _)| text);
+    anyhow::anyhow!(detail)
 }
 
 /// Remove inline backtick spans so prose quoting a sentinel (e.g. `` `[[CSR:BRIDGE]]` ``)

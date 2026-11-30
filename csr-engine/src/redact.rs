@@ -165,12 +165,12 @@ static JWT_RE: LazyLock<Regex> = LazyLock::new(|| {
         .expect("jwt pattern compiles")
 });
 
-static PRIVATE_KEY_BEGIN: LazyLock<Regex> = LazyLock::new(|| {
+pub(crate) static PRIVATE_KEY_BEGIN: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----")
         .expect("private key begin compiles")
 });
 
-static PRIVATE_KEY_END: LazyLock<Regex> = LazyLock::new(|| {
+pub(crate) static PRIVATE_KEY_END: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"-----END (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----")
         .expect("private key end compiles")
 });

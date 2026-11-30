@@ -2,6 +2,8 @@ use super::{script, Fixture};
 use serde_json::{json, Value};
 use std::{
     fs,
+    io::Read,
+    path::Path,
     time::{Duration, Instant},
 };
 
@@ -626,8 +628,15 @@ fn ops1_supervisor_worker_log_excludes_private_command_canary() {
         )
         .unwrap();
     assert!(advisory.contains("printf receipt"));
-    let leaks = |path: &std::path::Path| {
-        let bytes = fs::read(path).unwrap();
+    let leaks = |path: &Path| {
+        const CAP: u64 = 8 * 1024 * 1024;
+        let mut bytes = Vec::new();
+        fs::File::open(path)
+            .unwrap()
+            .take(CAP + 1)
+            .read_to_end(&mut bytes)
+            .unwrap();
+        assert!(bytes.len() as u64 <= CAP, "OPS1 fixture exceeded its limit");
         String::from_utf8_lossy(&bytes).matches(canary).count()
     };
     let wal_path = f.keep.join("bridge.db-wal");
@@ -644,6 +653,168 @@ fn ops1_supervisor_worker_log_excludes_private_command_canary() {
         "E2E_OPS1_PRIVACY: surface=log/agent-1.jsonl log_leaks={log_leaks} db_wal_leaks={db_leaks} advisory_leaks={advisory_leaks}"
     );
     assert_eq!((log_leaks, db_leaks, advisory_leaks), (0, 0, 0));
+}
+
+#[test]
+fn supervisor_scrubs_multiline_streams_without_losing_the_worker_result() {
+    let f = Fixture::new();
+    let private = "synthetic-multiline-937";
+    let key_body = "synthetic-key-body-254";
+    let chunks = [
+        "visible before <pri",
+        "vate>hidden start",
+        private,
+        "</PRIVATE> visible after",
+    ];
+    let mut agent = String::from(
+        "printf '%s\\n' '{\"event\":\"init\",\"conversation_id\":\"agy-privacy-fixture\"}'\n",
+    );
+    for chunk in chunks {
+        let row = json!({"type": "message", "text_delta": chunk});
+        agent.push_str(&format!("printf '%s\\n' '{row}'\n"));
+    }
+    agent.push_str(&format!(
+        "printf '%s' 'diagnostic <pri' >&2\n\
+         printf '%s\\n' 'vate>' '{private}' '</private> diagnostic end' >&2\n\
+         printf '%s\\n' '-----BEGIN TEST PRIVATE KEY-----' '{key_body}' '-----END TEST PRIVATE KEY-----' 'diagnostic after key' >&2\n\
+         sleep 0.3\n"
+    ));
+    script(&f.root.join("agy"), &agent);
+    let id = f.id("neon", &f.repo);
+    assert_eq!(f.wait(&id)["state"], "done");
+    let read = |path| read_privacy_fixture(&f.run_dir(&id).join(path));
+    let stdout = read("log/agent-1.jsonl");
+    assert!(stdout
+        .lines()
+        .all(|line| serde_json::from_str::<Value>(line).is_ok()));
+    let stderr = read("log/agent.stderr");
+    assert!(!stdout.contains(private), "private stdout text persisted");
+    assert!(!stderr.contains(private), "private stderr text persisted");
+    assert!(!stderr.contains(key_body), "private key body persisted");
+    assert!(stdout.contains("visible before") && stdout.contains("visible after"));
+    assert!(stderr.contains("diagnostic end") && stderr.contains("diagnostic after key"));
+}
+
+#[test]
+fn supervisor_classifies_background_stall_from_raw_stderr() {
+    let f = Fixture::new();
+    script(
+        &f.root.join("agy"),
+        "printf '%s\\n' '{\"conversation_id\":\"agy-privacy-fixture\"}'\n\
+         printf '%s\\n' '<private>' >&2\n\
+         printf '%s' 'root agent idle; waiting for 1 background task(s) to finish' >&2\n\
+         sleep 0.3",
+    );
+    let id = f.id("neon", &f.repo);
+    assert!(f.wait(&id)["state"] == "stalled-background", "stall lost");
+    let stderr = read_privacy_fixture(&f.run_dir(&id).join("log/agent.stderr"));
+    assert!(
+        !stderr.contains("root agent idle"),
+        "raw diagnostic persisted"
+    );
+}
+
+#[test]
+fn supervisor_stops_a_loop_inside_a_private_span_without_publishing_the_line() {
+    let f = Fixture::new();
+    let marker = "synthetic-private-loop-845";
+    let delta = |text: &str| {
+        json!({
+            "event": "step_update",
+            "step_update": {
+                "step_type": "agent_response",
+                "step_index": 795,
+                "text_delta": text,
+            }
+        })
+    };
+    let open = delta("<private>\n");
+    let repeated = delta(&format!("{marker}\n").repeat(25));
+    script(
+        &f.root.join("agy"),
+        &format!(
+            "printf '%s\\n' '{{\"event\":\"init\",\"conversation_id\":\"agy-privacy-fixture\"}}' '{open}' '{repeated}'\nsleep 3"
+        ),
+    );
+    let id = f.id("neon", &f.repo);
+    assert!(f.wait(&id)["state"] == "looping, stopped", "loop missed");
+    let db = rusqlite::Connection::open(f.keep.join("bridge.db")).unwrap();
+    let body: String = db
+        .query_row(
+            "SELECT b.text FROM bridge_run_items r JOIN bridge_bodies b ON b.item_id=r.item
+             WHERE r.run=?1 AND r.kind='blocker' AND r.recipient='test-lead'",
+            [&id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(!body.contains(marker), "private loop preview persisted");
+}
+
+fn read_privacy_fixture(path: &Path) -> String {
+    let mut text = String::new();
+    fs::File::open(path)
+        .unwrap()
+        .take(65_537)
+        .read_to_string(&mut text)
+        .unwrap();
+    assert!(text.len() <= 65_536, "privacy fixture exceeded its limit");
+    text
+}
+
+#[test]
+fn bridge_run_notes_briefs_answers_and_resume_inputs_are_scrubbed() {
+    let f = Fixture::new();
+    let private = "synthetic-lead-body-712";
+    let fixture_token = "Synthetic_Value-015";
+    let input = f.root.join("brief");
+    fs::write(
+        &input,
+        format!("public line\n<private>\n{private}\n</private>\nAPI_TOKEN={fixture_token}\n"),
+    )
+    .unwrap();
+    let id = f.id("neon", &f.repo);
+    assert_eq!(f.wait(&id)["state"], "done");
+    let input = input.to_str().unwrap();
+    f.call(&["answer", &id, "1", input]);
+    f.call(&["steer", &id, input]);
+    for (command, slug) in [("ask", "question"), ("note", "ready-for-review")] {
+        let output = f
+            .cli()
+            .env("CSR_BRIDGE_RUN", &id)
+            .args([command, slug, input])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "worker message failed");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            !stdout.contains(private) && !stdout.contains(fixture_token),
+            "worker output leaked synthetic markers"
+        );
+    }
+    f.call(&["resume", &id, "--message", input]);
+    assert_eq!(f.wait(&id)["state"], "done");
+    let dir = f.run_dir(&id);
+    for path in [
+        dir.join("brief.md"),
+        dir.join("inbox/001-answer.md"),
+        dir.join("outbox/001-question.md"),
+        dir.join("outbox/002-ready-for-review.md"),
+        dir.join("outbox/ready-for-review.md"),
+        f.root.join("agy.argv"),
+    ] {
+        let text = read_privacy_fixture(&path);
+        assert!(text.contains("public line"));
+        assert!(
+            !text.contains(private) && !text.contains(fixture_token),
+            "run message leaked synthetic markers"
+        );
+    }
+    assert!(read_privacy_fixture(&dir.join("brief.md")).contains("LEAD STEER"));
+    let state: Value =
+        serde_json::from_str(&read_privacy_fixture(&dir.join("state.json"))).unwrap();
+    assert!(state["argv"]
+        .as_str()
+        .is_some_and(|argv| argv.starts_with("blake3:")));
 }
 
 #[test]
