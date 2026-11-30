@@ -51,6 +51,15 @@ pub enum Commands {
         #[command(subcommand)]
         command: LeadCommand,
     },
+    /// Print the room brief a session gets at its first prompt. Reads only: no enroll, no stamp.
+    Brief {
+        /// Print the parts as JSON: lead, owner, runs, tasks, asks and the next step.
+        #[arg(long)]
+        json: bool,
+        /// The session to brief, as provider:session. Default: the agent this shell runs under.
+        #[arg(long)]
+        session: Option<String>,
+    },
     /// Launch a detached worker in a dedicated worktree.
     Run(Start),
     /// Continue the same conversation by its captured id.
@@ -267,6 +276,7 @@ pub(super) fn run_with_message_io(
             );
             Ok(())
         }
+        Commands::Brief { json, session } => brief_cmd(keep, session.as_deref(), *json),
         Commands::Run(s) => {
             let (w, new_tree) = if let Some(w) = &s.worktree {
                 (w.canonicalize()?, None)
@@ -401,6 +411,32 @@ pub(super) fn run_with_message_io(
             evidence(&state::read(keep, run)?, name, command)
         }
     }
+}
+
+/// `bridge brief`: print what a session's first prompt carries. Writes nothing: it does not
+/// enroll, stamp `human_at` or mark the session briefed.
+fn brief_cmd(keep: &Path, session: Option<&str>, json: bool) -> Result<()> {
+    use super::store::{self as st, Mode};
+    ensure!(super::scope::is_enabled(keep), "The bridge is disabled.");
+    let (room, origin) = state::identity(&std::env::current_dir()?, keep, session)?;
+    let db_path = st::default_path(keep);
+    let db = st::BridgeStore::open(&db_path)?;
+    let mode = st::read_presence(&db_path, &room)?
+        .into_iter()
+        .find(|p| p.session == origin.session)
+        .map_or(Mode::Interactive, |p| p.mode);
+    // `view` is what the hook renders, so the CLI and the first prompt cannot disagree. It
+    // never stamps presence or `briefed_at`.
+    let view = super::brief::view(keep, &db, &room, &origin, mode, st::now_secs())?;
+    match (view, json) {
+        (Some(v), true) => println!("{}", serde_json::to_string(&v)?),
+        (Some(v), false) => println!("{}", super::brief::render(&v).trim_end()),
+        (None, true) => println!("null"),
+        (None, false) => println!(
+            "No room brief: this room has nothing to brief (solo, bridge off or no consent)."
+        ),
+    }
+    Ok(())
 }
 
 fn write_lead_message(keep: &Path, r: &mut Run, text: &str, question: Option<&str>) -> Result<()> {
