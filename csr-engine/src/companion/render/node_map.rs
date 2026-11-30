@@ -34,6 +34,16 @@ pub(crate) fn bus_y(top: f32) -> f32 {
     top + BUS_Y
 }
 
+/// The first 8 characters of a Claude peer's session id, so a second `Claude Code` row says
+/// whose it is. Not for this session, and not for a row that already folds several sessions.
+fn whose(node: &BridgeNode) -> Option<String> {
+    let sid = match node.sessions.as_slice() {
+        [sid] if node.lane == crate::companion::bridge_view::BridgeLane::Claude => sid,
+        _ => return None,
+    };
+    (!node.is_self && node.more_count == 0).then(|| sid.chars().take(8).collect())
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct DetailBlock {
     pub title: String,
@@ -54,6 +64,9 @@ impl DetailBlock {
         let mut title = node.full_label();
         if let Some(fold) = node.fold_words() {
             title.push_str(&format!(" · {fold}"));
+        }
+        if let Some(id) = whose(node) {
+            title.push_str(&format!(" · {id}"));
         }
         let peer_status = bridge_card::uses_peer_status(b, node);
         let attribution = bridge_card::manual_stop_attribution(node);
@@ -300,7 +313,8 @@ pub(super) fn draw_router_map(
         let next = b.card.next_for(peer).is_some();
         if next {
             canvas.rrect_line(px - 20., peer_y - 20., 40., 40., 10., t.asked, 2.5);
-        } else if peer.working_since.is_some() {
+        } else if peer.working_since.is_some() || peer.role.as_deref() == Some("lead") {
+            // The room lead is ringed as large as the viewer's own icon.
             canvas.rrect_line(px - 20., peer_y - 20., 40., 40., 10., ink, 1.5);
         }
         super::vendor_marks::centered(canvas, peer.lane.into(), px, peer_y, 32., t);
@@ -342,6 +356,11 @@ pub(super) fn draw_router_map(
             (bridge_card::legacy_state_line(peer, now), cap_reg, t.quiet)
         } else {
             (sub, cap_med, ink)
+        };
+        let sub = match whose(peer) {
+            Some(id) if sub.is_empty() => id,
+            Some(id) => format!("{sub} · {id}"),
+            None => sub,
         };
         let mut next_y = peer_y + if peer_status { 49. } else { 50. };
         if !sub.is_empty() {

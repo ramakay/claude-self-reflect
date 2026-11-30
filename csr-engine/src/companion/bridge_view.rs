@@ -57,6 +57,7 @@ pub(super) fn attach_running_tool(
     }
 }
 
+mod bg_tasks;
 mod card;
 pub(crate) mod children;
 pub(crate) mod node_status;
@@ -379,6 +380,9 @@ pub fn load_snapshot(keep: &Path, repo: &Path, viewer_sid: &str, now: f64) -> Br
             ..Default::default()
         };
     };
+    // A child shows within a pane refresh of its spawn. The scan writes only on a change, and
+    // returns before reading a folder when Claude is not consented.
+    crate::bridge::agents::scan_claude(keep, &store, Some(&room), now);
     let viewer = (!viewer_sid.trim().is_empty()).then_some(viewer_sid);
     let Ok((snap, card_items)) = store.pane_room_snapshot(&room, viewer, 40, now) else {
         return BridgeSnapshot {

@@ -84,6 +84,17 @@ pub(super) fn header(b: &BridgeSnapshot) -> String {
     )
 }
 
+/// The Bridge page's header, in plain words. `waiting_rows` are the unread requests addressed
+/// to this session. (The Home card keeps `header`: 216 frame goldens hold its words.)
+pub(super) fn page_header(b: &BridgeSnapshot) -> String {
+    let n = b.card.agent_count;
+    format!(
+        "{n} agent{} · {} waiting for you",
+        if n == 1 { "" } else { "s" },
+        b.card.waiting_rows.len(),
+    )
+}
+
 /// Only the displayed age and the grey threshold affect cached pictures.
 pub(super) fn quantize_ages(b: &mut BridgeSnapshot, now: f64) {
     for g in b

@@ -312,6 +312,9 @@ pub struct BridgeCardSnapshot {
     /// Subagents under their parent sessions; never entries in `nodes` (SUBAGENTS1).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub children: Vec<super::children::BridgeChild>,
+    /// Background shells and monitors per Claude session: count and when it stops being valid.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub bg: std::collections::BTreeMap<String, (usize, f64)>,
     #[serde(skip)]
     session_activity: HashMap<String, (NodeAvailability, Option<f64>, Option<String>)>,
 }
@@ -338,6 +341,7 @@ impl Default for BridgeCardSnapshot {
             next_task: None,
             routing_lines: Vec::new(),
             children: Vec::new(),
+            bg: Default::default(),
             session_activity: HashMap::new(),
         }
     }
@@ -767,6 +771,10 @@ impl BridgeSnapshot {
                 super::children::load(&paths.keep, room, now)
             });
         self.card.include_live_codex(data, repo, bare);
+        self.card.bg = Default::default();
+        if self.enabled {
+            self.card.bg = super::children::bg(paths, &self.card.nodes, bare, now);
+        }
 
         let room_ctx = self
             .room
@@ -859,6 +867,25 @@ impl BridgeSnapshot {
                     BridgeLane::for_provider(worker.provider),
                     worker.detail.state.clone(),
                     vec![sid.clone()],
+                ));
+            }
+        }
+
+        // The room lead is always a node, enrolled or not, so it can carry its `lead` word.
+        if let Some(info) = &lead {
+            let sid = info.origin.session.as_str();
+            if !sid.is_empty()
+                && sid != bare
+                && !self
+                    .card
+                    .nodes
+                    .iter()
+                    .any(|n| n.sessions.iter().any(|s| s == sid))
+            {
+                self.card.nodes.push(BridgeNode::new(
+                    BridgeLane::for_provider(info.origin.provider),
+                    "",
+                    vec![sid.to_owned()],
                 ));
             }
         }

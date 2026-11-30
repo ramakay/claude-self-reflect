@@ -595,3 +595,182 @@ fn t9_ps_with_no_database_prints_the_runs_and_creates_nothing() {
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert!(!db.exists(), "ps must not create bridge.db");
 }
+
+// S2b: background tasks, who leads, header words, whose peer it is.
+
+const SECRET: &str = "SECRET_TOKEN_123";
+
+/// A Claude Code 2.1.332 transcript for `session`: `started` background shells (a Bash tool_use
+/// carrying a command, then the tool result with `backgroundTaskId`), then a `<task-notification>`
+/// with a status for each id in `ended`. Last written `age` seconds ago.
+fn transcript(fx: &Fx, session: &str, started: usize, ended: &[usize], age: f64) {
+    let mut lines = Vec::new();
+    for n in 1..=started {
+        lines.push(
+            json!({"type": "assistant", "message": {"role": "assistant", "content": [
+            {"type": "tool_use", "id": format!("toolu_{n}"), "name": "Bash",
+             "input": {"command": format!("sleep 999 # {SECRET}"), "run_in_background": true}}]}}),
+        );
+        lines.push(json!({"type": "user", "message": {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": format!("toolu_{n}"), "content": "started"}]},
+            "toolUseResult": {"stdout": "", "interrupted": false, "backgroundTaskId": format!("bgtask{n}")}}));
+    }
+    for n in ended {
+        lines.push(json!({"type": "user", "message": {"role": "user", "content": format!(
+            "<task-notification>\n<task-id>bgtask{n}</task-id>\n<tool-use-id>toolu_{n}</tool-use-id>\n\
+             <output-file>/tmp/x</output-file>\n<status>completed</status>\n\
+             <summary>Background command \"sleep 999 # {SECRET}\" completed (exit code 0)</summary>\n\
+             </task-notification>")},
+            "origin": {"kind": "task-notification"}}));
+    }
+    let dir = fx.paths.projects.join("-fixture-project");
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(format!("{session}.jsonl"));
+    let text: Vec<String> = lines.iter().map(Value::to_string).collect();
+    fs::write(&path, text.join("\n") + "\n").unwrap();
+    let at = std::time::SystemTime::now() - Duration::from_secs_f64(age);
+    fs::File::open(&path).unwrap().set_modified(at).unwrap();
+}
+
+#[test]
+fn s2b_bg_shells_count_on_the_lead_line_and_never_show_a_command() {
+    let fx = Fx::new(&[]);
+    fx.viewer_leads();
+    fx.child("a1", "Reel worker Hypit", WORKING);
+    fx.child("a2", "Cover collage worker", QUIET);
+    transcript(&fx, VIEWER, 3, &[2], 30.);
+    for theme in [Theme::Dark, Theme::Light] {
+        let (home, bridge) = pages(&fx, theme, "bg");
+        assert!(
+            home.iter().any(|s| s == "lead · 2 sub · 2 bg"),
+            "Home lacks `lead · 2 sub · 2 bg`: {home:?}"
+        );
+        assert!(
+            bridge.iter().any(|s| s == "2"),
+            "Bridge keeps the sub badge: {bridge:?}"
+        );
+        for run in home.iter().chain(&bridge) {
+            assert!(!run.contains(SECRET), "a command reached the pane: {run}");
+            assert!(
+                !run.contains("sleep 999"),
+                "a command reached the pane: {run}"
+            );
+        }
+    }
+}
+
+#[test]
+fn s2b_a_lead_with_bg_shells_and_no_children_says_so() {
+    let fx = Fx::new(&[]);
+    fx.viewer_leads();
+    transcript(&fx, VIEWER, 3, &[], 30.);
+    let (home, _) = pages(&fx, Theme::Dark, "bg-only");
+    assert!(home.iter().any(|s| s == "lead · 3 bg"), "{home:?}");
+}
+
+#[test]
+fn s2b_a_killed_session_stops_counting_ten_minutes_after_its_last_write() {
+    let fx = Fx::new(&[]);
+    fx.viewer_leads();
+    fx.child("a1", "Reel worker Hypit", WORKING);
+    transcript(&fx, VIEWER, 3, &[1], 11. * 60.);
+    let (home, bridge) = pages(&fx, Theme::Dark, "bg-killed");
+    assert!(home.iter().any(|s| s == "lead · 1 sub"), "{home:?}");
+    assert!(
+        !home.iter().chain(&bridge).any(|s| s.ends_with(" bg")),
+        "a session silent for 11 minutes holds no bg tasks"
+    );
+}
+
+/// The room lead is the Codex session `peer-codex`.
+fn codex_lead(fx: &Fx) {
+    let lead = Origin {
+        provider: Provider::Codex,
+        session: "peer-codex".into(),
+        worktree: fx.worktree.clone(),
+    };
+    let records = fx.keep().join("bridge-leads");
+    fs::create_dir_all(&records).unwrap();
+    fs::write(
+        records.join(blake3::hash(fx.room.as_bytes()).to_hex().as_str()),
+        json!({
+            "lead": lead,
+            "info": {"origin": lead, "harness": "Codex", "model": "gpt-6-astra", "role": "lead",
+                     "label": "Codex (gpt-6-astra)"},
+            "observers": {}, "since": fx.now, "ended": false, "handoff": "Fixture",
+            "pending": false, "closing_note": "", "launchers": {}
+        })
+        .to_string(),
+    )
+    .unwrap();
+}
+
+/// Room lead Codex, viewer Claude: the Codex node says `lead`; the viewer says `you are here`.
+fn check_codex_lead(fx: &Fx, case: &str) {
+    for theme in [Theme::Dark, Theme::Light] {
+        let (home, bridge) = pages(fx, theme, case);
+        assert!(
+            bridge.iter().any(|s| s == "Codex (Astra) · lead"),
+            "the Codex lead needs its lead word in Nodes: {bridge:?}"
+        );
+        assert!(bridge.iter().any(|s| s == "you are here"), "{bridge:?}");
+        assert_eq!(
+            bridge.iter().filter(|s| *s == "lead").count(),
+            1,
+            "one lead marker on the map, on the Codex node: {bridge:?}"
+        );
+        assert!(
+            !home.iter().any(|s| s == "this session · lead"),
+            "the viewer is not the lead: {home:?}"
+        );
+        assert!(
+            home.iter().any(|s| s == "lead"),
+            "Home draws the lead word on the Codex node: {home:?}"
+        );
+    }
+}
+
+#[test]
+fn s2b_the_room_lead_draws_lead_and_the_viewer_does_not() {
+    let fx = Fx::new(&[("peer-codex", Provider::Codex)]);
+    codex_lead(&fx);
+    check_codex_lead(&fx, "lead-codex");
+}
+
+#[test]
+fn s2b_a_room_lead_that_is_not_enrolled_is_still_drawn_as_lead() {
+    let fx = Fx::new(&[]);
+    codex_lead(&fx);
+    check_codex_lead(&fx, "lead-unenrolled");
+}
+
+#[test]
+fn s2b_the_header_says_what_it_counts() {
+    let fx = Fx::new(&[("peer-codex", Provider::Codex)]);
+    // The Bridge page. The Home card keeps its words: 216 frame goldens hold them.
+    let (_, bridge) = pages(&fx, Theme::Dark, "header");
+    assert!(
+        !bridge.iter().any(|s| s.contains(" for Claude")),
+        "old header words: {bridge:?}"
+    );
+    assert!(
+        bridge
+            .iter()
+            .any(|s| s.contains(" agents · ") && s.ends_with(" waiting for you")),
+        "no plain header: {bridge:?}"
+    );
+}
+
+#[test]
+fn s2b_a_claude_peer_row_says_whose_it_is() {
+    let fx = Fx::new(&[("e06aaf1b-1111-2222-3333-444455556666", Provider::Claude)]);
+    let (_, bridge) = pages(&fx, Theme::Dark, "whose");
+    assert!(
+        bridge.iter().any(|s| s.ends_with(" · e06aaf1b")),
+        "the other Claude session is not named: {bridge:?}"
+    );
+    assert!(
+        !bridge.iter().any(|s| s.contains("viewer-c")),
+        "this session is not tagged: {bridge:?}"
+    );
+}

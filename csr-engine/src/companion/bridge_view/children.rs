@@ -7,6 +7,7 @@
 //! Only the state words and ages use the draw-time `now`; `deadlines` wakes the pane at every
 //! edge of those words so the snapshot reloads when a child changes state or leaves.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -18,7 +19,7 @@ use crate::bridge::agents::{
 use crate::bridge::item::Provider;
 use crate::bridge::store;
 
-use super::{BridgeNode, BridgeSnapshot};
+use super::{bg_tasks, BridgeLane, BridgeNode, BridgeSnapshot};
 
 /// Rows drawn under one lead; the rest read `+N more subagents`.
 pub(crate) const MAX_ROWS: usize = 3;
@@ -209,18 +210,63 @@ pub(crate) fn count(b: &BridgeSnapshot, node: &BridgeNode) -> usize {
     of_node(b, node).count()
 }
 
-/// Whether any child sits under a drawn node. A lead with one is not alone.
+/// Whether any drawn node holds a child or a background task. A lead with one is not alone,
+/// and its count has a line to be drawn on.
 pub(crate) fn any_attached(b: &BridgeSnapshot) -> bool {
-    !b.card.children.is_empty() && b.card.nodes.iter().any(|n| count(b, n) > 0)
+    (!b.card.children.is_empty() || !b.card.bg.is_empty())
+        && b.card
+            .nodes
+            .iter()
+            .any(|n| count(b, n) > 0 || bg_count(b, n) > 0)
 }
 
-/// `lead` becomes `lead · 3 sub`; no children leaves the line as it was.
-pub(crate) fn with_count(b: &BridgeSnapshot, node: &BridgeNode, line: String) -> String {
-    match count(b, node) {
-        0 => line,
-        n if line.is_empty() => format!("{n} sub"),
-        n => format!("{line} · {n} sub"),
+/// Background shells and monitors each Claude session holds, by bare session id: the count and
+/// the moment it stops being valid. Counts only; see `bg_tasks`.
+pub(crate) fn bg(
+    paths: &crate::companion::paths::Paths,
+    nodes: &[BridgeNode],
+    viewer: &str,
+    now: f64,
+) -> BTreeMap<String, (usize, f64)> {
+    let mut seen: BTreeSet<&str> = nodes
+        .iter()
+        .filter(|n| n.lane == BridgeLane::Claude)
+        .flat_map(|n| n.sessions.iter().map(|s| bare(s)))
+        .collect();
+    if !viewer.is_empty() {
+        seen.insert(viewer);
     }
+    seen.into_iter()
+        .filter_map(|sid| {
+            let found = bg_tasks::open_tasks(&paths.transcript(sid)?, now)?;
+            (found.0 > 0).then(|| (sid.to_owned(), found))
+        })
+        .collect()
+}
+
+/// The background tasks a node's sessions hold.
+pub(crate) fn bg_count(b: &BridgeSnapshot, node: &BridgeNode) -> usize {
+    if node.lane != BridgeLane::Claude {
+        return 0;
+    }
+    node.sessions
+        .iter()
+        .filter_map(|s| b.card.bg.get(bare(s)))
+        .map(|(n, _)| n)
+        .sum()
+}
+
+/// `lead` becomes `lead · 3 sub · 9 bg`; nothing to count leaves the line as it was.
+pub(crate) fn with_count(b: &BridgeSnapshot, node: &BridgeNode, line: String) -> String {
+    let words = [(count(b, node), "sub"), (bg_count(b, node), "bg")]
+        .into_iter()
+        .filter(|(n, _)| *n > 0)
+        .map(|(n, word)| format!("{n} {word}"));
+    std::iter::once(line)
+        .filter(|l| !l.is_empty())
+        .chain(words)
+        .collect::<Vec<_>>()
+        .join(" · ")
 }
 
 /// Up to `MAX_ROWS` rows for the node's detail block, and how many are left out.
@@ -234,12 +280,17 @@ pub(crate) fn quantize(b: &mut BridgeSnapshot, now: f64) {
     for child in &mut b.card.children {
         child.quantize(now);
     }
+    // The count is drawn; the moment it expires is not.
+    for (_, until) in b.card.bg.values_mut() {
+        *until = 0.;
+    }
 }
 
 pub(crate) fn deadlines(b: &BridgeSnapshot, now: f64, due: &mut Vec<f64>) {
     for child in &b.card.children {
         child.deadlines(now, due);
     }
+    due.extend(b.card.bg.values().map(|(_, until)| *until));
 }
 
 /// The `bridge ps` object for one child: `"kind":"subagent"` and every key a run row has, with
@@ -300,9 +351,11 @@ pub(crate) fn ps_rows(keep: &Path, now: f64) -> Vec<Value> {
     if !db.exists() {
         return Vec::new();
     }
-    let Ok(store) = store::BridgeStore::open_for_hook(&db) else {
+    // A CLI, not a hook: wait the normal 500 ms for a busy lock rather than print no children.
+    let Ok(store) = store::BridgeStore::open(&db) else {
         return Vec::new();
     };
+    agents::scan_claude(keep, &store, None, now);
     store
         .room_agents(None, now)
         .map(|records| records.iter().map(|rec| ps_row(rec, now)).collect())
