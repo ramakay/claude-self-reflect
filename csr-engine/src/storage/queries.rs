@@ -149,7 +149,7 @@ fn evidence_needs_relink(conn: &Connection, evidence: &ChunkEvidence) -> Result<
 }
 
 pub fn replace_chunk_evidence_batch(conn: &Connection, evidence: &[ChunkEvidence]) -> Result<()> {
-    let tx = conn.unchecked_transaction()?;
+    let tx = super::sidechain_provenance::begin_immediate(conn)?;
     for row in evidence {
         replace_chunk_evidence_inner(&tx, row)
             .with_context(|| format!("persisting provenance for chunk {}", row.chunk_id))?;

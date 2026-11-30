@@ -172,11 +172,7 @@ pub async fn handle(
 
     // Step 5: Run enrichment
     eprintln!("[5/8] Running heuristic enrichment...");
-    let (backfilled, enriched) = eng.backfill_and_enrich().await?;
-    if backfilled > 0 {
-        eprintln!("  Backfilled {} import_state rows", backfilled);
-    }
-    eprintln!("  Enriched {} conversations", enriched);
+    busy::enrichment_step(&eng).await?;
 
     // Step 6: Save Anthropic API key if provided
     if let Some(key) = &anthropic_key {
@@ -192,7 +188,7 @@ pub async fn handle(
     // ON by default, with a per-night token estimate computed from the corpus
     // that was just imported — i.e. from real numbers, shown BEFORE the
     // question is asked.
-    consent::consent_steps(eng.storage())?;
+    busy::consent_step(&eng)?;
 
     // Step 8: the background daemon. Last, so it never races the import above
     // for the database. Dreams are on by default and only the daemon runs them.

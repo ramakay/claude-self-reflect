@@ -75,6 +75,25 @@ pub(super) async fn import_conversations_step(eng: &Engine, projects_dir: &Path)
     Ok(())
 }
 
+/// Step 5: heuristic enrichment. The daemon enriches on its own, too.
+pub(super) async fn enrichment_step(eng: &Engine) -> Result<()> {
+    let result = eng.backfill_and_enrich().await;
+    let daemon_follows = !super::daemon_opted_out();
+    if let Some((backfilled, enriched)) = tolerate_lock("enrichment", daemon_follows, result)? {
+        if backfilled > 0 {
+            eprintln!("  Backfilled {} import_state rows", backfilled);
+        }
+        eprintln!("  Enriched {} conversations", enriched);
+    }
+    Ok(())
+}
+
+/// Step 7: the dreaming consent. Not retried by the daemon, so a lock says to run setup again.
+pub(super) fn consent_step(eng: &Engine) -> Result<()> {
+    let result = super::consent::consent_steps(eng.storage());
+    tolerate_lock("the dreaming consent step", false, result).map(|_| ())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

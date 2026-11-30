@@ -247,6 +247,62 @@ mod tests {
         );
     }
 
+    /// One chunk `c1` with content `source`, and evidence for it (below).
+    fn seed_chunk(s: &Storage) {
+        s.with_connection(|c| {
+            c.execute("INSERT INTO chunks(id,conversation_id,project_name,timestamp,content,message_count,min_trust) VALUES('c1','c1','p','now','source',1,3)", [])?;
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    fn evidence_for_c1() -> crate::provenance::ChunkEvidence {
+        use crate::provenance::{content_hash, ChunkEvidence, ChunkSpan};
+        ChunkEvidence {
+            chunk_id: "c1".into(),
+            events: vec![ProvenanceEvent {
+                event_id: "c1-e".into(),
+                conversation_id: "c1".into(),
+                message_key: "m".into(),
+                seq: 0,
+                channel: "user_message".into(),
+                trust_tier: TrustTier::UserHistory,
+                parent_event_id: None,
+                receipt_kind: "jsonl".into(),
+                receipt_ref: None,
+                observed_at: "now".into(),
+            }],
+            spans: vec![ChunkSpan {
+                chunk_id: "c1".into(),
+                event_id: "c1-e".into(),
+                start_char: 0,
+                end_char: 6,
+                content_hash: content_hash("source"),
+            }],
+            min_trust: TrustTier::UserHistory,
+            tool_result_share: Some(0.0),
+        }
+    }
+
+    // Each of these reads before its first write when handed this input.
+    #[test]
+    fn evidence_writer_waits_for_a_concurrent_writer() {
+        waits_for_concurrent_writer(seed_chunk, |s| s.replace_chunk_evidence(&evidence_for_c1()));
+    }
+
+    #[test]
+    fn backfill_evidence_writer_waits_for_a_concurrent_writer() {
+        waits_for_concurrent_writer(seed_chunk, |s| {
+            s.replace_backfill_evidence_batch(&[evidence_for_c1()])
+                .map(|_| ())
+        });
+    }
+
+    #[test]
+    fn empty_evidence_batch_waits_for_a_concurrent_writer() {
+        waits_for_concurrent_writer(|_| {}, |s| s.replace_chunk_evidence_batch(&[]));
+    }
+
     #[test]
     fn relink_entry_points_wait_for_a_concurrent_writer() {
         waits_for_concurrent_writer(|_| {}, |s| s.relink_conversation("agent-c").map(|_| ()));
