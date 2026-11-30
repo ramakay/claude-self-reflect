@@ -83,12 +83,17 @@ fn meter(paths: &Paths) -> (Option<f64>, Value) {
     (reading["at"].as_f64(), group)
 }
 
-fn weekly_left(group: &Value) -> Option<f64> {
-    super::array(&group["buckets"])
+fn weekly_left(group: &Value, now: f64) -> Option<f64> {
+    let bucket = super::array(&group["buckets"])
         .iter()
-        .find(|b| b["window"] == "weekly")
-        .and_then(|b| b["left"].as_f64())
-        .filter(|n| (0.0..=1.0).contains(n))
+        .find(|b| b["window"] == "weekly")?;
+    let left = bucket["left"]
+        .as_f64()
+        .filter(|n| (0.0..=1.0).contains(n))?;
+    match bucket["resets"].as_f64().filter(|r| *r > 0.) {
+        Some(r) if r <= now => Some(1.),
+        _ => Some(left),
+    }
 }
 
 pub fn run(args: &ReaderArgs) -> anyhow::Result<()> {
@@ -126,7 +131,7 @@ pub fn run(args: &ReaderArgs) -> anyhow::Result<()> {
     println!(
         "{}",
         serde_json::to_string_pretty(&json!({"reader":if selected(&paths) {"neon"} else {"host"},
-        "gemini_meter":group,"weekly_left":weekly_left(&group),"meter_age_seconds":at.map(|v| now()-v),"last_neon_look":latest,"sessions":sessions}))?
+        "gemini_meter":group,"weekly_left":weekly_left(&group, now()),"meter_age_seconds":at.map(|v| now()-v),"last_neon_look":latest,"sessions":sessions}))?
     );
     Ok(())
 }
@@ -179,6 +184,12 @@ pub(super) fn last(paths: &Paths, sid: &str) -> Value {
 }
 
 pub(crate) fn record(paths: &Paths, row: &Value) -> std::io::Result<()> {
+    if matches!(
+        row["outcome"].as_str(),
+        Some("spent" | "skip" | "budget" | "quiet")
+    ) {
+        return Ok(());
+    }
     if let Some(p) = row["session"]
         .as_str()
         .and_then(|s| paths.kept_file("neon/looks", s))

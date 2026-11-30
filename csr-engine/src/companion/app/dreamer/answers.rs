@@ -25,7 +25,7 @@ pub const ADOPTED: [&str; 2] = ["helpful", "ask_claude"];
 /// A prompt is a reply to the dream sent before it only within this long.
 pub const REPLY_MS: f64 = 30. * 60. * 1000.;
 /// The most looks skipped after dreams typed past.
-pub const SKIP_MAX: f64 = 16.;
+pub const SKIP_MAX: f64 = 4.;
 
 /// A dream as the dream log holds it, for `dream_sent`.
 #[derive(Clone, Debug, PartialEq)]
@@ -153,9 +153,9 @@ pub async fn answered(
     Ok(())
 }
 
-/// A prompt typed past a dream: it was ignored, and the dreamer asks less often, 1, 2, 4... up to
-/// 16 looks skipped, as You should know does. The band's lifecycle calls this when the dream it
-/// holds has been typed past.
+/// A prompt typed past a dream: it was ignored, and the dreamer asks less often, 1, 2, 4 looks
+/// skipped (capped at `SKIP_MAX`), as You should know does. The band's lifecycle calls this when
+/// the dream it holds has been typed past.
 pub async fn typed_past(cx: &Ctx, note: &Value) -> Result<()> {
     answered(cx, note, "ignored", false, None).await?;
     if note["kind"] == "dream" {

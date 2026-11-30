@@ -420,3 +420,150 @@ async fn asked_news_gate_respects_cooldown_quiet_and_host_unchanged() {
     assert_eq!(host.r.forks().len(), 1);
     assert_eq!(host.r.looks().pop().unwrap()["outcome"], "quiet");
 }
+
+#[tokio::test]
+async fn milestone_t2_2_pre_reader_exits_name_the_reader() {
+    let neon_spent = Trial::new(true);
+    let now_ms = neon_spent.r.cx().clock.now();
+    neon_spent.r.put(
+        SID,
+        "chapter",
+        json!({"session": SID, "started": now_ms, "steps": 10, "due": 6, "looks": 5, "shown": 5, "adopted": 0}),
+    );
+    neon_spent.look().await;
+    let spent = neon_spent.r.looks().pop().unwrap();
+    assert_eq!(spent["outcome"], "spent");
+    assert_eq!(spent["reader"], "neon");
+    assert!(neon_spent.output("calls").is_empty());
+    crate::companion::dreams::keep(&neon_spent.seat.paths, &spent).unwrap();
+    assert!(!neon_spent
+        .seat
+        .paths
+        .kept_file("neon/looks", SID)
+        .unwrap()
+        .exists());
+
+    let neon_skip = Trial::new(true);
+    let now_ms = neon_skip.r.cx().clock.now();
+    neon_skip.r.put(
+        SID,
+        "chapter",
+        json!({"session": SID, "started": now_ms, "steps": 10, "due": 6, "looks": 1, "shown": 0, "adopted": 0}),
+    );
+    neon_skip.r.put(SID, "looksToSkip", json!(2));
+    neon_skip.look().await;
+    let skip = neon_skip.r.looks().pop().unwrap();
+    assert_eq!(skip["outcome"], "skip");
+    assert_eq!(skip["reader"], "neon");
+    assert!(neon_skip.output("calls").is_empty());
+
+    let neon_quiet = Trial::new(true);
+    let now_ms = neon_quiet.r.cx().clock.now();
+    neon_quiet.r.put(
+        SID,
+        "chapter",
+        json!({"session": SID, "started": now_ms, "steps": 10, "due": 6, "looks": 1, "shown": 0, "adopted": 0}),
+    );
+    neon_quiet.r.put(SID, "briefFacts", json!(facts(BRIEF)));
+    neon_quiet.look().await;
+    let quiet = neon_quiet.r.looks().pop().unwrap();
+    assert_eq!(quiet["outcome"], "quiet");
+    assert_eq!(quiet["reader"], "neon");
+    assert!(neon_quiet.output("calls").is_empty());
+
+    let claude_spent = Trial::new(false);
+    let now_ms = claude_spent.r.cx().clock.now();
+    claude_spent.r.put(
+        SID,
+        "chapter",
+        json!({"session": SID, "started": now_ms, "steps": 10, "due": 6, "looks": 5, "shown": 5, "adopted": 0}),
+    );
+    claude_spent.look().await;
+    let spent = claude_spent.r.looks().pop().unwrap();
+    assert_eq!(spent["outcome"], "spent");
+    assert_eq!(spent["reader"], "claude");
+    assert!(claude_spent.r.forks().is_empty());
+
+    let claude_skip = Trial::new(false);
+    let now_ms = claude_skip.r.cx().clock.now();
+    claude_skip.r.put(
+        SID,
+        "chapter",
+        json!({"session": SID, "started": now_ms, "steps": 10, "due": 6, "looks": 1, "shown": 0, "adopted": 0}),
+    );
+    claude_skip.r.put(SID, "looksToSkip", json!(2));
+    claude_skip.look().await;
+    let skip = claude_skip.r.looks().pop().unwrap();
+    assert_eq!(skip["outcome"], "skip");
+    assert_eq!(skip["reader"], "claude");
+    assert!(claude_skip.r.forks().is_empty());
+
+    let claude_budget = Trial::new(false);
+    claude_budget.look().await;
+    let budget = claude_budget.r.looks().pop().unwrap();
+    assert_eq!(budget["outcome"], "budget");
+    assert_eq!(budget["reader"], "claude");
+    assert!(claude_budget.r.forks().is_empty());
+
+    let claude_quiet = Trial::new(false);
+    let now_ms = claude_quiet.r.cx().clock.now();
+    claude_quiet.r.put(
+        SID,
+        "chapter",
+        json!({"session": SID, "started": now_ms, "steps": 10, "due": 6, "looks": 1, "shown": 0, "adopted": 0}),
+    );
+    claude_quiet
+        .r
+        .put(SID, "pace", json!({"session": SID, "claude": 2_000_000}));
+    claude_quiet.r.put(SID, "briefFacts", json!(facts(BRIEF)));
+    claude_quiet.look().await;
+    let quiet = claude_quiet.r.looks().pop().unwrap();
+    assert_eq!(quiet["outcome"], "quiet");
+    assert_eq!(quiet["reader"], "claude");
+    assert!(claude_quiet.r.forks().is_empty());
+}
+
+#[tokio::test]
+async fn milestone_t2_2_weekly_reset_past_allows_neon_look() {
+    let future = Trial::new(true);
+    let now = future.r.cx().clock.now() / 1000.;
+    fs::write(
+        future.seat.paths.keep.join("agy-usage.json"),
+        json!({
+            "at": now - 60.,
+            "groups": [{
+                "name": "Gemini Models",
+                "buckets": [{"window": "weekly", "left": 0.15, "resets": now + 3600.}]
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    future.look().await;
+    assert!(future.output("calls").is_empty());
+    assert_eq!(
+        future.r.looks().pop().unwrap()["outcome"],
+        "neon-denied:Gemini ≥80% used"
+    );
+
+    let past = Trial::new(true);
+    let now = past.r.cx().clock.now() / 1000.;
+    fs::write(
+        past.seat.paths.keep.join("agy-usage.json"),
+        json!({
+            "at": now - 60.,
+            "groups": [{
+                "name": "Gemini Models",
+                "buckets": [{"window": "weekly", "left": 0.15, "resets": now - 1.}]
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    past.look().await;
+    assert_eq!(past.output("calls").lines().count(), 1);
+    let record = past.r.looks().pop().unwrap();
+    assert_eq!(record["reader"], "neon");
+    assert_eq!(record["outcome"], "none");
+    assert_eq!(record["same_page"]["line"], "You asked for a test.");
+}
