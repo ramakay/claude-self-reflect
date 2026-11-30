@@ -62,7 +62,7 @@ export default function DocsHome({ version = 'current' }) {
 
       {whatsNew && (
         <Link to={whatsNew.path} className="docs-home__news">
-          <span className="docs-home__news-kicker">What's new in 10.1</span>
+          <span className="docs-home__news-kicker">New in 10.1.3</span>
           <span>{whatsNew.description}</span>
           <ArrowRight size={15} aria-hidden="true" />
         </Link>

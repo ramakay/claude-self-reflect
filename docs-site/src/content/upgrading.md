@@ -58,7 +58,7 @@ The daemon restarts on its own when its binary is replaced. Your data in `~/.cla
 
 ### From 10.1.2 to 10.1.3
 
-There is no data migration. Upgrade as above. The Bridge is new and stays off until you turn it on. If you turn it on:
+There is no data migration. Upgrade as above. The Bridge is new and is on by default. Setup prints a 3-line notice that names every file it writes. An answer you gave earlier is kept. To keep it off, answer `n`, run `csr-engine companion bridge off`, or set `CSR_NO_BRIDGE=1`. With the Bridge on, do these steps:
 
 1. Start `codex` once in a terminal and accept the CSR hook when Codex asks.
 2. Restart agy sessions that were open.

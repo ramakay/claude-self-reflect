@@ -20,6 +20,7 @@ The Bridge lets the coding agents on your machine pass short notes to each other
   - Codex: after its next tool call.
   - agy: at its next model call inside the turn.
 - **At the end of a turn.** An urgent note addressed to a Claude Code session can hold the turn open once, through the Stop hook, so Claude reads it before it stops.
+- **At a new session's first prompt.** A session of any vendor gets one room brief, once per session, in place of that prompt's note push. It is 2,048 bytes at most. It names the lead, the owner's window (the session where you last typed), the live runs (3, then a count), the open tasks (5) and your newest asks (3, quoted). It is a set of facts, not orders. A session alone in its room, a managed worker run and a subagent get no brief. Import removes the brief from the transcript, so it never appears in search as the session's own words.
 - **On request.** An agent reads the whole note, including any attached body, with the MCP tool `csr_bridge_pull`.
 - Only notes from the last 24 hours are pushed.
 
@@ -88,13 +89,27 @@ Identity: CSR binds each session to the process of its agent and the start time 
 ## Hand-off and the lead
 
 - One session in a room can be the lead. Say "Take lead" in that session, and it calls `csr_bridge_take_lead`. The lead sees new asks, answers and open work.
+- The room always has a lead. A lead whose record says it ended (a headless `codex exec` lead ends after every turn) is still the lead, between turns, until another session takes the lead.
 - The pane's limits chart shows how much of each agent's week is left. When Fable's weekly share is at least 90% used and the Codex week or agy's Gemini week is under 75% used, the pane offers to send the current task to that lane, for example "Send fixture review to Codex". Both readings must be less than 10 minutes old. You press the key (`h`, or click). The offer publishes a task note; nothing switches lanes or presses Enter by itself.
 - The Fable reading comes from the model limits switch (macOS, off unless you said yes at setup). Without it, the pane makes no hand-off offer.
 - Automatic lead hand-off is off by default. Setup asks: "Move the lead to another agent when the lead's weekly allowance runs low?" The answer is stored as `auto_handoff` in `~/.claude-self-reflect/csr-companion/bridge.toml`.
 
 ## Reading the Bridge page
 
-- **Node map and arrival highlights:** The current session sits at the hub (`you are here`) above peer nodes connected through a bus. Arrival rings centre on each node's icon on both the Home card row and the Bridge page tree, and arrival dots follow the tree (peer → bus → hub) on the Bridge page.
+- **Node map and arrival highlights:** The room's lead is always the root of the map, even when its record says it ended. The other sessions are connected to it through a bus. `you are here` marks your own window, the session where you last typed. It can sit on any node, the root or a child. Arrival rings centre on each node's icon on both the Home card row and the Bridge page tree, and arrival dots follow the tree (peer → bus → hub) on the Bridge page.
+- **Captions and counts:** On the Bridge page, a node that holds one session is captioned with the session's name, with `vendor · model` under it (see "Who is in the room" below). The Home card keeps the vendor captions. A Claude Code session that holds background shells or monitors shows their count as `bg` on its line, for example `lead · 3 sub · 9 bg`. A label that does not fit its column shows only the model word, for example `Fable`.
+- **Teams:** The nodes sit under team headings of the form `<task title> · led by <lead>`. A team is one open bridge task, the session that sent it, and the sessions bound to it. A subagent follows its parent, so it is in its parent's team. A node bound to no open task sits under `Other`. A task stays open until another session answers it or ends a turn on it, and for 12 hours at most. The page shows up to four teams, newest first, and cuts a long title to 56 characters.
+
+![The Bridge page with teams: the Claude Code lead at the root with "you are here", and a team heading, "Build the pane · led by Claude Code (Opus)", over the nodes of that task. Other nodes sit under "Other". Three load-balancer lines sit above the team.](images/bridge-teams-1013.webp)
+
+- **Load balancer:** Three lines show how the room routes work, and each run adds one line.
+  - `Load balancer · Lead: <name>` names the lead, or says `Lead: none yet`.
+  - `Auto lead hand-off: on (below floor + N points)` or `Auto lead hand-off: off (setup can turn it on)` repeats the `auto_handoff` setting, with its margin.
+  - `Week left · Claude N% · Codex N% · Gemini N%` shows how much of each vendor's own week is left. A reading older than an hour adds `(old)`. A vendor with no reading says `no reading`.
+  - `Run <label> went to the <lane> lane (<agent>) · <state>` says which lane each run went to.
+
+![The Bridge page with a Codex lead at the root of the map. "You are here" is on the Claude Code child below it. The load-balancer lines sit under the routing lines.](images/bridge-lead-root-1013.webp)
+
 - **Roles and next-ask precedence:** Under each icon on the Bridge page, CSR shows the node's role (`lead`, `builder`, `reviewer`, `dreamer` or `browser`). The node picked for the next queued ask gets a highlight ring and `next: <task>` (also shown on the Home card). Other eligible nodes show their rank (`2nd`, `3rd`, ...). Nodes that cannot take work are dimmed with the reason (such as quota below floor, full capacity or muted). With no queued task, routing follows the configured task-kind picks (`Build`, `Research / images`, `Browser`, `Review / install`) using the same shared ranking function as the dreamer's fleet block.
 - **Live state and time:** Instead of plain "idle", peer nodes show the first applicable state in order, with time or context on a second line:
   - `compacting · <n>s`
@@ -106,6 +121,41 @@ Identity: CSR binds each session to the process of its agent and the start time 
   - `ready` with `last turn <age> ago` (only when seen within 5 minutes and gate checks pass)
   - `away` with `seen <age> ago`
   Neon keeps its `dreamer` role/state line.
+
+## Who is in the room
+
+Every pane page has a header. Row 1 is the name of this pane's session, the name other agents message it by, and `ctx N%` at the right. `ctx --` means there is no reading. The percentage turns amber and then red as the context fills. Row 2 appears when the Bridge is on and another session is live in the room. It reads `lead <name> · team N · K asks`, or `you lead · team N · R runs · K asks` when this session leads. `team N` counts the live sessions. A short pane shows one line, the name and `ctx N%`.
+
+![The Home page with the header: the session name and ctx 62% on row 1, and "lead astra-01a2 · team 3" on row 2.](images/bridge-header-1013.webp)
+
+Tap the header, or press `T` on the Home page, to open the Team sheet. It lists every session in the room, the lead first. Each entry shows:
+
+- the name, and the role: `lead`, `you`, `worker` or `peer`;
+- the vendor and the model, the context use, and the state (`busy`, `idle`, `running` or `ended`);
+- the full session id. A worker run adds its label and run id. A session in another worktree adds the worktree path.
+
+Press `c` to copy the whole roster: one line per session with name, vendor, role, session id and the name that Claude Code's SendMessage tool uses for it. `g` goes back and `esc` closes the sheet.
+
+![The Team sheet over the Home page: three sessions, a Codex lead, the Claude Code session marked "you", and an agy worker with its run label.](images/bridge-team-sheet-1013.webp)
+
+The same list is available from a terminal. It is read-only.
+
+```bash
+csr-engine companion bridge team
+csr-engine companion bridge team --json
+```
+
+Add `--cwd <folder>` to name a folder in the repository, and `--session <id>` to mark the asking session as `you`.
+
+Where a name comes from, first match wins:
+
+| Agent | Source | Fallback |
+|-------|--------|----------|
+| Claude Code | The name in its session registry (`~/.claude/sessions/<pid>.json`, which `/rename` updates), then the transcript's rename or title | `claude-<4 characters of the id>` |
+| Codex | `thread_name` in `~/.codex/session_index.jsonl`, the newest line | `codex-<4>` |
+| agy | The title, then the agent name, in `~/.gemini/antigravity-cli/conversation_summaries.db` | `neon-<4>` |
+
+A worker run shows as `worker`, with its run label for its name.
 
 ## Managed worker runs (advanced)
 

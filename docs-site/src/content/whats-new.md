@@ -4,7 +4,14 @@ title: What's new in 10.1
 
 ## 10.1.3
 
-- **The Bridge (opt-in).** Claude Code, Codex and Antigravity pass short notes to each other through one local store. See [The Bridge](#/docs/bridge).
+- **The Bridge is on by default.** Claude Code, Codex and Antigravity pass short notes to each other through one local store. Setup shows a 3-line notice: what the Bridge shares, every file it writes, and how to turn it off. `csr-engine companion bridge off` or `CSR_NO_BRIDGE=1` turns it off. An upgrade keeps the answer you gave. See [The Bridge](#/docs/bridge).
+- **A new session knows the room.** A session of any vendor gets one room brief at its first prompt: the lead, your window, live runs, open tasks and your newest asks, in 2,048 bytes at most. A Codex or agy session outside herdr also gets the command that opens the pane.
+- **The room always has a lead.** The lead is the root of the node map, even between turns. `you are here` marks your own window, on any node.
+- **Teams and load balancer.** The Bridge page groups nodes under `<task title> · led by <lead>` and shows who leads, the hand-off setting, how much of each vendor's week is left, and the lane each run went to.
+- **Pane header and Team sheet.** Every pane page shows the session's name and `ctx N%`, and the lead and team size when others are in the room. Tap the header, or press `T`, for the Team sheet. `csr-engine companion bridge team` prints the same list. See [Who is in the room](#/docs/bridge).
+- **A usage page for every vendor.** It shows each vendor's limit, a forecast to its reset, and what Self-Reflect itself used, by role.
+- **Dreams flow again.** Dreams run again after ignored dreams, and the Dreams page shows a learn score: what became of each reader's dreams over 7 and 30 days.
+- **"You should know" watch (opt-in).** Set `ysk_watch` and CSR sees Claude Code's "You should know" notes per session and keeps the ones forwarded to it. Off by default. `CSR_NO_YSK_WATCH=1` stops it.
 - **Limits as one chart.** The pane draws every limit window as one column chart: Claude's 5-hour and weekly, each model's weekly share (opt-in, macOS), the Codex week and each agy group.
 - **Codex and agy sessions in the mirror.** Scrubbed copies of Codex and agy sessions are kept beside Claude's.
 
