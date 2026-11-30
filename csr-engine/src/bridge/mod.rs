@@ -12,6 +12,7 @@ pub mod agy;
 mod budget;
 mod builder;
 pub mod claude;
+mod claude_agents;
 pub mod cli;
 pub mod codex;
 pub mod config;
