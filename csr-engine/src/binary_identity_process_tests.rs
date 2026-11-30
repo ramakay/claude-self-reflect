@@ -99,61 +99,49 @@ impl Drop for ChildGuard {
     }
 }
 
+const STAND_IN_ENV: &str = "CSR_TEST_LIVE_ENGINE_STAND_IN";
+
+/// Run only as the child of the test below: a live process named `csr-engine`.
+#[test]
+#[ignore = "helper: started by registry_preserves_a_live_engine_with_a_superseded_identity"]
+fn live_engine_stand_in() {
+    if std::env::var_os(STAND_IN_ENV).is_some() {
+        std::thread::sleep(std::time::Duration::from_secs(60));
+    }
+}
+
 fn registry_preserves_a_live_engine_with_a_superseded_identity() {
     let dir = tempfile::tempdir().unwrap();
-    // The OS reports the executable name, independently of the registry.
+    // The OS reports the executable name, independently of the registry. A symlink
+    // named csr-engine to this test binary gives that name on Linux and macOS without
+    // copying a system binary: a copied /bin/sleep is killed at exec on macOS 27
+    // (platform signature outside a system path), and on Ubuntu 26.04 it exited at
+    // once even when started as "sleep".
     let executable = dir.path().join("csr-engine");
-    std::fs::copy("/bin/sleep", &executable).unwrap();
-    // The copy keeps Apple's platform signature, which macOS rejects outside a system
-    // path: it kills the process at exec and writes a crash report. Sign it ad hoc.
-    #[cfg(target_os = "macos")]
-    assert!(
-        std::process::Command::new("/usr/bin/codesign")
-            .args(["-s", "-", "-f"])
-            .arg(&executable)
-            .output()
-            .unwrap()
-            .status
-            .success(),
-        "ad-hoc signing the copied sleep failed"
-    );
+    std::os::unix::fs::symlink(std::env::current_exe().unwrap(), &executable).unwrap();
     let old = dir.path().join("old");
     std::fs::write(&old, b"superseded image").unwrap();
     let old_identity = FileIdentity::capture(&old).unwrap();
     let current = FileIdentity::capture(&executable).unwrap();
-    // On Linux a parallel test can fork while the copy's write handle is still
-    // open, so exec briefly fails with ETXTBSY. Retry that one error only.
-    let mut command = std::process::Command::new(&executable);
-    command
-        .arg("60")
+    let helper = module_path!()
+        .split_once("::")
+        .map_or(module_path!(), |(_, rest)| rest)
+        .to_string()
+        + "::live_engine_stand_in";
+    let child = std::process::Command::new(&executable)
+        .args(["--exact", &helper, "--ignored", "--test-threads=1"])
+        .env(STAND_IN_ENV, "1")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    // Some Linux images ship a multi-call coreutils (uutils) that picks the tool
-    // from argv[0]; named `csr-engine` it exits at once. Linux `ps -o comm=` reads
-    // the executable's file name, not argv[0], so the probe still sees csr-engine.
-    #[cfg(target_os = "linux")]
-    {
-        use std::os::unix::process::CommandExt;
-        command.arg0("sleep");
-    }
-    let mut attempt = 0;
-    let mut child = loop {
-        match command.spawn() {
-            Ok(child) => break ChildGuard(child),
-            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && attempt < 50 => {
-                attempt += 1;
-                std::thread::sleep(std::time::Duration::from_millis(20));
-            }
-            Err(e) => panic!("spawn copied sleep: {e}"),
-        }
-    };
-    // A copy macOS refuses to run is killed at exec, and a multi-call binary may
-    // exit at once. Without this check the test would be judged on a dead process.
-    std::thread::sleep(std::time::Duration::from_millis(100));
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn the csr-engine stand-in");
+    let mut child = ChildGuard(child);
+    // Without this check a child that died at start would still be judged.
+    std::thread::sleep(std::time::Duration::from_millis(300));
     assert!(
         matches!(child.0.try_wait(), Ok(None)),
-        "the copied sleep must still be running"
+        "the csr-engine stand-in must still be running"
     );
     let pid = child.id();
     let path = write_record(dir.path(), pid, old_identity);
