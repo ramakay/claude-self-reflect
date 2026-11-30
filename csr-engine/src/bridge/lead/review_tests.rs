@@ -425,7 +425,7 @@ fn check_message_authority(command: &str) {
     assert!(was_read);
     assert!(
         sink.is_empty(),
-        "{command} reached the inert sink after authority expired"
+        "guarded command reached the sink after authority expired"
     );
     assert!(result.unwrap_err().to_string().contains("lead changed"));
     assert!(!run.directory.join("inbox/001-answer.md").exists());
@@ -589,11 +589,7 @@ max_live=1
         while !marker.is_file() && !sampling.is_finished() && Instant::now() < until {
             std::thread::sleep(Duration::from_millis(5));
         }
-        assert!(
-            marker.is_file(),
-            "meter did not run: {:?}",
-            sampling.join().unwrap()
-        );
+        assert!(marker.is_file(), "meter did not run");
         let writable = room_lock(&r.keep, &r.key, true).is_ok();
         r.db.touch_session(&r.lead.session, None, None, store::now_secs())
             .unwrap();

@@ -201,7 +201,7 @@ fn no_live_candidate_posts_one_blocker_without_changing_the_lead() {
     let blockers = room.items(ItemKind::Blocker);
     assert_eq!(blockers.len(), 1);
     for provider in ["Claude (18% left", "Codex (61% left", "Neon (49% left"] {
-        assert!(blockers[0].contains(provider), "{blockers:?}");
+        assert!(blockers[0].contains(provider), "missing blocked provider");
     }
     assert_eq!(blockers[0].matches("resets").count(), 3);
 }

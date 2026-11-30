@@ -520,30 +520,51 @@ fn fixture_a_builds_from_disk_config_runs_and_bridge_db() {
 
     let snap = render_snapshot(&data, SNAPSHOT_MAX_CHARS).expect("fixture (a) snapshot");
     assert!(snap.chars().count() <= SNAPSHOT_MAX_CHARS);
-    assert!(snap.contains(&format!("Lead: claude {lead_sid}")), "{snap}");
-    assert!(snap.contains("Lanes (live 2/4):"), "{snap}");
+    assert!(
+        snap.contains(&format!("Lead: claude {lead_sid}")),
+        "missing Claude lead"
+    );
+    assert!(
+        snap.contains("Lanes (live 2/4):"),
+        "incorrect live lane count"
+    );
     assert!(
         snap.contains("- astra (codex, model=gpt-5.4): 1/2 live"),
-        "{snap}"
+        "incorrect astra lane state"
     );
     assert!(
         snap.contains("- neon (agy, model=gemini-4-neon-high): 0/1 live"),
-        "{snap}"
+        "incorrect neon lane state"
     );
     assert!(
         snap.contains("- orch (agy, model=gemini-pro-orchestrator-neon): 1/1 live FULL"),
-        "{snap}"
+        "orch lane should be full"
     );
-    assert!(snap.contains("codex: 40% left (60% used)"), "{snap}");
-    assert!(snap.contains("gemini: 99.0% left"), "{snap}");
-    assert!(snap.contains("studio_disk: 180 GB free"), "{snap}");
-    assert!(snap.contains("csr-engine/src/bridge/launch.rs"), "{snap}");
-    assert!(snap.contains("csr-engine/src/bridge/recipe.rs"), "{snap}");
+    assert!(
+        snap.contains("codex: 40% left (60% used)"),
+        "missing Codex usage"
+    );
+    assert!(snap.contains("gemini: 99.0% left"), "missing Gemini usage");
+    assert!(
+        snap.contains("studio_disk: 180 GB free"),
+        "missing Studio disk reading"
+    );
+    assert!(
+        snap.contains("csr-engine/src/bridge/launch.rs"),
+        "missing launch path"
+    );
+    assert!(
+        snap.contains("csr-engine/src/bridge/recipe.rs"),
+        "missing recipe path"
+    );
     assert!(
         snap.contains("csr-engine/src/companion/render/instrument.rs"),
-        "{snap}"
+        "missing instrument path"
     );
-    assert!(snap.contains("Recipe check halfway done"), "{snap}");
+    assert!(
+        snap.contains("Recipe check halfway done"),
+        "missing recipe progress"
+    );
 }
 
 #[test]
@@ -555,22 +576,25 @@ fn fixture_b_every_lane_busy_marks_full_and_global_cap() {
         lane.live = lane.max_live;
     }
     let snap = render_snapshot(&data, SNAPSHOT_MAX_CHARS).unwrap();
-    assert!(snap.contains("Lanes (live 4/4, AT GLOBAL CAP):"), "{snap}");
+    assert!(
+        snap.contains("Lanes (live 4/4, AT GLOBAL CAP):"),
+        "missing global cap"
+    );
     assert!(
         snap.contains("- astra (codex, model=gpt-5.4): 2/2 live FULL"),
-        "{snap}"
+        "astra lane should be full"
     );
     assert!(
         snap.contains("- neon (agy, model=gemini-4-neon-high): 1/1 live FULL"),
-        "{snap}"
+        "neon lane should be full"
     );
     assert!(
         snap.contains("- orch (agy, model=gemini-pro-orchestrator-neon): 1/1 live FULL"),
-        "{snap}"
+        "orch lane should be full"
     );
     assert!(
         snap.contains("- claude (claude, model=sonnet): 1/1 live FULL"),
-        "{snap}"
+        "Claude lane should be full"
     );
 }
 
@@ -591,15 +615,15 @@ fn fixture_c_codex_gate_under_floor_blocks_codex_and_astra_lane() {
     let snap = render_snapshot(&data, SNAPSHOT_MAX_CHARS).unwrap();
     assert!(
         snap.contains("- codex: 8.0% left (92% used), 15s old (floor 10%) [BLOCKED]"),
-        "{snap}"
+        "Codex gate should be blocked"
     );
     assert!(
         snap.contains("- astra (codex, model=gpt-5.4): 1/2 live [BLOCKED: codex]"),
-        "{snap}"
+        "astra lane should be blocked by the Codex gate"
     );
     assert!(
         !snap.contains("- neon (agy, model=gemini-4-neon-high): 0/1 live [BLOCKED"),
-        "{snap}"
+        "neon lane should remain available"
     );
 }
 
@@ -616,33 +640,34 @@ fn fixture_d_bridge_off_or_unconfigured_returns_none() {
     write_fixture_bridge_toml(&keep, &bins, 4);
 
     // No bridge.json -> None.
-    assert_eq!(
-        snapshot_for_session(&keep, &repo, "sess-1", Provider::Claude, 1_795_900_000.0),
-        None
+    assert!(
+        snapshot_for_session(&keep, &repo, "sess-1", Provider::Claude, 1_795_900_000.0).is_none(),
+        "unavailable bridge must withhold the snapshot"
     );
 
     // Explicit off -> None.
     scope::set_enabled(&keep, false, "test", &[Provider::Claude]).unwrap();
-    assert_eq!(
-        snapshot_for_session(&keep, &repo, "sess-1", Provider::Claude, 1_795_900_000.0),
-        None
+    assert!(
+        snapshot_for_session(&keep, &repo, "sess-1", Provider::Claude, 1_795_900_000.0).is_none(),
+        "disabled bridge must withhold the snapshot"
     );
 
     // Enabled, but CSR_NO_BRIDGE=1 kill switch -> None.
     scope::set_enabled(&keep, true, "test", &[Provider::Claude]).unwrap();
     {
         let _kill = KillSwitchForTest::set(true);
-        assert_eq!(
-            snapshot_for_session(&keep, &repo, "sess-1", Provider::Claude, 1_795_900_000.0),
-            None
+        assert!(
+            snapshot_for_session(&keep, &repo, "sess-1", Provider::Claude, 1_795_900_000.0)
+                .is_none(),
+            "bridge kill switch must withhold the snapshot"
         );
     }
 
     // Enabled, but bridge.toml absent -> None.
     fs::remove_file(keep.join("bridge.toml")).unwrap();
-    assert_eq!(
-        snapshot_for_session(&keep, &repo, "sess-1", Provider::Claude, 1_795_900_000.0),
-        None
+    assert!(
+        snapshot_for_session(&keep, &repo, "sess-1", Provider::Claude, 1_795_900_000.0).is_none(),
+        "missing bridge config must withhold the snapshot"
     );
 }
 
@@ -694,7 +719,10 @@ fn lead_is_any_provider_from_enrolled_session() {
     )
     .expect("lead data");
     let snap = render_snapshot(&data, SNAPSHOT_MAX_CHARS).unwrap();
-    assert!(snap.starts_with("Lead: codex codex-lead-99\n"), "{snap}");
+    assert!(
+        snap.starts_with("Lead: codex codex-lead-99\n"),
+        "missing Codex lead"
+    );
 }
 
 #[test]
@@ -734,12 +762,21 @@ fn cap_enforces_limit_and_sanitizer_scrubs_secrets_and_fails_closed() {
         "len={}",
         snap.chars().count()
     );
-    assert!(!snap.contains(&gh_canary), "leaked gh token: {snap}");
-    assert!(!snap.contains(&oai_canary), "leaked oai token: {snap}");
-    assert!(!snap.contains("secret-body"), "leaked private tag: {snap}");
+    assert!(
+        !snap.contains(&gh_canary),
+        "snapshot exposed a GitHub token"
+    );
+    assert!(
+        !snap.contains(&oai_canary),
+        "snapshot exposed an OpenAI token"
+    );
+    assert!(
+        !snap.contains("secret-body"),
+        "snapshot exposed private content"
+    );
     assert!(
         !snap.contains("[[CSR:BRIDGE]]"),
-        "leaked bridge sentinel: {snap}"
+        "snapshot exposed a bridge sentinel"
     );
 
     let tight = render_snapshot(&data, 350).unwrap();
@@ -748,11 +785,14 @@ fn cap_enforces_limit_and_sanitizer_scrubs_secrets_and_fails_closed() {
         "len={}",
         tight.chars().count()
     );
-    assert!(tight.ends_with('…'), "{tight}");
+    assert!(tight.ends_with('…'), "missing snapshot truncation marker");
 
     // Fail closed when secret scrubbing is disabled.
     let _off = DisabledForTest::set(true);
-    assert_eq!(render_snapshot(&data, SNAPSHOT_MAX_CHARS), None);
+    assert!(
+        render_snapshot(&data, SNAPSHOT_MAX_CHARS).is_none(),
+        "snapshot must be withheld when scrubbing is disabled"
+    );
 }
 
 #[test]
@@ -766,11 +806,11 @@ fn scrub_runs_before_note_and_gate_truncation() {
     let snap = render_snapshot(&data, SNAPSHOT_MAX_CHARS).expect("rendered snapshot");
     assert!(
         !snap.contains("payroll-pin-4821"),
-        "truncation before scrub leaked note private tag: {snap}"
+        "truncation exposed private note content"
     );
     assert!(
         !snap.contains("gate-secret-9911"),
-        "truncation before scrub leaked gate private tag: {snap}"
+        "truncation exposed private gate content"
     );
 }
 
@@ -830,13 +870,12 @@ fn load_data_with_scrubs_and_fails_closed_before_returning() {
         .unwrap_or("");
     assert!(
         !note_text.contains("payroll-pin-4821"),
-        "public load_data_with exposed raw private note: {note_text}"
+        "public load_data_with exposed a private note"
     );
     for g in &data.gates {
         assert!(
             !g.detail.contains("gate-hidden-77"),
-            "public load_data_with exposed raw gate text: {}",
-            g.detail
+            "public load_data_with exposed private gate text"
         );
     }
 
@@ -989,21 +1028,23 @@ fn last_note_enforces_recipient_visibility_on_primary_and_fallback() {
 
     // Lead A (recipient) and worker W (author) see the addressed answer.
     let for_a = load_for("lead-A");
-    assert_eq!(
-        for_a.runs[0].last_note.as_ref().map(|(s, _)| s.as_str()),
-        Some("Private answer for lead A")
+    assert!(
+        for_a.runs[0].last_note.as_ref().map(|(s, _)| s.as_str())
+            == Some("Private answer for lead A"),
+        "addressed note missing for its recipient"
     );
     let for_w = load_for("worker-W");
-    assert_eq!(
-        for_w.runs[0].last_note.as_ref().map(|(s, _)| s.as_str()),
-        Some("Private answer for lead A")
+    assert!(
+        for_w.runs[0].last_note.as_ref().map(|(s, _)| s.as_str())
+            == Some("Private answer for lead A"),
+        "addressed note missing for its author"
     );
 
     // Session B must see NEITHER the addressed last_item NOR the addressed fallback item.
     let for_b = load_for("lead-B");
-    assert_eq!(
-        for_b.runs[0].last_note, None,
-        "session B leaked addressed item from lead A"
+    assert!(
+        for_b.runs[0].last_note.is_none(),
+        "unaddressed viewer saw a private note"
     );
 
     // Room-wide item (`to: None`) is visible to session B via fallback while lead A's
@@ -1032,12 +1073,13 @@ fn last_note_enforces_recipient_visibility_on_primary_and_fallback() {
     )
     .unwrap();
     let for_b_after = load_for("lead-B");
-    assert_eq!(
+    assert!(
         for_b_after.runs[0]
             .last_note
             .as_ref()
-            .map(|(s, _)| s.as_str()),
-        Some("Room-wide milestone reached")
+            .map(|(s, _)| s.as_str())
+            == Some("Room-wide milestone reached"),
+        "room-wide fallback note missing"
     );
 }
 
@@ -1080,7 +1122,7 @@ fn failed_room_lookup_returns_none_never_unfiltered() {
     // Simulated 250ms timeout on resolve_room -> must return None, never repo B's runs.
     let timed_out =
         snapshot_for_session_with_room(&keep, &repo_a, "lead-a", Provider::Claude, now, |_| None);
-    assert_eq!(timed_out, None);
+    assert!(timed_out.is_none(), "failed room lookup exposed a snapshot");
 
     // Public load_data_with also refuses an empty room string.
     let cfg = config::load(&keep, &repo_a).unwrap().config;
@@ -1138,7 +1180,10 @@ fn snapshot_never_runs_command_gate_reads_stored_or_unknown() {
     // No stored reading -> returns unknown and NEVER executes the script.
     let info_none = read_gate_readonly(&cfg, &keep, "codex", &[]);
     assert!(!marker.exists(), "snapshot executed owner command gate!");
-    assert_eq!(info_none.detail, "unknown");
+    assert!(
+        info_none.detail == "unknown",
+        "gate reading should be unknown"
+    );
     assert!(!info_none.blocked);
 
     // With a stored reading on a room run -> returns stored reading without executing script.
@@ -1345,9 +1390,9 @@ fn exclusive_db_lock_with_200_runs_stays_within_total_budget() {
         "exclusive lock with 200 runs exceeded total budget: {elapsed:?}"
     );
     assert_eq!(data.runs.len(), MAX_RECENT_RUNS);
-    assert_eq!(
-        data.runs[0].last_note.as_ref().map(|(s, _)| s.as_str()),
-        Some("detail-0")
+    assert!(
+        data.runs[0].last_note.as_ref().map(|(s, _)| s.as_str()) == Some("detail-0"),
+        "missing latest run note under the database lock"
     );
 }
 
@@ -1413,15 +1458,21 @@ fn capacity_counts_live_runs_across_all_rooms_like_launcher() {
     assert!(data.runs.is_empty(), "room B run must not appear in room A");
 
     let snap = render_snapshot(&data, SNAPSHOT_MAX_CHARS).unwrap();
-    assert!(snap.contains("Lanes (live 1/1, AT GLOBAL CAP):"), "{snap}");
+    assert!(
+        snap.contains("Lanes (live 1/1, AT GLOBAL CAP):"),
+        "missing global cap"
+    );
     assert!(
         snap.contains("- neon (agy, model=gemini-4-neon-high): 1/1 live FULL"),
-        "{snap}"
+        "neon lane should be full"
     );
-    assert!(!snap.contains("r-room-b"), "leaked room B label: {snap}");
+    assert!(
+        !snap.contains("r-room-b"),
+        "snapshot exposed another room label"
+    );
     assert!(
         !snap.contains("Room B private work"),
-        "leaked room B detail: {snap}"
+        "snapshot exposed another room detail"
     );
 }
 
@@ -1448,7 +1499,7 @@ fn erroring_builder_free_gate_reads_as_blocked() {
     let (room, _) = scope::resolve_room(&repo, Instant::now() + Duration::from_secs(2)).unwrap();
 
     let info = read_gate_readonly(&cfg, &keep, "studio_disk", &[]);
-    assert_eq!(info.detail, "unknown");
+    assert!(info.detail == "unknown", "gate reading should be unknown");
     assert!(
         info.blocked,
         "erroring builder_free gate must read as blocked, not OK"
@@ -1466,8 +1517,11 @@ fn erroring_builder_free_gate_reads_as_blocked() {
     )
     .expect("snapshot with blocked builder_free");
     let snap = render_snapshot(&data, SNAPSHOT_MAX_CHARS).unwrap();
-    assert!(snap.contains("- studio_disk: unknown [BLOCKED]"), "{snap}");
-    assert!(snap.contains("[BLOCKED: "), "{snap}");
+    assert!(
+        snap.contains("- studio_disk: unknown [BLOCKED]"),
+        "missing blocked disk reading"
+    );
+    assert!(snap.contains("[BLOCKED: "), "missing blocked lane");
 }
 
 #[test]
@@ -1519,13 +1573,12 @@ fn worktree_is_scrubbed_before_shortening() {
     .expect("snapshot data");
     assert!(
         !data.runs[0].worktree.contains("payroll-pin-4821"),
-        "shortening before scrubbing leaked private worktree segment: {}",
-        data.runs[0].worktree
+        "shortening exposed a private worktree segment"
     );
     let snap = render_snapshot(&data, SNAPSHOT_MAX_CHARS).unwrap();
     assert!(
         !snap.contains("payroll-pin-4821"),
-        "rendered snapshot leaked private worktree segment: {snap}"
+        "snapshot exposed a private worktree segment"
     );
 }
 
@@ -1588,13 +1641,12 @@ fn invalid_run_id_with_private_tag_is_not_exposed() {
     .expect("snapshot data");
     assert!(
         !data.runs[0].id.contains("4821") && !data.runs[0].id.contains("<private>"),
-        "load_data_with exposed raw non-UUID run.id: {}",
-        data.runs[0].id
+        "load_data_with exposed a raw run ID"
     );
     let snap = render_snapshot(&data, SNAPSHOT_MAX_CHARS).unwrap();
     assert!(
         !snap.contains("4821") && !snap.contains("private4"),
-        "render_snapshot exposed raw non-UUID run.id: {snap}"
+        "snapshot exposed a raw run ID"
     );
 }
 
@@ -1661,9 +1713,9 @@ fn empty_string_to_session_is_not_treated_as_broadcast() {
         },
     )
     .unwrap();
-    assert_eq!(
-        for_b.runs[0].last_note, None,
-        "empty-string to_session must not be treated as a broadcast (must match store.rs:1033)"
+    assert!(
+        for_b.runs[0].last_note.is_none(),
+        "empty recipient exposed an addressed note"
     );
 }
 
@@ -1695,7 +1747,7 @@ fn progress_handler_interrupts_slow_unlocked_query_within_budget() {
     }
     assert!(
         res.is_err(),
-        "progress handler must interrupt slow unlocked scan, but query succeeded with {res:?} in {elapsed:?}"
+        "progress handler must interrupt the slow unlocked scan"
     );
     assert!(
         elapsed < Duration::from_millis(150),
@@ -1766,13 +1818,9 @@ fn stored_gate_reading_picks_newest_reading_time_not_run_created() {
 
     // Pass newest-created first (`run_b`, then `run_a`), matching load_data_with.
     let info = read_gate_readonly(&cfg, &keep, "codex", &[&run_b, &run_a]);
-    assert!(
-        info.blocked,
-        "expected newer 10:30 blocked reading from run A, got: {info:?}"
-    );
+    assert!(info.blocked, "missing newer blocked reading from run A");
     assert!(
         info.detail.contains("10:30:00 PST"),
-        "expected 10:30 reading timestamp, got: {}",
-        info.detail
+        "incorrect usage reading timestamp"
     );
 }

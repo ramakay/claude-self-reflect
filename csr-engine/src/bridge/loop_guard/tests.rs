@@ -31,7 +31,10 @@ fn repetition_crosses_chunks_but_resets_between_responses() {
         .unwrap();
     assert_eq!(trip.step, Some(13));
     assert_eq!(trip.tokens, None);
-    assert_eq!(trip.repeated_line.as_deref(), Some("repeat"));
+    assert!(
+        trip.repeated_line.as_deref() == Some("repeat"),
+        "missing repeated line"
+    );
 }
 
 #[test]
@@ -63,7 +66,10 @@ fn usage_and_discard_ignore_tool_and_cumulative_result_text() {
         json!({"event":"result","result":{"usage":{"output_tokens":50000},"response":"exceeded the output token limit"}}),
         json!({"event":"step_update","step_update":{"step_index":9,"step_type":"tool","usage":{"output_tokens":50000},"tool_info":{"output":"exceeded the output token limit"}}}),
     ] {
-        assert!(guard.event(Provider::Agy, &event).is_none(), "{event}");
+        assert!(
+            guard.event(Provider::Agy, &event).is_none(),
+            "unexpected guard hit"
+        );
     }
 }
 
@@ -87,7 +93,10 @@ fn replay(var: &str, expected: Option<u64>) {
                 trip.repeated_line.is_some(),
                 "incident must trip during repetition"
             );
-            assert_eq!(event["step_update"]["state"], "ACTIVE");
+            assert!(
+                event["step_update"]["state"] == "ACTIVE",
+                "guard must trip on an active step"
+            );
             println!(
                 "guard first tripped at step {} on JSON row {rows}",
                 trip.step.unwrap()

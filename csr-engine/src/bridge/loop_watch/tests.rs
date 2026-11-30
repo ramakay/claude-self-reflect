@@ -63,8 +63,11 @@ fn daemon_posts_one_room_blocker_without_signaling_the_enrolled_process() {
             )?)
         })
         .unwrap();
-    assert!(reported.contains(&format!("PID {pid}")), "{reported}");
-    assert!(reported.contains("step 795"), "{reported}");
+    assert!(
+        reported.contains(&format!("PID {pid}")),
+        "missing process ID"
+    );
+    assert!(reported.contains("step 795"), "incorrect step count");
 }
 
 fn blockers(db: &BridgeStore) -> (i64, i64) {

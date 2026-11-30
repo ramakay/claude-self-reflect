@@ -120,9 +120,9 @@ fn room_turns_sanitize_prompts_track_real_boundaries_and_keep_subscriber_transcr
         .unwrap();
     assert_eq!(pane.activity["worker"].working_since, Some(now));
     assert_eq!(pane.turns[0].started_at, Some(now));
-    assert_eq!(
-        pane.turns[0].prompt.as_deref(),
-        Some("Fix the pane [private redacted]")
+    assert!(
+        pane.turns[0].prompt.as_deref() == Some("Fix the pane [private redacted]"),
+        "unexpected sanitized prompt"
     );
     assert_eq!(pane.turns[0].items.len(), 1);
     let previous_event = pane.activity["worker"].event_id.clone();
@@ -173,13 +173,19 @@ fn room_turns_sanitize_prompts_track_real_boundaries_and_keep_subscriber_transcr
     assert_eq!(pane.turns[0].ended_at, Some(now + 3.));
     let reply = &pane.turns[0].items[0].item;
     assert!(reply.is_peer_reply());
-    assert_eq!(reply.summary, "Fixed the pane.");
+    assert!(
+        reply.summary == "Fixed the pane.",
+        "unexpected reply summary"
+    );
     assert!(pane.turns[0].items.iter().all(|v| v.item.id != stream_id));
     let body = store
         .pull_body("viewer", &room, &reply.id, 0, now + 4.)
         .unwrap()
         .unwrap();
-    assert_eq!(body.text, "Fixed the pane. Full final reply.");
+    assert!(
+        body.text == "Fixed the pane. Full final reply.",
+        "unexpected pulled body"
+    );
 }
 
 fn make_req(
@@ -403,8 +409,8 @@ fn secret_canaries_never_reach_sqlite_or_wal_bytes_and_scrub_off_writes_zero_row
         p.push(suffix);
         if let Ok(bytes) = std::fs::read(PathBuf::from(p)) {
             let text = String::from_utf8_lossy(&bytes);
-            assert!(!text.contains(&secret), "raw {suffix} leaked github token");
-            assert!(!text.contains(&bearer), "raw {suffix} leaked bearer token");
+            assert!(!text.contains(&secret), "storage exposed a GitHub token");
+            assert!(!text.contains(&bearer), "storage exposed a bearer token");
         }
     }
 
@@ -509,7 +515,7 @@ fn push_priority_and_body_paging_and_hook_busy_timeout() {
     let err = hook_store
         .mark_pushed("s2", std::slice::from_ref(&ask_out.item.id), 107.0)
         .unwrap_err();
-    assert!(is_busy_error(&err), "expected busy error, got {err}");
+    assert!(is_busy_error(&err), "expected busy error");
     assert!(
         start.elapsed() < Duration::from_millis(250),
         "hook busy wait took {:?}",
@@ -945,7 +951,7 @@ fn second_session_in_same_checkout_cannot_pull_firsts_addressed_item_or_imperson
     }];
     match bind_mcp_with(&store, &chain_b, None, None, None, 102.0) {
         BindResult::Bound(caller) => assert_eq!(caller.origin.session, "sess-b"),
-        other => panic!("expected sess-b bound, got {other:?}"),
+        _ => panic!("expected sess-b bound"),
     }
 
     // sess-b cannot see, pull, read body of, mid-turn receive, or ack sess-a's item.
@@ -1276,11 +1282,8 @@ fn all_secret_canary_classes_absent_from_db_wal_and_pull_in_summary_path_body_an
         p.push(suffix);
         if let Ok(bytes) = std::fs::read(PathBuf::from(p)) {
             let raw = String::from_utf8_lossy(&bytes);
-            for (label, secret) in &canaries {
-                assert!(
-                    !raw.contains(secret),
-                    "canary '{label}' leaked into raw bridge.db{suffix}"
-                );
+            for (_, secret) in &canaries {
+                assert!(!raw.contains(secret), "bridge storage exposed a canary");
             }
         }
     }
@@ -1291,19 +1294,13 @@ fn all_secret_canary_classes_absent_from_db_wal_and_pull_in_summary_path_body_an
     let pulled_json =
         serde_json::to_string(&pulled.iter().map(|v| &v.item).collect::<Vec<&BridgeItem>>())
             .unwrap();
-    for (label, secret) in &canaries {
-        assert!(
-            !pulled_json.contains(secret),
-            "canary '{label}' leaked into pull_list"
-        );
+    for (_, secret) in &canaries {
+        assert!(!pulled_json.contains(secret), "pull list exposed a canary");
     }
     for id in &published_ids {
         let page = store.pull_body("s2", &room, id, 0, 200.0).unwrap().unwrap();
-        for (label, secret) in &canaries {
-            assert!(
-                !page.text.contains(secret),
-                "canary '{label}' leaked into pull_body of {id}"
-            );
+        for (_, secret) in &canaries {
+            assert!(!page.text.contains(secret), "pulled body exposed a canary");
         }
     }
 
@@ -1758,11 +1755,14 @@ fn dead_or_stale_context_state_items_never_relay_and_live_coalesces_to_latest() 
 
     // Live session relays ONLY its newest context_state (91%), never stale 80%.
     let pushed = store.select_for_push("claude-viewer", now + 10.0).unwrap();
-    assert_eq!(pushed.len(), 1, "{pushed:?}");
+    assert_eq!(pushed.len(), 1, "expected one pushed entry");
     assert_eq!(pushed[0].origin.session, "codex-live");
-    assert_eq!(pushed[0].summary, "Codex is at 91% of its window");
+    assert!(
+        pushed[0].summary == "Codex is at 91% of its window",
+        "expected the latest context summary"
+    );
 
     // Once context_state ages past 10 minutes, it must not relay either.
     let stale_pushed = store.select_for_push("claude-viewer", now + 700.0).unwrap();
-    assert!(stale_pushed.is_empty(), "{stale_pushed:?}");
+    assert!(stale_pushed.is_empty(), "stale entry was pushed");
 }
