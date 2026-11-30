@@ -2,6 +2,7 @@ pub(crate) mod bridge_card;
 pub(crate) mod bridge_section;
 mod bufpool;
 pub mod cards;
+mod dream_score_page;
 mod dreamer_heading;
 mod header;
 mod home_meters;

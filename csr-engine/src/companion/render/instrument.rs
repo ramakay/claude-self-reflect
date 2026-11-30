@@ -37,6 +37,7 @@ pub struct DreamCard {
     pub looks: usize,
     pub none: usize,
     pub carried: bool,
+    pub score: Value,
 }
 /// What a threads-timeline row is about. Set where the row is built, never parsed from its text.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -606,6 +607,7 @@ impl Composition {
                 look: look.clone(),
                 looks,
                 none,
+                score: data["dream_score"].clone(),
             },
             confusing: crate::companion::same_page::card(
                 data,
@@ -1934,9 +1936,8 @@ fn assemble(
         if collapsed_hero {
             out.extend(wrap(&c.question()));
         }
-        out.extend(wrap(string(&c.dream.top["text"])));
-        for d in &c.dream.queue {
-            out.extend(wrap(string(&d["line"])));
+        for line in super::dream_score_page::page_lines(c) {
+            out.extend(wrap(&line));
         }
     }
     if open.agents {
@@ -3562,9 +3563,8 @@ pub fn draw(
             drill_lines.extend(f.wrap(&line, sans(11.5, t.regular), IW));
         }
     } else if open.dreams {
-        drill_lines.extend(f.wrap(string(&c.dream.top["text"]), sans(11.5, t.regular), IW));
-        for d in &c.dream.queue {
-            drill_lines.extend(f.wrap(string(&d["line"]), sans(11.5, t.regular), IW));
+        for line in super::dream_score_page::page_lines(c) {
+            drill_lines.extend(f.wrap(&line, sans(11.5, t.regular), IW));
         }
     }
     // The room an open section asks for, and the least it is given. A page takes the pane and
