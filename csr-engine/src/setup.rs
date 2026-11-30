@@ -29,6 +29,8 @@ use crate::engine::Engine;
 use crate::hooks;
 use crate::import;
 
+#[path = "setup_busy.rs"]
+mod busy;
 #[path = "setup_codex.rs"]
 mod codex_import;
 
@@ -82,12 +84,8 @@ pub async fn handle(
     // Step 4: Import conversations
     eprintln!("[4/8] Importing conversations...");
 
-    // Count JSONL files for progress
-    let total_files = count_total_files(projects_dir);
-    eprintln!("  Found {} JSONL files to process", total_files);
-
-    let imported = eng.import_conversations(None).await?;
-    eprintln!("  Imported {} chunks", imported);
+    // A lock another process holds warns and continues; the daemon imports too.
+    busy::import_conversations_step(&eng, projects_dir).await?;
 
     let daemon_opted_out = daemon_opted_out();
     // The daemon starts in step 8, after the foreground imports finish.
