@@ -241,7 +241,9 @@ pub async fn sent_to_claude(cx: &Ctx, text: &str, yours: bool) -> Result<()> {
         return Ok(());
     };
     let was = read.answers_of(&dream.id);
-    if was.iter().any(|answer| answer == "rejected") {
+    if was.iter().any(|answer| {
+        answer == "rejected" || crate::companion::dream_verdict::is_rejected_verdict(answer)
+    }) {
         return Ok(());
     }
     let said = if yours {
@@ -253,7 +255,9 @@ pub async fn sent_to_claude(cx: &Ctx, text: &str, yours: bool) -> Result<()> {
         let _ = cx.store.delete(&cx.sid, sent_key);
         return reject(cx, dream, &said, "prompt", &was).await;
     }
-    if was.iter().any(|answer| answer == "sent") {
+    if was.iter().any(|answer| {
+        answer == "sent" || crate::companion::dream_verdict::is_verdict_answer(answer)
+    }) {
         return Ok(());
     }
     let at = cx.clock.now();
@@ -292,7 +296,11 @@ async fn reject(cx: &Ctx, dream: &LoggedDream, said: &str, by: &str, was: &[Stri
     (out(cx).keep())(cx.cwd.clone(), record).await;
     zero(cx, "typedPastInARow")?;
     zero(cx, "looksToSkip")?;
-    let taken = |answer: &String| answer == "sent" || ADOPTED.contains(&answer.as_str());
+    let taken = |answer: &String| {
+        answer == "sent"
+            || ADOPTED.contains(&answer.as_str())
+            || crate::companion::dream_verdict::is_adopted_verdict(answer)
+    };
     if was.iter().any(taken) {
         let came = dream.at * 1000.;
         let take_back = |chapter: crate::companion::app::pace::Chapter| {

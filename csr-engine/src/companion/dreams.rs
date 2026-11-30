@@ -19,6 +19,12 @@ pub const SETTLED: &[&str] = &[
     "rejected",
 ];
 pub const ADOPTED: &[&str] = &["helpful", "ask_claude", "sent"];
+pub fn is_settled(answer: &str) -> bool {
+    SETTLED.contains(&answer) || super::dream_verdict::is_verdict_answer(answer)
+}
+pub fn is_adopted(answer: &str) -> bool {
+    ADOPTED.contains(&answer) || super::dream_verdict::is_adopted_verdict(answer)
+}
 pub fn keep(paths: &Paths, record: &Value) -> std::io::Result<()> {
     private::append(
         &paths.keep.join("dreams.jsonl"),
@@ -29,6 +35,17 @@ pub fn keep(paths: &Paths, record: &Value) -> std::io::Result<()> {
         super::neon::record(paths, record)?;
     }
     Ok(())
+}
+pub fn keep_verdict(
+    paths: &Paths,
+    dream_id: &str,
+    by: super::dream_verdict::VerdictBy,
+    verdict: &super::dream_verdict::Verdict,
+    reply: &str,
+    repo: Option<&str>,
+    at: f64,
+) -> std::io::Result<Value> {
+    super::dream_verdict::record(paths, dream_id, by, verdict, reply, repo, at)
 }
 #[derive(Default)]
 struct DreamIndex {
@@ -95,7 +112,7 @@ impl DreamIndex {
                     .insert(string(&r["id"]).to_owned(), self.items.len());
                 self.items.push(d);
             }
-        } else if r["kind"] == "answer" && SETTLED.contains(&string(&r["answer"])) {
+        } else if r["kind"] == "answer" && is_settled(string(&r["answer"])) {
             if let Some(d) = self
                 .positions
                 .get(string(&r["id"]))
@@ -103,9 +120,11 @@ impl DreamIndex {
             {
                 let a = string(&d["answer"]);
                 let next = string(&r["answer"]);
+                let is_verdict = super::dream_verdict::is_verdict_answer(next);
                 if matches!(a, "" | "dismiss" | "got_it" | "ignored")
                     || matches!(next, "helpful" | "not_relevant" | "rejected")
                     || (next == "sent" && matches!(a, "ask_claude" | "expired"))
+                    || (is_verdict && a != "rejected")
                 {
                     d["answer"] = r["answer"].clone();
                     d["said"] = if super::truthy(&r["said"]) {
@@ -113,6 +132,38 @@ impl DreamIndex {
                     } else {
                         Value::Null
                     };
+                    if is_verdict {
+                        let parsed = super::dream_verdict::parse_answer(next);
+                        if let Some(label) = r["label"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .or_else(|| parsed.map(|(_, l)| l.as_str()))
+                        {
+                            d["label"] = json!(label);
+                        }
+                        if let Some(by) = r["by"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .or_else(|| parsed.map(|(b, _)| b.as_str()))
+                        {
+                            d["by"] = json!(by);
+                        }
+                        d["premise_wrong"] = json!(r["premise_wrong"].as_bool().unwrap_or(false));
+                        d["words"] = if super::truthy(&r["words"]) {
+                            json!(super::render::text::one_line(string(&r["words"]), 300))
+                        } else {
+                            Value::Null
+                        };
+                        d["refuted_fact"] = if r["refuted_fact"].is_object() {
+                            r["refuted_fact"].clone()
+                        } else {
+                            Value::Null
+                        };
+                    } else if let Some(obj) = d.as_object_mut() {
+                        for key in ["label", "words", "premise_wrong", "refuted_fact"] {
+                            obj.remove(key);
+                        }
+                    }
                 }
             }
         }
@@ -362,7 +413,7 @@ pub fn feed(dreams: &[Value], chapter: &Value, sid: &str) -> Value {
     let current: Vec<_> = mine.iter().filter(|d| num(&d["at"]) >= start).collect();
     let count = current
         .iter()
-        .filter(|d| ADOPTED.contains(&string(&d["answer"])))
+        .filter(|d| is_adopted(string(&d["answer"])))
         .count();
     let mut pending: Vec<_> = mine
         .iter()
@@ -377,7 +428,7 @@ pub fn feed(dreams: &[Value], chapter: &Value, sid: &str) -> Value {
     let star = pending.first().cloned().unwrap_or(Value::Null);
     let adopted: Vec<_> = mine
         .iter()
-        .filter(|d| ADOPTED.contains(&string(&d["answer"])))
+        .filter(|d| is_adopted(string(&d["answer"])))
         .take(2)
         .cloned()
         .collect();
@@ -388,7 +439,7 @@ pub fn feed(dreams: &[Value], chapter: &Value, sid: &str) -> Value {
         .collect();
     let passed: Vec<_> = folded
         .iter()
-        .filter(|d| !ADOPTED.contains(&string(&d["answer"])))
+        .filter(|d| !is_adopted(string(&d["answer"])))
         .cloned()
         .collect();
     json!({
@@ -414,7 +465,15 @@ pub fn answer_word(word: &str) -> &str {
         "expired" => "folded at a compaction",
         "sent" => "sent to Claude",
         "rejected" => "you said no",
-        s => s,
+        s => match super::dream_verdict::parse_answer(s) {
+            Some((_, super::dream_verdict::VerdictLabel::Built)) => "built",
+            Some((_, super::dream_verdict::VerdictLabel::Queued)) => "queued",
+            Some((_, super::dream_verdict::VerdictLabel::Partial)) => "partial",
+            Some((_, super::dream_verdict::VerdictLabel::Rejected)) => "agent rejected",
+            Some((_, super::dream_verdict::VerdictLabel::Answered)) => "answered",
+            Some((_, super::dream_verdict::VerdictLabel::Unclear)) => "unclear",
+            None => s,
+        },
     }
 }
 #[cfg(test)]
@@ -709,5 +768,40 @@ mod batch_tests {
         assert_eq!(f["star"]["carried"], true);
         assert_eq!(f["budget"]["cap"], 40);
         assert!(f["star"]["receipt"].is_null());
+    }
+
+    #[test]
+    fn verdict_rows_settle_sent_dreams_and_keep_words_and_premise() {
+        let rows = vec![
+            json!({"kind":"dream","session":"s","repo":"/r","id":"d1","line":"What if A?","at":1000}),
+            json!({"kind":"answer","id":"d1","answer":"sent","by":"prompt","at":1001}),
+            json!({
+                "kind":"answer",
+                "id":"d1",
+                "answer":"claude_rejected",
+                "by":"claude",
+                "label":"rejected",
+                "premise_wrong":true,
+                "words":"already finished",
+                "refuted_fact":{"fact":"runs finished","source":"d1","date":"2026-11-30"},
+                "at":1002
+            }),
+            json!({"kind":"dream","session":"s","repo":"/r","id":"d2","line":"What if B?","at":1010}),
+            json!({"kind":"answer","id":"d2","answer":"claude_built","by":"claude","label":"built","premise_wrong":false,"words":"shipped it","refuted_fact":null,"at":1011}),
+        ];
+        let dreams = load_dream_log(&rows, "/r");
+        assert_eq!(dreams.len(), 2);
+        let d2 = &dreams[0];
+        let d1 = &dreams[1];
+        assert_eq!(d1["answer"], "claude_rejected");
+        assert_eq!(d1["label"], "rejected");
+        assert_eq!(d1["words"], "already finished");
+        assert_eq!(d1["premise_wrong"], true);
+        assert_eq!(d2["answer"], "claude_built");
+        assert_eq!(d2["words"], "shipped it");
+        assert!(is_adopted("claude_built"));
+        assert!(!is_adopted("claude_rejected"));
+        assert_eq!(answer_word("claude_rejected"), "agent rejected");
+        assert_eq!(answer_word("codex_built"), "built");
     }
 }
