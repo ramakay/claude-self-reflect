@@ -165,10 +165,15 @@ pub(crate) fn guard_trusted(dir: &Path, binary: &Path) -> Result<()> {
     )
 }
 
+/// The file [`install_into`] writes: `<codex_dir>/hooks.json` (setup's bridge notice names it).
+pub fn hooks_file(codex_dir: &Path) -> PathBuf {
+    codex_dir.join("hooks.json")
+}
+
 /// Install or refresh CSR's bridge hooks in `<codex_dir>/hooks.json`.
 /// Never touches `.hook-trust`. Returns `Ok(true)` if the file was written.
 pub fn install_into(codex_dir: &Path, binary: &Path) -> Result<bool> {
-    let path = codex_dir.join("hooks.json");
+    let path = hooks_file(codex_dir);
     std::fs::create_dir_all(codex_dir)
         .with_context(|| format!("creating a config directory for {}", path.display()))?;
     let (existing_raw, mut doc) = if path.exists() {

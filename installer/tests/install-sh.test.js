@@ -94,7 +94,7 @@ function buildRelease({ setupWrites, setupRecordsEnv, handoffState, bridgePrompt
   if (handoffState || setupRecordsEnv) {
     if (handoffState) assert.match(handoffState, /^(off|on)$/);
     const prompt = bridgePrompt ??
-      'initial|claude\n  Live bridge: on by default. Your Claude Code, Codex and agy sessions in one repo share notes: summaries, diffs, file contents, transcript excerpts and tool output, secrets scrubbed first.\n  It writes a marked block (csr:bridge) into /home/x/.claude/CLAUDE.md.\n  Turn it off with `csr-engine companion bridge off` (or CSR_NO_BRIDGE=1).';
+      'initial|claude\n  Live bridge: on by default. Your Claude Code, Codex and agy sessions in one repo share notes: summaries, diffs, file contents, transcript excerpts and tool output, secrets scrubbed first.\n  It writes CSR hooks and a marked csr:bridge block into: /home/x/.codex/hooks.json, /home/x/.claude/CLAUDE.md.\n  Turn it off with `csr-engine companion bridge off` (or CSR_NO_BRIDGE=1).';
     assert.doesNotMatch(prompt, /'/);
     body +=
       '  companion)\n' +
@@ -1056,7 +1056,7 @@ describe('install.sh: consent pass-through to setup', { skip: !HAVE_SH && 'no /b
     const notice = prompt.indexOf('Live bridge: on by default.');
     assert.ok(notice >= 0, prompt);
     assert.ok(notice < prompt.indexOf('Run setup now?'), prompt);
-    assert.match(prompt, /It writes a marked block \(csr:bridge\) into \/home\/x\/\.claude\/CLAUDE\.md\./);
+    assert.match(prompt, /It writes CSR hooks and a marked csr:bridge block into: \/home\/x\/\.codex\/hooks\.json, \/home\/x\/\.claude\/CLAUDE\.md\./);
     assert.match(prompt, /Turn it off with `csr-engine companion bridge off` \(or CSR_NO_BRIDGE=1\)\./);
     assert.doesNotMatch(prompt, /Keep the live bridge on/, 'no setup, no bridge question');
   });

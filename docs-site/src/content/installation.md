@@ -32,7 +32,7 @@ To pin a release, pass `--version` (`curl -fsSL .../install.sh | sh -s -- --vers
 After "Run setup now?", the installer can ask up to three more questions. Each is asked once:
 
 - **Show model limits?** (macOS) No unless you type yes. Lets the pane read Claude Code's login token from the Keychain to show each model's weekly limit.
-- **Keep the live bridge on?** Yes unless you type `n`. The first screen names the files the Bridge writes and how to turn it off. See [The Bridge](#/docs/bridge).
+- **Keep the live bridge on?** Yes unless you type `n`. The first screen names every file the Bridge writes (hooks, MCP entry, instruction block) and how to turn it off. See [The Bridge](#/docs/bridge).
 - **Move the lead to another agent when the lead's weekly allowance runs low?** No unless you type yes. Asked when the Bridge is on or being turned on.
 
 With `CSR_AUTO_SETUP=1` none of them is asked: model limits and the hand-off stay off, and the Bridge is on (setup prints its notice). `CSR_NO_BRIDGE=1` keeps the Bridge off.

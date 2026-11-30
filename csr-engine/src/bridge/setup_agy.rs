@@ -43,6 +43,16 @@ pub fn agy_config_dir(home: &Path) -> PathBuf {
     home.join(".gemini/config")
 }
 
+/// The hooks file [`install_into`] writes (setup's bridge notice names it).
+pub fn hooks_file(home: &Path) -> PathBuf {
+    agy_config_dir(home).join("hooks.json")
+}
+
+/// The MCP server file [`install_into`] writes (setup's bridge notice names it).
+pub fn mcp_file(home: &Path) -> PathBuf {
+    agy_config_dir(home).join("mcp_config.json")
+}
+
 fn quoted_binary(binary: &Path) -> String {
     let raw = binary.to_string_lossy();
     let norm = if cfg!(windows) {
@@ -240,11 +250,10 @@ fn atomic_json_merge(
 
 /// Install or refresh CSR's agy bridge hooks and MCP server registration under `home`.
 pub fn install_into(home: &Path, binary: &Path) -> Result<InstallReport> {
-    let dir = agy_config_dir(home);
-    let hooks_changed = atomic_json_merge(&dir.join("hooks.json"), "hooks.json", |doc| {
+    let hooks_changed = atomic_json_merge(&hooks_file(home), "hooks.json", |doc| {
         merge_agy_hooks(doc, binary)
     })?;
-    let mcp_changed = atomic_json_merge(&dir.join("mcp_config.json"), "mcp_config.json", |doc| {
+    let mcp_changed = atomic_json_merge(&mcp_file(home), "mcp_config.json", |doc| {
         merge_agy_mcp(doc, binary)
     })?;
     Ok(InstallReport {
