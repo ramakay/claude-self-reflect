@@ -56,6 +56,16 @@ With npm, use `claude-self-reflect setup` for step 1, not `csr-engine setup`. np
 
 The daemon restarts on its own when its binary is replaced. Your data in `~/.claude-self-reflect/` and `~/.claude/projects/` is not touched.
 
+### From 10.1.2 to 10.1.3
+
+There is no data migration. Upgrade as above. The Bridge is new and stays off until you turn it on. If you turn it on:
+
+1. Start `codex` once in a terminal and accept the CSR hook when Codex asks.
+2. Restart agy sessions that were open.
+3. Restart Claude Code sessions, so the MCP server lists the bridge tools.
+
+If agy is installed, the daemon now keeps a scrubbed copy of agy sessions in the transcript mirror. `CSR_NO_MIRROR=1` stops it.
+
 ## Coming from Another Tool
 
 Install CSR alongside your current tool. Test both. CSR indexes the same `~/.claude/projects/**/*.jsonl` files — no migration needed.

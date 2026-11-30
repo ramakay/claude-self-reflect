@@ -2,6 +2,12 @@
 title: What's new in 10.1
 ---
 
+## 10.1.3
+
+- **The Bridge (opt-in).** Claude Code, Codex and Antigravity pass short notes to each other through one local store. See [The Bridge](#/docs/bridge).
+- **Limits as one chart.** The pane draws every limit window as one column chart: Claude's 5-hour and weekly, each model's weekly share (opt-in, macOS), the Codex week and each agy group.
+- **Codex and agy sessions in the mirror.** Scrubbed copies of Codex and agy sessions are kept beside Claude's.
+
 10.1.0 is the first public 10.x release. It upgrades from 9.5.8 and replaces it. Self-Reflect stays one Rust binary, `csr-engine`, with no Python, Docker or Qdrant. To upgrade, see [Upgrading](#/docs/upgrading).
 
 ## Context on arrival

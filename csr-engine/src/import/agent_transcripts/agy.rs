@@ -1,12 +1,14 @@
-use super::{keep_message, write_snapshot};
+use super::{
+    agy_index, keep_message,
+    mirror_tail::{Boundary, Saved, Writer},
+};
 use crate::{
     bridge::{scope, store},
     engine::Engine,
-    import::{codex_rollout, RowSanitizer},
-    provenance::ChunkProvenance,
+    import::RowSanitizer,
     storage::{queries, Storage},
 };
-use anyhow::{anyhow, Context, Result};
+use anyhow::{Context, Result};
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{json, Value};
 use std::{
@@ -199,6 +201,7 @@ pub(crate) fn indexed(db: &Storage, projects: &Path, workspace: &Path) -> Result
 struct Session {
     workspace: PathBuf,
     rows: Vec<Value>,
+    mutable_from: usize,
     misses: usize,
     unreadable_text: bool,
 }
@@ -259,6 +262,7 @@ fn read(path: &Path, allowed: impl FnOnce(&Path) -> Result<bool>) -> Result<Opti
     let mut session = Session {
         workspace,
         rows: Vec::new(),
+        mutable_from: 0,
         misses: 0,
         unreadable_text: false,
     };
@@ -266,6 +270,7 @@ fn read(path: &Path, allowed: impl FnOnce(&Path) -> Result<bool>) -> Result<Opti
     let mut stmt = tx.prepare("select idx,step_type,step_payload from steps order by idx")?;
     let mut rows = stmt.query([])?;
     while let Some(row) = rows.next()? {
+        session.mutable_from = session.rows.len();
         let kind = row.get(1)?;
         let payload = row.get_ref(2)?.as_blob()?;
         let decoded = decode(kind, payload, &mut sanitizer);
@@ -318,7 +323,81 @@ fn unindex_reader(engine: &Engine, sid: &str) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn capture(engine: &Engine, path: &Path) -> Result<bool> {
+#[derive(Clone)]
+struct Snapshot {
+    stable: Boundary,
+    saved: Saved,
+}
+
+pub(super) struct Cursor {
+    session: Session,
+    mirror: Option<Snapshot>,
+    index: Option<agy_index::Cursor>,
+}
+
+fn mirror(
+    engine: &Engine,
+    rel: &str,
+    session: &Session,
+    prior: Option<&Cursor>,
+    reusable: usize,
+) -> Result<Option<Snapshot>> {
+    if crate::mirror::mirror_disabled() {
+        return Ok(None);
+    }
+    let mut start = 0;
+    let mut prefix = None;
+    if let Some(cursor) = prior {
+        if let Some(snapshot) = cursor.mirror.as_ref() {
+            if let Some(file) = snapshot
+                .saved
+                .open(engine.storage(), engine.data_dir(), rel)?
+            {
+                let previous = &cursor.session;
+                if reusable == previous.rows.len()
+                    && reusable == session.rows.len()
+                    && previous.mutable_from == session.mutable_from
+                {
+                    return Ok(Some(snapshot.clone()));
+                }
+                // The most recent vendor step can be amended in place. Once it
+                // matches and falls before the new tail, its frame can be kept.
+                if previous.rows.len() <= reusable && previous.rows.len() <= session.mutable_from {
+                    start = previous.rows.len();
+                    prefix = Some((file, &snapshot.saved.end));
+                } else if previous.mutable_from <= reusable
+                    && previous.mutable_from <= session.mutable_from
+                {
+                    start = previous.mutable_from;
+                    prefix = Some((file, &snapshot.stable));
+                }
+            }
+        }
+    }
+    let rebuilt = prefix.is_none();
+    let mut writer = Writer::new(engine.data_dir(), prefix)?;
+    let mut write = |rows: &[Value]| {
+        writer.encode(|emit| {
+            for row in rows {
+                emit(row.clone())?;
+            }
+            Ok(())
+        })
+    };
+    let stable = write(&session.rows[start..session.mutable_from])?;
+    write(&session.rows[session.mutable_from..])?;
+    if rebuilt && writer.matches_installed(engine, rel)? {
+        // Recover the checkpoint without replacing the durable mirror. Its
+        // zstd frame boundaries may differ from the rebuilt snapshot's.
+        return Ok(None);
+    }
+    Ok(Some(Snapshot {
+        stable,
+        saved: writer.install(engine, rel)?,
+    }))
+}
+
+pub(super) fn capture(engine: &Engine, path: &Path, prior: &mut Option<Cursor>) -> Result<bool> {
     let id = path
         .file_stem()
         .and_then(|p| p.to_str())
@@ -360,97 +439,54 @@ pub(super) fn capture(engine: &Engine, path: &Path) -> Result<bool> {
     }
     // Preserve the last good transcript when a vendor text field moves. On
     // first capture the available rows still become a scrubbed mirror.
-    if session.unreadable_text
-        && storage
-            .mirror_row(&format!("agent-agy/{id}.jsonl"))?
-            .is_some()
+    let rel = format!("agent-agy/{id}.jsonl");
+    if session.unreadable_text && storage.mirror_row(&rel)?.is_some() {
+        return Ok(true);
+    }
+    anyhow::ensure!(
+        crate::companion::paths::valid_id(id),
+        "invalid vendor session id"
+    );
+    let reusable = prior.as_ref().map_or(0, |old| {
+        old.session
+            .rows
+            .iter()
+            .zip(&session.rows)
+            .take_while(|(a, b)| a == b)
+            .count()
+    });
+    let mirror = mirror(engine, &rel, &session, prior.as_ref(), reusable)?;
+    let index = if !reader
+        && !scope::kill_switched()
+        && (enrolled(&keep, id) || indexed(storage, engine.projects_dir(), &session.workspace)?)
     {
-        return Ok(true);
-    }
-    write_snapshot(
-        storage,
-        engine.data_dir(),
-        engine.projects_dir(),
-        "agy",
-        |emit| {
-            for row in &session.rows {
-                emit(row.clone())?
-            }
-            Ok(Some(id.into()))
-        },
-    )?;
-    if reader
-        || scope::kill_switched()
-        || !(enrolled(&keep, id) || indexed(storage, engine.projects_dir(), &session.workspace)?)
-    {
-        return Ok(true);
-    }
-    let stamp = chrono::DateTime::<chrono::Utc>::from(path.metadata()?.modified()?).to_rfc3339();
-    let project = session
-        .workspace
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("_unscoped");
-    let index_key = format!("agent_index:{sid}");
-    let fingerprint = blake3::hash(&serde_json::to_vec(&session.rows)?)
-        .to_hex()
-        .to_string();
-    if storage.get_meta(&index_key)?.as_ref() == Some(&fingerprint) {
-        return Ok(true);
-    }
-    let chunks = codex_rollout::agent_chunks(&sid, project, &stamp, &session.rows)?;
-    let mut vectors = Vec::new();
-    for batch in chunks.chunks(32) {
-        vectors.extend(
-            engine.embeddings().embed(
-                &batch
-                    .iter()
-                    .map(|(c, _)| c.content.as_str())
-                    .collect::<Vec<_>>(),
-            )?,
-        );
-    }
-    if vectors.len() != chunks.len() {
-        return Err(anyhow!("embedding batch incomplete"));
-    }
-    let _operation = storage.operation_lock()?;
-    let fence = storage.change_fence()?;
-    let old = storage.with_transaction(|tx| {
-        let old = queries::get_chunk_ids_for_conversation(tx, &sid)?;
-        queries::delete_chunks_for_conversation(tx, &sid)?;
-        for ((c, e), v) in chunks.iter().zip(&vectors) {
-            queries::insert_chunk_with_source(tx, c, v, "agy_conversation")?;
-            queries::insert_chunk_provenance(
-                tx,
-                &c.id,
-                &ChunkProvenance {
-                    author: c.author,
-                    source_conv_id: sid.clone(),
-                    supersedes: None,
-                },
-            )?;
-            queries::replace_chunk_evidence_in(tx, e)?;
-        }
-        queries::upsert_import_state_explicit(
-            tx,
-            &path.to_string_lossy(),
+        let project = session
+            .workspace
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("_unscoped");
+        let previous = prior
+            .as_ref()
+            .filter(|old| old.session.workspace == session.workspace)
+            .and_then(|old| old.index.as_ref())
+            .map(|index| (index, reusable));
+        Some(agy_index::update(
+            engine,
+            path,
             &sid,
-            chunks.len(),
-            &stamp,
-        )?;
-        Ok(old)
-    })?;
-    let mut index = engine.search().blocking_write();
-    if !index.defers_to_sync(false, fence) {
-        for id in old {
-            index.remove_chunk(&id);
-        }
-        for ((chunk, _), v) in chunks.into_iter().zip(vectors) {
-            index.insert_chunk(chunk.id, v);
-        }
-    }
-    drop(index);
-    storage.set_meta(&index_key, &fingerprint)?;
+            project,
+            &session.rows,
+            session.mutable_from,
+            previous,
+        )?)
+    } else {
+        None
+    };
+    *prior = Some(Cursor {
+        session,
+        mirror,
+        index,
+    });
     Ok(true)
 }
 

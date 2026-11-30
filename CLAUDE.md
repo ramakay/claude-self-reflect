@@ -56,6 +56,7 @@ csr-engine (about 135 MB release build)
 | `~/.claude/tasks/<session>/` | Stop hook | authoritative task state → episode todos/outcome; completed tasks matching still-open verdicts → `resolution_proposals` (human promotes via `csr_resolve`) |
 | `~/.claude/plans/*.md` | daemon (30min) | `source='plan'`, `conversation_id=plan:<slug>`; margin-verified correlation, ambiguous → `_unscoped`; origin conversation always beats plan in search dedupe; decays via mtime timestamp |
 | `~/.codex/sessions/**/rollout-*.jsonl` | daemon (30min) + setup | optional vendor adapter, auto-detected; `source='codex_rollout'`; streaming batched ingest; capture-on-appearance (files deleted often); CSR tool payloads filtered via shared predicate; kill switch `CSR_NO_CODEX_IMPORT=1` (first pass over a large history takes hours) |
+| `~/.gemini/antigravity-cli/conversations/*.db` | daemon (agent_capture) | optional vendor adapter, auto-detected; scrubbed mirror copy; indexed when the workspace is a known project; `CSR_NO_MIRROR=1` stops it |
 | `~/.claude/history.jsonl` | daemon (10min) | `session_registry` spine — never embedded/injected; coverage in `status` |
 | `~/.claude/projects/<proj>/memory/*.md` | daemon (30min) | `memory_registry` spine — bodies NOT embedded/injected, metadata only (slug, description, `type`, `origin_session_id`, mtime, `[[links]]`); `MEMORY.md` skipped; hand-rolled frontmatter parser, `aux_schema_miss:memory_frontmatter` tripwire; feeds a read-only `csr_why` "distilled into memory" hop via `origin_session_id`; kill switch `CSR_NO_MEMORY_REGISTRY=1` |
 | memory bodies / paste-cache | NOT indexed | circularity / privacy — deliberate non-goals (memory *metadata* is registered, see row above) |
@@ -161,6 +162,7 @@ cargo bench --bench spike_bench
 - **System sqlite3 (macOS)**: cannot load fts5 — CLI inspection silently skips `chunks_fts` (integrity checks look ~10x faster than the bundled engine's). Use `csr-engine status --deep` or Homebrew sqlite3.
 - **integrity_check**: never call raw `PRAGMA integrity_check` on the hot path — ~10s CPU on multi-GB DBs; use `Storage::integrity_check_cached` (meta-table cache, daemon refreshes)
 - **AI narratives**: `claude -p` (model chain: `CSR_NARRATIVE_MODEL` → `haiku` → CLI default); usage counted in `narrative_usage` table, shown in `csr-engine status`; kill switch `CSR_NO_AI_NARRATIVES=1`.
+- **The Bridge**: opt-in local agent-to-agent note store (`~/.claude-self-reflect/csr-companion/bridge.db`); kill switch `CSR_NO_BRIDGE=1`.
 
 ## Hooks
 

@@ -13,6 +13,7 @@ The timing log holds timing, counts, sizes and scores. Each prompt detail holds 
 | Vector search | No — HNSW in-memory |
 | Storage | No — SQLite |
 | MCP server | No — stdio |
+| Bridge notes | No — local SQLite. A note that reaches an agent is read by that agent's model |
 
 The index, search and storage run on your machine, and CSR sends no telemetry. (This docs site counts page views with GoatCounter, which sets no cookies; that is the site, not the product.) A few features do use the network or a model. The section Network and model use, below, lists each one with its off switch.
 
@@ -34,10 +35,14 @@ The code map only reads your repos: it runs no git command that writes and refre
 - **Commands you run.** `csr-engine dreams` (strategy dreams), `csr-engine dream backfill` (one `claude -p` call per candidate, capped by `--budget-calls`; `--dry-run` makes none) and `csr-engine dream --report` (headline sentences in the journal) call `claude -p` when you run them. Nothing starts them in the background. `CSR_NO_AI_NARRATIVES=1` stops the model calls of all three. Their local stages still run.
 - **Batch API narrator.** This is the only caller that uses the Anthropic API directly instead of `claude -p`. It runs only when `ANTHROPIC_API_KEY` is set in the environment of the daemon or of the MCP server. The MCP server runs it itself when no daemon is live. Cost: ~$0.012/conversation. `CSR_NO_AI_NARRATIVES=1` does not stop it. `csr-engine daemon --no-ai` stops it in the daemon, and removing the key stops it in both.
 - **Companion Dreams.** Dreams is on by default once the companion plugin is installed. It forks the session's model for one "what if...?" look, budgeted to about 1 token for every 10 Claude spends. Turn it off with Dreams in `/config`, or set `CSR_NO_DREAMING=1` in the environment Claude Code runs in.
+- **The Bridge.** Off by default. When you turn it on, notes and their bodies (edit diffs, written file contents, tool output) can reach your other agents. An excerpt of each agent turn is kept in the store for the Bridge page. A note that reaches an agent is read by that agent's model, so its vendor sees it. Secrets are replaced before a note is stored, and a note that still holds a credential is rejected. See [The Bridge](#/docs/bridge).
+- **Model limits on the pane (macOS).** Off unless you say yes at setup. To show each Claude model's weekly limit, Self-Reflect reads Claude Code's login token from your Keychain and asks Anthropic's usage endpoint every 5 minutes. The token is never stored or logged. `CSR_NO_CLAUDE_QUOTA=1` turns it off.
+- **agy usage on the pane.** When agy is installed and logged in, the pane runs `agy -p /usage` and `agy -p /credits` at most once every 5 minutes, outside the frame. `CSR_NO_AGY=1` turns it off.
+- **Neon reader.** Off by default. `csr-engine companion reader neon` makes the companion's reader a Gemini model run through agy. Session text from Claude Code then goes to Google through agy. `csr-engine companion reader host` switches back.
 
 Every `claude -p` call above runs as a child process that inherits the environment of the process that starts it, and it signs in the way Claude Code does on that machine. For most of these calls CSR skips your Claude Code settings files, unless a settings file carries credentials (`apiKeyHelper`, or an `env` block with `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, or Bedrock or Vertex settings); then it loads them, and the call is billed to the account those credentials belong to. Dream threads and strategy dreams never load your settings files. A call with no key in its environment and no such setting uses your Claude Code login. A call inherits an `ANTHROPIC_API_KEY` that is in its environment, so Claude Code can bill the call to that key.
 
-`CSR_NO_AI_NARRATIVES=1` covers the briefing, every story call, ratification, dream threads, and the three commands above. It does not cover the Batch API narrator or companion Dreams. No single setting turns off all of these.
+`CSR_NO_AI_NARRATIVES=1` covers the briefing, every story call, ratification, dream threads, and the three commands above. It does not cover the Batch API narrator or companion Dreams. No single setting turns off all of these. The Bridge, model limits and the agy usage reading make no `claude -p` call; their switches are in the list above.
 
 ## Data
 
@@ -57,3 +62,4 @@ Source conversations never modified.
 - Secrets are redacted before text is indexed or mirrored: API keys and tokens become `[secret redacted: <kind>]`. `CSR_NO_SECRET_SCRUB=1` turns this off
 - Text wrapped in `<private>...</private>` is stripped before it is stored
 - The transcript mirror (scrubbed, compressed copies of your transcripts) lives under `~/.claude-self-reflect/mirror/` with directories at `0700` and files at `0600`. `CSR_NO_MIRROR=1` turns it off
+- The Bridge store `~/.claude-self-reflect/csr-companion/bridge.db` is `0600` in a `0700` folder. Turning the Bridge off does not delete it; delete the file to remove the notes.

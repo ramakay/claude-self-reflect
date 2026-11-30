@@ -69,6 +69,20 @@ AST-based code quality analysis.
 csr-engine quality src/main.rs
 ```
 
+### companion bridge
+
+| Command | What it does |
+|---------|--------------|
+| `csr-engine companion bridge on` / `off` | Turn the Bridge on or off |
+| `csr-engine companion bridge status [--json]` | Consent, kill switch, room, peers, item counts, `bridge.db` size |
+| `csr-engine companion bridge join --provider <claude|codex|agy> --session <id> [--cwd <repo>]` | Enroll a running session by hand |
+| `csr-engine companion bridge leave --session <id>` | Leave the Bridge and clear the session's waiting notes |
+| `csr-engine companion bridge config check` | Print each Bridge setting and the file line it came from |
+
+### companion reader
+
+`csr-engine companion reader neon|host|status` chooses who reads the session for the companion: the host Claude model (default) or Neon, a Gemini model run through agy (session text then goes to Google through agy).
+
 ## Flags
 
 | Flag | Description |

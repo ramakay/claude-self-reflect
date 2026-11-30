@@ -12,6 +12,9 @@ use rusqlite::Connection;
 use serde_json::json;
 use std::{fs, sync::Arc};
 
+#[path = "watch_replay.rs"]
+mod watch_replay;
+
 fn view(projects: &Path, data: &Path, id: &str, kind: &str) -> String {
     crate::mcp::tools::transcript(
         projects,
@@ -168,11 +171,14 @@ fn vendor_capture_resumes_after_interruption_and_survives_deletion() {
     // Simulate interruption after durable frame installation but before the
     // per-file checkpoint. Reopening the engine must finish the same session.
     capture(&engine, &input, "agy").unwrap();
-    let kept = engine
+    let mut kept = engine
         .storage()
         .mirror_row("agent-agy/archived.jsonl")
         .unwrap()
         .unwrap();
+    // Keep the regression independent of whether the restart crosses a second.
+    kept.updated_at = "2026-01-01T00:00:00Z".into();
+    engine.storage().mirror_upsert(&kept).unwrap();
     drop(engine);
     let restarted = Engine::new(&db_path, &projects).unwrap();
     assert_eq!(watch::sweep(&restarted, &home).unwrap(), 1);
@@ -228,6 +234,15 @@ fn vendor_capture_resumes_after_interruption_and_survives_deletion() {
         .unwrap()
         .is_empty());
     fs::remove_file(input).unwrap();
+    assert_eq!(watch::sweep(&restarted, &home).unwrap(), 0);
+    assert_eq!(
+        restarted
+            .storage()
+            .mirror_row("agent-agy/archived.jsonl")
+            .unwrap()
+            .unwrap(),
+        kept
+    );
     assert!(
         view(&projects, &data, "agy:archived", "yourasks").contains("Inspect the archive queue")
     );
@@ -420,4 +435,76 @@ fn locked_agy_is_retried_without_checkpointing_partial_rows() {
     assert!(
         view(engine.projects_dir(), data, "agy:locked", "yourasks").contains("queue after commit")
     );
+}
+
+#[test]
+fn agy_repairs_edited_steps_and_drops_stale_tail_chunks() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data = tmp.path();
+    let projects = data.join("projects");
+    let engine = Engine::new(&data.join("csr-engine.db"), &projects).unwrap();
+    let db = engine.storage();
+    db.with_transaction(|tx| {
+        crate::storage::queries::upsert_import_state_explicit(
+            tx,
+            &projects
+                .join("-synthetic-repo/eligibility.jsonl")
+                .to_string_lossy(),
+            "synthetic-eligibility",
+            0,
+            "2026-01-01T00:00:00Z",
+        )
+    })
+    .unwrap();
+    let source = data.join("edits.db");
+    let writer = fixture(
+        &source,
+        Path::new("/synthetic-repo"),
+        "Stable synthetic prompt.",
+    );
+    let mut cursor = None;
+    let latest = "Source appended a new tail.";
+    writer
+        .execute(
+            "insert into steps values(2,15,?)",
+            [wire(20, &wire(1, latest.as_bytes()))],
+        )
+        .unwrap();
+    assert!(agy::capture(&engine, &source, &mut cursor).unwrap());
+
+    // Edit a step older than the cursor's mutable tail, then shorten the
+    // source with the index fingerprint out of date.
+    let corrected = "An older step has been amended.";
+    writer
+        .execute(
+            "update steps set step_payload=? where idx=1",
+            [wire(20, &wire(1, corrected.as_bytes()))],
+        )
+        .unwrap();
+    assert!(agy::capture(&engine, &source, &mut cursor).unwrap());
+    let contents = || {
+        let ids = db.get_chunk_ids_for_conversation("agy:edits").unwrap();
+        let mut chunks = db.get_chunks_by_ids(&ids).unwrap();
+        chunks.sort_by_key(|chunk| chunk.seq);
+        chunks
+            .into_iter()
+            .map(|chunk| chunk.content)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(contents(), ["Stable synthetic prompt.", corrected, latest]);
+    db.set_meta("agent_index:agy:edits", "stale-fingerprint")
+        .unwrap();
+    writer.execute("delete from steps where idx=2", []).unwrap();
+    assert!(agy::capture(&engine, &source, &mut cursor).unwrap());
+    assert_eq!(contents(), ["Stable synthetic prompt.", corrected]);
+    let mirror_path = mirror::transcripts_dir(data).join("agent-agy/edits.jsonl.zst");
+    let mut stored = String::new();
+    std::io::Read::read_to_string(
+        &mut mirror::open_transcript(&mirror_path).unwrap(),
+        &mut stored,
+    )
+    .unwrap();
+    assert_eq!(stored.lines().count(), 2);
+    assert!(stored.contains(corrected));
+    assert!(!stored.contains(latest));
 }

@@ -1,8 +1,11 @@
 //! Vendor sessions are normalized to the same scrubbed JSONL that transcript
 //! views already consume. Only complete snapshots replace the previous frame.
 mod agy;
+mod agy_index;
 pub(crate) use agy::{indexed, loop_steps};
 mod agy_wire;
+mod codex_tail;
+mod mirror_tail;
 pub(crate) mod pane_source;
 #[cfg(test)]
 mod tests;
@@ -111,6 +114,15 @@ fn keep_message(row: &mut Value) -> bool {
     }
 }
 
+fn write_mirror_row(mut row: Value, mut write: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
+    if row["type"] == "unrecognized" || keep_message(&mut row) {
+        let line = serde_json::to_vec(&row)?;
+        write(mirror::scrub_line(&line).as_ref())?;
+        write(b"\n")?;
+    }
+    Ok(())
+}
+
 fn write_snapshot<F>(
     db: &Storage,
     data: &Path,
@@ -129,17 +141,13 @@ where
     encoder.include_checksum(true)?;
     let mut hash = blake3::Hasher::new();
     let mut bytes = 0;
-    let id = read(&mut |mut row| {
-        if row["type"] == "unrecognized" || keep_message(&mut row) {
-            let line = serde_json::to_vec(&row)?;
-            let clean = mirror::scrub_line(&line);
-            for part in [clean.as_ref(), b"\n"] {
-                encoder.write_all(part)?;
-                hash.update(part);
-                bytes += part.len() as u64;
-            }
-        }
-        Ok(())
+    let id = read(&mut |row| {
+        write_mirror_row(row, |part| {
+            encoder.write_all(part)?;
+            hash.update(part);
+            bytes += part.len() as u64;
+            Ok(())
+        })
     })?;
     encoder.finish()?;
     let Some(id) = id else { return Ok(()) };
@@ -166,25 +174,32 @@ fn capture_codex(db: &Storage, data: &Path, projects: &Path, path: &Path) -> Res
 
 fn codex_rows(path: &Path, emit: &mut dyn FnMut(Value) -> Result<()>) -> Result<Option<String>> {
     let mut previous = Value::Null;
-    let meta = super::codex_rollout::mirror_messages(path, |mut row| {
-        if !keep_message(&mut row) {
-            return Ok(());
-        }
-        // Codex writes the same message as an event and a response item.
-        let key = serde_json::json!([row["type"], row["message"], row["timestamp"]]);
-        if previous != key {
-            emit(row)?;
-        }
-        previous = key;
-        Ok(())
+    let meta = super::codex_rollout::mirror_messages(path, |row| {
+        emit_codex_row(&mut previous, row, emit)
     })?;
     Ok(meta.and_then(|(id, _)| id.strip_prefix("codex:").map(str::to_owned)))
+}
+
+fn emit_codex_row(
+    previous: &mut Value,
+    mut row: Value,
+    emit: &mut dyn FnMut(Value) -> Result<()>,
+) -> Result<()> {
+    if keep_message(&mut row) {
+        // Codex writes the same message as an event and a response item.
+        let key = serde_json::json!([row["type"], row["message"], row["timestamp"]]);
+        if *previous != key {
+            emit(row)?;
+        }
+        *previous = key;
+    }
+    Ok(())
 }
 
 fn capture(engine: &Engine, path: &Path, provider: &str) -> Result<bool> {
     let storage = engine.storage();
     match provider {
-        "agy" => agy::capture(engine, path),
+        "agy" => agy::capture(engine, path, &mut None),
         _ => {
             capture_codex(storage, engine.data_dir(), engine.projects_dir(), path)?;
             Ok(true)
