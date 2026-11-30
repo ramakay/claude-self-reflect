@@ -230,6 +230,67 @@ fn gate_delta_marks_shared_when_another_run_of_the_provider_overlaps() {
 }
 
 #[test]
+fn gate_delta_flags_the_leads_meter_and_counts_no_foreign_processes() {
+    // A Claude-led Gemini run also reads the lead's `claude` gate in its snapshots.
+    let mut me = gemini_run(Some(observed(55.9, 1105., 35.)));
+    let claude = |left, at, age| {
+        let mut o = observed(left, at, age);
+        o.group = "Claude".into();
+        o
+    };
+    me.before.push(reading("claude", claude(80., 960., 40.)));
+    me.after.push(reading("claude", claude(79., 1105., 5.)));
+    me.window.as_mut().unwrap().processes = BTreeMap::from([("claude".to_owned(), 20)]);
+    let got = compute(&me, &[], 1200., &none_alive);
+    assert_eq!(got.len(), 2);
+    assert!(got[0].own_meter && !got[1].own_meter);
+    assert!(
+        got[1].line.contains("not this run's meter"),
+        "{}",
+        got[1].line
+    );
+    assert_eq!(got[1].processes, None, "claude names match desktop helpers");
+    assert!(own_meter(&me, got_before(&me, "gemini")));
+    assert!(!own_meter(&me, got_before(&me, "claude")));
+}
+
+fn got_before<'a>(run: &'a Run, name: &str) -> &'a Observed {
+    run.before
+        .iter()
+        .find(|b| b.name == name)
+        .and_then(|b| b.observed.as_ref())
+        .unwrap()
+}
+
+/// What `bridge ps` prints for a saved run: the same rows, from the registry on disk.
+#[test]
+fn gate_delta_shows_in_the_ps_rows_of_a_saved_run() {
+    let tmp = tempfile::tempdir().unwrap();
+    let keep = tmp.path().join(".claude-self-reflect/csr-companion");
+    let worktree = tmp.path().join("repo");
+    std::fs::create_dir_all(&worktree).unwrap();
+    crate::bridge::scope::set_enabled(&keep, true, "test", &[Provider::Claude]).unwrap();
+    let mut me = gemini_run(Some(observed(55.9, 1105., 35.)));
+    me.id = uuid::Uuid::new_v4().to_string();
+    me.worktree = worktree;
+    me.directory = keep.join("bridge-control").join(&me.id);
+    me.created = 990.;
+    me.lead.worktree = me.worktree.to_string_lossy().into_owned();
+    std::fs::create_dir_all(&me.directory).unwrap();
+    state::save(&keep, &me).unwrap();
+    let rows = crate::bridge::run_cli::ps_rows(&keep).unwrap();
+    let row = rows.iter().find(|r| r["run"] == me.id.as_str()).unwrap();
+    let delta = &row["gate_delta"][0];
+    println!("ps line: {}", delta["line"].as_str().unwrap());
+    assert_eq!(delta["gate"], "gemini");
+    assert_eq!(delta["status"], "ok");
+    assert_eq!(delta["before_age_s"], 40);
+    assert_eq!(delta["after_age_s"], 35);
+    assert_eq!(delta["shared_runs"], 0);
+    assert!(delta["line"].as_str().unwrap().contains("-0.8 pts"));
+}
+
+#[test]
 fn gate_delta_merge_keeps_the_newer_sample_and_waits_for_every_gate() {
     let mut after = vec![reading("gemini", observed(56.0, 1090., 10.))];
     let names = vec!["gemini".to_owned()];

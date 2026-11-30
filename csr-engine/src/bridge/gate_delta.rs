@@ -34,7 +34,7 @@ pub(super) const MAX_WAIT: Duration = Duration::from_secs(600);
 /// A `before` sample older than this carries too much drift from before the run to be trusted.
 const MAX_BEFORE_AGE_SECS: f64 = 900.;
 const RESET_TOLERANCE_SECS: f64 = 2.;
-const PROCESS_NAMES: [&str; 3] = ["agy", "codex", "claude"];
+const PROCESS_NAMES: [&str; 1] = ["agy"];
 
 /// When one attempt ran. `processes` counts other agent processes alive at its end.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -84,6 +84,9 @@ pub struct GateDelta {
     pub processes: Option<usize>,
     pub status: Status,
     pub reason: Option<String>,
+    /// False when the gate guards the lead's meter (a Claude lead's run also reads `claude`).
+    /// The worker did not spend from it, so the numbers are the lead's own use.
+    pub own_meter: bool,
     /// The supervisor is still waiting for a fresh `after` sample.
     pub pending: bool,
     pub line: String,
@@ -102,12 +105,23 @@ fn group_of(run: &Run) -> Option<&'static str> {
     }
 }
 
-fn process_name(group: &str) -> &'static str {
+fn provider_word(group: &str) -> &'static str {
     match group {
         "Claude" => "claude",
         "Codex" => "codex",
         _ => "agy",
     }
+}
+
+/// Only `agy` is counted by process name. `claude` and `codex` also match desktop helpers and
+/// the lead's own sessions, so a count of them says nothing about other runs.
+fn process_name(group: &str) -> Option<&'static str> {
+    (provider_word(group) == "agy").then_some("agy")
+}
+
+/// The run's worker draws on the meter this sample came from.
+fn own_meter(run: &Run, o: &Observed) -> bool {
+    group_of(run) == Some(o.group.as_str())
 }
 
 /// The verdict on one gate: status, delta in points and the reason when there is no number.
@@ -198,6 +212,7 @@ fn one(cx: &Cx, gate: &str, before: &Observed, after: Option<&Observed>) -> Gate
     let (status, delta_pts, reason) = judge(before, after, cx.ended);
     let proc = process_name(&before.group);
     let mut d = GateDelta {
+        own_meter: own_meter(cx.me, before),
         gate: gate.into(),
         before_pct: Some(before.left_pct),
         after_pct: after.map(|a| a.left_pct),
@@ -205,13 +220,13 @@ fn one(cx: &Cx, gate: &str, before: &Observed, after: Option<&Observed>) -> Gate
         before_age_s: Some(secs(before.age_s)),
         after_age_s: after.map(|a| secs(a.age_s)),
         shared_runs: shared_runs(cx, &before.group),
-        processes: cx.window.processes.get(proc).copied(),
+        processes: proc.and_then(|p| cx.window.processes.get(p).copied()),
         status,
         reason,
         pending: cx.pending && status != Status::Ok,
         line: String::new(),
     };
-    d.line = line(&d, proc);
+    d.line = line(&d, provider_word(&before.group));
     d
 }
 
@@ -222,7 +237,9 @@ fn line(d: &GateDelta, proc: &str) -> String {
     else {
         return unknown_line(d);
     };
-    let mut shared = if d.shared_runs > 0 {
+    let mut shared = if !d.own_meter {
+        "not this run's meter: it is the lead's, and the lead's own use moves it".to_owned()
+    } else if d.shared_runs > 0 {
         let noun = if d.shared_runs == 1 { "run" } else { "runs" };
         format!(
             "shared: {} other {proc} {noun} (upper bound: the meter is account-wide)",
@@ -231,7 +248,7 @@ fn line(d: &GateDelta, proc: &str) -> String {
     } else {
         format!("shared: no other bridge {proc} runs (the meter is account-wide)")
     };
-    if let Some(k) = d.processes.filter(|&k| k > 0) {
+    if let Some(k) = d.processes.filter(|&k| k > 0 && d.own_meter) {
         let noun = if k == 1 { "process" } else { "processes" };
         shared.push_str(&format!(" · {k} {proc} {noun} alive at run end"));
     }
@@ -346,18 +363,26 @@ fn all_fresh(after: &[Reading], names: &[String], ended: f64) -> bool {
 /// Fold newly read samples into `after`, keeping whichever sample of a gate is newer.
 fn merge(after: &mut Vec<Reading>, fresh: Vec<Reading>) {
     for f in fresh {
-        let Some(new) = f.observed.as_ref().map(|o| o.observed_at) else {
+        if !is_newer(after, &f) {
             continue;
-        };
+        }
         match after.iter_mut().find(|a| a.name == f.name) {
-            Some(a) => {
-                if a.observed.as_ref().is_none_or(|o| new > o.observed_at) {
-                    *a = f;
-                }
-            }
+            Some(a) => *a = f,
             None => after.push(f),
         }
     }
+}
+
+/// `f` carries a sample, and it is newer than the one stored for its gate.
+fn is_newer(after: &[Reading], f: &Reading) -> bool {
+    let Some(new) = f.observed.as_ref().map(|o| o.observed_at) else {
+        return false;
+    };
+    after
+        .iter()
+        .find(|a| a.name == f.name)
+        .and_then(|a| a.observed.as_ref())
+        .is_none_or(|o| new > o.observed_at)
 }
 
 fn poll(
@@ -379,12 +404,15 @@ fn poll(
         }
         std::thread::sleep(POLL_EVERY);
         let fresh = gates::readings(c, keep, names, &run.label, "after")?;
-        state::update(keep, id, |r| {
-            if still_ours(r, attempt) {
-                merge(&mut r.after, fresh);
-            }
-            Ok(())
-        })?;
+        // Write only when something is newer: a save here races a resume's unlocked save.
+        if fresh.iter().any(|f| is_newer(&run.after, f)) {
+            state::update(keep, id, |r| {
+                if still_ours(r, attempt) {
+                    merge(&mut r.after, fresh);
+                }
+                Ok(())
+            })?;
+        }
     }
 }
 
@@ -401,7 +429,9 @@ pub(super) fn settle(keep: &Path, c: &Config, id: &str) -> Result<()> {
         .before
         .iter()
         .filter(|b| {
-            b.observed.is_some() && matches!(c.gates.get(&b.name), Some(Gate::Reading { .. }))
+            // Only the worker's own meters: a lead's meter may never get a newer sample.
+            b.observed.as_ref().is_some_and(|o| own_meter(&first, o))
+                && matches!(c.gates.get(&b.name), Some(Gate::Reading { .. }))
         })
         .map(|b| b.name.clone())
         .collect();
