@@ -5,7 +5,14 @@ use anyhow::Result;
 use crate::engine::Engine;
 use crate::import::codex_rollout;
 
+/// A database another process holds is a warning, not a setup failure (the
+/// daemon imports rollouts on its own).
 pub(super) async fn run(engine: &Engine, codex_root: &Path, daemon_managed: bool) -> Result<()> {
+    let result = run_import(engine, codex_root, daemon_managed).await;
+    super::busy::tolerate_lock("the Codex rollout import", daemon_managed, result).map(|_| ())
+}
+
+async fn run_import(engine: &Engine, codex_root: &Path, daemon_managed: bool) -> Result<()> {
     if !codex_root.exists() {
         return Ok(());
     }

@@ -56,10 +56,23 @@ pub(crate) fn relink_conversations(conn: &Connection, seeds: &[String]) -> Resul
     Ok(total)
 }
 
+/// Begin a transaction that takes the write lock now (`BEGIN IMMEDIATE`).
+///
+/// For a transaction that reads before it writes. A deferred one starts as a
+/// read transaction, and its first write then upgrades it. If another
+/// connection holds the write lock or has committed since the read began,
+/// SQLite returns SQLITE_BUSY (or SQLITE_BUSY_SNAPSHOT in WAL mode) at once and
+/// never calls the busy handler, because waiting could deadlock. `BEGIN
+/// IMMEDIATE` has nothing to upgrade: it waits on `busy_timeout`, and once it
+/// holds the lock no later statement in the transaction returns SQLITE_BUSY.
+pub(crate) fn begin_immediate(conn: &Connection) -> rusqlite::Result<rusqlite::Transaction<'_>> {
+    rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
+}
+
 impl super::Storage {
     pub fn relink_conversation(&self, conversation_id: &str) -> Result<usize> {
         self.with_connection(|conn| {
-            let tx = conn.unchecked_transaction()?;
+            let tx = begin_immediate(conn)?;
             let changed = relink_conversations(&tx, &[conversation_id.into()])?;
             tx.commit()?;
             Ok(changed)
@@ -67,7 +80,7 @@ impl super::Storage {
     }
     pub fn relink_sidechains(&self) -> Result<usize> {
         self.with_connection(|conn| {
-            let tx = conn.unchecked_transaction()?;
+            let tx = begin_immediate(conn)?;
             let changed = relink(&tx)?;
             tx.commit()?;
             Ok(changed)
@@ -169,6 +182,131 @@ mod tests {
             assert_eq!(super::relink(conn)?,0);
             Ok(())
         }).unwrap();
+    }
+
+    /// Run `op` on a file-backed store while a second connection holds the
+    /// write lock for about 400 ms. `op` must wait that out on the busy
+    /// handler (5 s) and succeed. A transaction that reads first and then
+    /// writes is upgraded read-to-write: SQLite returns SQLITE_BUSY at once
+    /// and never calls the busy handler for that (sqlite.org lang_transaction,
+    /// c3ref/busy_handler), which is how `csr-engine setup` died on a live DB.
+    fn waits_for_concurrent_writer(
+        prep: impl FnOnce(&Storage),
+        op: impl FnOnce(&Storage) -> anyhow::Result<()>,
+    ) {
+        use rusqlite::{Connection, TransactionBehavior};
+        use std::time::{Duration, Instant};
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("csr.db");
+        let storage = Storage::open(&db).unwrap();
+        prep(&storage);
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let writer = std::thread::spawn(move || {
+            let mut other = Connection::open(&db).unwrap();
+            other.busy_timeout(Duration::from_secs(5)).unwrap();
+            let tx = other
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .unwrap();
+            held_tx.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(400));
+            tx.commit().unwrap();
+        });
+        held_rx.recv().unwrap();
+        let started = Instant::now();
+        let result = op(&storage);
+        let waited = started.elapsed();
+        writer.join().unwrap();
+        result.unwrap_or_else(|e| panic!("failed after {waited:?} with the writer active: {e:#}"));
+        assert!(
+            waited >= Duration::from_millis(250),
+            "returned in {waited:?}"
+        );
+    }
+
+    #[test]
+    fn rescope_waits_for_a_concurrent_writer() {
+        // No chunks for the child: the already-correct branch, which reads and
+        // then writes.
+        waits_for_concurrent_writer(
+            |_| {},
+            |s| s.rescope_sidechain_conversation("agent-c", "p", "parent"),
+        );
+    }
+
+    #[test]
+    fn rescope_repair_branch_waits_for_a_concurrent_writer() {
+        waits_for_concurrent_writer(
+            |s| {
+                s.with_connection(|c| {
+                    c.execute("INSERT INTO chunks(id,conversation_id,project_name,timestamp,content,message_count) VALUES('agent-c','agent-c','old','now','x',1)", [])?;
+                    Ok(())
+                })
+                .unwrap();
+            },
+            |s| s.rescope_sidechain_conversation("agent-c", "p", "parent"),
+        );
+    }
+
+    /// One chunk `c1` with content `source`, and evidence for it (below).
+    fn seed_chunk(s: &Storage) {
+        s.with_connection(|c| {
+            c.execute("INSERT INTO chunks(id,conversation_id,project_name,timestamp,content,message_count,min_trust) VALUES('c1','c1','p','now','source',1,3)", [])?;
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    fn evidence_for_c1() -> crate::provenance::ChunkEvidence {
+        use crate::provenance::{content_hash, ChunkEvidence, ChunkSpan};
+        ChunkEvidence {
+            chunk_id: "c1".into(),
+            events: vec![ProvenanceEvent {
+                event_id: "c1-e".into(),
+                conversation_id: "c1".into(),
+                message_key: "m".into(),
+                seq: 0,
+                channel: "user_message".into(),
+                trust_tier: TrustTier::UserHistory,
+                parent_event_id: None,
+                receipt_kind: "jsonl".into(),
+                receipt_ref: None,
+                observed_at: "now".into(),
+            }],
+            spans: vec![ChunkSpan {
+                chunk_id: "c1".into(),
+                event_id: "c1-e".into(),
+                start_char: 0,
+                end_char: 6,
+                content_hash: content_hash("source"),
+            }],
+            min_trust: TrustTier::UserHistory,
+            tool_result_share: Some(0.0),
+        }
+    }
+
+    // Each of these reads before its first write when handed this input.
+    #[test]
+    fn evidence_writer_waits_for_a_concurrent_writer() {
+        waits_for_concurrent_writer(seed_chunk, |s| s.replace_chunk_evidence(&evidence_for_c1()));
+    }
+
+    #[test]
+    fn backfill_evidence_writer_waits_for_a_concurrent_writer() {
+        waits_for_concurrent_writer(seed_chunk, |s| {
+            s.replace_backfill_evidence_batch(&[evidence_for_c1()])
+                .map(|_| ())
+        });
+    }
+
+    #[test]
+    fn empty_evidence_batch_waits_for_a_concurrent_writer() {
+        waits_for_concurrent_writer(|_| {}, |s| s.replace_chunk_evidence_batch(&[]));
+    }
+
+    #[test]
+    fn relink_entry_points_wait_for_a_concurrent_writer() {
+        waits_for_concurrent_writer(|_| {}, |s| s.relink_conversation("agent-c").map(|_| ()));
+        waits_for_concurrent_writer(|_| {}, |s| s.relink_sidechains().map(|_| ()));
     }
 
     #[test]

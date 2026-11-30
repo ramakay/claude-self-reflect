@@ -100,7 +100,7 @@ pub(crate) fn parent_provenance_context(
 /// Replace one chunk's structural evidence and its cached trust fields in one
 /// transaction. Re-importing a growing final chunk cannot leave stale spans.
 pub fn replace_chunk_evidence(conn: &Connection, evidence: &ChunkEvidence) -> Result<()> {
-    let tx = conn.unchecked_transaction()?;
+    let tx = super::sidechain_provenance::begin_immediate(conn)?;
     replace_chunk_evidence_in(&tx, evidence)?;
     tx.commit()?;
     Ok(())
@@ -149,7 +149,7 @@ fn evidence_needs_relink(conn: &Connection, evidence: &ChunkEvidence) -> Result<
 }
 
 pub fn replace_chunk_evidence_batch(conn: &Connection, evidence: &[ChunkEvidence]) -> Result<()> {
-    let tx = conn.unchecked_transaction()?;
+    let tx = super::sidechain_provenance::begin_immediate(conn)?;
     for row in evidence {
         replace_chunk_evidence_inner(&tx, row)
             .with_context(|| format!("persisting provenance for chunk {}", row.chunk_id))?;
@@ -168,7 +168,7 @@ pub fn replace_backfill_evidence_batch(
     if evidence.is_empty() {
         return Ok(0);
     }
-    let tx = conn.unchecked_transaction()?;
+    let tx = super::sidechain_provenance::begin_immediate(conn)?;
     let mut written = 0;
     for row in evidence {
         let (count, real): (usize, bool) = tx.query_row(
@@ -681,7 +681,11 @@ pub fn rescope_sidechain_conversation(
     project_name: &str,
     parent_conversation_id: &str,
 ) -> Result<()> {
-    let needs_repair = conn.query_row(
+    // One write transaction from the start, `needs_repair` check included: a
+    // deferred one that read first and wrote later got SQLITE_BUSY with no wait
+    // whenever another process held the database (see `begin_immediate`).
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let needs_repair = tx.query_row(
         "SELECT EXISTS(
              SELECT 1
              FROM chunks c
@@ -695,26 +699,21 @@ pub fn rescope_sidechain_conversation(
         params![conversation_id, project_name, parent_conversation_id],
         |row| row.get::<_, i64>(0),
     )? != 0;
-    if !needs_repair {
-        let tx = conn.transaction()?;
-        super::sidechain_provenance::relink_conversations(&tx, &[conversation_id.into()])?;
-        tx.commit()?;
-        return Ok(());
+    if needs_repair {
+        tx.execute(
+            "UPDATE chunks SET project_name = ?2, source = 'sidechain', is_sidechain = 1
+             WHERE conversation_id = ?1",
+            params![conversation_id, project_name],
+        )?;
+        tx.execute(
+            "INSERT INTO chunk_provenance (chunk_id, author, source_conv_id, supersedes)
+             SELECT c.id, COALESCE(p.author, 'assistant'), ?2, p.supersedes
+             FROM chunks c LEFT JOIN chunk_provenance p ON p.chunk_id = c.id
+             WHERE c.conversation_id = ?1
+             ON CONFLICT(chunk_id) DO UPDATE SET source_conv_id = excluded.source_conv_id",
+            params![conversation_id, parent_conversation_id],
+        )?;
     }
-    let tx = conn.transaction()?;
-    tx.execute(
-        "UPDATE chunks SET project_name = ?2, source = 'sidechain', is_sidechain = 1
-         WHERE conversation_id = ?1",
-        params![conversation_id, project_name],
-    )?;
-    tx.execute(
-        "INSERT INTO chunk_provenance (chunk_id, author, source_conv_id, supersedes)
-         SELECT c.id, COALESCE(p.author, 'assistant'), ?2, p.supersedes
-         FROM chunks c LEFT JOIN chunk_provenance p ON p.chunk_id = c.id
-         WHERE c.conversation_id = ?1
-         ON CONFLICT(chunk_id) DO UPDATE SET source_conv_id = excluded.source_conv_id",
-        params![conversation_id, parent_conversation_id],
-    )?;
     super::sidechain_provenance::relink_conversations(&tx, &[conversation_id.into()])?;
     tx.commit()?;
     Ok(())
