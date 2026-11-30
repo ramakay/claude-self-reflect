@@ -330,6 +330,9 @@ async fn dream_once(
         }
     });
     *tenure.timer.lock().unwrap_or_else(|e| e.into_inner()) = Some(id);
+    // Replies of agents to dreams sent to them, queued by the Stop hook, are judged before the look,
+    // so the look's own brief already carries what they said.
+    super::verdicts::drain(cx, &tenure, last_step).await;
     let done = look(cx, &tenure, last_step, base, model, trigger, trace).await;
     // The look has ended, however it ended: the lease stays this copy's, no longer busy.
     tenure.finish().await;

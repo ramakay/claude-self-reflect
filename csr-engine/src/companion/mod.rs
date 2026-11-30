@@ -18,6 +18,7 @@ pub mod contract;
 pub mod db;
 pub mod dormant;
 pub mod dream_verdict;
+pub mod dream_verdict_queue;
 pub mod dreams;
 mod envelopes;
 pub mod feed;

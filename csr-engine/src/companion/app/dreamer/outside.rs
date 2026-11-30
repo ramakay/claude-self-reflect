@@ -64,6 +64,16 @@ pub trait Outside: Send + Sync {
     /// Where `--keep` records go.
     fn keep(&self) -> Keep;
 
+    /// The companion's folders: where the dream log and the verdict queue live.
+    fn paths(&self) -> Paths {
+        Paths::from_env()
+    }
+
+    /// `CSR_NO_DREAM_VERDICT=1`: no agent's verdict on a sent dream is judged.
+    fn verdicts_off(&self) -> bool {
+        crate::companion::dream_verdict_queue::disabled()
+    }
+
     /// The dream log's text: none with no HOME, empty where it cannot be read.
     async fn dream_log(&self) -> Option<String>;
 
@@ -383,6 +393,10 @@ pub mod fake {
         pub retired: Mutex<Vec<Value>>,
         /// What the fake says the answers came to.
         pub came_to: Mutex<retire::Retired>,
+        /// The folders the verdict queue and the dream log live in; none: a HOME no test makes.
+        pub folders: Mutex<Option<Paths>>,
+        /// `CSR_NO_DREAM_VERDICT=1`.
+        pub no_verdicts: AtomicBool,
     }
 
     impl Fake {
@@ -404,6 +418,8 @@ pub mod fake {
                 threads: Mutex::default(),
                 retired: Mutex::default(),
                 came_to: Mutex::default(),
+                folders: Mutex::default(),
+                no_verdicts: AtomicBool::new(false),
             }
         }
 
@@ -490,6 +506,15 @@ pub mod fake {
 
         fn keep(&self) -> Keep {
             self.keep.clone()
+        }
+
+        fn paths(&self) -> Paths {
+            let set = self.folders.lock().unwrap().clone();
+            set.unwrap_or_else(|| Paths::new(HOME.into()))
+        }
+
+        fn verdicts_off(&self) -> bool {
+            self.no_verdicts.load(Ordering::SeqCst)
         }
 
         async fn dream_log(&self) -> Option<String> {

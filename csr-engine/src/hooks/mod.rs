@@ -37,6 +37,7 @@ pub mod session_start;
 pub(crate) mod start_budget;
 pub mod statusline_retire;
 pub mod stop;
+pub mod stop_dream_verdict;
 pub mod stop_work;
 pub mod turn_marks;
 

@@ -480,6 +480,7 @@ impl Runner<'_> {
             eprintln!("CSR: stop worker error (non-fatal): {e}");
         }
         crate::bridge::claude::on_stop_episode(self.db_path, input, &cwd);
+        super::stop_dream_verdict::on_stop(engine, self.db_path, input);
     }
 }
 
