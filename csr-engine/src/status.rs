@@ -708,7 +708,7 @@ mod aux_unimported;
 mod daemon_block;
 #[path = "status/import_ratio.rs"]
 mod import_ratio;
-use daemon_block::gather_daemon_at;
+use daemon_block::gather_daemon_for_db;
 pub use daemon_block::DaemonStatus;
 
 /// How far back the compact line counts dreams. A dream older than this is
@@ -1371,7 +1371,7 @@ fn gather_status_with(
             aux: AuxStatus::default(),
             memory_registry: MemoryRegistryStatus::default(),
             dream: DreamStatus::default(),
-            daemon: gather_daemon_at(home, scope == Scope::Full, now),
+            daemon: gather_daemon_for_db(home, scope == Scope::Full, now, db_path),
             dream_threads: DreamThreadStatus::default(),
             trained_rerank: empty_trained_rerank_status(),
             backfill: BackfillStatus::default(),
@@ -1552,7 +1552,7 @@ fn gather_status_with(
         aux,
         memory_registry,
         dream,
-        daemon: gather_daemon_at(home, !compact, now),
+        daemon: gather_daemon_for_db(home, !compact, now, db_path),
         dream_threads,
         trained_rerank,
         backfill,

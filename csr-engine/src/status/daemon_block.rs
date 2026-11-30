@@ -28,6 +28,19 @@ pub struct DaemonStatus {
     /// daemon that writes the file has started, and on the compact statusline,
     /// which never reads it.
     pub history: Option<StartHistory>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub backup: Option<crate::nightly_backup::Status>,
+}
+
+pub(super) fn gather_daemon_for_db(
+    home: Option<&Path>,
+    full: bool,
+    now: chrono::DateTime<chrono::Utc>,
+    db_path: &Path,
+) -> DaemonStatus {
+    let mut daemon = gather_daemon_at(home, full, now);
+    daemon.backup = full.then(|| crate::nightly_backup::status(db_path));
+    daemon
 }
 
 /// The daemon's state under `home`. The lock path is home-based because the
@@ -78,6 +91,7 @@ pub(super) fn gather_daemon_at(
         started_at,
         uptime_secs,
         history: crate::daemon_history::summary_in(home, now),
+        backup: None,
     }
 }
 

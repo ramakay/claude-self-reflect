@@ -1,19 +1,4 @@
-//! Daemon module — background processing for progressive enrichment.
-//!
-//! Runs nine background tasks:
-//! 1. File watcher (existing) — auto-import new JSONL files
-//! 2. Extraction loop (Layer 2) — V3 extraction on imported conversations
-//! 3. Narrator loop (Layer 3) — AI batch narrative generation (if API key set)
-//! 4. Consolidation loop (Layer 4) — Dreamer v1 typed fact extraction from narratives
-//! 5. Dream loop (v10) — periodic `dream_cadence::dream_loop` cycle over the
-//!    witness ledger (see that module for cadence/persistence/cost-discipline)
-//! 6. Release-ancestry loop — precomputes deterministic TAD v2 episode labels
-//! 7. Memory registry loop — periodic metadata-only scan of native memory files (`~/.claude/projects/*/memory/*.md`) into `memory_registry`; never embeds or injects memory content
-//! 8. Provenance backfill loop — one idle-gated structural batch at a time
-//! 9. Import catch-up sweep — reconciles `import_state.file_mtime` against
-//!    the live filesystem once the daemon is idle (then every 30 minutes, also idle-gated),
-//!    recovering files whose watcher import failed with `database is locked` on their
-//!    last write and never got a later notify event (`import::catchup::catchup_sweep`)
+//! Owns the standalone daemon lifecycle and its background work.
 
 pub mod consolidation;
 pub mod dream_cadence;
@@ -410,6 +395,7 @@ impl Daemon {
         };
         tracing::info!("consolidation loop started (Layer 4 — Dreamer v1)");
         let agy_meter = crate::companion::agy::spawn_for_daemon(&data_dir, &shutdown);
+        let nightly_backup = crate::nightly_backup::spawn(db_path.clone(), shutdown.clone());
         let bridge_lead_handle = crate::bridge::lead::spawn_for_daemon(
             data_dir.join("csr-companion"),
             self.projects_dir.clone(),
@@ -1654,6 +1640,7 @@ impl Daemon {
         let mut joins = vec![
             Join::new("prompt", false, prompt_handle),
             Join::new("agy_meter", false, agy_meter),
+            Join::new("nightly_backup", false, nightly_backup),
             Join::new("index_sync", true, index_sync_handle),
             Join::new("extraction", false, extraction_handle),
             Join::new("consolidation", false, consolidation_handle),
