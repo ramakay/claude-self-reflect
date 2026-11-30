@@ -154,6 +154,28 @@ fn milestone_t3_3_an_unknown_meter_says_unknown_never_zero() {
 }
 
 #[test]
+fn milestone_t3_3_a_vendor_installed_but_never_read_is_unknown_not_missing() {
+    let (_dir, keep) = keep();
+    // No history and no reading of either vendor: the outlook knows nothing of them.
+    let out = outlook_with(&keep, &claude_calm(), &Value::Null, NOW);
+    assert_eq!(out["vendors"], json!([]));
+    let mut c = composed(&out, Value::Null, &json!({}));
+    assert!(contract::limits(&c).iter().all(|l| l.group == "Claude"));
+    // The home has both: each shows, as unknown, never read.
+    c.csr_cost.uses = json!({"installed": {"codex": true, "agy": true}});
+    let limits = contract::limits(&c);
+    let codex = limits.iter().find(|l| l.code == "CX").expect("Codex shows");
+    assert!(codex.unknown);
+    assert_eq!(codex.line, "Codex · meter unknown");
+    let agy = limits
+        .iter()
+        .find(|l| l.code == "AGY-GEMINI-7D")
+        .expect("Gemini shows");
+    assert!(agy.unknown);
+    assert_eq!(contract::used_text(agy), "unknown");
+}
+
+#[test]
 fn milestone_t3_3_codex_pace_reaches_the_limits_chart_and_the_text_rows() {
     let (_dir, keep) = keep();
     record_codex(&keep, &codex_week(60., 2. * DAY, 60.));

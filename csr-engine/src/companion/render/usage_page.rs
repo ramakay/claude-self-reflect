@@ -114,10 +114,15 @@ pub(super) fn draw_vendor(
     );
     let meters_y = cap_y + theme::row_caption_line() + S3;
     let avail = (y + h - P - meters_y).max(home_meters::min_height());
-    // With every vendor's week to plot, the meters give up the lower part of the card to it.
-    let plotted = !crate::companion::array(&data.figure["series"]).is_empty();
+    // With every vendor's week to plot, the meters give up the lower part of the card to it, but
+    // only when the plot fits there: else the meters keep the card (no blank tail).
+    let n = crate::companion::array(&data.figure["series"]).len();
+    let least = super::limits_chart::plot_block(n).0 + S2;
+    let plotted = n > 0 && avail - home_meters::min_height() >= least;
     let meters_h = if plotted {
-        home_meters::min_height().max(avail * 0.4).min(avail)
+        home_meters::min_height()
+            .max(avail * 0.4)
+            .min(avail - least)
     } else {
         avail
     };

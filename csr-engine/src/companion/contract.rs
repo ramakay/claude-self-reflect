@@ -744,7 +744,8 @@ pub fn contract(c: &Composition) -> Contract {
 /// `companion pane --json`: the summary and `schema`, as cheap as the summary alone. With
 /// `--cards` and a session id, the contract joins it: the herdr pane's own composition (one
 /// composing pass on the pane's data, nothing drawn, no week's spend added up), worded into
-/// cards, on the one database both read.
+/// cards, on the one database both read. "What Self-Reflect used" (`csr_use`) is the one a live
+/// pane last kept (csr_use.rs `kept`), read from a small file, not gathered here.
 pub fn pane_json(
     paths: &super::paths::Paths,
     args: &super::cli::PaneArgs,
@@ -756,10 +757,9 @@ pub fn pane_json(
     let composed = pane.as_mut().and_then(|pane| {
         pane.build_frame(160, 60, now);
         let mut composition = pane.composition.take()?;
-        // The composing pass reads no week: the tap-through's figures are gathered here.
+        // The composing pass reads no week: the tap-through's figures are a live pane's last.
         if !composition.csr_cost.uses.is_object() {
-            composition.csr_cost.uses =
-                super::csr_use::gather_for(paths, pane.db.as_ref(), &composition.codex_week, now);
+            composition.csr_cost.uses = super::csr_use::kept(paths, now);
         }
         let mut out = contract(&composition);
         out.herdr_pane_live = Some(herdr_pane_live(paths, sid));

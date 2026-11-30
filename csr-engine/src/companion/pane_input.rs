@@ -461,6 +461,8 @@ impl Pane {
                     }
                 }
             }
+            // "What Self-Reflect used" is figures to read: nothing to type into Claude.
+            "s" if sectioned && card == ObsCard::More => {}
             "s" => self.send_popup(),
             // Resume: the same text `s` types, for the popup that has this key.
             "r" if card == ObsCard::Handed => self.send_popup(),

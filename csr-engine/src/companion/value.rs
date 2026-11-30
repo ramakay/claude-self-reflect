@@ -405,7 +405,7 @@ pub fn week_data(
     }
     let starts = super::csr_use::Starts::of(data, num(&plan["start"]));
     data["value"] = week_value(paths, &plan, &narrative, &spent);
-    data["value"]["uses"] = super::csr_use::gather(paths, db, starts, now);
+    data["value"]["uses"] = super::csr_use::gather(paths, db, starts, now, persist);
     data["plan"] = plan;
     data["narrative"] = narrative;
     data["spend"] = spent;

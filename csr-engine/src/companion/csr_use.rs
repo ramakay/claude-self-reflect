@@ -171,7 +171,14 @@ fn same_starts(a: Starts, b: Starts) -> bool {
         && (a.gemini - b.gemini).abs() < EVERY
 }
 
-pub fn gather(paths: &Paths, db: Option<&Db>, starts: Starts, now: f64) -> Value {
+/// The last gathering a live pane kept, for a process that reads no week (`--json --cards`).
+pub const FILE: &str = "csr-use.json";
+/// A kept gathering older than this is not shown: "not gathered yet" instead.
+const KEPT_FOR: f64 = 900.;
+
+/// What Self-Reflect used, kept `EVERY` seconds in the process; a pane that persists (`persist`)
+/// also keeps each new gathering in `<keep>/csr-use.json` for `kept` to read.
+pub fn gather(paths: &Paths, db: Option<&Db>, starts: Starts, now: f64, persist: bool) -> Value {
     let kept = KEPT.with_borrow(|k| {
         k.as_ref()
             .filter(|(s, at, _)| same_starts(*s, starts) && now - at < EVERY && now >= *at)
@@ -182,30 +189,27 @@ pub fn gather(paths: &Paths, db: Option<&Db>, starts: Starts, now: f64) -> Value
     }
     let got = gather_now(paths, db, starts);
     KEPT.with_borrow_mut(|k| *k = Some((starts, now, got.clone())));
+    if persist {
+        let file = json!({"at": now, "uses": got});
+        let _ =
+            super::private::write_atomic(&paths.keep.join(FILE), &file.to_string(), &paths.keep);
+    }
     got
 }
 
-/// `gather` for a caller with no frame's data (`--json --cards`): Claude's week from the
-/// account's limits, Codex's from its reading (`codex_week`, else the last one kept), Gemini's
-/// from agy's kept reading.
-pub fn gather_for(paths: &Paths, db: Option<&Db>, codex_week: &Value, now: f64) -> Value {
-    let plan = super::value::plan_of(
-        &Value::Null,
-        &super::sources::account_limits(paths, now),
-        now,
-    );
-    let codex = codex_week["resets_at"].as_f64().or_else(|| {
-        super::forecast::last_of(
-            &paths.keep.join(super::forecast::FILE),
-            super::vendor_meter::CODEX_KIND,
-        )
-        .map(|s| s.resets)
-    });
-    let data = json!({
-        "codex": {"week": {"resets_at": codex}},
-        "limits": {"agy": super::paths::read_json(&paths.keep.join(super::agy::FILE))},
-    });
-    gather(paths, db, Starts::of(&data, num(&plan["start"])), now)
+/// The gathering a live pane kept, while it is fresh; null (shown as "not gathered yet")
+/// otherwise. Reading one small file keeps `--json --cards` as cheap as it was: it adds up no
+/// week of its own.
+pub fn kept(paths: &Paths, now: f64) -> Value {
+    let file = super::paths::read_json(&paths.keep.join(FILE));
+    let fresh = file["at"]
+        .as_f64()
+        .is_some_and(|at| now - at < KEPT_FOR && at <= now + 60.);
+    if fresh && file["uses"].is_object() {
+        file["uses"].clone()
+    } else {
+        Value::Null
+    }
 }
 
 fn gather_now(paths: &Paths, db: Option<&Db>, starts: Starts) -> Value {

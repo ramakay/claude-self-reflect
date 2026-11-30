@@ -145,7 +145,7 @@ fn milestone_t3_5_one_gathering_serves_a_minute_of_frames_even_with_no_plan_week
     let d = dir.path();
     let paths = Paths::new(d.to_path_buf());
     let s = starts();
-    let first = gather(&paths, None, s, NOW);
+    let first = gather(&paths, None, s, NOW, false);
     let log = r#"{"type":"turn.completed","usage":{"input_tokens":10,"cached_input_tokens":0,"output_tokens":1}}"#;
     run(d, "c9", "codex", "sol", "gpt-6.2-sol", NOW - DAY, &[log]);
     // With no plan week the start is `now - WEEK`: a frame a second on moves it a second.
@@ -153,9 +153,22 @@ fn milestone_t3_5_one_gathering_serves_a_minute_of_frames_even_with_no_plan_week
         claude: s.claude + 1.,
         ..s
     };
-    assert_eq!(gather(&paths, None, later, NOW + 1.), first);
+    assert_eq!(gather(&paths, None, later, NOW + 1., false), first);
     // A minute on, the run is read.
-    assert_ne!(gather(&paths, None, later, NOW + 61.), first);
+    assert_ne!(gather(&paths, None, later, NOW + 61., false), first);
+    // A pane that keeps nothing leaves no file for `--json --cards`.
+    assert!(kept(&paths, NOW + 62.).is_null());
+}
+
+#[test]
+fn milestone_t3_5_cards_json_reads_what_the_live_pane_kept_without_gathering_a_week() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = Paths::new(dir.path().to_path_buf());
+    std::fs::create_dir_all(&paths.keep).unwrap();
+    let got = gather(&paths, None, starts(), NOW, true);
+    assert_eq!(kept(&paths, NOW + 300.), got);
+    // Stale after a quarter of an hour: "not gathered yet", never old figures as current.
+    assert!(kept(&paths, NOW + 901.).is_null());
 }
 
 #[test]

@@ -844,8 +844,22 @@ fn milestone_t3_5_a_tap_on_the_self_reflect_row_opens_what_self_reflect_used() {
         pane.frame(35, 30, NOW);
         assert_ne!(words(&pane), top, "j scrolled");
     }
+    // `s` types nothing into Claude and `x` hides nothing: the popup is figures to read.
+    let sent = pane.sent.clone();
+    pane.key("s");
+    pane.key("x");
+    pane.frame(35, 30, NOW);
+    assert_eq!(pane.sent, sent, "s sent nothing");
+    assert!(words(&pane).contains(TITLE), "x left it open");
     pane.key("escape");
     pane.frame(35, 30, NOW);
     assert!(!words(&pane).contains(TITLE), "Esc closed it");
+    // The row still opens it after all that.
+    let row = opened.unwrap();
+    pane.click(row, 4, NOW);
+    pane.frame(35, 30, NOW);
+    assert!(words(&pane).contains(TITLE), "the row opens it again");
+    pane.key("escape");
+    pane.frame(35, 30, NOW);
     set_cell_override(None);
 }

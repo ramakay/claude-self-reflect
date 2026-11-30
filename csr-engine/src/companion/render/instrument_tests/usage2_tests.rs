@@ -62,6 +62,27 @@ fn milestone_t3_4_the_forecast_plot_draws_each_vendor_to_its_reset() {
 }
 
 #[test]
+fn milestone_t3_4_a_codex_sessions_usage_page_plots_every_vendor_and_says_it_in_words() {
+    let mut c = vendors_composition();
+    c.bridge.card.viewer_provider = Some(crate::bridge::item::Provider::Codex);
+    let (_, m) = draw(&c, LIVE.0, LIVE.1, Theme::Dark, usage(false), false).expect("draws");
+    let all = words(&m);
+    assert!(all.contains("Weekly limits"), "{all}");
+    assert!(all.contains("Each vendor's week, to its reset"), "{all}");
+    assert!(all.contains("Gemini → ~96% (est., 1 reading)"), "{all}");
+    let rows = text_rows(&c, 60, 80, usage(false)).join("\n");
+    assert!(
+        rows.contains("Forecast · Claude 45% now → ~71% at its reset"),
+        "{rows}"
+    );
+    assert!(rows.contains("Forecast · Gemini 48% now"), "{rows}");
+    // With no series the meters keep the whole card: nothing is plotted, nothing left blank.
+    c.figure["series"] = json!([]);
+    let (_, m) = draw(&c, LIVE.0, LIVE.1, Theme::Dark, usage(false), false).expect("draws");
+    assert!(!words(&m).contains("Each vendor's week"));
+}
+
+#[test]
 fn milestone_t3_5_the_self_reflect_row_is_a_tap_through_on_the_usage_page() {
     let c = vendors_composition();
     for (w, h) in [LIVE, (560, 1600)] {
