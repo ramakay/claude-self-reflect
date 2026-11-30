@@ -39,6 +39,308 @@ fn init_git_repo(dir: &Path) {
         .success());
 }
 
+fn codex_root_hook(dir: &Path, sid: &str, originator: &str) -> CodexHookInput {
+    let rollout = dir.join(format!("rollout-{sid}.jsonl"));
+    fs::write(
+        &rollout,
+        jsonl(&[json!({"type":"session_meta", "payload":{
+            "id":sid, "originator":originator, "cwd":dir, "cli_version":"0.172.0"
+        }})]),
+    )
+    .unwrap();
+    CodexHookInput {
+        session_id: Some(sid.into()),
+        cwd: Some(dir.to_str().unwrap().into()),
+        transcript_path: Some(rollout.to_str().unwrap().into()),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn milestone_t1_5_codex_first_prompt_gets_room_brief() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path();
+    init_git_repo(repo);
+    let keep = repo.join("keep");
+    scope::set_enabled(&keep, true, "test", &[Provider::Claude, Provider::Codex]).unwrap();
+    let (room, worktree) =
+        scope::resolve_room(repo, Instant::now() + Duration::from_secs(5)).unwrap();
+    let store = BridgeStore::open(&store::default_path(&keep)).unwrap();
+    let now = store::now_secs();
+    store::explicit_join(
+        &store,
+        &room,
+        &Origin {
+            provider: Provider::Claude,
+            session: "live-peer".into(),
+            worktree,
+        },
+        None,
+        now,
+    )
+    .unwrap();
+    let mut input = codex_root_hook(repo, "new-codex", "codex-tui");
+    let mut output = Vec::new();
+    handle_hook_at(&keep, "session-start", &input, &mut output, now).unwrap();
+    assert!(output.is_empty());
+    input.prompt = Some("continue".into());
+    for (turn, at) in [
+        ("first", now + 1.),
+        ("second", now + 2.),
+        ("third", now + 3.),
+    ] {
+        input.turn_id = Some(turn.into());
+        output.clear();
+        let wrote = handle_hook_at(&keep, "prompt-submit", &input, &mut output, at).unwrap();
+        if turn == "first" {
+            assert!(wrote);
+            let text = std::str::from_utf8(&output).unwrap();
+            assert_eq!(text.lines().count(), 1);
+            let line: Value = serde_json::from_str(text).unwrap();
+            let hook = &line["hookSpecificOutput"];
+            assert_eq!(hook["hookEventName"], "UserPromptSubmit");
+            let brief = hook["additionalContext"].as_str().unwrap();
+            assert_eq!(brief.matches("CSR BRIDGE room brief").count(), 1);
+            assert!(brief.contains("[[CSR:BRIDGE]]"));
+            assert!(brief.len() <= 2048);
+        } else {
+            assert!(!wrote);
+            assert!(output.is_empty());
+        }
+        assert_eq!(
+            store.human_window(&room).unwrap(),
+            Some(("new-codex".into(), at))
+        );
+    }
+    assert!(store.briefed("new-codex").unwrap());
+}
+
+#[test]
+fn codex_failed_brief_flush_leaves_brief_and_addressed_push_pending() {
+    struct FailedFlush(Vec<u8>);
+    impl Write for FailedFlush {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.write(bytes)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Err(std::io::ErrorKind::BrokenPipe.into())
+        }
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path();
+    init_git_repo(repo);
+    let keep = repo.join("keep");
+    scope::set_enabled(&keep, true, "test", &[Provider::Codex, Provider::Claude]).unwrap();
+    let (room, worktree) =
+        scope::resolve_room(repo, Instant::now() + Duration::from_secs(5)).unwrap();
+    let now = store::now_secs();
+    let db = BridgeStore::open(&store::default_path(&keep)).unwrap();
+    let hook = codex_root_hook(repo, "receiver", "codex-tui");
+    handle_hook_at(&keep, "session-start", &hook, &mut Vec::new(), now).unwrap();
+    let peer = Origin {
+        session: "sender".into(),
+        worktree,
+        provider: Provider::Claude,
+    };
+    store::explicit_join(&db, &room, &peer, None, now).unwrap();
+    db.publish(
+        PublishRequest {
+            room,
+            origin: peer,
+            kind: ItemKind::Ask,
+            summary: "Review the pending edit".into(),
+            data: json!({}),
+            to: Some("receiver".into()),
+            body: None,
+            enforce_body_cap: true,
+            trust: Trust::AgentReported,
+            event_key: "pending-edit".into(),
+            caused_by: None,
+            observed_at: now,
+            ttl_secs: None,
+        },
+        Some(&keep),
+    )
+    .unwrap();
+    let mut failed = FailedFlush(Vec::new());
+    assert!(!handle_hook_at(&keep, "prompt-submit", &hook, &mut failed, now + 1.).unwrap());
+    assert_eq!(failed.0.iter().filter(|&&b| b == b'\n').count(), 1);
+    assert!(!db.briefed("receiver").unwrap());
+    assert!(db.prepare_push("receiver", now + 1.).unwrap().is_some());
+    for (when, expected) in [
+        (now + 2., "CSR BRIDGE room brief"),
+        (now + 3., "Review the pending edit"),
+    ] {
+        let mut out = Vec::new();
+        assert!(handle_hook_at(&keep, "prompt-submit", &hook, &mut out, when).unwrap());
+        let line: Value = serde_json::from_slice(&out).unwrap();
+        assert!(line["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap()
+            .contains(expected));
+    }
+    assert!(db.briefed("receiver").unwrap());
+    assert!(db.prepare_push("receiver", now + 4.).unwrap().is_none());
+}
+
+#[test]
+fn codex_hook_mode_uses_the_rollout_and_session_end_allows_resume_only_after_reap() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path();
+    init_git_repo(repo);
+    let keep = repo.join("keep");
+    scope::set_enabled(&keep, true, "test", &[Provider::Codex]).unwrap();
+    let db = BridgeStore::open(&store::default_path(&keep)).unwrap();
+    let now = store::now_secs();
+    let conn = rusqlite::Connection::open(db.path()).unwrap();
+    for (sid, originator, mode) in [
+        ("tui", "codex-tui", "interactive"),
+        ("exec", "codex_exec", "headless"),
+        ("unknown", "other", "headless"),
+    ] {
+        let hook = codex_root_hook(repo, sid, originator);
+        handle_hook_at(&keep, "session-start", &hook, &mut Vec::new(), now).unwrap();
+        let stored: String = conn
+            .query_row(
+                "SELECT mode FROM bridge_presence WHERE session=?1",
+                [sid],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored, mode);
+        handle_hook_at(&keep, "session-end", &hook, &mut Vec::new(), now + 1.).unwrap();
+        assert_eq!(
+            db.session_by_id(sid).unwrap().unwrap().left_at,
+            Some(now + 1.)
+        );
+        handle_hook_at(&keep, "session-start", &hook, &mut Vec::new(), now + 2.).unwrap();
+        assert_eq!(db.session_by_id(sid).unwrap().unwrap().left_at, None);
+        db.mark_session_left(sid, now + 3.).unwrap();
+        handle_hook_at(&keep, "session-end", &hook, &mut Vec::new(), now + 4.).unwrap();
+        handle_hook_at(&keep, "session-start", &hook, &mut Vec::new(), now + 5.).unwrap();
+        assert_eq!(
+            db.session_by_id(sid).unwrap().unwrap().left_at,
+            Some(now + 3.)
+        );
+    }
+}
+
+#[test]
+fn codex_helper_hook_cannot_enroll_or_brief_its_root_session() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path();
+    init_git_repo(repo);
+    let keep = repo.join("keep");
+    scope::set_enabled(&keep, true, "test", &[Provider::Codex]).unwrap();
+    let mut hook = codex_root_hook(repo, "root-session", "codex-tui");
+    hook.agent_id = Some("child-thread".into());
+    let mut out = Vec::new();
+    for event in ["session-start", "prompt-submit", "session-end"] {
+        assert!(!handle_hook_at(&keep, event, &hook, &mut out, store::now_secs()).unwrap());
+    }
+    assert!(out.is_empty());
+    assert!(!store::default_path(&keep).exists());
+}
+
+#[test]
+fn codex_shared_pid_shell_binds_only_the_named_thread() {
+    // Isolate CODEX_THREAD_ID from the test runner and from concurrently running tests.
+    const CHILD: &str = "CSR_TEST_CODEX_SHARED_PID";
+    if std::env::var_os(CHILD).is_none() {
+        for (shell, thread, expected) in [
+            (true, Some("older"), "older"),
+            (true, Some("absent"), "unbound"),
+            (true, None, "unbound"),
+            (false, Some("older"), "unbound"),
+        ] {
+            let mut cmd = Command::new(std::env::current_exe().unwrap());
+            if shell {
+                // These are also harmless extra libtest filters under --exact.
+                cmd.args(["companion", "bridge"]);
+            }
+            cmd.args([
+                "--exact",
+                "codex_shared_pid_shell_binds_only_the_named_thread",
+            ])
+            .env(CHILD, expected)
+            .env_remove("CODEX_THREAD_ID");
+            if let Some(thread) = thread {
+                cmd.env("CODEX_THREAD_ID", thread);
+            }
+            assert!(cmd.status().unwrap().success());
+        }
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let db = BridgeStore::open(&tmp.path().join("bridge.db")).unwrap();
+    let mut proc = scope::proc_info(std::process::id()).unwrap();
+    proc.comm = "codex".into();
+    let room = csr_engine::bridge::item::room_id("/repo/.git");
+    for (sid, now) in [("older", 1.), ("newer", 2.)] {
+        store::explicit_join(
+            &db,
+            &room,
+            &Origin {
+                provider: Provider::Codex,
+                session: sid.into(),
+                worktree: "/repo".into(),
+            },
+            Some((proc.pid, proc.started_at_us)),
+            now,
+        )
+        .unwrap();
+    }
+    let bound = scope::bind_mcp_with(&db, &[proc], None, None, None, 3.);
+    match std::env::var(CHILD).as_deref() {
+        Ok("older") => {
+            assert!(matches!(bound, scope::BindResult::Bound(c) if c.origin.session == "older"))
+        }
+        _ => assert!(matches!(bound, scope::BindResult::Unbound { .. })),
+    }
+}
+
+#[test]
+fn codex_typed_first_prompt_survives_the_agents_wrapper_and_split_tail() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path();
+    init_git_repo(repo);
+    let keep = repo.join("keep");
+    scope::set_enabled(&keep, true, "test", &[Provider::Codex]).unwrap();
+    let sessions = repo.join("sessions");
+    fs::create_dir(&sessions).unwrap();
+    let rollout = sessions.join("rollout-typed.jsonl");
+    fs::write(&rollout, jsonl(&[
+        json!({"type":"session_meta","payload":{"id":"typed","cwd":repo,"cli_version":"0.172.0"}}),
+        json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"turn"}}),
+        json!({"type":"response_item","payload":{"type":"message","role":"user",
+            "content":[{"type":"input_text","text":"# AGENTS.md instructions for the repo"}],
+            "internal_chat_message_metadata_passthrough":{"content_item_kinds":["agents_md.instructions"]}}}),
+    ])).unwrap();
+    let now = store::now_secs();
+    tail_once(&keep, repo, now).unwrap();
+    let db = BridgeStore::open(&store::default_path(&keep)).unwrap();
+    let conn = rusqlite::Connection::open(db.path()).unwrap();
+    let prompt = || {
+        conn.query_row::<Option<String>, _, _>(
+            "SELECT prompt FROM bridge_turns WHERE session='typed' AND key='turn'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(prompt(), None);
+    let typed = "# AGENTS.md instructions need a review";
+    let completion = json!({"type":"event_msg","payload":{"type":"item_completed","turn_id":"turn",
+        "item":{"type":"UserMessage","content":[{"type":"text","text":typed}]}}});
+    writeln!(
+        OpenOptions::new().append(true).open(&rollout).unwrap(),
+        "{completion}"
+    )
+    .unwrap();
+    tail_once(&keep, repo, now + 1.).unwrap();
+    assert_eq!(prompt().as_deref(), Some(typed));
+}
+
 #[test]
 fn claude_edit_reaches_codex_pull_and_codex_patch_reaches_claude_prompt_notice() {
     let tmp = tempfile::tempdir().unwrap();
@@ -156,6 +458,8 @@ fn claude_edit_reaches_codex_pull_and_codex_patch_reaches_claude_prompt_notice()
     // Re-running tail_once with no new lines publishes 0 items (offset persisted).
     assert_eq!(tail_once(&keep, &codex_home, now + 1.0).unwrap(), 0);
 
+    // This assertion exercises the ordinary collision push after the welcome brief.
+    store.mark_briefed("claude-1", now).unwrap();
     let mut prompt_out = Vec::new();
     let delivered = deliver_on_prompt_at(
         &keep,

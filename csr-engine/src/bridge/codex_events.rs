@@ -11,6 +11,27 @@ use anyhow::Result;
 use serde_json::{json, Value};
 use std::{fmt::Write, path::Path};
 
+/// Tagged response items can include harness-supplied user-role instructions. The
+/// UserMessage completion contains exactly the accepted input and carries its turn id.
+/// Historical rollouts without content provenance only have the response item.
+pub(super) fn user_prompt(record: &Value) -> Option<String> {
+    let p = &record["payload"];
+    if record["type"] == "event_msg"
+        && p["type"] == "item_completed"
+        && p["item"]["type"] == "UserMessage"
+    {
+        return extract_message_text(&p["item"]["content"]);
+    }
+    if record["type"] == "response_item"
+        && p["type"] == "message"
+        && p["role"] == "user"
+        && p["internal_chat_message_metadata_passthrough"]["content_item_kinds"].is_null()
+    {
+        return extract_message_text(&p["content"]);
+    }
+    None
+}
+
 /// Code-mode rollouts emit completed file changes as well as patch requests. Only older CLIs
 /// need the request-side capture, which cannot tell whether a patch was actually applied.
 pub(super) fn has_completed_edits(version: &Value) -> bool {
