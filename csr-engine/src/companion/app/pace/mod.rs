@@ -743,6 +743,8 @@ pub async fn new_chapter(cx: &Ctx, why: &str) -> Result<Chapter> {
     };
     cx.store
         .set(&cx.sid, "chapter", &serde_json::to_value(&chapter)?)?;
+    cx.store.delete(&cx.sid, "typedPastInARow")?;
+    cx.store.delete(&cx.sid, "looksToSkip")?;
     let interactive = cx.session.lock().ok().and_then(|s| s.interactive);
     let record = json!({
         "kind": "chapter", "at": at / 1000., "session": cx.sid, "why": why,

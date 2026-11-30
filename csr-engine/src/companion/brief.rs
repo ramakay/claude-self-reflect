@@ -1,7 +1,7 @@
 use super::{
     agents, array, coach,
     db::Db,
-    dreams, note, num,
+    dream_verdict, dreams, note, num,
     paths::{self, Paths},
     recall, send,
     session::Session,
@@ -193,28 +193,77 @@ pub fn dream_rows(dreams: &[Value]) -> Vec<String> {
     let mut rows = vec![
         String::new(),
         concat!(
-            "Dreams already offered here, and what the person answered ",
-            "(where they said why, their own words):"
+            "Dreams already offered here, and what happened ",
+            "(where the person or agent said why, their exact words):"
         )
         .into(),
     ];
     rows.extend(dreams.iter().map(|d| {
+        let answer = d["answer"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("no answer");
+        let label = d["label"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .or_else(|| dream_verdict::parse_answer(answer).map(|(_, l)| l.as_str()))
+            .unwrap_or(answer);
         let said = d["said"]
             .as_str()
             .filter(|s| !s.is_empty())
             .map(|s| format!(": you said {}", recall::quoted(s, 200)))
             .unwrap_or_default();
+        let premise = if d["premise_wrong"].as_bool() == Some(true) {
+            " (premise wrong)"
+        } else {
+            ""
+        };
+        let words = d["words"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(|s| format!(" {}", recall::quoted(s, dream_verdict::MAX_WORDS_CHARS)))
+            .unwrap_or_default();
         format!(
-            "- {}: {} [{}{said}]",
+            "- {}: {} [{label}{said}]{premise}{words}",
             recall::date(num(&d["at"]), "%m-%d"),
             recall::quoted(string(&d["line"]), 200),
-            d["answer"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .unwrap_or("no answer")
         )
     }));
     rows
+}
+
+pub const REFUTED_PREMISES_HEAD: &str = "Refuted premises (do not reuse):";
+
+pub fn refuted_premise_rows(premises: &[dream_verdict::StoredPremise], now: f64) -> Vec<String> {
+    let fresh = dream_verdict::fresh_premises(premises, "", now);
+    if fresh.is_empty() {
+        return vec![];
+    }
+    let mut rows = vec![String::new(), REFUTED_PREMISES_HEAD.into()];
+    for p in fresh {
+        let fact = recall::quoted(&p.fact, 240);
+        let source = p.source.trim();
+        let date = p.date.trim();
+        let meta = match (source.is_empty(), date.is_empty()) {
+            (false, false) => format!(" ({source}, {date})"),
+            (false, true) => format!(" ({source})"),
+            (true, false) => format!(" ({date})"),
+            (true, true) => String::new(),
+        };
+        rows.push(format!("- {fact}{meta}"));
+    }
+    rows
+}
+
+pub fn feedback_rows(paths: &Paths, root: &str, now: f64) -> Vec<String> {
+    let mut out = vec![];
+    let mut log = dreams::DreamLog::default();
+    log.poll(paths);
+    let dreams = log.dreams(root);
+    out.extend(dream_rows(&dreams[..dreams.len().min(8)]));
+    let premises = dream_verdict::load_refuted_premises(paths, root, now);
+    out.extend(refuted_premise_rows(&premises, now));
+    out
 }
 #[derive(Debug)]
 pub struct Built {
@@ -531,10 +580,7 @@ pub fn brief(db: &Db, paths: &Paths, root: &Path, sid: &str, now: f64) -> String
         }
     }
     out.extend(past_rows(&voice_and_lines(db, paths, sid, now).1, now));
-    let mut log = dreams::DreamLog::default();
-    log.poll(paths);
-    let dreams = log.dreams(&root.to_string_lossy());
-    out.extend(dream_rows(&dreams[..dreams.len().min(8)]));
+    out.extend(feedback_rows(paths, &root.to_string_lossy(), now));
     let envelope = agents::context_envelope(&agents, sid);
     if !envelope.is_empty() {
         out.extend([String::new(), envelope]);
@@ -571,5 +617,47 @@ mod ranking_tests {
         let rows = past_rows(&chosen, now);
         assert!(!rows[2].contains("context only"));
         assert!(rows[4].contains("40 days old: context only"));
+    }
+
+    #[test]
+    fn dream_rows_and_refuted_premise_rows_format_verdicts_and_ttl() {
+        let now = 1_796_052_000.;
+        let d = serde_json::json!({
+            "at": now,
+            "line": "What if we gated output ceilings?",
+            "answer": "claude_rejected",
+            "label": "rejected",
+            "premise_wrong": true,
+            "words": "already finished",
+        });
+        let rows = dream_rows(&[d]);
+        let joined = rows.join("\n");
+        assert!(joined.contains("[rejected] (premise wrong)"));
+        assert!(joined.contains("“already finished”"));
+
+        let premises = vec![
+            dream_verdict::StoredPremise {
+                fact: "codex reports usage at turn end".into(),
+                source: "dream:1si8ez8:tpa6lr".into(),
+                date: "2026-11-29".into(),
+                repo: None,
+                dream_id: None,
+                at: now - 86_400.,
+            },
+            dream_verdict::StoredPremise {
+                fact: "expired premise".into(),
+                source: "dream:old:1".into(),
+                date: "2026-10-01".into(),
+                repo: None,
+                dream_id: None,
+                at: now - 40. * 86_400.,
+            },
+        ];
+        let p_rows = refuted_premise_rows(&premises, now).join("\n");
+        assert!(p_rows.contains(REFUTED_PREMISES_HEAD));
+        assert!(
+            p_rows.contains("“codex reports usage at turn end” (dream:1si8ez8:tpa6lr, 2026-11-29)")
+        );
+        assert!(!p_rows.contains("expired premise"));
     }
 }

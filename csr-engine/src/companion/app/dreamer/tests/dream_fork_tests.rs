@@ -891,3 +891,46 @@ async fn a_look_that_found_no_dream_still_writes_the_thread_counts_even_when_all
         "nothing was named, so nothing was written"
     );
 }
+
+#[tokio::test]
+async fn milestone_t2_2_new_chapter_resets_skip_trap() {
+    let r = rig(replies(&["dream: none".into()]));
+    let cx = r.cx();
+    let outside: Arc<dyn outside::Outside> = r.out.clone();
+    install(&cx, &outside);
+    r.put(SID, "pace", json!({"session": SID, "claude": 2_000_000}));
+    let _ = pace::chapter_of(&cx).await.unwrap();
+
+    for i in 1..=4 {
+        let note = json!({
+            "id": format!("dream:skip:{i}"),
+            "kind": "dream",
+            "line": DREAM_LINE,
+            "at": NOW,
+        });
+        typed_past(&cx, &note).await.unwrap();
+    }
+    assert_eq!(answers::SKIP_MAX, 4.);
+    assert_eq!(count(&cx, "typedPastInARow"), 4.);
+    assert_eq!(count(&cx, "looksToSkip"), 4.);
+
+    look::dream(&cx, 100., 6., None, look::Trigger::Main)
+        .await
+        .unwrap();
+    let skipped = r.looks().pop().unwrap();
+    assert_eq!(skipped["outcome"], "skip");
+    assert_eq!(skipped["every"], num(pace::FIRST_EVERY));
+    assert_eq!(count(&cx, "looksToSkip"), 3.);
+
+    pace::new_chapter(&cx, "two hours").await.unwrap();
+    assert_eq!(count(&cx, "typedPastInARow"), 0.);
+    assert_eq!(count(&cx, "looksToSkip"), 0.);
+
+    look::dream(&cx, 100., 6., None, look::Trigger::Main)
+        .await
+        .unwrap();
+    let next = r.looks().pop().unwrap();
+    assert_ne!(next["outcome"], "skip");
+    assert_eq!(next["outcome"], "none");
+    assert_eq!(r.forks().len(), 1);
+}

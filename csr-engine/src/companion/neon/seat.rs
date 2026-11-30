@@ -182,7 +182,7 @@ impl Seat {
         if !at.is_some_and(|t| (0.0..=600.0).contains(&(now - t))) {
             return Err("neon-denied:stale meter");
         }
-        if super::weekly_left(&group).ok_or("neon-denied:unknown meter")? <= 0.2 {
+        if super::weekly_left(&group, now).ok_or("neon-denied:unknown meter")? <= 0.2 {
             return Err("neon-denied:Gemini ≥80% used");
         }
         if crate::redact::scrub_disabled() {

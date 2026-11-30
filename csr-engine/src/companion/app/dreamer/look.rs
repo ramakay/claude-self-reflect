@@ -407,11 +407,18 @@ async fn look(
     let usual = usual_steps(cx);
     let mut pace = pace_of(cx);
     let mut reason: Option<String> = None;
+    let outside = out(cx);
+    let neon = outside.neon();
+    let neon_writes = neon
+        .as_ref()
+        .is_some_and(|seat| !crate::companion::neon::claude_dream_writer(&seat.paths));
+    let reader = if neon_writes { "neon" } else { "claude" };
     let opening = chapter_of(cx).await?;
     if !may_look(&opening) {
         // The chapter's dreams are spent: no look until the next compaction starts a new one.
         let chapter = own_chapter(spreadout(agent, base, usual)).await?;
-        let extra = more(cx, &pace, last_step, began, &reason, trigger);
+        let mut extra = more(cx, &pace, last_step, began, &reason, trigger);
+        extra.insert("reader".into(), json!(reader));
         return look_came_to(cx, tenure, "spent", &chapter, base, 0., None, extra).await;
     }
     let skip = count(cx, "looksToSkip");
@@ -421,8 +428,9 @@ async fn look(
         }
         cx.store
             .set(&cx.sid, "looksToSkip", &json!(int(skip - 1.)))?;
-        let chapter = own_chapter(spreadout(agent, base, usual)).await?;
-        let extra = more(cx, &pace, last_step, began, &reason, trigger);
+        let chapter = own_chapter(soonish(agent, base)).await?;
+        let mut extra = more(cx, &pace, last_step, began, &reason, trigger);
+        extra.insert("reader".into(), json!(reader));
         return look_came_to(cx, tenure, "skip", &chapter, base, 0., None, extra).await;
     }
     if is_busy(cx) {
@@ -430,14 +438,10 @@ async fn look(
         own_chapter(soonish(agent, base)).await?;
         return Ok(());
     }
-    let outside = out(cx);
-    let neon = outside.neon();
-    let neon_writes = neon
-        .as_ref()
-        .is_some_and(|seat| !crate::companion::neon::claude_dream_writer(&seat.paths));
     if neon.is_none() && !can_afford(&pace, last_step) {
         let chapter = own_chapter(soonish(agent, base)).await?;
-        let extra = more(cx, &pace, last_step, began, &reason, trigger);
+        let mut extra = more(cx, &pace, last_step, began, &reason, trigger);
+        extra.insert("reader".into(), json!(reader));
         return look_came_to(cx, tenure, "budget", &chapter, base, 0., None, extra).await;
     }
     let full = (outside.brief(&cwd, &session, cx.clock.now()).await).unwrap_or_default();
@@ -478,7 +482,8 @@ async fn look(
     let news = has_news(&now, &before) || !reported.is_empty() || asked_news;
     if !first && !news {
         let chapter = own_chapter(soonish(agent, base)).await?;
-        let extra = more(cx, &pace, last_step, began, &reason, trigger);
+        let mut extra = more(cx, &pace, last_step, began, &reason, trigger);
+        extra.insert("reader".into(), json!(reader));
         return look_came_to(cx, tenure, "quiet", &chapter, base, 0., None, extra).await;
     }
     let seen = strings(cx, MACHINE, "seenDreams");

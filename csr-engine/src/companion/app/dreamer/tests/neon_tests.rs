@@ -420,3 +420,407 @@ async fn asked_news_gate_respects_cooldown_quiet_and_host_unchanged() {
     assert_eq!(host.r.forks().len(), 1);
     assert_eq!(host.r.looks().pop().unwrap()["outcome"], "quiet");
 }
+
+#[tokio::test]
+async fn milestone_t2_2_pre_reader_exits_name_the_reader() {
+    let neon_spent = Trial::new(true);
+    let now_ms = neon_spent.r.cx().clock.now();
+    neon_spent.r.put(
+        SID,
+        "chapter",
+        json!({"session": SID, "started": now_ms, "steps": 10, "due": 6, "looks": 5, "shown": 5, "adopted": 0}),
+    );
+    neon_spent.look().await;
+    let spent = neon_spent.r.looks().pop().unwrap();
+    assert_eq!(spent["outcome"], "spent");
+    assert_eq!(spent["reader"], "neon");
+    assert!(neon_spent.output("calls").is_empty());
+    crate::companion::dreams::keep(&neon_spent.seat.paths, &spent).unwrap();
+    assert!(!neon_spent
+        .seat
+        .paths
+        .kept_file("neon/looks", SID)
+        .unwrap()
+        .exists());
+
+    let neon_skip = Trial::new(true);
+    let now_ms = neon_skip.r.cx().clock.now();
+    neon_skip.r.put(
+        SID,
+        "chapter",
+        json!({"session": SID, "started": now_ms, "steps": 10, "due": 6, "looks": 1, "shown": 0, "adopted": 0}),
+    );
+    neon_skip.r.put(SID, "looksToSkip", json!(2));
+    neon_skip.look().await;
+    let skip = neon_skip.r.looks().pop().unwrap();
+    assert_eq!(skip["outcome"], "skip");
+    assert_eq!(skip["reader"], "neon");
+    assert!(neon_skip.output("calls").is_empty());
+
+    let neon_quiet = Trial::new(true);
+    let now_ms = neon_quiet.r.cx().clock.now();
+    neon_quiet.r.put(
+        SID,
+        "chapter",
+        json!({"session": SID, "started": now_ms, "steps": 10, "due": 6, "looks": 1, "shown": 0, "adopted": 0}),
+    );
+    neon_quiet.r.put(SID, "briefFacts", json!(facts(BRIEF)));
+    neon_quiet.look().await;
+    let quiet = neon_quiet.r.looks().pop().unwrap();
+    assert_eq!(quiet["outcome"], "quiet");
+    assert_eq!(quiet["reader"], "neon");
+    assert!(neon_quiet.output("calls").is_empty());
+
+    let claude_spent = Trial::new(false);
+    let now_ms = claude_spent.r.cx().clock.now();
+    claude_spent.r.put(
+        SID,
+        "chapter",
+        json!({"session": SID, "started": now_ms, "steps": 10, "due": 6, "looks": 5, "shown": 5, "adopted": 0}),
+    );
+    claude_spent.look().await;
+    let spent = claude_spent.r.looks().pop().unwrap();
+    assert_eq!(spent["outcome"], "spent");
+    assert_eq!(spent["reader"], "claude");
+    assert!(claude_spent.r.forks().is_empty());
+
+    let claude_skip = Trial::new(false);
+    let now_ms = claude_skip.r.cx().clock.now();
+    claude_skip.r.put(
+        SID,
+        "chapter",
+        json!({"session": SID, "started": now_ms, "steps": 10, "due": 6, "looks": 1, "shown": 0, "adopted": 0}),
+    );
+    claude_skip.r.put(SID, "looksToSkip", json!(2));
+    claude_skip.look().await;
+    let skip = claude_skip.r.looks().pop().unwrap();
+    assert_eq!(skip["outcome"], "skip");
+    assert_eq!(skip["reader"], "claude");
+    assert!(claude_skip.r.forks().is_empty());
+
+    let claude_budget = Trial::new(false);
+    claude_budget.look().await;
+    let budget = claude_budget.r.looks().pop().unwrap();
+    assert_eq!(budget["outcome"], "budget");
+    assert_eq!(budget["reader"], "claude");
+    assert!(claude_budget.r.forks().is_empty());
+
+    let claude_quiet = Trial::new(false);
+    let now_ms = claude_quiet.r.cx().clock.now();
+    claude_quiet.r.put(
+        SID,
+        "chapter",
+        json!({"session": SID, "started": now_ms, "steps": 10, "due": 6, "looks": 1, "shown": 0, "adopted": 0}),
+    );
+    claude_quiet
+        .r
+        .put(SID, "pace", json!({"session": SID, "claude": 2_000_000}));
+    claude_quiet.r.put(SID, "briefFacts", json!(facts(BRIEF)));
+    claude_quiet.look().await;
+    let quiet = claude_quiet.r.looks().pop().unwrap();
+    assert_eq!(quiet["outcome"], "quiet");
+    assert_eq!(quiet["reader"], "claude");
+    assert!(claude_quiet.r.forks().is_empty());
+}
+
+#[tokio::test]
+async fn milestone_t2_2_weekly_reset_past_allows_neon_look() {
+    let future = Trial::new(true);
+    let now = future.r.cx().clock.now() / 1000.;
+    fs::write(
+        future.seat.paths.keep.join("agy-usage.json"),
+        json!({
+            "at": now - 60.,
+            "groups": [{
+                "name": "Gemini Models",
+                "buckets": [{"window": "weekly", "left": 0.15, "resets": now + 3600.}]
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    future.look().await;
+    assert!(future.output("calls").is_empty());
+    assert_eq!(
+        future.r.looks().pop().unwrap()["outcome"],
+        "neon-denied:Gemini ≥80% used"
+    );
+
+    let past = Trial::new(true);
+    let now = past.r.cx().clock.now() / 1000.;
+    fs::write(
+        past.seat.paths.keep.join("agy-usage.json"),
+        json!({
+            "at": now - 60.,
+            "groups": [{
+                "name": "Gemini Models",
+                "buckets": [{"window": "weekly", "left": 0.15, "resets": now - 1.}]
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    past.look().await;
+    assert_eq!(past.output("calls").lines().count(), 1);
+    let record = past.r.looks().pop().unwrap();
+    assert_eq!(record["reader"], "neon");
+    assert_eq!(record["outcome"], "none");
+    assert_eq!(record["same_page"]["line"], "You asked for a test.");
+}
+
+#[test]
+fn milestone_t2_3_verdict_keeps_only_verbatim_words_and_flags_premise_on_built() {
+    use crate::companion::{
+        brief,
+        dream_verdict::{
+            answer_row, guard_words, load_refuted_premises, parse_verdict, prompt_for, record,
+            RefutedFact, Verdict, VerdictBy, VerdictLabel,
+        },
+        dreams::{self, DreamLog},
+    };
+
+    let d = tempfile::tempdir().unwrap();
+    let paths = Paths::new(d.path().into());
+    let now = 1_796_052_000.;
+    let repo = "/repo";
+
+    // 1. Dream dream:1si8ez8:tpa6lr + reply containing "already finished" -> rejected with words.
+    let dream_text = "What if we gated output ceilings on git progress?";
+    let reply = "Both Codex runs had already finished before we checked, because Codex reports usage once at turn end.";
+    let verdict_prompt = prompt_for(dream_text, reply);
+    assert!(verdict_prompt.contains(dream_text));
+    assert!(verdict_prompt.contains(reply));
+    assert!(verdict_prompt.contains("premise_wrong"));
+
+    let model_rejected = r#"{"label":"rejected","premise_wrong":false,"words":"already finished","refuted_fact":null}"#;
+    let rejected = parse_verdict(model_rejected, reply).unwrap();
+    assert_eq!(rejected.label, VerdictLabel::Rejected);
+    assert_eq!(rejected.words.as_deref(), Some("already finished"));
+    assert!(!rejected.premise_wrong);
+
+    dreams::keep(
+        &paths,
+        &json!({
+            "kind": "dream",
+            "id": "dream:1si8ez8:tpa6lr",
+            "session": "s1",
+            "repo": repo,
+            "at": now - 600.,
+            "line": dream_text,
+        }),
+    )
+    .unwrap();
+    dreams::keep(
+        &paths,
+        &json!({
+            "kind": "answer",
+            "id": "dream:1si8ez8:tpa6lr",
+            "answer": "sent",
+            "by": "prompt",
+            "at": now - 500.,
+        }),
+    )
+    .unwrap();
+    let row = record(
+        &paths,
+        "dream:1si8ez8:tpa6lr",
+        VerdictBy::Claude,
+        &rejected,
+        reply,
+        Some(repo),
+        now - 400.,
+    )
+    .unwrap();
+    assert_eq!(row["kind"], "answer");
+    assert_eq!(row["id"], "dream:1si8ez8:tpa6lr");
+    assert_eq!(row["answer"], "claude_rejected");
+    assert_eq!(row["by"], "claude");
+    assert_eq!(row["label"], "rejected");
+    assert_eq!(row["words"], "already finished");
+
+    // 2. A `built` verdict with `premise_wrong: true` keeps its `refuted_fact`.
+    let built_reply = "Built the split cache, though a key prefix cannot split the dashboard_snapshot_cache single row.";
+    let fact = RefutedFact {
+        fact: "a key prefix cannot split the dashboard_snapshot_cache single row".into(),
+        source: "dream:1vgcbz2:tno97j".into(),
+        date: "2026-11-29".into(),
+    };
+    let built = Verdict {
+        label: VerdictLabel::Built,
+        premise_wrong: true,
+        words: Some("a key prefix cannot split the dashboard_snapshot_cache single row".into()),
+        refuted_fact: Some(fact.clone()),
+    };
+    dreams::keep(
+        &paths,
+        &json!({
+            "kind": "dream",
+            "id": "dream:1vgcbz2:tno97j",
+            "session": "s1",
+            "repo": repo,
+            "at": now - 300.,
+            "line": "What if dashboard_snapshot_cache used a key prefix?",
+        }),
+    )
+    .unwrap();
+    let built_row = dreams::keep_verdict(
+        &paths,
+        "dream:1vgcbz2:tno97j",
+        VerdictBy::Claude,
+        &built,
+        built_reply,
+        Some(repo),
+        now - 200.,
+    )
+    .unwrap();
+    assert_eq!(built_row["answer"], "claude_built");
+    assert_eq!(built_row["premise_wrong"], true);
+    assert_eq!(built_row["refuted_fact"]["fact"], fact.fact);
+    let stored_premises = load_refuted_premises(&paths, repo, now);
+    assert_eq!(stored_premises.len(), 1);
+    assert_eq!(stored_premises[0].fact, fact.fact);
+
+    // 3. Words not in the reply become None; >300 chars also become None.
+    assert_eq!(
+        guard_words(reply, Some("invented words not in reply")),
+        None
+    );
+    let hallucinated = parse_verdict(
+        r#"{"label":"rejected","premise_wrong":false,"words":"invented words not in reply","refuted_fact":null}"#,
+        reply,
+    )
+    .unwrap();
+    assert_eq!(hallucinated.words, None);
+    let hallucinated_row = answer_row("dream:1si8ez8:tpa6lr", VerdictBy::Codex, &hallucinated, now);
+    assert_eq!(hallucinated_row["answer"], "codex_rejected");
+    assert!(hallucinated_row["words"].is_null());
+
+    // 4. DreamLog and brief::dream_rows surface the recorded verdict rows.
+    let mut log = DreamLog::default();
+    log.poll(&paths);
+    let indexed = log.dreams(repo);
+    let rendered = brief::dream_rows(&indexed).join("\n");
+    assert!(rendered.contains("[rejected]"), "{rendered}");
+    assert!(rendered.contains("already finished"), "{rendered}");
+    assert!(rendered.contains("[built] (premise wrong)"), "{rendered}");
+}
+
+#[test]
+fn milestone_t2_3_next_prompt_carries_verdict_words_and_refuted_premises() {
+    use crate::companion::{
+        brief,
+        dream_verdict::{record, StoredPremise, Verdict, VerdictBy, VerdictLabel, REFUTED_FILE},
+        dreams,
+    };
+
+    let d = tempfile::tempdir().unwrap();
+    let paths = Paths::new(d.path().into());
+    let now = 1_796_052_000.;
+    let repo = "/repo";
+
+    // Seed 12 premises in <keep>/refuted-premises.json: 2 older than 30 days, 10 fresh.
+    let mut seeded = vec![
+        StoredPremise {
+            fact: "stale premise older than 31 days".into(),
+            source: "dream:old:1".into(),
+            date: "2026-10-20".into(),
+            repo: Some(repo.into()),
+            dream_id: None,
+            at: now - 31. * 86_400.,
+        },
+        StoredPremise {
+            fact: "stale premise older than 45 days".into(),
+            source: "dream:old:2".into(),
+            date: "2026-10-05".into(),
+            repo: Some(repo.into()),
+            dream_id: None,
+            at: now - 45. * 86_400.,
+        },
+    ];
+    for i in 1_u32..=10 {
+        seeded.push(StoredPremise {
+            fact: format!("fresh refuted premise #{i:02}"),
+            source: format!("dream:fresh:{i:02}"),
+            date: format!("2026-11-{:02}", 20 + i),
+            repo: Some(repo.into()),
+            dream_id: None,
+            at: now - f64::from(i) * 86_400.,
+        });
+    }
+    fs::create_dir_all(&paths.keep).unwrap();
+    fs::write(
+        paths.keep.join(REFUTED_FILE),
+        serde_json::to_string(&seeded).unwrap(),
+    )
+    .unwrap();
+
+    // Seed 1 rejected dream with verbatim words via dreams.jsonl.
+    let reply = "Declining: both runs had already finished before the ceiling check ran.";
+    let verdict = Verdict {
+        label: VerdictLabel::Rejected,
+        premise_wrong: false,
+        words: Some("both runs had already finished".into()),
+        refuted_fact: None,
+    };
+    dreams::keep(
+        &paths,
+        &json!({
+            "kind": "dream",
+            "id": "dream:1si8ez8:tpa6lr",
+            "session": "s1",
+            "repo": repo,
+            "at": now - 1200.,
+            "line": "What if we gated output ceilings on git progress?",
+        }),
+    )
+    .unwrap();
+    record(
+        &paths,
+        "dream:1si8ez8:tpa6lr",
+        VerdictBy::Claude,
+        &verdict,
+        reply,
+        Some(repo),
+        now - 600.,
+    )
+    .unwrap();
+
+    let feedback = brief::feedback_rows(&paths, repo, now).join("\n");
+    let full_brief = format!("{BRIEF}\n{feedback}");
+    let claude_prompt = dream_prompt(&full_brief, &[], &[], &[], "", &[]);
+    let neon_prompt = neon_dream_prompt(&full_brief, &[], &[], &[], "", &[]);
+
+    for (reader, prompt) in [("claude", &claude_prompt), ("neon", &neon_prompt)] {
+        assert!(
+            prompt.contains("Refuted premises (do not reuse):"),
+            "{reader} prompt missing refuted premises header"
+        );
+        assert!(
+            prompt.contains("Learn from their no"),
+            "{reader} prompt missing Learn from their no rule"
+        );
+        assert!(
+            prompt.contains("[rejected]"),
+            "{reader} prompt missing [rejected] label"
+        );
+        assert!(
+            prompt.contains("both runs had already finished"),
+            "{reader} prompt missing rejected dream words"
+        );
+        for i in 1_u32..=10 {
+            let needle = format!(
+                "“fresh refuted premise #{i:02}” (dream:fresh:{i:02}, 2026-11-{:02})",
+                20 + i
+            );
+            assert!(prompt.contains(&needle), "{reader} prompt missing {needle}");
+        }
+        assert!(
+            !prompt.contains("stale premise older than 31 days"),
+            "{reader} prompt leaked 31d stale premise"
+        );
+        assert!(
+            !prompt.contains("stale premise older than 45 days"),
+            "{reader} prompt leaked 45d stale premise"
+        );
+    }
+}
