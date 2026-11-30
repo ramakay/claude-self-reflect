@@ -18,9 +18,9 @@ Earlier here
 4h ago · Verify companion history …
 ✓ 5h ago · Verify companion histor…
 → 6h ago · Verify companion histor…
-Claude · 48% of the week left ·
+Claude · 48% of the week left
 resets in 3d 22h
-Codex · 59% of the week left ·
+Codex · 59% of the week left
 resets in 3d 22h
 Gemini · no reading
 Bridge · 3 agents · 0 for Claude

@@ -544,8 +544,9 @@ pub fn deliver_on_prompt_at(
             store::ensure_enrolled(&store, &room, &origin, agent, now),
             Ok(true)
         );
+        // Every prompt that carries a model records it, so the row follows a `/model` switch.
+        let _ = super::lead::observe_model(&store, &origin, input.model.as_deref());
         if enrolled {
-            let _ = super::lead::observe_model(&store, &origin, input.model.as_deref());
             let _ = store.begin_turn(&room, &origin, &turn_key, input.prompt.as_deref(), now);
         }
 

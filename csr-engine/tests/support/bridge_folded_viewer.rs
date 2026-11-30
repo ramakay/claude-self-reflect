@@ -1,5 +1,8 @@
 use super::*;
-use csr_engine::companion::{bridge_view::load_snapshot, png};
+use csr_engine::companion::{
+    bridge_view::{load_snapshot, BridgeLane},
+    png,
+};
 
 fn crowded_room() -> Room {
     let room = Room::new(true);
@@ -70,9 +73,12 @@ fn crowded_bridge_puts_the_viewer_at_the_hub_and_omits_the_marker_for_an_absent_
     assert_eq!(bridge.card.folded_nodes, 4);
     assert_eq!(bridge.card.nodes.len(), 5);
     assert_eq!(bridge.card.nodes[0].role.as_deref(), Some("lead"));
-    assert!(bridge.card.nodes[1..4]
+    // The Neon reader is kept (it was the first node cut before), so four workers fold, and
+    // the viewer stays last, where "+4 more" is drawn.
+    assert!(bridge.card.nodes[1..3]
         .iter()
         .all(|node| node.role.as_deref() == Some("worker")));
+    assert_eq!(bridge.card.nodes[3].lane, BridgeLane::Neon);
     assert!(bridge.card.nodes[4].is_self);
 
     set_cell_override(Some((26, 58)));

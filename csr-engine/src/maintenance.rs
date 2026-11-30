@@ -450,21 +450,8 @@ fn parse_lsof(output: &std::process::Output) -> Result<Vec<u32>> {
 mod tests {
     use super::*;
 
-    /// A child another test is spawning (fork+exec when it sets PATH) can hold
-    /// an inherited copy of a lock descriptor until its exec, longer under
-    /// load; wait that window out before asserting the lock is free.
-    /// Probes exclusively: a leaked shared copy does not block `active`'s
-    /// shared probe, but it does block the exclusive lock asserted next.
     fn wait_released(dir: &Path) {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while Instant::now() < deadline {
-            if let Ok(file) = File::open(dir.join(LOCK_FILE)) {
-                if FileExt::try_lock_exclusive(&file).is_ok() {
-                    return;
-                }
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        wait_flock_free_for_test(&dir.join(LOCK_FILE));
     }
 
     #[test]
@@ -814,10 +801,21 @@ mod tests {
         while !dir.path().join("ready").exists() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(10));
         }
-        let held = active(dir.path()).is_some();
+        let holder = active(dir.path()).map(|owner| owner.pid);
+        let writer_blocked = try_shared(dir.path()).is_ok_and(|lock| lock.is_none());
+        let maintenance_blocked = MaintenanceLock::acquire_for(dir.path(), Duration::ZERO).is_err();
+        let child_pid = child.id();
         child.kill().unwrap();
-        child.wait().unwrap();
-        assert!(held);
+        assert!(!child.wait().unwrap().success());
+        assert_eq!(holder, Some(child_pid));
+        assert!(
+            writer_blocked,
+            "a live maintenance owner must exclude writers"
+        );
+        assert!(
+            maintenance_blocked,
+            "a live maintenance owner must exclude another maintenance run"
+        );
         assert!(dir.path().join(LOCK_FILE).exists());
         wait_released(dir.path());
         assert!(active(dir.path()).is_none());

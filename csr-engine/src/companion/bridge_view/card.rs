@@ -704,9 +704,11 @@ impl BridgeCardSnapshot {
                 (Some("lead"), _) => 0,
                 (Some("worker"), _) | (Some("orch"), _) => 1,
                 (Some("duck"), _) => 2,
-                (Some("dreamer"), _) => 5,
+                // The Neon dreamer sorts before the idle peers: the peers fold into "+N more"
+                // on the last node, and the dreamer must stay drawn.
+                (Some("dreamer"), _) => 4,
                 (_, true) => 3,
-                _ => 4,
+                _ => 5,
             };
             let lane_rank = match n.lane {
                 BridgeLane::Claude => 0,
@@ -717,16 +719,24 @@ impl BridgeCardSnapshot {
             (role_rank, n.state != "looping, stopped", lane_rank)
         });
         self.folded_nodes = 0;
+        // The viewer and the Neon reader are never folded away.
+        let keeps = |n: &BridgeNode| n.is_self || n.lane == BridgeLane::Neon;
         while self.nodes.len() > 5 {
             let Some(index) = self
                 .nodes
                 .iter()
-                .rposition(|n| !n.is_self && n.routing_rank != Some(1))
-                .or_else(|| self.nodes.iter().rposition(|n| !n.is_self))
+                .rposition(|n| !keeps(n) && n.routing_rank != Some(1))
+                .or_else(|| self.nodes.iter().rposition(|n| !keeps(n)))
             else {
                 break;
             };
             self.folded_nodes += self.nodes.remove(index).session_count();
+        }
+        // "+N more" is drawn on the last node. It must not read as the dreamer's, so when the
+        // Neon reader came last, a peer takes the last place.
+        let len = self.nodes.len();
+        if self.folded_nodes > 0 && len > 1 && self.nodes[len - 1].lane == BridgeLane::Neon {
+            self.nodes.swap(len - 2, len - 1);
         }
     }
 }
@@ -924,18 +934,21 @@ impl BridgeSnapshot {
             let observer_hit = observers.get(sid);
             let is_duck = !sid.is_empty() && room_ctx.ducks.contains(sid);
 
-            let model = lead_hit
-                .or(observer_hit)
-                .and_then(|info| info.model.clone())
+            // A Claude session's model is read from its own files each time: the usage file,
+            // then the newest assistant entry in its transcript. A stored row or a lead snapshot
+            // may be from before a `/model` switch, so they only fill in when neither has one.
+            let model = (provider == Provider::Claude && !sid.is_empty())
+                .then(|| crate::bridge::lead::current_claude_model(&paths.keep, sid))
+                .flatten()
+                .or_else(|| {
+                    lead_hit
+                        .or(observer_hit)
+                        .and_then(|info| info.model.clone())
+                })
                 .or_else(|| worker_hit.and_then(|w| w.model.clone()))
                 .or_else(|| {
                     (!sid.is_empty())
                         .then(|| room_ctx.session_models.get(sid).cloned())
-                        .flatten()
-                })
-                .or_else(|| {
-                    (provider == Provider::Claude && !sid.is_empty())
-                        .then(|| crate::bridge::lead::recover_claude_from_usage(&paths.keep, sid))
                         .flatten()
                 })
                 .or_else(|| node.model.clone());
@@ -1227,6 +1240,73 @@ mod tests {
             assert_eq!(peer.routing_rank, Some(1));
         }
         assert!(card.nodes[4].is_self, "the fold dropped the viewer");
+    }
+
+    #[test]
+    fn crowded_bridge_folding_keeps_the_neon_reader_and_folds_idle_peers_first() {
+        let mut card = BridgeCardSnapshot::default();
+        card.nodes.clear();
+        let mut lead = BridgeNode::new(BridgeLane::Codex, "", vec!["lead".to_owned()]);
+        lead.role = Some("lead".to_owned());
+        let mut worker = BridgeNode::new(BridgeLane::Codex, "", vec!["worker".to_owned()]);
+        worker.role = Some("worker".to_owned());
+        let mut viewer = BridgeNode::new(BridgeLane::Claude, "", vec!["viewer".to_owned()]);
+        viewer.is_self = true;
+        // Two idle, role-less peers on different lanes, so they stay two nodes.
+        let idle_codex = BridgeNode::new(BridgeLane::Codex, "", vec!["idle-c".to_owned()]);
+        let idle_agy = BridgeNode::new(BridgeLane::Agy, "", vec!["idle-a".to_owned()]);
+        let neon = BridgeNode::new(BridgeLane::Neon, "waiting to read", vec![]);
+        for n in [idle_agy, neon, idle_codex, viewer, worker, lead] {
+            card.nodes.push(n);
+        }
+        card.arrange_nodes();
+        let labels: Vec<_> = card.nodes.iter().map(BridgeNode::full_label).collect();
+        assert!(
+            labels.iter().any(|l| l == "AGY (Neon) · dreamer"),
+            "the Neon reader was folded away: {labels:?}"
+        );
+        assert_eq!(card.nodes.len(), 5);
+        assert_eq!(card.folded_nodes, 1);
+        assert_eq!(card.agent_count, 6);
+        let last = card.nodes.last().unwrap();
+        assert!(
+            last.lane != BridgeLane::Neon && last.role.is_none() && !last.is_self,
+            "the '+1 more' must land on an idle peer: {labels:?}"
+        );
+        assert_eq!(card.nodes[0].role.as_deref(), Some("lead"));
+        assert_eq!(card.nodes[1].role.as_deref(), Some("worker"));
+        assert!(card.nodes[2].is_self);
+        assert_eq!(card.nodes[3].lane, BridgeLane::Neon);
+    }
+
+    #[test]
+    fn crowded_bridge_puts_the_fold_words_on_a_peer_not_on_the_neon_reader() {
+        let mut card = BridgeCardSnapshot::default();
+        card.nodes.clear();
+        let mut lead = BridgeNode::new(BridgeLane::Codex, "", vec!["lead".to_owned()]);
+        lead.role = Some("lead".to_owned());
+        card.nodes.push(lead);
+        for i in 0..3 {
+            let mut worker = BridgeNode::new(BridgeLane::Codex, "", vec![format!("worker-{i}")]);
+            worker.role = Some("worker".to_owned());
+            card.nodes.push(worker);
+        }
+        let mut viewer = BridgeNode::new(BridgeLane::Claude, "", vec!["viewer".to_owned()]);
+        viewer.is_self = true;
+        card.nodes.push(viewer);
+        card.nodes
+            .push(BridgeNode::new(BridgeLane::Neon, "waiting to read", vec![]));
+        card.arrange_nodes();
+        assert_eq!(card.nodes.len(), 5);
+        assert_eq!(card.folded_nodes, 1);
+        assert!(
+            card.nodes.iter().any(|n| n.lane == BridgeLane::Neon),
+            "the Neon reader was folded away"
+        );
+        assert!(
+            card.nodes.last().unwrap().lane != BridgeLane::Neon,
+            "the last node carries '+N more' and must not be the dreamer"
+        );
     }
 
     #[test]

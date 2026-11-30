@@ -796,34 +796,52 @@ fn agy_session_enrolled_via_bridge_join_receives_addressed_item_on_next_pre_invo
     let tmp = tempfile::tempdir().unwrap();
     let home = tmp.path().join("home");
     let repo = tmp.path().join("repo");
+    let keep = home.join(".claude-self-reflect/csr-companion");
     fs::create_dir_all(home.join(".gemini/config")).unwrap();
     fs::create_dir_all(home.join(".gemini/antigravity-cli")).unwrap();
     fs::create_dir_all(&repo).unwrap();
     init_git_repo(&repo);
 
-    // 1. `bridge on` reminds already-running agy sessions to restart (and names `bridge join`).
+    // 1. Explicit opt-in on a fresh home names Google and installs the agy bridge.
     let mcp_config = home.join(".gemini/config/mcp_config.json");
     fs::write(&mcp_config, "").unwrap();
+    assert!(!keep.join(scope::SWITCH).exists());
+    assert!(!keep.join("bridge.toml").exists());
     let on_out = Command::new(bin())
         .args(["companion", "bridge", "on"])
         .env("HOME", &home)
+        .env("CODEX_HOME", home.join(".codex"))
+        .env("PATH", home.join("bin"))
         .env_remove("CSR_NO_BRIDGE")
         .output()
         .unwrap();
-    assert!(on_out.status.success());
+    assert!(on_out.status.success(), "explicit bridge opt-in failed");
+    assert!(keep.join("bridge.toml").is_file());
+    let consent: Value =
+        serde_json::from_slice(&fs::read(keep.join(scope::SWITCH)).unwrap()).unwrap();
+    assert_eq!(consent["on"], true);
+    assert_eq!(consent["vendors"], json!(["agy"]));
+    let on_stdout = String::from_utf8_lossy(&on_out.stdout);
+    assert!(on_stdout.contains("Receiving vendors: Google (agy / Neon)."));
     let config: Value = serde_json::from_slice(&fs::read(mcp_config).unwrap()).unwrap();
     assert!(config["mcpServers"]["claude-self-reflect"]["command"]
         .as_str()
         .unwrap()
         .ends_with("csr-engine"));
-    let on_stdout = String::from_utf8_lossy(&on_out.stdout);
+    let hooks: Value =
+        serde_json::from_slice(&fs::read(home.join(".gemini/config/hooks.json")).unwrap()).unwrap();
+    assert!(hooks["csr-bridge"]["PreInvocation"][0]["command"]
+        .as_str()
+        .unwrap()
+        .ends_with(" companion bridge hook agy pre-invocation"));
+    let on_stderr = String::from_utf8_lossy(&on_out.stderr);
     assert!(
-        on_stdout.contains("must restart"),
-        "expected agy restart notice in `bridge on` output: {on_stdout}"
+        on_stderr.contains("must restart"),
+        "expected agy restart notice in bridge on diagnostics"
     );
     assert!(
-        on_stdout.contains("bridge join --provider agy"),
-        "expected manual join hint in `bridge on` output: {on_stdout}"
+        on_stderr.contains("bridge join --provider agy"),
+        "expected agy manual join hint in bridge on diagnostics"
     );
 
     // 2. Manual enrollment path via `csr-engine companion bridge join --provider agy`.
@@ -843,18 +861,13 @@ fn agy_session_enrolled_via_bridge_join_receives_addressed_item_on_next_pre_invo
         .env_remove("CSR_NO_BRIDGE")
         .output()
         .unwrap();
-    assert!(
-        join_out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&join_out.stderr)
-    );
+    assert!(join_out.status.success(), "manual agy bridge join failed");
     let join_val: Value = serde_json::from_slice(&join_out.stdout).unwrap();
     assert_eq!(join_val["joined"], true);
     assert_eq!(join_val["provider"], "agy");
 
     // 3. Peer publishes an addressed item to the manually joined agy session;
     //    it is delivered at the session's very next PreInvocation.
-    let keep = home.join(".claude-self-reflect/csr-companion");
     let (room, worktree) =
         scope::resolve_room(&repo, Instant::now() + Duration::from_secs(5)).unwrap();
     let now = store::now_secs();
@@ -901,8 +914,5 @@ fn agy_session_enrolled_via_bridge_join_receives_addressed_item_on_next_pre_invo
     )
     .unwrap());
     let text = String::from_utf8(hook_out).unwrap();
-    assert!(
-        text.contains("Delivered to manually joined agy session"),
-        "{text}"
-    );
+    assert!(text.contains("Delivered to manually joined agy session"));
 }

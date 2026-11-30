@@ -1059,8 +1059,13 @@ mod tests {
     }
 
     #[test]
-    fn bridge_pending_vendor_hook_does_not_automatically_enroll() {
-        use crate::bridge::{agy, store};
+    fn bridge_pending_vendor_hook_blocks_automatic_enrollment_and_delivery() {
+        use crate::bridge::{
+            agy,
+            item::{ItemKind, Origin, Trust},
+            store,
+        };
+        use std::time::{Duration, Instant};
 
         let dir = tempfile::tempdir().unwrap();
         let keep = dir.path().join("keep");
@@ -1078,24 +1083,77 @@ mod tests {
             .success());
         scope::set_enabled(&keep, true, "setup", &[Provider::Claude]).unwrap();
         let book = store::BridgeStore::open(&store::default_path(&keep)).unwrap();
+        let auto_session = "synthetic-agy-auto-session";
+        let now = store::now_secs();
         let input = agy::AgyHookInput {
-            conversation_id: Some("synthetic-agy-session".into()),
+            conversation_id: Some(auto_session.into()),
             cwd: Some(dir.path().to_string_lossy().into_owned()),
             ..Default::default()
         };
-        let start = || agy::handle_hook_at(&keep, "session-start", &input, &mut Vec::new(), 1.0);
+        let start = || agy::handle_hook_at(&keep, "session-start", &input, &mut Vec::new(), now);
         start().unwrap();
+        assert!(book.session_by_id(auto_session).unwrap().is_none());
+
+        // An explicit join still binds the session. Its automatic hook waits for
+        // named approval even when a peer has already addressed an item to it.
+        let manual_session = "synthetic-agy-manual-session";
+        let manual_input = agy::AgyHookInput {
+            conversation_id: Some(manual_session.into()),
+            invocation_num: Some(1),
+            ..input.clone()
+        };
+        let (room, worktree) =
+            scope::resolve_room(dir.path(), Instant::now() + Duration::from_secs(5)).unwrap();
+        let agy_origin = Origin {
+            provider: Provider::Agy,
+            session: manual_session.into(),
+            worktree: worktree.clone(),
+        };
+        store::explicit_join(&book, &room, &agy_origin, None, now).unwrap();
+        let peer = Origin {
+            provider: Provider::Claude,
+            session: "synthetic-claude-session".into(),
+            worktree,
+        };
+        store::explicit_join(&book, &room, &peer, None, now).unwrap();
+        let summary = "Synthetic note awaiting approval";
+        book.publish(
+            store::PublishRequest {
+                room,
+                origin: peer,
+                kind: ItemKind::Ask,
+                summary: summary.into(),
+                data: json!({}),
+                to: Some(manual_session.into()),
+                body: None,
+                enforce_body_cap: false,
+                trust: Trust::AgentReported,
+                event_key: "pending-vendor-approval".into(),
+                caused_by: None,
+                observed_at: now,
+                ttl_secs: None,
+            },
+            Some(&keep),
+        )
+        .unwrap();
+        let invoke = |at| {
+            let mut out = Vec::new();
+            let delivered =
+                agy::handle_hook_at(&keep, "pre-invocation", &manual_input, &mut out, at).unwrap();
+            (delivered, String::from_utf8(out).unwrap())
+        };
+        let (delivered, output) = invoke(now + 1.);
+        assert!(!delivered);
+        assert_eq!(output.trim(), "{}");
         assert!(book
-            .session_by_id("synthetic-agy-session")
-            .unwrap()
-            .is_none());
+            .has_pending_addressed(manual_session, now + 1.)
+            .unwrap());
 
         scope::set_enabled(&keep, true, "setup", &[Provider::Claude, Provider::Agy]).unwrap();
         start().unwrap();
-        assert!(book
-            .session_by_id("synthetic-agy-session")
-            .unwrap()
-            .is_some());
+        assert!(book.session_by_id(auto_session).unwrap().is_some());
+        let (delivered, output) = invoke(now + 2.);
+        assert!(delivered && output.contains(summary));
     }
 
     #[test]

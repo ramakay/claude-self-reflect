@@ -8,7 +8,7 @@ the star of the pane, as you wanted on
 3 not relevant · 4 ask the agent
 powered by Claude
 What confused the agent
-Misread which pane should change. ·
+Misread which pane should change.
 turn 4
 Should be a skill / memory / tool
 hook: Check the card height after each
@@ -23,8 +23,8 @@ Codex · 59% of the week left · resets
 in 3d 22h
 Gemini · no reading
 Bridge · 3 agents · 0 for Claude
-Claude Code · this session · context
-19% · Compacting · 10s
+Claude Code (Sonnet) · this session
+context 19% · Compacting · 10s
 Codex · +1 more · idle
 Bridge off · w turns it on
  v usage g bridge (0) b theme q close
