@@ -16,6 +16,11 @@ use crate::bridge::{codex, item::Provider, run_state::Run, store};
 
 const POLL: Duration = Duration::from_secs(1);
 const READ_BYTES: u64 = 2 * 1024 * 1024;
+/// File times are stamped from a coarse kernel clock that can lag `now_secs()` by a tick, and
+/// some file systems keep whole seconds. A rollout the worker writes right after the spawn can
+/// therefore read as older than `since`. The session id and each receipt's own timestamp still
+/// decide what counts, so this only widens the file lookup.
+const MTIME_SLACK_SECS: f64 = 2.;
 
 struct Source {
     path: PathBuf,
@@ -91,7 +96,8 @@ impl CodexUsage {
             open
         } else {
             self.source = None;
-            let (path, meta) = codex::worker_rollout(&self.sessions, sid, self.since)?;
+            let (path, meta) =
+                codex::worker_rollout(&self.sessions, sid, self.since - MTIME_SLACK_SECS)?;
             let source = Source {
                 path,
                 inode: meta.ino(),
@@ -217,6 +223,35 @@ mod tests {
         let output_trip = observe_usage("two", json!({"output_tokens":40_000})).unwrap();
         assert_eq!(output_trip.step, Some(2));
         assert_eq!(output_trip.tokens, Some(40_000));
+    }
+
+    #[test]
+    fn a_rollout_stamped_a_few_ms_before_the_start_is_still_found() {
+        let sessions = tempfile::tempdir().unwrap();
+        let path = sessions
+            .path()
+            .join("rollout-2026-11-29T00-00-00-worker.jsonl");
+        let meta = json!({"type":"session_meta", "payload":{"id":"worker"}});
+        let receipt = json!({"type":"token_usage_record", "timestamp":"2999-01-01T00:00:00Z",
+            "payload":{"thread_id":"worker", "response_id":"one", "usage":{"output_tokens":40_000}}});
+        std::fs::write(&path, format!("{meta}\n{receipt}\n")).unwrap();
+        let stamped = std::fs::metadata(&path).unwrap().modified().unwrap();
+        let stamped = stamped.duration_since(std::time::UNIX_EPOCH).unwrap();
+        let tick = Instant::now();
+        let mut usage = CodexUsage {
+            sessions: sessions.path().into(),
+            sid: Some("worker".into()),
+            // The worker started a few ms after the file's time stamp.
+            since: stamped.as_secs_f64() + 0.01,
+            source: None,
+            next: tick,
+            responses: HashMap::new(),
+        };
+        let guard = Guard::new(LoopLimits::default());
+        let trip = usage
+            .poll(&guard, tick, false)
+            .expect("the rollout is found despite the coarse file time");
+        assert_eq!(trip.tokens, Some(40_000));
     }
 
     #[test]
