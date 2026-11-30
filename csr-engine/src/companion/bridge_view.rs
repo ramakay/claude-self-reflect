@@ -57,14 +57,17 @@ pub(super) fn attach_running_tool(
     }
 }
 
+mod balance;
 mod bg_tasks;
 mod card;
 pub(crate) mod children;
 pub(crate) mod node_status;
 mod runs_info;
+pub(crate) mod teams;
 pub use card::{BridgeCardSnapshot, BridgeGauge, BridgeLane, BridgeNode};
 pub use children::BridgeChild;
 pub use runs_info::BridgeRunDetail;
+pub use teams::BridgeTeam;
 mod turns;
 pub use turns::{BridgeContextWindow, BridgeTurnStatus, BridgeTurnView};
 

@@ -315,6 +315,12 @@ pub struct BridgeCardSnapshot {
     /// Background shells and monitors per Claude session: count and when it stops being valid.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub bg: std::collections::BTreeMap<String, (usize, f64)>,
+    /// The Bridge page's load-balancer words (T1.4), heading first; empty when off.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub balance: Vec<String>,
+    /// Open bridge tasks with their leads and bound sessions (T1.3); empty when none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub teams: Vec<super::teams::BridgeTeam>,
     #[serde(skip)]
     session_activity: HashMap<String, (NodeAvailability, Option<f64>, Option<String>)>,
 }
@@ -342,6 +348,8 @@ impl Default for BridgeCardSnapshot {
             routing_lines: Vec::new(),
             children: Vec::new(),
             bg: Default::default(),
+            balance: Vec::new(),
+            teams: Vec::new(),
             session_activity: HashMap::new(),
         }
     }
@@ -782,8 +790,12 @@ impl BridgeSnapshot {
             });
         self.card.include_live_codex(data, repo, bare);
         self.card.bg = Default::default();
+        self.card.teams = Vec::new();
         if self.enabled {
             self.card.bg = super::children::bg(paths, &self.card.nodes, bare, now);
+            if let Some(room) = self.room.as_deref() {
+                self.card.teams = super::teams::load(&store::default_path(&paths.keep), room, now);
+            }
         }
 
         let room_ctx = self
@@ -1030,6 +1042,9 @@ impl BridgeSnapshot {
             };
         }
         self.card.arrange_nodes();
+        if self.enabled {
+            self.card.balance = super::balance::lines(&self.card, &paths.keep);
+        }
         self
     }
 }

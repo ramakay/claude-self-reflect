@@ -650,6 +650,49 @@ fn s2b_bg_shells_count_on_the_lead_line_and_never_show_a_command() {
 }
 
 #[test]
+fn s2c_a_command_moved_to_the_background_after_its_timeout_counts_too() {
+    let fx = Fx::new(&[]);
+    fx.viewer_leads();
+    // One explicit background shell, two commands moved to the background by the timeout
+    // (the id is only in the tool result's words), one of the moved ones then finished.
+    transcript(&fx, VIEWER, 1, &[], 30.);
+    let path = fx
+        .paths
+        .projects
+        .join("-fixture-project")
+        .join(format!("{VIEWER}.jsonl"));
+    let mut text = fs::read_to_string(&path).unwrap();
+    for n in 1..=2 {
+        text.push_str(
+            &json!({"type": "user", "message": {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": format!("toolu_m{n}"), "content": format!(
+                "Command did not complete within its 120s timeout and was moved to the background \
+                 (ID: mvtask{n}). Output is being written to: /tmp/{SECRET}.output. You will be \
+                 notified when it completes.")}]}})
+            .to_string(),
+        );
+        text.push('\n');
+    }
+    text.push_str(
+        &json!({"type": "user", "message": {"role": "user", "content": format!(
+        "<task-notification>\n<task-id>mvtask1</task-id>\n<status>failed</status>\n\
+         <summary>{SECRET}</summary>\n</task-notification>")},
+        "origin": {"kind": "task-notification"}})
+        .to_string(),
+    );
+    text.push('\n');
+    fs::write(&path, text).unwrap();
+    let (home, bridge) = pages(&fx, Theme::Dark, "bg-moved");
+    assert!(home.iter().any(|s| s == "lead · 2 bg"), "{home:?}");
+    for run in home.iter().chain(&bridge) {
+        assert!(
+            !run.contains(SECRET),
+            "a command or path reached the pane: {run}"
+        );
+    }
+}
+
+#[test]
 fn s2b_a_lead_with_bg_shells_and_no_children_says_so() {
     let fx = Fx::new(&[]);
     fx.viewer_leads();
@@ -672,8 +715,9 @@ fn s2b_a_killed_session_stops_counting_ten_minutes_after_its_last_write() {
     );
 }
 
-/// The room lead is the Codex session `peer-codex`.
-fn codex_lead(fx: &Fx) {
+/// The room lead is the Codex session `peer-codex`. `ended`: its record says the lead ended,
+/// as a headless `codex exec` lead does after every turn. It is still the lead.
+fn codex_lead(fx: &Fx, ended: bool) {
     let lead = Origin {
         provider: Provider::Codex,
         session: "peer-codex".into(),
@@ -687,7 +731,7 @@ fn codex_lead(fx: &Fx) {
             "lead": lead,
             "info": {"origin": lead, "harness": "Codex", "model": "gpt-6-astra", "role": "lead",
                      "label": "Codex (gpt-6-astra)"},
-            "observers": {}, "since": fx.now, "ended": false, "handoff": "Fixture",
+            "observers": {}, "since": fx.now, "ended": ended, "handoff": "Fixture",
             "pending": false, "closing_note": "", "launchers": {}
         })
         .to_string(),
@@ -722,9 +766,29 @@ fn check_codex_lead(fx: &Fx, case: &str) {
 
 #[test]
 fn s2b_the_room_lead_draws_lead_and_the_viewer_does_not() {
+    for ended in [false, true] {
+        let fx = Fx::new(&[("peer-codex", Provider::Codex)]);
+        codex_lead(&fx, ended);
+        check_codex_lead(&fx, "lead-codex");
+    }
+}
+
+#[test]
+fn s2b_a_room_with_no_lead_record_draws_no_lead_word() {
     let fx = Fx::new(&[("peer-codex", Provider::Codex)]);
-    codex_lead(&fx);
-    check_codex_lead(&fx, "lead-codex");
+    let (home, bridge) = pages(&fx, Theme::Dark, "no-lead");
+    for shown in [&home, &bridge] {
+        assert!(
+            !shown.iter().any(|s| s == "lead" || s.ends_with(" · lead")),
+            "no lead record, no lead word: {shown:?}"
+        );
+    }
+    // The viewer is the root, as before.
+    let mut pane = fx.pane(Theme::Dark);
+    pane.key("g");
+    runs(&mut pane, fx.now);
+    assert!(top_of(&pane, "you are here") < top_of(&pane, "Codex"));
+    kitty::set_cell_override(None);
 }
 
 /// The top of the first run with these words on the Bridge page.
@@ -740,9 +804,10 @@ fn top_of(pane: &Pane, words: &str) -> f32 {
 }
 
 #[test]
-fn s2b_the_room_lead_is_the_root_and_the_viewer_a_child_you_are_here() {
+fn milestone_t1_2_lead_root_you_are_here() {
+    // An ended lead record is still the lead: the root, with the viewer a child.
     let fx = Fx::new(&[("peer-codex", Provider::Codex)]);
-    codex_lead(&fx);
+    codex_lead(&fx, true);
     for theme in [Theme::Dark, Theme::Light] {
         let mut pane = fx.pane(theme);
         pane.key("g");
@@ -764,19 +829,179 @@ fn s2b_the_room_lead_is_the_root_and_the_viewer_a_child_you_are_here() {
     fx.viewer_leads();
     let mut pane = fx.pane(Theme::Dark);
     pane.key("g");
-    runs(&mut pane, fx.now);
+    let shown = runs(&mut pane, fx.now);
+    let (here, lead) = (top_of(&pane, "you are here"), top_of(&pane, "lead"));
     assert!(
-        top_of(&pane, "you are here") < top_of(&pane, "Codex"),
-        "the viewer that leads is the root"
+        here < top_of(&pane, "Codex"),
+        "the viewer that leads is the root: {shown:?}"
+    );
+    // One node carries both words: `lead` sits under the same icon as `you are here`.
+    assert_eq!(shown.iter().filter(|s| *s == "you are here").count(), 1);
+    assert!(
+        lead > here && lead - here < 90.,
+        "one node carries `lead` and `you are here` ({here} {lead}): {shown:?}"
     );
     kitty::set_cell_override(None);
 }
 
 #[test]
 fn s2b_a_room_lead_that_is_not_enrolled_is_still_drawn_as_lead() {
-    let fx = Fx::new(&[]);
-    codex_lead(&fx);
-    check_codex_lead(&fx, "lead-unenrolled");
+    for ended in [false, true] {
+        let fx = Fx::new(&[]);
+        codex_lead(&fx, ended);
+        check_codex_lead(&fx, "lead-unenrolled");
+    }
+}
+
+/// A Claude transcript whose newest assistant entry runs `model`.
+fn model_transcript(fx: &Fx, session: &str, model: &str) {
+    let dir = fx.paths.projects.join("-fixture-project");
+    fs::create_dir_all(&dir).unwrap();
+    let line = json!({"type": "assistant",
+        "message": {"role": "assistant", "model": model, "content": []}});
+    fs::write(dir.join(format!("{session}.jsonl")), format!("{line}\n")).unwrap();
+}
+
+#[test]
+fn milestone_t1_3_nodes_group_under_their_open_task_and_its_lead() {
+    let fx = Fx::new(&[("peer-codex", Provider::Codex), ("peer-agy", Provider::Agy)]);
+    fx.viewer_leads();
+    let publish =
+        |kind: ItemKind, from: Provider, session: &str, to: &str, summary: &str, at: f64| {
+            fx.db
+                .publish(
+                    PublishRequest {
+                        room: fx.room.clone(),
+                        origin: Origin {
+                            provider: from,
+                            session: session.into(),
+                            worktree: fx.worktree.clone(),
+                        },
+                        kind,
+                        summary: summary.into(),
+                        data: json!({}),
+                        to: Some(to.into()),
+                        body: None,
+                        enforce_body_cap: false,
+                        trust: Trust::Observed,
+                        event_key: format!("{session}-{summary}"),
+                        caused_by: None,
+                        observed_at: at,
+                        ttl_secs: None,
+                    },
+                    None,
+                )
+                .unwrap();
+        };
+    let team = "Build the pane · led by Claude Code (Opus)";
+    // No task yet: no heading, the list is as before.
+    let (_, bridge) = pages(&fx, Theme::Dark, "teams-none");
+    assert!(
+        !bridge.iter().any(|s| s.contains(" · led by ")),
+        "{bridge:?}"
+    );
+    assert!(!bridge.iter().any(|s| s == "Other"), "{bridge:?}");
+
+    publish(
+        ItemKind::Task,
+        Provider::Claude,
+        VIEWER,
+        "peer-codex",
+        "Build the pane",
+        fx.now - 60.,
+    );
+    for theme in [Theme::Dark, Theme::Light] {
+        let mut pane = fx.pane(theme);
+        pane.key("g");
+        let shown = runs(&mut pane, fx.now);
+        assert!(shown.iter().any(|s| s == team), "{team}: {shown:?}");
+        assert!(
+            shown.iter().any(|s| s == "Other"),
+            "nodes bound to no task sit under Other: {shown:?}"
+        );
+        assert!(
+            top_of(&pane, team) < top_of(&pane, "Other"),
+            "the team comes before Other: {shown:?}"
+        );
+    }
+    kitty::set_cell_override(None);
+    pages(&fx, Theme::Dark, "teams");
+    pages(&fx, Theme::Light, "teams");
+    // The worker answers: the task is done and the team is gone.
+    publish(
+        ItemKind::Answer,
+        Provider::Codex,
+        "peer-codex",
+        VIEWER,
+        "Pane built",
+        fx.now - 30.,
+    );
+    let (_, bridge) = pages(&fx, Theme::Dark, "teams-done");
+    assert!(
+        !bridge.iter().any(|s| s.contains(" · led by ")),
+        "{bridge:?}"
+    );
+}
+
+#[test]
+fn milestone_t1_4_load_balancer_in_words_on_the_bridge_page() {
+    let fx = Fx::new(&[("peer-codex", Provider::Codex)]);
+    codex_lead(&fx, false);
+    // Setup's auto hand-off on: the words `bridge status` prints.
+    let config = fx.keep().join("bridge.toml");
+    let text = fs::read_to_string(&config).unwrap();
+    assert!(text.contains("auto_handoff = false"), "{text}");
+    fs::write(
+        &config,
+        text.replace("auto_handoff = false", "auto_handoff = true"),
+    )
+    .unwrap();
+    for theme in [Theme::Dark, Theme::Light] {
+        let (_, bridge) = pages(&fx, theme, "balancer");
+        for want in [
+            "Load balancer · Lead: Codex (Astra)",
+            "Auto lead hand-off: on (below floor + 5 points)",
+            "Week left · Claude no reading · Codex no reading · Gemini no reading",
+        ] {
+            assert!(bridge.iter().any(|s| s == want), "{want}: {bridge:?}");
+        }
+    }
+    // Off says how to turn it on.
+    fs::write(&config, text).unwrap();
+    let (_, bridge) = pages(&fx, Theme::Dark, "balancer-off");
+    assert!(
+        bridge
+            .iter()
+            .any(|s| s == "Auto lead hand-off: off (setup can turn it on)"),
+        "{bridge:?}"
+    );
+}
+
+#[test]
+fn s2c_a_cut_label_draws_the_model_word_alone_on_the_node_map() {
+    let fable = "11111111-aaaa-4aaa-8aaa-fable0000001";
+    let opus = "11111111-aaaa-4aaa-8aaa-opus00000001";
+    let fx = Fx::new(&[
+        (fable, Provider::Claude),
+        (opus, Provider::Claude),
+        ("peer-codex", Provider::Codex),
+        ("peer-agy", Provider::Agy),
+    ]);
+    model_transcript(&fx, fable, "claude-fable-5-2");
+    model_transcript(&fx, opus, "claude-opus-5-5");
+    for theme in [Theme::Dark, Theme::Light] {
+        let (_, bridge) = pages(&fx, theme, "model-word");
+        for word in ["Fable", "Opus"] {
+            assert!(
+                bridge.iter().any(|s| s == word),
+                "{word} missing: {bridge:?}"
+            );
+        }
+        assert!(
+            !bridge.iter().any(|s| s.starts_with("Claude Code…")),
+            "a Claude label was cut to the harness: {bridge:?}"
+        );
+    }
 }
 
 #[test]

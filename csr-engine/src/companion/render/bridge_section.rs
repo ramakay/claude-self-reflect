@@ -13,6 +13,8 @@ pub(super) const BRIDGE_TITLE: &str = "Bridge";
 pub(super) const MIN_HEIGHT: f32 = node_map::FULL_MAP_H + 170.;
 const SECTION: f32 = 24.;
 const STEP: f32 = 17.;
+/// The load-balancer lines sit tighter, so the turns below keep their room at 35 x 30.
+const BALANCE_STEP: f32 = 14.;
 
 enum PageEntry<'a> {
     Node(DetailBlock),
@@ -147,6 +149,7 @@ fn window_lines(b: &BridgeSnapshot, now: f64) -> Vec<String> {
 fn strip_height(b: &BridgeSnapshot) -> f32 {
     44. + node_map::map_height(b)
         + STEP * (extra_windows(b).count() + b.card.routing_lines.len()) as f32
+        + BALANCE_STEP * b.card.balance.len() as f32
 }
 
 fn page_entries<'a>(b: &'a BridgeSnapshot, now: f64) -> Vec<PageEntry<'a>> {
@@ -182,7 +185,7 @@ pub(super) fn bridge_page_plan(
                 PageEntry::Node(block) => {
                     let head = "Nodes";
                     used += block.height()
-                        + if last.as_deref() == Some(head) {
+                        + if last.as_deref() == Some(head) || !b.card.teams.is_empty() {
                             0.
                         } else {
                             SECTION
@@ -284,6 +287,16 @@ pub(super) fn draw_bridge_page(
         );
         at += STEP;
     }
+    for (i, line) in b.card.balance.iter().enumerate() {
+        // The load balancer: a heading, then who leads, each vendor's meter and the runs.
+        let (style, ink) = if i == 0 {
+            (sans(12., t.bold), t.ink)
+        } else {
+            (route_style, t.quiet)
+        };
+        canvas.text(f, &f.fit(line, style, IW), IX, at + 12., style, ink, A::L);
+        at += BALANCE_STEP;
+    }
     for window in window_lines(b, now) {
         canvas.text(f, &window, IX, at + 12., sans(12., t.medium), t.quiet, A::L);
         at += STEP;
@@ -296,8 +309,11 @@ pub(super) fn draw_bridge_page(
         match entry {
             PageEntry::Node(block) => {
                 if last.as_deref() != Some("Nodes") {
-                    canvas.text(f, "Nodes", IX, at + 15., sans(13., t.medium), t.quiet, A::L);
-                    at += SECTION;
+                    // With teams, each group's heading is the section label.
+                    if b.card.teams.is_empty() {
+                        canvas.text(f, "Nodes", IX, at + 15., sans(13., t.medium), t.quiet, A::L);
+                        at += SECTION;
+                    }
                     last = Some("Nodes".to_owned());
                 }
                 at += node_map::draw_detail_block(canvas, f, &block, at, t);
@@ -435,6 +451,7 @@ pub(super) fn bridge_page_text_rows(
     for node in bridge_card::node_lines(b, now, true)
         .into_iter()
         .chain(b.card.routing_lines.iter().cloned())
+        .chain(b.card.balance.iter().cloned())
         .chain(window_lines(b, now))
     {
         out.extend(wrap(&node));

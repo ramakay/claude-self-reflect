@@ -106,7 +106,8 @@ fn crowded_bridge_puts_the_viewer_at_the_hub_and_omits_the_marker_for_an_absent_
                     // The Codex lead is the root. The viewer is a child of it, and the marker
                     // sits under the viewer's own name.
                     let viewer_name = metrics.text_runs.iter().find(|r| {
-                        r.4.starts_with("Claude")
+                        // A name too wide for its column draws the model word alone.
+                        (r.4.starts_with("Claude") || r.4 == "Opus")
                             && (r.0 + r.2 - marker.0 - marker.2).abs() < 12.
                             && (0. ..30.).contains(&(marker.1 - r.1))
                     });
@@ -134,7 +135,7 @@ fn crowded_bridge_puts_the_viewer_at_the_hub_and_omits_the_marker_for_an_absent_
                 );
                 if state == "crowded" {
                     assert!(
-                        labels("Claude Code (Opus)") || labels("(Opus)"),
+                        labels("Claude Code (Opus)") || labels("(Opus)") || labels("Opus"),
                         "the Claude viewer label must fit"
                     );
                 }

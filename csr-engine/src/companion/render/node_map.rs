@@ -5,6 +5,7 @@ use super::instrument::{single, IW, IX};
 use super::instrument_gfx::*;
 use super::theme::{self, Tokens};
 use crate::companion::bridge_view::children::{self, ChildRow};
+use crate::companion::bridge_view::teams;
 use crate::companion::bridge_view::{BridgeNode, BridgeSnapshot};
 
 pub(super) const SINGLE_MAP_H: f32 = 104.;
@@ -45,6 +46,21 @@ pub(crate) fn bus_y(top: f32) -> f32 {
     top + BUS_Y
 }
 
+/// A `Harness (Model)` label that does not fit its column draws the model word alone (`Fable`,
+/// `Opus`): the icon already says the harness, and `Claude Code…` would hide the model. The
+/// word is cut with `…` only when even it does not fit. A label with no model is cut as before.
+fn column_name(f: &Fonts, name: &str, st: St, max_w: f32) -> String {
+    if f.width(name, st) <= max_w {
+        return name.to_owned();
+    }
+    let model = name
+        .strip_suffix(')')
+        .and_then(|n| n.rsplit_once(" ("))
+        .map(|(_, model)| model.trim())
+        .filter(|model| !model.is_empty());
+    f.fit(model.unwrap_or(name), st, max_w)
+}
+
 /// The first 8 characters of a Claude peer's session id, so a second `Claude Code` row says
 /// whose it is. Not for this session, and not for a row that already folds several sessions.
 fn whose(node: &BridgeNode) -> Option<String> {
@@ -68,7 +84,12 @@ pub(super) struct DetailBlock {
     /// Subagent rows under this node, at most `children::MAX_ROWS`, and the count left out.
     subs: Vec<ChildRow>,
     more_subs: usize,
+    /// The team this block opens: `<task title> · led by <lead>`, or `Other` (T1.3).
+    heading: Option<String>,
 }
+
+/// Height of a team heading above its first block.
+const TEAM_HEAD: f32 = 22.;
 
 impl DetailBlock {
     fn from_node(b: &BridgeSnapshot, node: &BridgeNode, now: f64) -> Self {
@@ -123,6 +144,7 @@ impl DetailBlock {
             peer_status,
             subs,
             more_subs,
+            heading: None,
         }
     }
 
@@ -144,10 +166,16 @@ impl DetailBlock {
             h += if self.progress.is_some() { 32. } else { 18. };
         }
         h + 6.
+            + if self.heading.is_some() {
+                TEAM_HEAD
+            } else {
+                0.
+            }
     }
 
     pub(super) fn text_lines(&self) -> Vec<String> {
-        let mut out = vec![format!("{} · {}", self.title, self.status)];
+        let mut out: Vec<String> = self.heading.iter().cloned().collect();
+        out.push(format!("{} · {}", self.title, self.status));
         out.extend(self.secondary.iter().cloned());
         if let Some(note) = &self.last_note {
             out.push(format!("Note: {note}"));
@@ -173,11 +201,31 @@ impl DetailBlock {
 }
 
 pub(super) fn detail_blocks(b: &BridgeSnapshot, now: f64) -> Vec<DetailBlock> {
-    b.card
+    let mut blocks: Vec<(usize, DetailBlock)> = b
+        .card
         .nodes
         .iter()
-        .map(|node| DetailBlock::from_node(b, node, now))
-        .collect()
+        .map(|node| {
+            let team = teams::team_of(b, node).unwrap_or(usize::MAX);
+            (team, DetailBlock::from_node(b, node, now))
+        })
+        .collect();
+    if !b.card.teams.is_empty() {
+        // Group the nodes under their team's task; unbound nodes close the list under `Other`.
+        blocks.sort_by_key(|(team, _)| *team);
+        let mut last = None;
+        for (team, block) in &mut blocks {
+            if last != Some(*team) {
+                last = Some(*team);
+                block.heading = Some(if *team == usize::MAX {
+                    "Other".to_owned()
+                } else {
+                    teams::heading(b, *team)
+                });
+            }
+        }
+    }
+    blocks.into_iter().map(|(_, block)| block).collect()
 }
 
 pub(super) fn map_height(b: &BridgeSnapshot) -> f32 {
@@ -341,7 +389,7 @@ pub(super) fn draw_router_map(
         };
         canvas.text(
             f,
-            &f.fit(name, cap_bold, max_w),
+            &column_name(f, name, cap_bold, max_w),
             px,
             peer_y + 34.,
             cap_bold,
@@ -445,7 +493,18 @@ pub(super) fn draw_detail_block(
     at: f32,
     t: &Tokens,
 ) -> f32 {
-    let h = block.height();
+    let full = block.height();
+    let mut at = at;
+    if let Some(heading) = &block.heading {
+        let st = sans(theme::row_caption_size(), t.bold);
+        canvas.text(f, &f.fit(heading, st, IW), IX, at + 14., st, t.ink, A::L);
+        at += TEAM_HEAD;
+    }
+    let h = if block.heading.is_some() {
+        full - TEAM_HEAD
+    } else {
+        full
+    };
     let ink = bridge_card::color(block.lane, t);
     canvas.rrect(IX - 3., at, IW + 6., h - 6., 8., al(t.quiet, 0.08));
     canvas.rrect(IX + 4., at + 7., 3., h - 20., 1.5, ink);
@@ -553,5 +612,5 @@ pub(super) fn draw_detail_block(
             }
         }
     }
-    h
+    full
 }
