@@ -167,6 +167,49 @@ impl Seat {
             .await
     }
 
+    /// One question that needs no session (an agent's reply judged against a dream): the same
+    /// agy child, model, sandbox, meter and scrubber gates as `read`, but no transcript, no thread
+    /// and none of a session's state is touched, so it cannot disturb that session's next read.
+    pub(crate) async fn ask(&self, prompt: &str, now: f64) -> Result<Value, &'static str> {
+        let _reader = self.try_reader()?;
+        let paths = &self.paths;
+        let (at, group) = meter(paths);
+        if !at.is_some_and(|t| (0.0..=600.0).contains(&(now - t))) {
+            return Err("neon-denied:stale meter");
+        }
+        if super::weekly_left(&group, now).ok_or("neon-denied:unknown meter")? <= 0.2 {
+            return Err("neon-denied:Gemini ≥80% used");
+        }
+        if crate::redact::scrub_disabled() {
+            return Err("neon-denied:scrubber off");
+        }
+        if !super::selected(paths) {
+            return Err("neon-denied:reader switched off");
+        }
+        let work = paths.keep.join("neon/work");
+        if work.ancestors().any(|p| p.join(".git").exists()) {
+            return Err("neon-error:workspace inside repository");
+        }
+        private::ensure_dir(&work, &paths.keep).map_err(|_| STATE_ERROR)?;
+        if std::fs::read_dir(&work)
+            .map_err(|_| STATE_ERROR)?
+            .next()
+            .is_some()
+        {
+            return Err("neon-error:workspace occupied");
+        }
+        let input = message(
+            prompt,
+            "No transcript is attached. Answer from the request above only.\n",
+        )?;
+        let answer = self.call(&work, None, &input).await?;
+        Ok(json!({"isAnswered":true,"text":answer.response,
+            "usage":{"input_tokens":answer.usage.input_tokens,
+                "cache_read_input_tokens":answer.usage.cache_read_tokens,
+                "output_tokens":answer.usage.output_tokens},
+            "duration_seconds":answer.duration_seconds}))
+    }
+
     pub(crate) async fn read_locked(
         &self,
         session: &str,

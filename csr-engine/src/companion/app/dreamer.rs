@@ -23,6 +23,7 @@ mod prompt;
 #[cfg(test)]
 mod tests;
 pub mod text;
+mod verdicts;
 
 pub use self::answers::{answered, sent_to_claude, settled_in_the_pane, typed_past};
 use self::{
