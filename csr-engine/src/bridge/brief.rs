@@ -24,6 +24,7 @@ use super::{
 };
 use crate::extraction::provenance::BRIDGE_SENTINEL;
 use anyhow::Result;
+use serde::Serialize;
 use std::path::Path;
 
 /// The brief's byte cap. Under Claude Code's 10,000 characters and Codex's default of about
@@ -48,10 +49,6 @@ fn clock(at: f64) -> String {
                 .to_string()
         })
         .unwrap_or_else(|| "unknown time".into())
-}
-
-fn who(provider: Provider, session: &str) -> String {
-    format!("{} {}", lead::label(provider, None), short_sid(session))
 }
 
 /// The owner's newest asks: distinct prompts typed in this room's interactive sessions that are
@@ -175,6 +172,81 @@ impl Parts {
     }
 }
 
+/// One session the brief names.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub(crate) struct Party {
+    pub provider: Provider,
+    pub session: String,
+    /// Display label, cleaned (`Codex (Astra)`, `Claude`).
+    pub label: String,
+}
+
+impl Party {
+    fn of(provider: Provider, session: &str) -> Self {
+        Self {
+            provider,
+            session: session.to_owned(),
+            label: lead::label(provider, None),
+        }
+    }
+
+    fn short(&self) -> String {
+        format!("{} {}", self.label, short_sid(&self.session))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub(crate) struct LeadPart {
+    #[serde(flatten)]
+    pub who: Party,
+    pub standing: Standing,
+    pub mode: Mode,
+    pub last_active: f64,
+    pub driver: Option<Party>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub(crate) struct OwnerPart {
+    #[serde(flatten)]
+    pub who: Party,
+    /// The newest prompt the person typed there, unix seconds.
+    pub at: f64,
+    pub this_session: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub(crate) struct RunPart {
+    pub label: String,
+    pub provider: Provider,
+    pub state: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub(crate) struct TaskPart {
+    pub task: String,
+    pub status: String,
+}
+
+/// The room brief as data: what `build` renders and what `bridge brief --json` prints. Every
+/// string is already cleaned (`report::clean`); lists hold at most what the block shows before
+/// the budget (3 runs, 5 tasks, 3 asks).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub(crate) struct BriefView {
+    pub read_at: f64,
+    pub room: String,
+    pub you: Party,
+    pub mode: Mode,
+    pub lead: Option<LeadPart>,
+    pub owner: Option<OwnerPart>,
+    pub runs: Vec<RunPart>,
+    /// Every live run in the room, shown or not.
+    pub runs_live: usize,
+    pub tasks: Vec<TaskPart>,
+    pub asks: Vec<String>,
+    pub verdict: Verdict,
+    pub next: String,
+}
+
 /// The room brief for `me`, or `None` when no brief is due (see the module notes). Reads only.
 pub(crate) fn build(
     keep: &Path,
@@ -184,6 +256,82 @@ pub(crate) fn build(
     mode: Mode,
     now: f64,
 ) -> Result<Option<String>> {
+    Ok(view(keep, db, room, me, mode, now)?.map(|v| render(&v)))
+}
+
+/// Render a view as the hook block, inside `BRIEF_MAX_BYTES`.
+pub(crate) fn render(v: &BriefView) -> String {
+    let mut head = vec![
+        format!("{BRIEF_HEADER}, read {}", clock(v.read_at)),
+        format!(
+            "Room: {}. You: {} ({}).",
+            v.room,
+            v.you.short(),
+            v.mode.as_str()
+        ),
+    ];
+    head.push(match &v.lead {
+        None => "Lead: none recorded.".into(),
+        Some(l) => {
+            let standing = match l.standing {
+                Standing::Live => "live",
+                Standing::BetweenTurns => "between turns",
+                Standing::Gone => "gone",
+            };
+            let driver = l
+                .driver
+                .as_ref()
+                .map(|d| format!(", driven by {}", d.short()))
+                .unwrap_or_default();
+            format!(
+                "Lead: {}, {} ({}{driver}), last active {}.",
+                l.who.short(),
+                standing,
+                l.mode.as_str(),
+                clock(l.last_active)
+            )
+        }
+    });
+    head.push(match &v.owner {
+        Some(o) if o.this_session => {
+            format!("Owner's window: this session, last prompt {}.", clock(o.at))
+        }
+        Some(o) => format!(
+            "Owner's window: {}, last prompt {}.",
+            o.who.short(),
+            clock(o.at)
+        ),
+        None => "Owner's window: not seen yet.".into(),
+    });
+    let runs: Vec<String> = v
+        .runs
+        .iter()
+        .map(|r| format!("{} ({}, {})", r.label, r.provider.as_str(), r.state))
+        .collect();
+    Parts {
+        head,
+        runs_more: v.runs_live - runs.len(),
+        runs,
+        tasks: v
+            .tasks
+            .iter()
+            .map(|t| format!("{} ({})", t.task, t.status))
+            .collect(),
+        asks: v.asks.iter().map(|a| format!("\"{a}\"")).collect(),
+        next: v.next.clone(),
+    }
+    .fit()
+}
+
+/// The room brief as data for `me`, or `None` when no brief is due. Reads only.
+pub(crate) fn view(
+    keep: &Path,
+    db: &BridgeStore,
+    room: &str,
+    me: &Origin,
+    mode: Mode,
+    now: f64,
+) -> Result<Option<BriefView>> {
     if !scope::is_enabled(keep)
         || !scope::is_provider_enabled(keep, me.provider)
         || std::env::var_os("CSR_BRIDGE_RUN").is_some()
@@ -210,94 +358,72 @@ pub(crate) fn build(
         return Ok(None);
     }
 
-    let mut head = vec![
-        format!("{BRIEF_HEADER}, read {}", clock(now)),
-        format!(
-            "Room: {}. You: {} ({}).",
-            clean(
-                Path::new(&me.worktree)
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or(&me.worktree)
-            ),
-            who(me.provider, &me.session),
-            mode.as_str()
-        ),
-    ];
-    head.push(match &view {
-        None => "Lead: none recorded.".into(),
-        Some(v) => {
-            let standing = match v.standing {
-                Standing::Live => "live",
-                Standing::BetweenTurns => "between turns",
-                Standing::Gone => "gone",
-            };
-            let driver = v
-                .driver
-                .as_ref()
-                .map(|d| format!(", driven by {}", who(d.provider, &d.session)))
-                .unwrap_or_default();
-            format!(
-                "Lead: {} {}, {} ({}{driver}), last active {}.",
-                clean(&v.label),
-                short_sid(&v.origin.session),
-                standing,
-                v.mode.as_str(),
-                clock(v.last_active)
-            )
-        }
-    });
-    head.push(match db.human_window(room)? {
-        Some((session, at)) if session == me.session => {
-            format!("Owner's window: this session, last prompt {}.", clock(at))
-        }
+    let owner = match db.human_window(room)? {
         Some((session, at)) => {
             let provider = db
                 .session_by_id(&session)?
                 .map_or(Provider::Claude, |r| r.provider);
-            format!(
-                "Owner's window: {}, last prompt {}.",
-                who(provider, &session),
-                clock(at)
-            )
+            Some(OwnerPart {
+                this_session: session == me.session,
+                who: Party::of(provider, &session),
+                at,
+            })
         }
-        None => "Owner's window: not seen yet.".into(),
+        None => None,
+    };
+    let lead = view.as_ref().map(|v| LeadPart {
+        who: Party {
+            provider: v.origin.provider,
+            session: v.origin.session.clone(),
+            label: clean(&v.label),
+        },
+        standing: v.standing,
+        mode: v.mode,
+        last_active: v.last_active,
+        driver: v.driver.as_ref().map(|d| Party::of(d.provider, &d.session)),
     });
-    let shown: Vec<String> = runs
-        .iter()
-        .take(MAX_RUNS)
-        .map(|r| {
-            format!(
-                "{} ({}, {})",
-                clean(&r.label),
-                r.provider.as_str(),
-                clean(&r.state)
-            )
-        })
-        .collect();
-    let parts = Parts {
-        head,
-        runs_more: runs.len() - shown.len(),
-        runs: shown,
+    let verdict = standing::verdict(view.as_ref(), me, mode);
+    Ok(Some(BriefView {
+        read_at: now,
+        room: clean(
+            Path::new(&me.worktree)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(&me.worktree),
+        ),
+        you: Party::of(me.provider, &me.session),
+        mode,
+        next: next_line(verdict, view.as_ref()),
+        verdict,
+        lead,
+        owner,
+        runs_live: runs.len(),
+        runs: runs
+            .iter()
+            .take(MAX_RUNS)
+            .map(|r| RunPart {
+                label: clean(&r.label),
+                provider: r.provider,
+                state: clean(&r.state),
+            })
+            .collect(),
         tasks: tasks
             .iter()
             .take(MAX_TASKS)
-            .map(|(label, status)| format!("{} ({})", clean(label), clean(status)))
+            .map(|(task, status)| TaskPart {
+                task: clean(task),
+                status: clean(status),
+            })
             .collect(),
-        asks: owner_asks(db, room, &workers, MAX_ASKS)?
-            .into_iter()
-            .map(|a| format!("\"{a}\""))
-            .collect(),
-        next: next_line(view.as_ref(), me, mode),
-    };
-    Ok(Some(parts.fit()))
+        asks: owner_asks(db, room, &workers, MAX_ASKS)?,
+    }))
 }
 
-fn next_line(view: Option<&standing::LeadView>, me: &Origin, mode: Mode) -> String {
+fn next_line(verdict: Verdict, view: Option<&standing::LeadView>) -> String {
     let exe = std::env::current_exe()
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_else(|_| "csr-engine".into());
-    match standing::verdict(view, me, mode) {
+    match verdict {
         Verdict::Follow => {
             let lead = view.map(|v| clean(&v.label)).unwrap_or_default();
             format!(
@@ -415,6 +541,15 @@ mod smoke {
         assert!(block.contains("Next: take."), "{block}");
         assert!(block.ends_with(BRIDGE_SENTINEL), "{block}");
         assert!(block.len() <= BRIEF_MAX_BYTES);
+        let data = view(&keep, &db, "room", &origin("me"), Mode::Interactive, now)
+            .unwrap()
+            .unwrap();
+        assert_eq!(render(&data), block, "one source for hook and CLI");
+        let json = serde_json::to_value(&data).unwrap();
+        assert_eq!(json["verdict"], "take");
+        for key in ["lead", "owner", "runs", "tasks", "asks", "next"] {
+            assert!(json.get(key).is_some(), "{key} in {json}");
+        }
 
         let mut written = Vec::new();
         let me = origin("me");

@@ -17,7 +17,8 @@ use rusqlite::OptionalExtension;
 use std::{path::Path, time::Duration};
 
 /// Where the recorded lead stands.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub(crate) enum Standing {
     /// Its process (or, for a shared Codex daemon, its thread) is alive, or a headless turn runs.
     Live,
@@ -251,7 +252,8 @@ pub(super) fn driver_from_chain(
 }
 
 /// What a session should do next.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub(crate) enum Verdict {
     /// The lead is live or between turns: follow it.
     Follow,
