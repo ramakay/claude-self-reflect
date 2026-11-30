@@ -12,7 +12,7 @@
 [48;2;18;20;23m[38;2;242;244;246mCodex · 59% of the week left · resets in 3d 22h                                                     [0m
 [48;2;18;20;23m[38;2;242;244;246mGemini · no reading                                                                                 [0m
 [48;2;18;20;23m[38;2;242;244;246mBridge · 3 agents · 0 for Claude                                                                    [0m
-[48;2;18;20;23m[38;2;242;244;246mClaude Code · this session · context 8%                                                             [0m
+[48;2;18;20;23m[38;2;242;244;246mClaude Code (Sonnet) · this session · context 8%                                                    [0m
 [48;2;18;20;23m[38;2;242;244;246mCodex · +1 more · idle                                                                              [0m
 [48;2;18;20;23m[38;2;242;244;246mBridge off · w turns it on                                                                          [0m
 [48;2;18;20;23m[38;2;242;244;246m3 in flight · 1 stalled                                                                             [0m

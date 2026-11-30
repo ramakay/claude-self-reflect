@@ -12,7 +12,6 @@ sessions.
 Ask about past work. CSR finds it.
 Code changed? CSR warns Claude.
 CSR keeps the threads you dropped.
-
 Story · refreshed <1m ago
 Text parity is ready for review.
 ~ reader.rs · read ⌗8e4e3f27
@@ -24,7 +23,8 @@ Codex · 59% of the week left · resets in 3d
 22h
 Gemini · no reading
 Bridge · 3 agents · 0 for Claude
-Claude Code · this session · context 19%
+Claude Code (Sonnet) · this session
+context 19%
 Codex · +1 more · idle
 Bridge off · w turns it on
  v usage g bridge (0) b theme q close

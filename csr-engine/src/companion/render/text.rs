@@ -116,6 +116,10 @@ pub fn wrap(text: &str, width: usize, rows: usize) -> Vec<String> {
     let mut line = String::new();
     for word in text.split_whitespace() {
         if !line.is_empty() && len(&line) + 1 + len(word) > width {
+            // A " · " separator that lands on the break is dropped: a row never ends in one.
+            if let Some(kept) = line.strip_suffix(" ·") {
+                line = kept.to_owned();
+            }
             lines.push(line);
             line = String::new();
         }
@@ -544,6 +548,26 @@ pub fn fill_levels(share: f64, height: usize) -> Vec<usize> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn wrap_never_ends_a_row_on_a_separator() {
+        let node = "Claude Code (Sonnet) · this session · context 19% · Compacting · 10s";
+        let rows = wrap(node, 60, 5);
+        assert_eq!(
+            rows,
+            [
+                "Claude Code (Sonnet) · this session · context 19%",
+                "Compacting · 10s"
+            ]
+        );
+        assert!(rows
+            .iter()
+            .all(|r| !r.ends_with(" ·") && !r.starts_with("· ")));
+        // A row that fits, or breaks on a plain space, is left as it was.
+        assert_eq!(wrap("a · b", 60, 3), ["a · b"]);
+        assert_eq!(wrap("alpha beta gamma", 11, 3), ["alpha beta", "gamma"]);
+    }
+
     fn cockpit_fixture() -> Value {
         let now = 1792320000.;
         let fields = json!({

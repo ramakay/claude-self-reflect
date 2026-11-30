@@ -896,18 +896,21 @@ impl BridgeSnapshot {
             let observer_hit = observers.get(sid);
             let is_duck = !sid.is_empty() && room_ctx.ducks.contains(sid);
 
-            let model = lead_hit
-                .or(observer_hit)
-                .and_then(|info| info.model.clone())
+            // A Claude session's model is read from its own files each time: the usage file,
+            // then the newest assistant entry in its transcript. A stored row or a lead snapshot
+            // may be from before a `/model` switch, so they only fill in when neither has one.
+            let model = (provider == Provider::Claude && !sid.is_empty())
+                .then(|| crate::bridge::lead::current_claude_model(&paths.keep, sid))
+                .flatten()
+                .or_else(|| {
+                    lead_hit
+                        .or(observer_hit)
+                        .and_then(|info| info.model.clone())
+                })
                 .or_else(|| worker_hit.and_then(|w| w.model.clone()))
                 .or_else(|| {
                     (!sid.is_empty())
                         .then(|| room_ctx.session_models.get(sid).cloned())
-                        .flatten()
-                })
-                .or_else(|| {
-                    (provider == Provider::Claude && !sid.is_empty())
-                        .then(|| crate::bridge::lead::recover_claude_from_usage(&paths.keep, sid))
                         .flatten()
                 })
                 .or_else(|| node.model.clone());
