@@ -1044,6 +1044,7 @@ mark.sr-hl { color: var(--tl-ink); background: linear-gradient(104deg, rgba(255,
 .br-wires i:nth-child(-n+2) { border-color: var(--tl-lit); }
 .br-store { display: flex; align-items: center; justify-content: center; gap: 10px; background: var(--anatomy-page); border: 1px solid var(--paper-rule); border-radius: 10px; font-size: 14px; color: var(--tl-ink); text-align: center; padding: 0 12px; }
 .br-store svg { flex: none; color: var(--tl-lit); }
+.br-store { line-height: 1.2; }
 .br-store small { display: block; color: var(--paper-muted); font-size: 12px; }
 .br-wire-down { justify-self: center; width: 0; height: 100%; border-left: 2px dashed var(--tl-lit); }
 .br-pane { background: #1f242b; color: #e9e6df; border-radius: 12px; padding: 14px 16px 12px; font-size: 14px; line-height: 1.35; }
@@ -1630,7 +1631,7 @@ Compact receipt: turns 1..214, source: mirror (scrubbed copy). Historical eviden
           <div class="br-wires"><i></i><i></i><i></i></div>
           <div class="br-store">
             <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8"><ellipse cx="12" cy="5.5" rx="8" ry="3"/><path d="M4 5.5v6.5c0 1.7 3.6 3 8 3s8-1.3 8-3V5.5M4 12v6.5c0 1.7 3.6 3 8 3s8-1.3 8-3V12"/></svg>
-            <span>One local store<small>on your machine</small></span>
+            <span>One local store<small>on your machine</small><small>Every session saved, linked by hand-off</small></span>
           </div>
           <div class="br-wire-down"></div>
           <div class="br-pane">
@@ -1646,6 +1647,7 @@ Compact receipt: turns 1..214, source: mirror (scrubbed copy). Historical eviden
     </figure>
     <dl class="br-facts">
       <div><dt>Hand off</dt><dd>Claude sends a task to Codex or Antigravity. When Claude nears its weekly limit, the companion offers to send the task to the agent with room; one key sends it.</dd></div>
+      <div><dt>Every agent, remembered</dt><dd>Codex and Antigravity sessions are saved beside Claude’s, searchable and readable later. Each hand-off gets one id, so opening any session brings back the agent sessions that worked on it.</dd></div>
       <div><dt>Hear back</dt><dd>Decisions, blockers and changed files come back into Claude’s turn after its next tool call. Nothing presses Enter for you.</dd></div>
       <div><dt>One screen</dt><dd>One row per agent: what it is doing, and how much of its week is left. Then the notes waiting on Claude, then what just happened.</dd></div>
       <div><dt>Kept on your machine</dt><dd>Notes go into one local store. A note that reaches an agent is seen by that agent’s vendor, as the rest of its session already is. Secrets never cross. It is off until you opt in at setup. Turn it off with <code>CSR_NO_BRIDGE=1</code>.</dd></div>
