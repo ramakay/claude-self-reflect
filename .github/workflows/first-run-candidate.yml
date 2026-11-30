@@ -120,16 +120,16 @@ jobs:
           binary="$HOME/.local/bin/csr-engine"
           export HOME="$RUNNER_TEMP/bridge-on-home"
           mkdir -p "$HOME/.codex" "$HOME/.gemini/config"
-          test ! -e "$HOME/.claude-self-reflect/bridge.toml"
+          test ! -e "$HOME/.claude-self-reflect/csr-companion/bridge.toml"
           "$binary" companion bridge on </dev/null
-          test -s "$HOME/.claude-self-reflect/bridge.toml"
+          test -s "$HOME/.claude-self-reflect/csr-companion/bridge.toml"
           "$binary" companion bridge config check
           python3 .github/scripts/first-run-bridge.py on "$binary"
       - name: Verify noninteractive setup opt-in
         run: |
           CSR_BRIDGE_CONSENT=yes CSR_AUTO_HANDOFF_CONSENT=no \
             "$HOME/.local/bin/csr-engine" setup </dev/null
-          test -s "$HOME/.claude-self-reflect/bridge.toml"
+          test -s "$HOME/.claude-self-reflect/csr-companion/bridge.toml"
           "$HOME/.local/bin/csr-engine" companion bridge config check
           python3 .github/scripts/first-run-bridge.py on
           python3 .github/scripts/first-run-bridge.py plist

@@ -8,7 +8,8 @@ from pathlib import Path
 
 
 HOME = Path.home()
-KEEP = HOME / ".claude-self-reflect"
+# The engine keeps bridge.json and bridge.toml in the companion folder, not the data folder.
+KEEP = HOME / ".claude-self-reflect/csr-companion"
 BINARY = Path(sys.argv[2]) if len(sys.argv) == 3 else HOME / ".local/bin/csr-engine"
 FOREIGN_HOOK = {"type": "command", "command": "/usr/bin/true"}
 FOREIGN_ENTRY = {"hooks": [FOREIGN_HOOK]}
