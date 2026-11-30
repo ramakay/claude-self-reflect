@@ -12,7 +12,7 @@ use crate::companion::contract::Limit;
 
 #[path = "vendor_forecast.rs"]
 mod vendor_forecast;
-pub(super) use vendor_forecast::plot;
+pub(super) use vendor_forecast::{block as plot_block, plot, text_lines};
 
 /// The usage page's limits: the chart's columns (contract.rs `limits`), and each vendor's week for
 /// the forecast plot under the card (vendor_forecast.rs). Reads as the columns.

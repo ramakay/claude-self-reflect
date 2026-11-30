@@ -138,6 +138,109 @@
       "2 recalls used"
     ]
   },
+  "csr_use": {
+    "caption": "M measured · E estimated, its basis given · \"not recorded\" is never 0. Each vendor in its own week; nothing is summed across vendors.",
+    "kicker": "Claude 62% · Codex 41% of each one's week",
+    "sections": [
+      {
+        "heading": "Dreamer",
+        "meta": "primary role",
+        "rows": [
+          {
+            "label": "Claude reader",
+            "text": "7 looks, 2 called a model · 18k fresh · 58k cached · 3.3k out (M)"
+          },
+          {
+            "label": "Neon on Gemini",
+            "text": "No Neon looks this Gemini week (M)"
+          }
+        ]
+      },
+      {
+        "heading": "Pane runner",
+        "meta": "primary role",
+        "rows": [
+          {
+            "label": "This pane",
+            "text": "Draws on this Mac. No model calls (M: the pane starts no model)."
+          },
+          {
+            "label": null,
+            "text": "A Shift Map refresh asks for a story; it counts under Narratives."
+          }
+        ]
+      },
+      {
+        "heading": "Narratives",
+        "meta": "claude -p, Claude's week",
+        "rows": [
+          {
+            "label": "story",
+            "text": "4 calls · 29k fresh · 12k cached · 4.2k out (M)"
+          }
+        ]
+      },
+      {
+        "heading": "Compactions CSR started",
+        "meta": "Claude's week",
+        "rows": [
+          {
+            "label": "2 compactions",
+            "text": "387k of context before (M)"
+          },
+          {
+            "label": "Summarizer",
+            "text": "not recorded (kept from 10.1.3 on)"
+          }
+        ]
+      },
+      {
+        "heading": "Injections",
+        "meta": "into Claude's turns",
+        "rows": [
+          {
+            "label": null,
+            "text": "not recorded: the hooks' log could not be read"
+          }
+        ]
+      },
+      {
+        "heading": "Lookups",
+        "meta": "CSR's own searches",
+        "rows": [
+          {
+            "label": null,
+            "text": "not recorded: the database could not be read"
+          }
+        ]
+      },
+      {
+        "heading": "Routed by CSR",
+        "meta": "load balancing",
+        "rows": [
+          {
+            "label": null,
+            "text": "No bridge runs in any vendor's week (M)"
+          },
+          {
+            "label": null,
+            "text": "The user's work, launched on a lane: not Self-Reflect's overhead. Its share of each vendor's week: not measured (no vendor says how tokens map to its %)."
+          }
+        ]
+      },
+      {
+        "heading": "Self-Reflect's share",
+        "meta": "Claude's week",
+        "rows": [
+          {
+            "label": null,
+            "text": "not said: no plan week or no spend read yet"
+          }
+        ]
+      }
+    ],
+    "title": "What Self-Reflect used"
+  },
   "dream_tokens_7d": 0,
   "dreams": [
     {

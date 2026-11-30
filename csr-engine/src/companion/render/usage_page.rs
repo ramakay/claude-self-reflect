@@ -28,13 +28,17 @@ pub(super) fn with_layout(mut figure: Value, rings: &Value, data: &Value) -> Val
     figure
 }
 
-/// The usage card's height: as tall as its rows need, or the whole page when there is a forecast
-/// plot (vendor_forecast.rs) to draw in the room under them.
+/// The usage card's height: as tall as its rows need, and taller by the forecast plot
+/// (vendor_forecast.rs) when the page has the room for it. The plot fills what it is given to
+/// the card's last row, so the card never ends in a hollow tail; the dashboard's gaps may take
+/// up to three `S4` of the surplus first.
 pub(super) fn card_h(c: &Composition, room: f32, want: f32) -> f32 {
-    if crate::companion::array(&c.figure["series"]).is_empty() {
-        room.min(want)
+    let n = crate::companion::array(&c.figure["series"]).len();
+    let (least, most) = super::limits_chart::plot_block(n);
+    if n > 0 && room - want >= least + 3. * theme::S4 {
+        room.min(want + most + 3. * theme::S4)
     } else {
-        room
+        room.min(want)
     }
 }
 
@@ -60,6 +64,7 @@ pub(super) fn vendor_rows(c: &Composition) -> Option<Vec<String>> {
     let mut rows: Vec<String> = contract::headline(c).map(|h| h.0).into_iter().collect();
     rows.push("Context and compaction are available in Claude sessions.".to_string());
     rows.extend(home_meters::text_lines(c.bridge.card.weekly, c.now));
+    rows.extend(super::limits_chart::text_lines(&c.figure, c.now));
     Some(rows)
 }
 
@@ -109,14 +114,33 @@ pub(super) fn draw_vendor(
     );
     let meters_y = cap_y + theme::row_caption_line() + S3;
     let avail = (y + h - P - meters_y).max(home_meters::min_height());
+    // With every vendor's week to plot, the meters give up the lower part of the card to it.
+    let plotted = !crate::companion::array(&data.figure["series"]).is_empty();
+    let meters_h = if plotted {
+        home_meters::min_height().max(avail * 0.4).min(avail)
+    } else {
+        avail
+    };
     home_meters::draw(
         c,
         f,
         data.bridge.card.weekly,
         data.now,
-        [IX, meters_y, IW, avail],
+        [IX, meters_y, IW, meters_h],
         t,
     );
+    if plotted {
+        let limits = super::limits_chart::Limits::of(data);
+        let mut drawn = Dash::default();
+        super::limits_chart::plot(
+            c,
+            f,
+            t,
+            &limits,
+            (meters_y + meters_h + S2, y + h - P),
+            &mut drawn,
+        );
+    }
     true
 }
 
@@ -161,6 +185,9 @@ pub(super) fn rows(c: &Composition, cols: usize, open: Open, show_figure: bool) 
                 limit.name, limit.used
             )));
         }
+    }
+    for line in super::limits_chart::text_lines(&c.figure, c.now) {
+        lines.extend(wrap(&line));
     }
     if let Some(csr) = contract::csr_row(c) {
         lines.extend(wrap(&format!("{} {}", csr.lead, csr.parts.join(" · "))));

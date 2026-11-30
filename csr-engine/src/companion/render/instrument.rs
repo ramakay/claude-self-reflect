@@ -2302,7 +2302,7 @@ fn figure_facts(c: &Composition) -> (Vec<String>, Vec<String>) {
         .map(|q| {
             let line = quota_fact(q);
             if q["code"] == "7D" {
-                format!("{line} · CSR {} pts", c.csr_cost.share_label())
+                format!("{line} · CSR {} of week", c.csr_cost.week_label())
             } else {
                 line
             }
@@ -2336,9 +2336,9 @@ fn gauge_facts(c: &Composition, gauge: Gauge) -> Vec<String> {
         Gauge::Week => quota("7D")
             .map(|q| {
                 let mut out = vec![format!(
-                    "{} · CSR {} pts",
+                    "{} · CSR {} of week",
                     quota_fact(q),
-                    c.csr_cost.share_label()
+                    c.csr_cost.week_label()
                 )];
                 let money = money_fact(c);
                 if !money.is_empty() {
@@ -2497,7 +2497,7 @@ fn has_week(data: &Composition) -> bool {
 /// The same caption is used by every pixel quota layout.
 pub fn quota_caption(data: &Composition, q: &Value) -> String {
     if q["code"] == "7D" {
-        format!("7D · CSR {} pts", data.csr_cost.share_label())
+        format!("7D · CSR {} of week", data.csr_cost.week_label())
     } else {
         let pace = q["pace"]
             .as_f64()
@@ -7294,7 +7294,7 @@ fn draw_dashboard(
         );
         at += drow() + S1;
     }
-    at = limits_chart::plot(c, f, t, &p.limits, (at, y + h - P), &mut dash);
+    at = limits_chart::plot(c, f, t, &p.limits, (at, y + h - P - chart_room), &mut dash);
     dash.rows_bottom = at + P;
     dash.card_bottom = y + h;
     // E. the fresh tokens per turn, under it all

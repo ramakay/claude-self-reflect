@@ -55,12 +55,25 @@ fn dreamer(u: &Value) -> Section {
     let claude = &d["claude"];
     let looks = num(&claude["looks"]) as i64;
     let called = num(&claude["called"]) as i64;
+    let lump = num(&claude["lump_tokens"]);
+    let lump = if lump > 0. {
+        format!(
+            " · {} more as one total, not split (M)",
+            crate::companion::pyfmt::short(lump)
+        )
+    } else {
+        String::new()
+    };
     let claude_text = match tokens(&claude["tokens"]) {
         Some(t) if called > 0 => format!(
-            "{}, {} a model · {} (M)",
+            "{}, {} called a model · {} (M){lump}",
             plural(looks, "look", "looks"),
-            plural(called, "called", "called"),
+            called,
             t.words()
+        ),
+        _ if called > 0 => format!(
+            "{}, {called} called a model{lump}",
+            plural(looks, "look", "looks")
         ),
         _ => format!(
             "{}, none called a model (M)",
@@ -75,11 +88,7 @@ fn dreamer(u: &Value) -> Section {
         let t = tokens(&neon["tokens"])
             .map(|t| format!(" · {} (M)", t.words()))
             .unwrap_or_else(|| " · tokens not recorded".into());
-        format!(
-            "{}, {}{t}",
-            plural(neon_looks, "look", "looks"),
-            plural(num(&neon["dreams"]) as i64, "dream", "dreams")
-        )
+        format!("{}{t}", plural(neon_looks, "look", "looks"))
     };
     Section {
         heading: "Dreamer".into(),
@@ -136,19 +145,26 @@ fn compactions(u: &Value, payback: Option<f64>) -> Section {
     if count == 0 {
         rows.push(plain("None this week (M)".into()));
     } else {
+        // Why each ran (ceiling, unattended, countdown); an older record that does not say is
+        // left out of the breakdown, not named.
         let by: Vec<String> = k["by"]
             .as_object()
             .map(|m| {
                 m.iter()
+                    .filter(|(why, _)| !why.is_empty())
                     .map(|(why, n)| format!("{} {why}", num(n) as i64))
                     .collect()
             })
             .unwrap_or_default();
+        let by = if by.is_empty() {
+            String::new()
+        } else {
+            format!("{} · ", by.join(", "))
+        };
         rows.push(row(
             &plural(count, "compaction", "compactions"),
             format!(
-                "{} · {} of context before (M)",
-                by.join(", "),
+                "{by}{} of context before (M)",
                 crate::companion::pyfmt::short(num(&k["ctx_before"]))
             ),
         ));
@@ -269,24 +285,29 @@ fn routed(u: &Value) -> Section {
                 .filter_map(Value::as_str)
                 .collect::<Vec<_>>()
                 .join(", ");
+            let n = num(&l["runs"]) as i64;
+            let unread = num(&l["unread"]) as i64;
+            // Runs that left no record make the figure a floor, said as one.
+            let mark = if unread > 0 {
+                format!(
+                    "M for {} of {n}; {unread} left no record, so at least",
+                    n - unread
+                )
+            } else {
+                "M".into()
+            };
             let t = match (tokens(&l["tokens"]), tokens(&l["high"])) {
                 (Some(lo), Some(hi)) => format!(
-                    " · {} to {} (M, a range: runs with several logs)",
+                    " · {} to {} ({mark}; a range: runs with several logs)",
                     lo.words(),
                     hi.words()
                 ),
-                (Some(t), None) => format!(" · {} (M)", t.words()),
+                (Some(t), None) => format!(" · {} ({mark})", t.words()),
                 _ => " · tokens not recorded".into(),
-            };
-            let unread = num(&l["unread"]) as i64;
-            let unread = if unread > 0 {
-                format!(" · {unread} with no log left")
-            } else {
-                String::new()
             };
             row(
                 &format!("{} · {}", string(&l["lane"]), string(&l["vendor"])),
-                format!("{runs} · {models}{t}{unread}"),
+                format!("{runs} · {models}{t}"),
             )
         })
         .collect();
@@ -324,10 +345,8 @@ fn claude_share(c: &Composition) -> Section {
 pub fn view(c: &Composition) -> View {
     let u = &c.csr_cost.uses;
     let payback = c.tally["payback"].as_f64();
-    View {
-        kicker: kicker(c),
-        caption: CAPTION,
-        sections: vec![
+    let sections = if u.is_object() {
+        vec![
             dreamer(u),
             pane_runner(),
             narratives(u),
@@ -336,7 +355,26 @@ pub fn view(c: &Composition) -> View {
             lookups(u),
             routed(u),
             claude_share(c),
-        ],
+        ]
+    } else {
+        // This frame read no week's figures: nothing is shown as a count of zero.
+        vec![
+            Section {
+                heading: "Dreamer".into(),
+                meta: "primary role".into(),
+                look: Look::Lead,
+                rows: vec![plain(
+                    "not gathered yet: the figures come with the next frame".into(),
+                )],
+            },
+            pane_runner(),
+            claude_share(c),
+        ]
+    };
+    View {
+        kicker: kicker(c),
+        caption: CAPTION,
+        sections,
     }
 }
 

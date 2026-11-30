@@ -8,9 +8,21 @@ use super::super::*;
 use crate::companion::{array, num, string};
 use serde_json::Value;
 
-/// The least room the plot is drawn in, and the most it takes.
-const PLOT_MIN: f32 = 96.;
+/// The least height of the plot area it is drawn with, and the most a card makes room for.
+const PLOT_MIN: f32 = 56.;
 const PLOT_MAX: f32 = 150.;
+
+/// The words around the plot area: title row, axis row and `legend` legend rows.
+fn words_h(legend: usize) -> f32 {
+    drow() + S1 + legend as f32 * drow() + drow()
+}
+
+/// The room the whole plot block takes under the rows for `n` vendors, at least and at most.
+/// The plot fills whatever it is given in between, to the card's last row (no hollow tail).
+pub(crate) fn block(n: usize) -> (f32, f32) {
+    let fixed = S2 + words_h(n) + S1;
+    (fixed + PLOT_MIN, fixed + PLOT_MAX)
+}
 /// The width of a vendor's line, and of the dashes of its estimate.
 const LINE_W: f32 = 1.6;
 const DASH: f32 = 4.;
@@ -108,9 +120,9 @@ pub(crate) fn plot(
     let series = &ls.series;
     let caption = sans(theme::row_caption_size(), t.regular);
     let legend_lines = legend_rows(f, series, caption);
-    let words = drow() + S1 + legend_lines.len() as f32 * drow() + drow();
-    let room = bottom - top - S2;
-    if series.is_empty() || room < PLOT_MIN + words - drow() {
+    // The plot area takes all the room the words leave, so the block ends on `bottom`.
+    let ph = bottom - top - S2 - words_h(legend_lines.len()) - S1;
+    if series.is_empty() || ph < PLOT_MIN {
         return top;
     }
     let now = ls.now;
@@ -143,7 +155,6 @@ pub(crate) fn plot(
         A::R,
     );
     y += drow() + S1;
-    let ph = (room - words).clamp(PLOT_MIN - drow() * 2., PLOT_MAX);
     let (py0, py1) = (y, y + ph);
     let x = |at: f64| IX + ((at - t0) / (t1 - t0)) as f32 * IW;
     let yv = |used: f64| py1 - (used.clamp(0., 100.) / 100.) as f32 * ph;
@@ -151,10 +162,20 @@ pub(crate) fn plot(
     c.hair(IX, py1, IW, t.track);
     c.hair(IX, yv(100.), IW, t.risk);
     let small = sans(theme::row_caption_size() * 0.85, t.regular);
-    c.text(f, "100%", IX + IW, yv(100.) - 2., small, t.quiet, A::R);
+    // Inside the plot, under its line at the left: the title row above stays clear.
+    c.text(
+        f,
+        "100%",
+        IX + 2.,
+        yv(100.) + 2. + f.cap(small),
+        small,
+        t.quiet,
+        A::L,
+    );
     let nx = x(now);
     c.line(nx, py0, nx, py1, t.hair_width, t.quiet);
-    c.text(f, "now", nx + 2., py0 + f.cap(small), small, t.quiet, A::L);
+    // At the foot of its line, clear of the "100%" label at the top.
+    c.text(f, "now", nx + 2., py1 - 3., small, t.quiet, A::L);
     for s in series {
         let col = ink(&s.vendor, t);
         // From the window's start, where a week begins at 0, through its readings to now.
@@ -214,6 +235,28 @@ pub(crate) fn plot(
     }
     dash.forecast = series.iter().map(Series::legend).collect();
     y
+}
+
+/// The plot in words, a vendor a line, for the text pane and the Codex or agy session's page:
+/// "Forecast · Codex 44% now, runs out around Wed 6:40 am (est.)".
+pub(crate) fn text_lines(figure: &Value, now: f64) -> Vec<String> {
+    use crate::companion::forecast::clock;
+    Series::all(&figure["series"])
+        .iter()
+        .map(|s| {
+            let one = if s.seen <= 1 { ", 1 reading" } else { "" };
+            let head = format!("Forecast · {} {}% now", s.vendor, s.used.round() as i64);
+            match (s.runs_out, s.at_reset) {
+                (Some(at), _) => format!("{head}, runs out around {} (est.{one})", clock(at, now)),
+                (None, Some(at)) => format!(
+                    "{head} → ~{}% at its reset {} (est.{one})",
+                    at.min(100.).round() as i64,
+                    clock(s.resets, now)
+                ),
+                (None, None) => format!("{head}, resets {}, no pace yet", clock(s.resets, now)),
+            }
+        })
+        .collect()
 }
 
 /// The legend's lines: each vendor's words, packed to the card's width.

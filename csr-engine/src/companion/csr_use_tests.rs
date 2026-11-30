@@ -75,7 +75,7 @@ fn milestone_t3_5_dreamer_and_compactions_are_counted_in_each_vendors_week() {
     assert_eq!(dreamer["claude"]["called"], 1);
     assert_eq!(dreamer["claude"]["tokens"]["cached"], 1000);
     assert_eq!(dreamer["neon"]["looks"], 1);
-    assert_eq!(dreamer["neon"]["dreams"], 1);
+    assert_eq!(dreamer["neon"]["called"], 1);
     assert_eq!(compactions["count"], 2);
     assert_eq!(compactions["recorded"], 1);
     assert_eq!(compactions["ctx_before"], 550_000.);
@@ -83,18 +83,79 @@ fn milestone_t3_5_dreamer_and_compactions_are_counted_in_each_vendors_week() {
     assert_eq!(compactions["tokens"]["out"], 50);
 }
 
-/// A bridge run in `dir`: its state and one log per `logs` entry.
-fn run(dir: &Path, id: &str, provider: &str, lane: &str, model: &str, created: f64, logs: &[&str]) {
-    let runs = dir.join("runs").join(id);
+/// A bridge run under `d`'s home: its state and one log per `logs` entry; its id is its
+/// conversation's too.
+fn run(d: &Path, id: &str, provider: &str, lane: &str, model: &str, created: f64, logs: &[&str]) {
+    let runs = d.join("runs").join(id);
     std::fs::create_dir_all(runs.join("log")).unwrap();
     for (i, log) in logs.iter().enumerate() {
         std::fs::write(runs.join("log").join(format!("agent-{}.jsonl", i + 1)), log).unwrap();
     }
-    let control = dir.join("bridge-control").join(id);
+    let control = Paths::new(d.to_path_buf())
+        .keep
+        .join("bridge-control")
+        .join(id);
     std::fs::create_dir_all(&control).unwrap();
     let state = json!({"provider": provider, "lane": lane, "model": model,
-                       "created": created, "directory": runs});
+                       "created": created, "directory": runs, "conversation": id});
     std::fs::write(control.join("state.json"), state.to_string()).unwrap();
+}
+
+#[test]
+fn milestone_t3_5_a_codex_workers_tokens_come_from_its_own_session_record() {
+    use chrono::{Datelike, Local, TimeZone};
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    // Its run folder is gone; Codex's own record of the session stays, a running total.
+    let id = "01a22a3b-0094-75c3-831d-de12401161f7";
+    run(d, id, "codex", "sol", "gpt-6.2-sol", NOW - DAY, &[]);
+    let t = Local.timestamp_opt((NOW - DAY) as i64, 0).unwrap();
+    let day = d.join(format!(
+        ".codex/sessions/{:04}/{:02}/{:02}",
+        t.year(),
+        t.month(),
+        t.day()
+    ));
+    std::fs::create_dir_all(&day).unwrap();
+    let count = |input: i64, cached: i64, out: i64| {
+        json!({"type": "event_msg", "payload": {"type": "token_count", "info": {
+            "total_token_usage": {"input_tokens": input, "cached_input_tokens": cached,
+                                  "output_tokens": out, "reasoning_output_tokens": 0}}}})
+        .to_string()
+    };
+    let record = [count(1000, 900, 10), count(9000, 8000, 70)].join("\n");
+    std::fs::write(
+        day.join(format!("rollout-2027-01-14T08-00-00-{id}.jsonl")),
+        record,
+    )
+    .unwrap();
+    let got = routed(&Paths::new(d.to_path_buf()), starts());
+    assert_eq!(got[0]["lane"], "sol");
+    assert_eq!(got[0]["runs"], 1);
+    assert_eq!(got[0]["unread"], 0);
+    assert_eq!(
+        got[0]["tokens"],
+        json!({"fresh": 1000, "cached": 8000, "out": 70})
+    );
+}
+
+#[test]
+fn milestone_t3_5_one_gathering_serves_a_minute_of_frames_even_with_no_plan_week() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let paths = Paths::new(d.to_path_buf());
+    let s = starts();
+    let first = gather(&paths, None, s, NOW);
+    let log = r#"{"type":"turn.completed","usage":{"input_tokens":10,"cached_input_tokens":0,"output_tokens":1}}"#;
+    run(d, "c9", "codex", "sol", "gpt-6.2-sol", NOW - DAY, &[log]);
+    // With no plan week the start is `now - WEEK`: a frame a second on moves it a second.
+    let later = Starts {
+        claude: s.claude + 1.,
+        ..s
+    };
+    assert_eq!(gather(&paths, None, later, NOW + 1.), first);
+    // A minute on, the run is read.
+    assert_ne!(gather(&paths, None, later, NOW + 61.), first);
 }
 
 #[test]
@@ -149,7 +210,7 @@ fn milestone_t3_5_routed_runs_by_lane_and_vendor_from_each_runs_own_log() {
         NOW - DAY,
         &[],
     );
-    let got = routed(&d.join("bridge-control"), starts());
+    let got = routed(&Paths::new(d.to_path_buf()), starts());
     let lanes = got.as_array().unwrap();
     assert_eq!(lanes.len(), 2, "{got:#}");
     let neon = &lanes[0];
@@ -240,7 +301,7 @@ fn milestone_t3_5_the_popup_puts_dreamer_and_pane_runner_first_and_never_shows_a
     let plain = v.plain_titled(TITLE);
     for want in [
         "Claude reader: 204 looks, none called a model (M)",
-        "Neon on Gemini: 51 looks, 12 dreams · 1M fresh · 274k cached · 380k out (M)",
+        "Neon on Gemini: 51 looks · 1M fresh · 274k cached · 380k out (M)",
         "No model calls",
         "Summarizer: not recorded",
         "Session start: 23 recaps · ~11k tokens (E: 4 bytes a token)",
@@ -278,6 +339,17 @@ fn milestone_t3_5_the_self_reflect_rows_popup_is_the_usage_view() {
     assert!(d.copy.starts_with(TITLE));
     // Any other cut row's popup stays its own words.
     assert!(c.detail(at(0)).unwrap().handed.is_none());
+}
+
+#[test]
+fn milestone_t3_5_a_frame_with_no_figures_says_not_gathered_never_zero() {
+    let c = Composition::build(&json!({}), &json!({"id": "t35"}), NOW);
+    let plain = view(&c).plain_titled(TITLE);
+    assert!(plain.contains("not gathered yet"), "{plain}");
+    assert!(plain.contains("No model calls"), "{plain}");
+    for zero in ["0 looks", "No bridge runs", "None this week", "(M)\n"] {
+        assert!(!plain.contains(zero), "{zero:?} in:\n{plain}");
+    }
 }
 
 #[test]

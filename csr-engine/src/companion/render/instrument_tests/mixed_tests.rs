@@ -6,7 +6,7 @@ fn weekly_caption_raster_uses_label_and_csr_inks_on_one_line() {
     let mut data = Composition::build(&json!({}), &json!({"id":"caption"}), 1000.);
     data.csr_cost.share = Some(0.9);
     let q = json!({"code":"7D","used":57});
-    assert_eq!(quota_caption(&data, &q), "7D · CSR 0.9 pts");
+    assert_eq!(quota_caption(&data, &q), "7D · CSR ≈0.9% of week");
     for theme in [Theme::Dark, Theme::Light] {
         let t = theme.tokens();
         let mut c = Canvas::new(240., 60.);
@@ -1196,7 +1196,7 @@ fn csr_this_session_is_a_ring_to_each_measured_value_with_its_words_under_it() {
                     ("2", "2 compactions"),
                     ("~851k", "~851k tokens saved (est.)"),
                     ("4", "4 recalls used"),
-                    ("0.4%", "≈0.4% of Claude's week"),
+                    ("0.4%", "≈0.4% of Claude's week (est.)"),
                 ],
                 "{at}"
             );

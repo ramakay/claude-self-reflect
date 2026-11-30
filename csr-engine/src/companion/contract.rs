@@ -252,10 +252,28 @@ pub fn limits(c: &Composition) -> Vec<Limit> {
         }
     }
     out.extend(agy);
+    // A vendor this home has that was never read: unknown too, never left out.
+    let installed = &c.csr_cost.uses["installed"];
+    for (key, code, group, name) in [
+        ("codex", "CX", "Codex", "Codex 7D"),
+        ("agy", "AGY-GEMINI-7D", "agy Gemini", "agy Gemini 7D"),
+    ] {
+        let read = out
+            .iter()
+            .any(|l| l.group == group || (key == "agy" && l.group.starts_with("agy")));
+        if installed[key] == true && !read {
+            out.push(unknown_limit(
+                &serde_json::json!({"code": code}),
+                group,
+                name,
+                c.now,
+            ));
+        }
+    }
     out
 }
 
-/// A vendor installed and seen before whose meter has no current reading: a column that says
+/// A vendor installed (or seen before) whose meter has no current reading: a column that says
 /// "unknown", never a 0.
 fn unknown_limit(v: &serde_json::Value, group: &str, name: &str, now: f64) -> Limit {
     Limit {
@@ -379,7 +397,8 @@ pub fn csr_parts(c: &Composition) -> Vec<(String, String, Option<f64>)> {
         // not this session's, so its words name their own scope; never "pts" (10.1.3 T3.2).
         out.push((
             format!("{}%", c.csr_cost.share_label()),
-            format!("{} of Claude's week", c.csr_cost.week_label()),
+            // est.: CSR's narratives and looks at list price over this Mac's spend (the popup).
+            format!("{} of Claude's week (est.)", c.csr_cost.week_label()),
             Some(share / 100.),
         ));
     }
@@ -692,7 +711,7 @@ pub fn herdr_pane_live(paths: &super::paths::Paths, sid: &str) -> bool {
 }
 
 /// The keys only `--json --cards` adds. Plain `--json` is the summary and `schema`.
-pub const CARD_KEYS: [&str; 4] = ["cards", "csr_row", "context", "herdr_pane_live"];
+pub const CARD_KEYS: [&str; 5] = ["cards", "csr_row", "context", "herdr_pane_live", "csr_use"];
 
 /// What the contract adds to `--json`.
 #[derive(Debug, Serialize)]
@@ -705,6 +724,9 @@ pub struct Contract {
     pub context: Option<ContextFacts>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub herdr_pane_live: Option<bool>,
+    /// "What Self-Reflect used": the Self-Reflect row's tap-through as data (csr_use.rs).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub csr_use: Option<serde_json::Value>,
 }
 
 /// The contract for a composition.
@@ -715,6 +737,7 @@ pub fn contract(c: &Composition) -> Contract {
         csr_row: csr_row(c),
         context: context(c),
         herdr_pane_live: None,
+        csr_use: None,
     }
 }
 
@@ -732,8 +755,15 @@ pub fn pane_json(
         (args.cards && !sid.is_empty()).then(|| super::pane::Pane::new(paths.clone(), args));
     let composed = pane.as_mut().and_then(|pane| {
         pane.build_frame(160, 60, now);
-        let mut out = pane.composition.take().as_ref().map(contract)?;
+        let mut composition = pane.composition.take()?;
+        // The composing pass reads no week: the tap-through's figures are gathered here.
+        if !composition.csr_cost.uses.is_object() {
+            composition.csr_cost.uses =
+                super::csr_use::gather_for(paths, pane.db.as_ref(), &composition.codex_week, now);
+        }
+        let mut out = contract(&composition);
         out.herdr_pane_live = Some(herdr_pane_live(paths, sid));
+        out.csr_use = Some(super::csr_use::data(&composition));
         Some(out)
     });
     let opened;

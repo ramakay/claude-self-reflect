@@ -183,7 +183,7 @@ fn dreamer_log(path: &Path) -> std::rc::Rc<DreamerLog> {
             if matches!(kind, "look" | "dream") || (kind == "compact" && r["event"] == "compact") {
                 log.uses.push(json!({
                     "kind": r["kind"], "at": float_of(&r["at"]), "reader": r["reader"],
-                    "usage": r["usage"], "dreamer_usage": r["dreamer_usage"],
+                    "usage": r["usage"], "dreamer_usage": r["dreamer_usage"], "tokens": r["tokens"],
                     "outcome": r["outcome"], "by": r["by"], "ctx_before": r["ctx_before"],
                 }));
             }

@@ -163,10 +163,18 @@ thread_local! {
 }
 
 /// What Self-Reflect used in each vendor's window, kept `EVERY` seconds.
+/// Starts within `EVERY` of each other are the same windows: with no plan week the start is
+/// `now - WEEK` and moves every frame.
+fn same_starts(a: Starts, b: Starts) -> bool {
+    (a.claude - b.claude).abs() < EVERY
+        && (a.codex - b.codex).abs() < EVERY
+        && (a.gemini - b.gemini).abs() < EVERY
+}
+
 pub fn gather(paths: &Paths, db: Option<&Db>, starts: Starts, now: f64) -> Value {
     let kept = KEPT.with_borrow(|k| {
         k.as_ref()
-            .filter(|(s, at, _)| *s == starts && now - at < EVERY && now >= *at)
+            .filter(|(s, at, _)| same_starts(*s, starts) && now - at < EVERY && now >= *at)
             .map(|k| k.2.clone())
     });
     if let Some(kept) = kept {
@@ -175,6 +183,29 @@ pub fn gather(paths: &Paths, db: Option<&Db>, starts: Starts, now: f64) -> Value
     let got = gather_now(paths, db, starts);
     KEPT.with_borrow_mut(|k| *k = Some((starts, now, got.clone())));
     got
+}
+
+/// `gather` for a caller with no frame's data (`--json --cards`): Claude's week from the
+/// account's limits, Codex's from its reading (`codex_week`, else the last one kept), Gemini's
+/// from agy's kept reading.
+pub fn gather_for(paths: &Paths, db: Option<&Db>, codex_week: &Value, now: f64) -> Value {
+    let plan = super::value::plan_of(
+        &Value::Null,
+        &super::sources::account_limits(paths, now),
+        now,
+    );
+    let codex = codex_week["resets_at"].as_f64().or_else(|| {
+        super::forecast::last_of(
+            &paths.keep.join(super::forecast::FILE),
+            super::vendor_meter::CODEX_KIND,
+        )
+        .map(|s| s.resets)
+    });
+    let data = json!({
+        "codex": {"week": {"resets_at": codex}},
+        "limits": {"agy": super::paths::read_json(&paths.keep.join(super::agy::FILE))},
+    });
+    gather(paths, db, Starts::of(&data, num(&plan["start"])), now)
 }
 
 fn gather_now(paths: &Paths, db: Option<&Db>, starts: Starts) -> Value {
@@ -187,13 +218,27 @@ fn gather_now(paths: &Paths, db: Option<&Db>, starts: Starts) -> Value {
         "narratives": db.map_or(Value::Null, |db| narratives(db, starts.claude)),
         "injections": injections(&paths.home.join(".claude-self-reflect/hook-timing.log"), starts.claude),
         "lookups": db.map_or(Value::Null, |db| lookups(db, starts.claude)),
-        "routed": routed(&paths.keep.join("bridge-control"), starts),
+        "routed": routed(paths, starts),
+        // Which other vendors this home has: one never read still shows, as unknown.
+        "installed": {
+            "codex": paths.home.join(".codex").is_dir(),
+            "agy": super::agy::enabled() && super::agy::binary(&paths.home).is_some(),
+        },
     })
+}
+
+/// A look's model use when it reports only a total (`tokens`, no `usage`): none if neither.
+fn total_only(r: &Value) -> Option<i64> {
+    (!r["usage"].is_object())
+        .then(|| num(&r["tokens"]) as i64)
+        .filter(|n| *n > 0)
 }
 
 /// The dreamer's looks (Claude's reader, Neon's) and CSR's compactions, since each one's start.
 fn dream_log(lines: &[Value], starts: Starts) -> (Value, Value) {
-    let (mut claude, mut neon) = ((0, 0, Tokens::default()), (0, 0, 0, Tokens::default()));
+    let (mut claude, mut neon) = ((0, 0, Tokens::default()), (0, 0, Tokens::default()));
+    // Looks that report a total only, not split into fresh, cached and out: (looks, tokens).
+    let mut lump = (0, 0);
     let (mut count, mut recorded, mut ctx, mut summarizer) = (0, 0, 0., Tokens::default());
     let mut by: BTreeMap<String, i64> = BTreeMap::new();
     for r in lines.iter() {
@@ -215,13 +260,12 @@ fn dream_log(lines: &[Value], starts: Starts) -> (Value, Value) {
             if at < starts.gemini {
                 continue;
             }
+            // How many of these looks sent a dream is not counted here: `outcome` does not
+            // reconcile with the dreams sent (B1 inventory row 3).
             neon.0 += 1;
-            if r["kind"] == "dream" || r["outcome"] == "dream" {
-                neon.1 += 1;
-            }
             if let Some(t) = tokens(Shape::Claude, &r["usage"]) {
-                neon.2 += 1;
-                neon.3.add(t);
+                neon.1 += 1;
+                neon.2.add(t);
             }
             // A Claude "what-if" after Neon's reading is Claude's.
             if let Some(t) = tokens(Shape::Claude, &r["dreamer_usage"]) {
@@ -237,12 +281,17 @@ fn dream_log(lines: &[Value], starts: Starts) -> (Value, Value) {
         if let Some(t) = tokens(Shape::Claude, &r["usage"]) {
             claude.1 += 1;
             claude.2.add(t);
+        } else if let Some(n) = total_only(r) {
+            claude.1 += 1;
+            lump.0 += 1;
+            lump.1 += n;
         }
     }
     (
         json!({
-            "claude": {"looks": claude.0, "called": claude.1, "tokens": claude.2.json()},
-            "neon": {"looks": neon.0, "dreams": neon.1, "called": neon.2, "tokens": neon.3.json()},
+            "claude": {"looks": claude.0, "called": claude.1, "tokens": claude.2.json(),
+                       "lump_looks": lump.0, "lump_tokens": lump.1},
+            "neon": {"looks": neon.0, "called": neon.1, "tokens": neon.2.json()},
         }),
         json!({
             "count": count, "by": by, "ctx_before": ctx, "recorded": recorded,
@@ -329,7 +378,12 @@ fn injections(path: &Path, start: f64) -> Value {
     let (mut recap, mut memory) = ((0, 0), (0, 0));
     let mut prompts = std::collections::BTreeSet::new();
     let mut first: Option<&str> = None;
-    for line in text.lines() {
+    let mut lines = text.lines();
+    if cut {
+        // The tail began mid-line: its first line is a piece of one.
+        lines.next();
+    }
+    for line in lines {
         let Some(ts) = line.get(..19) else {
             continue;
         };
@@ -365,9 +419,23 @@ fn injections(path: &Path, start: f64) -> Value {
     })
 }
 
-/// The last usage a run's log holds: Codex's last `turn.completed`, agy's largest
-/// `result.usage` (both cumulative per thread, so never summed within one log).
-fn log_usage(path: &Path, shape: Shape) -> Option<Tokens> {
+/// Where a run's usage is read from.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Source {
+    /// The run's own log (`<run dir>/log/agent-*.jsonl`), in the vendor's spelling.
+    Log(Shape),
+    /// A Codex worker's own session record (`~/.codex/sessions/**/rollout-*-<id>.jsonl`): its
+    /// last `token_count.info.total_token_usage`, the session's running total.
+    Rollout,
+}
+
+/// The last usage a run's log holds: Codex's last `turn.completed` or `token_count`, agy's
+/// largest `result.usage` (all cumulative per thread, so never summed within one file).
+fn log_usage(path: &Path, source: Source) -> Option<Tokens> {
+    let shape = match source {
+        Source::Log(shape) => shape,
+        Source::Rollout => Shape::Codex,
+    };
     let meta = std::fs::metadata(path).ok()?;
     let state = (
         meta.len(),
@@ -386,9 +454,10 @@ fn log_usage(path: &Path, shape: Shape) -> Option<Tokens> {
     let (text, _) = read_tail(path, LOG_TAIL)?;
     let mut best: Option<Tokens> = None;
     for line in text.lines() {
-        let wanted = match shape {
-            Shape::Codex => line.contains("\"turn.completed\""),
-            _ => line.contains("\"usage\""),
+        let wanted = match source {
+            Source::Rollout => line.contains("\"token_count\""),
+            Source::Log(Shape::Codex) => line.contains("\"turn.completed\""),
+            Source::Log(_) => line.contains("\"usage\""),
         };
         if !wanted {
             continue;
@@ -396,7 +465,9 @@ fn log_usage(path: &Path, shape: Shape) -> Option<Tokens> {
         let Ok(v) = serde_json::from_str::<Value>(line) else {
             continue;
         };
-        let usage = if v["usage"].is_object() {
+        let usage = if source == Source::Rollout {
+            &v["payload"]["info"]["total_token_usage"]
+        } else if v["usage"].is_object() {
             &v["usage"]
         } else {
             &v["result"]["usage"]
@@ -412,14 +483,50 @@ fn log_usage(path: &Path, shape: Shape) -> Option<Tokens> {
     best
 }
 
+/// Codex's session records by session id, for the days around Codex's week (the folders are
+/// dated; a day either side covers any time zone).
+fn rollouts(home: &Path, start: f64) -> BTreeMap<String, PathBuf> {
+    use chrono::{Datelike, Local, TimeZone};
+    let root = home.join(".codex/sessions");
+    let mut out = BTreeMap::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for day in 0..10 {
+        let at = start - 86400. + f64::from(day) * 86400.;
+        let Some(t) = Local.timestamp_opt(at as i64, 0).single() else {
+            continue;
+        };
+        let dir = root.join(format!("{:04}/{:02}/{:02}", t.year(), t.month(), t.day()));
+        if !seen.insert(dir.clone()) {
+            continue;
+        }
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for e in entries.flatten() {
+            let name = e.file_name();
+            let id = name
+                .to_str()
+                .and_then(|n| n.strip_prefix("rollout-")?.strip_suffix(".jsonl"))
+                .filter(|n| n.len() > 36)
+                .map(|n| n[n.len() - 36..].to_owned());
+            if let Some(id) = id {
+                out.insert(id, e.path());
+            }
+        }
+    }
+    out
+}
+
 /// The bridge runs CSR launched in each vendor's window, per lane and vendor: how many, their
-/// models, and their tokens. A run with several logs gives a range: from its largest log (the
-/// logs resumed one thread) to their sum (each was its own).
-fn routed(dir: &Path, starts: Starts) -> Value {
-    let Ok(entries) = std::fs::read_dir(dir) else {
+/// models, and their tokens. A Codex worker's tokens come from its own session record (which
+/// stays after its run folder goes), else from its run's logs. A run with several logs gives a
+/// range: from its largest log (the logs resumed one thread) to their sum (each was its own).
+fn routed(paths: &Paths, starts: Starts) -> Value {
+    let Ok(entries) = std::fs::read_dir(paths.keep.join("bridge-control")) else {
         return json!([]);
     };
-    // (lane, vendor) -> (runs, models, low, high, runs with no log read)
+    let records = rollouts(&paths.home, starts.codex);
+    // (lane, vendor) -> (runs, models, low, high, runs with nothing read)
     type Lane = (i64, Vec<String>, Tokens, Tokens, i64);
     let mut lanes: BTreeMap<(String, String), Lane> = BTreeMap::new();
     for entry in entries.flatten() {
@@ -447,6 +554,15 @@ fn routed(dir: &Path, starts: Starts) -> Value {
         if !model.is_empty() && !lane.1.contains(&model) {
             lane.1.push(model);
         }
+        if let Some(t) = (provider == "codex")
+            .then(|| records.get(string(&state["conversation"])))
+            .flatten()
+            .and_then(|p| log_usage(p, Source::Rollout))
+        {
+            lane.2.add(t);
+            lane.3.add(t);
+            continue;
+        }
         let logs: Vec<PathBuf> =
             std::fs::read_dir(Path::new(string(&state["directory"])).join("log"))
                 .map(|d| {
@@ -460,7 +576,10 @@ fn routed(dir: &Path, starts: Starts) -> Value {
                         .collect()
                 })
                 .unwrap_or_default();
-        let used: Vec<Tokens> = logs.iter().filter_map(|p| log_usage(p, shape)).collect();
+        let used: Vec<Tokens> = logs
+            .iter()
+            .filter_map(|p| log_usage(p, Source::Log(shape)))
+            .collect();
         if used.is_empty() {
             lane.4 += 1;
             continue;
