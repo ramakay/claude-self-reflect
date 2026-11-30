@@ -1147,6 +1147,25 @@ mark.sr-hl { color: var(--tl-ink); background: linear-gradient(104deg, rgba(255,
   .feat-lead h3 { font-size: 32px; }
 }
 @media (max-width: 600px) { .sr-feat { padding-top: 56px; } .sr-feat h2 { font-size: 34px; } .feat-item p { font-size: 15px; } }
+
+/* Bridge, 10.1.3: real pane renders in a row, facts in two columns. */
+.br-shots { margin-top: clamp(28px, 3vw, 44px); display: grid; grid-template-columns: 1.3fr 1fr 1fr; gap: clamp(18px, 2.4vw, 36px); align-items: start; }
+.br-shot { margin: 0; min-width: 0; }
+.br-shot .page-open { max-width: none; }
+.br-shot img { display: block; width: 100%; height: auto; border-radius: 10px; background: #1f2329; }
+.br-shot figcaption { margin-top: 8px; color: #48433e; font-size: 14px; line-height: 1.45; max-width: 44ch; }
+.br-shot kbd { font: 600 .85em ui-monospace, SFMono-Regular, Menlo, monospace; padding: .05em .4em; border: 1px solid var(--paper-rule); border-radius: 4px; background: #fffdf8; }
+.br-note { margin: 12px 0 0 !important; color: var(--paper-muted); font-size: 12px; }
+.sr-bridge .br-facts { margin-top: clamp(32px, 3.5vw, 52px); grid-template-columns: repeat(2, minmax(0, 1fr)); column-gap: clamp(28px, 5vw, 80px); }
+.sr-bridge .br-facts > div:first-child { border-top: 1px solid var(--paper-rule); padding-top: 14px; }
+.sr-bridge .br-facts > div:nth-child(-n+2) { border-top: 0; padding-top: 0; }
+.sr-bridge .br-facts dd { max-width: 52ch; }
+@media (max-width: 760px) {
+  .br-shots { grid-template-columns: none; grid-auto-flow: column; grid-auto-columns: 80%; overflow-x: auto; scroll-snap-type: x mandatory; padding-bottom: 8px; }
+  .br-shot { scroll-snap-align: start; }
+  .sr-bridge .br-facts { grid-template-columns: minmax(0, 1fr); }
+  .sr-bridge .br-facts > div:nth-child(2) { border-top: 1px solid var(--paper-rule); padding-top: 14px; }
+}
 </style>
 <section class="film" id="film" aria-label="Self-Reflect film">
   <picture class="film-poster" aria-hidden="true">
@@ -1192,43 +1211,33 @@ mark.sr-hl { color: var(--tl-ink); background: linear-gradient(104deg, rgba(255,
 </section>
 
 <section class="sr-sec sr-bridge" id="bridge" aria-labelledby="bridge-h">
-  <p class="story-kicker">The Bridge</p>
-  <h2 id="bridge-h">Claude hands off the work. The companion shows who is doing it.</h2>
-  <p class="story-lead"><mark class="sr-hl">Claude Code can send a task to Codex or to Antigravity, whichever has room this week.</mark> Each agent reports back what it decided, changed or is stuck on, and the companion shows all three at a glance: who is working, on what, and how much of each week is left.</p>
-  <div class="br-grid">
-    <figure class="br-fig">
-      <div class="br-stage" id="br-stage" role="img" aria-label="A sketch of one hand-off. Claude has used 90% of its week. It sends the task Send fixture review to Codex through one local store on your machine. Codex goes from idle to working. Codex then reports a decision, which appears in the pane under For Claude, and the pane count goes from 3 agents to 3 agents, 1 for Claude.">
-        <div class="br-in" aria-hidden="true">
-          <div class="br-agents">
-            <div class="br-agent" data-to><span class="br-tile"><img src="assets/logos/codex.svg" alt="" width="30" height="30" loading="lazy"></span><b>Codex</b><span class="br-st"><span class="br-s0">idle</span><span class="br-s1">working</span></span></div>
-            <div class="br-agent" data-from><span class="br-tile"><img src="assets/logos/claude.svg" alt="" width="30" height="30" loading="lazy"></span><b>Claude</b><span>90% used<span class="br-wk"> this week</span></span></div>
-            <div class="br-agent"><span class="br-tile"><img src="assets/logos/antigravity.svg" alt="" width="30" height="30" loading="lazy"></span><b>Neon</b><span>idle</span></div>
-          </div>
-          <div class="br-wires"><i></i><i></i><i></i></div>
-          <div class="br-store">
-            <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8"><ellipse cx="12" cy="5.5" rx="8" ry="3"/><path d="M4 5.5v6.5c0 1.7 3.6 3 8 3s8-1.3 8-3V5.5M4 12v6.5c0 1.7 3.6 3 8 3s8-1.3 8-3V12"/></svg>
-            <span>One local store<small>on your machine</small><small>Every session saved, linked by hand-off</small></span>
-          </div>
-          <div class="br-wire-down"></div>
-          <div class="br-pane">
-            <p class="br-pane-h"><b>Bridge</b><span class="br-count"><span class="br-c0">3 agents</span><span class="br-c1">3 agents · 1 for Claude</span></span></p>
-            <p class="br-pane-l">For Claude</p>
-            <div class="br-row"><i></i><span><b>Codex</b> decided: cap refund retries at 5</span><em>1</em></div>
-          </div>
-          <span class="br-chip br-task">Send fixture review to Codex</span>
-          <span class="br-chip br-note">decision</span>
-        </div>
-      </div>
-      <figcaption>A sketch of one hand-off, not a recording. The pane card is drawn after the real one.</figcaption>
+  <p class="story-kicker">The Bridge, new in 10.1.3</p>
+  <h2 id="bridge-h">Your agents work as one team, with a lead.</h2>
+  <p class="story-lead">Claude Code, Codex and agy sessions in one repo share a room, and the companion pane draws it. <mark class="sr-hl">The room always has a lead, at the root of the map.</mark> Every session can see who leads, who works on what, and how much of each week is left.</p>
+  <div class="br-shots">
+    <figure class="br-shot">
+      <button class="page-open" type="button" aria-label="Enlarge: the Bridge page with a Codex lead"><img src="assets/shots/bridge-balancer.webp" alt="The Bridge page with Codex (Astra) as lead at the root of the map, Claude Code marked you are here, and an agy dreamer. Under the map: Build, Research, Browser and Review lanes, Load balancer, Lead: Codex (Astra), Auto lead hand-off: on, and the week left for Claude, Codex and Gemini." width="910" height="910" loading="lazy" decoding="async"></button>
+      <figcaption>Codex leads this room, so Codex sits at the root. Under the map, the load-balancer lines: where each kind of work goes, the lead, auto hand-off, and the week left.</figcaption>
     </figure>
-    <dl class="br-facts">
-      <div><dt>Hand off</dt><dd>Claude sends a task to Codex or Antigravity. With the opt-in macOS model-limits reading on, when Fable’s weekly share is at least 90% used and an eligible Codex or Gemini lane is below 75% used, the companion offers to send the task there; one key sends it.</dd></div>
-      <div><dt>Every agent, remembered</dt><dd>Codex and Antigravity sessions are saved beside Claude’s, searchable and readable later. Each hand-off gets one id, so opening any session brings back the agent sessions that worked on it.</dd></div>
-      <div><dt>Hear back</dt><dd>Decisions, blockers and changed files come back into Claude’s turn after its next edit, write or shell command, or before it stops. Nothing presses Enter for you.</dd></div>
-      <div><dt>One screen</dt><dd>One row per agent: what it is doing, and how much of its week is left. Then the notes waiting on Claude, then what just happened.</dd></div>
-      <div><dt>Kept on your machine</dt><dd>Notes go into one local store. A note that reaches a participating agent is seen by that agent’s vendor, as the rest of its session already is. Secrets are scrubbed before a note is stored, and a note that still holds one is rejected. It is off until you opt in at setup, and setup names each agent that will receive notes. Turn it off with <code>CSR_NO_BRIDGE=1</code>.</dd></div>
-    </dl>
+    <figure class="br-shot">
+      <button class="page-open" type="button" aria-label="Enlarge: the pane header and the Bridge card"><img src="assets/shots/bridge-header.webp" alt="The pane header reads anukriti-campaigns-88, ctx 62%, then lead astra-01a2, team 3. Below it the Bridge card on the home page: Codex (Astra) lead, AGY (Neon) worker running oner-s1, and Claude Code (Opus), this session, context 62%." width="560" height="500" loading="lazy" decoding="async"></button>
+      <figcaption>The header on every page: the session&#x27;s name and its context use, then its lead and the team size. Below it, the Bridge card on the home page.</figcaption>
+    </figure>
+    <figure class="br-shot">
+      <button class="page-open" type="button" aria-label="Enlarge: the Team sheet"><img src="assets/shots/bridge-team-sheet.webp" alt="The Team sheet over the Bridge page: three sessions, astra-01a2 the Codex lead, anukriti-campaigns-88 the Claude session marked you, and oner-kf an agy worker, each with context, state and full id." width="560" height="720" loading="lazy" decoding="async"></button>
+      <figcaption>The Team sheet: tap the header, or press <kbd>T</kbd> on the home page. <kbd>c</kbd> copies every id.</figcaption>
+    </figure>
   </div>
+  <p class="br-note">Drawn by the 10.1.3 pane at 35x30 from test rooms.</p>
+  <dl class="br-facts">
+    <div><dt>On by default</dt><dd>Setup turns the bridge on and prints a notice that names every file it writes: hooks, an MCP server entry, and a marked <code>csr:bridge</code> block for each agent it finds. One command turns it off: <code>csr-engine companion bridge off</code>, or set <code>CSR_NO_BRIDGE=1</code>. An upgrade keeps the answer you gave before.</dd></div>
+    <div><dt>A lead at the root</dt><dd>The map starts at the room&#x27;s lead, whichever agent it is, and your own window says &ldquo;you are here&rdquo;. A Codex lead stays the lead between its exec turns. A new session takes the lead only when the old lead is gone.</dd></div>
+    <div><dt>Teams</dt><dd>Each open task is a team: the session that assigned it and the sessions working on it, under &ldquo;task &middot; led by&rdquo;. Subagents sit under their lead, with counts of subagents and background tasks.</dd></div>
+    <div><dt>Load-balancer lines</dt><dd>Under the map, plain lines say which lane takes each kind of work, who leads, whether auto lead hand-off is on, and the week left for Claude, Codex and Gemini. Auto hand-off is off until setup turns it on.</dd></div>
+    <div><dt>The Team sheet</dt><dd>Every session in the room, by the name you and the agents use, with its role, context, state and id. The same list prints in a terminal with <code>csr-engine companion bridge team</code>, or <code>--json</code>.</dd></div>
+    <div><dt>New sessions know the room</dt><dd>Each agent&#x27;s instruction file gets the <code>csr:bridge</code> block, so a new Claude Code, Codex or agy session knows what the room and the pane are. In herdr, a new Codex or agy session gets the pane beside it, as Claude Code does.</dd></div>
+    <div><dt>Kept on your machine</dt><dd>Notes go into one local store. A note that reaches an agent is seen by that agent&#x27;s vendor, as the rest of its session already is. Secrets are scrubbed first, and a note that still holds one is rejected. A note never wakes an idle session or presses Enter.</dd></div>
+  </dl>
   <p class="br-trade">Claude, Codex and Antigravity names and marks belong to their owners. They are used here only to say which agent is which.</p>
 </section>
 </div>
@@ -1288,9 +1297,9 @@ mark.sr-hl { color: var(--tl-ink); background: linear-gradient(104deg, rgba(255,
     </section><section class="tl-ch" id="ch-bridge" data-mechanism="bridge" aria-labelledby="ch-label-bridge">
       <div class="chapter-text">
         <p class="chapter-kicker">Bridge</p>
-        <h2 id="ch-label-bridge">Let your agents pass notes.</h2>
-        <p class="chapter-body">Claude Code, Codex and Antigravity can leave each other short typed notes in one local store. <mark class="sr-hl">A note reaches an agent that is already working, and never wakes an idle one.</mark></p>
-        <dl class="tl-read"><div><dt>Pane card</dt><dd><code>Bridge · For Claude</code></dd></div><div><dt>Kill switch</dt><dd><code>CSR_NO_BRIDGE=1</code></dd></div></dl>
+        <h2 id="ch-label-bridge">One room, one lead.</h2>
+        <p class="chapter-body">Claude Code, Codex and agy sessions in one repo share a room, on by default. <mark class="sr-hl">The console draws the room with its lead at the root.</mark> A note reaches an agent that is already working, and never wakes an idle one.</p>
+        <dl class="tl-read"><div><dt>Pane page</dt><dd><code>Bridge · Team sheet (T)</code></dd></div><div><dt>Turn it off</dt><dd><code>csr-engine companion bridge off</code></dd></div></dl>
       </div>
     </section></div>
   </section>
@@ -1715,7 +1724,7 @@ Compact receipt: turns 1..214, source: mirror (scrubbed copy). Historical eviden
   <h2 id="tr-h" class="rv">What stays yours.</h2>
   <ul class="sr-facts">
     <li class="rv"><b>One Rust binary.</b> No cloud, no Docker, no Python, no database server.</li>
-    <li class="rv"><b>Consent first.</b> Setup asks before it turns anything on.</li>
+    <li class="rv"><b>Consent first.</b> Setup asks before it turns anything on. The bridge starts on, with a notice and a one-command off.</li>
     <li class="rv"><b>Private tags.</b> <mark class="sr-hl">Text inside <code>&lt;private&gt;</code> tags never reaches the index or the mirror.</mark></li>
     <li class="rv"><b>Secrets redacted.</b> Keys and tokens become <code>[secret redacted: &lt;kind&gt;]</code> before indexing or mirroring.</li>
     <li class="rv"><b>No prompt text in logs.</b> Timing lines keep counts and a salted hash, with the salt in a local <code>0600</code> file.</li>
