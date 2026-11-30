@@ -55,6 +55,11 @@ pub enum BridgeCmd {
         #[arg(long)]
         json: bool,
     },
+    /// Name a folder that is not a git repository so it gets its own room.
+    Room {
+        #[command(subcommand)]
+        command: RoomCmd,
+    },
     #[command(hide = true)]
     SetupHandoffState {
         #[arg(long)]
@@ -114,6 +119,28 @@ pub enum ConfigCmd {
     },
 }
 
+/// A folder joins the bridge only when it is named here; nothing adds one on
+/// its own. A git repository always uses its repository room.
+#[derive(Subcommand, Debug)]
+pub enum RoomCmd {
+    /// Give a folder outside git its own room (written to `<keep>/bridge-folders`).
+    Add {
+        /// Folder to name (made absolute and canonical).
+        folder: PathBuf,
+    },
+    /// Stop treating a folder as a room.
+    Remove {
+        /// Folder to un-name.
+        folder: PathBuf,
+    },
+    /// List the named folders and their room ids.
+    List {
+        /// Print JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
 fn keep_dir() -> PathBuf {
     private::default_root()
 }
@@ -142,6 +169,7 @@ pub fn run(args: &BridgeArgs) -> Result<()> {
             Ok(())
         }
         BridgeCmd::Status { cwd, json: as_json } => run_status(&keep, cwd.as_deref(), *as_json),
+        BridgeCmd::Room { command } => run_room(&keep, command),
         BridgeCmd::SetupHandoffState { enabling_bridge } => {
             if scope::consent_state(&keep).unwrap_or(*enabling_bridge) {
                 let defaults = super::handoff_config::defaults(&keep)?;
@@ -179,6 +207,57 @@ pub fn run(args: &BridgeArgs) -> Result<()> {
         BridgeCmd::Hook { provider, event } => run_hook(&keep, provider, event),
         BridgeCmd::Tail { codex_home } => run_tail(&keep, codex_home.as_deref()),
     }
+}
+
+fn run_room(keep: &std::path::Path, command: &RoomCmd) -> Result<()> {
+    use scope::folder_rooms::{self as rooms, AddOutcome};
+    match command {
+        RoomCmd::Add { folder } => {
+            let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+            let deadline = Instant::now() + crate::process::GIT_TIMEOUT;
+            match rooms::add(keep, &home, folder, deadline)? {
+                AddOutcome::Added(path) => println!(
+                    "Named {} as room {}. Sessions started in it now join the bridge.",
+                    path.display(),
+                    rooms::folder_room_id(&path)
+                ),
+                AddOutcome::AlreadyListed(path) => println!(
+                    "{} is already named (room {}).",
+                    path.display(),
+                    rooms::folder_room_id(&path)
+                ),
+                AddOutcome::CoveredByGit(top) => println!(
+                    "{} is inside the git repository at {}; its repository room already covers it. Nothing written.",
+                    folder.display(),
+                    top.display()
+                ),
+            }
+        }
+        RoomCmd::Remove { folder } => match rooms::remove(keep, folder)? {
+            Some(path) => println!("Removed {} from the named folders.", path.display()),
+            None => println!("{} was not a named folder.", folder.display()),
+        },
+        RoomCmd::List { json: as_json } => {
+            let folders = rooms::list(keep);
+            if *as_json {
+                let rows: Vec<_> = folders
+                    .iter()
+                    .map(|f| json!({ "folder": f, "room": rooms::folder_room_id(f) }))
+                    .collect();
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({ "folders": rows }))?
+                );
+            } else if folders.is_empty() {
+                println!("No named folders. Add one with `csr-engine companion bridge room add <folder>`.");
+            } else {
+                for f in &folders {
+                    println!("{}  {}", rooms::folder_room_id(f), f.display());
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn run_status(keep: &std::path::Path, cwd: Option<&std::path::Path>, as_json: bool) -> Result<()> {
@@ -254,7 +333,7 @@ fn run_status(keep: &std::path::Path, cwd: Option<&std::path::Path>, as_json: bo
         if let Some((r, w)) = &room {
             println!("  room: {r} ({w}) — {room_peers} active peer(s)");
         } else {
-            println!("  room: none (not inside a git repository)");
+            println!("  room: none (not inside a git repository or a named folder)");
         }
         println!(
             "  store: {sessions} active session(s), {items} item(s), {pending} pending, {stop_blocks} stop block(s)"
@@ -355,7 +434,10 @@ fn run_join(
     let Some((room, worktree)) =
         scope::resolve_room(&dir, Instant::now() + crate::process::GIT_TIMEOUT)
     else {
-        bail!("{} is not inside a git repository", dir.display());
+        bail!(
+            "{} is not inside a git repository or a named folder (see `bridge room add`)",
+            dir.display()
+        );
     };
     let agent = match pid {
         Some(p) => scope::proc_info(p).map(|info| (info.pid, info.started_at_us)),
