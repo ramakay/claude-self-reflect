@@ -21,6 +21,9 @@
 //!   the hook backups. An unchanged file gets no write and no backup.
 //! - [`sync`] writes only for providers the person consented to in `bridge.json`, and removes the
 //!   block for the rest (bridge off, never answered). With `CSR_NO_BRIDGE` set it writes nothing.
+//!   Setup turns the bridge on by default (`setup_consent.rs`) and prints the [`write_files`] list.
+//!
+//! [`write_files`]: Targets::write_files
 //! - The `*_in` functions take explicit paths. Only [`Targets::resolve`] reads `CLAUDE_CONFIG_DIR`
 //!   and `CODEX_HOME`, so a test never has to touch a real directory.
 
@@ -195,14 +198,18 @@ fn holds_block(path: &Path) -> bool {
     std::fs::read_to_string(path).is_ok_and(|text| text.contains(START))
 }
 
-/// Write the block into one of `paths` (see the module doc for which), creating the file if none exists.
-pub fn write_block_in(paths: &[PathBuf]) -> io::Result<Changed> {
-    let Some(target) = paths
+/// The file [`write_block_in`] writes: the one that holds a block, else the first that exists, else the first.
+pub fn write_target(paths: &[PathBuf]) -> Option<&PathBuf> {
+    paths
         .iter()
         .find(|p| holds_block(p))
         .or_else(|| paths.iter().find(|p| p.exists()))
         .or_else(|| paths.first())
-    else {
+}
+
+/// Write the block into one of `paths` (see the module doc for which), creating the file if none exists.
+pub fn write_block_in(paths: &[PathBuf]) -> io::Result<Changed> {
+    let Some(target) = write_target(paths) else {
         return Ok(Changed::Unchanged);
     };
     Ok(if edit_file(target, true, upsert)? {
@@ -279,6 +286,15 @@ impl Targets {
             Provider::Codex => &self.codex,
             Provider::Agy => &self.agy,
         }
+    }
+
+    /// The one file per provider that [`write_block_in`] writes, in provider order (the setup notice names them).
+    pub fn write_files(&self, providers: &[Provider]) -> Vec<PathBuf> {
+        [Provider::Claude, Provider::Codex, Provider::Agy]
+            .into_iter()
+            .filter(|p| providers.contains(p))
+            .filter_map(|p| write_target(self.of(p)).cloned())
+            .collect()
     }
 }
 

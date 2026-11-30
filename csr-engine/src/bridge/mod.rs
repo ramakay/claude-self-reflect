@@ -1,7 +1,7 @@
 //! CSR live bridge (`csr.bridge.item.v1`): local multi-agent event bus across
 //! Claude Code, Codex CLI, and Antigravity (`agy`).
 //!
-//! Opt-in, default off (`<keep>/bridge.json`), kill switch `CSR_NO_BRIDGE=1`.
+//! On by default from setup (`<keep>/bridge.json`), kill switch `CSR_NO_BRIDGE=1`.
 //! All items pass through the fail-closed sanitizer (`sanitize.rs`) and carry
 //! the `[[CSR:BRIDGE]]` echo guard registered in `extraction::provenance` and
 //! `import::contamination`.

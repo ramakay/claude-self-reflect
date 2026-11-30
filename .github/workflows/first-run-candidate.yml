@@ -108,11 +108,14 @@ jobs:
           npm install -g --ignore-scripts "$RUNNER_TEMP"/candidate/claude-self-reflect-*.tgz
           CSR_SKIP_BINARY_DOWNLOAD=1 claude-self-reflect setup </dev/null
       - name: Verify exact engine and bridge defaults
+        # No answer on any leg (no tty, CSR_AUTO_SETUP, or a 10.1.2 upgrade that
+        # never answered): the bridge is on by default, with its instruction block.
         run: |
           binary="$HOME/.local/bin/csr-engine"
           cmp "$binary" "$RUNNER_TEMP/candidate-engine/csr-engine"
           "$binary" --version
-          python3 .github/scripts/first-run-bridge.py off
+          python3 .github/scripts/first-run-bridge.py on
+          grep -q 'csr:bridge:start' "$HOME/.claude/CLAUDE.md"
           launchctl print "gui/$(id -u)/com.ramakay.csr-engine.daemon" >/dev/null
       - name: Verify bridge on writes defaults in a fresh home
         if: matrix.path == 'curl'

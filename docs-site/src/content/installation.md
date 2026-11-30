@@ -29,13 +29,13 @@ Non-interactive installs (CI, scripts) never activate automatically. Control the
 
 To pin a release, pass `--version` (`curl -fsSL .../install.sh | sh -s -- --version v10.1.0`) or set `CSR_VERSION=10.1.0`; both `10.1.0` and `v10.1.0` work. To install from files you already have, set `CSR_TARBALL=/path/to/csr-engine-<target>.tar.gz` with `checksums.txt` beside it (or `CSR_CHECKSUMS=/path`), or set `CSR_RELEASE_BASE_URL` to a directory, `file://` URL or https URL that holds both files (used as given, no version directory added). A local tarball, directory or file:// source makes no network call, and the checksum is always verified: without a checksums file the install stops. Answering yes at "Run setup now?" also gives setup its consent for dreams, so it does not ask a second time.
 
-After "Run setup now?", the installer can ask up to three more questions. Each one is no unless you type yes, and each is asked once:
+After "Run setup now?", the installer can ask up to three more questions. Each is asked once:
 
-- **Show model limits?** (macOS) Lets the pane read Claude Code's login token from the Keychain to show each model's weekly limit.
-- **Turn on the live bridge?** Names the agents installed here. See [The Bridge](#/docs/bridge).
-- **Move the lead to another agent when the lead's weekly allowance runs low?** Asked when the Bridge is on or being turned on.
+- **Show model limits?** (macOS) No unless you type yes. Lets the pane read Claude Code's login token from the Keychain to show each model's weekly limit.
+- **Keep the live bridge on?** Yes unless you type `n`. The first screen names the files the Bridge writes and how to turn it off. See [The Bridge](#/docs/bridge).
+- **Move the lead to another agent when the lead's weekly allowance runs low?** No unless you type yes. Asked when the Bridge is on or being turned on.
 
-With `CSR_AUTO_SETUP=1` none of them is asked, and each stays off.
+With `CSR_AUTO_SETUP=1` none of them is asked: model limits and the hand-off stay off, and the Bridge is on (setup prints its notice). `CSR_NO_BRIDGE=1` keeps the Bridge off.
 
 ### What calls `claude -p`
 
