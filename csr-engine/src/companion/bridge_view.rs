@@ -58,9 +58,11 @@ pub(super) fn attach_running_tool(
 }
 
 mod card;
+pub(crate) mod children;
 pub(crate) mod node_status;
 mod runs_info;
 pub use card::{BridgeCardSnapshot, BridgeGauge, BridgeLane, BridgeNode};
+pub use children::BridgeChild;
 pub use runs_info::BridgeRunDetail;
 mod turns;
 pub use turns::{BridgeContextWindow, BridgeTurnStatus, BridgeTurnView};
@@ -137,9 +139,30 @@ fn peer_label_for(session: &str, peer_map: &HashMap<&str, &SessionRecord>) -> St
     }
 }
 
+/// `Claude subagent (Reel worker) ` for an item a child published (`data.agent`, written only
+/// by CSR); the plain provider name for every other item. Always starts with the provider name.
+fn headline_who(item: &crate::bridge::item::BridgeItem) -> String {
+    let who = provider_display(item.origin.provider);
+    let Some(agent) = item.data.get("agent").filter(|a| a.is_object()) else {
+        return who.to_owned();
+    };
+    let name = ["desc", "type"]
+        .iter()
+        .filter_map(|key| agent[*key].as_str())
+        .map(str::trim)
+        .find(|s| !s.is_empty());
+    match name {
+        Some(name) => format!(
+            "{who} subagent ({})",
+            crate::bridge::item::truncate_utf8(name, 40)
+        ),
+        None => format!("{who} subagent"),
+    }
+}
+
 fn format_headline(view: &ItemView, peer_map: &HashMap<&str, &SessionRecord>) -> String {
     let item = &view.item;
-    let who = provider_display(item.origin.provider);
+    let who = headline_who(item);
     let summary = item.summary.trim();
     match item.kind {
         ItemKind::FileChanged => {

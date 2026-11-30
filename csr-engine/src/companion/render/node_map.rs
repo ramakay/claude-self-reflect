@@ -4,6 +4,7 @@ use super::bridge_card;
 use super::instrument::{single, IW, IX};
 use super::instrument_gfx::*;
 use super::theme::{self, Tokens};
+use crate::companion::bridge_view::children::{self, ChildRow};
 use crate::companion::bridge_view::{BridgeNode, BridgeSnapshot};
 
 pub(super) const SINGLE_MAP_H: f32 = 104.;
@@ -43,6 +44,9 @@ pub(super) struct DetailBlock {
     pub progress: Option<(usize, usize)>,
     pub lane: crate::companion::bridge_view::BridgeLane,
     peer_status: bool,
+    /// Subagent rows under this node, at most `children::MAX_ROWS`, and the count left out.
+    subs: Vec<ChildRow>,
+    more_subs: usize,
 }
 
 impl DetailBlock {
@@ -83,6 +87,7 @@ impl DetailBlock {
             let total = r.milestones.len();
             (total > 0).then_some((done.min(total), total))
         });
+        let (subs, more_subs) = children::rows(b, node, now);
         Self {
             title,
             status,
@@ -92,7 +97,14 @@ impl DetailBlock {
             progress,
             lane: node.lane,
             peer_status,
+            subs,
+            more_subs,
         }
+    }
+
+    /// Rows under the node's own lines: one per child, then the count left out.
+    fn sub_lines(&self) -> usize {
+        self.subs.len() + usize::from(self.more_subs > 0)
     }
 
     pub(super) fn height(&self) -> f32 {
@@ -103,6 +115,7 @@ impl DetailBlock {
         if self.last_note.is_some() {
             h += 18.;
         }
+        h += 18. * self.sub_lines() as f32;
         if self.milestone.is_some() {
             h += if self.progress.is_some() { 32. } else { 18. };
         }
@@ -114,6 +127,14 @@ impl DetailBlock {
         out.extend(self.secondary.iter().cloned());
         if let Some(note) = &self.last_note {
             out.push(format!("Note: {note}"));
+        }
+        out.extend(
+            self.subs
+                .iter()
+                .map(|row| format!("{} · {}", row.label(), row.status)),
+        );
+        if self.more_subs > 0 {
+            out.push(format!("+{} more subagents", self.more_subs));
         }
         if let Some(m) = &self.milestone {
             if let Some((done, total)) = self.progress {
@@ -206,6 +227,15 @@ pub(super) fn draw_router_map(
     if hub.routing_reason.is_some() {
         canvas.rrect(hub_x - 16., hub_y - 16., 32., 32., 8., al(t.ground, 0.45));
     }
+    draw_badge(
+        canvas,
+        f,
+        children::count(b, hub),
+        hub_x + 29.,
+        hub_y,
+        hub_ink,
+        t,
+    );
     let hub_name = if hub_has_routing && !hub.name.is_empty() {
         hub.name.clone()
     } else {
@@ -277,6 +307,15 @@ pub(super) fn draw_router_map(
         if peer.routing_reason.is_some() {
             canvas.rrect(px - 16., peer_y - 16., 32., 32., 8., al(t.ground, 0.45));
         }
+        draw_badge(
+            canvas,
+            f,
+            children::count(b, peer),
+            px + 29.,
+            peer_y,
+            ink,
+            t,
+        );
 
         let name = if peer.name.is_empty() {
             peer.harness.as_str()
@@ -350,6 +389,38 @@ pub(super) fn draw_router_map(
     map_height(b)
 }
 
+/// `Claude Code (Opus) · subagent · <description>` on the left, `working · 12m` on the right.
+/// Only the description is cut; the rest of the label stays whole.
+fn draw_child_row(canvas: &mut Canvas, f: &Fonts, row: &ChildRow, base: f32, t: &Tokens) {
+    let st = sans(theme::row_caption_size(), t.regular);
+    let right = IX + IW - 6.;
+    let status_w = canvas.text(f, &row.status, right, base, st, t.quiet, A::R);
+    let room = IW - 24. - status_w - 8.;
+    let label = if row.desc.is_empty() {
+        f.fit(&row.prefix, st, room)
+    } else {
+        let head = format!("{} · ", row.prefix);
+        let left = room - f.width(&head, st);
+        if left >= f.width("\u{2026}", st) {
+            format!("{head}{}", f.fit(&row.desc, st, left))
+        } else {
+            f.fit(&row.prefix, st, room)
+        }
+    };
+    canvas.text(f, &label, IX + 14., base, st, t.ink, A::L);
+}
+
+/// The count of a node's subagents on the corner of its icon.
+fn draw_badge(canvas: &mut Canvas, f: &Fonts, count: usize, x: f32, y: f32, ink: Rgba, t: &Tokens) {
+    if count == 0 {
+        return;
+    }
+    canvas.circle(x, y, 8., t.ground);
+    canvas.circle(x, y, 7., ink);
+    let st = sans(10., t.bold);
+    canvas.text(f, &count.to_string(), x, y + 3.5, st, t.ground, A::M);
+}
+
 pub(super) fn draw_detail_block(
     canvas: &mut Canvas,
     f: &Fonts,
@@ -411,6 +482,24 @@ pub(super) fn draw_detail_block(
             canvas,
             f,
             note,
+            IX + 14.,
+            cursor,
+            IW - 24.,
+            theme::row_caption_size(),
+            t.quiet,
+            t,
+        );
+        cursor += 18.;
+    }
+    for row in &block.subs {
+        draw_child_row(canvas, f, row, cursor, t);
+        cursor += 18.;
+    }
+    if block.more_subs > 0 {
+        single(
+            canvas,
+            f,
+            &format!("+{} more subagents", block.more_subs),
             IX + 14.,
             cursor,
             IW - 24.,

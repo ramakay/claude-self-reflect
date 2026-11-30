@@ -111,7 +111,6 @@ impl BridgeStore {
 
 /// Read-only `room_agents` for one room: no migration, no reap. A database without the
 /// table, or no database file, reads as empty.
-#[allow(dead_code)] // TODO(SUBAGENTS1 S2): the pane's off card reads this.
 pub(crate) fn read_room_agents(db: &Path, room: &str, now: f64) -> Result<Vec<AgentRecord>> {
     if !db.exists() {
         return Ok(Vec::new());

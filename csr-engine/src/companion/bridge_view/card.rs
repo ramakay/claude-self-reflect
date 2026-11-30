@@ -309,6 +309,9 @@ pub struct BridgeCardSnapshot {
     pub next_task: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub routing_lines: Vec<String>,
+    /// Subagents under their parent sessions; never entries in `nodes` (SUBAGENTS1).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub children: Vec<super::children::BridgeChild>,
     #[serde(skip)]
     session_activity: HashMap<String, (NodeAvailability, Option<f64>, Option<String>)>,
 }
@@ -334,6 +337,7 @@ impl Default for BridgeCardSnapshot {
             item_count: 0,
             next_task: None,
             routing_lines: Vec::new(),
+            children: Vec::new(),
             session_activity: HashMap::new(),
         }
     }
@@ -755,6 +759,13 @@ impl BridgeSnapshot {
         }
         let bare =
             crate::companion::paths::vendor_session(viewer_sid).map_or(viewer_sid, |(_, id)| id);
+        self.card.children = self
+            .room
+            .as_deref()
+            .filter(|_| self.enabled)
+            .map_or_else(Vec::new, |room| {
+                super::children::load(&paths.keep, room, now)
+            });
         self.card.include_live_codex(data, repo, bare);
 
         let room_ctx = self

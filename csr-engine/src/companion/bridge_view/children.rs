@@ -1,0 +1,310 @@
+//! Subagents on the pane (SUBAGENTS1 S2). A child is a worker row under its parent session,
+//! never an entry in `card.nodes`, so it cannot fold the viewer or the Neon reader and a room
+//! with no children draws exactly the nodes it drew before.
+//!
+//! The visible set is fixed when the snapshot loads (a done child is dropped 2 minutes after
+//! it finished, working children come first), so row counts never depend on the draw clock.
+//! Only the state words and ages use the draw-time `now`; `deadlines` wakes the pane at every
+//! edge of those words so the snapshot reloads when a child changes state or leaves.
+
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+use crate::bridge::agents::{
+    self, AgentKey, AgentRecord, AgentState, PANE_DONE_SECS, STALE_SECS, WORKING_SECS,
+};
+use crate::bridge::item::Provider;
+use crate::bridge::store;
+
+use super::{BridgeNode, BridgeSnapshot};
+
+/// Rows drawn under one lead; the rest read `+N more subagents`.
+pub(crate) const MAX_ROWS: usize = 3;
+
+/// One child as the pane keeps it: the vendor ids, the label split in two so only the
+/// description is ever cut, and the three times the state is derived from.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BridgeChild {
+    pub provider: Provider,
+    pub parent: String,
+    pub id: String,
+    /// `Claude Code (Opus) · subagent`
+    pub prefix: String,
+    pub desc: String,
+    pub depth: u32,
+    pub started_at: f64,
+    pub last_seen: f64,
+    pub finished_at: Option<f64>,
+    /// What the draw key hashes instead of the raw times (see `quantize`).
+    #[serde(skip)]
+    drawn: String,
+}
+
+/// What the Bridge page draws for one child: label parts on the left, state on the right.
+#[derive(Clone, Debug)]
+pub(crate) struct ChildRow {
+    pub prefix: String,
+    pub desc: String,
+    pub status: String,
+}
+
+impl ChildRow {
+    pub(crate) fn label(&self) -> String {
+        if self.desc.is_empty() {
+            self.prefix.clone()
+        } else {
+            format!("{} · {}", self.prefix, self.desc)
+        }
+    }
+}
+
+impl BridgeChild {
+    pub(crate) fn from_record(rec: &AgentRecord) -> Self {
+        let bare = AgentRecord {
+            description: None,
+            agent_type: None,
+            ..rec.clone()
+        };
+        let desc = rec
+            .description
+            .as_deref()
+            .or(rec.agent_type.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_default()
+            .to_owned();
+        Self {
+            provider: rec.provider,
+            parent: rec.key.parent_session.clone(),
+            id: rec.key.agent_id.clone(),
+            prefix: agents::label(&bare),
+            desc,
+            depth: rec.depth,
+            started_at: rec.started_at,
+            last_seen: rec.last_seen,
+            finished_at: rec.finished_at,
+            drawn: String::new(),
+        }
+    }
+
+    fn record(&self) -> AgentRecord {
+        let mut rec = AgentRecord::new(
+            AgentKey {
+                parent_session: self.parent.clone(),
+                agent_id: self.id.clone(),
+            },
+            self.provider,
+            "",
+            self.started_at,
+        );
+        rec.started_at = self.started_at;
+        rec.last_seen = self.last_seen;
+        rec.finished_at = self.finished_at;
+        rec
+    }
+
+    /// The state at `now` and when it began.
+    pub(crate) fn state(&self, now: f64) -> (AgentState, f64) {
+        agents::state(&self.record(), now)
+    }
+
+    /// `working · 12m`, `quiet · 4m`, `done · 40s`.
+    pub(crate) fn status(&self, now: f64) -> String {
+        let (state, since) = self.state(now);
+        format!("{} · {}", state.as_str(), age_words(now - since))
+    }
+
+    fn row(&self, now: f64) -> ChildRow {
+        ChildRow {
+            prefix: self.prefix.clone(),
+            desc: self.desc.clone(),
+            status: self.status(now),
+        }
+    }
+
+    /// Replace the raw times with the words they draw, so the draw key moves when the picture
+    /// does and not on every write the child makes.
+    pub(crate) fn quantize(&mut self, now: f64) {
+        self.drawn = self.status(now);
+        self.started_at = 0.;
+        self.last_seen = 0.;
+        self.finished_at = None;
+    }
+
+    /// The next moments the drawn words change: the age's edge, the end of `Working`, the
+    /// stale mark, and the end of a done child's two minutes.
+    fn deadlines(&self, now: f64, due: &mut Vec<f64>) {
+        let (state, since) = self.state(now);
+        let age = (now - since).max(0.);
+        let unit = if age < 60. {
+            10.
+        } else if age < 3600. {
+            60.
+        } else {
+            3600.
+        };
+        due.push(since + unit * ((age / unit).floor() + 1.));
+        match state {
+            AgentState::Working => due.push(self.last_seen + WORKING_SECS),
+            AgentState::Quiet => due.push(self.last_seen + STALE_SECS),
+            AgentState::Done => due.extend(self.finished_at.map(|at| at + PANE_DONE_SECS)),
+        }
+    }
+}
+
+/// `40s` in ten-second steps under a minute, then `12m`, then `2h`.
+pub(crate) fn age_words(secs: f64) -> String {
+    let secs = secs.max(0.);
+    if secs < 60. {
+        format!("{}s", (secs / 10.).floor() as u64 * 10)
+    } else if secs < 3600. {
+        format!("{}m", (secs / 60.).floor() as u64)
+    } else {
+        format!("{}h", (secs / 3600.).floor() as u64)
+    }
+}
+
+/// The children to show for `room`: live ones and ones done in the last 2 minutes, working
+/// first, then quiet, then done, newest first inside each. Reads only; a missing database or
+/// table reads as no children.
+pub(crate) fn load(keep: &Path, room: &str, now: f64) -> Vec<BridgeChild> {
+    let Ok(records) = store::read_room_agents(&store::default_path(keep), room, now) else {
+        return Vec::new();
+    };
+    let mut children: Vec<(u8, BridgeChild)> = records
+        .iter()
+        .filter_map(|rec| {
+            let (state, since) = agents::state(rec, now);
+            let rank = match state {
+                AgentState::Working => 0,
+                AgentState::Quiet => 1,
+                AgentState::Done if now - since <= PANE_DONE_SECS => 2,
+                AgentState::Done => return None,
+            };
+            Some((rank, BridgeChild::from_record(rec)))
+        })
+        .collect();
+    children.sort_by_key(|(rank, _)| *rank);
+    children.into_iter().map(|(_, child)| child).collect()
+}
+
+fn bare(session: &str) -> &str {
+    crate::companion::paths::vendor_session(session).map_or(session, |(_, id)| id)
+}
+
+/// The children whose parent session is one of this node's sessions.
+pub(crate) fn of_node<'a>(
+    b: &'a BridgeSnapshot,
+    node: &'a BridgeNode,
+) -> impl Iterator<Item = &'a BridgeChild> {
+    b.card
+        .children
+        .iter()
+        .filter(move |c| node.sessions.iter().any(|s| bare(s) == c.parent))
+}
+
+pub(crate) fn count(b: &BridgeSnapshot, node: &BridgeNode) -> usize {
+    of_node(b, node).count()
+}
+
+/// Whether any child sits under a drawn node. A lead with one is not alone.
+pub(crate) fn any_attached(b: &BridgeSnapshot) -> bool {
+    !b.card.children.is_empty() && b.card.nodes.iter().any(|n| count(b, n) > 0)
+}
+
+/// `lead` becomes `lead · 3 sub`; no children leaves the line as it was.
+pub(crate) fn with_count(b: &BridgeSnapshot, node: &BridgeNode, line: String) -> String {
+    match count(b, node) {
+        0 => line,
+        n if line.is_empty() => format!("{n} sub"),
+        n => format!("{line} · {n} sub"),
+    }
+}
+
+/// Up to `MAX_ROWS` rows for the node's detail block, and how many are left out.
+pub(crate) fn rows(b: &BridgeSnapshot, node: &BridgeNode, now: f64) -> (Vec<ChildRow>, usize) {
+    let all: Vec<&BridgeChild> = of_node(b, node).collect();
+    let rows = all.iter().take(MAX_ROWS).map(|c| c.row(now)).collect();
+    (rows, all.len().saturating_sub(MAX_ROWS))
+}
+
+pub(crate) fn quantize(b: &mut BridgeSnapshot, now: f64) {
+    for child in &mut b.card.children {
+        child.quantize(now);
+    }
+}
+
+pub(crate) fn deadlines(b: &BridgeSnapshot, now: f64, due: &mut Vec<f64>) {
+    for child in &b.card.children {
+        child.deadlines(now, due);
+    }
+}
+
+/// The `bridge ps` object for one child: `"kind":"subagent"` and every key a run row has, with
+/// the same value types, so an old reader of the array does not fail.
+pub(crate) fn ps_row(rec: &AgentRecord, now: f64) -> Value {
+    let (state, since) = agents::state(rec, now);
+    let provider = rec.provider;
+    json!({
+        "kind": "subagent",
+        "lane": "subagent",
+        "run": rec.key.agent_id,
+        "lead": {
+            "provider": provider,
+            "session": rec.key.parent_session,
+            "worktree": "",
+        },
+        "lead_label": crate::bridge::lead::format_node_label(provider, None, Some("lead")),
+        "worker": provider,
+        "worker_label": agents::label(rec),
+        "pid": Value::Null,
+        "live": state != AgentState::Done,
+        "state": state.as_str(),
+        "unguarded": false,
+        "reason": rec.last_note,
+        "stopped_by": Value::Null,
+        "sandbox_bypasses": 0,
+        "age_secs": (now - since).max(0.) as u64,
+        "last_item": "",
+        "before": [],
+        "after": [],
+        "budget_points": Value::Null,
+        "room": rec.room,
+        "parent_session": rec.key.parent_session,
+        "agent_id": rec.key.agent_id,
+        "agent_type": rec.agent_type,
+        "description": rec.description,
+        "model": rec.model,
+        "depth": rec.depth,
+    })
+}
+
+/// The `sub` line `bridge ps` prints after the run lines.
+pub(crate) fn ps_line(row: &Value) -> String {
+    format!(
+        "sub {} parent={} {} ({}s) {}",
+        row["agent_id"].as_str().unwrap_or(""),
+        row["parent_session"].as_str().unwrap_or(""),
+        row["state"].as_str().unwrap_or(""),
+        row["age_secs"],
+        row["worker_label"].as_str().unwrap_or(""),
+    )
+}
+
+/// Every room's children for `bridge ps`, or none when there is no database. Never creates
+/// `bridge.db` and never fails the command.
+pub(crate) fn ps_rows(keep: &Path, now: f64) -> Vec<Value> {
+    let db = store::default_path(keep);
+    if !db.exists() {
+        return Vec::new();
+    }
+    let Ok(store) = store::BridgeStore::open_for_hook(&db) else {
+        return Vec::new();
+    };
+    store
+        .room_agents(None, now)
+        .map(|records| records.iter().map(|rec| ps_row(rec, now)).collect())
+        .unwrap_or_default()
+}
