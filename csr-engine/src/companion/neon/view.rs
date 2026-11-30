@@ -20,7 +20,9 @@ pub(crate) fn clean(text: &str) -> String {
         return String::new();
     }
     let text = remove_hook_wrappers(text, &mut 0);
-    crate::redact::redact_secrets(&text).into_owned()
+    crate::bridge::sanitize::scrub_bridge_text(&text)
+        .map(|(cleaned, _)| cleaned)
+        .unwrap_or_default()
 }
 
 #[derive(Serialize, Deserialize, Clone, Default, PartialEq)]
@@ -257,6 +259,38 @@ mod tests {
         io::Write,
         time::{Duration, Instant},
     };
+
+    #[test]
+    fn neon_reader_scrubs_authorization_header() {
+        let marker = "Synthetic_Bearer-314159";
+        let cleaned = clean(&format!(
+            "request\nAuthorization: Bearer {marker}\nresponse"
+        ));
+        assert!(
+            !cleaned.contains(marker),
+            "authorization text reached the reader"
+        );
+        assert!(cleaned.contains("response"));
+    }
+
+    #[test]
+    fn neon_reader_scrubs_inline_environment_assignment() {
+        let marker = "Synthetic_Env-271828";
+        let cleaned = clean(&format!("run API_TOKEN={marker} then continue"));
+        assert!(
+            !cleaned.contains(marker),
+            "environment value reached the reader"
+        );
+        assert!(cleaned.contains("then continue"));
+    }
+
+    #[test]
+    fn neon_reader_scrubs_private_text() {
+        let marker = "synthetic-private-reader-935";
+        let cleaned = clean(&format!("before <private>\n{marker}</private> after"));
+        assert!(!cleaned.contains(marker), "private text reached the reader");
+        assert!(cleaned.contains("after"));
+    }
 
     #[test]
     fn large_cold_tail_and_warm_cursor_skip_history_and_partial_rows() {

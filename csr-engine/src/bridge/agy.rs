@@ -205,11 +205,8 @@ pub fn handle_hook_at(
     writer: &mut impl Write,
     now: f64,
 ) -> Result<bool> {
-    if !scope::is_enabled(keep) {
-        write_empty(writer);
-        return Ok(false);
-    }
-    if event == "post-tool-use" {
+    // The managed-run guard observes local commands independently of room consent.
+    if event == "post-tool-use" && scope::is_enabled(keep) {
         let command = input
             .tool_call
             .as_ref()
@@ -221,7 +218,8 @@ pub fn handle_hook_at(
             }
         }
     }
-    if is_subagent(input)
+    if !scope::is_provider_enabled(keep, Provider::Agy)
+        || is_subagent(input)
         || input
             .workspace()
             .is_some_and(|cwd| Path::new(cwd).starts_with(keep.join("neon/work")))

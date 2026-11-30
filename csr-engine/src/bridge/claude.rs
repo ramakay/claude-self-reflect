@@ -86,7 +86,7 @@ pub(crate) fn stop_input_with_turn(
     input: &HookInput,
     blocked: bool,
 ) -> Option<HookInput> {
-    if !scope::is_enabled(keep) {
+    if !scope::is_provider_enabled(keep, Provider::Claude) {
         return None;
     }
     let sid = session_id(input)?;
@@ -297,7 +297,7 @@ pub fn on_post_tool_use_at(
     let Some(sid) = session_id(input) else {
         return 0;
     };
-    if !scope::is_enabled(keep) || touched_paths.is_empty() {
+    if !scope::is_provider_enabled(keep, Provider::Claude) || touched_paths.is_empty() {
         return 0;
     }
     let cwd_hint = input
@@ -401,7 +401,7 @@ pub fn deliver_mid_turn_at(
     let Some(sid) = session_id(input) else {
         return false;
     };
-    if !scope::is_enabled(keep) {
+    if !scope::is_provider_enabled(keep, Provider::Claude) {
         return false;
     }
     let result = store::with_addressed_signal(keep, sid, || {
@@ -448,7 +448,7 @@ pub fn deliver_stop_urgent_at(
     let Some(sid) = session_id(input) else {
         return false;
     };
-    if input.stop_hook_active == Some(true) || !scope::is_enabled(keep) {
+    if input.stop_hook_active == Some(true) || !scope::is_provider_enabled(keep, Provider::Claude) {
         return false;
     }
     let result = store::with_addressed_signal(keep, sid, || {
@@ -493,7 +493,7 @@ pub fn deliver_on_prompt_at(
     let Some(sid) = session_id(input) else {
         return false;
     };
-    if !scope::is_enabled(keep) {
+    if !scope::is_provider_enabled(keep, Provider::Claude) {
         return false;
     }
     let turn_key = input
@@ -612,7 +612,7 @@ pub fn on_stop_episode_at(keep: &Path, input: &HookInput, cwd: &Path, now: f64) 
     let Some(sid) = session_id(input) else {
         return 0;
     };
-    if input.bridge_stop_blocked || !scope::is_enabled(keep) {
+    if input.bridge_stop_blocked || !scope::is_provider_enabled(keep, Provider::Claude) {
         return 0;
     }
     let Some((room, worktree)) = scope::resolve_room(cwd, Instant::now() + ROOM_BUDGET) else {

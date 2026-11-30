@@ -250,7 +250,7 @@ pub fn tail_once(keep: &Path, codex_dir: &Path, now: f64) -> Result<usize> {
     }
     let db_path = store::default_path(keep);
     let sessions_dir = codex_dir.join("sessions");
-    let files = if sessions_dir.is_dir() {
+    let files = if sessions_dir.is_dir() && scope::is_provider_enabled(keep, Provider::Codex) {
         collect_recent_rollouts(&sessions_dir, now - TAIL_MAX_AGE_SECS)
     } else {
         Vec::new()
@@ -726,7 +726,9 @@ pub fn handle_hook_at(
     writer: &mut impl Write,
     now: f64,
 ) -> Result<bool> {
-    if !scope::is_enabled(keep) || is_subagent_source(input.source.as_deref()) {
+    if !scope::is_provider_enabled(keep, Provider::Codex)
+        || is_subagent_source(input.source.as_deref())
+    {
         return Ok(false);
     }
     let Some(sid) = input

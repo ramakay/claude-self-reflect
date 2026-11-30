@@ -1,6 +1,6 @@
 //! Read and edit the owner-only setting without reformatting bridge.toml.
 
-use std::{fs, io, path::Path};
+use std::{fs, io, io::Write, path::Path};
 
 use anyhow::{Context, Result};
 use toml::de::DeTable;
@@ -9,6 +9,22 @@ use super::schema::{Config, Defaults};
 use crate::companion::private;
 
 const TEMPLATE: &str = include_str!("bridge.toml");
+
+/// Create the owner file on first opt-in without replacing a concurrent edit.
+pub(crate) fn ensure_default(keep: &Path) -> Result<()> {
+    let path = keep.join("bridge.toml");
+    if path.try_exists()? {
+        return Ok(());
+    }
+    private::ensure_dir(keep, keep)?;
+    let mut file = tempfile::NamedTempFile::new_in(keep)?;
+    file.write_all(TEMPLATE.as_bytes())?;
+    match file.persist_noclobber(&path) {
+        Ok(_) => Ok(()),
+        Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        Err(error) => Err(error.error).with_context(|| format!("write {}", path.display())),
+    }
+}
 
 fn read(path: &Path) -> Result<Option<String>> {
     match fs::read_to_string(path) {

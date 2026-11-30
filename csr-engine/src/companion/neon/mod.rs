@@ -12,6 +12,8 @@ mod view;
 pub(crate) use seat::READER_BUSY;
 pub(crate) use view::clean;
 pub const MODEL: &str = "gemini-4-neon-high";
+const GOOGLE_NOTICE: &str =
+    "The Neon reader sends scrubbed Claude Code and Codex session text to Google through agy.";
 
 #[derive(Debug, clap::Args)]
 pub struct ReaderArgs {
@@ -97,6 +99,9 @@ pub fn run(args: &ReaderArgs) -> anyhow::Result<()> {
         None | Some(Action::Status) => None,
         Some(Action::Probe { session }) => return probe(paths, session),
     } {
+        if word == "neon" {
+            eprintln!("{GOOGLE_NOTICE}");
+        }
         private::write_atomic(&paths.keep.join("reader"), word, &paths.keep)?;
     }
     let (at, group) = meter(&paths);

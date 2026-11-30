@@ -680,12 +680,21 @@ pub const BRIDGE_OFF_CLI_HINT: &str =
 /// Enable the live bridge from the pane (`w` key). Never disables an enabled bridge.
 /// Returns `Ok(true)` if turned on, or `Ok(false)` if it was already enabled.
 pub fn enable_bridge(keep: &Path, home: &Path) -> Result<bool, String> {
-    if scope::is_enabled(keep) {
+    if scope::consent_state(keep) == Some(true) {
         return Ok(false);
     }
     let vendors = scope::installed_vendors(home);
     scope::set_enabled(keep, true, "pane", &vendors).map_err(|e| format!("{e}"))?;
     Ok(true)
+}
+
+pub(crate) fn refresh_setup_notice(keep: &Path, notice: &mut Option<(String, f64)>, now: f64) {
+    if notice.as_ref().is_some_and(|(_, until)| now >= *until) {
+        *notice = None;
+    }
+    if notice.is_none() {
+        *notice = crate::bridge::setup_vendors::take_notice(keep).map(|text| (text, now + 12.0));
+    }
 }
 
 /// Mute or unmute the first non-self peer in this repo's room (`u` key).

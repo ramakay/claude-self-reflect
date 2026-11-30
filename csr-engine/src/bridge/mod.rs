@@ -37,6 +37,7 @@ pub mod sanitize;
 pub mod schema;
 pub mod scope;
 pub mod setup_agy;
+pub(crate) mod setup_vendors;
 pub mod store;
 mod verify;
 

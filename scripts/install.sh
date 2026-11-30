@@ -836,6 +836,7 @@ build, so the engine cannot be built for this platform either."
     # Answers from the optional prompts below; empty when not asked.
     MODEL_LIMITS=""
     BRIDGE_CONSENT=""
+    BRIDGE_CONSENT_VENDORS=""
     AUTO_HANDOFF_CONSENT=""
     TTY_DEV="${CSR_TTY:-/dev/tty}"
     if [ "${CSR_SKIP_SETUP:-}" = "1" ]; then
@@ -858,6 +859,8 @@ build, so the engine cannot be built for this platform either."
             printf '  Answering yes also turns on dreams and background `claude -p` calls\n'
             printf '  on your Claude plan (narratives, briefing, dreams).\n'
             printf '  CSR_NO_AI_NARRATIVES=1 and CSR_NO_DREAMING=1 switch them off.\n\n'
+            printf '  The daemon keeps local scrubbed copies of Antigravity (agy) sessions\n'
+            printf '  by default. CSR_NO_MIRROR=1 stops transcript mirroring.\n\n'
             printf '  \033[1mRun setup now? [Y/n]\033[0m '
         } >> "$TTY_DEV"
         answer=""
@@ -895,37 +898,8 @@ build, so the engine cannot be built for this platform either."
                 *)                 MODEL_LIMITS=no ;;
             esac
         fi
-        # Live bridge across installed agents is opt-in (default no) and names
-        # only the vendors present on this machine. Not asked again once
-        # bridge.json is on file.
-        if [ "$PROMPTED_YES" = "yes" ] \
-            && [ ! -e "$HOME/.claude-self-reflect/csr-companion/bridge.json" ]; then
-            BRIDGE_VENDORS=""
-            if [ -d "$HOME/.claude" ] || command -v claude >/dev/null 2>&1 || [ -f "$HOME/.local/bin/claude" ]; then
-                BRIDGE_VENDORS="Anthropic (Claude Code)"
-            fi
-            if [ -d "$HOME/.codex" ] || command -v codex >/dev/null 2>&1; then
-                BRIDGE_VENDORS="${BRIDGE_VENDORS:+${BRIDGE_VENDORS}, }OpenAI (Codex)"
-            fi
-            if [ -d "$HOME/.gemini/antigravity-cli" ] || command -v agy >/dev/null 2>&1 || [ -f "$HOME/.local/bin/agy" ]; then
-                BRIDGE_VENDORS="${BRIDGE_VENDORS:+${BRIDGE_VENDORS}, }Google (agy / Neon)"
-            fi
-            [ -n "$BRIDGE_VENDORS" ] || BRIDGE_VENDORS="the agents you enroll"
-            {
-                printf '\n  Optional: the live bridge shares sanitized summaries and opted-in diffs\n'
-                printf '  across sessions in the same git repository.\n'
-                printf '  Agents installed here: %s.\n' "$BRIDGE_VENDORS"
-                printf '  Secrets are scrubbed locally; CSR_NO_BRIDGE=1 turns it off.\n\n'
-                printf '  \033[1mTurn on the live bridge? [y/N]\033[0m '
-            } >> "$TTY_DEV"
-            bridge_ans=""
-            read -r bridge_ans <&3 || bridge_ans=""
-            case "$bridge_ans" in
-                [Yy]|[Yy][Ee][Ss]) BRIDGE_CONSENT=yes ;;
-                *)                 BRIDGE_CONSENT=no ;;
-            esac
-        fi
         if [ "$PROMPTED_YES" = "yes" ]; then
+            ask_bridge_consent
             if [ "$BRIDGE_CONSENT" = "yes" ]; then
                 ask_auto_handoff --enabling-bridge
             else
@@ -970,6 +944,29 @@ build, so the engine cannot be built for this platform either."
     fi
 }
 
+# Use the same vendor detection and disclosure as direct setup. Pass back the
+# exact names shown, even if setup detects more vendors by the time it runs.
+ask_bridge_consent() {
+    bridge_prompt=$("${INSTALL_DIR}/${BINARY_NAME}" companion bridge setup-consent-prompt 2>/dev/null) || return 0
+    bridge_header=${bridge_prompt%%'
+'*}
+    case "$bridge_header" in
+        initial\|*) bridge_question='Turn on the live bridge?' ;;
+        add\|*)     bridge_question='Add these vendors to the live bridge?' ;;
+        *)          return 0 ;;
+    esac
+    BRIDGE_CONSENT_VENDORS=${bridge_header#*|}
+    bridge_disclosure=${bridge_prompt#*'
+'}
+    printf '\n%s\n\n  \033[1m%s [y/N]\033[0m ' "$bridge_disclosure" "$bridge_question" >> "$TTY_DEV"
+    bridge_ans=""
+    read -r bridge_ans <&3 || bridge_ans=""
+    case "$bridge_ans" in
+        [Yy]|[Yy][Ee][Ss]) BRIDGE_CONSENT=yes ;;
+        *)                 BRIDGE_CONSENT=no ;;
+    esac
+}
+
 # Ask only when the bridge is on or being enabled. The installed engine reads
 # the owner's TOML so both setup paths use the same value.
 ask_auto_handoff() {
@@ -993,14 +990,15 @@ ask_auto_handoff() {
 # Pass the recorded answers to `csr-engine setup` in a subshell. Drop the
 # installer's own variables so they do not reach the daemon's launch agent.
 run_setup() (
-    unset CSR_VERSION CSR_TARBALL CSR_RELEASE_BASE_URL CSR_CHECKSUMS CSR_TTY CSR_AUTO_HANDOFF_CONSENT
+    unset CSR_VERSION CSR_TARBALL CSR_RELEASE_BASE_URL CSR_CHECKSUMS CSR_TTY CSR_AUTO_HANDOFF_CONSENT CSR_BRIDGE_CONSENT_VENDORS
     if [ -n "$MODEL_LIMITS" ]; then
         CSR_MODEL_LIMITS_CONSENT="$MODEL_LIMITS"
         export CSR_MODEL_LIMITS_CONSENT
     fi
     if [ -n "$BRIDGE_CONSENT" ]; then
         CSR_BRIDGE_CONSENT="$BRIDGE_CONSENT"
-        export CSR_BRIDGE_CONSENT
+        CSR_BRIDGE_CONSENT_VENDORS="$BRIDGE_CONSENT_VENDORS"
+        export CSR_BRIDGE_CONSENT CSR_BRIDGE_CONSENT_VENDORS
     fi
     if [ -n "$AUTO_HANDOFF_CONSENT" ]; then
         CSR_AUTO_HANDOFF_CONSENT="$AUTO_HANDOFF_CONSENT"

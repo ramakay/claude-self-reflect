@@ -60,6 +60,8 @@ pub enum BridgeCmd {
         #[arg(long)]
         enabling_bridge: bool,
     },
+    #[command(hide = true)]
+    SetupConsentPrompt,
     /// Turn the live bridge on (`<keep>/bridge.json`).
     On,
     /// Turn the live bridge off (`<keep>/bridge.json`).
@@ -144,6 +146,16 @@ pub fn run(args: &BridgeArgs) -> Result<()> {
             if scope::consent_state(&keep).unwrap_or(*enabling_bridge) {
                 let defaults = super::handoff_config::defaults(&keep)?;
                 println!("{}", if defaults.auto_handoff { "on" } else { "off" });
+            }
+            Ok(())
+        }
+        BridgeCmd::SetupConsentPrompt => {
+            let vendors = dirs::home_dir()
+                .as_deref()
+                .map(scope::installed_vendors)
+                .unwrap_or_default();
+            if let Some(prompt) = crate::setup::consent::installer_bridge_prompt(&keep, &vendors) {
+                println!("{prompt}");
             }
             Ok(())
         }
@@ -293,26 +305,33 @@ fn run_toggle(keep: &std::path::Path, on: bool) -> Result<()> {
         .as_deref()
         .map(scope::installed_vendors)
         .unwrap_or_default();
-    scope::set_enabled(keep, on, "cli", &vendors)?;
+    toggle_with_vendors(keep, on, &vendors)?;
     if on {
         let _ = super::kits::ensure_plain(keep);
-        println!(
-            "Live bridge turned on ({}). CSR_NO_BRIDGE=1 or `csr-engine companion bridge off` disables it.",
-            scope::vendor_disclosure(&vendors)
-        );
         if let (Some(h), Ok(exe)) = (home.as_deref(), std::env::current_exe()) {
-            if crate::hooks::install_codex::install_if_codex_present(h, &exe).unwrap_or(false) {
-                println!("  {}", crate::hooks::install_codex::TRUST_NOTICE);
-            }
-            if super::setup_agy::install_if_agy_present(h, &exe).is_ok()
-                && (vendors.contains(&Provider::Agy)
-                    || h.join(".gemini/config").is_dir()
-                    || h.join(".gemini/antigravity-cli").is_dir())
-            {
-                println!("  {}", super::setup_agy::AGY_RESTART_NOTICE);
-            }
+            super::setup_vendors::install(h, &exe, &vendors);
         }
+    }
+    Ok(())
+}
+
+pub(super) fn toggle_with_vendors(
+    keep: &std::path::Path,
+    on: bool,
+    vendors: &[Provider],
+) -> Result<()> {
+    let mut approved = scope::consented_vendors(keep);
+    if on {
+        let pending = super::setup_vendors::pending(vendors, &approved);
+        println!("{}", super::setup_vendors::DISCLOSURE);
+        println!("Receiving vendors: {}.", scope::vendor_disclosure(vendors));
+        println!("{}", super::setup_vendors::SCRUB_NOTICE);
+        approved.extend(pending.iter().copied());
+        scope::set_enabled(keep, true, "cli", &approved)?;
+        println!("Live bridge turned on. Run `csr-engine companion bridge off` to turn it off.");
+        super::setup_vendors::queue_notice(keep, &pending);
     } else {
+        scope::set_enabled(keep, false, "cli", &approved)?;
         println!("Live bridge turned off.");
     }
     Ok(())

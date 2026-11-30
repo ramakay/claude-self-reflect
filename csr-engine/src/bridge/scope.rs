@@ -81,8 +81,34 @@ pub fn consent_state(keep: &Path) -> Option<bool> {
     paths::read_json(&keep.join(SWITCH))["on"].as_bool()
 }
 
+fn vendors_from(consent: &serde_json::Value) -> Vec<Provider> {
+    consent["vendors"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|vendor| Provider::parse(vendor.as_str()?))
+        .collect()
+}
+
+pub(crate) fn consented_vendors(keep: &Path) -> Vec<Provider> {
+    let consent = paths::read_json(&keep.join(SWITCH));
+    if consent["on"] == true {
+        vendors_from(&consent)
+    } else {
+        Vec::new()
+    }
+}
+
+/// Automatic capture and delivery require consent for the receiving vendor.
+pub(crate) fn is_provider_enabled(keep: &Path, provider: Provider) -> bool {
+    !kill_switched() && consented_vendors(keep).contains(&provider)
+}
+
 /// Write `<keep>/bridge.json` atomically with `0700`/`0600` permissions.
 pub fn set_enabled(keep: &Path, on: bool, from: &str, vendors: &[Provider]) -> Result<()> {
+    if on {
+        super::handoff_config::ensure_default(keep)?;
+    }
     let at = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
@@ -112,10 +138,10 @@ pub fn installed_vendors(home: &Path) -> Vec<Provider> {
     {
         out.push(Provider::Claude);
     }
-    if home.join(".codex").is_dir() || on_path("codex") {
+    if crate::hooks::install_codex::codex_home(home).is_dir() || on_path("codex") {
         out.push(Provider::Codex);
     }
-    if home.join(".gemini/antigravity-cli").is_dir()
+    if super::setup_agy::is_agy_installed(home)
         || on_path("agy")
         || home.join(".local/bin/agy").is_file()
     {
@@ -138,7 +164,7 @@ pub fn vendor_disclosure(providers: &[Provider]) -> String {
         }
     }
     if names.is_empty() {
-        "the agents you enroll".to_string()
+        "no vendors detected".to_string()
     } else {
         names.join(", ")
     }

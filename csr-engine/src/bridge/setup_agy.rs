@@ -201,7 +201,8 @@ fn atomic_json_merge(
     mutate: impl FnOnce(&mut Value) -> bool,
 ) -> Result<bool> {
     let parent = path.parent().context("config path has no parent")?;
-    std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+    std::fs::create_dir_all(parent)
+        .with_context(|| format!("creating a config directory for {}", path.display()))?;
     let (existing_raw, mut doc) = if path.exists() {
         let raw =
             std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;

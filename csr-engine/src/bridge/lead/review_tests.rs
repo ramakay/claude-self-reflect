@@ -136,6 +136,45 @@ impl Room {
 }
 
 #[test]
+fn bridge_on_and_ttyless_setup_allow_take_lead_with_default_config() {
+    use crate::setup::consent::{bridge_step_with_vendors, Preset};
+
+    let vendors = [Provider::Agy];
+    for ttyless_setup in [false, true] {
+        let r = Room::new();
+        let config = r.keep.join("bridge.toml");
+        fs::remove_file(&config).unwrap();
+        fs::remove_file(r.keep.join(scope::SWITCH)).unwrap();
+        fs::remove_file(path(&r.keep, &r.key)).unwrap();
+        if ttyless_setup {
+            let never = &mut |_: &str| -> bool { panic!("TTY-less setup prompted") };
+            assert_eq!(
+                bridge_step_with_vendors(&r.keep, &vendors, Preset::Yes, Some("agy"), false, never),
+                Some(true)
+            );
+        } else {
+            super::super::cli::toggle_with_vendors(&r.keep, true, &vendors).unwrap();
+        }
+        assert!(config.is_file());
+        assert!(
+            r.take(&r.taker()).is_ok(),
+            "fresh bridge could not take the lead"
+        );
+    }
+}
+
+#[test]
+fn bridge_on_does_not_approve_vendors_from_a_declined_setup() {
+    let dir = tempfile::tempdir().unwrap();
+    let keep = dir.path();
+    scope::set_enabled(keep, false, "setup", &[Provider::Codex]).unwrap();
+
+    super::super::cli::toggle_with_vendors(keep, true, &[Provider::Agy]).unwrap();
+
+    assert_eq!(scope::consented_vendors(keep), [Provider::Agy]);
+}
+
+#[test]
 fn private_lines_do_not_become_standing_rules() {
     let r = Room::new();
     let text = r.report(&[(

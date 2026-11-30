@@ -1,3 +1,4 @@
+use super::bridge_view::refresh_setup_notice;
 use super::pane_keys::{enable_dreams_in_home, observe_key};
 pub use super::pane_keys::{legend, legend_parts, Layout};
 use super::render::observation::{self, ObsCard, PopupAt};
@@ -765,13 +766,10 @@ impl Pane {
                 .as_ref()
                 .map(|o| format!("Handoff needs you · {}", o.summary));
             self.bridge_offer = offer;
-            if let Some((msg, until)) = &self.bridge_notice {
-                if now < *until {
-                    composition.notice = Some(msg.clone());
-                    bridge.action_notice = Some(msg.clone());
-                } else {
-                    self.bridge_notice = None;
-                }
+            refresh_setup_notice(&self.paths.keep, &mut self.bridge_notice, now);
+            if let Some((msg, _)) = &self.bridge_notice {
+                composition.notice = Some(msg.clone());
+                bridge.action_notice = Some(msg.clone());
             }
             composition.notice = composition.notice.or_else(|| bridge.offer_summary.clone());
             bridge = bridge.with_card(

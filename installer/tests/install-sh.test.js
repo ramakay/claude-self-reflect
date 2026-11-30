@@ -81,7 +81,7 @@ function drive(snippet, env) {
  * Everything a full offline run needs: a tarball holding a stand-in csr-engine,
  * its checksums file, and a `curl` that serves them from disk.
  */
-function buildRelease({ setupWrites, setupRecordsEnv, handoffState } = {}) {
+function buildRelease({ setupWrites, setupRecordsEnv, handoffState, bridgePrompt } = {}) {
   const root = tempDir('release');
   const dirs = {};
   for (const name of ['fixtures', 'fakebin', 'pkg', 'home', 'installdir', 'outside', 'oldbin']) {
@@ -91,12 +91,21 @@ function buildRelease({ setupWrites, setupRecordsEnv, handoffState } = {}) {
   mkdirSync(join(dirs.home, '.claude'));
 
   let body = '#!/bin/sh\ncase "$1" in\n  --version) echo "csr-engine 10.1.0" ;;\n';
-  if (handoffState) {
-    assert.match(handoffState, /^(off|on)$/);
+  if (handoffState || setupRecordsEnv) {
+    if (handoffState) assert.match(handoffState, /^(off|on)$/);
+    const prompt = bridgePrompt ??
+      'initial|claude\n  The live bridge shares summaries, edit diffs, written file contents, transcript excerpts and tool output.\n  Receiving vendors: Anthropic (Claude Code).';
+    assert.doesNotMatch(prompt, /'/);
     body +=
       '  companion)\n' +
-      '    test "$2" = bridge && test "$3" = setup-handoff-state || exit 2\n' +
-      `    printf '%s\\n' '${handoffState}' ;;\n`;
+      '    test "$2" = bridge || exit 2\n' +
+      '    case "$3" in\n' +
+      '      setup-consent-prompt)\n' +
+      (bridgePrompt ? '' : '        test ! -e "$HOME/.claude-self-reflect/csr-companion/bridge.json" || exit 0\n') +
+      `        printf '%s\\n' '${prompt}' ;;\n` +
+      `      setup-handoff-state) printf '%s\\n' '${handoffState ?? ''}' ;;\n` +
+      '      *) exit 2 ;;\n' +
+      '    esac ;;\n';
   }
   if (setupWrites) {
     body +=
@@ -114,6 +123,7 @@ function buildRelease({ setupWrites, setupRecordsEnv, handoffState } = {}) {
       '    printf "consent=%s\\n" "${CSR_DREAMS_CONSENT-<unset>}" > "$HOME/setup-env.txt"\n' +
       '    printf "limits=%s\\n" "${CSR_MODEL_LIMITS_CONSENT-<unset>}" > "$HOME/setup-limits.txt"\n' +
       '    printf "bridge=%s\\n" "${CSR_BRIDGE_CONSENT-<unset>}" > "$HOME/setup-bridge.txt"\n' +
+      '    printf "vendors=%s\\n" "${CSR_BRIDGE_CONSENT_VENDORS-<unset>}" > "$HOME/setup-bridge-vendors.txt"\n' +
       '    printf "handoff=%s\\n" "${CSR_AUTO_HANDOFF_CONSENT-<unset>}" > "$HOME/setup-handoff.txt"\n' +
       // The installer's own variables, which setup would copy into the launch agent.
       '    env | grep -E "^CSR_(VERSION|TARBALL|RELEASE_BASE_URL|CHECKSUMS|TTY)=" > "$HOME/setup-installer-env.txt"\n' +
@@ -222,6 +232,7 @@ function runInstall({ dirs, installDir, extraEnv = {}, pathPrefix = [], args = [
     'CSR_DREAMS_CONSENT',
     'CSR_MODEL_LIMITS_CONSENT',
     'CSR_BRIDGE_CONSENT',
+    'CSR_BRIDGE_CONSENT_VENDORS',
     'CSR_AUTO_HANDOFF_CONSENT',
     'CSR_TTY',
   ]) {
@@ -1027,7 +1038,10 @@ describe('install.sh: consent pass-through to setup', { skip: !HAVE_SH && 'no /b
       const prompt = readFileSync(tty, 'utf8');
       assert.match(prompt, /Turn on the live bridge\? \[y\/N\]/);
       assert.match(prompt, /Anthropic \(Claude Code\)/);
+      assert.match(prompt, /written file contents, transcript excerpts and tool output/);
+      assert.match(prompt, /Antigravity \(agy\) sessions\n  by default\. CSR_NO_MIRROR=1/);
       assert.equal(bridgeConsent(dirs), want);
+      assert.equal(readFileSync(join(dirs.home, 'setup-bridge-vendors.txt'), 'utf8').trim(), 'vendors=claude');
     });
   }
 
@@ -1054,9 +1068,30 @@ describe('install.sh: consent pass-through to setup', { skip: !HAVE_SH && 'no /b
     assert.equal(result.status, 0, result.stderr);
     assert.doesNotMatch(readFileSync(tty, 'utf8'), /Turn on the live bridge/);
     assert.equal(bridgeConsent(dirs), 'bridge=<unset>');
+    assert.equal(readFileSync(join(dirs.home, 'setup-bridge-vendors.txt'), 'utf8').trim(), 'vendors=<unset>');
     assert.doesNotMatch(readFileSync(tty, 'utf8'), /Move the lead to another agent/);
     assert.equal(readFileSync(join(dirs.home, 'setup-handoff.txt'), 'utf8').trim(), 'handoff=<unset>');
   });
+
+  for (const [answer, want] of [['y', 'yes'], ['n', 'no']]) {
+    test(`live bridge upgrade names only the new vendor and forwards ${want}`, () => {
+      const { dirs } = buildRelease({
+        setupRecordsEnv: true,
+        bridgePrompt: 'add|agy\n  Receiving vendors: Google (agy / Neon).',
+      });
+      const tty = answerFile(DARWIN ? `y\nn\n${answer}\n` : `y\n${answer}\n`);
+
+      const result = runInstall({ dirs, extraEnv: { CSR_TTY: tty } });
+
+      assert.equal(result.status, 0, result.stderr);
+      const prompt = readFileSync(tty, 'utf8');
+      assert.match(prompt, /Add these vendors to the live bridge\? \[y\/N\]/);
+      assert.equal((prompt.match(/Google \(agy \/ Neon\)/g) || []).length, 1);
+      assert.doesNotMatch(prompt, /Turn on the live bridge/);
+      assert.equal(bridgeConsent(dirs), `bridge=${want}`);
+      assert.equal(readFileSync(join(dirs.home, 'setup-bridge-vendors.txt'), 'utf8').trim(), 'vendors=agy');
+    });
+  }
 
   for (const [answer, want] of [['y', 'yes'], ['n', 'no']]) {
     test(`live bridge setup forwards auto hand-off ${want}`, () => {

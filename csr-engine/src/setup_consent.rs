@@ -23,6 +23,7 @@ use std::io::{BufRead, IsTerminal};
 use anyhow::Result;
 use serde_json::json;
 
+use crate::bridge::{handoff_config, item::Provider, scope, setup_vendors};
 use crate::companion::store::{self, Store, MACHINE};
 use crate::daemon::dream_cadence;
 use crate::dream::policy::{self, EffortTier, NightEstimate};
@@ -31,15 +32,20 @@ use crate::storage::Storage;
 /// The card's answer row for the dreams step.
 pub(crate) const CARD_ANSWER_KEY: &str = "setup:answer:dreams";
 const AUTO_HANDOFF_CONSENT: &str = "CSR_AUTO_HANDOFF_CONSENT";
+const BRIDGE_CONSENT: &str = "CSR_BRIDGE_CONSENT";
+const BRIDGE_CONSENT_VENDORS: &str = "CSR_BRIDGE_CONSENT_VENDORS";
+const AGY_MIRROR_NOTICE: &str = "  The daemon keeps local scrubbed copies of Antigravity (agy) sessions by default. CSR_NO_MIRROR=1 stops transcript mirroring when passed to setup.";
 
 /// Variables of one setup run that must not be copied to the daemon.
-pub(super) const SETUP_ONLY_ENV: [&str; 7] = [
+pub(super) const SETUP_ONLY_ENV: [&str; 9] = [
     "CSR_AUTO_SETUP",
     "CSR_SKIP_SETUP",
     "CSR_NO_DAEMON",
     "CSR_DREAMS_CONSENT",
     "CSR_MODEL_LIMITS_CONSENT",
     AUTO_HANDOFF_CONSENT,
+    BRIDGE_CONSENT,
+    BRIDGE_CONSENT_VENDORS,
     "CSR_INSTALL_DIR",
 ];
 
@@ -227,6 +233,7 @@ fn consent_step(
 
 /// Step 7's questions: dreaming, the pane's model limits (macOS), and the live bridge.
 pub(super) fn consent_steps(storage: &Storage) -> Result<()> {
+    eprintln!("{AGY_MIRROR_NOTICE}");
     dreaming_consent_step(storage)?;
     let keep = crate::companion::private::default_root();
     let is_interactive = interactive();
@@ -241,12 +248,13 @@ pub(super) fn consent_steps(storage: &Storage) -> Result<()> {
     let home = dirs::home_dir();
     let vendors = home
         .as_deref()
-        .map(crate::bridge::scope::installed_vendors)
+        .map(scope::installed_vendors)
         .unwrap_or_default();
     let bridge_on = bridge_step_with_vendors(
         &keep,
         &vendors,
-        parse_preset(std::env::var("CSR_BRIDGE_CONSENT").ok().as_deref()),
+        parse_preset(std::env::var(BRIDGE_CONSENT).ok().as_deref()),
+        std::env::var(BRIDGE_CONSENT_VENDORS).ok().as_deref(),
         is_interactive,
         &mut ask_yes_default_no,
     );
@@ -267,45 +275,96 @@ pub(super) fn consent_steps(storage: &Storage) -> Result<()> {
             eprintln!("  Warning: could not record the auto lead hand-off answer: {error:#}");
         }
         if let (Some(h), Ok(exe)) = (home.as_deref(), std::env::current_exe()) {
-            if crate::hooks::install_codex::install_if_codex_present(h, &exe).unwrap_or(false) {
-                eprintln!("  {}", crate::hooks::install_codex::TRUST_NOTICE);
-            }
-            if crate::bridge::setup_agy::install_if_agy_present(h, &exe).is_ok()
-                && (vendors.contains(&crate::bridge::item::Provider::Agy)
-                    || h.join(".gemini/config").is_dir()
-                    || h.join(".gemini/antigravity-cli").is_dir())
-            {
-                eprintln!("  {}", crate::bridge::setup_agy::AGY_RESTART_NOTICE);
-            }
+            let approved = scope::consented_vendors(&keep);
+            let detected_and_approved: Vec<_> = vendors
+                .into_iter()
+                .filter(|v| approved.contains(v))
+                .collect();
+            setup_vendors::install(h, &exe, &detected_and_approved);
         }
     }
     Ok(())
 }
 
-/// Asks once whether to turn on the live bridge across agents installed on this machine.
-/// Off unless a person says yes. `curl | sh` passes the installer's answer via
-/// `CSR_BRIDGE_CONSENT`. An answer already on file is kept and never asked again.
-/// Names only the vendors installed on this machine. Never fails setup.
+/// Off unless a person says yes. An affirmative answer covers the named vendors.
 pub(crate) fn bridge_step_with_vendors(
     keep: &std::path::Path,
-    vendors: &[crate::bridge::item::Provider],
+    vendors: &[Provider],
     preset: Preset,
+    installer_vendors: Option<&str>,
     interactive: bool,
     ask: &mut dyn FnMut(&str) -> bool,
 ) -> Option<bool> {
-    use crate::bridge::scope;
     eprintln!("      Live bridge across agents (optional)");
+    let installer_vendors = installer_vendors.filter(|_| preset != Preset::Unset);
+    let shown_by_installer = |vendor: &Provider| {
+        installer_vendors.is_some_and(|names| names.split(',').any(|name| name == vendor.as_str()))
+    };
     if let Some(on) = scope::consent_state(keep) {
         eprintln!(
             "  Live bridge: {} (answered before). Run `csr-engine companion bridge {}` to change it.",
             if on { "on" } else { "off" },
             if on { "off" } else { "on" }
         );
+        if on {
+            if let Err(error) = handoff_config::ensure_default(keep) {
+                eprintln!(
+                    "  Warning: could not create the default bridge configuration. {error:#}"
+                );
+            }
+            let mut approved = scope::consented_vendors(keep);
+            let pending = setup_vendors::pending(vendors, &approved);
+            if !pending.is_empty() {
+                setup_vendors::queue_notice(keep, &pending);
+                let additions = if installer_vendors.is_some() {
+                    let unnamed: Vec<_> = pending
+                        .iter()
+                        .copied()
+                        .filter(|v| !shown_by_installer(v))
+                        .collect();
+                    if !unnamed.is_empty() {
+                        eprintln!("  {}", setup_vendors::pending_notice(&unnamed));
+                    } else if preset == Preset::No {
+                        eprintln!("  Vendor approval stays pending. Run `csr-engine companion bridge on` to approve.");
+                    }
+                    pending
+                        .into_iter()
+                        .filter(|v| preset == Preset::Yes && shown_by_installer(v))
+                        .collect()
+                } else if interactive {
+                    print_bridge_disclosure(&pending);
+                    if ask("  Add these vendors to the live bridge? [y/N] ") {
+                        pending
+                    } else {
+                        eprintln!("  Vendor approval stays pending. Run `csr-engine companion bridge on` to approve.");
+                        Vec::new()
+                    }
+                } else {
+                    eprintln!("  {}", setup_vendors::pending_notice(&pending));
+                    Vec::new()
+                };
+                if !additions.is_empty() {
+                    approved.extend(additions);
+                    let from = if installer_vendors.is_some() {
+                        "installer"
+                    } else {
+                        "setup"
+                    };
+                    if let Err(error) = scope::set_enabled(keep, true, from, &approved) {
+                        eprintln!("  Warning: could not record the live bridge answer. {error:#}");
+                    }
+                }
+            }
+        }
         return Some(on);
     }
-    let disclosure = scope::vendor_disclosure(vendors);
     let (on, from) = match preset {
-        Preset::Yes => (true, "installer"),
+        Preset::Yes => {
+            if installer_vendors.is_none() {
+                print_bridge_disclosure(vendors);
+            }
+            (true, "installer")
+        }
         Preset::No => (false, "installer"),
         Preset::Unset if !interactive => {
             eprintln!(
@@ -314,24 +373,69 @@ pub(crate) fn bridge_step_with_vendors(
             return None;
         }
         Preset::Unset => {
-            eprintln!(
-                "  The live bridge shares sanitized summaries and opted-in diffs between sessions in the same git repository."
-            );
-            eprintln!("  Agents installed here: {disclosure}.");
-            eprintln!(
-                "  Secrets are scrubbed before writing to local SQLite; CSR_NO_BRIDGE=1 turns it off."
-            );
+            print_bridge_disclosure(vendors);
             (ask("  Turn on the live bridge? [y/N] "), "setup")
         }
     };
-    match scope::set_enabled(keep, on, from, vendors) {
-        Ok(()) if on => eprintln!(
-            "  Live bridge: on ({disclosure}). CSR_NO_BRIDGE=1 or `csr-engine companion bridge off` turns it off."
-        ),
+    let named: Vec<_> = vendors
+        .iter()
+        .copied()
+        .filter(|v| installer_vendors.is_none() || shown_by_installer(v))
+        .collect();
+    match scope::set_enabled(keep, on, from, &named) {
+        Ok(()) if on => {
+            eprintln!("  Live bridge: on. Run `csr-engine companion bridge off` to turn it off.");
+            let pending = setup_vendors::pending(vendors, &named);
+            if !pending.is_empty() {
+                eprintln!("  {}", setup_vendors::pending_notice(&pending));
+                setup_vendors::queue_notice(keep, &pending);
+            }
+        }
         Ok(()) => eprintln!("  Live bridge: off."),
-        Err(error) => eprintln!("  Warning: could not record the live bridge answer: {error}"),
+        Err(error) => {
+            eprintln!("  Warning: could not record the live bridge answer. {error:#}");
+            return None;
+        }
     }
     Some(on)
+}
+
+fn print_bridge_disclosure(vendors: &[Provider]) {
+    eprintln!("  {}", setup_vendors::DISCLOSURE);
+    eprintln!(
+        "  Receiving vendors: {}.",
+        scope::vendor_disclosure(vendors)
+    );
+    eprintln!("  {}", setup_vendors::SCRUB_NOTICE);
+}
+
+/// Shell installer protocol. Pair the disclosure with the exact vendor IDs it shows.
+pub(crate) fn installer_bridge_prompt(
+    keep: &std::path::Path,
+    vendors: &[Provider],
+) -> Option<String> {
+    let (mode, named) = match scope::consent_state(keep) {
+        Some(false) => return None,
+        Some(true) => {
+            let pending = setup_vendors::pending(vendors, &scope::consented_vendors(keep));
+            if pending.is_empty() {
+                return None;
+            }
+            ("add", pending)
+        }
+        None => ("initial", vendors.to_vec()),
+    };
+    let ids = named
+        .iter()
+        .map(|v| v.as_str())
+        .collect::<Vec<_>>()
+        .join(",");
+    Some(format!(
+        "{mode}|{ids}\n  {}\n  Receiving vendors: {}.\n  {}",
+        setup_vendors::DISCLOSURE,
+        scope::vendor_disclosure(&named),
+        setup_vendors::SCRUB_NOTICE,
+    ))
 }
 
 fn auto_handoff_step(
@@ -854,14 +958,14 @@ mod tests {
         let never = &mut |_: &str| -> bool { panic!("asked") };
 
         assert_eq!(
-            bridge_step_with_vendors(&keep, &vendors, Preset::Unset, false, never),
+            bridge_step_with_vendors(&keep, &vendors, Preset::Unset, None, false, never),
             None
         );
         assert!(!keep.join(SWITCH).exists(), "no one asked, nothing written");
         assert!(!is_enabled(&keep));
 
         let mut asked = 0usize;
-        let got = bridge_step_with_vendors(&keep, &vendors, Preset::Unset, true, &mut |_| {
+        let got = bridge_step_with_vendors(&keep, &vendors, Preset::Unset, None, true, &mut |_| {
             asked += 1;
             false
         });
@@ -869,17 +973,18 @@ mod tests {
         assert!(!is_enabled(&keep));
         assert_eq!(consent_state(&keep), Some(false));
         assert_eq!(
-            bridge_step_with_vendors(&keep, &vendors, Preset::Yes, true, never),
+            bridge_step_with_vendors(&keep, &vendors, Preset::Yes, None, true, never),
             Some(false),
             "an existing answer on file is preserved and never asked again"
         );
 
         std::fs::remove_file(keep.join(SWITCH)).unwrap();
         assert_eq!(
-            bridge_step_with_vendors(&keep, &vendors, Preset::Unset, true, &mut |_| true),
+            bridge_step_with_vendors(&keep, &vendors, Preset::Unset, None, true, &mut |_| true),
             Some(true)
         );
         assert!(is_enabled(&keep));
+        assert!(keep.join("bridge.toml").is_file());
         let stored = crate::companion::paths::read_json(&keep.join(SWITCH));
         assert_eq!(stored["vendors"], json!(["claude", "agy"]));
         assert_eq!(stored["from"], "setup");
@@ -895,13 +1000,118 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let keep = dir.path().join("csr-companion");
             assert_eq!(
-                bridge_step_with_vendors(&keep, &vendors, preset, false, never),
+                bridge_step_with_vendors(&keep, &vendors, preset, None, false, never),
                 Some(want)
             );
             assert_eq!(is_enabled(&keep), want);
+            assert_eq!(keep.join("bridge.toml").is_file(), want);
             let stored = crate::companion::paths::read_json(&keep.join(SWITCH));
             assert_eq!(stored["from"], "installer");
             assert_eq!(stored["vendors"], json!(["claude", "codex"]));
+        }
+    }
+
+    #[test]
+    fn bridge_upgrade_requires_a_named_answer_and_notifies_the_pane_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let keep = dir.path();
+        let original = [Provider::Claude];
+        let current = [Provider::Claude, Provider::Codex, Provider::Agy];
+        let never = &mut |_: &str| -> bool { panic!("unexpected prompt") };
+        scope::set_enabled(keep, true, "setup", &original).unwrap();
+
+        let prompt = installer_bridge_prompt(keep, &current).unwrap();
+        assert!(prompt.starts_with("add|codex,agy\n"));
+        assert!(prompt.contains("OpenAI (Codex), Google (agy / Neon)"));
+        assert!(!prompt.contains("Anthropic"));
+        assert_eq!(
+            bridge_step_with_vendors(keep, &current, Preset::Yes, None, false, never),
+            Some(true)
+        );
+        assert_eq!(scope::consented_vendors(keep), original);
+        let mut pane_notice = None;
+        crate::companion::bridge_view::refresh_setup_notice(keep, &mut pane_notice, 1.0);
+        let (notice, _) = pane_notice.as_ref().unwrap();
+        assert!(notice.contains("OpenAI (Codex), Google (agy / Neon)"));
+        assert!(notice.contains("csr-engine companion bridge on"));
+        crate::companion::bridge_view::refresh_setup_notice(keep, &mut pane_notice, 14.0);
+        assert!(pane_notice.is_none());
+
+        let mut asked = 0;
+        bridge_step_with_vendors(keep, &current, Preset::Unset, None, true, &mut |prompt| {
+            asked += 1;
+            assert!(prompt.contains("Add these vendors"));
+            false
+        });
+        assert_eq!(asked, 1);
+        assert_eq!(scope::consented_vendors(keep), original);
+        assert!(setup_vendors::take_notice(keep).is_none());
+
+        bridge_step_with_vendors(keep, &current, Preset::Yes, Some("agy"), false, never);
+        assert_eq!(
+            scope::consented_vendors(keep),
+            [Provider::Claude, Provider::Agy]
+        );
+        bridge_step_with_vendors(keep, &current, Preset::Unset, None, true, &mut |_| true);
+        assert!(installer_bridge_prompt(keep, &current).is_none());
+        assert_eq!(scope::consented_vendors(keep).len(), current.len());
+        assert!(setup_vendors::take_notice(keep).is_none());
+    }
+
+    #[test]
+    fn bridge_pending_vendor_hook_does_not_automatically_enroll() {
+        use crate::bridge::{agy, store};
+
+        let dir = tempfile::tempdir().unwrap();
+        let keep = dir.path().join("keep");
+        let mut git = std::process::Command::new("git");
+        for (key, _) in std::env::vars_os() {
+            if key.to_string_lossy().starts_with("GIT_") {
+                git.env_remove(key);
+            }
+        }
+        assert!(git
+            .args(["init", "-q"])
+            .arg(dir.path())
+            .status()
+            .unwrap()
+            .success());
+        scope::set_enabled(&keep, true, "setup", &[Provider::Claude]).unwrap();
+        let book = store::BridgeStore::open(&store::default_path(&keep)).unwrap();
+        let input = agy::AgyHookInput {
+            conversation_id: Some("synthetic-agy-session".into()),
+            cwd: Some(dir.path().to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        let start = || agy::handle_hook_at(&keep, "session-start", &input, &mut Vec::new(), 1.0);
+        start().unwrap();
+        assert!(book
+            .session_by_id("synthetic-agy-session")
+            .unwrap()
+            .is_none());
+
+        scope::set_enabled(&keep, true, "setup", &[Provider::Claude, Provider::Agy]).unwrap();
+        start().unwrap();
+        assert!(book
+            .session_by_id("synthetic-agy-session")
+            .unwrap()
+            .is_some());
+    }
+
+    #[test]
+    fn bridge_installer_disclosure_covers_every_body_kind() {
+        use crate::bridge::item::BodyKind;
+        let dir = tempfile::tempdir().unwrap();
+        let prompt = installer_bridge_prompt(dir.path(), &[Provider::Claude]).unwrap();
+        assert!(prompt.starts_with("initial|claude\n"));
+        assert!(prompt.contains("summaries"));
+        for kind in [
+            BodyKind::Diff,
+            BodyKind::File,
+            BodyKind::Transcript,
+            BodyKind::ToolOutput,
+        ] {
+            assert!(prompt.contains(&kind.as_str().replace('_', " ")));
         }
     }
 }
