@@ -1122,7 +1122,7 @@ mark.sr-hl { color: var(--tl-ink); background: linear-gradient(104deg, rgba(255,
 .feat-lead p { font-size: clamp(17px, 1.3vw, 19px); margin-top: 10px; }
 .feat-shot { margin: 22px 0 0; max-width: 620px; }
 .feat-shot img { display: block; width: 100%; height: auto; aspect-ratio: 910 / 560; object-fit: cover; object-position: top; border-radius: 10px; background: #1f2329; }
-.feat-shot figcaption { margin-top: 6px; color: var(--paper-muted); font-size: 12px; }
+.feat-shot figcaption { margin-top: 6px; color: var(--paper-muted); font-size: 13px; }
 @media (max-width: 760px) { .feat-shot { display: none; } }
 .module-full { grid-column: 1 / -1; }
 @media (max-width: 760px) {
@@ -1142,20 +1142,21 @@ mark.sr-hl { color: var(--tl-ink); background: linear-gradient(104deg, rgba(255,
 .br-shot img { display: block; width: 100%; height: auto; border-radius: 10px; background: #1f2329; }
 .br-shot figcaption { margin-top: 8px; color: #48433e; font-size: 14px; line-height: 1.45; max-width: 44ch; }
 .br-shot kbd { font: 600 .85em ui-monospace, SFMono-Regular, Menlo, monospace; padding: .05em .4em; border: 1px solid var(--paper-rule); border-radius: 4px; background: #fffdf8; }
-.br-note { margin: 12px 0 0 !important; color: var(--paper-muted); font-size: 12px; }
+.br-note { margin: 12px 0 0 !important; color: var(--paper-muted); font-size: 13px; }
 .sr-bridge .br-facts { margin-top: clamp(32px, 3.5vw, 52px); grid-template-columns: repeat(2, minmax(0, 1fr)); column-gap: clamp(28px, 5vw, 80px); }
 .sr-bridge .br-facts > div:first-child { border-top: 1px solid var(--paper-rule); padding-top: 14px; }
 .sr-bridge .br-facts > div:nth-child(-n+2) { border-top: 0; padding-top: 0; }
 .sr-bridge .br-facts dd { max-width: 52ch; }
 @media (max-width: 760px) {
-  .br-shots { grid-template-columns: none; grid-auto-flow: column; grid-auto-columns: 80%; overflow-x: auto; scroll-snap-type: x mandatory; padding-bottom: 8px; }
-  .br-shot { scroll-snap-align: start; }
+  .br-shots { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 22px 14px; }
+  .br-shot:first-child { grid-column: 1 / -1; }
+  .br-shot figcaption { font-size: 13px; }
   .sr-bridge .br-facts { grid-template-columns: minmax(0, 1fr); }
   .sr-bridge .br-facts > div:nth-child(2) { border-top: 1px solid var(--paper-rule); padding-top: 14px; }
 }
 
 /* New-release line under the nav: a plain sentence in the film's caption type. */
-.film-new { box-sizing: border-box; width: min(100%, var(--frame)); margin: calc(max(18px, env(safe-area-inset-top)) + 64px) auto 0; padding-inline: var(--gutter); font-size: clamp(15px, 1.15vw, 18px); line-height: 1.4; letter-spacing: -.01em; text-shadow: 0 1px 6px #100904; text-wrap: pretty; }
+.film-new { box-sizing: border-box; width: min(100%, var(--frame)); margin: calc(max(18px, env(safe-area-inset-top)) + 64px) auto 0; padding-inline: var(--gutter); font-size: clamp(15px, 1.15vw, 18px); line-height: 1.4; letter-spacing: -.01em; text-wrap: pretty; }
 .film-new a { white-space: nowrap; text-decoration: underline; text-decoration-color: var(--tl-lit); text-decoration-thickness: 2px; text-underline-offset: 4px; }
 .film-new a::after { content: " \2192"; }
 .film-new a:hover { text-decoration-color: #fffaf2; }
@@ -1279,7 +1280,7 @@ html.js .nav-links > a.nav-feat-fallback { display: none; }
 <section class="sr-sec sr-bridge" id="bridge" aria-labelledby="bridge-h">
   <p class="story-kicker">The Bridge, new in 10.1.3</p>
   <h2 id="bridge-h">Your agents work as one team, with a lead.</h2>
-  <p class="story-lead">Claude Code, Codex and agy sessions in one repo share a room, and the companion pane draws it. <mark class="sr-hl">The room always has a lead, at the root of the map.</mark> Every session can see who leads, who works on what, and how much of each week is left.</p>
+  <p class="story-lead">Claude Code, Codex and Antigravity (agy) sessions in one repo share a room, and the companion pane draws it. <mark class="sr-hl">The room&#x27;s lead sits at the root of the map.</mark> Every session can see who leads, who works on what, and how much of each week is left.</p>
   <div class="br-shots">
     <figure class="br-shot">
       <button class="page-open" type="button" aria-label="Enlarge: the Bridge page with a Codex lead"><img src="assets/shots/bridge-balancer.webp" alt="The Bridge page with Codex (Astra) as lead at the root of the map, Claude Code marked you are here, and an agy dreamer. Under the map: Build, Research, Browser and Review lanes, Load balancer, Lead: Codex (Astra), Auto lead hand-off: on, and the week left for Claude, Codex and Gemini." width="910" height="910" loading="lazy" decoding="async"></button>
@@ -1297,11 +1298,12 @@ html.js .nav-links > a.nav-feat-fallback { display: none; }
   <p class="br-note">Drawn by the 10.1.3 pane at 35x30 from test rooms.</p>
   <dl class="br-facts">
     <div><dt>On by default</dt><dd>Setup turns the bridge on and prints a notice that names every file it writes: hooks, an MCP server entry, and a marked <code>csr:bridge</code> block for each agent it finds. One command turns it off: <code>csr-engine companion bridge off</code>, or set <code>CSR_NO_BRIDGE=1</code>. An upgrade keeps the answer you gave before.</dd></div>
-    <div><dt>A lead at the root</dt><dd>The map starts at the room&#x27;s lead, whichever agent it is, and your own window says &ldquo;you are here&rdquo;. A Codex lead stays the lead between its exec turns. A new session takes the lead only when the old lead is gone.</dd></div>
+    <div><dt>A lead at the root</dt><dd>The map starts at the room&#x27;s lead, whichever agent it is, and your own window says &ldquo;you are here&rdquo;. A Codex lead stays the lead between its exec turns. A new session takes the lead only when the room has none or the old lead is gone.</dd></div>
     <div><dt>Teams</dt><dd>Each open task is a team: the session that assigned it and the sessions working on it, under &ldquo;task &middot; led by&rdquo;. Subagents sit under their lead, with counts of subagents and background tasks.</dd></div>
     <div><dt>Load-balancer lines</dt><dd>Under the map, plain lines say which lane takes each kind of work, who leads, whether auto lead hand-off is on, and the week left for Claude, Codex and Gemini. Auto hand-off is off until setup turns it on.</dd></div>
     <div><dt>The Team sheet</dt><dd>Every session in the room, by the name you and the agents use, with its role, context, state and id. The same list prints in a terminal with <code>csr-engine companion bridge team</code>, or <code>--json</code>.</dd></div>
     <div><dt>New sessions know the room</dt><dd>Each agent&#x27;s instruction file gets the <code>csr:bridge</code> block, so a new Claude Code, Codex or agy session knows what the room and the pane are. In herdr, a new Codex or agy session gets the pane beside it, as Claude Code does.</dd></div>
+    <div><dt>Hand off, hear back</dt><dd>Claude can hand a task to Codex or agy. Decisions, blockers and changed files come back into Claude&#x27;s turn after its next edit, write or shell command, or before it stops. Codex and agy sessions are saved beside Claude&#x27;s, so you can search and read them later.</dd></div>
     <div><dt>Kept on your machine</dt><dd>Notes go into one local store. A note that reaches an agent is seen by that agent&#x27;s vendor, as the rest of its session already is. Secrets are scrubbed first, and a note that still holds one is rejected. A note never wakes an idle session or presses Enter.</dd></div>
   </dl>
   <p class="br-trade">Claude, Codex and Antigravity names and marks belong to their owners. They are used here only to say which agent is which.</p>
@@ -1790,7 +1792,7 @@ Compact receipt: turns 1..214, source: mirror (scrubbed copy). Historical eviden
   <h2 id="tr-h" class="rv">What stays yours.</h2>
   <ul class="sr-facts">
     <li class="rv"><b>One Rust binary.</b> No cloud, no Docker, no Python, no database server.</li>
-    <li class="rv"><b>Consent first.</b> Setup asks before it turns anything on. The bridge starts on, with a notice and a one-command off.</li>
+    <li class="rv"><b>Consent first.</b> Setup asks before it turns anything on, and names every file the bridge writes. One command turns the bridge off.</li>
     <li class="rv"><b>Private tags.</b> <mark class="sr-hl">Text inside <code>&lt;private&gt;</code> tags never reaches the index or the mirror.</mark></li>
     <li class="rv"><b>Secrets redacted.</b> Keys and tokens become <code>[secret redacted: &lt;kind&gt;]</code> before indexing or mirroring.</li>
     <li class="rv"><b>No prompt text in logs.</b> Timing lines keep counts and a salted hash, with the salt in a local <code>0600</code> file.</li>
