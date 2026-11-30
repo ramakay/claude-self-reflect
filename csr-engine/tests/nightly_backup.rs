@@ -13,7 +13,7 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use csr_engine::bridge::item::{ItemKind, Origin, Provider, Trust};
+use csr_engine::bridge::item::{BodyKind, ItemKind, Origin, Provider, Trust};
 use csr_engine::bridge::{scope, store};
 use csr_engine::storage::Storage;
 use rusqlite::{Connection, OpenFlags};
@@ -24,6 +24,7 @@ const OUTPUTS: [&str; 3] = [
     "db-backups/bridge.nightly.db",
     "export/csr-memory.db",
 ];
+const BACKUP_CANARY: &str = "synthetic-backup-secret-416";
 const AUTHORED_TABLES: &str = "
     rerank_reaction_labels reflection_embeddings witness_verdicts reflections retrieval_events
     reaction_shadow_scores transcript_mirror ratification_scores witness_ledger witness_generations
@@ -97,7 +98,10 @@ impl Fixture {
                     summary: "synthetic decision".into(),
                     data: json!({}),
                     to: None,
-                    body: None,
+                    body: Some((
+                        BodyKind::Transcript,
+                        format!("synthetic restore body <private>{BACKUP_CANARY}</private>"),
+                    )),
                     enforce_body_cap: true,
                     trust: Trust::Observed,
                     event_key: "nightly-backup-fixture".into(),
@@ -205,6 +209,8 @@ fn assert_restore(root: &Path, paths: &[PathBuf; 3]) {
     let copies = paths.each_ref().map(|path| {
         let copy = restore.join(path.file_name().unwrap());
         fs::copy(path, &copy).unwrap();
+        let bytes = fs::read(&copy).unwrap();
+        assert!(!String::from_utf8_lossy(&bytes).contains(BACKUP_CANARY));
         let connection = read_only(&copy);
         let result: String = connection
             .query_row("PRAGMA quick_check", [], |row| row.get(0))
@@ -259,7 +265,12 @@ fn assert_restore(root: &Path, paths: &[PathBuf; 3]) {
         )
         .unwrap();
     assert_eq!(decision, "synthetic decision");
-    println!("restored 33 matching tables, a reflection, and a bridge decision");
+    let body: String = read_only(&copies[1])
+        .query_row("SELECT text FROM bridge_bodies", [], |row| row.get(0))
+        .unwrap();
+    assert!(body.starts_with("synthetic restore body"));
+    assert!(!body.contains(BACKUP_CANARY));
+    println!("restored 33 matching tables, a reflection, and a bridge decision with body");
 }
 
 #[test]
@@ -342,5 +353,8 @@ fn nightly_backup_runs_in_daemon_restores_all_outputs_and_reports_one_failure() 
     println!("three last-good files preserved, one blocker in {room}, no service calls");
     println!("failure status {failed}");
     drop(daemon);
+    let log = fs::read_to_string(f.root.path().join("daemon.log")).unwrap();
+    assert!(!log.contains(BACKUP_CANARY));
+    println!("E2E_DMN1_PRIVACY: restored_files=3 daemon_logs=1 leaks=0");
     println!("fixture artifacts {}", f.root.keep().display());
 }

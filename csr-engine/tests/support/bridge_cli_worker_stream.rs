@@ -528,6 +528,9 @@ fn check_stop_attribution(verified: bool) {
     assert_eq!(receipt["stopped_by"], state["stopped_by"]);
     assert!(receipt["message"].as_str().unwrap().contains(description));
     assert!(f.call(&["watch", &id]).contains(description));
+    let reopened: Value = serde_json::from_str(&f.call(&["ps", "--json"])).unwrap();
+    assert_eq!(reopened[0]["state"], "stopped");
+    assert_eq!(reopened[0]["stopped_by"], state["stopped_by"]);
 
     let paths = csr_engine::companion::paths::Paths::new(f.root.clone());
     let now = csr_engine::bridge::store::now_secs();
@@ -546,6 +549,7 @@ fn check_stop_attribution(verified: bool) {
         "{:?}",
         pane.card.nodes
     );
+    eprintln!("E2E_OPS1: stop_survives_cli_restart=1 attributed={verified}");
 }
 
 #[test]
@@ -584,6 +588,62 @@ touch "$HOME/natural-exit""#,
     let rows: Value = serde_json::from_str(&f.call(&["ps", "--json"])).unwrap();
     assert_eq!(rows[0]["sandbox_bypasses"], 1, "{rows}");
     assert!(f.call(&["ps"]).contains("sandbox_bypasses=1"));
+}
+
+#[test]
+#[ignore = "run separately for the release privacy gate with an isolated synthetic agent"]
+fn ops1_supervisor_worker_log_excludes_private_command_canary() {
+    let f = Fixture::new();
+    let canary = "synthetic-ops1-private-canary-721";
+    let event = json!({
+        "step_update": {
+            "step_index": 3,
+            "state": "DONE",
+            "tool_name": "run_command",
+            "tool_info": {"parameters": {
+                "CommandLine": format!("printf receipt <private>{canary}</private>"),
+                "BypassSandbox": true
+            }}
+        }
+    });
+    script(
+        &f.root.join("agy"),
+        &format!(
+            "printf '%s\\n' '{{\"event\":\"init\",\"conversation_id\":\"agy-privacy-fixture\"}}' '{event}'\nsleep 0.3"
+        ),
+    );
+    let id = f.id("neon", &f.repo);
+    assert_eq!(f.wait(&id)["state"], "done");
+
+    let db_path = f.keep.join("bridge.db");
+    let db = rusqlite::Connection::open(&db_path).unwrap();
+    let advisory: String = db
+        .query_row(
+            "SELECT b.text FROM bridge_run_items r JOIN bridge_bodies b ON b.item_id=r.item
+             WHERE r.run=?1 AND r.kind='context_state' AND r.recipient='test-lead'",
+            [&id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(advisory.contains("printf receipt"));
+    let leaks = |path: &std::path::Path| {
+        let bytes = fs::read(path).unwrap();
+        String::from_utf8_lossy(&bytes).matches(canary).count()
+    };
+    let wal_path = f.keep.join("bridge.db-wal");
+    let wal_leaks = if wal_path.is_file() {
+        leaks(&wal_path)
+    } else {
+        0
+    };
+    let db_leaks = leaks(&db_path) + wal_leaks;
+    let advisory_leaks = advisory.matches(canary).count();
+    let log = f.run_dir(&id).join("log/agent-1.jsonl");
+    let log_leaks = leaks(&log);
+    eprintln!(
+        "E2E_OPS1_PRIVACY: surface=log/agent-1.jsonl log_leaks={log_leaks} db_wal_leaks={db_leaks} advisory_leaks={advisory_leaks}"
+    );
+    assert_eq!((log_leaks, db_leaks, advisory_leaks), (0, 0, 0));
 }
 
 #[test]

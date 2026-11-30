@@ -169,13 +169,20 @@ fn archive_import_preserves_timestamps_explicit_ttls_and_bodies_without_fanout()
     let old = now - 2. * 86_400.;
     enroll(&snapshot, Provider::Codex, "archive-author", &room, old);
     enroll(&store, Provider::Claude, "reader", &room, now);
+    enroll(&store, Provider::Agy, "bystander", &room, now);
     assert_eq!(store.maintain_retention(&archive, now).unwrap(), 0);
     let request = |key, kind, at| {
         let mut req = make_req(&room, Provider::Codex, "archive-author", kind, key, key, at);
         req.body = Some((BodyKind::Transcript, format!("Archived body for {key}")));
         req
     };
-    let decision_req = request("decision", ItemKind::Decision, old);
+    let canary = "synthetic-archive-secret-983";
+    let mut decision_req = request("decision", ItemKind::Decision, old);
+    decision_req.to = Some("reader".into());
+    decision_req.body = Some((
+        BodyKind::Transcript,
+        format!("Archived body for decision <private>{canary}</private>"),
+    ));
     let sent = snapshot.publish(decision_req.clone(), None).unwrap().item;
     let file = snapshot
         .publish(request("file", ItemKind::FileChanged, old), None)
@@ -211,6 +218,30 @@ fn archive_import_preserves_timestamps_explicit_ttls_and_bodies_without_fanout()
     let mut duplicate = decision_req;
     duplicate.body = None;
     store.publish(duplicate, None).unwrap();
+
+    // Fail after the archive has attempted to hydrate the duplicate's body.
+    // A fresh store handle must see the original state and be able to retry.
+    let db = default_path(&keep);
+    let fault = Connection::open(&db).unwrap();
+    fault
+        .execute_batch(
+            "CREATE TRIGGER interrupt_archive BEFORE INSERT ON bridge_items
+             WHEN NEW.kind = 'file_changed'
+             BEGIN SELECT RAISE(ABORT, 'synthetic archive interruption'); END;",
+        )
+        .unwrap();
+    assert!(store.maintain_retention(&archive, now).is_err());
+    drop(store);
+    let store = BridgeStore::open(&db).unwrap();
+    assert!(store
+        .pull_body("reader", &room, &sent.id, 0, now)
+        .unwrap()
+        .is_none());
+    assert_eq!(store.summary_stats(now).unwrap(), (2, 1, 0));
+    fault
+        .execute_batch("DROP TRIGGER interrupt_archive")
+        .unwrap();
+
     assert_eq!(store.maintain_retention(&archive, now).unwrap(), 2);
     assert_eq!(store.maintain_retention(&archive, now).unwrap(), 0);
     let (decision, body) = store
@@ -218,7 +249,21 @@ fn archive_import_preserves_timestamps_explicit_ttls_and_bodies_without_fanout()
         .unwrap()
         .unwrap();
     assert_eq!(decision.observed_at, old);
-    assert_eq!(body.unwrap().text, "Archived body for decision");
+    let body = body.unwrap().text;
+    assert!(body.starts_with("Archived body for decision"));
+    assert!(!body.contains(canary));
+    for recipient in ["bystander", "not-enrolled"] {
+        assert!(store
+            .pull_body(recipient, &room, &sent.id, 0, now)
+            .unwrap()
+            .is_none());
+    }
+    for path in [&db, &keep.join("bridge.db-wal")] {
+        if path.is_file() {
+            let bytes = std::fs::read(path).unwrap();
+            assert!(!String::from_utf8_lossy(&bytes).contains(canary));
+        }
+    }
     store
         .with_conn(|conn| {
             let file = load_item_by_id(conn, &file.id)?.unwrap();
@@ -236,5 +281,18 @@ fn archive_import_preserves_timestamps_explicit_ttls_and_bodies_without_fanout()
         })
         .unwrap();
     assert!(store.session_by_id("archive-author").unwrap().is_none());
+    store.mute_session("reader", None, now).unwrap();
+    store.unmute_session("reader").unwrap();
     assert!(store.prepare_push("reader", now).unwrap().is_none());
+    assert_eq!(store.maintain_retention(&archive, now + 6.).unwrap(), 0);
+    store
+        .with_conn(|conn| {
+            assert!(load_item_by_id(conn, &short.id)?.is_none());
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(store.summary_stats(now + 6.).unwrap(), (2, 2, 0));
+    eprintln!(
+        "E2E_BRX2: restart_after_abort=ok retry_imported=2 repeat_imported=0 pruned=1 historical_body=ok denied_bodies=2 leaks=0 unmute_burst=0"
+    );
 }

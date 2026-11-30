@@ -17,7 +17,7 @@
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
@@ -882,36 +882,98 @@ fn l006_mid_turn_delivery_and_urgent_stop_guards_on_all_three_providers() {
 
 /// Gate (2): 1,000 events — source-to-pane p95 <= 3 s and hook added latency
 /// p99 <= 25 ms (miss path under exclusive SQLite lock + hit path separately).
-#[test]
-fn thousand_event_latency_source_to_pane_and_hook_budget() {
-    let tmp = tempfile::tempdir().unwrap();
-    let keep = tmp.path().join("keep");
-    let repo = tmp.path().join("repo");
-    init_git_repo(&repo);
-    scope::set_enabled(
-        &keep,
-        true,
-        "e2e",
-        &[Provider::Claude, Provider::Codex, Provider::Agy],
-    )
-    .unwrap();
-    let (room, _) = scope::resolve_room(&repo, Instant::now() + Duration::from_secs(5)).unwrap();
-    let now = store::now_secs();
-    let store = BridgeStore::open(&store::default_path(&keep)).unwrap();
-    enroll(&store, "claude-lat", Provider::Claude, &room, &repo, now);
-    enroll(&store, "codex-lat", Provider::Codex, &room, &repo, now);
-    enroll(&store, "agy-lat", Provider::Agy, &room, &repo, now);
+struct LatencyFixture {
+    _tmp: tempfile::TempDir,
+    keep: PathBuf,
+    repo: PathBuf,
+    room: String,
+    now: f64,
+    store: BridgeStore,
+}
+
+impl LatencyFixture {
+    fn new() -> Self {
+        let tmp = tempfile::tempdir().unwrap();
+        let keep = tmp.path().join("keep");
+        let repo = tmp.path().join("repo");
+        init_git_repo(&repo);
+        scope::set_enabled(
+            &keep,
+            true,
+            "e2e",
+            &[Provider::Claude, Provider::Codex, Provider::Agy],
+        )
+        .unwrap();
+        let (room, _) =
+            scope::resolve_room(&repo, Instant::now() + Duration::from_secs(5)).unwrap();
+        let now = store::now_secs();
+        let store = BridgeStore::open(&store::default_path(&keep)).unwrap();
+        Self {
+            _tmp: tmp,
+            keep,
+            repo,
+            room,
+            now,
+            store,
+        }
+    }
+
+    fn enroll_default_peers(&self) {
+        enroll(
+            &self.store,
+            "claude-lat",
+            Provider::Claude,
+            &self.room,
+            &self.repo,
+            self.now,
+        );
+        enroll(
+            &self.store,
+            "codex-lat",
+            Provider::Codex,
+            &self.room,
+            &self.repo,
+            self.now,
+        );
+        enroll(
+            &self.store,
+            "agy-lat",
+            Provider::Agy,
+            &self.room,
+            &self.repo,
+            self.now,
+        );
+    }
+}
+
+#[derive(Clone, Copy)]
+struct LatencyStats {
+    s2p_p50: u128,
+    s2p_p95: u128,
+    s2p_p99: u128,
+    miss_p50: u128,
+    miss_p99: u128,
+    hit_p50: u128,
+    hit_p99: u128,
+}
+
+fn measure_thousand_event_latency(fixture: &LatencyFixture) -> LatencyStats {
+    let keep = fixture.keep.as_path();
+    let repo = fixture.repo.as_path();
+    let room = fixture.room.as_str();
+    let store = &fixture.store;
+    let now = fixture.now;
 
     // 1. 1,000 source-to-pane events: publish -> bridge_fingerprint changes -> load_snapshot sees item.
     let mut s2p_us = Vec::with_capacity(1_000);
-    let mut prev_fp = bridge_view::bridge_fingerprint(&keep, &repo, now);
+    let mut prev_fp = bridge_view::bridge_fingerprint(keep, repo, now);
     for i in 0..1_000usize {
         let t = now + i as f64 * 0.001;
         let t0 = Instant::now();
         let out = store
             .publish(
                 publish_req(
-                    &room,
+                    room,
                     "codex-lat",
                     Provider::Codex,
                     ItemKind::Decision,
@@ -921,11 +983,11 @@ fn thousand_event_latency_source_to_pane_and_hook_budget() {
                     &format!("lat-s2p-{i}"),
                     t,
                 ),
-                Some(&keep),
+                Some(keep),
             )
             .unwrap();
-        let fp = bridge_view::bridge_fingerprint(&keep, &repo, t);
-        let snap = bridge_view::load_snapshot(&keep, &repo, "claude-lat", t);
+        let fp = bridge_view::bridge_fingerprint(keep, repo, t);
+        let snap = bridge_view::load_snapshot(keep, repo, "claude-lat", t);
         let elapsed_us = t0.elapsed().as_micros();
         assert_ne!(fp, prev_fp);
         prev_fp = fp;
@@ -938,10 +1000,10 @@ fn thousand_event_latency_source_to_pane_and_hook_budget() {
 
     // 2. 1,000 hook miss-path runs under an ACTIVE EXCLUSIVE SQLite lock on bridge.db
     //    (proves fast stat(2) signal check never touches SQLite on the miss path).
-    store::clear_addressed_signal(&keep, "claude-lat");
-    store::clear_addressed_signal(&keep, "codex-lat");
-    store::clear_addressed_signal(&keep, "agy-lat");
-    let lock_conn = Connection::open(store::default_path(&keep)).unwrap();
+    store::clear_addressed_signal(keep, "claude-lat");
+    store::clear_addressed_signal(keep, "codex-lat");
+    store::clear_addressed_signal(keep, "agy-lat");
+    let lock_conn = Connection::open(store::default_path(keep)).unwrap();
     lock_conn.execute_batch("BEGIN EXCLUSIVE").unwrap();
 
     let mut miss_us = Vec::with_capacity(1_000);
@@ -969,16 +1031,12 @@ fn thousand_event_latency_source_to_pane_and_hook_budget() {
         sink.clear();
         let t0 = Instant::now();
         let fired = match i % 3 {
-            0 => deliver_mid_turn_at(&keep, &claude_miss_in, &mut sink, now + 10.0),
-            1 => codex::handle_hook_at(
-                &keep,
-                "post-tool-use",
-                &codex_miss_in,
-                &mut sink,
-                now + 10.0,
-            )
-            .unwrap(),
-            _ => agy::handle_hook_at(&keep, "pre-invocation", &agy_miss_in, &mut sink, now + 10.0)
+            0 => deliver_mid_turn_at(keep, &claude_miss_in, &mut sink, now + 10.0),
+            1 => {
+                codex::handle_hook_at(keep, "post-tool-use", &codex_miss_in, &mut sink, now + 10.0)
+                    .unwrap()
+            }
+            _ => agy::handle_hook_at(keep, "pre-invocation", &agy_miss_in, &mut sink, now + 10.0)
                 .unwrap(),
         };
         miss_us.push(t0.elapsed().as_micros());
@@ -994,7 +1052,7 @@ fn thousand_event_latency_source_to_pane_and_hook_budget() {
         store
             .publish(
                 publish_req(
-                    &room,
+                    room,
                     "codex-lat",
                     Provider::Codex,
                     ItemKind::Ask,
@@ -1004,7 +1062,7 @@ fn thousand_event_latency_source_to_pane_and_hook_budget() {
                     &format!("lat-hit-{i}"),
                     t,
                 ),
-                Some(&keep),
+                Some(keep),
             )
             .unwrap();
         sink.clear();
@@ -1015,23 +1073,29 @@ fn thousand_event_latency_source_to_pane_and_hook_budget() {
             ..Default::default()
         };
         let t0 = Instant::now();
-        let fired = deliver_mid_turn_at(&keep, &hit_in, &mut sink, t);
+        let fired = deliver_mid_turn_at(keep, &hit_in, &mut sink, t);
         hit_us.push(t0.elapsed().as_micros());
         assert!(fired, "hit #{i} must deliver");
     }
 
-    let s2p_p50 = percentile_us(&mut s2p_us, 50);
-    let s2p_p95 = percentile_us(&mut s2p_us, 95);
-    let s2p_p99 = percentile_us(&mut s2p_us, 99);
-    let miss_p50 = percentile_us(&mut miss_us, 50);
-    let miss_p99 = percentile_us(&mut miss_us, 99);
-    let hit_p50 = percentile_us(&mut hit_us, 50);
-    let hit_p99 = percentile_us(&mut hit_us, 99);
+    LatencyStats {
+        s2p_p50: percentile_us(&mut s2p_us, 50),
+        s2p_p95: percentile_us(&mut s2p_us, 95),
+        s2p_p99: percentile_us(&mut s2p_us, 99),
+        miss_p50: percentile_us(&mut miss_us, 50),
+        miss_p99: percentile_us(&mut miss_us, 99),
+        hit_p50: percentile_us(&mut hit_us, 50),
+        hit_p99: percentile_us(&mut hit_us, 99),
+    }
+}
 
-    eprintln!(
-        "E2E_GATE_2: s2p_p50={s2p_p50}us s2p_p95={s2p_p95}us s2p_p99={s2p_p99}us | hook_miss_p50={miss_p50}us hook_miss_p99={miss_p99}us | hook_hit_p50={hit_p50}us hook_hit_p99={hit_p99}us"
-    );
-
+fn assert_latency_bars(stats: &LatencyStats) {
+    let LatencyStats {
+        s2p_p95,
+        miss_p99,
+        hit_p99,
+        ..
+    } = *stats;
     assert!(
         s2p_p95 <= 3_000_000,
         "source-to-pane p95 {s2p_p95}us > 3,000,000us (3s)"
@@ -1044,6 +1108,28 @@ fn thousand_event_latency_source_to_pane_and_hook_budget() {
         hit_p99 <= 25_000,
         "hook hit p99 {hit_p99}us > 25,000us (25ms)"
     );
+}
+
+#[test]
+fn thousand_event_latency_source_to_pane_and_hook_budget() {
+    let fixture = LatencyFixture::new();
+    fixture.enroll_default_peers();
+    let stats = measure_thousand_event_latency(&fixture);
+
+    let LatencyStats {
+        s2p_p50,
+        s2p_p95,
+        s2p_p99,
+        miss_p50,
+        miss_p99,
+        hit_p50,
+        hit_p99,
+    } = stats;
+    eprintln!(
+        "E2E_GATE_2: s2p_p50={s2p_p50}us s2p_p95={s2p_p95}us s2p_p99={s2p_p99}us | hook_miss_p50={miss_p50}us hook_miss_p99={miss_p99}us | hook_hit_p50={hit_p50}us hook_hit_p99={hit_p99}us"
+    );
+
+    assert_latency_bars(&stats);
 }
 
 /// Gate (3): 100 crash, lock contention, and rollout rotation/restart cases:
@@ -1684,6 +1770,42 @@ fn meter_handoff_offer_fresh_and_stale_gate() {
     ];
     assert!(evaluate_handoff_offer(&busy_target, now).is_none());
 
+    // Both readings at exactly 600 seconds are fresh. The separate agy
+    // Claude/GPT bucket cannot qualify or disqualify the Gemini offer.
+    for claude_gpt_used in [0.0, 100.0] {
+        for (gemini_used, age, expected) in
+            [(74.99, 600.0, 1), (75.0, 600.0, 0), (74.99, 600.01, 0)]
+        {
+            let limits = [
+                make_limit("Claude", "FABLE7D", "Fable", 100.0, Some(now - 600.0)),
+                make_limit(
+                    "agy Gemini",
+                    "AGY-GEMINI-7D",
+                    "Weekly",
+                    gemini_used,
+                    Some(now - age),
+                ),
+                make_limit(
+                    "agy Claude/GPT",
+                    "AGY-CLAUDE/GPT-7D",
+                    "Weekly",
+                    claude_gpt_used,
+                    Some(now),
+                ),
+            ];
+            let offers = evaluate_handoff_offer(&limits, now);
+            assert_eq!(usize::from(offers.is_some()), expected);
+            if let Some(offer) = offers {
+                assert_eq!(offer.target_provider, Provider::Agy);
+                assert_eq!(offer.target_label, "agy Gemini");
+                assert_eq!(offer.target_used_pct, gemini_used);
+            }
+            eprintln!(
+                "E2E_GATE_5_BOUNDARY: gemini_used={gemini_used} gemini_age_s={age} claude_gpt_used={claude_gpt_used} offers={expected}"
+            );
+        }
+    }
+
     // Accepting the fresh offer publishes a `task` addressed to the enrolled agy peer.
     let accepted = bridge_view::accept_handoff_offer(&keep, &repo, "claude-m", &offer, now + 1.0)
         .expect("accept_handoff_offer should succeed");
@@ -1697,3 +1819,6 @@ fn meter_handoff_offer_fresh_and_stale_gate() {
         "E2E_GATE_5: fresh_offers=1 stale_offers=0 undated_offers=0 handoff_task_published=1"
     );
 }
+
+#[path = "support/bridge_e2e_retained_latency.rs"]
+mod retained_latency;
