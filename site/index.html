@@ -1116,6 +1116,37 @@ mark.sr-hl { color: var(--tl-ink); background: linear-gradient(104deg, rgba(255,
 @keyframes br-c1 { 0%, 88% { visibility: hidden; } 88.1%, 100% { visibility: visible; } }
 @keyframes br-c0b { 0%, 46% { visibility: visible; } 46.1%, 100% { visibility: hidden; } }
 @keyframes br-c1b { 0%, 46% { visibility: hidden; } 46.1%, 100% { visibility: visible; } }
+
+/* Key features, first scroll under the film. Same names and lines as the nav and the footer. */
+.sr-feat { padding-top: clamp(64px, 7vw, 104px); }
+.sr-feat h2 { max-width: 16em; }
+.sr-feat .story-lead { margin: 0; }
+.feat-list { list-style: none; margin: clamp(28px, 3vw, 44px) 0 0; padding: 0; display: grid; grid-template-columns: minmax(0, 7fr) minmax(0, 5fr); column-gap: clamp(28px, 5vw, 80px); }
+.feat-item { grid-column: 2; padding: 14px 0 16px; border-top: 1px solid var(--paper-rule); }
+.feat-item:nth-child(2) { border-top: 0; padding-top: 0; }
+.feat-lead { grid-column: 1; grid-row: 1 / span 5; border-top: 0; padding: 0; }
+.feat-item h3 { margin: 0; font: 400 clamp(22px, 1.9vw, 28px)/1.12 var(--display); letter-spacing: -.03em; }
+.feat-lead h3 { font-size: clamp(34px, 3.4vw, 54px); line-height: 1.02; letter-spacing: -.045em; }
+.feat-item a { color: var(--tl-ink); text-decoration: none; }
+.feat-item a::after { content: " \2192"; color: var(--tl-lit); }
+.feat-item a:hover { color: var(--tl-lit); }
+.feat-item a:focus-visible { outline: 2px solid var(--tl-lit); outline-offset: 3px; }
+.feat-item p { margin: 4px 0 0; color: #48433e; font-size: 16px; line-height: 1.45; max-width: 46ch; }
+.feat-lead p { font-size: clamp(17px, 1.3vw, 19px); margin-top: 10px; }
+.feat-shot { margin: 22px 0 0; max-width: 620px; }
+.feat-shot img { display: block; width: 100%; height: auto; aspect-ratio: 910 / 560; object-fit: cover; object-position: top; border-radius: 10px; background: #1f2329; }
+.feat-shot figcaption { margin-top: 6px; color: var(--paper-muted); font-size: 12px; }
+@media (max-width: 760px) { .feat-shot { display: none; } }
+.module-full { grid-column: 1 / -1; }
+@media (max-width: 760px) {
+  .feat-list { grid-template-columns: minmax(0, 1fr); }
+  .feat-item, .feat-lead { grid-column: 1; grid-row: auto; }
+  .feat-item:nth-child(2) { border-top: 1px solid var(--paper-rule); padding-top: 12px; }
+  .feat-item { padding: 12px 0 13px; }
+  .feat-lead { padding-bottom: 16px; }
+  .feat-lead h3 { font-size: 32px; }
+}
+@media (max-width: 600px) { .sr-feat { padding-top: 56px; } .sr-feat h2 { font-size: 34px; } .feat-item p { font-size: 15px; } }
 </style>
 <section class="film" id="film" aria-label="Self-Reflect film">
   <picture class="film-poster" aria-hidden="true">
@@ -1145,6 +1176,62 @@ mark.sr-hl { color: var(--tl-ink); background: linear-gradient(104deg, rgba(255,
   <div class="film-progress" aria-hidden="true"><span></span></div>
 </section>
 <div class="film-handoff" aria-hidden="true"></div><main>
+<div class="sr sr-top">
+
+<section class="sr-sec sr-feat" id="features" aria-labelledby="feat-h">
+  <h2 id="feat-h">What Self-Reflect does beside Claude.</h2>
+  <p class="story-lead"><mark class="sr-hl">Claude reflects on its own work. Self-Reflect hands it the evidence.</mark></p>
+  <ul class="feat-list">
+    <li class="feat-item feat-lead"><h3><a href="#bridge">The Bridge</a></h3><p>Your agents in one room, with a lead and a team.</p><figure class="feat-shot"><img src="assets/shots/bridge-teams.webp" alt="The Bridge page in the companion pane: Claude Code is the lead at the root of the map, with Codex and two agy sessions under it, then the load balancer lines and the team building the pane." width="910" height="1140" loading="lazy" decoding="async"><figcaption>The Bridge page, drawn by the 10.1.3 pane at 35x30 from a test room.</figcaption></figure></li>
+    <li class="feat-item"><h3><a href="#companion">The companion pane</a></h3><p>Context, agents and the work, beside Claude.</p></li>
+    <li class="feat-item"><h3><a href="#ch-recall">Recall after compaction</a></h3><p>Claude reads back the turns a summary replaced.</p></li>
+    <li class="feat-item"><h3><a href="#ch-dream">Dreams</a></h3><p>Old conclusions re-checked against git.</p></li>
+    <li class="feat-item"><h3><a href="#transcript-mirror">The transcript mirror</a></h3><p>Sessions stay readable after Claude Code deletes them.</p></li>
+    <li class="feat-item"><h3><a href="#local">All local</a></h3><p>One Rust binary. The index stays on your machine.</p></li>
+  </ul>
+</section>
+
+<section class="sr-sec sr-bridge" id="bridge" aria-labelledby="bridge-h">
+  <p class="story-kicker">The Bridge</p>
+  <h2 id="bridge-h">Claude hands off the work. The companion shows who is doing it.</h2>
+  <p class="story-lead"><mark class="sr-hl">Claude Code can send a task to Codex or to Antigravity, whichever has room this week.</mark> Each agent reports back what it decided, changed or is stuck on, and the companion shows all three at a glance: who is working, on what, and how much of each week is left.</p>
+  <div class="br-grid">
+    <figure class="br-fig">
+      <div class="br-stage" id="br-stage" role="img" aria-label="A sketch of one hand-off. Claude has used 90% of its week. It sends the task Send fixture review to Codex through one local store on your machine. Codex goes from idle to working. Codex then reports a decision, which appears in the pane under For Claude, and the pane count goes from 3 agents to 3 agents, 1 for Claude.">
+        <div class="br-in" aria-hidden="true">
+          <div class="br-agents">
+            <div class="br-agent" data-to><span class="br-tile"><img src="assets/logos/codex.svg" alt="" width="30" height="30" loading="lazy"></span><b>Codex</b><span class="br-st"><span class="br-s0">idle</span><span class="br-s1">working</span></span></div>
+            <div class="br-agent" data-from><span class="br-tile"><img src="assets/logos/claude.svg" alt="" width="30" height="30" loading="lazy"></span><b>Claude</b><span>90% used<span class="br-wk"> this week</span></span></div>
+            <div class="br-agent"><span class="br-tile"><img src="assets/logos/antigravity.svg" alt="" width="30" height="30" loading="lazy"></span><b>Neon</b><span>idle</span></div>
+          </div>
+          <div class="br-wires"><i></i><i></i><i></i></div>
+          <div class="br-store">
+            <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8"><ellipse cx="12" cy="5.5" rx="8" ry="3"/><path d="M4 5.5v6.5c0 1.7 3.6 3 8 3s8-1.3 8-3V5.5M4 12v6.5c0 1.7 3.6 3 8 3s8-1.3 8-3V12"/></svg>
+            <span>One local store<small>on your machine</small><small>Every session saved, linked by hand-off</small></span>
+          </div>
+          <div class="br-wire-down"></div>
+          <div class="br-pane">
+            <p class="br-pane-h"><b>Bridge</b><span class="br-count"><span class="br-c0">3 agents</span><span class="br-c1">3 agents · 1 for Claude</span></span></p>
+            <p class="br-pane-l">For Claude</p>
+            <div class="br-row"><i></i><span><b>Codex</b> decided: cap refund retries at 5</span><em>1</em></div>
+          </div>
+          <span class="br-chip br-task">Send fixture review to Codex</span>
+          <span class="br-chip br-note">decision</span>
+        </div>
+      </div>
+      <figcaption>A sketch of one hand-off, not a recording. The pane card is drawn after the real one.</figcaption>
+    </figure>
+    <dl class="br-facts">
+      <div><dt>Hand off</dt><dd>Claude sends a task to Codex or Antigravity. With the opt-in macOS model-limits reading on, when Fable’s weekly share is at least 90% used and an eligible Codex or Gemini lane is below 75% used, the companion offers to send the task there; one key sends it.</dd></div>
+      <div><dt>Every agent, remembered</dt><dd>Codex and Antigravity sessions are saved beside Claude’s, searchable and readable later. Each hand-off gets one id, so opening any session brings back the agent sessions that worked on it.</dd></div>
+      <div><dt>Hear back</dt><dd>Decisions, blockers and changed files come back into Claude’s turn after its next edit, write or shell command, or before it stops. Nothing presses Enter for you.</dd></div>
+      <div><dt>One screen</dt><dd>One row per agent: what it is doing, and how much of its week is left. Then the notes waiting on Claude, then what just happened.</dd></div>
+      <div><dt>Kept on your machine</dt><dd>Notes go into one local store. A note that reaches a participating agent is seen by that agent’s vendor, as the rest of its session already is. Secrets are scrubbed before a note is stored, and a note that still holds one is rejected. It is off until you opt in at setup, and setup names each agent that will receive notes. Turn it off with <code>CSR_NO_BRIDGE=1</code>.</dd></div>
+    </dl>
+  </div>
+  <p class="br-trade">Claude, Codex and Antigravity names and marks belong to their owners. They are used here only to say which agent is which.</p>
+</section>
+</div>
   <section class="machine" id="machine" aria-labelledby="ch-label-open">
     <figure class="machine-visual">
       <div class="machine-plate">
@@ -1291,171 +1378,6 @@ Compact receipt: turns 1..214, source: mirror (scrubbed copy). Historical eviden
   <p class="xc-note">Sample project and ids. The block formats are the 10.1 engine's.</p>
 </section>
 
-<section class="sr-sec sr-bento" id="everything" aria-labelledby="everything-title">
-  <h2 id="everything-title">Everything inside.</h2>
-  <p class="story-lead"><mark class="sr-hl">All of it ships in one Rust binary.</mark></p>
-  
-    <section class="module-group module-before" aria-labelledby="module-before">
-      <h3 id="module-before">Before you start</h3>
-      <div class="module-grid"><article class="sr-module module-hero" aria-labelledby="module-before-0">
-    <h4 id="module-before-0">Context on arrival</h4>
-    <p>Session hooks bring Claude the recap, file history, or a compaction receipt at the point in the session where it can use them.</p>
-    
-  <ol class="module-events" aria-label="Examples of session events">
-    <li><b>Start or resume</b><code>SessionStart</code></li>
-    <li><b>Open a file</b><code>PostToolUse</code></li>
-    <li><b>Send a prompt</b><code>UserPromptSubmit</code></li>
-    <li><b>After compaction</b><code>PostCompact</code></li>
-  </ol>
-    <div class="module-receipt"><code>8 hooks on 7 events</code></div>
-    <a class="module-doc" href="docs/#/docs/hooks" aria-label="Read the docs · Context on arrival">Read the docs</a>
-  </article><article class="sr-module " aria-labelledby="module-before-1">
-    <h4 id="module-before-1">Learnt line</h4>
-    <p>On start or resume, a line lists any notes, confirmed verdicts, or retired conclusions Self-Reflect stored from the last session.</p>
-    
-    <div class="module-receipt"><code>learnt […] · [[CSR:LEARNT]]</code></div>
-    <a class="module-doc" href="docs/#/docs/hooks" aria-label="Read the docs · Learnt line">Read the docs</a>
-  </article><article class="sr-module " aria-labelledby="module-before-2">
-    <h4 id="module-before-2">Recap pointers</h4>
-    <p>A settled item in the recap points Claude to the turn, commit, or task that backs it up.</p>
-    
-    <div class="module-receipt"><code>Settled: &lt;claim&gt; (&lt;receipt&gt;)</code></div>
-    <a class="module-doc" href="docs/#/docs/hooks" aria-label="Read the docs · Recap pointers">Read the docs</a>
-  </article></div>
-    </section>
-    <section class="module-group module-during" aria-labelledby="module-during">
-      <h3 id="module-during">While you work</h3>
-      <div class="module-grid"><article class="sr-module " aria-labelledby="module-during-0">
-    <h4 id="module-during-0">How Claude read you</h4>
-    <p>The pane shows where Claude misread your shorthand, offers a Terms coach entry, and keeps your corrections in Your rules.</p>
-    
-    <div class="module-receipt"><code>## Terms</code></div>
-    <a class="module-doc" href="docs/#/docs/btw-these-too" aria-label="Read the docs · How Claude read you">Read the docs</a>
-  </article><article class="sr-module " aria-labelledby="module-during-1">
-    <h4 id="module-during-1">File history on mention</h4>
-    <p>The heads-up band brings in past edits when you name or open a file, and Changed since shows the commits that moved code you worked on.</p>
-    
-    <div class="module-receipt"><code>csr_search_by_file</code><code>l · Changed since</code></div>
-    <a class="module-doc" href="docs/#/docs/btw-these-too" aria-label="Read the docs · File history on mention">Read the docs</a>
-  </article><article class="sr-module " aria-labelledby="module-during-2">
-    <h4 id="module-during-2">Lost and found</h4>
-    <p>Open the latest thread that went quiet or is waiting on you, then copy it as a handoff.</p>
-    
-    <div class="module-receipt"><code>Companion → Lost and found</code></div>
-    
-  </article><article class="sr-module " aria-labelledby="module-during-3">
-    <h4 id="module-during-3">“Later” survives compaction</h4>
-    <p>Deferred threads carry over when Claude compacts, and subagents keep their task briefs through their own compactions.</p>
-    
-    <div class="module-receipt"><code>PreCompact · PostCompact</code></div>
-    <a class="module-doc" href="docs/#/docs/btw-these-too" aria-label="Read the docs · “Later” survives compaction">Read the docs</a>
-  </article><article class="sr-module module-ask" aria-labelledby="module-during-4">
-    <h4 id="module-during-4">What you’ll ask</h4>
-    <p>Ask Claude about a past decision, a file, or a fix in your own words.</p>
-    
-  <ul class="module-questions">
-    <li>“How did we solve re-renders on this component?”</li>
-    <li>“What did we tell Joe about that commit?”</li>
-    <li>“What were our frustrations with this approach?”</li>
-    <li>“Why did we switch from Redis to SQLite?”</li>
-    <li>“What broke last time we upgraded React?”</li>
-    <li>“Where did we put the auth middleware config?”</li>
-  </ul>
-    <div class="module-receipt"><code>csr_reflect_on_past</code></div>
-    <a class="module-doc" href="docs/#/docs/search-strategies" aria-label="Read the docs · What you’ll ask">Read the docs</a>
-  </article></div>
-    </section>
-    <section class="module-group module-away" aria-labelledby="module-away">
-      <h3 id="module-away">While you’re away</h3>
-      <div class="module-grid"><article class="sr-module module-hero" aria-labelledby="module-away-0">
-    <h4 id="module-away-0">Companion pane</h4>
-    <p>See context, agents, where work stands, and ideas for a skill, memory, or tool beside Claude Code with herdr and Claude Code 2.1.296 or later.</p>
-    
-  <figure class="module-capture">
-    <img src="assets/pane-gauges.jpg" alt="The companion pane shows usage pace for the 5-hour and weekly limits and a context gauge." width="704" height="260" loading="lazy" style="aspect-ratio:704/260">
-    <figcaption>Companion pane · demo data</figcaption>
-  </figure>
-    <div class="module-receipt"><code>brew install herdr</code><code>csr-engine companion serve</code><code>m · Shift Map</code></div>
-    <a class="module-doc" href="docs/#/docs/features" aria-label="Read the docs · Companion pane">Read the docs</a>
-  </article><article class="sr-module " aria-labelledby="module-away-1">
-    <h4 id="module-away-1">Dream journal</h4>
-    <p>Review the week’s dreams in your browser and resolve or dismiss items without opening Claude.</p>
-    
-  <dl class="module-routes">
-    <div><dt>Open items</dt><dd><code>/board</code></dd></div>
-    <div><dt>Repeated corrections</dt><dd><code>/corrections</code></dd></div>
-    <div><dt>Before-and-after code</dt><dd><code>/dream/{id}</code></dd></div>
-  </dl>
-    <div class="module-receipt"><code>http://127.0.0.1:7373/</code><code>csr-engine dream --report</code></div>
-    <a class="module-doc" href="docs/#/docs/btw-these-too" aria-label="Read the docs · Dream journal">Read the docs</a>
-  </article></div>
-    </section>
-    <section class="module-group module-under" aria-labelledby="module-under">
-      <h3 id="module-under">Under the hood</h3>
-      <div class="module-grid"><article class="sr-module " aria-labelledby="module-under-0">
-    <h4 id="module-under-0">The Search</h4>
-    <p>Ask a question in plain language and get ranked results that point back to the relevant sessions.</p>
-    
-    <div class="module-receipt"><code>csr_reflect_on_past</code></div>
-    <a class="module-doc" href="docs/#/docs/search" aria-label="Read the docs · The Search">Read the docs</a>
-  </article><article class="sr-module " aria-labelledby="module-under-1">
-    <h4 id="module-under-1">The Import</h4>
-    <p>Setup indexes the sessions already on your machine, and a watcher picks up new turns as you work.</p>
-    
-    <div class="module-receipt"><code>csr-engine setup</code></div>
-    <a class="module-doc" href="docs/#/docs/installation" aria-label="Read the docs · The Import">Read the docs</a>
-  </article><article class="sr-module " aria-labelledby="module-under-2">
-    <h4 id="module-under-2">The Pipeline</h4>
-    <p>Self-Reflect extracts requests, errors, and file paths at import, then adds summaries and edit patterns to make them searchable.</p>
-    
-    <div class="module-receipt"><code>Heuristics → V3 extraction → optional AI narrative</code></div>
-    <a class="module-doc" href="docs/#/docs/enrichment" aria-label="Read the docs · The Pipeline">Read the docs</a>
-  </article><article class="sr-module " aria-labelledby="module-under-3">
-    <h4 id="module-under-3">AST analysis</h4>
-    <p>A live code map follows the main checkout and every worktree, so Claude can find definitions even in files it has never discussed.</p>
-    
-    <div class="module-receipt"><code>csr_code_graph</code><code>AST parsing in 6 languages</code></div>
-    <a class="module-doc" href="docs/#/docs/architecture" aria-label="Read the docs · AST analysis">Read the docs</a>
-  </article><article class="sr-module " aria-labelledby="module-under-4">
-    <h4 id="module-under-4">One Rust binary</h4>
-    <p>Storage, search, hooks, and the companion run locally without a database server, Docker, or Python.</p>
-    
-    <div class="module-receipt"><code>csr-engine · 137.8 MB on the measured Mac</code></div>
-    <a class="module-doc" href="docs/#/docs/architecture" aria-label="Read the docs · One Rust binary">Read the docs</a>
-  </article><article class="sr-module " aria-labelledby="module-under-5">
-    <h4 id="module-under-5">Built on proven primitives</h4>
-    <p>Embedded SQLite stores the index, HNSW finds related turns, and FastEmbed computes vectors locally.</p>
-    
-    <div class="module-receipt"><code>SQLite · HNSW · FastEmbed (384 dimensions)</code></div>
-    <a class="module-doc" href="docs/#/docs/architecture" aria-label="Read the docs · Built on proven primitives">Read the docs</a>
-  </article><article class="sr-module " aria-labelledby="module-under-6">
-    <h4 id="module-under-6">MCP tools</h4>
-    <p>Claude can ask why code exists, record a verified verdict, read original turns, or see what a session learned.</p>
-    
-    <div class="module-receipt"><code>16 MCP tools</code><code>csr_why</code><code>csr_resolve</code><code>csr_transcript</code><code>get_session_learnings</code></div>
-    <a class="module-doc" href="docs/#/docs/mcp-tools" aria-label="Read the docs · MCP tools">Read the docs</a>
-  </article><article class="sr-module " aria-labelledby="module-under-7">
-    <h4 id="module-under-7">Codex reads the same history</h4>
-    <p>Codex sessions are picked up locally, and Codex can query the same history as Claude.</p>
-    
-    <div class="module-receipt"><code>codex mcp add</code></div>
-    <a class="module-doc" href="docs/#/docs/installation" aria-label="Read the docs · Codex reads the same history">Read the docs</a>
-  </article><article class="sr-module module-wide" aria-labelledby="module-under-8">
-    <h4 id="module-under-8">More than transcripts</h4>
-    <p>The index includes Claude Code and subagent transcripts, tasks, plans, Codex sessions, the session registry, and memory-file metadata.</p>
-    
-    <div class="module-receipt"><code>.claude/projects</code><code>.claude/tasks</code><code>.claude/plans</code><code>history.jsonl</code></div>
-    <a class="module-doc" href="docs/#/docs/features" aria-label="Read the docs · More than transcripts">Read the docs</a>
-  </article><article class="sr-module module-wide" aria-labelledby="module-under-9">
-    <h4 id="module-under-9">The Paper</h4>
-    <p>Similarity Drowns Intent examines how retrieval can find the sessions that answer a developer’s question. A short version covers how to evaluate a system that records its own sessions, including the benchmark the walk lost.</p>
-
-    <div class="module-receipt"><code>Similarity Drowns Intent · version 2</code><code>Short version · 14 pages</code></div>
-    <a class="module-doc" href="https://github.com/ramakay/claude-self-reflect#the-paper" aria-label="Read the papers · The Paper">Read the papers</a>
-  </article></div>
-    </section>
-</section>
-
 <section class="sr sr-sec sr-mirror" id="transcript-mirror" aria-labelledby="mirror-heading">
   <div class="mirror-header">
     <h2 id="mirror-heading"><span>Claude Code deletes.</span> <span>Self-Reflect keeps.</span></h2>
@@ -1535,45 +1457,11 @@ Compact receipt: turns 1..214, source: mirror (scrubbed copy). Historical eviden
   <p class="mirror-tools"><code>csr-engine mirror sync</code> <code>csr-engine mirror status</code> <code>csr-engine mirror purge</code></p>
 </section>
 
-<section class="sr-sec sr-local" id="local" aria-labelledby="local-h">
-  <p class="story-kicker">Where it runs</p>
-  <h2 id="local-h">All local. Your code and history stay on your machine.</h2>
-  <div class="local-grid">
-    <ul class="local-lines">
-      <li><b>One binary, one daemon.</b> The index is a local SQLite file and a local vector index under <code>~/.claude-self-reflect</code>.</li>
-      <li><b>Embeddings run here.</b> The embedding model (all-MiniLM-L6-v2, about 90 MB) downloads once, then runs on your machine through FastEmbed.</li>
-      <li><b>Model calls go only to Claude.</b> They are background <code>claude -p</code> calls on your plan. If you set your own API key, the optional batch lane uses that key instead. <code>CSR_NO_AI_NARRATIVES=1</code> stops them. <code>CSR_NO_DREAMING=1</code> stops dreams.</li>
-      <li><b>Quiet by design.</b> <mark class="sr-hl">The daemon works when something happens, then rests.</mark> Companion panes rest too.</li>
-    </ul>
-    <div class="dm" role="img" aria-label="The daemon wakes on a hook event or a changed transcript, does its work, then rests.">
-      <ol class="dm-steps">
-        <li class="dm-step dm-wake"><svg class="dm-glyph" viewBox="-60 -34 120 76" width="120" height="76" aria-hidden="true">
-  <path class="g-slab" d="M-26 8 6-4 34 6 2 18Z"/>
-  <path class="g-arrow" d="M-54-22H-30M-34-26l4 4-4 4"/>
-  <path class="g-arrow" d="M-54-6H-38M-42-10l4 4-4 4"/>
-</svg><h3>Wakes</h3><p>A Claude Code hook asks a question, or a transcript file changes. Slow timers catch up on the rest.</p></li>
-        <li class="dm-step dm-work"><svg class="dm-glyph" viewBox="-60 -34 120 76" width="120" height="76" aria-hidden="true">
-  <path class="g-slab" d="M-34 8 -2-4 40 6 8 18Z"/>
-  <path class="g-bar" d="M-22 8 0 0M-14 11 8 3M-6 14 16 6"/>
-</svg><h3>Works</h3><p>It imports, searches, and checks git. Dreams wait for Claude Code to be quiet, 30 minutes by default.</p></li>
-        <li class="dm-step dm-rest"><svg class="dm-glyph" viewBox="-60 -34 120 76" width="120" height="76" aria-hidden="true">
-  <path class="g-slab" d="M-34 8 -2-4 40 6 8 18Z"/>
-  <path class="g-line" d="M-20 8 12 8"/>
-  <path class="g-zz" d="M22-22h12l-12 12h12M40-32h8l-8 8h8"/>
-</svg><h3>Rests</h3><p>There is no busy loop. Between events it sleeps.</p></li>
-      </ol>
-    </div>
-  </div>
-  <div class="local-pane">
-    <h3>Panes you are not using rest.</h3>
-    <p>When a pane's session is quiet and nobody is looking at it for 5 minutes, it rests. It clears its pictures and prints a short card in words. It then swaps itself for a small waiting process on the same pid. That process holds no fonts, no database, and no pictures. A key, a click, a resize, a change in the transcript, a herdr focus, or a terminal focus wakes it. Set <code>CSR_PANE_IDLE_MINS</code> to change the delay. Set it to <code>0</code> to turn resting off.</p>
-  </div>
-</section>
-
-<section class="sr-sec sr-herdr" id="herdr" aria-labelledby="herdr-h">
+<span class="cw-alias" id="herdr" aria-hidden="true"></span><span class="cw-alias" id="screenshots" aria-hidden="true"></span>
+<section class="sr-sec sr-herdr" id="companion" aria-labelledby="herdr-h">
   <div class="herdr-copy">
-    <p class="story-kicker">The pane</p>
-    <h2 id="herdr-h">The pane lives in herdr.</h2>
+    <p class="story-kicker">The companion pane</p>
+    <h2 id="herdr-h">The companion pane lives in herdr.</h2>
     <p class="story-lead"><a class="sr-link" href="https://herdr.dev">herdr</a> is a terminal workspace manager for AI coding agents. Claude Code runs in one pane. The Self-Reflect companion runs in the pane beside it.</p>
     <ul class="herdr-gives">
       <li><b>A pane beside the session.</b> <mark class="sr-hl">The companion sits next to Claude and never covers it.</mark></li>
@@ -1614,256 +1502,6 @@ Compact receipt: turns 1..214, source: mirror (scrubbed copy). Historical eviden
     </figure>
   </div>
 </section>
-
-<section class="sr-sec sr-bridge" id="bridge" aria-labelledby="bridge-h">
-  <p class="story-kicker">The Bridge</p>
-  <h2 id="bridge-h">Claude hands off the work. The companion shows who is doing it.</h2>
-  <p class="story-lead"><mark class="sr-hl">Claude Code can send a task to Codex or to Antigravity, whichever has room this week.</mark> Each agent reports back what it decided, changed or is stuck on, and the companion shows all three at a glance: who is working, on what, and how much of each week is left.</p>
-  <div class="br-grid">
-    <figure class="br-fig">
-      <div class="br-stage" id="br-stage" role="img" aria-label="A sketch of one hand-off. Claude has used 90% of its week. It sends the task Send fixture review to Codex through one local store on your machine. Codex goes from idle to working. Codex then reports a decision, which appears in the pane under For Claude, and the pane count goes from 3 agents to 3 agents, 1 for Claude.">
-        <div class="br-in" aria-hidden="true">
-          <div class="br-agents">
-            <div class="br-agent" data-to><span class="br-tile"><img src="assets/logos/codex.svg" alt="" width="30" height="30" loading="lazy"></span><b>Codex</b><span class="br-st"><span class="br-s0">idle</span><span class="br-s1">working</span></span></div>
-            <div class="br-agent" data-from><span class="br-tile"><img src="assets/logos/claude.svg" alt="" width="30" height="30" loading="lazy"></span><b>Claude</b><span>90% used<span class="br-wk"> this week</span></span></div>
-            <div class="br-agent"><span class="br-tile"><img src="assets/logos/antigravity.svg" alt="" width="30" height="30" loading="lazy"></span><b>Neon</b><span>idle</span></div>
-          </div>
-          <div class="br-wires"><i></i><i></i><i></i></div>
-          <div class="br-store">
-            <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8"><ellipse cx="12" cy="5.5" rx="8" ry="3"/><path d="M4 5.5v6.5c0 1.7 3.6 3 8 3s8-1.3 8-3V5.5M4 12v6.5c0 1.7 3.6 3 8 3s8-1.3 8-3V12"/></svg>
-            <span>One local store<small>on your machine</small><small>Every session saved, linked by hand-off</small></span>
-          </div>
-          <div class="br-wire-down"></div>
-          <div class="br-pane">
-            <p class="br-pane-h"><b>Bridge</b><span class="br-count"><span class="br-c0">3 agents</span><span class="br-c1">3 agents · 1 for Claude</span></span></p>
-            <p class="br-pane-l">For Claude</p>
-            <div class="br-row"><i></i><span><b>Codex</b> decided: cap refund retries at 5</span><em>1</em></div>
-          </div>
-          <span class="br-chip br-task">Send fixture review to Codex</span>
-          <span class="br-chip br-note">decision</span>
-        </div>
-      </div>
-      <figcaption>A sketch of one hand-off, not a recording. The pane card is drawn after the real one.</figcaption>
-    </figure>
-    <dl class="br-facts">
-      <div><dt>Hand off</dt><dd>Claude sends a task to Codex or Antigravity. With the opt-in macOS model-limits reading on, when Fable’s weekly share is at least 90% used and an eligible Codex or Gemini lane is below 75% used, the companion offers to send the task there; one key sends it.</dd></div>
-      <div><dt>Every agent, remembered</dt><dd>Codex and Antigravity sessions are saved beside Claude’s, searchable and readable later. Each hand-off gets one id, so opening any session brings back the agent sessions that worked on it.</dd></div>
-      <div><dt>Hear back</dt><dd>Decisions, blockers and changed files come back into Claude’s turn after its next edit, write or shell command, or before it stops. Nothing presses Enter for you.</dd></div>
-      <div><dt>One screen</dt><dd>One row per agent: what it is doing, and how much of its week is left. Then the notes waiting on Claude, then what just happened.</dd></div>
-      <div><dt>Kept on your machine</dt><dd>Notes go into one local store. A note that reaches a participating agent is seen by that agent’s vendor, as the rest of its session already is. Secrets are scrubbed before a note is stored, and a note that still holds one is rejected. It is off until you opt in at setup, and setup names each agent that will receive notes. Turn it off with <code>CSR_NO_BRIDGE=1</code>.</dd></div>
-    </dl>
-  </div>
-  <p class="br-trade">Claude, Codex and Antigravity names and marks belong to their owners. They are used here only to say which agent is which.</p>
-</section>
-
-<section class="sr-sec sr-shots sr-companion" id="companion" aria-labelledby="shots-h">
-  <span class="cw-alias" id="screenshots" aria-hidden="true"></span>
-  <p class="story-kicker">The companion</p>
-  <h2 id="shots-h">Meet the Companion.</h2>
-  <p class="story-lead"><mark class="sr-hl">The companion changes as the work moves, so follow it through one project.</mark> Press Next or use the arrow keys. These are mockups in the pane's own fonts and colours, with a demo project; the real pane, from a live session, is in the herdr section above.</p>
-  <div class="cw" role="group" aria-label="Companion walkthrough, 5 stages">
-    <div class="cw-bar">
-      <p class="cw-label"><span class="cw-label-n">Stage 1 of 5</span> <span class="cw-label-t">First session</span></p>
-      <div class="cw-dots">
-        <button class="cw-dot" type="button" data-stage="0" aria-label="Stage 1: First session"></button>
-        <button class="cw-dot" type="button" data-stage="1" aria-label="Stage 2: After a recall"></button>
-        <button class="cw-dot" type="button" data-stage="2" aria-label="Stage 3: Session ends mid-question"></button>
-        <button class="cw-dot" type="button" data-stage="3" aria-label="Stage 4: Next session"></button>
-        <button class="cw-dot" type="button" data-stage="4" aria-label="Stage 5: Pace check"></button>
-      </div>
-    </div>
-    <div class="cw-stage" data-title="First session">
-      <figure class="shot cw-fig">
-        <button class="shot-open cw-open" type="button" aria-label="Enlarge: First session: nothing to recall yet, so the pane offers questions to try."><img src="assets/shots/mock-first.webp" alt="Mockup of the Self-Reflect pane. First session: nothing to recall yet, so the pane offers questions to try." width="704" height="776" loading="lazy" decoding="async"><span class="cw-layer" aria-hidden="true"><span class="cw-spot"></span>
-          <span class="cw-mark" style="--cx:2.56%;--cy:2.32%;--cw:94.89%;--ch:18.81%;--cr:3.69cqw">1</span>
-          <span class="cw-mark" style="--cx:2.56%;--cy:23.20%;--cw:94.89%;--ch:36.34%;--cr:3.69cqw">2</span>
-          <span class="cw-mark" style="--cx:2.56%;--cy:63.14%;--cw:94.89%;--ch:11.34%;--cr:1.70cqw">3</span>
-          <span class="cw-mark" style="--cx:2.56%;--cy:74.48%;--cw:94.89%;--ch:11.08%;--cr:1.70cqw">4</span>
-          <span class="cw-mark is-end" style="--cx:1.14%;--cy:94.46%;--cw:50.00%;--ch:5.15%;--cr:0.85cqw">5</span>
-        </span></button>
-        <figcaption>Stage 1 of 5. First session: nothing to recall yet, so the pane offers questions to try.</figcaption>
-      </figure>
-      <div class="cw-side">
-        <h3 class="cw-h">Stage 1. First session</h3>
-        <ol class="cw-legend">
-          <li><button class="cw-item" type="button"><span class="cw-num" aria-hidden="true">1</span><span class="cw-txt"><b>The dreamer</b> It looks as you work, then asks a what-if from your past sessions.</span></button></li>
-          <li><button class="cw-item" type="button"><span class="cw-num" aria-hidden="true">2</span><span class="cw-txt"><b>Try a question</b> Three starter questions show what recall can find in this repo.</span></button></li>
-          <li><button class="cw-item" type="button"><span class="cw-num" aria-hidden="true">3</span><span class="cw-txt"><b>Weekly use</b> Your plan&#x27;s use this week, and where it should land by the reset.</span></button></li>
-          <li><button class="cw-item" type="button"><span class="cw-num" aria-hidden="true">4</span><span class="cw-txt"><b>Context: 18k</b> How full the context window is, split into summary and messages.</span></button></li>
-          <li><button class="cw-item" type="button"><span class="cw-num" aria-hidden="true">5</span><span class="cw-txt"><b>Keys</b> i shows the figure, b swaps the theme, q closes the pane.</span></button></li>
-        </ol>
-      </div>
-    </div>
-    <div class="cw-stage" data-title="After a recall">
-      <figure class="shot cw-fig">
-        <button class="shot-open cw-open" type="button" aria-label="Enlarge: After a recall: where the work stands, and what Self-Reflect handed over."><img src="assets/shots/mock-recall.webp" alt="Mockup of the Self-Reflect pane. After a recall: where the work stands, and what Self-Reflect handed over." width="704" height="664" loading="lazy" decoding="async"><span class="cw-layer" aria-hidden="true"><span class="cw-spot"></span>
-          <span class="cw-mark" style="--cx:2.56%;--cy:22.59%;--cw:94.89%;--ch:27.41%;--cr:3.69cqw">1</span>
-          <span class="cw-mark" style="--cx:71.88%;--cy:26.81%;--cw:24.15%;--ch:5.12%;--cr:1.14cqw">2</span>
-          <span class="cw-mark" style="--cx:2.56%;--cy:54.22%;--cw:94.89%;--ch:13.25%;--cr:1.70cqw">3</span>
-          <span class="cw-mark" style="--cx:2.56%;--cy:67.77%;--cw:94.89%;--ch:9.94%;--cr:1.70cqw">4</span>
-          <span class="cw-mark" style="--cx:2.56%;--cy:77.71%;--cw:94.89%;--ch:5.12%;--cr:1.70cqw">5</span>
-        </span></button>
-        <figcaption>Stage 2 of 5. After a recall: where the work stands, and what Self-Reflect handed over.</figcaption>
-      </figure>
-      <div class="cw-side">
-        <h3 class="cw-h">Stage 2. After a recall</h3>
-        <ol class="cw-legend">
-          <li><button class="cw-item" type="button"><span class="cw-num" aria-hidden="true">1</span><span class="cw-txt"><b>Where the work stands</b> A short state of the work: what is true now, in plain words.</span></button></li>
-          <li><button class="cw-item" type="button"><span class="cw-num" aria-hidden="true">2</span><span class="cw-txt"><b>Freshness</b> Each card says when it last refreshed, so you know how current it is.</span></button></li>
-          <li><button class="cw-item" type="button"><span class="cw-num" aria-hidden="true">3</span><span class="cw-txt"><b>Context: 52k</b> The gauge now shows tools as well as messages.</span></button></li>
-          <li><button class="cw-item" type="button"><span class="cw-num" aria-hidden="true">4</span><span class="cw-txt"><b>Handed over</b> Names what Self-Reflect gave Claude, and the session it came from.</span></button></li>
-          <li><button class="cw-item" type="button"><span class="cw-num" aria-hidden="true">5</span><span class="cw-txt"><b>This session</b> Counts the recalls and compactions so far.</span></button></li>
-        </ol>
-      </div>
-    </div>
-    <div class="cw-stage" data-title="Session ends mid-question">
-      <figure class="shot cw-fig">
-        <button class="shot-open cw-open" type="button" aria-label="Enlarge: A session ends mid-question: Lost and found keeps the question."><img src="assets/shots/mock-lost.webp" alt="Mockup of the Self-Reflect pane. A session ends mid-question: Lost and found keeps the question." width="704" height="688" loading="lazy" decoding="async"><span class="cw-layer" aria-hidden="true"><span class="cw-spot"></span>
-          <span class="cw-mark" style="--cx:2.56%;--cy:21.80%;--cw:94.89%;--ch:21.22%;--cr:3.69cqw">1</span>
-          <span class="cw-mark" style="--cx:71.02%;--cy:25.87%;--cw:25.00%;--ch:4.94%;--cr:1.14cqw">2</span>
-          <span class="cw-mark" style="--cx:2.56%;--cy:45.35%;--cw:94.89%;--ch:21.22%;--cr:3.69cqw">3</span>
-          <span class="cw-mark" style="--cx:2.56%;--cy:77.33%;--cw:94.89%;--ch:6.10%;--cr:1.70cqw">4</span>
-        </span></button>
-        <figcaption>Stage 3 of 5. A session ends mid-question: Lost and found keeps the question.</figcaption>
-      </figure>
-      <div class="cw-side">
-        <h3 class="cw-h">Stage 3. Session ends mid-question</h3>
-        <ol class="cw-legend">
-          <li><button class="cw-item" type="button"><span class="cw-num" aria-hidden="true">1</span><span class="cw-txt"><b>Lost and found</b> The question a session ended on, kept so it does not get lost.</span></button></li>
-          <li><button class="cw-item" type="button"><span class="cw-num" aria-hidden="true">2</span><span class="cw-txt"><b>Tap opens</b> A tap opens the handoff for that question.</span></button></li>
-          <li><button class="cw-item" type="button"><span class="cw-num" aria-hidden="true">3</span><span class="cw-txt"><b>Story</b> The session&#x27;s goal in one line, and how far it got.</span></button></li>
-          <li><button class="cw-item" type="button"><span class="cw-num" aria-hidden="true">4</span><span class="cw-txt"><b>Cache warm</b> How long the prompt cache stays warm, so you know how long a quick return can reuse it.</span></button></li>
-        </ol>
-      </div>
-    </div>
-    <div class="cw-stage" data-title="Next session">
-      <figure class="shot cw-fig">
-        <button class="shot-open cw-open" type="button" aria-label="Enlarge: The next session picks up where you left off."><img src="assets/shots/mock-next.webp" alt="Mockup of the Self-Reflect pane. The next session picks up where you left off." width="704" height="686" loading="lazy" decoding="async"><span class="cw-layer" aria-hidden="true"><span class="cw-spot"></span>
-          <span class="cw-mark" style="--cx:2.56%;--cy:23.32%;--cw:94.89%;--ch:13.41%;--cr:1.70cqw">1</span>
-          <span class="cw-mark" style="--cx:2.56%;--cy:36.73%;--cw:94.89%;--ch:13.41%;--cr:1.70cqw">2</span>
-          <span class="cw-mark" style="--cx:2.56%;--cy:62.97%;--cw:94.89%;--ch:10.20%;--cr:1.70cqw">3</span>
-          <span class="cw-mark" style="--cx:2.56%;--cy:73.18%;--cw:94.89%;--ch:10.20%;--cr:1.70cqw">4</span>
-        </span></button>
-        <figcaption>Stage 4 of 5. The next session picks up where you left off.</figcaption>
-      </figure>
-      <div class="cw-side">
-        <h3 class="cw-h">Stage 4. Next session</h3>
-        <ol class="cw-legend">
-          <li><button class="cw-item" type="button"><span class="cw-num" aria-hidden="true">1</span><span class="cw-txt"><b>Last time here</b> Your last ask in this folder, and how long ago it was.</span></button></li>
-          <li><button class="cw-item" type="button"><span class="cw-num" aria-hidden="true">2</span><span class="cw-txt"><b>Earlier here</b> The goal of an earlier session in the same folder.</span></button></li>
-          <li><button class="cw-item" type="button"><span class="cw-num" aria-hidden="true">3</span><span class="cw-txt"><b>Find a past fix</b> With history to draw on, the questions change: find where a bug was fixed before.</span></button></li>
-          <li><button class="cw-item" type="button"><span class="cw-num" aria-hidden="true">4</span><span class="cw-txt"><b>Rejected approaches</b> Bring back the options you turned down, with the reasons.</span></button></li>
-        </ol>
-      </div>
-    </div>
-    <div class="cw-stage" data-title="Pace check">
-      <figure class="shot cw-fig">
-        <button class="shot-open cw-open" type="button" aria-label="Enlarge: Later in the week: usage pace, and whether Claude is on the same page."><img src="assets/shots/mock-pace.webp" alt="Mockup of the Self-Reflect pane. Later in the week: usage pace, and whether Claude is on the same page." width="704" height="640" loading="lazy" decoding="async"><span class="cw-layer" aria-hidden="true"><span class="cw-spot"></span>
-          <span class="cw-mark" style="--cx:2.56%;--cy:4.38%;--cw:94.89%;--ch:14.38%;--cr:1.70cqw">1</span>
-          <span class="cw-mark" style="--cx:2.56%;--cy:18.75%;--cw:94.89%;--ch:13.44%;--cr:1.70cqw">2</span>
-          <span class="cw-mark" style="--cx:2.56%;--cy:32.19%;--cw:94.89%;--ch:18.12%;--cr:1.70cqw">3</span>
-          <span class="cw-mark" style="--cx:2.56%;--cy:54.69%;--cw:94.89%;--ch:22.81%;--cr:3.69cqw">4</span>
-        </span></button>
-        <figcaption>Stage 5 of 5. Later in the week: usage pace, and whether Claude is on the same page.</figcaption>
-      </figure>
-      <div class="cw-side">
-        <h3 class="cw-h">Stage 5. Pace check</h3>
-        <ol class="cw-legend">
-          <li><button class="cw-item" type="button"><span class="cw-num" aria-hidden="true">1</span><span class="cw-txt"><b>Pace in words</b> One sentence says whether you reach the weekly reset with room to spare.</span></button></li>
-          <li><button class="cw-item" type="button"><span class="cw-num" aria-hidden="true">2</span><span class="cw-txt"><b>Weekly: 11%</b> Use so far, the forecast at the reset, and when the reset comes.</span></button></li>
-          <li><button class="cw-item" type="button"><span class="cw-num" aria-hidden="true">3</span><span class="cw-txt"><b>Context: 112k</b> Bigger now: summary, messages and tools, with the cache timer.</span></button></li>
-          <li><button class="cw-item" type="button"><span class="cw-num" aria-hidden="true">4</span><span class="cw-txt"><b>Same page?</b> The model&#x27;s read of how many of your asks Claude missed.</span></button></li>
-        </ol>
-      </div>
-    </div>
-    <div class="cw-ctl">
-      <button class="cw-btn cw-prev" type="button" aria-label="Previous callout">Previous</button>
-      <span class="cw-count" aria-hidden="true"></span>
-      <button class="cw-btn cw-next" type="button" aria-label="Next callout">Next</button>
-      <p class="cw-now" aria-live="polite"></p>
-    </div>
-  </div>
-  <dialog class="shot-box" aria-label="Screenshot">
-    <form method="dialog"><button class="shot-close" type="submit" aria-label="Close">Close</button></form>
-    <img alt="">
-    <p class="shot-box-cap"></p>
-  </dialog>
-</section>
-<script>(() => {
-  // Meet the Companion: Next/Previous (buttons or Left/Right inside the walkthrough) step through
-  // each stage's callouts, then on to the next stage. The spotlight copies the active badge's box.
-  const root = document.querySelector('.cw');
-  if (!root) return;
-  const stages = [...root.querySelectorAll('.cw-stage')];
-  const dots = [...root.querySelectorAll('.cw-dot')];
-  const prev = root.querySelector('.cw-prev'), next = root.querySelector('.cw-next');
-  const count = root.querySelector('.cw-count'), now = root.querySelector('.cw-now');
-  const labelN = root.querySelector('.cw-label-n'), labelT = root.querySelector('.cw-label-t');
-  const marks = i => [...stages[i].querySelectorAll('.cw-mark')];
-  const items = i => [...stages[i].querySelectorAll('.cw-item')];
-  let s = 0, c = 0, speak = false;
-  const mark = (els, attr) => els.forEach((el, i) => {
-    el.classList.toggle('is-on', i === c);
-    el.classList.toggle('is-past', i < c);
-    if (attr) { if (i === c) el.setAttribute('aria-current', 'step'); else el.removeAttribute('aria-current'); }
-  });
-  function show() {
-    const m = marks(s), it = items(s), title = stages[s].dataset.title, n = stages.length;
-    // Focus inside a stage that is about to hide would drop to <body> and end arrow-key stepping.
-    const held = stages.findIndex(el => el.contains(document.activeElement));
-    stages.forEach((el, i) => el.classList.toggle('is-on', i === s));
-    if (held !== -1 && held !== s) it[c].focus({ preventScroll: true });
-    dots.forEach((d, i) => {
-      d.classList.toggle('is-past', i < s);
-      if (i === s) d.setAttribute('aria-current', 'step'); else d.removeAttribute('aria-current');
-    });
-    mark(m, false);
-    mark(it, true);
-    stages[s].querySelector('.cw-spot').style.cssText = m[c].style.cssText;
-    labelN.textContent = `Stage ${s + 1} of ${n}`;
-    labelT.textContent = title;
-    count.textContent = `${c + 1} of ${m.length}`;
-    const endOfStage = c === m.length - 1, last = s === n - 1 && endOfStage;
-    prev.setAttribute('aria-disabled', String(s === 0 && c === 0));
-    next.textContent = last ? 'Start again' : endOfStage ? 'Next stage' : 'Next';
-    next.setAttribute('aria-label', last ? 'Start the walkthrough again' : endOfStage ? `Next stage: ${stages[s + 1].dataset.title}` : 'Next callout');
-    if (speak) now.textContent = `Stage ${s + 1} of ${n}, ${title}. Callout ${c + 1} of ${m.length}: ${it[c].querySelector('.cw-txt').textContent}`;
-  }
-  function step(d) {
-    speak = true;
-    const len = marks(s).length;
-    if (d > 0) {
-      if (c < len - 1) c++;
-      else if (s < stages.length - 1) { s++; c = 0; }
-      else { s = 0; c = 0; }
-    } else {
-      if (c > 0) c--;
-      else if (s > 0) { s--; c = marks(s).length - 1; }
-      else return;
-    }
-    show();
-  }
-  next.addEventListener('click', () => step(1));
-  prev.addEventListener('click', () => { if (prev.getAttribute('aria-disabled') !== 'true') step(-1); });
-  dots.forEach((d, i) => d.addEventListener('click', () => { speak = true; s = i; c = 0; show(); }));
-  stages.forEach((_, si) => items(si).forEach((it, i) => it.addEventListener('click', () => { speak = true; c = i; show(); })));
-  root.addEventListener('keydown', e => {
-    const d = { ArrowRight: 1, ArrowLeft: -1 }[e.key];
-    if (!d || e.altKey || e.metaKey || e.ctrlKey) return;
-    e.preventDefault();
-    step(d);
-  });
-  // Hidden stages never enter the viewport, so lazy images there would never load: load them all
-  // once the walkthrough comes near.
-  const imgs = [...root.querySelectorAll('img')];
-  const eager = () => imgs.forEach(i => { i.loading = 'eager'; });
-  if ('IntersectionObserver' in window) {
-    const io = new IntersectionObserver(es => { if (es.some(x => x.isIntersecting)) { eager(); io.disconnect(); } }, { rootMargin: '800px 0px' });
-    io.observe(root);
-  } else eager();
-  root.classList.add('is-live');
-  show();
-})();</script>
 
 <section class="sr-sec sr-noherdr" id="no-herdr" aria-labelledby="noherdr-h">
   <p class="story-kicker">No herdr?</p>
@@ -1907,6 +1545,187 @@ Compact receipt: turns 1..214, source: mirror (scrubbed copy). Historical eviden
   <p class="love-note">Logos belong to their projects.</p>
 </section>
 
+<section class="sr-sec sr-bento" id="everything" aria-labelledby="everything-title">
+  <h2 id="everything-title">Everything inside.</h2>
+  <p class="story-lead"><mark class="sr-hl">All of it ships in one Rust binary.</mark></p>
+  
+    <section class="module-group module-before" aria-labelledby="module-before">
+      <h3 id="module-before">Before you start</h3>
+      <div class="module-grid"><article class="sr-module " aria-labelledby="module-before-1">
+    <h4 id="module-before-1">Learnt line</h4>
+    <p>On start or resume, a line lists any notes, confirmed verdicts, or retired conclusions Self-Reflect stored from the last session.</p>
+    
+    <div class="module-receipt"><code>learnt […] · [[CSR:LEARNT]]</code></div>
+    <a class="module-doc" href="docs/#/docs/hooks" aria-label="Read the docs · Learnt line">Read the docs</a>
+  </article><article class="sr-module " aria-labelledby="module-before-2">
+    <h4 id="module-before-2">Recap pointers</h4>
+    <p>A settled item in the recap points Claude to the turn, commit, or task that backs it up.</p>
+    
+    <div class="module-receipt"><code>Settled: &lt;claim&gt; (&lt;receipt&gt;)</code></div>
+    <a class="module-doc" href="docs/#/docs/hooks" aria-label="Read the docs · Recap pointers">Read the docs</a>
+  </article></div>
+    </section>
+    <section class="module-group module-during" aria-labelledby="module-during">
+      <h3 id="module-during">While you work</h3>
+      <div class="module-grid"><article class="sr-module " aria-labelledby="module-during-0">
+    <h4 id="module-during-0">How Claude read you</h4>
+    <p>The pane shows where Claude misread your shorthand, offers a Terms coach entry, and keeps your corrections in Your rules.</p>
+    
+    <div class="module-receipt"><code>## Terms</code></div>
+    <a class="module-doc" href="docs/#/docs/btw-these-too" aria-label="Read the docs · How Claude read you">Read the docs</a>
+  </article><article class="sr-module " aria-labelledby="module-during-1">
+    <h4 id="module-during-1">File history on mention</h4>
+    <p>The heads-up band brings in past edits when you name or open a file, and Changed since shows the commits that moved code you worked on.</p>
+    
+    <div class="module-receipt"><code>csr_search_by_file</code><code>l · Changed since</code></div>
+    <a class="module-doc" href="docs/#/docs/btw-these-too" aria-label="Read the docs · File history on mention">Read the docs</a>
+  </article><article class="sr-module " aria-labelledby="module-during-2">
+    <h4 id="module-during-2">Lost and found</h4>
+    <p>Open the latest thread that went quiet or is waiting on you, then copy it as a handoff.</p>
+    
+    <div class="module-receipt"><code>Companion → Lost and found</code></div>
+    
+  </article><article class="sr-module " aria-labelledby="module-during-3">
+    <h4 id="module-during-3">“Later” survives compaction</h4>
+    <p>Deferred threads carry over when Claude compacts, and subagents keep their task briefs through their own compactions.</p>
+    
+    <div class="module-receipt"><code>PreCompact · PostCompact</code></div>
+    <a class="module-doc" href="docs/#/docs/btw-these-too" aria-label="Read the docs · “Later” survives compaction">Read the docs</a>
+  </article><article class="sr-module module-ask" aria-labelledby="module-during-4">
+    <h4 id="module-during-4">What you’ll ask</h4>
+    <p>Ask Claude about a past decision, a file, or a fix in your own words.</p>
+    
+  <ul class="module-questions">
+    <li>“How did we solve re-renders on this component?”</li>
+    <li>“What did we tell Joe about that commit?”</li>
+    <li>“What were our frustrations with this approach?”</li>
+    <li>“Why did we switch from Redis to SQLite?”</li>
+    <li>“What broke last time we upgraded React?”</li>
+    <li>“Where did we put the auth middleware config?”</li>
+  </ul>
+    <div class="module-receipt"><code>csr_reflect_on_past</code></div>
+    <a class="module-doc" href="docs/#/docs/search-strategies" aria-label="Read the docs · What you’ll ask">Read the docs</a>
+  </article></div>
+    </section>
+    <section class="module-group module-away" aria-labelledby="module-away">
+      <h3 id="module-away">While you’re away</h3>
+      <div class="module-grid"><article class="sr-module module-full" aria-labelledby="module-away-1">
+    <h4 id="module-away-1">Dream journal</h4>
+    <p>Review the week’s dreams in your browser and resolve or dismiss items without opening Claude.</p>
+    
+  <dl class="module-routes">
+    <div><dt>Open items</dt><dd><code>/board</code></dd></div>
+    <div><dt>Repeated corrections</dt><dd><code>/corrections</code></dd></div>
+    <div><dt>Before-and-after code</dt><dd><code>/dream/{id}</code></dd></div>
+  </dl>
+    <div class="module-receipt"><code>http://127.0.0.1:7373/</code><code>csr-engine dream --report</code></div>
+    <a class="module-doc" href="docs/#/docs/btw-these-too" aria-label="Read the docs · Dream journal">Read the docs</a>
+  </article></div>
+    </section>
+    <section class="module-group module-under" aria-labelledby="module-under">
+      <h3 id="module-under">Under the hood</h3>
+      <div class="module-grid"><article class="sr-module " aria-labelledby="module-under-0">
+    <h4 id="module-under-0">The Search</h4>
+    <p>Ask a question in plain language and get ranked results that point back to the relevant sessions.</p>
+    
+    <div class="module-receipt"><code>csr_reflect_on_past</code></div>
+    <a class="module-doc" href="docs/#/docs/search" aria-label="Read the docs · The Search">Read the docs</a>
+  </article><article class="sr-module " aria-labelledby="module-under-1">
+    <h4 id="module-under-1">The Import</h4>
+    <p>Setup indexes the sessions already on your machine, and a watcher picks up new turns as you work.</p>
+    
+    <div class="module-receipt"><code>csr-engine setup</code></div>
+    <a class="module-doc" href="docs/#/docs/installation" aria-label="Read the docs · The Import">Read the docs</a>
+  </article><article class="sr-module " aria-labelledby="module-under-2">
+    <h4 id="module-under-2">The Pipeline</h4>
+    <p>Self-Reflect extracts requests, errors, and file paths at import, then adds summaries and edit patterns to make them searchable.</p>
+    
+    <div class="module-receipt"><code>Heuristics → V3 extraction → optional AI narrative</code></div>
+    <a class="module-doc" href="docs/#/docs/enrichment" aria-label="Read the docs · The Pipeline">Read the docs</a>
+  </article><article class="sr-module " aria-labelledby="module-under-3">
+    <h4 id="module-under-3">AST analysis</h4>
+    <p>A live code map follows the main checkout and every worktree, so Claude can find definitions even in files it has never discussed.</p>
+    
+    <div class="module-receipt"><code>csr_code_graph</code><code>AST parsing in 6 languages</code></div>
+    <a class="module-doc" href="docs/#/docs/architecture" aria-label="Read the docs · AST analysis">Read the docs</a>
+  </article><article class="sr-module " aria-labelledby="module-under-6">
+    <h4 id="module-under-6">MCP tools</h4>
+    <p>Claude can ask why code exists, record a verified verdict, read original turns, or see what a session learned.</p>
+    
+    <div class="module-receipt"><code>16 MCP tools</code><code>csr_why</code><code>csr_resolve</code><code>csr_transcript</code><code>get_session_learnings</code></div>
+    <a class="module-doc" href="docs/#/docs/mcp-tools" aria-label="Read the docs · MCP tools">Read the docs</a>
+  </article><article class="sr-module " aria-labelledby="module-under-7">
+    <h4 id="module-under-7">Codex reads the same history</h4>
+    <p>Codex sessions are picked up locally, and Codex can query the same history as Claude.</p>
+    
+    <div class="module-receipt"><code>codex mcp add</code></div>
+    <a class="module-doc" href="docs/#/docs/installation" aria-label="Read the docs · Codex reads the same history">Read the docs</a>
+  </article><article class="sr-module module-wide" aria-labelledby="module-under-8">
+    <h4 id="module-under-8">More than transcripts</h4>
+    <p>The index includes Claude Code and subagent transcripts, tasks, plans, Codex sessions, the session registry, and memory-file metadata.</p>
+    
+    <div class="module-receipt"><code>.claude/projects</code><code>.claude/tasks</code><code>.claude/plans</code><code>history.jsonl</code></div>
+    <a class="module-doc" href="docs/#/docs/features" aria-label="Read the docs · More than transcripts">Read the docs</a>
+  </article><article class="sr-module module-full" aria-labelledby="module-under-9">
+    <h4 id="module-under-9">The Paper</h4>
+    <p>Similarity Drowns Intent examines how retrieval can find the sessions that answer a developer’s question. A short version covers how to evaluate a system that records its own sessions, including the benchmark the walk lost.</p>
+
+    <div class="module-receipt"><code>Similarity Drowns Intent · version 2</code><code>Short version · 14 pages</code></div>
+    <a class="module-doc" href="https://github.com/ramakay/claude-self-reflect#the-paper" aria-label="Read the papers · The Paper">Read the papers</a>
+  </article></div>
+    </section>
+</section>
+
+<section class="sr-sec sr-local" id="local" aria-labelledby="local-h">
+  <p class="story-kicker">Where it runs</p>
+  <h2 id="local-h">All local. Your code and history stay on your machine.</h2>
+  <div class="local-grid">
+    <ul class="local-lines">
+      <li><b>One binary, one daemon.</b> The index is a local SQLite file and a local vector index under <code>~/.claude-self-reflect</code>.</li>
+      <li><b>Embeddings run here.</b> The embedding model (all-MiniLM-L6-v2, about 90 MB) downloads once, then runs on your machine through FastEmbed.</li>
+      <li><b>Model calls go only to Claude.</b> They are background <code>claude -p</code> calls on your plan. If you set your own API key, the optional batch lane uses that key instead. <code>CSR_NO_AI_NARRATIVES=1</code> stops them. <code>CSR_NO_DREAMING=1</code> stops dreams.</li>
+      <li><b>Quiet by design.</b> <mark class="sr-hl">The daemon works when something happens, then rests.</mark> Companion panes rest too.</li>
+    </ul>
+    <div class="dm" role="img" aria-label="The daemon wakes on a hook event or a changed transcript, does its work, then rests.">
+      <ol class="dm-steps">
+        <li class="dm-step dm-wake"><svg class="dm-glyph" viewBox="-60 -34 120 76" width="120" height="76" aria-hidden="true">
+  <path class="g-slab" d="M-26 8 6-4 34 6 2 18Z"/>
+  <path class="g-arrow" d="M-54-22H-30M-34-26l4 4-4 4"/>
+  <path class="g-arrow" d="M-54-6H-38M-42-10l4 4-4 4"/>
+</svg><h3>Wakes</h3><p>A Claude Code hook asks a question, or a transcript file changes. Slow timers catch up on the rest.</p></li>
+        <li class="dm-step dm-work"><svg class="dm-glyph" viewBox="-60 -34 120 76" width="120" height="76" aria-hidden="true">
+  <path class="g-slab" d="M-34 8 -2-4 40 6 8 18Z"/>
+  <path class="g-bar" d="M-22 8 0 0M-14 11 8 3M-6 14 16 6"/>
+</svg><h3>Works</h3><p>It imports, searches, and checks git. Dreams wait for Claude Code to be quiet, 30 minutes by default.</p></li>
+        <li class="dm-step dm-rest"><svg class="dm-glyph" viewBox="-60 -34 120 76" width="120" height="76" aria-hidden="true">
+  <path class="g-slab" d="M-34 8 -2-4 40 6 8 18Z"/>
+  <path class="g-line" d="M-20 8 12 8"/>
+  <path class="g-zz" d="M22-22h12l-12 12h12M40-32h8l-8 8h8"/>
+</svg><h3>Rests</h3><p>There is no busy loop. Between events it sleeps.</p></li>
+      </ol>
+    </div>
+  </div>
+  <div class="local-pane">
+    <h3>Panes you are not using rest.</h3>
+    <p>When a pane's session is quiet and nobody is looking at it for 5 minutes, it rests. It clears its pictures and prints a short card in words. It then swaps itself for a small waiting process on the same pid. That process holds no fonts, no database, and no pictures. A key, a click, a resize, a change in the transcript, a herdr focus, or a terminal focus wakes it. Set <code>CSR_PANE_IDLE_MINS</code> to change the delay. Set it to <code>0</code> to turn resting off.</p>
+  </div>
+</section>
+
+<section class="sr-sec sr-trust" id="trust" aria-labelledby="tr-h">
+  <h2 id="tr-h" class="rv">What stays yours.</h2>
+  <ul class="sr-facts">
+    <li class="rv"><b>One Rust binary.</b> No cloud, no Docker, no Python, no database server.</li>
+    <li class="rv"><b>Consent first.</b> Setup asks before it turns anything on.</li>
+    <li class="rv"><b>Private tags.</b> <mark class="sr-hl">Text inside <code>&lt;private&gt;</code> tags never reaches the index or the mirror.</mark></li>
+    <li class="rv"><b>Secrets redacted.</b> Keys and tokens become <code>[secret redacted: &lt;kind&gt;]</code> before indexing or mirroring.</li>
+    <li class="rv"><b>No prompt text in logs.</b> Timing lines keep counts and a salted hash, with the salt in a local <code>0600</code> file.</li>
+    <li class="rv"><b>Loopback journal.</b> The journal listens on loopback, requires CSRF tokens for changes, and serves pages with <code>default-src 'none'</code>.</li>
+    <li class="rv"><b>Filters its own echoes.</b> <code>[CSR text]</code> ranks below your words and stays out of recaps.</li>
+    <li class="rv"><b>Trust labels.</b> Model-written context carries a <code>[briefing: model-derived, trust=…]</code> label.</li>
+    <li class="rv"><b>Local permissions.</b> Companion storage uses <code>0700</code> for directories and <code>0600</code> for files.</li>
+  </ul>
+</section>
+
 <section class="sr-sec sr-cost" id="cost" aria-labelledby="co-h">
   <div class="sr-copy">
     <h2 id="co-h" class="rv">What it costs you.</h2>
@@ -1944,21 +1763,6 @@ Compact receipt: turns 1..214, source: mirror (scrubbed copy). Historical eviden
     </div>
   </form>
   <p class="sr-calcnote rv">Priced at Haiku 5.5's 5-minute cache-write rate, $0.125 per million tokens, because most of these tokens are cache writes. On the maintainer's machine last week: 17 to 50 calls a day, about 0.4 to 1.1 million tokens a day. Calls on a plan count toward its usage limits. Rates: <a class="sr-link" href="https://platform.claude.com/docs/en/about-claude/pricing">Claude API pricing</a>, <a class="sr-link" href="https://claude.com/pricing">Claude plans</a>.</p>
-</section>
-
-<section class="sr-sec sr-trust" id="trust" aria-labelledby="tr-h">
-  <h2 id="tr-h" class="rv">What stays yours.</h2>
-  <ul class="sr-facts">
-    <li class="rv"><b>One Rust binary.</b> No cloud, no Docker, no Python, no database server.</li>
-    <li class="rv"><b>Consent first.</b> Setup asks before it turns anything on.</li>
-    <li class="rv"><b>Private tags.</b> <mark class="sr-hl">Text inside <code>&lt;private&gt;</code> tags never reaches the index or the mirror.</mark></li>
-    <li class="rv"><b>Secrets redacted.</b> Keys and tokens become <code>[secret redacted: &lt;kind&gt;]</code> before indexing or mirroring.</li>
-    <li class="rv"><b>No prompt text in logs.</b> Timing lines keep counts and a salted hash, with the salt in a local <code>0600</code> file.</li>
-    <li class="rv"><b>Loopback journal.</b> The journal listens on loopback, requires CSRF tokens for changes, and serves pages with <code>default-src 'none'</code>.</li>
-    <li class="rv"><b>Filters its own echoes.</b> <code>[CSR text]</code> ranks below your words and stays out of recaps.</li>
-    <li class="rv"><b>Trust labels.</b> Model-written context carries a <code>[briefing: model-derived, trust=…]</code> label.</li>
-    <li class="rv"><b>Local permissions.</b> Companion storage uses <code>0700</code> for directories and <code>0600</code> for files.</li>
-  </ul>
 </section>
 
 <section class="sr-sec sr-help" id="help-wanted" aria-labelledby="help-h">
@@ -2015,6 +1819,12 @@ my everyday account; on macOS, setup also installs a launch agent.
   <p class="rv">Prebuilt for macOS on Apple Silicon and for Linux on x86_64 and ARM64. <mark class="sr-hl">Setup asks before it turns anything on.</mark></p>
   <p class="rv"><a class="sr-link" href="https://github.com/ramakay/claude-self-reflect">Read the install steps on GitHub</a></p>
 </section>
+
+<dialog class="shot-box" aria-label="Screenshot">
+    <form method="dialog"><button class="shot-close" type="submit" aria-label="Close">Close</button></form>
+    <img alt="">
+    <p class="shot-box-cap"></p>
+  </dialog>
 </div>
 </main>
 <footer class="sr-foot">
