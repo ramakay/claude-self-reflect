@@ -68,6 +68,7 @@ impl TestHome {
             .env("HOME", &self.home)
             .env("CODEX_HOME", &self.codex_home)
             .env("PATH", format!("{}:/usr/bin:/bin", self.fakebin.display()))
+            .env_remove("CLAUDE_CONFIG_DIR")
             .env_remove("XDG_CACHE_HOME");
         cmd.output().unwrap()
     }

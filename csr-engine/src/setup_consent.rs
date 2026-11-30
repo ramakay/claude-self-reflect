@@ -283,6 +283,13 @@ pub(super) fn consent_steps(storage: &Storage) -> Result<()> {
             setup_vendors::install(h, &exe, &detected_and_approved);
         }
     }
+    // The block follows the answer: written for consented providers, removed once it is off.
+    // An unanswered bridge (None) is left alone.
+    if bridge_on.is_some() {
+        if let Some(h) = home.as_deref() {
+            crate::bridge::instructions::sync(&keep, h, |notice| eprintln!("  {notice}"));
+        }
+    }
     Ok(())
 }
 

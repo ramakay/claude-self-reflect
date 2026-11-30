@@ -329,6 +329,54 @@ fn agy_mcp_step(home: &Path, apply: bool, out: &mut Vec<String>) -> bool {
     }
 }
 
+/// Remove the managed bridge block (`<!-- csr:bridge:start -->` ... `end`) from the global
+/// instruction files of Claude Code, Codex and agy, whatever the bridge consent says. Text outside
+/// the markers is untouched and a backup copy is written first. Plan-only mode writes nothing.
+pub(super) fn instructions_step(home: &Path, apply: bool, out: &mut Vec<String>) -> bool {
+    instructions_step_in(
+        &crate::bridge::instructions::Targets::resolve(home),
+        apply,
+        out,
+    )
+}
+
+pub(super) fn instructions_step_in(
+    targets: &crate::bridge::instructions::Targets,
+    apply: bool,
+    out: &mut Vec<String>,
+) -> bool {
+    use crate::bridge::{instructions, item::Provider};
+    let mut ok = true;
+    for provider in [Provider::Claude, Provider::Codex, Provider::Agy] {
+        for path in targets.of(provider) {
+            let has_block =
+                std::fs::read_to_string(path).is_ok_and(|text| text.contains(instructions::START));
+            if !has_block {
+                continue;
+            }
+            let name = provider.as_str();
+            if !apply {
+                out.push(format!(
+                    "{name} instructions: would remove the CSR bridge block from {} (backup first)",
+                    path.display()
+                ));
+                continue;
+            }
+            match instructions::remove_block_in(std::slice::from_ref(path)) {
+                Ok(_) => out.push(format!(
+                    "{name} instructions: removed the CSR bridge block from {} (backup beside it)",
+                    path.display()
+                )),
+                Err(e) => {
+                    out.push(format!("{name} instructions: {e}"));
+                    ok = false;
+                }
+            }
+        }
+    }
+    ok
+}
+
 /// Absolute `csr-engine` binary path from `~/.gemini/config/mcp_config.json`, if ours.
 pub(super) fn agy_registered_binary(home: &Path) -> Option<PathBuf> {
     let Ok(Some((_, doc))) = read_config(&agy_mcp_path(home)) else {
@@ -336,4 +384,78 @@ pub(super) fn agy_registered_binary(home: &Path) -> Option<PathBuf> {
     };
     let cmd = mcp_entry(&doc)?.get("command")?.as_str()?;
     (Path::new(cmd).is_absolute() && command_is_csr_engine(cmd)).then(|| PathBuf::from(cmd))
+}
+
+#[cfg(test)]
+mod instructions_tests {
+    use super::*;
+    use crate::bridge::instructions::{self, Targets};
+
+    fn throwaway() -> (tempfile::TempDir, Targets) {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let targets = Targets {
+            claude: vec![home.join(".claude/CLAUDE.md")],
+            codex: vec![home.join(".codex/AGENTS.md")],
+            agy: vec![home.join(".gemini/GEMINI.md")],
+        };
+        (tmp, targets)
+    }
+
+    #[test]
+    fn uninstall_removes_only_the_block_and_plan_mode_writes_nothing() {
+        let (_tmp, targets) = throwaway();
+        let mut originals = Vec::new();
+        for (i, paths) in [&targets.claude, &targets.codex, &targets.agy]
+            .into_iter()
+            .enumerate()
+        {
+            let path = &paths[0];
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let original = format!("# rules {i}\nmine\n");
+            std::fs::write(path, &original).unwrap();
+            instructions::write_block_in(paths).unwrap();
+            originals.push(original);
+        }
+        let with_blocks: Vec<String> = [&targets.claude, &targets.codex, &targets.agy]
+            .into_iter()
+            .map(|p| std::fs::read_to_string(&p[0]).unwrap())
+            .collect();
+
+        let mut out = Vec::new();
+        assert!(instructions_step_in(&targets, false, &mut out));
+        assert_eq!(out.len(), 3, "{out:?}");
+        assert!(out.iter().all(|l| l.contains("would remove")));
+        for (paths, text) in [&targets.claude, &targets.codex, &targets.agy]
+            .into_iter()
+            .zip(&with_blocks)
+        {
+            assert_eq!(&std::fs::read_to_string(&paths[0]).unwrap(), text);
+        }
+
+        let mut out = Vec::new();
+        assert!(instructions_step_in(&targets, true, &mut out));
+        assert_eq!(out.len(), 3, "{out:?}");
+        for (paths, original) in [&targets.claude, &targets.codex, &targets.agy]
+            .into_iter()
+            .zip(&originals)
+        {
+            assert_eq!(&std::fs::read_to_string(&paths[0]).unwrap(), original);
+        }
+        let mut out = Vec::new();
+        assert!(instructions_step_in(&targets, true, &mut out));
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn a_damaged_block_is_reported_and_left_in_place() {
+        let (_tmp, targets) = throwaway();
+        let path = &targets.codex[0];
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let broken = format!("{}\nno end\n", instructions::START);
+        std::fs::write(path, &broken).unwrap();
+        let mut out = Vec::new();
+        assert!(!instructions_step_in(&targets, true, &mut out));
+        assert_eq!(std::fs::read_to_string(path).unwrap(), broken);
+    }
 }

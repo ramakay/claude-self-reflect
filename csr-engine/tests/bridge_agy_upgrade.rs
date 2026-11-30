@@ -36,6 +36,7 @@ fn bridge_on_upgrades_10_1_2_nested_agy_hooks_and_preserves_foreign_keys() {
             .env("HOME", home.path())
             .env("CODEX_HOME", home.path().join(".codex"))
             .env("CSR_NO_PANE", "1")
+            .env_remove("CLAUDE_CONFIG_DIR")
             .args(["companion", "bridge", "on"])
             .output()
             .unwrap();

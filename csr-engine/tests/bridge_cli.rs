@@ -386,6 +386,7 @@ grants.command=["git -C {{worktree}} status"]
             .env("HOME", &self.root)
             .env("PATH", format!("{}:/usr/bin:/bin", self.root.display()))
             .env_remove("CSR_BRIDGE_RUN")
+            .env_remove("CLAUDE_CONFIG_DIR")
             .env("CODEX_HOME", self.root.join(".codex"))
             .env_remove("CSR_NO_BRIDGE")
             .env("HERDR_PANE_ID", "inherited-pane")
@@ -1325,6 +1326,7 @@ fn plain_kit_is_installed_with_absolute_paths_and_preserved_on_rerun() {
         c.current_dir(&repo)
             .args(["companion", "bridge"])
             .env("HOME", &home)
+            .env_remove("CLAUDE_CONFIG_DIR")
             .env_remove("CSR_NO_BRIDGE")
             .env_remove("CSR_BRIDGE_RUN");
         c
@@ -1572,6 +1574,7 @@ sleep 0.2"#,
             .args(["companion", "bridge"])
             .env("HOME", &root)
             .env("PATH", format!("{}:/usr/bin:/bin", fakebin.display()))
+            .env_remove("CLAUDE_CONFIG_DIR")
             .env_remove("CSR_NO_BRIDGE")
             .env_remove("CSR_BRIDGE_RUN");
         c

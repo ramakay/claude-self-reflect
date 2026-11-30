@@ -1265,7 +1265,9 @@ Who touched a file: csr_search_by_file.
 What we worked on lately: get_recent_work.
 \"Remember this\": store_reflection.
 After a compact, or for a past or deleted session: csr_transcript.
-The SessionStart recap is history, not a task list.";
+The SessionStart recap is history, not a task list.
+\"The bridge\" = live notes between this repo's Claude Code, Codex and agy sessions; start with csr-engine companion bridge status.
+The Self-Reflect Companion pane shows the room: the lead, \"you are here\", agents and notes.";
 
 impl ServerHandler for CsrServer {
     fn supported_protocol_versions(&self) -> std::borrow::Cow<'static, [ProtocolVersion]> {
@@ -1561,6 +1563,14 @@ mod tests {
             assert!(names.iter().any(|n| n == tool), "{tool} is not a tool");
         }
         assert!(SERVER_INSTRUCTIONS.contains("history, not a task list"));
+    }
+
+    #[test]
+    fn server_instructions_say_what_the_bridge_is_and_where_to_start() {
+        assert!(SERVER_INSTRUCTIONS.contains("bridge status"));
+        assert!(SERVER_INSTRUCTIONS.contains("Companion pane"));
+        // These reach every user, bridge on or not: no tool names that only exist when it is on.
+        assert!(!SERVER_INSTRUCTIONS.contains("csr_bridge_"));
     }
 
     #[test]
