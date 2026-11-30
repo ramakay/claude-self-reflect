@@ -146,6 +146,23 @@ fn git_repo_inside_a_named_folder_keeps_its_git_room() {
 }
 
 #[test]
+fn a_failed_git_lookup_never_turns_a_nested_repo_into_the_folder_room() {
+    let rig = rig();
+    let folder = mkdir(&rig.work, "reycital");
+    let repo = mkdir(&folder, "tool");
+    init_git_repo(&repo);
+    let src = mkdir(&repo, "src");
+    add(&rig.keep, &rig.home, &folder, soon()).unwrap();
+    // A deadline already passed makes git_place answer None, as a timeout would.
+    let expired = Instant::now() - Duration::from_millis(1);
+    assert_eq!(resolve_room_in(&rig.keep, &repo, expired), None);
+    assert_eq!(resolve_room_in(&rig.keep, &src, expired), None);
+    // The plain folder keeps its room even when git has no time.
+    assert!(resolve_room_in(&rig.keep, &folder, expired).is_some());
+    assert!(resolve_room_in(&rig.keep, &mkdir(&folder, "notes"), expired).is_some());
+}
+
+#[test]
 fn remove_returns_the_folder_to_no_room() {
     let rig = rig();
     let folder = mkdir(&rig.work, "reycital");

@@ -544,7 +544,9 @@ pub fn bind_mcp_with(
                     }
                 }
                 return BindResult::Unbound {
-                    reason: "Current Claude session is not inside a git repository.".into(),
+                    reason:
+                        "Current Claude session is not inside a git repository or a named folder."
+                            .into(),
                 };
             }
         }

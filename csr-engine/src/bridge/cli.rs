@@ -79,7 +79,7 @@ pub enum BridgeCmd {
         /// Session id to enroll.
         #[arg(long)]
         session: String,
-        /// Working directory inside the git repository (default: current directory).
+        /// Working directory inside the git repository or a named folder (default: current directory).
         #[arg(long)]
         cwd: Option<PathBuf>,
         /// Optional host agent PID to bind (defaults to nearest provider ancestor).

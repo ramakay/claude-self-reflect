@@ -97,6 +97,16 @@ pub fn named_room(keep: &Path, cwd: &Path) -> Option<(String, String)> {
         .iter()
         .filter(|f| here.starts_with(f))
         .max_by_key(|f| f.components().count())?;
+    // `git_place` also answers None when git timed out or refused. A git
+    // checkout between `cwd` and the folder must never fall into the folder
+    // room, so any `.git` on the way up means "no room" here.
+    if here
+        .ancestors()
+        .take_while(|dir| dir.starts_with(best))
+        .any(|dir| dir.join(".git").exists())
+    {
+        return None;
+    }
     Some((folder_room_id(best), best.to_string_lossy().into_owned()))
 }
 
