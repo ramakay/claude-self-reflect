@@ -315,7 +315,10 @@ fn bridge_agy_wal_is_readable_and_sanitized_reader_is_excluded() {
     .unwrap();
     assert!(capture(&engine, &source, "agy").unwrap());
     let result = view(&projects, data, "agy:agy-fixture", "yourasks");
-    assert!(result.contains("Check the queue"), "{result}");
+    assert!(
+        result.contains("Check the queue"),
+        "the view lost the user's ask"
+    );
     assert!(!result.contains(&secret) && !result.contains("echo-canary"));
     let stored: String = db
         .with_connection(|c| {

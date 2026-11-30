@@ -528,7 +528,10 @@ mod tests {
 
     #[test]
     fn all_secret_canaries_are_redacted_in_summary_data_and_body() {
+        // Messages name the case by position only: a canary or its output must not reach a log.
+        let mut case = 0usize;
         for (name, canary) in secret_canaries() {
+            case += 1;
             let needle = if name == "env_secret" {
                 "superSecretValue9876"
             } else if name == "private_key_block" {
@@ -540,12 +543,18 @@ mod tests {
             };
 
             let (sum, hits) = sanitize_summary(&format!("note {canary} done")).unwrap();
-            assert!(!sum.contains(needle), "summary leaked {name}: {sum}");
-            assert!(hits >= 1, "summary did not count {name}");
+            assert!(
+                !sum.contains(needle),
+                "canary case {case}: the summary leaked"
+            );
+            assert!(hits >= 1, "canary case {case}: the summary did not count");
 
             let (body, bhits) = sanitize_body(&format!("line1\n{canary}\nline3"), true).unwrap();
-            assert!(!body.contains(needle), "body leaked {name}: {body}");
-            assert!(bhits >= 1, "body did not count {name}");
+            assert!(
+                !body.contains(needle),
+                "canary case {case}: the body leaked"
+            );
+            assert!(bhits >= 1, "canary case {case}: the body did not count");
 
             let single_line_canary = canary.replace('\n', "_");
             let (data, dhits) = sanitize_data(&serde_json::json!({
@@ -556,9 +565,9 @@ mod tests {
             let serialized = data.to_string();
             assert!(
                 !serialized.contains(needle),
-                "data leaked {name}: {serialized}"
+                "canary case {case}: the data leaked"
             );
-            assert!(dhits >= 1, "data did not count {name}");
+            assert!(dhits >= 1, "canary case {case}: the data did not count");
         }
     }
 
