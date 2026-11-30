@@ -1025,8 +1025,9 @@ mark.sr-hl { color: var(--tl-ink); background: linear-gradient(104deg, rgba(255,
 .mirror-chart .mc-out { font-weight: 500; }
 .mirror-chart figcaption { margin-top: 6px; color: var(--paper-muted); font-size: 12px; line-height: 1.45; }
 @media (max-width: 600px) { .mirror-chart text { font-size: 16px; } }
-/* The Bridge: three agents, one local store, one pane row. The resting state is the finished hand-off; the loop only runs when motion is allowed. */
+/* The Bridge: Claude hands a task to another agent, the decision comes back into the pane. The resting state is the finished hand-off; the loop only runs when motion is allowed. */
 .sr-bridge { padding-top: clamp(90px, 10vw, 150px); }
+.sr-bridge h2 { max-width: 20em; text-wrap: balance; }
 .br-grid { margin-top: 34px; display: grid; grid-template-columns: minmax(0, 7fr) minmax(0, 5fr); gap: clamp(28px, 4vw, 64px); align-items: start; }
 .br-fig { margin: 0; min-width: 0; }
 .br-stage { position: relative; background: var(--anatomy-card); border: 1px solid var(--paper-rule); padding: clamp(16px, 2.4vw, 30px); }
@@ -1037,9 +1038,10 @@ mark.sr-hl { color: var(--tl-ink); background: linear-gradient(104deg, rgba(255,
 .br-tile { display: grid; place-items: center; width: 52px; height: 52px; border-radius: 12px; background: var(--anatomy-page); border: 1px solid var(--paper-rule); }
 .br-tile img { width: 30px; height: 30px; display: block; }
 .br-agent[data-from] .br-tile { border-color: var(--tl-lit); box-shadow: 0 0 0 3px color-mix(in srgb, var(--tl-lit) 18%, transparent); }
+.br-agent[data-to] .br-tile { border-color: var(--tl-lit); }
 .br-wires { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
 .br-wires i { justify-self: center; width: 0; height: 100%; border-left: 2px dashed var(--paper-rule); }
-.br-wires i:first-child { border-color: var(--tl-lit); }
+.br-wires i:nth-child(-n+2) { border-color: var(--tl-lit); }
 .br-store { display: flex; align-items: center; justify-content: center; gap: 10px; background: var(--anatomy-page); border: 1px solid var(--paper-rule); border-radius: 10px; font-size: 14px; color: var(--tl-ink); text-align: center; padding: 0 12px; }
 .br-store svg { flex: none; color: var(--tl-lit); }
 .br-store small { display: block; color: var(--paper-muted); font-size: 12px; }
@@ -1054,7 +1056,13 @@ mark.sr-hl { color: var(--tl-ink); background: linear-gradient(104deg, rgba(255,
 .br-row span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .br-row b { font-weight: 650; }
 .br-row em { flex: none; margin-left: auto; font-style: normal; font-size: 12px; color: #aeb6c2; }
-.br-note { position: absolute; left: 16.667%; top: 108px; z-index: 2; translate: -50% 0; opacity: 0; padding: 4px 10px; border-radius: 999px; background: var(--tl-lit); color: #fff; font-size: 12px; font-weight: 640; white-space: nowrap; pointer-events: none; }
+.br-chip { position: absolute; z-index: 2; translate: -50% 0; opacity: 0; padding: 4px 10px; border-radius: 999px; background: var(--tl-lit); color: #fff; font-size: 12px; font-weight: 640; white-space: nowrap; pointer-events: none; }
+.br-note { left: 16.667%; top: 108px; }
+.br-task { left: 50%; top: 100px; }
+.br-count, .br-st { display: grid; justify-items: center; }
+.br-count { justify-items: end; }
+.br-count > span, .br-st > span { grid-area: 1 / 1; white-space: nowrap; }
+.br-c0, .br-s0 { visibility: hidden; }
 .br-fig figcaption { margin-top: 10px; color: var(--paper-muted); font-size: 12px; line-height: 1.45; }
 .br-facts { margin: 0; display: grid; gap: 0; }
 .br-facts > div { padding: 14px 0 16px; border-top: 1px solid var(--paper-rule); }
@@ -1064,34 +1072,49 @@ mark.sr-hl { color: var(--tl-ink); background: linear-gradient(104deg, rgba(255,
 .br-facts code { font: 500 13px/1.5 var(--anatomy-mono); }
 .br-trade { margin-top: 28px !important; font-size: 13px; color: var(--paper-muted); max-width: 60ch; }
 @media (max-width: 1000px) { .br-grid { grid-template-columns: minmax(0, 1fr); } }
+@media (max-width: 520px) { .br-wk { display: none; } }
 @media (prefers-reduced-motion: no-preference) {
-  .br-stage[data-run] .br-note { animation: br-note 9s cubic-bezier(.45, 0, .2, 1) infinite; }
-  .br-stage[data-run] .br-agent[data-from] .br-tile { animation: br-from 9s ease-in-out infinite; }
-  .br-stage[data-run] .br-store { animation: br-store 9s ease-in-out infinite; }
-  .br-stage[data-run] .br-row { animation: br-row 9s ease-in-out infinite; }
-  .br-stage[data-run] .br-c0 { animation: br-c0 9s step-end infinite; }
-  .br-stage[data-run] .br-c1 { animation: br-c1 9s step-end infinite; }
-  .br-stage[data-run] .br-wire-down { animation: br-wire 9s ease-in-out infinite; }
+  .br-stage[data-run] .br-task { animation: br-task 12s cubic-bezier(.45, 0, .2, 1) infinite; }
+  .br-stage[data-run] .br-note { animation: br-note 12s cubic-bezier(.45, 0, .2, 1) infinite; }
+  .br-stage[data-run] .br-agent[data-from] .br-tile { animation: br-from 12s ease-in-out infinite; }
+  .br-stage[data-run] .br-agent[data-to] .br-tile { animation: br-to 12s ease-in-out infinite; }
+  .br-stage[data-run] .br-store { animation: br-store 12s ease-in-out infinite; }
+  .br-stage[data-run] .br-row { animation: br-row 12s ease-in-out infinite; }
+  .br-stage[data-run] .br-c0 { animation: br-c0 12s step-end infinite; }
+  .br-stage[data-run] .br-c1 { animation: br-c1 12s step-end infinite; }
+  .br-stage[data-run] .br-s0 { animation: br-c0b 12s step-end infinite; }
+  .br-stage[data-run] .br-s1 { animation: br-c1b 12s step-end infinite; }
+  .br-stage[data-run] .br-wires i:nth-child(1) { animation: br-w0 12s ease-in-out infinite; }
+  .br-stage[data-run] .br-wires i:nth-child(2) { animation: br-w1 12s ease-in-out infinite; }
+  .br-stage[data-run] .br-wire-down { animation: br-wd 12s ease-in-out infinite; }
 }
-.br-count { display: grid; justify-items: end; }
-.br-count > span { grid-area: 1 / 1; white-space: nowrap; }
-.br-c0 { visibility: hidden; }
+@keyframes br-task {
+  0%, 6% { opacity: 0; transform: translate(0, 0) scale(.85); }
+  9% { opacity: 1; transform: translate(0, 0) scale(1); }
+  24% { opacity: 1; transform: translate(0, 62px); }
+  28%, 100% { opacity: 0; transform: translate(0, 68px) scale(.9); }
+}
 @keyframes br-note {
-  0%, 10% { opacity: 0; transform: translate(0, 0) scale(.85); }
-  14% { opacity: 1; transform: translate(0, 0) scale(1); }
-  30% { opacity: 1; transform: translate(0, 52px); }
-  34%, 44% { opacity: 0; transform: translate(0, 68px) scale(.9); }
-  48% { opacity: 0; transform: translate(33.333cqw, 88px) scale(.9); }
-  52% { opacity: 1; transform: translate(33.333cqw, 100px); }
-  70% { opacity: 1; transform: translate(33.333cqw, 204px); }
-  76%, 100% { opacity: 0; transform: translate(33.333cqw, 212px) scale(.9); }
+  0%, 52% { opacity: 0; transform: translate(0, 0) scale(.85); }
+  55% { opacity: 1; transform: translate(0, 0) scale(1); }
+  63% { opacity: 1; transform: translate(0, 52px); }
+  65%, 69% { opacity: 0; transform: translate(0, 68px) scale(.9); }
+  71% { opacity: 0; transform: translate(33.333cqw, 88px) scale(.9); }
+  73% { opacity: 1; transform: translate(33.333cqw, 100px); }
+  86% { opacity: 1; transform: translate(33.333cqw, 204px); }
+  90%, 100% { opacity: 0; transform: translate(33.333cqw, 212px) scale(.9); }
 }
-@keyframes br-from { 0%, 8% { box-shadow: 0 0 0 0 transparent; } 12%, 24% { box-shadow: 0 0 0 5px color-mix(in srgb, var(--tl-lit) 30%, transparent); } 40%, 100% { box-shadow: 0 0 0 3px color-mix(in srgb, var(--tl-lit) 18%, transparent); } }
-@keyframes br-store { 0%, 34% { background: var(--anatomy-page); } 38%, 56% { background: #fbe9e3; } 66%, 100% { background: var(--anatomy-page); } }
-@keyframes br-row { 0%, 72% { opacity: 0; transform: translateY(6px); } 80%, 100% { opacity: 1; transform: none; } }
-@keyframes br-wire { 0%, 44% { border-color: var(--paper-rule); } 50%, 70% { border-color: var(--tl-lit); } 76%, 100% { border-color: var(--paper-rule); } }
-@keyframes br-c0 { 0%, 76% { visibility: visible; } 76.1%, 100% { visibility: hidden; } }
-@keyframes br-c1 { 0%, 76% { visibility: hidden; } 76.1%, 100% { visibility: visible; } }
+@keyframes br-from { 0%, 3% { box-shadow: 0 0 0 3px color-mix(in srgb, var(--tl-lit) 18%, transparent); } 6%, 18% { box-shadow: 0 0 0 7px color-mix(in srgb, var(--tl-lit) 34%, transparent); } 30%, 100% { box-shadow: 0 0 0 3px color-mix(in srgb, var(--tl-lit) 18%, transparent); } }
+@keyframes br-to { 0%, 44% { border-color: var(--paper-rule); box-shadow: none; } 48%, 62% { border-color: var(--tl-lit); box-shadow: 0 0 0 6px color-mix(in srgb, var(--tl-lit) 28%, transparent); } 70%, 100% { border-color: var(--tl-lit); box-shadow: 0 0 0 3px color-mix(in srgb, var(--tl-lit) 16%, transparent); } }
+@keyframes br-store { 0%, 24% { background: var(--anatomy-page); } 28%, 42% { background: #fbe9e3; } 48%, 64% { background: var(--anatomy-page); } 67%, 72% { background: #fbe9e3; } 78%, 100% { background: var(--anatomy-page); } }
+@keyframes br-row { 0%, 86% { opacity: 0; transform: translateY(6px); } 92%, 100% { opacity: 1; transform: none; } }
+@keyframes br-w0 { 0%, 26% { border-color: var(--paper-rule); } 30%, 46% { border-color: var(--tl-lit); } 50%, 54% { border-color: var(--paper-rule); } 56%, 66% { border-color: var(--tl-lit); } 70%, 100% { border-color: var(--paper-rule); } }
+@keyframes br-w1 { 0%, 6% { border-color: var(--paper-rule); } 9%, 26% { border-color: var(--tl-lit); } 30%, 100% { border-color: var(--paper-rule); } }
+@keyframes br-wd { 0%, 68% { border-color: var(--paper-rule); } 72%, 88% { border-color: var(--tl-lit); } 92%, 100% { border-color: var(--paper-rule); } }
+@keyframes br-c0 { 0%, 88% { visibility: visible; } 88.1%, 100% { visibility: hidden; } }
+@keyframes br-c1 { 0%, 88% { visibility: hidden; } 88.1%, 100% { visibility: visible; } }
+@keyframes br-c0b { 0%, 46% { visibility: visible; } 46.1%, 100% { visibility: hidden; } }
+@keyframes br-c1b { 0%, 46% { visibility: hidden; } 46.1%, 100% { visibility: visible; } }
 </style>
 <section class="film" id="film" aria-label="Self-Reflect film">
   <picture class="film-poster" aria-hidden="true">
@@ -1592,17 +1615,17 @@ Compact receipt: turns 1..214, source: mirror (scrubbed copy). Historical eviden
 </section>
 
 <section class="sr-sec sr-bridge" id="bridge" aria-labelledby="bridge-h">
-  <p class="story-kicker">Across agents</p>
-  <h2 id="bridge-h">Your agents can leave each other notes.</h2>
-  <p class="story-lead">Claude Code, Codex and Antigravity (agy) each work in their own session, on one machine and one repo. The Bridge lets them pass small typed notes. It is off until you opt in at setup. <mark class="sr-hl">A note reaches an agent that is already working. It never wakes an idle one.</mark></p>
+  <p class="story-kicker">The Bridge</p>
+  <h2 id="bridge-h">Claude hands off the work. The companion shows who is doing it.</h2>
+  <p class="story-lead"><mark class="sr-hl">Claude Code can send a task to Codex or to Antigravity, whichever has room this week.</mark> Each agent reports back what it decided, changed or is stuck on, and the companion shows all three at a glance: who is working, on what, and how much of each week is left.</p>
   <div class="br-grid">
     <figure class="br-fig">
-      <div class="br-stage" id="br-stage" role="img" aria-label="A sketch of one hand-off. Codex decides something. The note goes into one local store on your machine. It appears in the pane, under For Claude, and the count in the pane header goes from none to 1.">
+      <div class="br-stage" id="br-stage" role="img" aria-label="A sketch of one hand-off. Claude has used 90% of its week. It sends the task Send fixture review to Codex through one local store on your machine. Codex goes from idle to working. Codex then reports a decision, which appears in the pane under For Claude, and the pane count goes from 3 agents to 3 agents, 1 for Claude.">
         <div class="br-in" aria-hidden="true">
           <div class="br-agents">
-            <div class="br-agent" data-from><span class="br-tile"><img src="assets/logos/codex.svg" alt="" width="30" height="30" loading="lazy"></span><b>Codex</b><span>decides</span></div>
-            <div class="br-agent"><span class="br-tile"><img src="assets/logos/claude.svg" alt="" width="30" height="30" loading="lazy"></span><b>Claude Code</b><span>working</span></div>
-            <div class="br-agent"><span class="br-tile"><img src="assets/logos/antigravity.svg" alt="" width="30" height="30" loading="lazy"></span><b>Neon</b><span>reading</span></div>
+            <div class="br-agent" data-to><span class="br-tile"><img src="assets/logos/codex.svg" alt="" width="30" height="30" loading="lazy"></span><b>Codex</b><span class="br-st"><span class="br-s0">idle</span><span class="br-s1">working</span></span></div>
+            <div class="br-agent" data-from><span class="br-tile"><img src="assets/logos/claude.svg" alt="" width="30" height="30" loading="lazy"></span><b>Claude</b><span>90% used<span class="br-wk"> this week</span></span></div>
+            <div class="br-agent"><span class="br-tile"><img src="assets/logos/antigravity.svg" alt="" width="30" height="30" loading="lazy"></span><b>Neon</b><span>idle</span></div>
           </div>
           <div class="br-wires"><i></i><i></i><i></i></div>
           <div class="br-store">
@@ -1615,16 +1638,17 @@ Compact receipt: turns 1..214, source: mirror (scrubbed copy). Historical eviden
             <p class="br-pane-l">For Claude</p>
             <div class="br-row"><i></i><span><b>Codex</b> decided: cap refund retries at 5</span><em>1</em></div>
           </div>
-          <span class="br-note">decision</span>
+          <span class="br-chip br-task">Send fixture review to Codex</span>
+          <span class="br-chip br-note">decision</span>
         </div>
       </div>
       <figcaption>A sketch of one hand-off, not a recording. The pane card is drawn after the real one.</figcaption>
     </figure>
     <dl class="br-facts">
-      <div><dt>Typed notes</dt><dd>Decision, file changed, blocker, task, waiting on, context state, ask, answer. Each note is one short line.</dd></div>
-      <div><dt>Inside the turn</dt><dd>A note lands after the agent’s next tool call. It never starts a turn and never presses Enter for you.</dd></div>
-      <div><dt>The pane shows who is doing what</dt><dd>One row per agent, with its state and how much of its week is left. Then <code>For Claude</code>, the notes waiting on this session, then <code>Recent</code>.</dd></div>
-      <div><dt>Kept on your machine</dt><dd>Notes go into one local store. A note that reaches an agent is seen by that agent’s vendor, as the rest of its session already is. Secrets never cross. Turn it off with <code>CSR_NO_BRIDGE=1</code>.</dd></div>
+      <div><dt>Hand off</dt><dd>Claude sends a task to Codex or Antigravity. When Claude nears its weekly limit, the companion offers to send the task to the agent with room; one key sends it.</dd></div>
+      <div><dt>Hear back</dt><dd>Decisions, blockers and changed files come back into Claude’s turn after its next tool call. Nothing presses Enter for you.</dd></div>
+      <div><dt>One screen</dt><dd>One row per agent: what it is doing, and how much of its week is left. Then the notes waiting on Claude, then what just happened.</dd></div>
+      <div><dt>Kept on your machine</dt><dd>Notes go into one local store. A note that reaches an agent is seen by that agent’s vendor, as the rest of its session already is. Secrets never cross. It is off until you opt in at setup. Turn it off with <code>CSR_NO_BRIDGE=1</code>.</dd></div>
     </dl>
   </div>
   <p class="br-trade">Claude, Codex and Antigravity names and marks belong to their owners. They are used here only to say which agent is which.</p>
@@ -2006,7 +2030,7 @@ my everyday account; on macOS, setup also installs a launch agent.
   <p class="sr-name"><img class="sr-name-mark" src="assets/self-reflect-mark.svg" alt="" width="64" height="57">Self-Reflect</p>
   <nav class="sr-flinks" aria-label="Links"><a href="https://github.com/ramakay/claude-self-reflect">GitHub</a><a href="docs/">Docs</a><a href="https://github.com/ramakay/claude-self-reflect/blob/main/CHANGELOG.md">Changelog</a><a href="https://github.com/ramakay/claude-self-reflect/blob/main/docs/plans/annaswamy-2026-similarity-drowns-intent.pdf">The paper (PDF)</a></nav>
   <p class="sr-small">MIT licence. Example data on this page is synthetic and labelled. Renders of the tape library made in Blender.</p>
-</footer></div><script>(() => { const film = {"film":"hero-1080.mp4","duration":58,"captions":[[0.6,5.4,"Late. One long Claude Code session."],[6,12.4,"Your agent did a lot of work tonight. It never looked back."],[12.8,16.4,"Self-Reflect is the part that does."],[16.7,20.4,"Every session is shelved here, on your machine."],[20.7,24.9,"After a compaction, it reads back the real turns."],[25.2,28.9,"While you're away, it re-checks conclusions against git."],[29.2,33.2,"Your next session opens with a one-paragraph recap."],[33.6,37,"One local binary."],[37.2,41.6,"Background calls use your plan. One switch turns them off."],[42.8,45.4,"Three agents. One machine. One repo."],[45.6,47.2,"Codex makes a decision."],[47.4,49.8,"It lands in Claude\u2019s running turn, and the pane count matches."],[50.4,58,"TITLE"]]};
+</footer></div><script>(() => { const film = {"film":"hero-1080.mp4","duration":60,"captions":[[0.6,5.4,"Late. One long Claude Code session."],[6,12.4,"Your agent did a lot of work tonight. It never looked back."],[12.8,16.4,"Self-Reflect is the part that does."],[16.7,20.4,"Every session is shelved here, on your machine."],[20.7,24.9,"After a compaction, it reads back the real turns."],[25.2,28.9,"While you're away, it re-checks conclusions against git."],[29.2,33.2,"Your next session opens with a one-paragraph recap."],[33.6,37,"One local binary."],[37.2,41.6,"Background calls use your plan. One switch turns them off."],[43.0,45.0,"Claude is close to its weekly limit."],[45.2,47.4,"The companion offers a hand-off. One key sends it."],[47.8,49.6,"Codex picks the task up."],[50.0,52.4,"Its decision lands in Claude\u2019s turn, and the count matches."],[52.8,60,"TITLE"]]};
 const hero = document.querySelector('.film');
 const video = hero.querySelector('video');
 const caption = hero.querySelector('.film-caption');
