@@ -11,14 +11,14 @@
 //!    messages (echo guard).
 //! 2. Codex lifecycle hook handlers (`companion bridge hook codex <event>`):
 //!    - `session-start`: enrolls `(codex_pid, started_at_us)` + git room.
-//!    - `prompt-submit` (Tier 3): `hookSpecificOutput.additionalContext` ≤ 512 B.
+//!    - `prompt-submit`: pending lead handoff, first room brief (2,048 B), or Tier 3 push (512 B).
 //!    - `post-tool-use` (Tier 1, verified on Codex 0.170.0): fast signal-file
 //!      stat on miss; `hookSpecificOutput.additionalContext` ≤ 512 B on hit.
 //!    - `stop` (Tier 2 urgent): once per turn when `!stop_hook_active`.
 
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -42,6 +42,8 @@ use crate::hooks::install_codex;
 mod events;
 #[path = "codex_agents.rs"]
 mod helper;
+#[path = "codex_host.rs"]
+pub(crate) mod host;
 
 const ROOM_BUDGET: Duration = Duration::from_millis(150);
 /// Enroll and tail rollouts written within the last 10 minutes only (prevents
@@ -63,6 +65,7 @@ pub struct CodexHookInput {
     pub stop_hook_active: Option<bool>,
     pub last_assistant_message: Option<String>,
     pub source: Option<String>,
+    pub agent_id: Option<String>,
 }
 
 fn is_subagent_source(source: Option<&str>) -> bool {
@@ -94,6 +97,7 @@ pub fn parse_apply_patch_paths(patch: &str) -> Vec<String> {
 #[derive(Default)]
 struct RolloutMeta {
     session_id: Option<String>,
+    originator: Option<String>,
     cwd: Option<String>,
     completed_edits: bool,
     subagent: bool,
@@ -109,10 +113,18 @@ fn read_rollout_meta(path: &Path) -> RolloutMeta {
         meta.subagent = true;
         return meta;
     }
-    let Ok(file) = File::open(path) else {
+    // A hook waits for this read. A missing transcript or a pipe is an unknown mode.
+    let Ok(file) = File::options()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+    else {
         return meta;
     };
-    let mut reader = BufReader::new(file);
+    if !file.metadata().is_ok_and(|m| m.is_file()) {
+        return meta;
+    }
+    let mut reader = BufReader::new(file.take(MAX_ROLLOUT_LINE_BYTES as u64));
     let mut line = String::new();
     for _ in 0..8 {
         line.clear();
@@ -127,6 +139,7 @@ fn read_rollout_meta(path: &Path) -> RolloutMeta {
         };
         if val["type"] == "session_meta" {
             let p = &val["payload"];
+            meta.originator = p["originator"].as_str().map(str::to_owned);
             meta.session_id = p["id"]
                 .as_str()
                 .or_else(|| p["session_id"].as_str())
@@ -474,17 +487,13 @@ pub fn tail_once(keep: &Path, codex_dir: &Path, now: f64) -> Result<usize> {
             let live = events::Room::new(&store, keep, room, &origin, now, has_peer);
 
             // Capture user prompt text for subscriber-gated `turn` items.
-            if rec_type == "response_item"
-                && payload["type"] == "message"
-                && payload["role"] == "user"
-            {
-                if let Some(text) = extract_message_text(&payload["content"]) {
-                    live.prompt(&text, &val, turn_hint.as_deref())?;
-                    last_user_prompt = Some(text);
-                    recent_files.clear();
-                    recent_tools.clear();
-                    had_error = false;
-                }
+            if let Some(text) = events::user_prompt(&val) {
+                let turn = payload["turn_id"].as_str().or(turn_hint.as_deref());
+                live.prompt(&text, &val, turn)?;
+                last_user_prompt = Some(text);
+                recent_files.clear();
+                recent_tools.clear();
+                had_error = false;
             } else if rec_type == "response_item" {
                 live.tool(&val, turn_hint.as_deref())?;
             }
@@ -730,7 +739,11 @@ pub fn handle_hook_stdio(keep: &Path, event: &str) -> Result<()> {
     let mut raw = String::new();
     let _ = std::io::stdin().read_to_string(&mut raw);
     let input: CodexHookInput = serde_json::from_str(&raw).unwrap_or_default();
-    if event == "session-start" && !is_subagent_source(input.source.as_deref()) {
+    if event == "session-start"
+        && input.agent_id.is_none()
+        && !is_subagent_source(input.source.as_deref())
+        && host::mode(&input) == store::Mode::Interactive
+    {
         super::pane_start::start(
             keep,
             Provider::Codex,
@@ -753,6 +766,7 @@ pub fn handle_hook_at(
     now: f64,
 ) -> Result<bool> {
     if !scope::is_provider_enabled(keep, Provider::Codex)
+        || input.agent_id.is_some()
         || is_subagent_source(input.source.as_deref())
     {
         return Ok(false);
@@ -776,6 +790,10 @@ pub fn handle_hook_at(
 
     match event {
         "session-end" => {
+            let path = store::default_path(keep);
+            if path.is_file() {
+                host::end_session(&BridgeStore::open_for_hook(&path)?, keep, sid, now)?;
+            }
             if let Some((room, _)) = input
                 .cwd
                 .as_deref()
@@ -798,7 +816,9 @@ pub fn handle_hook_at(
                     session: sid.to_string(),
                     worktree,
                 };
-                let _ = store::ensure_enrolled(&store, &room, &origin, agent, now);
+                if host::enroll_hook(&store, &room, &origin, agent, now)? {
+                    store.note_presence(sid, host::mode(input), false, now)?;
+                }
             }
             Ok(false)
         }
@@ -816,26 +836,30 @@ pub fn handle_hook_at(
                     session: sid.to_string(),
                     worktree,
                 };
-                if store::ensure_enrolled(&store, &room, &origin, agent, now)?
-                    && super::lead::inject(keep, &room, &origin, |block| {
-                        let payload = json!({"hookSpecificOutput":{"hookEventName":"UserPromptSubmit","additionalContext":block}});
-                        writeln!(writer, "{payload}").is_ok() && writer.flush().is_ok()
-                    })
-                {
-                    return Ok(true);
+                if host::enroll_hook(&store, &room, &origin, agent, now)? {
+                    let mut flushed = None;
+                    let delivered = super::brief::deliver_once(
+                        keep,
+                        &store,
+                        &room,
+                        &origin,
+                        host::mode(input),
+                        now,
+                        |block| {
+                            let ok = write_prompt_context(writer, block);
+                            flushed = Some(ok);
+                            ok
+                        },
+                    );
+                    if delivered || flushed.is_some() {
+                        return Ok(flushed == Some(true));
+                    }
                 }
             }
             let Some((block, ids)) = store.prepare_push(sid, now)? else {
                 return Ok(false);
             };
-            let payload = json!({
-                "hookSpecificOutput": {
-                    "hookEventName": "UserPromptSubmit",
-                    "additionalContext": block,
-                }
-            });
-            let line = format!("{payload}\n");
-            if writer.write_all(line.as_bytes()).is_err() || writer.flush().is_err() {
+            if !write_prompt_context(writer, &block) {
                 return Ok(false);
             }
             let _ = store.mark_pushed(sid, &ids, now);
@@ -898,5 +922,27 @@ pub fn handle_hook_at(
             Ok(res.is_some())
         }
         _ => Ok(false),
+    }
+}
+
+fn write_prompt_context(writer: &mut impl Write, block: &str) -> bool {
+    let payload = json!({"hookSpecificOutput": {
+        "hookEventName": "UserPromptSubmit",
+        "additionalContext": block
+    }});
+    writeln!(writer, "{payload}").is_ok() && writer.flush().is_ok()
+}
+
+#[cfg(test)]
+mod prompt_output_tests {
+    #[test]
+    fn full_brief_budget_round_trips_in_one_hook_line() {
+        let block = "é\"\n".repeat(crate::bridge::brief::BRIEF_MAX_BYTES / 4);
+        assert_eq!(block.len(), 2048);
+        let mut bytes = Vec::new();
+        assert!(super::write_prompt_context(&mut bytes, &block));
+        assert_eq!(bytes.iter().filter(|&&b| b == b'\n').count(), 1);
+        let wire: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(wire["hookSpecificOutput"]["additionalContext"], block);
     }
 }

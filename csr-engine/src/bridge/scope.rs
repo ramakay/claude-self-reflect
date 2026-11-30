@@ -553,7 +553,7 @@ pub fn bind_mcp_with(
 
         // 2. Check `bridge_sessions` by (agent_pid, agent_started_at).
         if let Ok(rows) = store.sessions_for_pid(proc.pid) {
-            for row in rows {
+            for row in super::codex::host::caller_rows(rows, proc, host_provider) {
                 if row.left_at.is_some() || host_provider.is_some_and(|p| p != row.provider) {
                     continue;
                 }
