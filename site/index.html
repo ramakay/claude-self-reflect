@@ -1646,11 +1646,11 @@ Compact receipt: turns 1..214, source: mirror (scrubbed copy). Historical eviden
       <figcaption>A sketch of one hand-off, not a recording. The pane card is drawn after the real one.</figcaption>
     </figure>
     <dl class="br-facts">
-      <div><dt>Hand off</dt><dd>Claude sends a task to Codex or Antigravity. When Claude nears its weekly limit, the companion offers to send the task to the agent with room; one key sends it.</dd></div>
+      <div><dt>Hand off</dt><dd>Claude sends a task to Codex or Antigravity. With the opt-in macOS model-limits reading on, when Fable’s weekly share is at least 90% used and an eligible Codex or Gemini lane is below 75% used, the companion offers to send the task there; one key sends it.</dd></div>
       <div><dt>Every agent, remembered</dt><dd>Codex and Antigravity sessions are saved beside Claude’s, searchable and readable later. Each hand-off gets one id, so opening any session brings back the agent sessions that worked on it.</dd></div>
-      <div><dt>Hear back</dt><dd>Decisions, blockers and changed files come back into Claude’s turn after its next tool call. Nothing presses Enter for you.</dd></div>
+      <div><dt>Hear back</dt><dd>Decisions, blockers and changed files come back into Claude’s turn after its next edit, write or shell command, or before it stops. Nothing presses Enter for you.</dd></div>
       <div><dt>One screen</dt><dd>One row per agent: what it is doing, and how much of its week is left. Then the notes waiting on Claude, then what just happened.</dd></div>
-      <div><dt>Kept on your machine</dt><dd>Notes go into one local store. A note that reaches an agent is seen by that agent’s vendor, as the rest of its session already is. Secrets never cross. It is off until you opt in at setup. Turn it off with <code>CSR_NO_BRIDGE=1</code>.</dd></div>
+      <div><dt>Kept on your machine</dt><dd>Notes go into one local store. A note that reaches a participating agent is seen by that agent’s vendor, as the rest of its session already is. Secrets are scrubbed before a note is stored, and a note that still holds one is rejected. It is off until you opt in at setup, and setup names each agent that will receive notes. Turn it off with <code>CSR_NO_BRIDGE=1</code>.</dd></div>
     </dl>
   </div>
   <p class="br-trade">Claude, Codex and Antigravity names and marks belong to their owners. They are used here only to say which agent is which.</p>
