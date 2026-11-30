@@ -823,3 +823,320 @@ fn dead_codex_run_and_multi_token_rollout_never_drip_stale_context_state() {
     let pub3 = tail_once(&keep, &codex_home, now).unwrap();
     assert_eq!(pub3, 0);
 }
+
+// ---- SUBAGENTS1 T7: Codex helper threads are child rows, never sessions or turns ----
+
+fn jsonl(rows: &[Value]) -> String {
+    rows.iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n"
+}
+
+/// `session_meta` of a real 0.170.0 `thread_spawn` rollout: its `id` is the helper's own, its
+/// `session_id` is the parent's.
+fn helper_meta(
+    id: &str,
+    parent: &str,
+    depth: u32,
+    nick: &str,
+    role: Option<&str>,
+    repo: &Path,
+) -> Value {
+    json!({"ordinal": 0, "type": "session_meta", "payload": {
+        "id": id, "session_id": parent, "parent_thread_id": parent,
+        "cwd": repo.to_string_lossy(), "cli_version": "0.170.0",
+        "source": {"subagent": {"thread_spawn": {
+            "parent_thread_id": parent, "depth": depth, "agent_path": "/root/driver",
+            "agent_nickname": nick, "agent_role": role}}},
+        "thread_source": "subagent", "agent_nickname": nick, "agent_role": role,
+        "agent_path": "/root/driver", "subagent_history_start_ordinal": 5,
+    }})
+}
+
+fn file_change(ordinal: u64, id: &str, path: &Path, at: f64) -> Value {
+    json!({"ordinal": ordinal, "type": "event_msg", "payload": {
+        "type": "item_completed", "turn_id": "helper-turn",
+        "completed_at_ms": (at * 1000.).floor(),
+        "item": {"type": "FileChange", "id": id, "status": "completed", "changes": {
+            path.to_string_lossy(): {"type": "update",
+                "unified_diff": "@@ -1 +1 @@\n-fn a() {}\n+fn a() { /* helper */ }\n"}}}}})
+}
+
+fn count(store: &BridgeStore, sql: &str) -> i64 {
+    rusqlite::Connection::open(store.path())
+        .unwrap()
+        .query_row(sql, [], |row| row.get(0))
+        .unwrap()
+}
+
+#[test]
+fn codex_helper_threads_become_child_rows_and_their_patches_parent_items_tagged_with_the_agent() {
+    let tmp = tempfile::tempdir().unwrap();
+    let keep = tmp.path().join("keep");
+    let codex_home = tmp.path().join("codex-home");
+    let sessions = codex_home.join("sessions/2026/11/29");
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&sessions).unwrap();
+    fs::create_dir_all(repo.join("src")).unwrap();
+    init_git_repo(&repo);
+    scope::set_enabled(&keep, true, "test", &[Provider::Claude, Provider::Codex]).unwrap();
+    let (room, worktree) =
+        scope::resolve_room(&repo, Instant::now() + Duration::from_secs(5)).unwrap();
+    let now = store::now_secs().floor();
+    let store = BridgeStore::open(&store::default_path(&keep)).unwrap();
+    store::explicit_join(
+        &store,
+        &room,
+        &Origin {
+            provider: Provider::Claude,
+            session: "peer".into(),
+            worktree,
+        },
+        None,
+        now,
+    )
+    .unwrap();
+
+    // The parent enrolls through its own rollout.
+    let parent = json!({"type": "session_meta", "payload": {
+        "id": "codex-parent", "cwd": repo.to_string_lossy(), "cli_version": "0.170.0",
+        "source": "cli"}});
+    fs::write(
+        sessions.join("rollout-2026-11-29T10-00-00-codex-parent.jsonl"),
+        jsonl(&[parent]),
+    )
+    .unwrap();
+    assert_eq!(tail_once(&keep, &codex_home, now).unwrap(), 0);
+    assert!(store.session_by_id("codex-parent").unwrap().is_some());
+
+    // A forked helper: line 1 is the parent's session_meta, then the parent's history (its own
+    // edit and aborted turn) up to `subagent_history_start_ordinal`, then the helper's own.
+    let helper_path = sessions.join("rollout-2026-11-29T10-01-00-helper-1.jsonl");
+    let rows = [
+        helper_meta(
+            "helper-1",
+            "codex-parent",
+            1,
+            "Kuhn",
+            Some("grok-implementer"),
+            &repo,
+        ),
+        json!({"ordinal": 1, "type": "session_meta", "payload": {
+            "id": "codex-parent", "session_id": "codex-parent", "cwd": repo.to_string_lossy(),
+            "cli_version": "0.170.0", "source": "exec"}}),
+        json!({"ordinal": 2, "type": "event_msg", "payload": {
+            "type": "task_started", "turn_id": "parent-turn", "started_at": now - 90.}}),
+        file_change(
+            3,
+            "parent-edit",
+            &repo.join("src/parent_only.rs"),
+            now - 80.,
+        ),
+        json!({"ordinal": 4, "type": "event_msg", "payload": {
+            "type": "turn_aborted", "turn_id": "parent-turn", "started_at": now - 90.}}),
+        json!({"ordinal": 5, "type": "turn_context", "payload": {
+            "turn_id": "helper-turn", "cwd": repo.to_string_lossy(), "model": "gpt-6.2-astra"}}),
+        json!({"ordinal": 6, "type": "event_msg", "payload": {
+            "type": "task_started", "turn_id": "helper-turn", "started_at": now - 30.}}),
+        file_change(7, "helper-edit", &repo.join("src/helper.rs"), now),
+        json!({"ordinal": 8, "type": "event_msg", "payload": {
+            "type": "task_complete", "turn_id": "helper-turn", "started_at": now - 30.,
+            "completed_at": now + 1., "last_agent_message": "done"}}),
+    ];
+    fs::write(&helper_path, jsonl(&rows)).unwrap();
+    assert_eq!(
+        tail_once(&keep, &codex_home, now + 2.).unwrap(),
+        1,
+        "only the helper's own edit"
+    );
+
+    // One child row with nickname, role, model; finished by task_complete.
+    let kids = store.room_agents(Some(&room), now + 2.).unwrap();
+    assert_eq!(kids.len(), 1, "{kids:#?}");
+    let kid = &kids[0];
+    assert_eq!(kid.key.parent_session, "codex-parent");
+    assert_eq!(kid.key.agent_id, "helper-1");
+    assert_eq!(kid.provider, Provider::Codex);
+    assert_eq!(kid.agent_type.as_deref(), Some("grok-implementer"));
+    assert!(kid.description.as_deref().unwrap().contains("Kuhn"));
+    assert_eq!(kid.model.as_deref(), Some("gpt-6.2-astra"));
+    assert_eq!((kid.depth, kid.parent_agent.clone()), (1, None));
+    assert_eq!(kid.finished_at, Some(now + 1.));
+
+    // No session row and no turn row for the helper, and none for the parent either.
+    assert!(store.session_by_id("helper-1").unwrap().is_none());
+    assert_eq!(count(&store, "SELECT COUNT(*) FROM bridge_sessions"), 2);
+    assert_eq!(count(&store, "SELECT COUNT(*) FROM bridge_turns"), 0);
+    assert_eq!(store.open_turn_key(&room, "codex-parent").unwrap(), None);
+
+    // The patch is the parent's item, tagged with the child. The replayed parent edit is not.
+    let items = store
+        .pull_list(
+            "peer",
+            &room,
+            None,
+            Some(&[ItemKind::FileChanged]),
+            20,
+            now + 3.,
+        )
+        .unwrap();
+    assert_eq!(items.len(), 1, "{items:#?}");
+    let item = &items[0].item;
+    assert_eq!(item.origin.session, "codex-parent");
+    assert_eq!(item.data["path"], "src/helper.rs");
+    assert_eq!(item.data["agent"]["id"], "helper-1");
+    assert_eq!(item.data["agent"]["type"], "grok-implementer");
+    assert!(item.data["agent"]["desc"]
+        .as_str()
+        .unwrap()
+        .contains("Kuhn"));
+    assert_eq!(item.data["agent"]["depth"], 1);
+    assert_eq!(item.chain, vec!["codex-parent".to_string()]);
+
+    // Replay: no new item, one row.
+    store
+        .set_offset(helper_path.to_str().unwrap(), 0, 0)
+        .unwrap();
+    assert_eq!(tail_once(&keep, &codex_home, now + 3.).unwrap(), 0);
+    assert_eq!(store.room_agents(Some(&room), now + 3.).unwrap().len(), 1);
+
+    // The next turn reopens the finished row.
+    let mut file = OpenOptions::new().append(true).open(&helper_path).unwrap();
+    write!(
+        file,
+        "{}",
+        jsonl(&[json!({"ordinal": 9, "type": "event_msg", "payload": {
+            "type": "task_started", "turn_id": "helper-turn-2", "started_at": now + 10.}})])
+    )
+    .unwrap();
+    assert_eq!(tail_once(&keep, &codex_home, now + 11.).unwrap(), 0);
+    let kids = store.room_agents(Some(&room), now + 11.).unwrap();
+    assert_eq!((kids.len(), kids[0].finished_at), (1, None), "{kids:#?}");
+    assert_eq!(count(&store, "SELECT COUNT(*) FROM bridge_turns"), 0);
+
+    // A helper spawned by a helper keeps the session as its parent and the helper as parent_agent.
+    let nested = [
+        helper_meta("helper-3", "helper-1", 2, "Bohr", None, &repo),
+        json!({"ordinal": 5, "type": "event_msg", "payload": {
+            "type": "task_started", "turn_id": "nested-turn", "started_at": now + 12.}}),
+    ];
+    fs::write(
+        sessions.join("rollout-2026-11-29T10-02-00-helper-3.jsonl"),
+        jsonl(&nested),
+    )
+    .unwrap();
+    assert_eq!(tail_once(&keep, &codex_home, now + 13.).unwrap(), 0);
+    let kids = store.room_agents(Some(&room), now + 13.).unwrap();
+    let deep = kids
+        .iter()
+        .find(|k| k.key.agent_id == "helper-3")
+        .expect("nested child");
+    assert_eq!(deep.key.parent_session, "codex-parent");
+    assert_eq!(
+        (deep.depth, deep.parent_agent.as_deref()),
+        (2, Some("helper-1"))
+    );
+    assert_eq!(
+        deep.agent_type.as_deref(),
+        Some("helper"),
+        "role is null in 4 of 8 real files"
+    );
+
+    // Guardian review threads and unknown shapes give nothing.
+    let guardian = json!({"ordinal": 0, "type": "session_meta", "payload": {
+        "id": "guardian-1", "session_id": "codex-parent", "parent_thread_id": "codex-parent",
+        "cwd": repo.to_string_lossy(), "cli_version": "0.170.0",
+        "source": {"subagent": {"other": "guardian"}}, "thread_source": "guardian_review"}});
+    let rows = [
+        guardian,
+        file_change(1, "guardian-edit", &repo.join("src/guardian.rs"), now + 14.),
+    ];
+    fs::write(
+        sessions.join("rollout-2026-11-29T10-03-00-guardian-1.jsonl"),
+        jsonl(&rows),
+    )
+    .unwrap();
+    let mut odd = helper_meta("helper-odd", "codex-parent", 1, "Odd", None, &repo);
+    odd["payload"]["source"]["subagent"]["thread_spawn"]["parent_thread_id"] = json!(42);
+    let rows = [
+        odd,
+        file_change(1, "odd-edit", &repo.join("src/odd.rs"), now + 14.),
+    ];
+    fs::write(
+        sessions.join("rollout-2026-11-29T10-04-00-helper-odd.jsonl"),
+        jsonl(&rows),
+    )
+    .unwrap();
+    assert_eq!(tail_once(&keep, &codex_home, now + 15.).unwrap(), 0);
+    assert_eq!(store.room_agents(Some(&room), now + 15.).unwrap().len(), 2);
+    assert_eq!(count(&store, "SELECT COUNT(*) FROM bridge_sessions"), 2);
+    assert_eq!(
+        count(
+            &store,
+            "SELECT COUNT(*) FROM bridge_items WHERE kind = 'file_changed'"
+        ),
+        1
+    );
+}
+
+#[test]
+fn codex_helper_waits_for_an_enrolled_parent_then_publishes_without_loss() {
+    let tmp = tempfile::tempdir().unwrap();
+    let keep = tmp.path().join("keep");
+    let codex_home = tmp.path().join("codex-home");
+    let sessions = codex_home.join("sessions/2026/11/29");
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&sessions).unwrap();
+    fs::create_dir_all(repo.join("src")).unwrap();
+    init_git_repo(&repo);
+    scope::set_enabled(&keep, true, "test", &[Provider::Claude, Provider::Codex]).unwrap();
+    let (room, worktree) =
+        scope::resolve_room(&repo, Instant::now() + Duration::from_secs(5)).unwrap();
+    let now = store::now_secs().floor();
+    let store = BridgeStore::open(&store::default_path(&keep)).unwrap();
+    let join = |provider, session: &str, at| {
+        store::explicit_join(
+            &store,
+            &room,
+            &Origin {
+                provider,
+                session: session.into(),
+                worktree: worktree.clone(),
+            },
+            None,
+            at,
+        )
+        .unwrap();
+    };
+    join(Provider::Claude, "peer", now);
+
+    let helper_path = sessions.join("rollout-2026-11-29T11-00-00-helper-w.jsonl");
+    let rows = [
+        helper_meta("helper-w", "late-parent", 1, "Pasteur", None, &repo),
+        json!({"ordinal": 6, "type": "event_msg", "payload": {
+            "type": "task_started", "turn_id": "w-turn", "started_at": now}}),
+        file_change(7, "w-edit", &repo.join("src/w.rs"), now),
+    ];
+    fs::write(&helper_path, jsonl(&rows)).unwrap();
+    assert_eq!(tail_once(&keep, &codex_home, now + 1.).unwrap(), 0);
+    assert_eq!(
+        count(&store, "SELECT COUNT(*) FROM bridge_agents"),
+        0,
+        "no parent, no row"
+    );
+    assert_eq!(
+        store.get_offset(helper_path.to_str().unwrap()).unwrap(),
+        None,
+        "the offset waits for the parent"
+    );
+
+    // The parent enrolls: the helper's edit and row arrive on the next pass.
+    join(Provider::Codex, "late-parent", now + 2.);
+    assert_eq!(tail_once(&keep, &codex_home, now + 3.).unwrap(), 1);
+    let kids = store.room_agents(Some(&room), now + 3.).unwrap();
+    assert_eq!(kids.len(), 1, "{kids:#?}");
+    assert_eq!(kids[0].finished_at, None);
+    assert_eq!(count(&store, "SELECT COUNT(*) FROM bridge_sessions"), 2);
+}

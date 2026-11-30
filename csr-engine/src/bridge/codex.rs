@@ -6,7 +6,8 @@
 //!    recovering cleanly from rotation/truncation and partial trailing lines,
 //!    extracting completed edits and replies, `update_plan`, `token_count`
 //!    context-state edges, and subscriber-only full turn transcripts.
-//!    Skips subagents and skips injected `hooks.additional_context` / `[[CSR:BRIDGE]]`
+//!    Reads `thread_spawn` helper rollouts as child rows (`codex_agents.rs`), skips other
+//!    subagents (guardian) and skips injected `hooks.additional_context` / `[[CSR:BRIDGE]]`
 //!    messages (echo guard).
 //! 2. Codex lifecycle hook handlers (`companion bridge hook codex <event>`):
 //!    - `session-start`: enrolls `(codex_pid, started_at_us)` + git room.
@@ -39,6 +40,8 @@ use crate::hooks::install_codex;
 
 #[path = "codex_events.rs"]
 mod events;
+#[path = "codex_agents.rs"]
+mod helper;
 
 const ROOM_BUDGET: Duration = Duration::from_millis(150);
 /// Enroll and tail rollouts written within the last 10 minutes only (prevents
@@ -94,6 +97,8 @@ struct RolloutMeta {
     cwd: Option<String>,
     completed_edits: bool,
     subagent: bool,
+    /// Set for a readable `thread_spawn` helper; it is a child row, never a session.
+    helper: Option<helper::Spawn>,
 }
 
 /// Read the leading `session_meta` header from a rollout file so incremental
@@ -140,6 +145,7 @@ fn read_rollout_meta(path: &Path) -> RolloutMeta {
                 || p.get("source").and_then(|v| v.get("subagent")).is_some()
             {
                 meta.subagent = true;
+                meta.helper = helper::spawn(p);
             }
             break;
         }
@@ -287,8 +293,28 @@ pub fn tail_once(keep: &Path, codex_dir: &Path, now: f64) -> Result<usize> {
             continue;
         }
 
-        let mut header = if start_offset > 0 {
-            read_rollout_meta(&path)
+        let mut probe = read_rollout_meta(&path);
+        if let Some(sp) = probe.helper.take() {
+            // A helper thread is a child row under its parent, never a session or a turn.
+            // No live parent yet: leave the offset so the next pass retries.
+            let pos = helper::Pos {
+                start: start_offset,
+                mtime: file_mtime,
+            };
+            match helper::tail(&store, keep, &path, &sp, &pos, now, &mut remaining_budget) {
+                Ok(Some((cursor, published))) => {
+                    total_published += published;
+                    store.set_offset(&path_key, inode, cursor)?;
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    tracing::debug!(error = %store::safe_err(&error), "codex helper tail failed");
+                }
+            }
+            continue;
+        }
+        let mut header = if start_offset > 0 || probe.subagent {
+            probe
         } else {
             RolloutMeta::default()
         };
