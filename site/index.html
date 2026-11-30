@@ -1025,6 +1025,73 @@ mark.sr-hl { color: var(--tl-ink); background: linear-gradient(104deg, rgba(255,
 .mirror-chart .mc-out { font-weight: 500; }
 .mirror-chart figcaption { margin-top: 6px; color: var(--paper-muted); font-size: 12px; line-height: 1.45; }
 @media (max-width: 600px) { .mirror-chart text { font-size: 16px; } }
+/* The Bridge: three agents, one local store, one pane row. The resting state is the finished hand-off; the loop only runs when motion is allowed. */
+.sr-bridge { padding-top: clamp(90px, 10vw, 150px); }
+.br-grid { margin-top: 34px; display: grid; grid-template-columns: minmax(0, 7fr) minmax(0, 5fr); gap: clamp(28px, 4vw, 64px); align-items: start; }
+.br-fig { margin: 0; min-width: 0; }
+.br-stage { position: relative; background: var(--anatomy-card); border: 1px solid var(--paper-rule); padding: clamp(16px, 2.4vw, 30px); }
+.br-in { position: relative; container-type: inline-size; display: grid; grid-template-rows: 122px 40px 54px 40px auto; max-width: 560px; margin-inline: auto; }
+.br-agents { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+.br-agent { display: grid; justify-items: center; align-content: start; gap: 4px; text-align: center; font-size: 13px; line-height: 1.3; color: var(--paper-muted); }
+.br-agent b { color: var(--tl-ink); font-weight: 660; font-size: 15px; }
+.br-tile { display: grid; place-items: center; width: 52px; height: 52px; border-radius: 12px; background: var(--anatomy-page); border: 1px solid var(--paper-rule); }
+.br-tile img { width: 30px; height: 30px; display: block; }
+.br-agent[data-from] .br-tile { border-color: var(--tl-lit); box-shadow: 0 0 0 3px color-mix(in srgb, var(--tl-lit) 18%, transparent); }
+.br-wires { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+.br-wires i { justify-self: center; width: 0; height: 100%; border-left: 2px dashed var(--paper-rule); }
+.br-wires i:first-child { border-color: var(--tl-lit); }
+.br-store { display: flex; align-items: center; justify-content: center; gap: 10px; background: var(--anatomy-page); border: 1px solid var(--paper-rule); border-radius: 10px; font-size: 14px; color: var(--tl-ink); text-align: center; padding: 0 12px; }
+.br-store svg { flex: none; color: var(--tl-lit); }
+.br-store small { display: block; color: var(--paper-muted); font-size: 12px; }
+.br-wire-down { justify-self: center; width: 0; height: 100%; border-left: 2px dashed var(--tl-lit); }
+.br-pane { background: #1f242b; color: #e9e6df; border-radius: 12px; padding: 14px 16px 12px; font-size: 14px; line-height: 1.35; }
+.br-pane-h { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; margin: 0 0 10px; }
+.br-pane-h b { font: 600 22px/1 var(--display); letter-spacing: -.02em; }
+.br-pane-h .br-count { color: #aeb6c2; font-size: 13px; font-variant-numeric: tabular-nums; }
+.br-pane-l { margin: 0 0 4px; color: #aeb6c2; font-size: 12px; }
+.br-row { display: flex; align-items: center; gap: 8px; padding: 7px 8px; border-radius: 6px; background: #323a47; min-width: 0; }
+.br-row i { flex: none; width: 7px; height: 7px; border-radius: 50%; background: #b9a4ff; }
+.br-row span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.br-row b { font-weight: 650; }
+.br-row em { flex: none; margin-left: auto; font-style: normal; font-size: 12px; color: #aeb6c2; }
+.br-note { position: absolute; left: 16.667%; top: 108px; z-index: 2; translate: -50% 0; opacity: 0; padding: 4px 10px; border-radius: 999px; background: var(--tl-lit); color: #fff; font-size: 12px; font-weight: 640; white-space: nowrap; pointer-events: none; }
+.br-fig figcaption { margin-top: 10px; color: var(--paper-muted); font-size: 12px; line-height: 1.45; }
+.br-facts { margin: 0; display: grid; gap: 0; }
+.br-facts > div { padding: 14px 0 16px; border-top: 1px solid var(--paper-rule); }
+.br-facts > div:first-child { border-top: 0; padding-top: 0; }
+.br-facts dt { font: 400 clamp(21px, 1.8vw, 26px)/1.15 var(--display); letter-spacing: -.03em; }
+.br-facts dd { margin: 6px 0 0; color: #48433e; font-size: 16px; line-height: 1.5; max-width: 44ch; }
+.br-facts code { font: 500 13px/1.5 var(--anatomy-mono); }
+.br-trade { margin-top: 28px !important; font-size: 13px; color: var(--paper-muted); max-width: 60ch; }
+@media (max-width: 1000px) { .br-grid { grid-template-columns: minmax(0, 1fr); } }
+@media (prefers-reduced-motion: no-preference) {
+  .br-stage[data-run] .br-note { animation: br-note 9s cubic-bezier(.45, 0, .2, 1) infinite; }
+  .br-stage[data-run] .br-agent[data-from] .br-tile { animation: br-from 9s ease-in-out infinite; }
+  .br-stage[data-run] .br-store { animation: br-store 9s ease-in-out infinite; }
+  .br-stage[data-run] .br-row { animation: br-row 9s ease-in-out infinite; }
+  .br-stage[data-run] .br-c0 { animation: br-c0 9s step-end infinite; }
+  .br-stage[data-run] .br-c1 { animation: br-c1 9s step-end infinite; }
+  .br-stage[data-run] .br-wire-down { animation: br-wire 9s ease-in-out infinite; }
+}
+.br-count { display: grid; justify-items: end; }
+.br-count > span { grid-area: 1 / 1; white-space: nowrap; }
+.br-c0 { visibility: hidden; }
+@keyframes br-note {
+  0%, 10% { opacity: 0; transform: translate(0, 0) scale(.85); }
+  14% { opacity: 1; transform: translate(0, 0) scale(1); }
+  30% { opacity: 1; transform: translate(0, 52px); }
+  34%, 44% { opacity: 0; transform: translate(0, 68px) scale(.9); }
+  48% { opacity: 0; transform: translate(33.333cqw, 88px) scale(.9); }
+  52% { opacity: 1; transform: translate(33.333cqw, 100px); }
+  70% { opacity: 1; transform: translate(33.333cqw, 204px); }
+  76%, 100% { opacity: 0; transform: translate(33.333cqw, 212px) scale(.9); }
+}
+@keyframes br-from { 0%, 8% { box-shadow: 0 0 0 0 transparent; } 12%, 24% { box-shadow: 0 0 0 5px color-mix(in srgb, var(--tl-lit) 30%, transparent); } 40%, 100% { box-shadow: 0 0 0 3px color-mix(in srgb, var(--tl-lit) 18%, transparent); } }
+@keyframes br-store { 0%, 34% { background: var(--anatomy-page); } 38%, 56% { background: #fbe9e3; } 66%, 100% { background: var(--anatomy-page); } }
+@keyframes br-row { 0%, 72% { opacity: 0; transform: translateY(6px); } 80%, 100% { opacity: 1; transform: none; } }
+@keyframes br-wire { 0%, 44% { border-color: var(--paper-rule); } 50%, 70% { border-color: var(--tl-lit); } 76%, 100% { border-color: var(--paper-rule); } }
+@keyframes br-c0 { 0%, 76% { visibility: visible; } 76.1%, 100% { visibility: hidden; } }
+@keyframes br-c1 { 0%, 76% { visibility: hidden; } 76.1%, 100% { visibility: visible; } }
 </style>
 <section class="film" id="film" aria-label="Self-Reflect film">
   <picture class="film-poster" aria-hidden="true">
@@ -1106,6 +1173,13 @@ mark.sr-hl { color: var(--tl-ink); background: linear-gradient(104deg, rgba(255,
         <h2 id="ch-label-lessons">Turn a repeated correction into a rule.</h2>
         <p class="chapter-body">Self-Reflect gathers corrections you made in more than one session and proposes lines for CLAUDE.md. <mark class="sr-hl">You can check the original turns before you add a line.</mark></p>
         <dl class="tl-read"><div><dt>Command</dt><dd><code>csr-engine lessons --project P</code></dd></div><div><dt>Example candidate</dt><dd><code>Put retry limits in the config file.</code></dd></div></dl>
+      </div>
+    </section><section class="tl-ch" id="ch-bridge" data-mechanism="bridge" aria-labelledby="ch-label-bridge">
+      <div class="chapter-text">
+        <p class="chapter-kicker">Bridge</p>
+        <h2 id="ch-label-bridge">Let your agents pass notes.</h2>
+        <p class="chapter-body">Claude Code, Codex and Antigravity can leave each other short typed notes in one local store. <mark class="sr-hl">A note reaches an agent that is already working, and never wakes an idle one.</mark></p>
+        <dl class="tl-read"><div><dt>Pane card</dt><dd><code>Bridge · For Claude</code></dd></div><div><dt>Kill switch</dt><dd><code>CSR_NO_BRIDGE=1</code></dd></div></dl>
       </div>
     </section></div>
   </section>
@@ -1517,6 +1591,45 @@ Compact receipt: turns 1..214, source: mirror (scrubbed copy). Historical eviden
   </div>
 </section>
 
+<section class="sr-sec sr-bridge" id="bridge" aria-labelledby="bridge-h">
+  <p class="story-kicker">Across agents</p>
+  <h2 id="bridge-h">Your agents can leave each other notes.</h2>
+  <p class="story-lead">Claude Code, Codex and Antigravity (agy) each work in their own session, on one machine and one repo. The Bridge lets them pass small typed notes. It is off until you opt in at setup. <mark class="sr-hl">A note reaches an agent that is already working. It never wakes an idle one.</mark></p>
+  <div class="br-grid">
+    <figure class="br-fig">
+      <div class="br-stage" id="br-stage" role="img" aria-label="A sketch of one hand-off. Codex decides something. The note goes into one local store on your machine. It appears in the pane, under For Claude, and the count in the pane header goes from none to 1.">
+        <div class="br-in" aria-hidden="true">
+          <div class="br-agents">
+            <div class="br-agent" data-from><span class="br-tile"><img src="assets/logos/codex.svg" alt="" width="30" height="30" loading="lazy"></span><b>Codex</b><span>decides</span></div>
+            <div class="br-agent"><span class="br-tile"><img src="assets/logos/claude.svg" alt="" width="30" height="30" loading="lazy"></span><b>Claude Code</b><span>working</span></div>
+            <div class="br-agent"><span class="br-tile"><img src="assets/logos/antigravity.svg" alt="" width="30" height="30" loading="lazy"></span><b>agy</b><span>reading</span></div>
+          </div>
+          <div class="br-wires"><i></i><i></i><i></i></div>
+          <div class="br-store">
+            <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8"><ellipse cx="12" cy="5.5" rx="8" ry="3"/><path d="M4 5.5v6.5c0 1.7 3.6 3 8 3s8-1.3 8-3V5.5M4 12v6.5c0 1.7 3.6 3 8 3s8-1.3 8-3V12"/></svg>
+            <span>One local store<small>on your machine</small></span>
+          </div>
+          <div class="br-wire-down"></div>
+          <div class="br-pane">
+            <p class="br-pane-h"><b>Bridge</b><span class="br-count"><span class="br-c0">3 agents</span><span class="br-c1">3 agents · 1 for Claude</span></span></p>
+            <p class="br-pane-l">For Claude</p>
+            <div class="br-row"><i></i><span><b>Codex</b> decided: cap refund retries at 5</span><em>1</em></div>
+          </div>
+          <span class="br-note">decision</span>
+        </div>
+      </div>
+      <figcaption>A sketch of one hand-off, not a recording. The pane card is drawn after the real one.</figcaption>
+    </figure>
+    <dl class="br-facts">
+      <div><dt>Typed notes</dt><dd>Decision, file changed, blocker, task, waiting on, context state, ask, answer. Each note is one short line.</dd></div>
+      <div><dt>Inside the turn</dt><dd>A note lands after the agent’s next tool call. It never starts a turn and never presses Enter for you.</dd></div>
+      <div><dt>The pane shows who is doing what</dt><dd>One row per agent, with its state and how much of its week is left. Then <code>For Claude</code>, the notes waiting on this session, then <code>Recent</code>.</dd></div>
+      <div><dt>Kept on your machine</dt><dd>Notes go into one local store. A note that reaches an agent is seen by that agent’s vendor, as the rest of its session already is. Secrets never cross. Turn it off with <code>CSR_NO_BRIDGE=1</code>.</dd></div>
+    </dl>
+  </div>
+  <p class="br-trade">Claude, Codex and Antigravity names and marks belong to their owners. They are used here only to say which agent is which.</p>
+</section>
+
 <section class="sr-sec sr-shots sr-companion" id="companion" aria-labelledby="shots-h">
   <span class="cw-alias" id="screenshots" aria-hidden="true"></span>
   <p class="story-kicker">The companion</p>
@@ -1893,7 +2006,7 @@ my everyday account; on macOS, setup also installs a launch agent.
   <p class="sr-name"><img class="sr-name-mark" src="assets/self-reflect-mark.svg" alt="" width="64" height="57">Self-Reflect</p>
   <nav class="sr-flinks" aria-label="Links"><a href="https://github.com/ramakay/claude-self-reflect">GitHub</a><a href="docs/">Docs</a><a href="https://github.com/ramakay/claude-self-reflect/blob/main/CHANGELOG.md">Changelog</a><a href="https://github.com/ramakay/claude-self-reflect/blob/main/docs/plans/annaswamy-2026-similarity-drowns-intent.pdf">The paper (PDF)</a></nav>
   <p class="sr-small">MIT licence. Example data on this page is synthetic and labelled. Renders of the tape library made in Blender.</p>
-</footer></div><script>(() => { const film = {"film":"hero-1080.mp4","duration":47,"captions":[[0.6,5.4,"Late. One long Claude Code session."],[6,12.4,"Your agent did a lot of work tonight. It never looked back."],[12.8,16.4,"Self-Reflect is the part that does."],[16.7,20.4,"Every session is shelved here, on your machine."],[20.7,24.9,"After a compaction, it reads back the real turns."],[25.2,28.9,"While you're away, it re-checks conclusions against git."],[29.2,33.2,"Your next session opens with a one-paragraph recap."],[33.6,37,"One local binary."],[37.2,41.6,"Background calls use your plan. One switch turns them off."],[42.4,47,"TITLE"]]};
+</footer></div><script>(() => { const film = {"film":"hero-1080.mp4","duration":58,"captions":[[0.6,5.4,"Late. One long Claude Code session."],[6,12.4,"Your agent did a lot of work tonight. It never looked back."],[12.8,16.4,"Self-Reflect is the part that does."],[16.7,20.4,"Every session is shelved here, on your machine."],[20.7,24.9,"After a compaction, it reads back the real turns."],[25.2,28.9,"While you're away, it re-checks conclusions against git."],[29.2,33.2,"Your next session opens with a one-paragraph recap."],[33.6,37,"One local binary."],[37.2,41.6,"Background calls use your plan. One switch turns them off."],[42.8,45.4,"Three agents. One machine. One repo."],[45.6,47.2,"Codex makes a decision."],[47.4,49.8,"It lands in Claude\u2019s running turn, and the pane count matches."],[50.4,58,"TITLE"]]};
 const hero = document.querySelector('.film');
 const video = hero.querySelector('video');
 const caption = hero.querySelector('.film-caption');
@@ -2339,6 +2452,7 @@ const MECHANISMS = {
   dream: { camera: { c: F.wall, z: 1.28 }, lit: "imager", cut: ["door"] },
   pane: { camera: { c: F.screen, z: 2.6 }, lit: "screen" },
   lessons: { camera: { c: [F.printer[0], F.printer[1] - 27], z: 3.1 }, lit: "printer", explode: { top: 0.32 } },
+  bridge: { camera: { c: F.screen, z: 2.6 }, lit: "screen" },
 };
 const IDS = Object.keys(D.pieces);
 
@@ -2413,9 +2527,9 @@ function mech(ch, u) {
     M.pool = ease(1.0, 1.4, u) * (1 - ease(DREAM_END, DREAM_END + 0.5, u));
     M.tabs = staleHit.map((t) => u >= t);
     M.corner = "The imager marks what git changed";
-  } else if (ch === "pane") {
+  } else if (ch === "pane" || ch === "bridge") {
     M.cards = clamp(Math.floor((u - 1) / 0.7) + 1, 0, cards.length);
-    M.corner = "The console shows the dreamer’s read";
+    M.corner = ch === "bridge" ? "The console is where the pane draws its cards" : "The console shows the dreamer’s read";
   }
   return M;
 }
@@ -2801,4 +2915,5 @@ document.addEventListener("visibilitychange", () => {
   }, { passive: true });
   more.addEventListener('click', () => { openedAt = scrollY; fold(false); [...document.querySelectorAll('.film-nav a')].find(l => l.offsetParent)?.focus({ preventScroll: true }); });
   phone.addEventListener('change', () => fold(false));
-})();</script></body></html>
+})();</script><script>(()=>{const s=document.getElementById('br-stage');if(!s||!('IntersectionObserver' in window))return;new IntersectionObserver(([e])=>s.toggleAttribute('data-run',e.isIntersecting)).observe(s)})();</script>
+</body></html>
