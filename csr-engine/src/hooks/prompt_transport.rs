@@ -263,6 +263,11 @@ pub fn run_client(db_path: &Path, projects_dir: &Path, started: Instant) {
     let stdin_started = Instant::now();
     let mut input = super::read_stdin_json();
     let stdin_elapsed = stdin_started.elapsed();
+    // A forward with no words of the person's own is a machine prompt and leaves just below,
+    // before any handler runs: keep a forwarded side-agent note here, ahead of that exit.
+    if let Some(data_dir) = db_path.parent() {
+        crate::companion::ysk::capture_forward(data_dir, &input);
+    }
     let dispatch = pre_dispatch(
         db_path,
         input.source.as_deref(),

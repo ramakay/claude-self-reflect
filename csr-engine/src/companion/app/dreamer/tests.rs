@@ -547,3 +547,5 @@ mod fleet_lb_tests;
 mod neon_tests;
 
 mod verdict_tests;
+
+mod ysk_tests;

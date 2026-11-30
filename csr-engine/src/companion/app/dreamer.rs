@@ -24,6 +24,7 @@ mod prompt;
 mod tests;
 pub mod text;
 mod verdicts;
+mod ysk_part;
 
 pub use self::answers::{answered, sent_to_claude, settled_in_the_pane, typed_past};
 use self::{

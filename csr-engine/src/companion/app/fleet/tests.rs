@@ -157,6 +157,7 @@ impl Rig {
             f.options = Some(Options {
                 dreams,
                 auto_compact: "auto",
+                ysk_watch: false,
             });
             f.dream = Some(dreamer::seam(out.clone()));
         });
@@ -178,6 +179,7 @@ impl Rig {
             f.options = Some(Options {
                 dreams,
                 auto_compact,
+                ysk_watch: false,
             })
         });
     }

@@ -197,6 +197,8 @@ pub struct Options {
     pub dreams: bool,
     /// `off`, `auto` or `suggest`.
     pub auto_compact: &'static str,
+    /// Watching "You should know", or playing its part: off unless the person turned it on.
+    pub ysk_watch: bool,
 }
 
 impl Options {
@@ -209,6 +211,7 @@ impl Options {
         Self {
             dreams: value("dreams") != json!(false),
             auto_compact: setting_of(&value("autoCompact")),
+            ysk_watch: value("ysk_watch") == json!(true),
         }
     }
 }
