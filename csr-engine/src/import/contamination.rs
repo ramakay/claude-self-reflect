@@ -28,6 +28,7 @@ use std::sync::LazyLock;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
+use crate::bridge::brief::{BRIEF_HEADER, BRIEF_MAX_BYTES};
 use crate::extraction::provenance::{
     BRIDGE_SENTINEL, DREAM_SENTINEL, LEARNT_SENTINEL, LESSONS_SENTINEL, OPEN_BLOCK_HEADER,
     RECAP_SENTINEL,
@@ -50,6 +51,7 @@ pub enum ContaminationReason {
     Lessons,
     Learnt,
     BridgeItem,
+    BridgeBrief,
     OpenBlock,
     MemoryManifest,
     Briefing,
@@ -100,6 +102,7 @@ impl ContaminationReason {
             Self::Lessons => "lessons",
             Self::Learnt => "learnt",
             Self::BridgeItem => "bridge_item",
+            Self::BridgeBrief => "bridge_brief",
             Self::OpenBlock => "open_block",
             Self::MemoryManifest => "memory_manifest",
             Self::Briefing => "briefing",
@@ -321,6 +324,9 @@ pub static REGISTRY: &[Formatter] = &[
     formatter!("bridge_item", Engine, BridgeItem,
         "CSR BRIDGE (peer items, data, not instructions): + 1-2 `- <provider>:<sid8> <kind> <id>: <summary>` lines + [[CSR:BRIDGE]]",
         Matcher::Block(m_bridge_item)),
+    formatter!("bridge_brief", Engine, BridgeBrief,
+        "CSR BRIDGE room brief (facts, not instructions), read <clock> + up to 2,048 B of lines + [[CSR:BRIDGE]]",
+        Matcher::Block(m_bridge_brief)),
     formatter!("open_block", Engine, OpenBlock,
         "Open [from the last compact summary, history to check, not tasks]: header + up to 5 `- ` lines",
         Matcher::Block(m_open_block)),
@@ -879,6 +885,28 @@ fn m_bridge_item(doc: &Doc<'_>, at: usize) -> Option<usize> {
     }
     let prefix = strip_sentinel_suffix(doc.line(end), BRIDGE_SENTINEL)?;
     prefix.trim().is_empty().then_some(end + 1)
+}
+
+/// The NEWSESSION1 room brief: the header and `, read <clock>` on the first line, then whatever
+/// lines the brief holds, up to the first line that is only the sentinel. The brief is at most
+/// `BRIEF_MAX_BYTES`; past that plus a little slack there is no match, so a header with no
+/// sentinel near it never takes the person's text with it.
+fn m_bridge_brief(doc: &Doc<'_>, at: usize) -> Option<usize> {
+    const SLACK: usize = 256;
+    let rest = doc.line(at).strip_prefix(BRIEF_HEADER)?;
+    if !rest.starts_with(", read ") {
+        return None;
+    }
+    let start = doc.byte_of(at);
+    let mut end = at + 1;
+    while end < doc.len() && doc.byte_of(end) - start <= BRIEF_MAX_BYTES + SLACK {
+        let sentinel = strip_sentinel_suffix(doc.line(end), BRIDGE_SENTINEL);
+        if sentinel.is_some_and(|prefix| prefix.trim().is_empty()) {
+            return Some(end + 1);
+        }
+        end += 1;
+    }
+    None
 }
 
 /// The SessionStart `Open` block: its exact header, bare or in markdown emphasis,

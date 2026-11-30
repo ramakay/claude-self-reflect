@@ -41,14 +41,15 @@ const ASK_BYTES: usize = 160;
 const AGENTS_WRAPPER: &str = "# AGENTS.md instructions";
 
 /// A local clock time, `HH:MM TZ` (the owner reads Pacific; the machine runs in it).
+/// It reads the zone through `recall::date`, so the contamination canary's fixture rows hold the
+/// same bytes in every zone.
 fn clock(at: f64) -> String {
-    chrono::DateTime::from_timestamp(at as i64, 0)
-        .map(|t| {
-            t.with_timezone(&chrono::Local)
-                .format("%H:%M %Z")
-                .to_string()
-        })
-        .unwrap_or_else(|| "unknown time".into())
+    let text = crate::companion::recall::date(at, "%H:%M %Z");
+    if text.is_empty() {
+        "unknown time".into()
+    } else {
+        text
+    }
 }
 
 /// The owner's newest asks: distinct prompts typed in this room's interactive sessions that are
@@ -248,6 +249,43 @@ pub(crate) struct BriefView {
     /// Codex and agy only: the command that opens the CSR pane in a second terminal, for a
     /// session outside herdr (design section 5). Claude Code keeps its own pane.
     pub pane: Option<String>,
+}
+
+/// A full brief view with fixed values: the contamination canary renders it, and the import
+/// scrub's tests start from it, so both follow the real format.
+pub(crate) fn sample_view() -> BriefView {
+    BriefView {
+        read_at: 1_795_730_000.0,
+        room: "r_0123456789ab".into(),
+        you: Party::of(Provider::Claude, "e8804001-aaaa"),
+        mode: Mode::Interactive,
+        lead: Some(LeadPart {
+            who: Party::of(Provider::Codex, "01a21ac7-ffff"),
+            standing: Standing::Live,
+            mode: Mode::Interactive,
+            last_active: 1_795_729_900.0,
+            driver: None,
+        }),
+        owner: Some(OwnerPart {
+            who: Party::of(Provider::Claude, "e8804001-aaaa"),
+            at: 1_795_729_950.0,
+            this_session: true,
+        }),
+        runs: vec![RunPart {
+            label: "worker one".into(),
+            provider: Provider::Agy,
+            state: "running".into(),
+        }],
+        runs_live: 1,
+        tasks: vec![TaskPart {
+            task: "b1_0123456789abcdef".into(),
+            status: "open".into(),
+        }],
+        asks: vec!["Ship the scrub, then `stop` after \"one\" commit".into()],
+        verdict: Verdict::Follow,
+        next: "Next: follow the lead.".into(),
+        pane: None,
+    }
 }
 
 /// The room brief for `me`, or `None` when no brief is due (see the module notes). Reads only.

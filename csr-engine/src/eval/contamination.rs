@@ -494,6 +494,13 @@ pub fn engine_outputs() -> Vec<Output> {
         crate::bridge::item::format_injection(&[bridge_sample]).expect("bridge item formats"),
     ));
 
+    out.push(output(
+        "bridge-brief",
+        "bridge_brief",
+        R::BridgeBrief,
+        crate::bridge::brief::render(&crate::bridge::brief::sample_view()),
+    ));
+
     // Tier-0 blocks: CONTINUUM with and without NEXT/TODOS, anchors with and
     // without names, and the recap-backed form.
     let tier0 = |ep: &crate::hooks::stop::Episode, verdicts: &[(String, AnchorVerdict)]| {
