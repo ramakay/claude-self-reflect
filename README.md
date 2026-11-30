@@ -185,7 +185,7 @@ Setup installs one plugin for both and does not choose between them: the plugin 
 
 The cards: Where the work stands, This session, Context, Agents, Bridge overview, Bridge, Monologue, Changes, What confused the agent (Same page? takes its place when the dreamer has a reading), Should be a skill / memory / tool, and CSR performance. What each one shows is in the [archive](docs/README-archive.md#the-companion-pane-cards).
 
-The Bridge is off until you turn it on at setup or with `csr-engine companion bridge on`. See [The Bridge](https://ramakay.github.io/claude-self-reflect/docs/#/docs/bridge).
+The Bridge is on by default from 10.1.3. Setup asks once and says what it shares. Turn it off with `csr-engine companion bridge off` (or `CSR_NO_BRIDGE=1`). See [The Bridge](https://ramakay.github.io/claude-self-reflect/docs/#/docs/bridge).
 
 How the companion runs and how to build from source are in the [archive](docs/README-archive.md#install-details).
 
