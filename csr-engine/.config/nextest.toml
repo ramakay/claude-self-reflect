@@ -1,0 +1,54 @@
+# nextest config for csr-engine (cargo-nextest 0.9.151 on the Studio; flaky-result needs 0.9.131+).
+# Used by the Studio pre-commit hook (.githooks/pre-commit) and the integration gate scripts, both of
+# which run `cargo nextest run` from this directory. CI (.github/workflows/ci.yml) runs `cargo test`
+# and never reads this file. `--cargo-profile gate` is a cargo profile, not a nextest profile, so the
+# nextest profile in use is `default`; any custom profile inherits default's overrides.
+#
+# Nothing retries by default: every test not named below fails on its first failure.
+# Passing --retries or --flaky-result (or NEXTEST_RETRIES / NEXTEST_FLAKY_RESULT) turns the override off.
+
+[profile.default]
+retries = 0
+flaky-result = "fail"
+
+# Load-sensitive tests: each failed once inside a busy gate or commit run (other test binaries
+# running at the same time) and passed on a later run. A retry rides out the load; a test that fails
+# three times in a row still fails. Do not add a test here without a log line showing a timing,
+# latency or load failure and a clean pass afterwards, and do not add a test that fails on logic.
+#
+# bridge_claude thousand_run_latency_miss_path_and_hit_path_under_25ms_p99
+#   Hit-path p99 bar of 25 ms. Failed at 67.6 ms in the full gate:
+#   .plans/bridge-10.1.3/integration-nextest-c5b8287d.log:6972 ("hit-path p99 exceeded 25ms: 67.6305ms").
+#   Passed 3 of 3 alone: integration-gate-c5b8287d.log:20-22. Also 104.9 ms in a hook run:
+#   /tmp/throwaway/integ/commitA3.log:1723.
+# bridge_node_status ready
+#   Pane frame missed the "ready" node in the full gate (integration-nextest-c5b8287d.log:7034-7049),
+#   1.0 s. Passed 3 of 3 alone (integration-gate-c5b8287d.log:23-25). It fails only under full-gate
+#   load; the mechanism is not identified. Re-check it if it ever fails alone.
+# bridge_e2e thousand_event_latency_source_to_pane_and_hook_budget
+#   Hook hit-path p99 bar of 25 ms. Failed at 27.7 ms (/tmp/throwaway/ysk-commit2.txt:2894-2897, 28 s run)
+#   and at 83.4 ms (/tmp/throwaway/ysk-commit4.txt:2925-2928, 54 s run, slow companion_instrument
+#   tests running beside it). Passed in the later hook runs ysk-commit5.txt:2717 and ysk-commit6.txt:2820.
+# bridge_e2e retained_latency::thousand_event_latency_with_retained_history_decisions
+#   Same bar, same cause, same run as the one above: 81.0 ms hook hit p99 in
+#   /tmp/throwaway/ysk-commit4.txt:2953-2956 (62.8 s). Passed in ysk-commit2.txt:2904 and ysk-commit6.txt:2867.
+# bridge_subagents_pane t9_ps_lists_children_after_the_runs_and_leaves_run_rows_alone
+#   age_secs is read from the wall clock, so two reads that straddle a second boundary differ by one:
+#   "run rows changed", age_secs 2398 against 2397, /tmp/throwaway/ysk-commit5.txt:2665-2690.
+#   Passed in the next hook run, ysk-commit6.txt:2660.
+# hooks::session_start::tests::session_tests::session_start_marks_off_branch_receipts_and_never_names_the_dirty_tree
+#   Reads a real git repo through recap_git::probe, whose git calls time out at 150 ms each (src/hooks/recap_git.rs:19-23)
+#   and fail open to "nothing to say". The recap came back without the "not on main" marks,
+#   /tmp/throwaway/ysk-commit3.txt:2231-2256 (2.45 s against 0.16 s on a pass). Passed in ysk-commit4.txt:2186,
+#   ysk-commit5.txt:2189 and ysk-commit6.txt:2185.
+[[profile.default.overrides]]
+filter = '''
+  (binary(=bridge_claude) & test(=thousand_run_latency_miss_path_and_hit_path_under_25ms_p99))
+  | (binary(=bridge_node_status) & test(=ready))
+  | (binary(=bridge_e2e) & test(=thousand_event_latency_source_to_pane_and_hook_budget))
+  | (binary(=bridge_e2e) & test(=retained_latency::thousand_event_latency_with_retained_history_decisions))
+  | (binary(=bridge_subagents_pane) & test(=t9_ps_lists_children_after_the_runs_and_leaves_run_rows_alone))
+  | test(=hooks::session_start::tests::session_tests::session_start_marks_off_branch_receipts_and_never_names_the_dirty_tree)
+'''
+retries = 2
+flaky-result = "pass"
