@@ -51,6 +51,15 @@ pub enum Commands {
         #[command(subcommand)]
         command: LeadCommand,
     },
+    /// Print the room brief a session gets at its first prompt. Reads only: no enroll, no stamp.
+    Brief {
+        /// Print the parts as JSON: lead, owner, runs, tasks, asks and the next step.
+        #[arg(long)]
+        json: bool,
+        /// The session to brief, as provider:session. Default: the agent this shell runs under.
+        #[arg(long)]
+        session: Option<String>,
+    },
     /// Launch a detached worker in a dedicated worktree.
     Run(Start),
     /// Continue the same conversation by its captured id.
@@ -267,6 +276,7 @@ pub(super) fn run_with_message_io(
             );
             Ok(())
         }
+        Commands::Brief { json, session } => brief_cmd(keep, session.as_deref(), *json),
         Commands::Run(s) => {
             let (w, new_tree) = if let Some(w) = &s.worktree {
                 (w.canonicalize()?, None)
@@ -401,6 +411,178 @@ pub(super) fn run_with_message_io(
             evidence(&state::read(keep, run)?, name, command)
         }
     }
+}
+
+/// Prompt text of the owner, one line, secrets scrubbed; `Details withheld` on a hit.
+fn brief_clean(raw: &str, max: usize) -> String {
+    super::sanitize::sanitize_body(raw, false)
+        .ok()
+        .map(|(s, _)| {
+            let line = s.split_whitespace().collect::<Vec<_>>().join(" ");
+            super::item::truncate_utf8(&line, max).to_owned()
+        })
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Details withheld".into())
+}
+
+/// The owner's newest 3 distinct prompts in `room`, from interactive sessions only. Never a
+/// headless lead's prompt and never the `# AGENTS.md instructions` wrapper (design section 3).
+fn brief_asks(db: &super::store::BridgeStore, room: &str) -> Result<Vec<String>> {
+    let rows: Vec<String> = db.with_conn(|conn| {
+        let mut stmt = conn.prepare(
+            "SELECT t.prompt FROM bridge_turns t
+             JOIN bridge_presence p ON p.session = t.session
+             WHERE t.room = ?1 AND p.mode = 'interactive' AND t.prompt IS NOT NULL
+               AND t.prompt NOT LIKE '# AGENTS.md instructions%'
+             ORDER BY t.updated_at DESC LIMIT 24",
+        )?;
+        let rows = stmt
+            .query_map([room], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    })?;
+    let mut asks: Vec<String> = Vec::new();
+    for prompt in rows {
+        let text = brief_clean(&prompt, 160);
+        if !asks.contains(&text) {
+            asks.push(text);
+        }
+        if asks.len() == 3 {
+            break;
+        }
+    }
+    Ok(asks)
+}
+
+/// Open tasks of `room`, newest update first: the latest status per task name that is not a
+/// finished one (the list `routing_tasks::completed` uses).
+fn brief_tasks(
+    db: &super::store::BridgeStore,
+    room: &str,
+    now: f64,
+) -> Result<Vec<(String, String)>> {
+    let rows: Vec<String> = db.with_conn(|conn| {
+        let mut stmt = conn.prepare(
+            "SELECT data FROM bridge_items
+             WHERE room = ?1 AND kind = 'task' AND expires_at > ?2 ORDER BY seq",
+        )?;
+        let rows = stmt
+            .query_map(rusqlite::params![room, now], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    })?;
+    let mut latest: Vec<(String, String)> = Vec::new();
+    for raw in rows {
+        let data: serde_json::Value = serde_json::from_str(&raw).unwrap_or_default();
+        let Some(label) = data["task"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let Some(status) = data["status"].as_str().or_else(|| data["verb"].as_str()) else {
+            continue;
+        };
+        let status = status.trim().to_ascii_lowercase();
+        if matches!(status.as_str(), "" | "raise" | "flag") {
+            continue;
+        }
+        latest.retain(|(l, _)| l != label);
+        latest.push((label.to_owned(), status));
+    }
+    latest.retain(|(_, status)| {
+        !matches!(
+            status.as_str(),
+            "accept"
+                | "accepted"
+                | "complete"
+                | "completed"
+                | "done"
+                | "installed"
+                | "merged"
+                | "verified"
+        )
+    });
+    latest.reverse();
+    Ok(latest)
+}
+
+/// `bridge brief`: print what a session's first prompt carries. Writes nothing: it does not
+/// enroll, stamp `human_at` or mark the session briefed.
+fn brief_cmd(keep: &Path, session: Option<&str>, json: bool) -> Result<()> {
+    use super::standing::{self, Standing, Verdict};
+    use super::store::{self as st, Mode};
+    ensure!(super::scope::is_enabled(keep), "The bridge is disabled.");
+    let (room, origin) = state::identity(&std::env::current_dir()?, keep, session)?;
+    let db_path = st::default_path(keep);
+    let db = st::BridgeStore::open(&db_path)?;
+    let now = st::now_secs();
+    let presence = st::read_presence(&db_path, &room)?
+        .into_iter()
+        .find(|p| p.session == origin.session);
+    let mode = presence.as_ref().map_or(Mode::Interactive, |p| p.mode);
+    let block = super::brief::build(keep, &db, &room, &origin, mode, now)?;
+    if !json {
+        match block {
+            Some(text) => println!("{}", text.trim_end()),
+            None => println!(
+                "No room brief: this room has nothing to brief (solo, bridge off or no consent)."
+            ),
+        }
+        return Ok(());
+    }
+    let lead = standing::standing(keep, &db, &room, now)?;
+    let next = match standing::verdict(lead.as_ref(), &origin, mode) {
+        Verdict::Follow => "follow",
+        Verdict::Take => "take",
+        Verdict::Resume => "resume",
+        Verdict::HeadlessNoTake => "headless_no_take",
+    };
+    let lead_json = lead.as_ref().map(|l| {
+        json!({
+            "label": l.label,
+            "provider": l.origin.provider.as_str(),
+            "session": l.origin.session,
+            "standing": match l.standing {
+                Standing::Live => "live",
+                Standing::BetweenTurns => "between_turns",
+                Standing::Gone => "gone",
+            },
+            "last_active": l.last_active,
+            "mode": l.mode.as_str(),
+            "driver": l.driver.as_ref().map(|d| json!({"provider": d.provider.as_str(), "session": d.session})),
+        })
+    });
+    let owner = db
+        .human_window(&room)?
+        .map(|(session, at)| json!({"session": session, "at": at}));
+    let runs: Vec<_> = state::list(keep)?
+        .into_iter()
+        .filter(|r| r.room == room && state::alive(r))
+        .map(|r| json!({"lane": r.lane, "run": r.id, "label": r.label, "state": observed(&r)}))
+        .collect();
+    let tasks: Vec<_> = brief_tasks(&db, &room, now)?
+        .into_iter()
+        .map(|(task, status)| json!({"task": brief_clean(&task, 80), "status": status}))
+        .collect();
+    println!(
+        "{}",
+        json!({
+            "room": room,
+            "session": format!("{}:{}", origin.provider.as_str(), origin.session),
+            "mode": mode.as_str(),
+            "briefed_at": presence.as_ref().and_then(|p| p.briefed_at),
+            "lead": lead_json,
+            "owner": owner,
+            "runs": runs,
+            "tasks": tasks,
+            "asks": brief_asks(&db, &room)?,
+            "next": next,
+            "block": block,
+        })
+    );
+    Ok(())
 }
 
 fn write_lead_message(keep: &Path, r: &mut Run, text: &str, question: Option<&str>) -> Result<()> {
