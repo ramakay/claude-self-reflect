@@ -63,6 +63,12 @@ pub(super) struct RoomLead {
     blocked_since: Option<f64>,
     #[serde(default)]
     recovering: BTreeMap<String, f64>,
+    /// NEWSESSION1: how the lead runs, written only by `take`. An older record has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) mode: Option<store::Mode>,
+    /// NEWSESSION1: the live session that started a headless lead, written only by `take`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) driver: Option<Origin>,
 }
 
 fn take_lock(keep: &Path, room: &str, force: bool) -> Result<File> {
@@ -267,6 +273,8 @@ fn new_record(lead: Origin, since: f64) -> RoomLead {
         force_hold: false,
         blocked_since: None,
         recovering: BTreeMap::new(),
+        mode: None,
+        driver: None,
     }
 }
 
