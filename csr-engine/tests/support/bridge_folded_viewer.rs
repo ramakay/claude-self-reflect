@@ -104,7 +104,7 @@ fn crowded_bridge_puts_the_viewer_at_the_hub_and_omits_the_marker_for_an_absent_
                     assert_eq!(markers.len(), 1);
                     let marker = markers[0];
                     let hub = metrics.text_runs.iter().find(|r| {
-                        r.4.starts_with("Claude")
+                        (r.4.starts_with("Claude") || r.4.starts_with("claude-"))
                             && (r.0 + r.2 - marker.0 - marker.2).abs() < 12.
                             && (45. ..75.).contains(&(r.1 - marker.1))
                     });
@@ -115,7 +115,12 @@ fn crowded_bridge_puts_the_viewer_at_the_hub_and_omits_the_marker_for_an_absent_
                 } else {
                     assert!(markers.is_empty(), "the page unexpectedly marked a viewer");
                 }
-                let labels = |expected: &str| metrics.text_runs.iter().any(|r| r.4 == expected);
+                // A named node reads "<name> · <label>" in Nodes and "<vendor> · <model>" in the
+                // map (T1.6), so a label may end a run.
+                let labels = |expected: &str| {
+                    (metrics.text_runs.iter())
+                        .any(|r| r.4 == expected || r.4.ends_with(&format!(" · {expected}")))
+                };
                 assert!(
                     labels("Codex (Sol)") || labels("(Sol)") || labels("Codex (Sol) · lead"),
                     "the Codex lead label must fit"

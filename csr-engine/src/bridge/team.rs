@@ -247,11 +247,12 @@ pub fn claude_registry_name(home: &Path, session: &str) -> Option<String> {
         .map(|(_, name)| name)
 }
 
-/// Session files under `<claude_dir>/sessions` that parse as JSON-or-not but carry no
-/// `sessionId` and `name`, counted once per file version per process. The daemon adds the count
-/// to `aux_schema_miss:cc_session_name` beside its history ingest.
+/// Session files under `<claude_dir>/sessions` that do not parse or carry no `sessionId` and
+/// `name`, counted once per file per process: Claude Code rewrites these files on every status
+/// change, so a per-version count would grow without bound. The daemon adds the count to
+/// `aux_schema_miss:cc_session_name` beside its history ingest.
 pub fn new_claude_name_misses(claude_dir: &Path) -> usize {
-    static SEEN: OnceLock<Mutex<HashSet<(PathBuf, SystemTime)>>> = OnceLock::new();
+    static SEEN: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
     let Some(home) = claude_dir.parent() else {
         return 0;
     };
@@ -262,7 +263,7 @@ pub fn new_claude_name_misses(claude_dir: &Path) -> usize {
     claude_entries(home)
         .into_iter()
         .filter(|(_, _, entry)| entry.is_none())
-        .filter(|(path, (at, _), _)| seen.insert((path.clone(), *at)))
+        .filter(|(path, _, _)| seen.insert(path.clone()))
         .count()
 }
 

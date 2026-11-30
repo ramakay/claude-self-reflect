@@ -432,6 +432,10 @@ fn bridge_off_vendor_usage_and_room_now_labels_and_tap_to_bridge_work() {
         "expected Bridge card on top when live run is active: {:?}",
         m.cards
     );
+    // The full header (HEADER1) fits this rich pane: nothing cut, nothing drawn past its card.
+    assert_eq!(m.cards[0].title, "header");
+    assert!(m.clipped.is_none(), "clipped: {:?}", m.clipped);
+    assert!(m.overdrawn.is_empty(), "overdrawn: {:?}", m.overdrawn);
     // Labels in words without (model unknown), without glued +N / ×2, and with honest Neon spacing.
     assert!(!all.contains("model unknown"), "{all}");
     assert!(!all.contains("×2"), "{all}");

@@ -710,12 +710,15 @@ fn check_codex_lead(fx: &Fx, case: &str) {
     for theme in [Theme::Dark, Theme::Light] {
         let (home, bridge) = pages(fx, theme, case);
         assert!(
-            bridge.iter().any(|s| s == "Codex (Astra) · lead"),
+            bridge.iter().any(|s| s.ends_with("Codex (Astra) · lead")),
             "the Codex lead needs its lead word in Nodes: {bridge:?}"
         );
         assert!(bridge.iter().any(|s| s == "you are here"), "{bridge:?}");
+        // A named node's map line is "<vendor> · <model> · lead" (T1.6).
         assert_eq!(
-            bridge.iter().filter(|s| *s == "lead").count(),
+            (bridge.iter())
+                .filter(|s| *s == "lead" || s.ends_with(" · lead") && !s.contains(" (Astra)"))
+                .count(),
             1,
             "one lead marker on the map, on the Codex node: {bridge:?}"
         );
@@ -765,8 +768,9 @@ fn s2b_the_header_says_what_it_counts() {
 fn s2b_a_claude_peer_row_says_whose_it_is() {
     let fx = Fx::new(&[("e06aaf1b-1111-2222-3333-444455556666", Provider::Claude)]);
     let (_, bridge) = pages(&fx, Theme::Dark, "whose");
+    // Its roster name (T1.6; with no registry entry, the short-id fallback) names it.
     assert!(
-        bridge.iter().any(|s| s.ends_with(" · e06aaf1b")),
+        bridge.iter().any(|s| s == "claude-e06a"),
         "the other Claude session is not named: {bridge:?}"
     );
     assert!(

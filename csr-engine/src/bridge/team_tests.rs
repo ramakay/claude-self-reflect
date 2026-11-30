@@ -98,6 +98,20 @@ fn milestone_t1_6_team_sheet_lists_room_and_copies_ids() {
         &keep.join("usage").join(format!("{CLAUDE}.json")),
         &json!({"at": now, "context": {"tokens": 124000, "window": 200000}}).to_string(),
     );
+    // The agy session is a bridge run: the sheet calls it a worker and names the run.
+    let run = "c1fe198e-0000-5000-8000-000000000001";
+    write(
+        &keep.join("bridge-control").join(run).join("state.json"),
+        &json!({
+            "id": run, "lane": "neon", "worktree": "/repo/claude-self-reflect",
+            "directory": keep.join("bridge-control").join(run), "label": "oner-s1",
+            "room": "room", "lead": lead, "task_key": "stage-1", "conversation": AGY,
+            "provider": "agy", "model": "gemini-4-neon-high", "created": now - 300.,
+            "pid": 0, "start": 0, "argv": "", "state": "starting", "detail": "",
+            "last_item": "", "grants": [], "before": [], "after": [], "attempt": 1
+        })
+        .to_string(),
+    );
     let viewer = Viewer {
         session: CLAUDE,
         ..Viewer::default()
@@ -112,10 +126,19 @@ fn milestone_t1_6_team_sheet_lists_room_and_copies_ids() {
         [
             ("astra-01a2", "codex", "lead", false),
             ("anukriti-campaigns-88", "claude", "peer", true),
-            ("oner-kf", "agy", "peer", false),
+            ("oner-kf", "agy", "worker", false),
         ],
         "lead first, then you, then the rest"
     );
+    let worker_run = team[2]
+        .run
+        .as_ref()
+        .expect("a bridge run carries its RunRef");
+    assert_eq!(
+        (worker_run.id.as_str(), worker_run.label.as_str()),
+        (run, "oner-s1")
+    );
+    assert_eq!(team[2].state, "running");
     assert_eq!(team[0].model, "Astra");
     assert_eq!(team[1].ctx_label(), "ctx 62%");
     assert_eq!(team[2].ctx_label(), "ctx --");
@@ -129,7 +152,7 @@ fn milestone_t1_6_team_sheet_lists_room_and_copies_ids() {
         [
             format!("astra-01a2\tCodex\tlead\t{CODEX}\t"),
             format!("anukriti-campaigns-88\tClaude\tyou\t{CLAUDE}\tanukriti-campaigns-88"),
-            format!("oner-kf\tagy\tpeer\t{AGY}\t"),
+            format!("oner-kf\tagy\tworker\t{AGY}\t"),
         ]
     );
     // The pane's sheet is the Bridge popup's team item: its title, rows and `c` text.
@@ -148,13 +171,25 @@ fn milestone_t1_6_team_sheet_lists_room_and_copies_ids() {
     let headings: Vec<&str> = view.sections.iter().map(|s| s.heading.as_str()).collect();
     assert_eq!(headings, ["astra-01a2", "anukriti-campaigns-88", "oner-kf"]);
     assert_eq!(view.sections[1].meta, "you");
+    assert_eq!(view.sections[2].meta, "worker");
     for (section, sid) in view.sections.iter().zip([CODEX, CLAUDE, AGY]) {
         assert!(
-            section.rows.iter().any(|r| r.text == format!("id {sid}")),
+            section
+                .rows
+                .iter()
+                .any(|r| r.text.starts_with(&format!("id {sid}"))),
             "{sid}: {:?}",
             section.rows
         );
     }
+    assert!(
+        view.sections[2]
+            .rows
+            .iter()
+            .any(|r| r.text == format!("id {AGY} · run oner-s1 {run}")),
+        "the worker row names its run: {:?}",
+        view.sections[2].rows
+    );
 
     // The brief's data names the same team.
     let brief = crate::bridge::brief::view(

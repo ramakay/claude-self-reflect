@@ -357,13 +357,17 @@ fn check(case: &str, first: &str, second: Option<&str>) {
             }
             if matches!(case, "running" | "working") {
                 let map_role = if page == "home" { "worker" } else { "builder" };
+                // A named node's smaller line is "<vendor> · <role>" (T1.6).
+                let suffix = format!(" · {map_role}");
                 assert!(
-                    shown.contains(&map_role),
+                    shown.iter().any(|s| *s == map_role || s.ends_with(&suffix)),
                     "{case}/{page}/{color}: {map_role} map role missing: {shown:?}"
                 );
                 if page == "bridge" {
                     assert!(
-                        shown.contains(&"Codex (fixture) · worker"),
+                        shown
+                            .iter()
+                            .any(|s| s.ends_with("Codex (fixture) · worker")),
                         "{case}/{page}/{color}: worker identity missing from Nodes: {shown:?}"
                     );
                 }
