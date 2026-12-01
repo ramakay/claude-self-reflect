@@ -63,6 +63,10 @@ The Bridge: Claude Code, Codex and Antigravity (`agy`) can pass short notes to e
 - `scripts/install.sh` asks the model limits question (macOS) and the Bridge question after a yes at "Run setup now?", and the automatic hand-off question when the Bridge is on or being turned on. Each is asked once. The Bridge question ("Keep the live bridge on? [Y/n]") is yes unless you type `n`; the other two are no unless you type yes. The answers reach setup as `CSR_MODEL_LIMITS_CONSENT`, `CSR_BRIDGE_CONSENT` and `CSR_AUTO_HANDOFF_CONSENT`. With `CSR_AUTO_SETUP=1` none is asked.
 - **Setup on a busy database.** Setup no longer stops with "database is locked" when the daemon, MCP servers or panes hold the database. Writes that upgrade a read now take the lock up front and wait their turn; a step that still finds the database held prints one warning line and setup goes on.
 
+### Daemon
+
+- **Less disk writing from the health check (#326).** The six-hourly duplicate count used `COUNT(DISTINCT content)`, which made SQLite build a temporary copy of every chunk's text; on a large corpus it spilled to disk, about 1.2 GB per run in the report on #326. It now keeps a 16-byte digest per row in memory and writes nothing. If you set `CSR_NO_HEALTH=1` to avoid this, you can remove it.
+
 ### Docs
 
 - New page: "The Bridge". The features, privacy, installation, upgrading, configuration, MCP tools, CLI, hooks and troubleshooting pages cover the Bridge, the new limits readings and agy sessions.
