@@ -11,7 +11,7 @@
 //!   (`aux_schema_miss:cc_session_name`). Then the transcript's `/rename` title, then its
 //!   ai-title (the pane passes both for its own session), then `claude-<id[:4]>`.
 //! - Codex: `~/.codex/session_index.jsonl` `thread_name` by `id`, the newest line winning (Codex
-//!   appends a line per rename), then `codex-<id[:4]>`.
+//!   appends a line per rename), then `codex-<id[-4:]>` (a UUIDv7 starts with the clock).
 //! - agy: `~/.gemini/antigravity-cli/conversation_summaries.db` `title`, then `agent_name`, by
 //!   `conversation_id`, opened read-only; then `neon-<id[:4]>`. An empty string is no name.
 //!
@@ -137,6 +137,7 @@ fn clean_name(s: &str) -> Option<String> {
     (!s.is_empty()).then(|| super::item::truncate_utf8(s, 80).to_owned())
 }
 
+/// The first four alphanumerics of an id.
 fn short4(session: &str) -> String {
     session
         .chars()
@@ -145,14 +146,29 @@ fn short4(session: &str) -> String {
         .collect()
 }
 
-/// The fallback name: `claude-1a2b`, `codex-1a2b` or `neon-1a2b`.
+/// The last four alphanumerics of an id.
+fn tail4(session: &str) -> String {
+    let mut tail: Vec<char> = session
+        .chars()
+        .rev()
+        .filter(char::is_ascii_alphanumeric)
+        .take(4)
+        .collect();
+    tail.reverse();
+    tail.into_iter().collect()
+}
+
+/// The fallback name: `claude-1a2b`, `codex-9f3c` or `neon-1a2b`. Claude and agy ids are random
+/// from the first character, so the name takes the first four. Codex ids are UUIDv7: the first
+/// characters are the clock (every Codex session of a few days begins `01a2`), so the name takes
+/// the last four, which are random bits.
 pub fn fallback_name(provider: Provider, session: &str) -> String {
-    let word = match provider {
-        Provider::Claude => "claude",
-        Provider::Codex => "codex",
-        Provider::Agy => "neon",
+    let (word, id) = match provider {
+        Provider::Claude => ("claude", short4(session)),
+        Provider::Codex => ("codex", tail4(session)),
+        Provider::Agy => ("neon", short4(session)),
     };
-    format!("{word}-{}", short4(session))
+    format!("{word}-{id}")
 }
 
 /// A session's name and where it came from. Never fails.
@@ -764,22 +780,48 @@ pub fn solo(home: &Path, viewer: Viewer<'_>) -> TeamMember {
     }
 }
 
-/// The roster as plain text, one line per session:
-/// `name<TAB>vendor<TAB>role<TAB>session-id<TAB>SendMessage-name`.
+/// How a pasted row says to reach a session by its name: Claude Code's `SendMessage` tool.
+const REACH_SEND_MESSAGE: &str = "SendMessage";
+/// How a pasted row says to reach a session by its bridge address: the `to` field of
+/// `csr_bridge_publish`, which takes the exact session id.
+const REACH_BRIDGE: &str = "csr_bridge_publish to=<address>";
+/// A worker run that has no conversation yet is listed under its run id, which is no enrolled
+/// bridge session, so nothing can be delivered to it.
+const REACH_NONE: &str = "none yet (the run has no session id)";
+
+impl TeamMember {
+    /// What reaches this session, and the tool that takes it. A Claude session whose name came
+    /// from the registry is reached by that name (what `SendMessage` takes); every other session,
+    /// Claude without a registry name included, by its bridge address: the exact session id
+    /// `csr_bridge_publish` accepts as `to` (the bridge never resolves a name). A worker run
+    /// listed only by its run id has neither.
+    pub fn address(&self) -> (&str, &'static str) {
+        match self.send_name.as_deref() {
+            Some(name) if self.provider == "claude" => (name, REACH_SEND_MESSAGE),
+            _ if self.run.as_ref().is_some_and(|r| r.id == self.session) => ("", REACH_NONE),
+            _ => (&self.session, REACH_BRIDGE),
+        }
+    }
+}
+
+/// The roster as plain text for a sheet, a header line then one line per session, all
+/// tab-separated: `name vendor role session-id address reach-with`. The `address` column is the
+/// one to use to reach the session, with the tool named in `reach-with`.
 pub fn copy_text(members: &[TeamMember]) -> String {
-    members
-        .iter()
-        .map(|m| {
-            format!(
-                "{}\t{}\t{}\t{}\t{}\n",
-                m.name,
-                m.vendor(),
-                m.role_word(),
-                m.session,
-                m.send_name.as_deref().unwrap_or("")
-            )
-        })
-        .collect()
+    let mut out = String::from(
+        "name\tvendor\trole\tsession-id\taddress (use this column to reach the session)\treach-with\n",
+    );
+    for m in members {
+        let (address, reach) = m.address();
+        out.push_str(&format!(
+            "{}\t{}\t{}\t{}\t{address}\t{reach}\n",
+            m.name,
+            m.vendor(),
+            m.role_word(),
+            m.session,
+        ));
+    }
+    out
 }
 
 /// `csr-engine companion bridge team [--json]`: the room's team for `cwd`. Reads only.
