@@ -474,7 +474,9 @@ test("a fork's origin is on its next, not in the event: the relay posts it besid
   })
   await $.session.start(START as never)
   const asked = only(seen.posts, '/event').find(p => p.body.k === 'fork')
-  expect(asked?.body.origin).toEqual({ plugin: 'csr-companion', tier: 'user' })
+  // Claude Code 2.1.333 added pluginId (and isOfficial where it applies) to next.origin; the engine
+  // reads plugin and tier by name, so the seat is those two, whatever else the host adds.
+  expect(asked?.body.origin).toMatchObject({ plugin: 'csr-companion', tier: 'user' })
   expect(asked?.body.e).toEqual({ prompt: 'p' }) // the event does not carry it
   expect(forked).toEqual([{ prompt: 'p' }]) // and neither does the call that goes on
   // another hook posts the body it always did, whatever its next carries
