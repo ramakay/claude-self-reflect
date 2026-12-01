@@ -27,6 +27,16 @@ Configured in `~/.claude/settings.json` via `csr-engine hook install --apply`.
 | CSR_NO_TIMING_DETAIL | — | Set to `1` to turn off the prompt detail lines in hook-timing.log; timing lines stay on |
 | CSR_NO_CODEX_MCP | — | Set to `1` and `csr-engine setup` does not register the MCP server with Codex (`codex mcp add`) when the `codex` CLI is installed |
 | CSR_NO_PROMPT_GATE | — | Set to `1` to turn off the prompt hook's send gate. With the gate on, a search-based block goes out only when its best ranked score (the `top=` value in hook-timing.log) is 0.45 or more and 3 or more past-conversation items fit in it. Otherwise the hook sends nothing and logs `reason=below_floor` or `reason=thin_pool`. The daemon must run with the same value as the hook: when they differ, the daemon does not answer the prompt |
+| CSR_NO_BRIDGE | — | Set to `1` to stop the Bridge in that process. See [The Bridge](#/docs/bridge) |
+| CSR_BRIDGE_CONSENT | — | `yes` or `no`: the installer's answer to the Bridge question, passed to setup |
+| CSR_MODEL_LIMITS_CONSENT | — | `yes` or `no`: the installer's answer to the model limits question (macOS) |
+| CSR_AUTO_HANDOFF_CONSENT | — | `yes` or `no`: the installer's answer to the automatic lead hand-off question |
+| CSR_NO_CLAUDE_QUOTA | — | Set to `1`: the pane does not read Claude's per-model limits |
+| CSR_NO_AGY | — | Set to `1`: the pane does not read agy's usage |
+| CSR_AGY_BIN | — | Path to the `agy` binary for the usage reading |
+| CSR_READER | — | `neon` selects the Neon reader for this process; the file `~/.claude-self-reflect/csr-companion/reader` sets it for all |
+| CSR_NO_NEON | — | Set to `1`: the Neon reader stays off |
+| CSR_NO_PANE | — | Set to `1`: no pane opens for a Codex or agy session inside herdr |
 
 ### Code map
 

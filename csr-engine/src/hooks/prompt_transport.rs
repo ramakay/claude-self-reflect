@@ -263,6 +263,11 @@ pub fn run_client(db_path: &Path, projects_dir: &Path, started: Instant) {
     let stdin_started = Instant::now();
     let mut input = super::read_stdin_json();
     let stdin_elapsed = stdin_started.elapsed();
+    // A forward with no words of the person's own is a machine prompt and leaves just below,
+    // before any handler runs: keep a forwarded side-agent note here, ahead of that exit.
+    if let Some(data_dir) = db_path.parent() {
+        crate::companion::ysk::capture_forward(data_dir, &input);
+    }
     let dispatch = pre_dispatch(
         db_path,
         input.source.as_deref(),
@@ -284,6 +289,9 @@ pub fn run_client(db_path: &Path, projects_dir: &Path, started: Instant) {
             .to_string_lossy()
             .into_owned(),
     );
+    // Live bridge Tier 3 prompt delivery (opt-in, ≤ 512 B, 10 ms DB timeout,
+    // flush-before-mark; no-op when bridge is off or subagent).
+    crate::bridge::claude::deliver_on_prompt(db_path, &input);
     let project = crate::search::cross_project::resolve_project_from_cwd(
         input.cwd.as_deref().unwrap_or_default(),
     )
@@ -1866,17 +1874,69 @@ mod endpoint_lock_tests {
     #[test]
     fn r3_endpoint_lock_timeout_closes_the_attempt_descriptor() {
         use std::os::fd::AsRawFd;
+        use std::process::{Command, Stdio};
+
+        // Run only this test in the child so other tests cannot reuse its descriptor.
+        const CHILD_FLAG: &str = "CSR_TEST_ENDPOINT_LOCK_CHILD";
+        const TEST_NAME: &str =
+            "hooks::prompt_transport::endpoint_lock_tests::r3_endpoint_lock_timeout_closes_the_attempt_descriptor";
+        if std::env::var_os(CHILD_FLAG).is_none() {
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST_NAME, "--nocapture"])
+                .env(CHILD_FLAG, "1")
+                .stderr(Stdio::inherit())
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "isolated endpoint lock test failed"
+            );
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            let metrics = stdout
+                .lines()
+                .find(|line| line.starts_with("endpoint lock: contention_wait_ms="))
+                .expect("isolated endpoint lock test did not report its checks");
+            println!("{metrics}");
+            return;
+        }
+
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("held.lock");
         let held = std::fs::File::create(&path).unwrap();
         fs2::FileExt::lock_exclusive(&held).unwrap();
         let attempt = std::fs::File::open(&path).unwrap();
         let fd = attempt.as_raw_fd();
-        let start = std::time::Instant::now();
-        assert!(lock_within(attempt, Duration::from_millis(30)).is_err());
-        assert!(start.elapsed() < Duration::from_millis(200));
-        // SAFETY: fcntl only probes the descriptor and does not take ownership.
-        assert_eq!(unsafe { libc::fcntl(fd, libc::F_GETFD) }, -1);
+        let wait = Duration::from_millis(30);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let start = std::time::Instant::now();
+            let result = lock_within(attempt, wait);
+            let elapsed = start.elapsed();
+            // SAFETY: F_GETFD accepts a raw descriptor and does not take ownership.
+            let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+            let error = std::io::Error::last_os_error();
+            let descriptor_closed = flags == -1 && error.raw_os_error() == Some(libc::EBADF);
+            let _ = tx.send((result, elapsed, descriptor_closed));
+        });
+        let timed = rx.recv_timeout(Duration::from_secs(5));
+        drop(held);
+        let (result, elapsed, descriptor_closed) = timed.expect("lock attempt did not return");
+        worker.join().unwrap();
+        assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+        assert!(
+            elapsed >= wait,
+            "endpoint lock returned before its deadline"
+        );
+        assert!(
+            descriptor_closed,
+            "timed-out attempt kept the lock file open"
+        );
+
+        lock_within(std::fs::File::open(&path).unwrap(), Duration::ZERO).unwrap();
+        println!(
+            "\nendpoint lock: contention_wait_ms={} timeouts=1 descriptor_closed=1 reacquire_attempts=1",
+            elapsed.as_millis()
+        );
     }
 }
 

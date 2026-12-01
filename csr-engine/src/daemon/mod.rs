@@ -1,19 +1,4 @@
-//! Daemon module — background processing for progressive enrichment.
-//!
-//! Runs nine background tasks:
-//! 1. File watcher (existing) — auto-import new JSONL files
-//! 2. Extraction loop (Layer 2) — V3 extraction on imported conversations
-//! 3. Narrator loop (Layer 3) — AI batch narrative generation (if API key set)
-//! 4. Consolidation loop (Layer 4) — Dreamer v1 typed fact extraction from narratives
-//! 5. Dream loop (v10) — periodic `dream_cadence::dream_loop` cycle over the
-//!    witness ledger (see that module for cadence/persistence/cost-discipline)
-//! 6. Release-ancestry loop — precomputes deterministic TAD v2 episode labels
-//! 7. Memory registry loop — periodic metadata-only scan of native memory files (`~/.claude/projects/*/memory/*.md`) into `memory_registry`; never embeds or injects memory content
-//! 8. Provenance backfill loop — one idle-gated structural batch at a time
-//! 9. Import catch-up sweep — reconciles `import_state.file_mtime` against
-//!    the live filesystem once the daemon is idle (then every 30 minutes, also idle-gated),
-//!    recovering files whose watcher import failed with `database is locked` on their
-//!    last write and never got a later notify event (`import::catchup::catchup_sweep`)
+//! Owns the standalone daemon lifecycle and its background work.
 
 pub mod consolidation;
 pub mod dream_cadence;
@@ -409,11 +394,14 @@ impl Daemon {
             })
         };
         tracing::info!("consolidation loop started (Layer 4 — Dreamer v1)");
-
-        // Maintenance loop: hourly, refreshes the cached integrity verdict
-        // (24h TTL — the daemon absorbs the ~10s full check so status calls
-        // never do) and attempts a WAL checkpoint+truncate (long-lived MCP
-        // readers let the WAL grow unbounded otherwise).
+        let agy_meter = crate::companion::agy::spawn_for_daemon(&data_dir, &shutdown);
+        let nightly_backup = crate::nightly_backup::spawn(db_path.clone(), shutdown.clone());
+        let bridge_lead_handle = crate::bridge::lead::spawn_for_daemon(
+            data_dir.join("csr-companion"),
+            self.projects_dir.clone(),
+            shutdown.clone(),
+        );
+        // Hourly integrity verdict refresh and WAL checkpoint.
         let maintenance_handle = {
             let storage = self.storage.clone();
             let shutdown = shutdown.clone();
@@ -443,10 +431,7 @@ impl Daemon {
         };
         tracing::info!("maintenance loop started (integrity cache + WAL checkpoint)");
 
-        // Provenance coverage cache: the statusline prints it, but measuring it
-        // scans every chunk and receipt (6 s on a 900k-chunk store), so the
-        // daemon measures it (30 s after start, then hourly) and
-        // `status --compact` reads the stored row.
+        // Cache the expensive provenance scan for `status --compact`.
         let provenance_cache_handle = {
             let storage = self.storage.clone();
             let shutdown = shutdown.clone();
@@ -1258,13 +1243,17 @@ impl Daemon {
                 }
             })
         };
+        let adapter_engine = Arc::new(crate::engine::Engine::from_parts_with_index_dir(
+            self.storage.clone(),
+            self.embeddings.clone(),
+            self.search.clone(),
+            self.projects_dir.clone(),
+            self.index_dir.clone(),
+        ));
+        let agent_capture =
+            crate::import::agent_transcripts::watch(adapter_engine.clone(), shutdown.clone());
         let codex_rollout_handle = {
-            let engine = Arc::new(crate::engine::Engine::from_parts(
-                self.storage.clone(),
-                self.embeddings.clone(),
-                self.search.clone(),
-                self.projects_dir.clone(),
-            ));
+            let engine = adapter_engine;
             let shutdown = shutdown.clone();
             let heavy_work = heavy_work.clone();
             tokio::spawn(async move {
@@ -1278,15 +1267,7 @@ impl Daemon {
                         dirs::home_dir().map(|home| home.join(".codex/sessions"))
                     };
                     if let Some(root) = codex_root.filter(|root| root.exists()) {
-                        // WP-D low: recheck shutdown at the acquire/handoff
-                        // boundary. A compaction can hold `heavy_work` for
-                        // ~11 min and release it exactly as SIGINT abandons
-                        // that rebuild (`compact_if_marked`'s `select!`) —
-                        // without this recheck, this loop would then pick
-                        // up the freed permit and run a full
-                        // `import_changed_rollouts` pass (which takes no
-                        // shutdown flag of its own) that the daemon's
-                        // shutdown sequence awaits with no timeout.
+                        // Recheck shutdown after waiting behind compaction.
                         let Some(permit) = acquire_heavy_work_unless_shutdown(
                             heavy_work.clone(),
                             shutdown.as_ref(),
@@ -1657,17 +1638,20 @@ impl Daemon {
         // most its unfinished cycle, the same as before with a 5 s timeout.
         use stop_joins::Join;
         let mut joins = vec![
-            // First: stop admitting prompt requests and remove the socket.
             Join::new("prompt", false, prompt_handle),
+            Join::new("agy_meter", false, agy_meter),
+            Join::new("nightly_backup", false, nightly_backup),
             Join::new("index_sync", true, index_sync_handle),
             Join::new("extraction", false, extraction_handle),
             Join::new("consolidation", false, consolidation_handle),
             Join::new("maintenance", false, maintenance_handle),
+            Join::new("bridge_lead", false, bridge_lead_handle),
             Join::new("provenance_cache", false, provenance_cache_handle),
             Join::new("registry", false, registry_handle),
             Join::new("assertions", false, assertions_handle),
             Join::new("plans", true, plans_handle),
             Join::new("codex_rollout", true, codex_rollout_handle),
+            Join::new("agent_capture", true, agent_capture),
             Join::new("catchup", true, catchup_handle),
             Join::new("codex_harness_strip", true, codex_harness_strip_handle),
             Join::new("codex_restamp", false, codex_restamp_handle),

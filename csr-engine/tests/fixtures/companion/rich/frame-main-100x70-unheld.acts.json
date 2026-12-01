@@ -2,8 +2,8 @@
   "0": {
     "key": "instrument:dreams"
   },
-  "11": {
-    "key": "instrument:figure"
+  "10": {
+    "key": "instrument:changes"
   },
   "15": {
     "key": "instrument:agents"
@@ -35,7 +35,7 @@
       ]
     ]
   },
-  "5": {
+  "6": {
     "key": "observe:3:0"
   },
   "69": {
@@ -58,25 +58,27 @@
       ],
       [
         34,
-        42,
-        "i"
+        41,
+        "v"
       ],
       [
-        44,
-        51,
+        43,
+        55,
+        "g"
+      ],
+      [
+        57,
+        64,
         "b"
       ],
       [
-        53,
-        60,
+        66,
+        73,
         "q"
       ]
     ]
   },
-  "7": {
+  "8": {
     "key": "instrument:threads"
-  },
-  "9": {
-    "key": "instrument:changes"
   }
 }

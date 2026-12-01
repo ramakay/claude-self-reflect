@@ -81,7 +81,7 @@ function drive(snippet, env) {
  * Everything a full offline run needs: a tarball holding a stand-in csr-engine,
  * its checksums file, and a `curl` that serves them from disk.
  */
-function buildRelease({ setupWrites, setupRecordsEnv } = {}) {
+function buildRelease({ setupWrites, setupRecordsEnv, handoffState, bridgePrompt } = {}) {
   const root = tempDir('release');
   const dirs = {};
   for (const name of ['fixtures', 'fakebin', 'pkg', 'home', 'installdir', 'outside', 'oldbin']) {
@@ -91,6 +91,22 @@ function buildRelease({ setupWrites, setupRecordsEnv } = {}) {
   mkdirSync(join(dirs.home, '.claude'));
 
   let body = '#!/bin/sh\ncase "$1" in\n  --version) echo "csr-engine 10.1.0" ;;\n';
+  if (handoffState || setupRecordsEnv) {
+    if (handoffState) assert.match(handoffState, /^(off|on)$/);
+    const prompt = bridgePrompt ??
+      'initial|claude\n  Live bridge: on by default. Your Claude Code, Codex and agy sessions in one repo share notes: summaries, diffs, file contents, transcript excerpts and tool output, secrets scrubbed first.\n  It writes CSR hooks and a marked csr:bridge block into: /home/x/.codex/hooks.json, /home/x/.claude/CLAUDE.md.\n  Turn it off with `csr-engine companion bridge off` (or CSR_NO_BRIDGE=1).';
+    assert.doesNotMatch(prompt, /'/);
+    body +=
+      '  companion)\n' +
+      '    test "$2" = bridge || exit 2\n' +
+      '    case "$3" in\n' +
+      '      setup-consent-prompt)\n' +
+      (bridgePrompt ? '' : '        test ! -e "$HOME/.claude-self-reflect/csr-companion/bridge.json" || exit 0\n') +
+      `        printf '%s\\n' '${prompt}' ;;\n` +
+      `      setup-handoff-state) printf '%s\\n' '${handoffState ?? ''}' ;;\n` +
+      '      *) exit 2 ;;\n' +
+      '    esac ;;\n';
+  }
   if (setupWrites) {
     body +=
       '  setup)\n' +
@@ -106,6 +122,9 @@ function buildRelease({ setupWrites, setupRecordsEnv } = {}) {
       '  setup)\n' +
       '    printf "consent=%s\\n" "${CSR_DREAMS_CONSENT-<unset>}" > "$HOME/setup-env.txt"\n' +
       '    printf "limits=%s\\n" "${CSR_MODEL_LIMITS_CONSENT-<unset>}" > "$HOME/setup-limits.txt"\n' +
+      '    printf "bridge=%s\\n" "${CSR_BRIDGE_CONSENT-<unset>}" > "$HOME/setup-bridge.txt"\n' +
+      '    printf "vendors=%s\\n" "${CSR_BRIDGE_CONSENT_VENDORS-<unset>}" > "$HOME/setup-bridge-vendors.txt"\n' +
+      '    printf "handoff=%s\\n" "${CSR_AUTO_HANDOFF_CONSENT-<unset>}" > "$HOME/setup-handoff.txt"\n' +
       // The installer's own variables, which setup would copy into the launch agent.
       '    env | grep -E "^CSR_(VERSION|TARBALL|RELEASE_BASE_URL|CHECKSUMS|TTY)=" > "$HOME/setup-installer-env.txt"\n' +
       '    echo "=== Setup Complete ===" ;;\n';
@@ -212,6 +231,9 @@ function runInstall({ dirs, installDir, extraEnv = {}, pathPrefix = [], args = [
     'CSR_CHECKSUMS',
     'CSR_DREAMS_CONSENT',
     'CSR_MODEL_LIMITS_CONSENT',
+    'CSR_BRIDGE_CONSENT',
+    'CSR_BRIDGE_CONSENT_VENDORS',
+    'CSR_AUTO_HANDOFF_CONSENT',
     'CSR_TTY',
   ]) {
     delete env[name];
@@ -995,5 +1017,125 @@ describe('install.sh: consent pass-through to setup', { skip: !HAVE_SH && 'no /b
     const prompt = readFileSync(tty, 'utf8');
     assert.match(prompt, /Answering yes also turns on dreams/);
     assert.match(prompt, /Run setup now\? \[Y\/n\]/);
+  });
+
+  function bridgeConsent(dirs) {
+    return readFileSync(join(dirs.home, 'setup-bridge.txt'), 'utf8').trim();
+  }
+
+  for (const [label, answer, want] of [
+    ['y', DARWIN ? 'y\nn\ny\n' : 'y\ny\n', 'bridge=yes'],
+    ['an empty answer (the yes default)', DARWIN ? 'y\nn\n\n' : 'y\n\n', 'bridge=yes'],
+    ['EOF (no answer)', DARWIN ? 'y\nn\n' : 'y\n', 'bridge=yes'],
+    ['n', DARWIN ? 'y\nn\nn\n' : 'y\nn\n', 'bridge=no'],
+    ['no', DARWIN ? 'y\nn\nno\n' : 'y\nno\n', 'bridge=no'],
+  ]) {
+    test(`live bridge prompt: ${label} reaches setup as ${want}`, () => {
+      const { dirs } = buildRelease({ setupRecordsEnv: true });
+      const tty = answerFile(answer);
+
+      const result = runInstall({ dirs, extraEnv: { CSR_TTY: tty } });
+
+      assert.equal(result.status, 0, result.stderr + result.stdout);
+      const prompt = readFileSync(tty, 'utf8');
+      assert.match(prompt, /Keep the live bridge on\? \[Y\/n\]/);
+      assert.match(prompt, /Antigravity \(agy\) sessions\n  by default\. CSR_NO_MIRROR=1/);
+      assert.equal(bridgeConsent(dirs), want);
+      assert.equal(readFileSync(join(dirs.home, 'setup-bridge-vendors.txt'), 'utf8').trim(), 'vendors=claude');
+    });
+  }
+
+  test('the default-on bridge notice is on the first screen, before "Run setup now?"', () => {
+    const { dirs } = buildRelease({ setupRecordsEnv: true });
+    const tty = answerFile('n\n');
+
+    const result = runInstall({ dirs, extraEnv: { CSR_TTY: tty } });
+
+    assert.equal(result.status, 0, result.stderr + result.stdout);
+    const prompt = readFileSync(tty, 'utf8');
+    const notice = prompt.indexOf('Live bridge: on by default.');
+    assert.ok(notice >= 0, prompt);
+    assert.ok(notice < prompt.indexOf('Run setup now?'), prompt);
+    assert.match(prompt, /It writes CSR hooks and a marked csr:bridge block into: \/home\/x\/\.codex\/hooks\.json, \/home\/x\/\.claude\/CLAUDE\.md\./);
+    assert.match(prompt, /Turn it off with `csr-engine companion bridge off` \(or CSR_NO_BRIDGE=1\)\./);
+    assert.doesNotMatch(prompt, /Keep the live bridge on/, 'no setup, no bridge question');
+  });
+
+  test('live bridge prompt is not asked again when bridge.json is already on file', () => {
+    const { dirs } = buildRelease({ setupRecordsEnv: true });
+    const keep = join(dirs.home, '.claude-self-reflect', 'csr-companion');
+    mkdirSync(keep, { recursive: true });
+    writeFileSync(join(keep, 'bridge.json'), '{"on": false}');
+    const tty = answerFile(DARWIN ? 'y\nn\ny\n' : 'y\ny\n');
+
+    const result = runInstall({ dirs, extraEnv: { CSR_TTY: tty } });
+
+    assert.equal(result.status, 0, result.stderr + result.stdout);
+    assert.doesNotMatch(readFileSync(tty, 'utf8'), /Keep the live bridge on|Live bridge: on by default/);
+    assert.equal(bridgeConsent(dirs), 'bridge=<unset>');
+  });
+
+  test('CSR_AUTO_SETUP=1 asks no live bridge question', () => {
+    const { dirs } = buildRelease({ setupRecordsEnv: true });
+    const tty = answerFile('y\ny\ny\n');
+
+    const result = runInstall({ dirs, extraEnv: { CSR_AUTO_SETUP: '1', CSR_TTY: tty } });
+
+    assert.equal(result.status, 0, result.stderr);
+    assert.doesNotMatch(readFileSync(tty, 'utf8'), /Keep the live bridge on/);
+    assert.equal(bridgeConsent(dirs), 'bridge=<unset>');
+    assert.equal(readFileSync(join(dirs.home, 'setup-bridge-vendors.txt'), 'utf8').trim(), 'vendors=<unset>');
+    assert.doesNotMatch(readFileSync(tty, 'utf8'), /Move the lead to another agent/);
+    assert.equal(readFileSync(join(dirs.home, 'setup-handoff.txt'), 'utf8').trim(), 'handoff=<unset>');
+  });
+
+  for (const [answer, want] of [['y', 'yes'], ['n', 'no']]) {
+    test(`live bridge upgrade names only the new vendor and forwards ${want}`, () => {
+      const { dirs } = buildRelease({
+        setupRecordsEnv: true,
+        bridgePrompt: 'add|agy\n  Receiving vendors: Google (agy / Neon).',
+      });
+      const tty = answerFile(DARWIN ? `y\nn\n${answer}\n` : `y\n${answer}\n`);
+
+      const result = runInstall({ dirs, extraEnv: { CSR_TTY: tty } });
+
+      assert.equal(result.status, 0, result.stderr);
+      const prompt = readFileSync(tty, 'utf8');
+      assert.match(prompt, /Add these vendors to the live bridge\? \[y\/N\]/);
+      assert.equal((prompt.match(/Google \(agy \/ Neon\)/g) || []).length, 1);
+      assert.doesNotMatch(prompt, /Keep the live bridge on|Live bridge: on by default/);
+      assert.equal(bridgeConsent(dirs), `bridge=${want}`);
+      assert.equal(readFileSync(join(dirs.home, 'setup-bridge-vendors.txt'), 'utf8').trim(), 'vendors=agy');
+    });
+  }
+
+  for (const [answer, want] of [['y', 'yes'], ['n', 'no']]) {
+    test(`live bridge setup forwards auto hand-off ${want}`, () => {
+      const { dirs } = buildRelease({ setupRecordsEnv: true, handoffState: 'off' });
+      const tty = answerFile(DARWIN ? `y\nn\ny\n${answer}\n` : `y\ny\n${answer}\n`);
+
+      const result = runInstall({ dirs, extraEnv: { CSR_TTY: tty } });
+
+      assert.equal(result.status, 0, result.stderr + result.stdout);
+      assert.match(readFileSync(tty, 'utf8'), /Move the lead to another agent when the lead's weekly allowance runs low\? \(off by default\)/);
+      assert.equal(bridgeConsent(dirs), 'bridge=yes');
+      assert.equal(readFileSync(join(dirs.home, 'setup-handoff.txt'), 'utf8').trim(), `handoff=${want}`);
+    });
+  }
+
+  test('live bridge setup shows the current hand-off choice and keeps on by default', () => {
+    const { dirs } = buildRelease({ setupRecordsEnv: true, handoffState: 'on' });
+    const keep = join(dirs.home, '.claude-self-reflect', 'csr-companion');
+    mkdirSync(keep, { recursive: true });
+    writeFileSync(join(keep, 'bridge.json'), '{"on": true}');
+    const tty = answerFile(DARWIN ? 'y\nn\n\n' : 'y\n\n');
+
+    const result = runInstall({ dirs, extraEnv: { CSR_TTY: tty } });
+
+    assert.equal(result.status, 0, result.stderr + result.stdout);
+    const prompt = readFileSync(tty, 'utf8');
+    assert.doesNotMatch(prompt, /Keep the live bridge on/);
+    assert.match(prompt, /Current setting: on/);
+    assert.equal(readFileSync(join(dirs.home, 'setup-handoff.txt'), 'utf8').trim(), 'handoff=yes');
   });
 });

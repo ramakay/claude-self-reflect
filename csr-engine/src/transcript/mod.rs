@@ -209,6 +209,7 @@ pub struct ParsedTranscript {
     pub(crate) hook_receipts: Vec<usize>,
     /// Parsed from the transcript mirror's scrubbed copy, not the original JSONL.
     pub from_mirror: bool,
+    pub(crate) vendor_source_note: Option<&'static str>,
     /// Why decoding the mirror copy stopped before its end (a torn or corrupt
     /// frame). Everything after the damage is missing from this parse.
     pub read_error: Option<String>,
@@ -319,6 +320,8 @@ pub fn parse_mirrored_transcript_with(path: &Path, opts: ParseOpts) -> Result<Pa
         .with_context(|| format!("opening mirrored transcript {}", path.display()))?;
     let mut parsed = parse_transcript_reader(reader, opts);
     parsed.from_mirror = true;
+    parsed.vendor_source_note =
+        crate::import::agent_transcripts::source_note(path, dirs::home_dir().as_deref());
     parsed.read_error = failure.lock().ok().and_then(|mut slot| slot.take());
     Ok(parsed)
 }
@@ -371,6 +374,15 @@ fn is_hook_receipt(value: &serde_json::Value) -> bool {
 fn stream_entries(
     reader: impl BufRead,
     opts: ParseOpts,
+    on_entry: impl FnMut(Entry),
+) -> StreamTally {
+    stream_entries_where(reader, opts, |_| true, on_entry)
+}
+
+fn stream_entries_where(
+    reader: impl BufRead,
+    opts: ParseOpts,
+    mut include: impl FnMut(&serde_json::Value) -> bool,
     mut on_entry: impl FnMut(Entry),
 ) -> StreamTally {
     let mut out = StreamTally::default();
@@ -405,6 +417,9 @@ fn stream_entries(
             }
         };
 
+        if !include(&value) {
+            continue;
+        }
         if is_hook_receipt(&value) {
             out.hook_receipts.push(turn);
         }
@@ -434,10 +449,49 @@ fn drop_full_payloads(entry: &mut Entry) {
 }
 
 fn parse_transcript_reader(reader: impl BufRead, opts: ParseOpts) -> ParsedTranscript {
+    parse_reader_where(reader, opts, |_| true)
+}
+
+pub(crate) fn worktree_history(path: &Path, worktree: &Path) -> Result<ParsedTranscript> {
+    let input: Box<dyn BufRead> = if is_mirror_file(path) {
+        Box::new(crate::mirror::open_transcript(path)?)
+    } else {
+        Box::new(BufReader::new(File::open(path)?))
+    };
+    let root = worktree.canonicalize()?;
+    let mut seen = std::collections::HashMap::<String, bool>::new();
+    Ok(parse_reader_where(
+        input,
+        ParseOpts::for_view(ViewKind::YourAsks),
+        |line| {
+            let Some(cwd) = line["cwd"]
+                .as_str()
+                .filter(|cwd| Path::new(cwd).is_absolute())
+            else {
+                return false;
+            };
+            *seen.entry(cwd.to_owned()).or_insert_with(|| {
+                let cwd = Path::new(cwd);
+                cwd == root
+                    || crate::bridge::scope::resolve_room(
+                        cwd,
+                        std::time::Instant::now() + std::time::Duration::from_millis(150),
+                    )
+                    .is_some_and(|(_, top)| Path::new(&top) == root)
+            })
+        },
+    ))
+}
+
+fn parse_reader_where(
+    reader: impl BufRead,
+    opts: ParseOpts,
+    include: impl FnMut(&serde_json::Value) -> bool,
+) -> ParsedTranscript {
     let mut entries: Vec<Entry> = Vec::new();
     // Indices of the entries that still hold full payloads, for `FullScope::Last`.
     let mut window: std::collections::VecDeque<usize> = std::collections::VecDeque::new();
-    let tally = stream_entries(reader, opts, |mut entry| {
+    let tally = stream_entries_where(reader, opts, include, |mut entry| {
         if opts.full_results {
             match opts.scope {
                 FullScope::All => {}
@@ -473,6 +527,7 @@ fn parse_transcript_reader(reader: impl BufRead, opts: ParseOpts) -> ParsedTrans
         queue_events: tally.queue_events,
         hook_receipts: tally.hook_receipts,
         from_mirror: false,
+        vendor_source_note: None,
         read_error: None,
     }
 }
@@ -1170,7 +1225,19 @@ pub(crate) fn resolve_session_path(
             .unwrap_or_else(|| "unknown".to_string());
         return ConversationLookup::Found(direct.to_path_buf(), project_name);
     }
-    // The JSONL wins whenever it exists; the mirror answers only once it is gone.
+    resolve_session_id(projects_dir, data_dir, session, project)
+}
+
+pub(crate) fn resolve_session_id(
+    projects_dir: &Path,
+    data_dir: Option<&Path>,
+    session: &str,
+    project: Option<&str>,
+) -> crate::mcp::tools::ConversationLookup {
+    use crate::mcp::tools::ConversationLookup;
+    if let Some(found) = crate::import::agent_transcripts::lookup(data_dir, session, project) {
+        return found;
+    }
     match crate::mcp::tools::find_conversation_file(projects_dir, session, project) {
         ConversationLookup::NotFound => match data_dir {
             Some(data_dir) => {
@@ -1578,6 +1645,26 @@ pub fn run_with_mirror(
 /// Order: JSONL, mirror, database chunks, a registry-aware error, the plain
 /// not-found message. A session rebuilt from chunks is lossy and says so.
 pub fn run_with_sources(
+    projects_dir: &Path,
+    data_dir: Option<&Path>,
+    db: Option<&crate::storage::Storage>,
+    req: &TranscriptRequest,
+) -> String {
+    if let Some(id) = req.session.strip_prefix("bridge:") {
+        return crate::bridge::runs::run(data_dir, id, req.offset, req.budget_chars)
+            .unwrap_or_else(|| serde_json::json!({"error":"bridge run not found"}))
+            .to_string();
+    }
+    let body = crate::import::agent_transcripts::reader_tag(
+        db,
+        &req.session,
+        run_session(projects_dir, data_dir, db, req),
+        req.json,
+    );
+    crate::bridge::runs::annotate(data_dir, &req.session, body, req.json)
+}
+
+fn run_session(
     projects_dir: &Path,
     data_dir: Option<&Path>,
     db: Option<&crate::storage::Storage>,

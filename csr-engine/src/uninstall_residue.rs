@@ -135,6 +135,7 @@ pub(super) fn registered_binaries(home: &Path, current: Option<PathBuf>) -> Vec<
             all.push(PathBuf::from(command));
         }
     }
+    all.extend(super::bridge_clean::agy_registered_binary(home));
     for agent in daemon_agents_on_disk(home) {
         let program = std::fs::read_to_string(&agent.path)
             .ok()

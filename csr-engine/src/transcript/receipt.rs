@@ -281,5 +281,10 @@ pub fn prepare(projects: &Path, data: &Path, source: &Path, sid: &str) -> Option
         return None;
     }
     let range = chapter(&parsed, true)?;
-    Some(build(&parsed, sid, range).text())
+    Some(crate::bridge::runs::annotate(
+        Some(data),
+        sid,
+        build(&parsed, sid, range).text(),
+        false,
+    ))
 }

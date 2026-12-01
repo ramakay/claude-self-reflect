@@ -11,13 +11,19 @@ is checked by `tests/pane_contract.rs` for every fixture, pane size and theme. A
    from the pane alone: the width fit, or the 800 pt floor of a short pane. Content that does
    not fit gives way (rule 4); it never shrinks the type. The dreamer card keeps to 30% of that
    height: a long question or status loses its last lines ("…"), never grows the canvas.
-3. **Tiers.** T0 is never folded: the dreamer card (hero), the Context card, an open section or
-   page, the stack row and the open accordion card. T1 never folds and stays small: notice,
-   agents bar, empty-session help. T2 folds into the stack: the two lists (What confused the agent,
+3. **Tiers.** T0 is never folded: the dreamer card (hero), the home Bridge card, the Context card on Usage, an open section or
+   page, the stack row and the open accordion card. T1 never folds and stays small: the
+   header (HEADER1: one row naming this pane's session and its `ctx N%` on every page, a second row
+   with the room's lead, team and asks while the bridge has another session; a tap or `T` opens the
+   Team sheet; every card starts under it), notice, agents bar, empty-session help. T2 folds into the stack: the two lists (What confused the agent,
    Should be a skill / memory / tool), the Lost and found card (one row: this session's newest open
    thread, drawn only while one is open, after Should be and before the story; it folds with the
    lists and a tap on it opens that thread's handoff popup), the story (Where the work stands) and
    CSR performance.
+   Home reserves space for the Bridge gauges, the waiting item, the two most recent updates and the
+   footer. The gauges stay visible when Bridge is off. Press `v` for the forecast, Context and
+   Self-Reflect usage, or `g` for agent turns. When `1` opens a waiting ask or task, `y` answers
+   the first dream action.
 4. **Collapse order.** Content gives way in `FIT_STEPS` order, first to go first: performance
    check rows, its clock and bar, list rows to 3, list rows to 1, the credit row, rings to one
    line (a new session's start note goes with them, rule 14), the Context card's "this turn" note

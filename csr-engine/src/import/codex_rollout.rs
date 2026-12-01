@@ -3,7 +3,7 @@
 //! transcripts, then passed through the shared CSR sanitizer before embedding.
 
 use std::fs;
-use std::io::{BufRead, BufReader, ErrorKind};
+use std::io::{BufRead, BufReader, ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -86,13 +86,36 @@ pub(crate) struct RolloutImportStats {
     pub harness_context_stripped: usize,
 }
 
-/// Recursively discover changed `rollout-*.jsonl` files. A missing vendor root
+pub(super) fn rollout_stem(path: &Path) -> Option<&str> {
+    let name = path.file_name()?.to_str()?;
+    name.strip_suffix(".jsonl")
+        .or_else(|| name.strip_suffix(".jsonl.zst"))?
+        .strip_prefix("rollout-")
+}
+
+/// Recursively discover changed plain or zstd rollouts. A missing vendor root
 /// is a normal optional-source state: empty result, no logging, no error.
 pub(crate) fn discover_rollouts<F>(root: &Path, mut stored_mtime: F) -> Result<Vec<RolloutFile>>
 where
     F: FnMut(&str) -> Result<Option<String>>,
 {
-    fn visit<F>(dir: &Path, stored_mtime: &mut F, out: &mut Vec<RolloutFile>) -> Result<()>
+    discover_rollouts_in(root, &mut stored_mtime, true)
+}
+
+fn discover_rollouts_in<F>(
+    root: &Path,
+    stored_mtime: &mut F,
+    include_archives: bool,
+) -> Result<Vec<RolloutFile>>
+where
+    F: FnMut(&str) -> Result<Option<String>>,
+{
+    fn visit<F>(
+        dir: &Path,
+        stored_mtime: &mut F,
+        out: &mut Vec<RolloutFile>,
+        include_archives: bool,
+    ) -> Result<()>
     where
         F: FnMut(&str) -> Result<Option<String>>,
     {
@@ -112,17 +135,19 @@ where
                 Err(_) => continue,
             };
             if file_type.is_dir() {
-                visit(&path, stored_mtime, out)?;
+                visit(&path, stored_mtime, out, include_archives)?;
                 continue;
             }
             if !file_type.is_file() {
                 continue;
             }
-            let is_rollout = path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| name.starts_with("rollout-") && name.ends_with(".jsonl"));
-            if !is_rollout {
+            if rollout_stem(&path).is_none() {
+                continue;
+            }
+            // Prefer the active file if the archive and its plain twin coexist.
+            if path.extension().is_some_and(|ext| ext == "zst")
+                && (!include_archives || path.with_extension("").is_file())
+            {
                 continue;
             }
             let Some(mtime) = file_mtime(&path) else {
@@ -141,7 +166,7 @@ where
         return Ok(Vec::new());
     }
     let mut out = Vec::new();
-    visit(root, &mut stored_mtime, &mut out)?;
+    visit(root, stored_mtime, &mut out, include_archives)?;
     out.sort_by(|left, right| left.path.cmp(&right.path));
     Ok(out)
 }
@@ -173,6 +198,14 @@ pub(crate) fn parse_rollout(path: &Path) -> Result<Option<ParsedRollout>> {
         harness_context_stripped: outcome.harness_context_stripped,
         is_subagent: metadata.is_subagent,
     }))
+}
+
+pub(super) fn mirror_messages(
+    path: &Path,
+    emit: impl FnMut(serde_json::Value) -> Result<()>,
+) -> Result<Option<(String, String)>> {
+    Ok(visit_rollout_messages(path, emit)?
+        .map(|(meta, _)| (meta.conversation_id, meta.project_name)))
 }
 
 fn visit_rollout_messages<F>(
@@ -209,177 +242,263 @@ where
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error).context("opening Codex rollout"),
     };
-    let mut conversation_id = None;
-    let mut cwd = None;
-    let mut timestamp = None;
-    let mut schema_misses = 0usize;
-    let mut harness_context_stripped = 0usize;
-    let mut summary = None;
-    let mut is_subagent = false;
-    let mut sanitizer = super::CsrMessageSanitizer::for_chunks();
-
-    let source: Box<dyn std::io::Read> = match limit {
-        Some(limit) => Box::new(std::io::Read::take(file, limit)),
+    let source: Box<dyn Read> = match limit {
+        Some(limit) => Box::new(file.take(limit)),
         None => Box::new(file),
     };
-    let mut reader = BufReader::new(source);
-    let mut byte_offset = 0u64;
-    loop {
-        let line_start = byte_offset;
-        let mut line = String::new();
-        let bytes_read = match reader.read_line(&mut line) {
-            Ok(0) => break,
-            Ok(bytes) => bytes,
-            Err(_) => {
-                anyhow::ensure!(sanitize, "cannot read rollout source");
-                schema_misses += 1;
-                continue;
-            }
-        };
-        byte_offset += bytes_read as u64;
-        while matches!(line.as_bytes().last(), Some(b'\n' | b'\r')) {
-            line.pop();
-        }
-        if line.trim().is_empty() {
-            continue;
-        }
-        let value: serde_json::Value = match sonic_rs::from_str(&line) {
-            Ok(value) => value,
-            Err(_) => {
-                anyhow::ensure!(sanitize, "cannot parse rollout source");
-                schema_misses += 1;
-                continue;
-            }
-        };
-        timestamp = timestamp.or_else(|| string_at(&value, &["timestamp"]));
-        let mut line_messages = Vec::new();
-        match value.get("type").and_then(serde_json::Value::as_str) {
-            Some("session_meta") => {
-                let payload = value.get("payload").unwrap_or(&serde_json::Value::Null);
-                conversation_id = conversation_id
-                    .or_else(|| string_at(payload, &["id"]))
-                    .or_else(|| string_at(payload, &["session_id"]));
-                cwd = cwd.or_else(|| string_at(payload, &["cwd"]));
-                timestamp = timestamp.or_else(|| string_at(payload, &["timestamp"]));
-                is_subagent = is_subagent
-                    || payload
-                        .get("source")
-                        .and_then(|source| source.get("subagent"))
-                        .is_some();
-            }
-            Some("turn_context") => {
-                cwd = cwd.or_else(|| string_at(&value, &["payload", "cwd"]));
-            }
-            Some("response_item") => {
-                parse_response_item(
-                    &value,
-                    &mut line_messages,
-                    &mut schema_misses,
-                    &mut harness_context_stripped,
-                );
-            }
-            Some("event_msg") => {
-                parse_event_message(&value, &mut line_messages, &mut schema_misses)
-            }
-            Some("message") => {
-                // The outer `timestamp` is latched to the FIRST line that had
-                // one (see the `.or_else` above), so by this point it no
-                // longer reflects the current line for any line past the
-                // first. Prefer this line's own timestamp; only fall back to
-                // the latch when the line genuinely has none of its own.
-                let line_ts = string_at(&value, &["timestamp"]).or_else(|| timestamp.clone());
-                match canonical_message(&value, line_ts.as_deref(), &mut harness_context_stripped) {
-                    CanonicalOutcome::Message(message) => line_messages.push(message),
-                    CanonicalOutcome::Stripped => {}
-                    CanonicalOutcome::Missing => schema_misses += 1,
-                }
-            }
-            Some("world_state" | "inter_agent_communication_metadata") => {}
-            Some(_) => {
-                let line_ts = string_at(&value, &["timestamp"]).or_else(|| timestamp.clone());
-                if let Some(text) = extract_unknown_text(&value) {
-                    line_messages.push(unclassified_message(
-                        "assistant",
-                        &text,
-                        line_ts.as_deref(),
-                    ));
-                } else {
-                    schema_misses += 1;
-                }
-            }
-            None => {
-                // Legacy metadata envelope (`id`, `timestamp`, `git`, `instructions`).
-                if value.get("record_type").is_some() {
-                    continue;
-                }
-                if value.get("id").is_some() && value.get("timestamp").is_some() {
-                    conversation_id = conversation_id.or_else(|| string_at(&value, &["id"]));
-                    continue;
-                }
-                if let Some(text) = extract_unknown_text(&value) {
-                    line_messages.push(unclassified_message(
-                        "assistant",
-                        &text,
-                        timestamp.as_deref(),
-                    ));
-                } else {
-                    schema_misses += 1;
-                }
-            }
-        }
-        for mut message in line_messages {
-            message["_csr_receipt_ref"] =
-                serde_json::Value::String(format!("{}#byte={line_start}", path.display()));
-            if sanitize {
-                super::sanitize_message_for_search(&mut message, &mut sanitizer);
-            }
-            if summary.is_none()
-                && message.get("type").and_then(serde_json::Value::as_str) == Some("user")
-            {
-                summary =
-                    Some(super::extract_message_text(&message)).filter(|text| !text.is_empty());
-            }
-            visit(message)?;
+    let compressed = path.extension().is_some_and(|ext| ext == "zst");
+    let mut reader: Box<dyn BufRead> = if compressed {
+        Box::new(BufReader::new(zstd::stream::read::Decoder::new(source)?))
+    } else {
+        Box::new(BufReader::new(source))
+    };
+    let mut state = RolloutReader::new();
+    state.read_rows(path, &mut *reader, compressed, sanitize, None, &mut visit)?;
+    Ok(Some(state.finish(path)))
+}
+
+/// Parser state carried across complete JSONL records, including Codex's
+/// session envelope and the shared sanitizer's tool-call tracking.
+pub(super) struct RolloutReader {
+    conversation_id: Option<String>,
+    cwd: Option<String>,
+    timestamp: Option<String>,
+    schema_misses: usize,
+    harness_context_stripped: usize,
+    summary: Option<String>,
+    is_subagent: bool,
+    sanitizer: super::CsrMessageSanitizer,
+}
+
+impl RolloutReader {
+    pub(super) fn new() -> Self {
+        Self {
+            conversation_id: None,
+            cwd: None,
+            timestamp: None,
+            schema_misses: 0,
+            harness_context_stripped: 0,
+            summary: None,
+            is_subagent: false,
+            sanitizer: super::CsrMessageSanitizer::for_chunks(),
         }
     }
 
-    let fallback_id = path
-        .file_stem()
-        .and_then(|stem| stem.to_str())
-        .unwrap_or("unknown")
-        .strip_prefix("rollout-")
-        .unwrap_or_else(|| {
-            path.file_stem()
-                .and_then(|stem| stem.to_str())
+    pub(super) fn read_mirror_tail(
+        &mut self,
+        path: &Path,
+        reader: &mut dyn BufRead,
+        start: u64,
+        mut visit: impl FnMut(serde_json::Value) -> Result<()>,
+    ) -> Result<(String, u64)> {
+        let end = self.read_rows(path, reader, false, true, Some(start), &mut visit)?;
+        Ok((self.id(path).to_owned(), end))
+    }
+
+    fn read_rows(
+        &mut self,
+        path: &Path,
+        reader: &mut dyn BufRead,
+        compressed: bool,
+        sanitize: bool,
+        live_offset: Option<u64>,
+        visit: &mut dyn FnMut(serde_json::Value) -> Result<()>,
+    ) -> Result<u64> {
+        // Receipts address the decoded JSONL stream in either format.
+        let mut byte_offset = live_offset.unwrap_or(0);
+        let mut bytes = Vec::new();
+        loop {
+            let line_start = byte_offset;
+            bytes.clear();
+            let bytes_read = match reader.read_until(b'\n', &mut bytes) {
+                Ok(0) => break,
+                Ok(bytes) => bytes,
+                Err(error) if compressed => {
+                    return Err(error).context("decoding compressed Codex rollout");
+                }
+                Err(_) => {
+                    anyhow::ensure!(sanitize, "cannot read rollout source");
+                    self.schema_misses += 1;
+                    continue;
+                }
+            };
+            if live_offset.is_some() && !bytes.ends_with(b"\n") {
+                break;
+            }
+            byte_offset += bytes_read as u64;
+            let line = match std::str::from_utf8(&bytes) {
+                Ok(line) => line.trim_end_matches(['\n', '\r']),
+                Err(error) if compressed => {
+                    return Err(error).context("decoding compressed Codex rollout")
+                }
+                Err(_) => {
+                    anyhow::ensure!(sanitize, "cannot read rollout source");
+                    self.schema_misses += 1;
+                    continue;
+                }
+            };
+            if line.trim().is_empty() {
+                continue;
+            }
+            let value: serde_json::Value = match sonic_rs::from_str(line) {
+                Ok(value) => value,
+                Err(_) => {
+                    anyhow::ensure!(sanitize, "cannot parse rollout source");
+                    self.schema_misses += 1;
+                    continue;
+                }
+            };
+            self.timestamp = self
+                .timestamp
+                .take()
+                .or_else(|| string_at(&value, &["timestamp"]));
+            let mut line_messages = Vec::new();
+            match value.get("type").and_then(serde_json::Value::as_str) {
+                Some("session_meta") => {
+                    let payload = value.get("payload").unwrap_or(&serde_json::Value::Null);
+                    self.conversation_id = self
+                        .conversation_id
+                        .take()
+                        .or_else(|| string_at(payload, &["id"]))
+                        .or_else(|| string_at(payload, &["session_id"]));
+                    self.cwd = self.cwd.take().or_else(|| string_at(payload, &["cwd"]));
+                    self.timestamp = self
+                        .timestamp
+                        .take()
+                        .or_else(|| string_at(payload, &["timestamp"]));
+                    self.is_subagent = self.is_subagent
+                        || payload
+                            .get("source")
+                            .and_then(|source| source.get("subagent"))
+                            .is_some();
+                }
+                Some("turn_context") => {
+                    self.cwd = self
+                        .cwd
+                        .take()
+                        .or_else(|| string_at(&value, &["payload", "cwd"]));
+                }
+                Some("response_item") => {
+                    parse_response_item(
+                        &value,
+                        &mut line_messages,
+                        &mut self.schema_misses,
+                        &mut self.harness_context_stripped,
+                    );
+                }
+                Some("event_msg") => {
+                    parse_event_message(&value, &mut line_messages, &mut self.schema_misses)
+                }
+                Some("message") => {
+                    // The outer `timestamp` is latched to the FIRST line that had
+                    // one (see the `.or_else` above), so by this point it no
+                    // longer reflects the current line for any line past the
+                    // first. Prefer this line's own timestamp; only fall back to
+                    // the latch when the line genuinely has none of its own.
+                    let line_ts =
+                        string_at(&value, &["timestamp"]).or_else(|| self.timestamp.clone());
+                    match canonical_message(
+                        &value,
+                        line_ts.as_deref(),
+                        &mut self.harness_context_stripped,
+                    ) {
+                        CanonicalOutcome::Message(message) => line_messages.push(message),
+                        CanonicalOutcome::Stripped => {}
+                        CanonicalOutcome::Missing => self.schema_misses += 1,
+                    }
+                }
+                Some("world_state" | "inter_agent_communication_metadata") => {}
+                Some(_) => {
+                    let line_ts =
+                        string_at(&value, &["timestamp"]).or_else(|| self.timestamp.clone());
+                    if let Some(text) = extract_unknown_text(&value) {
+                        line_messages.push(unclassified_message(
+                            "assistant",
+                            &text,
+                            line_ts.as_deref(),
+                        ));
+                    } else {
+                        self.schema_misses += 1;
+                    }
+                }
+                None => {
+                    // Legacy metadata envelope (`id`, `timestamp`, `git`, `instructions`).
+                    if value.get("record_type").is_some() {
+                        continue;
+                    }
+                    if value.get("id").is_some() && value.get("timestamp").is_some() {
+                        self.conversation_id = self
+                            .conversation_id
+                            .take()
+                            .or_else(|| string_at(&value, &["id"]));
+                        continue;
+                    }
+                    if let Some(text) = extract_unknown_text(&value) {
+                        line_messages.push(unclassified_message(
+                            "assistant",
+                            &text,
+                            self.timestamp.as_deref(),
+                        ));
+                    } else {
+                        self.schema_misses += 1;
+                    }
+                }
+            }
+            for mut message in line_messages {
+                message["_csr_receipt_ref"] =
+                    serde_json::Value::String(format!("{}#byte={line_start}", path.display()));
+                if sanitize {
+                    super::sanitize_message_for_search(&mut message, &mut self.sanitizer);
+                }
+                if self.summary.is_none()
+                    && message.get("type").and_then(serde_json::Value::as_str) == Some("user")
+                {
+                    self.summary =
+                        Some(super::extract_message_text(&message)).filter(|text| !text.is_empty());
+                }
+                visit(message)?;
+            }
+        }
+
+        Ok(byte_offset)
+    }
+
+    fn id<'a>(&'a self, path: &'a Path) -> &'a str {
+        self.conversation_id.as_deref().unwrap_or_else(|| {
+            rollout_stem(path)
+                .or_else(|| path.file_stem()?.to_str())
                 .unwrap_or("unknown")
-        });
-    let project_name = cwd
-        .as_deref()
-        .and_then(|cwd| Path::new(cwd).file_name())
-        .and_then(|name| name.to_str())
-        .map(crate::import::normalize_project_name)
-        .filter(|name| !name.is_empty())
-        .unwrap_or_else(|| "_unscoped".to_string());
-    Ok(Some((
-        RolloutMetadata {
-            conversation_id: format!(
-                "codex:{}",
-                conversation_id.as_deref().unwrap_or(fallback_id)
-            ),
-            project_name,
-            timestamp: timestamp
-                .or_else(|| file_mtime(path))
-                .unwrap_or_else(|| "1970-01-01T00:00:00Z".to_string()),
-            summary,
-            is_subagent,
-        },
-        RolloutStreamOutcome {
-            schema_misses,
-            suppression: sanitizer.stats,
-            harness_context_stripped,
-            chunks: 0,
-        },
-    )))
+        })
+    }
+
+    fn finish(self, path: &Path) -> (RolloutMetadata, RolloutStreamOutcome) {
+        let project_name = self
+            .cwd
+            .as_deref()
+            .and_then(|cwd| Path::new(cwd).file_name())
+            .and_then(|name| name.to_str())
+            .map(crate::import::normalize_project_name)
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| "_unscoped".to_string());
+        (
+            RolloutMetadata {
+                conversation_id: format!("codex:{}", self.id(path)),
+                project_name,
+                timestamp: self
+                    .timestamp
+                    .or_else(|| file_mtime(path))
+                    .unwrap_or_else(|| "1970-01-01T00:00:00Z".to_string()),
+                summary: self.summary,
+                is_subagent: self.is_subagent,
+            },
+            RolloutStreamOutcome {
+                schema_misses: self.schema_misses,
+                suppression: self.sanitizer.stats,
+                harness_context_stripped: self.harness_context_stripped,
+                chunks: 0,
+            },
+        )
+    }
 }
 
 fn string_at(value: &serde_json::Value, path: &[&str]) -> Option<String> {
@@ -724,6 +843,49 @@ fn extract_unknown_text(value: &serde_json::Value) -> Option<String> {
         .or_else(|| value.get("item").and_then(extract_unknown_text))
 }
 
+#[derive(Clone, Default)]
+pub(super) struct AgentChunker {
+    pub(super) seq: usize,
+    pub(super) event: usize,
+    names: std::collections::HashMap<String, String>,
+    floor: Option<TrustTier>,
+}
+
+impl AgentChunker {
+    pub(super) fn chunks(
+        &mut self,
+        id: &str,
+        project: &str,
+        timestamp: &str,
+        rows: &[serde_json::Value],
+    ) -> Result<Vec<(ConversationChunk, ChunkEvidence)>> {
+        let meta = RolloutMetadata {
+            conversation_id: id.into(),
+            project_name: project.into(),
+            timestamp: timestamp.into(),
+            summary: None,
+            is_subagent: false,
+        };
+        let mut chunks = Vec::new();
+        for row in rows {
+            visit_rollout_message_chunks(
+                &meta,
+                row,
+                &mut self.seq,
+                self.event,
+                &mut self.names,
+                &mut self.floor,
+                |chunk, evidence| {
+                    chunks.push((chunk, evidence));
+                    Ok(())
+                },
+            )?;
+            self.event += 1;
+        }
+        Ok(chunks)
+    }
+}
+
 fn visit_rollout_message_chunks<F>(
     metadata: &RolloutMetadata,
     message: &serde_json::Value,
@@ -965,9 +1127,30 @@ pub(crate) fn import_changed_rollouts_printing_progress(
     engine: &Engine,
     root: &Path,
 ) -> Result<RolloutImportStats> {
+    import_printing_progress(engine, root, true)
+}
+
+/// Setup with a running daemon imports plain rollouts inline. The daemon's
+/// normal discovery pass owns fresh, changed, and invalidated archives.
+#[allow(
+    dead_code,
+    reason = "setup integration is in the release setup worktree"
+)]
+pub(crate) fn import_changed_plain_rollouts_printing_progress(
+    engine: &Engine,
+    root: &Path,
+) -> Result<RolloutImportStats> {
+    import_printing_progress(engine, root, false)
+}
+
+fn import_printing_progress(
+    engine: &Engine,
+    root: &Path,
+    include_archives: bool,
+) -> Result<RolloutImportStats> {
     let mut printer = progress::ProgressPrinter::stderr("Codex", "rollouts");
     let began = std::time::Instant::now();
-    let result = import_changed_rollouts_with_progress(engine, root, &mut |p| {
+    let result = import_rollouts(engine, root, include_archives, &mut |p| {
         printer.report(began.elapsed(), p)
     });
     printer.finish();
@@ -983,8 +1166,21 @@ pub(crate) fn import_changed_rollouts_with_progress(
     root: &Path,
     on_progress: &mut dyn FnMut(progress::ImportProgress),
 ) -> Result<RolloutImportStats> {
+    import_rollouts(engine, root, true, on_progress)
+}
+
+fn import_rollouts(
+    engine: &Engine,
+    root: &Path,
+    include_archives: bool,
+    on_progress: &mut dyn FnMut(progress::ImportProgress),
+) -> Result<RolloutImportStats> {
     let storage = engine.storage();
-    let files = discover_rollouts(root, |key| storage.get_import_state_mtime(key))?;
+    let files = discover_rollouts_in(
+        root,
+        &mut |key| storage.get_import_state_mtime(key),
+        include_archives,
+    )?;
     let mut stats = RolloutImportStats {
         files_discovered: files.len(),
         ..RolloutImportStats::default()

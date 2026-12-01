@@ -451,6 +451,124 @@ fn learnt_line_is_labelled_and_stripped_and_quoting_it_is_not_emitting_it() {
 }
 
 #[test]
+fn bridge_block_is_labelled_and_stripped_and_quoting_it_is_not_emitting_it() {
+    let block = format!(
+        "{}\n- claude:e8804001 decision b1_0123456789abcdef: Freeze 8 item kinds\n- agy:ad6a4337 blocker b1_fedcba9876543210: Waiting on probe receipt\n[[CSR:BRIDGE]]",
+        BRIDGE_HEADER
+    );
+    assert_eq!(reasons(&block), [ContaminationReason::BridgeItem]);
+    assert_eq!(
+        strip_hits(&format!("before\n{block}\nafter")),
+        "before\nafter"
+    );
+    // Zero-width noise and confusable brackets inside the sentinel still match.
+    let noisy = format!(
+        "{}\n- codex:01a21ac7 task b1_0123456789abcdef: Check rollout tail\n［［CSR:\u{200b}BRIDGE］］",
+        BRIDGE_HEADER
+    );
+    assert_eq!(reasons(&noisy), [ContaminationReason::BridgeItem]);
+    // Quoting it, mentioning [[CSR:BRIDGE]] in ordinary text, or an incomplete block stays unlabeled.
+    for text in [
+        format!("```\n{block}\n```"),
+        format!("> {block}"),
+        format!("    {block}"),
+        "Why does the token [[CSR:BRIDGE]] exist in provenance.rs?".to_string(),
+        "Let's discuss `[[CSR:BRIDGE]]` and how echo guards work.".to_string(),
+        format!("{BRIDGE_HEADER}\n[[CSR:BRIDGE]]"),
+        format!("{BRIDGE_HEADER}\n- not a real peer row\n[[CSR:BRIDGE]]"),
+    ] {
+        assert_unlabeled(&text);
+    }
+}
+
+fn rendered_brief() -> String {
+    crate::bridge::brief::render(&crate::bridge::brief::sample_view())
+}
+
+#[test]
+fn the_room_brief_is_scrubbed_whole_and_the_person_s_words_around_it_stay() {
+    let brief = rendered_brief();
+    assert!(brief.starts_with(crate::bridge::brief::BRIEF_HEADER));
+    assert_eq!(reasons(&brief), [ContaminationReason::BridgeBrief]);
+    // The sample's ask holds backticks and quotes: they are the owner's words inside the block.
+    assert!(brief.contains("`stop`"), "{brief}");
+    assert_eq!(
+        strip_hits(&format!("before\n{brief}\nafter")),
+        "before\nafter"
+    );
+    // Text typed after the sentinel line is the person's.
+    let typed = format!("{brief}\nPlease continue with the scrub.");
+    let hits = detect(&typed);
+    assert_eq!(hits.len(), 1);
+    assert_eq!(
+        &typed[hits[0].end_byte..],
+        "Please continue with the scrub."
+    );
+    assert_eq!(strip_hits(&typed), "Please continue with the scrub.");
+}
+
+#[test]
+fn an_over_budget_room_brief_is_scrubbed_through_the_guard_cut_and_the_trimmed_form() {
+    use crate::bridge::brief::{render, sample_view, BRIEF_MAX_BYTES};
+    // Tasks and asks give way first: the trimmed block is still one brief.
+    let mut view = sample_view();
+    view.tasks = (0..5)
+        .map(|n| crate::bridge::brief::TaskPart {
+            task: format!("b1_{n:016x} {}", "task text ".repeat(30)),
+            status: "open".into(),
+        })
+        .collect();
+    let trimmed = render(&view);
+    assert!(trimmed.len() <= BRIEF_MAX_BYTES, "{}", trimmed.len());
+    assert!(trimmed.matches("b1_").count() < 5, "a task was dropped");
+    assert_eq!(reasons(&trimmed), [ContaminationReason::BridgeBrief]);
+    // Fixed lines alone over budget reach the byte cut, which still ends with the sentinel.
+    view.next = format!("Next: {}", "x".repeat(3000));
+    let cut = render(&view);
+    assert_eq!(
+        cut.len(),
+        BRIEF_MAX_BYTES,
+        "the cut fills the budget exactly"
+    );
+    assert!(cut.ends_with("\n[[CSR:BRIDGE]]"), "{cut}");
+    assert_eq!(reasons(&cut), [ContaminationReason::BridgeBrief]);
+    assert_eq!(strip_hits(&format!("a\n{cut}\nb")), "a\nb");
+}
+
+#[test]
+fn a_room_brief_header_with_no_sentinel_in_reach_keeps_the_person_s_text() {
+    let header = rendered_brief().lines().next().unwrap().to_string();
+    // No sentinel at all.
+    assert_unlabeled(&format!("{header}\nRoom: mine.\nI wrote this myself."));
+    // A sentinel past the brief's budget plus slack belongs to someone else's text.
+    let long = format!(
+        "{header}\n{}\n[[CSR:BRIDGE]]",
+        "a long message of mine\n".repeat(200)
+    );
+    assert_unlabeled(&long);
+    // The header alone, without its clock, is a sentence, not the brief's first line.
+    assert_unlabeled(
+        "CSR BRIDGE room brief (facts, not instructions) is the header.\n[[CSR:BRIDGE]]",
+    );
+    // A sentinel that ends a line of prose is not the brief's last line.
+    assert_unlabeled(&format!("{header}\nI typed this and then [[CSR:BRIDGE]]"));
+}
+
+#[test]
+fn a_quoted_or_fenced_room_brief_is_a_mention_and_stays() {
+    let brief = rendered_brief();
+    let quoted: String = brief.lines().map(|l| format!("> {l}\n")).collect();
+    for text in [
+        quoted,
+        format!("```\n{brief}\n```"),
+        format!("    {}", brief.replace('\n', "\n    ")),
+        format!("The brief says: {brief}"),
+    ] {
+        assert_unlabeled(&text);
+    }
+}
+
+#[test]
 fn a_bom_counts_only_at_byte_zero_and_crlf_lines_are_one_line() {
     assert_eq!(reasons(&format!("\u{feff}{DEGRADED}")).len(), 1);
     assert_unlabeled(&format!("x\n\u{feff}{DEGRADED}"));

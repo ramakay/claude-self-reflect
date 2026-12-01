@@ -448,7 +448,13 @@ fn incomplete_note(read_error: &str) -> String {
 /// Tag a list view as coming from the mirror's scrubbed copy.
 fn mark_mirror(parsed: &ParsedTranscript, mut view: ViewData) -> ViewData {
     if parsed.from_mirror {
-        view.header_lines.insert(0, MIRROR_SOURCE_NOTE.to_string());
+        view.header_lines.insert(
+            0,
+            parsed
+                .vendor_source_note
+                .unwrap_or(MIRROR_SOURCE_NOTE)
+                .to_string(),
+        );
         view.extra_json
             .push(("source".to_string(), json!("mirror")));
         if let Some(read_error) = &parsed.read_error {
@@ -817,7 +823,10 @@ fn render_stats(
         ));
         out.push_str(&format!("  <project>{}</project>\n", xml_escape(project)));
         if parsed.from_mirror {
-            out.push_str(&format!("  <note>{MIRROR_SOURCE_NOTE}</note>\n"));
+            out.push_str(&format!(
+                "  <note>{}</note>\n",
+                parsed.vendor_source_note.unwrap_or(MIRROR_SOURCE_NOTE)
+            ));
         }
         if let Some(read_error) = &parsed.read_error {
             out.push_str(&format!(
@@ -1260,6 +1269,58 @@ fn ask_of(raw: &str) -> Result<Ask, &'static str> {
         return Err("csr_sent");
     }
     Ok(Ask { text, pasted })
+}
+
+pub(crate) fn handoff_owner_quotes(parsed: &ParsedTranscript) -> (Vec<String>, Vec<String>) {
+    let asks = walk_prompts(
+        parsed,
+        &TranscriptRequest::default(),
+        false,
+        ask_noise_class,
+        &mut |entry, plain| {
+            if entry.is_sidechain {
+                return Err("sidechain");
+            }
+            ask_of(plain)
+        },
+    )
+    .rows
+    .into_iter()
+    .rev()
+    .filter_map(|r| r.extra.map(|a| a.text));
+    let mut newest = Vec::new();
+    let mut standing = Vec::new();
+    for ask in asks {
+        let Ok((ask, _)) = crate::bridge::sanitize::sanitize_body(&ask, false) else {
+            continue;
+        };
+        if newest.len() < 3 {
+            newest.push(ask.clone());
+        }
+        for line in ask.lines().map(str::trim) {
+            if standing.len() == 4 {
+                break;
+            }
+            let lower = line.to_ascii_lowercase();
+            if [
+                "always ",
+                "never ",
+                "from now on",
+                "standing rule",
+                "for every ",
+            ]
+            .iter()
+            .any(|prefix| lower.starts_with(prefix))
+                && !standing.iter().any(|prior| prior == line)
+            {
+                standing.push(line.to_owned());
+            }
+        }
+        if newest.len() == 3 && standing.len() == 4 {
+            break;
+        }
+    }
+    (newest, standing)
 }
 
 fn render_yourasks(parsed: &ParsedTranscript, req: &TranscriptRequest) -> ViewData {

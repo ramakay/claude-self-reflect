@@ -15,7 +15,27 @@ use crate::engine::Engine;
 use crate::search::cross_project::resolve_project_from_cwd;
 
 /// Handle the session-end hook.
+pub(crate) fn close_room_lead(keep: &Path, cwd: &Path, sid: Option<&str>) {
+    if crate::bridge::scope::is_enabled(keep) {
+        if let Some((room, sid)) = sid.and_then(|sid| {
+            crate::bridge::scope::resolve_room(
+                cwd,
+                std::time::Instant::now() + std::time::Duration::from_millis(150),
+            )
+            .map(|(room, _)| (room, sid))
+        }) {
+            if let Err(e) = crate::bridge::lead::ended(keep, &room, sid) {
+                eprintln!("CSR: closing room lead: {e}");
+            }
+        }
+    }
+}
 pub async fn handle(input: &HookInput, engine: &Engine, cwd: &Path) -> Result<()> {
+    close_room_lead(
+        &engine.data_dir().join("csr-companion"),
+        cwd,
+        input.session_id.as_deref(),
+    );
     // 1. Final transcript import (shared helper, incremental)
     super::import_current_transcript(input, engine, cwd).await;
 

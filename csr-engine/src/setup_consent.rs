@@ -19,10 +19,13 @@
 //! leaves the card to ask.
 
 use std::io::{BufRead, IsTerminal};
+use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use serde_json::json;
 
+use crate::bridge::instructions::{self, Targets};
+use crate::bridge::{handoff_config, item::Provider, scope, setup_vendors};
 use crate::companion::store::{self, Store, MACHINE};
 use crate::daemon::dream_cadence;
 use crate::dream::policy::{self, EffortTier, NightEstimate};
@@ -30,6 +33,23 @@ use crate::storage::Storage;
 
 /// The card's answer row for the dreams step.
 pub(crate) const CARD_ANSWER_KEY: &str = "setup:answer:dreams";
+const AUTO_HANDOFF_CONSENT: &str = "CSR_AUTO_HANDOFF_CONSENT";
+const BRIDGE_CONSENT: &str = "CSR_BRIDGE_CONSENT";
+const BRIDGE_CONSENT_VENDORS: &str = "CSR_BRIDGE_CONSENT_VENDORS";
+const AGY_MIRROR_NOTICE: &str = "  The daemon keeps local scrubbed copies of Antigravity (agy) sessions by default. CSR_NO_MIRROR=1 stops transcript mirroring when passed to setup.";
+
+/// Variables of one setup run that must not be copied to the daemon.
+pub(super) const SETUP_ONLY_ENV: [&str; 9] = [
+    "CSR_AUTO_SETUP",
+    "CSR_SKIP_SETUP",
+    "CSR_NO_DAEMON",
+    "CSR_DREAMS_CONSENT",
+    "CSR_MODEL_LIMITS_CONSENT",
+    AUTO_HANDOFF_CONSENT,
+    BRIDGE_CONSENT,
+    BRIDGE_CONSENT_VENDORS,
+    "CSR_INSTALL_DIR",
+];
 
 /// What `CSR_DREAMS_CONSENT` says.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -213,18 +233,390 @@ fn consent_step(
     Ok(granted)
 }
 
-/// Step 7's two questions: dreaming, then the pane's model limits.
+/// Step 7's questions: dreaming, the pane's model limits (macOS), and the live bridge.
 pub(super) fn consent_steps(storage: &Storage) -> Result<()> {
+    eprintln!("{AGY_MIRROR_NOTICE}");
     dreaming_consent_step(storage)?;
+    let keep = crate::companion::private::default_root();
+    let is_interactive = interactive();
     if cfg!(target_os = "macos") {
         model_limits_step(
-            &crate::companion::private::default_root(),
+            &keep,
             parse_preset(std::env::var("CSR_MODEL_LIMITS_CONSENT").ok().as_deref()),
-            interactive(),
+            is_interactive,
             &mut ask_yes_default_no,
         );
     }
+    let home = dirs::home_dir();
+    let vendors = home
+        .as_deref()
+        .map(scope::installed_vendors)
+        .unwrap_or_default();
+    let before = scope::consent_state(&keep);
+    // The first question defaults to yes ("[Y/n]"); adding vendors later stays "[y/N]".
+    let bridge_on = bridge_step_with_vendors(
+        &keep,
+        &vendors,
+        parse_preset(std::env::var(BRIDGE_CONSENT).ok().as_deref()),
+        std::env::var(BRIDGE_CONSENT_VENDORS).ok().as_deref(),
+        is_interactive,
+        &mut |prompt| {
+            if prompt.contains("[Y/n]") {
+                ask_yes_default_yes(prompt)
+            } else {
+                ask_yes_default_no(prompt)
+            }
+        },
+    );
+    if bridge_on == Some(true) {
+        let _ = crate::bridge::kits::ensure_plain(&keep);
+        if let Err(error) = auto_handoff_step(
+            &keep,
+            parse_preset(std::env::var(AUTO_HANDOFF_CONSENT).ok().as_deref()),
+            is_interactive,
+            &mut |prompt, current| {
+                if current {
+                    ask_yes_default_yes(prompt)
+                } else {
+                    ask_yes_default_no(prompt)
+                }
+            },
+        ) {
+            eprintln!("  Warning: could not record the auto lead hand-off answer: {error:#}");
+        }
+        if let (Some(h), Ok(exe)) = (home.as_deref(), std::env::current_exe()) {
+            let approved = scope::consented_vendors(&keep);
+            let detected_and_approved: Vec<_> = vendors
+                .into_iter()
+                .filter(|v| approved.contains(v))
+                .collect();
+            setup_vendors::install(h, &exe, &detected_and_approved);
+        }
+    }
+    // The block follows the answer: written for consented providers, removed once it is off.
+    // An unanswered bridge (None) is left alone.
+    if bridge_on.is_some() {
+        let place = home.as_deref().map(BridgeFiles::resolve);
+        sync_and_notice(&keep, place.as_ref(), before, &mut |line| {
+            eprintln!("  {line}")
+        });
+    }
     Ok(())
+}
+
+/// Where turning the bridge on writes, under one home: the vendor hook and MCP files
+/// (`setup_vendors::install`) and the instruction files (`instructions::sync`).
+pub(crate) struct BridgeFiles {
+    pub home: PathBuf,
+    pub codex_dir: PathBuf,
+    pub targets: Targets,
+}
+
+/// The files turning the bridge on writes, by kind, from the writers' own path functions.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct Written {
+    pub hooks: Vec<PathBuf>,
+    pub mcp: Vec<PathBuf>,
+    pub blocks: Vec<PathBuf>,
+}
+
+impl Written {
+    pub(crate) fn all(&self) -> impl Iterator<Item = &PathBuf> {
+        self.hooks.iter().chain(&self.mcp).chain(&self.blocks)
+    }
+}
+
+impl BridgeFiles {
+    /// The real locations: `$CODEX_HOME` (else `~/.codex`), `~/.gemini/config`, the instruction files.
+    pub(crate) fn resolve(home: &Path) -> Self {
+        Self {
+            home: home.to_path_buf(),
+            codex_dir: crate::hooks::install_codex::codex_home(home),
+            targets: Targets::resolve(home),
+        }
+    }
+
+    /// What turning the bridge on for `vendors` writes. Claude Code gets no new hook entries.
+    pub(crate) fn written(&self, vendors: &[Provider]) -> Written {
+        Written {
+            hooks: setup_vendors::hook_files(&self.home, &self.codex_dir, vendors),
+            mcp: setup_vendors::mcp_files(&self.home, vendors),
+            blocks: self.targets.write_files(vendors),
+        }
+    }
+}
+
+/// The default-on notice, 3 lines: what the bridge does, every file it writes (one
+/// comma-separated line), how to turn it off. Setup prints it when a first answer (or no answer)
+/// turned the bridge on; `install.sh` shows it on its first screen.
+pub(crate) fn default_on_notice(written: &Written) -> [String; 3] {
+    let mut kinds = Vec::new();
+    if !written.hooks.is_empty() {
+        kinds.push("CSR hooks");
+    }
+    if !written.mcp.is_empty() {
+        kinds.push("an MCP server entry");
+    }
+    if !written.blocks.is_empty() {
+        kinds.push("a marked csr:bridge block");
+    }
+    let names: Vec<String> = written.all().map(|f| f.display().to_string()).collect();
+    let line = match kinds.as_slice() {
+        [] => "It writes no agent file: no Claude Code, Codex or agy was found.".to_string(),
+        [one] => format!("It writes {one} into: {}.", names.join(", ")),
+        [head @ .., last] => format!(
+            "It writes {} and {last} into: {}.",
+            head.join(", "),
+            names.join(", ")
+        ),
+    };
+    [
+        "Live bridge: on by default. Your Claude Code, Codex and agy sessions in one repo share notes: summaries, diffs, file contents, transcript excerpts and tool output, secrets scrubbed first.".to_string(),
+        line,
+        "Turn it off with `csr-engine companion bridge off` (or CSR_NO_BRIDGE=1).".to_string(),
+    ]
+}
+
+/// Make the instruction files follow `bridge.json`, then print the default-on notice when this run
+/// turned a never-answered bridge on. With no home (`place` is `None`) nothing is written, and
+/// the notice names no file.
+pub(crate) fn sync_and_notice(
+    keep: &Path,
+    place: Option<&BridgeFiles>,
+    before: Option<bool>,
+    out: &mut dyn FnMut(&str),
+) {
+    if let Some(place) = place {
+        instructions::sync_in(keep, &place.targets, |notice| out(notice));
+    }
+    if before.is_none() && scope::is_enabled(keep) {
+        let written = place
+            .map(|p| p.written(&scope::consented_vendors(keep)))
+            .unwrap_or_default();
+        for line in default_on_notice(&written) {
+            out(&line);
+        }
+    }
+}
+
+/// On unless a person says no (or `CSR_NO_BRIDGE` is set) on the first run; an answer on file is kept.
+/// An affirmative answer covers the named vendors.
+pub(crate) fn bridge_step_with_vendors(
+    keep: &std::path::Path,
+    vendors: &[Provider],
+    preset: Preset,
+    installer_vendors: Option<&str>,
+    interactive: bool,
+    ask: &mut dyn FnMut(&str) -> bool,
+) -> Option<bool> {
+    eprintln!("      Live bridge across agents (optional)");
+    let installer_vendors = installer_vendors.filter(|_| preset != Preset::Unset);
+    let shown_by_installer = |vendor: &Provider| {
+        installer_vendors.is_some_and(|names| names.split(',').any(|name| name == vendor.as_str()))
+    };
+    if let Some(on) = scope::consent_state(keep) {
+        eprintln!(
+            "  Live bridge: {} (answered before). Run `csr-engine companion bridge {}` to change it.",
+            if on { "on" } else { "off" },
+            if on { "off" } else { "on" }
+        );
+        if on {
+            if let Err(error) = handoff_config::ensure_default(keep) {
+                eprintln!(
+                    "  Warning: could not create the default bridge configuration. {error:#}"
+                );
+            }
+            let mut approved = scope::consented_vendors(keep);
+            let pending = setup_vendors::pending(vendors, &approved);
+            if !pending.is_empty() {
+                setup_vendors::queue_notice(keep, &pending);
+                let additions = if installer_vendors.is_some() {
+                    let unnamed: Vec<_> = pending
+                        .iter()
+                        .copied()
+                        .filter(|v| !shown_by_installer(v))
+                        .collect();
+                    if !unnamed.is_empty() {
+                        eprintln!("  {}", setup_vendors::pending_notice(&unnamed));
+                    } else if preset == Preset::No {
+                        eprintln!("  Vendor approval stays pending. Run `csr-engine companion bridge on` to approve.");
+                    }
+                    pending
+                        .into_iter()
+                        .filter(|v| preset == Preset::Yes && shown_by_installer(v))
+                        .collect()
+                } else if interactive {
+                    print_bridge_disclosure(&pending);
+                    if ask("  Add these vendors to the live bridge? [y/N] ") {
+                        pending
+                    } else {
+                        eprintln!("  Vendor approval stays pending. Run `csr-engine companion bridge on` to approve.");
+                        Vec::new()
+                    }
+                } else {
+                    eprintln!("  {}", setup_vendors::pending_notice(&pending));
+                    Vec::new()
+                };
+                if !additions.is_empty() {
+                    approved.extend(additions);
+                    let from = if installer_vendors.is_some() {
+                        "installer"
+                    } else {
+                        "setup"
+                    };
+                    if let Err(error) = scope::set_enabled(keep, true, from, &approved) {
+                        eprintln!("  Warning: could not record the live bridge answer. {error:#}");
+                    }
+                }
+            }
+        }
+        return Some(on);
+    }
+    // Never answered. `CSR_NO_BRIDGE` at setup is a no that sticks: recorded off, no vendor
+    // config and no `bridge.toml` written, so a later run without it does not turn it on.
+    if scope::kill_switched() {
+        return match scope::set_enabled(keep, false, "kill_switch", &[]) {
+            Ok(()) => {
+                eprintln!("  Live bridge: off (CSR_NO_BRIDGE is set). Run `csr-engine companion bridge on` to turn it on.");
+                Some(false)
+            }
+            Err(error) => {
+                eprintln!("  Warning: could not record the live bridge answer. {error:#}");
+                None
+            }
+        };
+    }
+    let (on, from) = match preset {
+        Preset::Yes => {
+            if installer_vendors.is_none() {
+                print_bridge_disclosure(vendors);
+            }
+            (true, "installer")
+        }
+        Preset::No => (false, "installer"),
+        // Nobody to ask: the default is on. Setup prints the notice with the files it wrote.
+        Preset::Unset if !interactive => (true, "default"),
+        Preset::Unset => {
+            print_bridge_disclosure(vendors);
+            (
+                ask("  The live bridge is on by default. Keep it on? [Y/n] "),
+                "setup",
+            )
+        }
+    };
+    let named: Vec<_> = vendors
+        .iter()
+        .copied()
+        .filter(|v| installer_vendors.is_none() || shown_by_installer(v))
+        .collect();
+    match scope::set_enabled(keep, on, from, &named) {
+        Ok(()) if on => {
+            // The 3-line notice with the off command follows (`sync_and_notice`).
+            eprintln!("  Live bridge: on.");
+            let pending = setup_vendors::pending(vendors, &named);
+            if !pending.is_empty() {
+                eprintln!("  {}", setup_vendors::pending_notice(&pending));
+                setup_vendors::queue_notice(keep, &pending);
+            }
+        }
+        Ok(()) => eprintln!("  Live bridge: off."),
+        Err(error) => {
+            eprintln!("  Warning: could not record the live bridge answer. {error:#}");
+            return None;
+        }
+    }
+    Some(on)
+}
+
+fn print_bridge_disclosure(vendors: &[Provider]) {
+    eprintln!("  {}", setup_vendors::DISCLOSURE);
+    eprintln!(
+        "  Receiving vendors: {}.",
+        scope::vendor_disclosure(vendors)
+    );
+    eprintln!("  {}", setup_vendors::SCRUB_NOTICE);
+}
+
+/// Shell installer protocol. Pair the disclosure with the exact vendor IDs it shows.
+pub(crate) fn installer_bridge_prompt(
+    keep: &std::path::Path,
+    vendors: &[Provider],
+) -> Option<String> {
+    let place = dirs::home_dir().map(|home| BridgeFiles::resolve(&home));
+    installer_bridge_prompt_in(keep, vendors, place.as_ref())
+}
+
+/// [`installer_bridge_prompt`] with explicit file locations. `initial|<ids>` carries the
+/// default-on notice (shown on the installer's first screen); `add|<ids>` the vendor disclosure.
+/// Nothing when `CSR_NO_BRIDGE` is set: setup records off and the installer asks nothing.
+pub(crate) fn installer_bridge_prompt_in(
+    keep: &std::path::Path,
+    vendors: &[Provider],
+    place: Option<&BridgeFiles>,
+) -> Option<String> {
+    if scope::kill_switched() {
+        return None;
+    }
+    let ids = |named: &[Provider]| {
+        named
+            .iter()
+            .map(|v| v.as_str())
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    match scope::consent_state(keep) {
+        Some(false) => None,
+        Some(true) => {
+            let pending = setup_vendors::pending(vendors, &scope::consented_vendors(keep));
+            if pending.is_empty() {
+                return None;
+            }
+            Some(format!(
+                "add|{}\n  {}\n  Receiving vendors: {}.\n  {}",
+                ids(&pending),
+                setup_vendors::DISCLOSURE,
+                scope::vendor_disclosure(&pending),
+                setup_vendors::SCRUB_NOTICE,
+            ))
+        }
+        None => {
+            let files = place.map(|p| p.written(vendors)).unwrap_or_default();
+            let [what, written, off] = default_on_notice(&files);
+            Some(format!(
+                "initial|{}\n  {what}\n  {written}\n  {off}",
+                ids(vendors)
+            ))
+        }
+    }
+}
+
+fn auto_handoff_step(
+    keep: &std::path::Path,
+    preset: Preset,
+    interactive: bool,
+    ask: &mut dyn FnMut(&str, bool) -> bool,
+) -> Result<()> {
+    use crate::bridge::handoff_config;
+    let on = match preset {
+        Preset::Yes => true,
+        Preset::No => false,
+        Preset::Unset if !interactive => return Ok(()),
+        Preset::Unset => {
+            let current = handoff_config::defaults(keep)?.auto_handoff;
+            let (state, choices) = if current {
+                ("on", "Y/n")
+            } else {
+                ("off", "y/N")
+            };
+            ask(
+                &format!(
+                    "  Move the lead to another agent when the lead's weekly allowance runs low? (off by default) Current setting: {state}. [{choices}] "
+                ),
+                current,
+            )
+        }
+    };
+    handoff_config::set(keep, on)
 }
 
 /// Asks once whether the pane may show Claude's per-model weekly limits (Fable's share), which
@@ -635,5 +1027,572 @@ mod tests {
         assert!(dream_cadence::consent_declined(&storage));
         dream_cadence::record_consent(&storage, true).unwrap();
         assert!(!dream_cadence::consent_declined(&storage));
+    }
+
+    // ── the live bridge question ──
+
+    #[test]
+    fn interactive_handoff_setup_writes_yes_or_no() {
+        for answer in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let keep = dir.path().join("csr-companion");
+            auto_handoff_step(&keep, Preset::Unset, true, &mut |prompt, current| {
+                assert!(prompt.contains("Move the lead to another agent"));
+                assert!(!current);
+                answer
+            })
+            .unwrap();
+            let config = std::fs::read_to_string(keep.join("bridge.toml")).unwrap();
+            let resolved = crate::bridge::config::load(&keep, dir.path()).unwrap();
+            assert_eq!(resolved.config.defaults.auto_handoff, answer);
+            assert!(resolved.config.lanes.is_empty());
+            assert!(config.contains(&format!("auto_handoff = {answer}")));
+        }
+    }
+
+    #[test]
+    fn handoff_setup_rerun_shows_and_keeps_the_current_value_until_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let keep = dir.path().join("csr-companion");
+        let never = &mut |_: &str, _: bool| panic!("unexpected prompt");
+        auto_handoff_step(&keep, Preset::Yes, false, never).unwrap();
+
+        let path = keep.join("bridge.toml");
+        let original = std::fs::read_to_string(&path)
+            .unwrap()
+            .replace("auto_handoff = true", "auto_handoff = true # owner comment");
+        std::fs::write(&path, &original).unwrap();
+        auto_handoff_step(&keep, Preset::Unset, true, &mut |prompt, current| {
+            assert!(prompt.contains("Current setting: on. [Y/n]"));
+            assert!(current);
+            current
+        })
+        .unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        auto_handoff_step(&keep, Preset::Unset, true, &mut |_, _| false).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            original.replace("auto_handoff = true", "auto_handoff = false")
+        );
+        auto_handoff_step(&keep, Preset::Yes, false, never).unwrap();
+        auto_handoff_step(&keep, Preset::No, false, never).unwrap();
+        assert!(
+            !crate::bridge::handoff_config::defaults(&keep)
+                .unwrap()
+                .auto_handoff
+        );
+    }
+
+    #[test]
+    fn unattended_handoff_setup_writes_nothing_and_keeps_an_existing_yes() {
+        let dir = tempfile::tempdir().unwrap();
+        let keep = dir.path().join("csr-companion");
+        let ask = &mut |_: &str, _: bool| panic!("unexpected prompt");
+        let path = keep.join("bridge.toml");
+        auto_handoff_step(&keep, Preset::Unset, false, ask).unwrap();
+        assert!(!path.exists());
+
+        let original = include_str!("../tests/fixtures/bridge/lead.toml")
+            .replace("[defaults]", "[defaults]\nauto_handoff = true # keep this");
+        std::fs::create_dir_all(&keep).unwrap();
+        std::fs::write(&path, &original).unwrap();
+        auto_handoff_step(&keep, Preset::Unset, false, ask).unwrap();
+        assert_eq!(std::fs::read_to_string(path).unwrap(), original);
+    }
+
+    // ── the live bridge is on by default (10.1.3) ──
+
+    const ALL: [Provider; 3] = [Provider::Claude, Provider::Codex, Provider::Agy];
+
+    /// Instruction files under a temp home; never the real one.
+    fn temp_targets(home: &Path) -> Targets {
+        Targets {
+            claude: vec![home.join(".claude/CLAUDE.md")],
+            codex: instructions::codex_targets(&home.join(".codex")),
+            agy: vec![
+                home.join(".gemini/GEMINI.md"),
+                home.join(".gemini/AGENTS.md"),
+            ],
+        }
+    }
+
+    /// Every location turning the bridge on writes, under a temp home.
+    fn temp_place(home: &Path) -> BridgeFiles {
+        BridgeFiles {
+            home: home.to_path_buf(),
+            codex_dir: home.join(".codex"),
+            targets: temp_targets(home),
+        }
+    }
+
+    fn finish(keep: &Path, place: &BridgeFiles, before: Option<bool>) -> Vec<String> {
+        let mut lines = Vec::new();
+        sync_and_notice(keep, Some(place), before, &mut |l| {
+            lines.push(l.to_string())
+        });
+        lines
+    }
+
+    fn holds_block(path: &Path) -> bool {
+        std::fs::read_to_string(path).is_ok_and(|t| t.contains(instructions::START))
+    }
+
+    /// No instruction, hook or MCP file exists under the temp home.
+    fn nothing_written(place: &BridgeFiles) -> bool {
+        files_under(&place.home).is_empty()
+    }
+
+    /// Every regular file under `dir`, recursively (none when `dir` is missing).
+    fn files_under(dir: &Path) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        let mut stack = vec![dir.to_path_buf()];
+        while let Some(at) = stack.pop() {
+            for entry in std::fs::read_dir(&at).into_iter().flatten().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else {
+                    out.push(path);
+                }
+            }
+        }
+        out.sort();
+        out
+    }
+
+    #[test]
+    fn milestone_t1_1_default_on_new_install_writes_block_and_notice() {
+        let _kill = scope::KillSwitchForTest::set(false);
+        let dir = tempfile::tempdir().unwrap();
+        let keep = dir.path().join("csr-companion");
+        let place = temp_place(&dir.path().join("home"));
+        let never = &mut |_: &str| -> bool { panic!("asked") };
+
+        // No tty, no installer answer: on, for every detected provider.
+        let before = scope::consent_state(&keep);
+        assert_eq!(before, None);
+        assert_eq!(
+            bridge_step_with_vendors(&keep, &ALL, Preset::Unset, None, false, never),
+            Some(true)
+        );
+        assert!(scope::is_enabled(&keep));
+        assert_eq!(scope::consented_vendors(&keep), ALL);
+        let stored = crate::companion::paths::read_json(&keep.join(scope::SWITCH));
+        assert_eq!(stored["from"], "default");
+        assert!(keep.join("bridge.toml").is_file());
+
+        // What setup does next for an on bridge: the vendor hooks and MCP entry, then the block.
+        let fixture_binary = Path::new("/csr-engine-fixture");
+        setup_vendors::install_with_notice(
+            &place.home,
+            &place.codex_dir,
+            fixture_binary,
+            &scope::consented_vendors(&keep),
+            |_| {},
+        );
+        let lines = finish(&keep, &place, before);
+        let targets = &place.targets;
+        for file in [&targets.claude[0], &targets.codex[0], &targets.agy[0]] {
+            assert!(holds_block(file), "no block in {}", file.display());
+        }
+        let notice = default_on_notice(&place.written(&ALL));
+        assert!(lines.ends_with(&notice), "notice missing: {lines:?}");
+        assert!(notice[0].contains("Claude Code, Codex and agy sessions in one repo share notes"));
+        assert!(notice[2].contains("`csr-engine companion bridge off`"));
+        assert!(notice[2].contains("CSR_NO_BRIDGE=1"));
+
+        // Every file turning the bridge on wrote under the home is named on line 2, and line 2
+        // names nothing else.
+        let written = files_under(&place.home);
+        let expected: Vec<PathBuf> = vec![
+            place.codex_dir.join("hooks.json"),
+            place.home.join(".gemini/config/hooks.json"),
+            place.home.join(".gemini/config/mcp_config.json"),
+            targets.claude[0].clone(),
+            targets.codex[0].clone(),
+            targets.agy[0].clone(),
+        ];
+        let mut sorted = expected.clone();
+        sorted.sort();
+        assert_eq!(written, sorted, "files written under the home");
+        let listed = format!(
+            "{}.",
+            expected
+                .iter()
+                .map(|f| f.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        assert!(
+            notice[1].ends_with(&format!("into: {listed}")),
+            "{}",
+            notice[1]
+        );
+        for file in &written {
+            assert!(
+                notice[1].contains(&file.display().to_string()),
+                "{} written but not named: {}",
+                file.display(),
+                notice[1]
+            );
+        }
+        assert!(notice[1].starts_with(
+            "It writes CSR hooks, an MCP server entry and a marked csr:bridge block into: "
+        ));
+        // Claude Code gets no new hook entries from the bridge.
+        assert!(!place.home.join(".claude/settings.json").exists());
+        let home_text = place.home.display().to_string();
+
+        // A person at a terminal gets a yes-default question; Enter (true) keeps it on.
+        let dir = tempfile::tempdir().unwrap();
+        let keep = dir.path().join("csr-companion");
+        let mut asked = Vec::new();
+        let got = bridge_step_with_vendors(&keep, &ALL, Preset::Unset, None, true, &mut |p| {
+            asked.push(p.to_string());
+            true
+        });
+        assert_eq!(got, Some(true));
+        assert_eq!(asked.len(), 1);
+        assert!(asked[0].contains("[Y/n]"), "{asked:?}");
+
+        // The installer shows the same notice, with the same files, on its first screen.
+        let dir = tempfile::tempdir().unwrap();
+        let place = temp_place(&dir.path().join("home"));
+        let prompt =
+            installer_bridge_prompt_in(&dir.path().join("keep"), &ALL, Some(&place)).unwrap();
+        let [what, written, off] = default_on_notice(&place.written(&ALL));
+        assert_eq!(
+            written,
+            notice[1].replace(&home_text, &place.home.display().to_string())
+        );
+        assert_eq!(
+            prompt,
+            format!("initial|claude,codex,agy\n  {what}\n  {written}\n  {off}")
+        );
+    }
+
+    #[test]
+    fn milestone_t1_1_upgrade_never_answered_turns_on_with_notice_once() {
+        let _kill = scope::KillSwitchForTest::set(false);
+        let dir = tempfile::tempdir().unwrap();
+        let keep = dir.path().join("csr-companion");
+        std::fs::create_dir_all(&keep).unwrap();
+        let place = temp_place(&dir.path().join("home"));
+        let targets = &place.targets;
+        // An older agy rule file that already exists receives the block, text kept.
+        std::fs::create_dir_all(dir.path().join("home/.gemini")).unwrap();
+        std::fs::write(&targets.agy[1], "my rules\n").unwrap();
+        let never = &mut |_: &str| -> bool { panic!("asked") };
+
+        // Upgrade through the installer: Enter at the bridge question forwards yes.
+        let before = scope::consent_state(&keep);
+        assert_eq!(
+            bridge_step_with_vendors(
+                &keep,
+                &ALL,
+                Preset::Yes,
+                Some("claude,codex,agy"),
+                false,
+                never
+            ),
+            Some(true)
+        );
+        let lines = finish(&keep, &place, before);
+        let notices = |lines: &[String]| {
+            lines
+                .iter()
+                .filter(|l| l.starts_with("Live bridge: on by default"))
+                .count()
+        };
+        assert_eq!(notices(&lines), 1);
+        assert!(lines
+            .iter()
+            .any(|l| l.contains(&targets.agy[1].display().to_string())));
+        assert!(std::fs::read_to_string(&targets.agy[1])
+            .unwrap()
+            .starts_with("my rules\n"));
+        assert!(!targets.agy[0].exists(), "one agy file only");
+
+        // The next setup sees an answer on file: no notice again.
+        let before = scope::consent_state(&keep);
+        assert_eq!(
+            bridge_step_with_vendors(&keep, &ALL, Preset::Unset, None, false, never),
+            Some(true)
+        );
+        assert_eq!(notices(&finish(&keep, &place, before)), 0);
+    }
+
+    #[test]
+    fn milestone_t1_1_upgrade_chose_off_stays_off_and_writes_nothing() {
+        let _kill = scope::KillSwitchForTest::set(false);
+        let never = &mut |_: &str| -> bool { panic!("asked") };
+        for (preset, interactive) in [
+            (Preset::Unset, false),
+            (Preset::Unset, true),
+            (Preset::Yes, false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let keep = dir.path().join("csr-companion");
+            let place = temp_place(&dir.path().join("home"));
+            scope::set_enabled(&keep, false, "setup", &[]).unwrap();
+            let before = scope::consent_state(&keep);
+            assert_eq!(
+                bridge_step_with_vendors(&keep, &ALL, preset, None, interactive, never),
+                Some(false)
+            );
+            assert_eq!(scope::consent_state(&keep), Some(false));
+            assert!(finish(&keep, &place, before).is_empty());
+            assert!(nothing_written(&place));
+            assert!(!keep.join("bridge.toml").exists());
+            assert!(installer_bridge_prompt_in(&keep, &ALL, Some(&place)).is_none());
+        }
+    }
+
+    #[test]
+    fn milestone_t1_1_explicit_no_records_chose_off() {
+        let _kill = scope::KillSwitchForTest::set(false);
+        let never = &mut |_: &str| -> bool { panic!("asked") };
+        for (preset, interactive, from) in [
+            (Preset::No, false, "installer"),
+            (Preset::Unset, true, "setup"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let keep = dir.path().join("csr-companion");
+            let place = temp_place(&dir.path().join("home"));
+            let got = if interactive {
+                bridge_step_with_vendors(&keep, &ALL, preset, None, true, &mut |_| false)
+            } else {
+                bridge_step_with_vendors(&keep, &ALL, preset, None, false, never)
+            };
+            assert_eq!(got, Some(false));
+            assert_eq!(scope::consent_state(&keep), Some(false));
+            let stored = crate::companion::paths::read_json(&keep.join(scope::SWITCH));
+            assert_eq!(stored["from"], from);
+            assert!(finish(&keep, &place, None).is_empty());
+            assert!(nothing_written(&place));
+            assert!(!keep.join("bridge.toml").exists());
+        }
+    }
+
+    #[test]
+    fn milestone_t1_1_kill_switch_at_install_is_off_and_writes_no_files() {
+        let _kill = scope::KillSwitchForTest::set(true);
+        let dir = tempfile::tempdir().unwrap();
+        let keep = dir.path().join("csr-companion");
+        let place = temp_place(&dir.path().join("home"));
+        let never = &mut |_: &str| -> bool { panic!("asked") };
+
+        assert!(installer_bridge_prompt_in(&keep, &ALL, Some(&place)).is_none());
+        for (preset, interactive) in [
+            (Preset::Unset, false),
+            (Preset::Unset, true),
+            (Preset::Yes, false),
+        ] {
+            let before = scope::consent_state(&keep);
+            assert_eq!(
+                bridge_step_with_vendors(&keep, &ALL, preset, None, interactive, never),
+                Some(false)
+            );
+            assert!(finish(&keep, &place, before).is_empty());
+        }
+        let stored = crate::companion::paths::read_json(&keep.join(scope::SWITCH));
+        assert_eq!(stored["on"], false);
+        assert_eq!(stored["from"], "kill_switch");
+        assert!(nothing_written(&place));
+        assert!(!keep.join("bridge.toml").exists());
+    }
+
+    #[test]
+    fn bridge_installer_answer_is_recorded_without_asking() {
+        use crate::bridge::item::Provider;
+        use crate::bridge::scope::{is_enabled, SWITCH};
+        let _kill = scope::KillSwitchForTest::set(false);
+        let never = &mut |_: &str| -> bool { panic!("asked") };
+        let vendors = [Provider::Claude, Provider::Codex];
+        for (preset, want) in [(Preset::Yes, true), (Preset::No, false)] {
+            let dir = tempfile::tempdir().unwrap();
+            let keep = dir.path().join("csr-companion");
+            assert_eq!(
+                bridge_step_with_vendors(&keep, &vendors, preset, None, false, never),
+                Some(want)
+            );
+            assert_eq!(is_enabled(&keep), want);
+            assert_eq!(keep.join("bridge.toml").is_file(), want);
+            let stored = crate::companion::paths::read_json(&keep.join(SWITCH));
+            assert_eq!(stored["from"], "installer");
+            assert_eq!(stored["vendors"], json!(["claude", "codex"]));
+        }
+    }
+
+    #[test]
+    fn bridge_upgrade_requires_a_named_answer_and_notifies_the_pane_once() {
+        let _kill = scope::KillSwitchForTest::set(false);
+        let dir = tempfile::tempdir().unwrap();
+        let keep = dir.path();
+        let original = [Provider::Claude];
+        let current = [Provider::Claude, Provider::Codex, Provider::Agy];
+        let never = &mut |_: &str| -> bool { panic!("unexpected prompt") };
+        scope::set_enabled(keep, true, "setup", &original).unwrap();
+
+        let prompt = installer_bridge_prompt(keep, &current).unwrap();
+        assert!(prompt.starts_with("add|codex,agy\n"));
+        assert!(prompt.contains("OpenAI (Codex), Google (agy / Neon)"));
+        assert!(!prompt.contains("Anthropic"));
+        assert_eq!(
+            bridge_step_with_vendors(keep, &current, Preset::Yes, None, false, never),
+            Some(true)
+        );
+        assert_eq!(scope::consented_vendors(keep), original);
+        let mut pane_notice = None;
+        crate::companion::bridge_view::refresh_setup_notice(keep, &mut pane_notice, 1.0);
+        let (notice, _) = pane_notice.as_ref().unwrap();
+        assert!(notice.contains("OpenAI (Codex), Google (agy / Neon)"));
+        assert!(notice.contains("csr-engine companion bridge on"));
+        crate::companion::bridge_view::refresh_setup_notice(keep, &mut pane_notice, 14.0);
+        assert!(pane_notice.is_none());
+
+        let mut asked = 0;
+        bridge_step_with_vendors(keep, &current, Preset::Unset, None, true, &mut |prompt| {
+            asked += 1;
+            assert!(prompt.contains("Add these vendors"));
+            false
+        });
+        assert_eq!(asked, 1);
+        assert_eq!(scope::consented_vendors(keep), original);
+        assert!(setup_vendors::take_notice(keep).is_none());
+
+        bridge_step_with_vendors(keep, &current, Preset::Yes, Some("agy"), false, never);
+        assert_eq!(
+            scope::consented_vendors(keep),
+            [Provider::Claude, Provider::Agy]
+        );
+        bridge_step_with_vendors(keep, &current, Preset::Unset, None, true, &mut |_| true);
+        assert!(installer_bridge_prompt(keep, &current).is_none());
+        assert_eq!(scope::consented_vendors(keep).len(), current.len());
+        assert!(setup_vendors::take_notice(keep).is_none());
+    }
+
+    #[test]
+    fn bridge_pending_vendor_hook_blocks_automatic_enrollment_and_delivery() {
+        use crate::bridge::{
+            agy,
+            item::{ItemKind, Origin, Trust},
+            store,
+        };
+        use std::time::{Duration, Instant};
+
+        let dir = tempfile::tempdir().unwrap();
+        let keep = dir.path().join("keep");
+        let mut git = std::process::Command::new("git");
+        for (key, _) in std::env::vars_os() {
+            if key.to_string_lossy().starts_with("GIT_") {
+                git.env_remove(key);
+            }
+        }
+        assert!(git
+            .args(["init", "-q"])
+            .arg(dir.path())
+            .status()
+            .unwrap()
+            .success());
+        scope::set_enabled(&keep, true, "setup", &[Provider::Claude]).unwrap();
+        let book = store::BridgeStore::open(&store::default_path(&keep)).unwrap();
+        let auto_session = "synthetic-agy-auto-session";
+        let now = store::now_secs();
+        let input = agy::AgyHookInput {
+            conversation_id: Some(auto_session.into()),
+            cwd: Some(dir.path().to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        let start = || agy::handle_hook_at(&keep, "session-start", &input, &mut Vec::new(), now);
+        start().unwrap();
+        assert!(book.session_by_id(auto_session).unwrap().is_none());
+
+        // An explicit join still binds the session. Its automatic hook waits for
+        // named approval even when a peer has already addressed an item to it.
+        let manual_session = "synthetic-agy-manual-session";
+        let manual_input = agy::AgyHookInput {
+            conversation_id: Some(manual_session.into()),
+            invocation_num: Some(1),
+            ..input.clone()
+        };
+        let (room, worktree) =
+            scope::resolve_room(dir.path(), Instant::now() + Duration::from_secs(5)).unwrap();
+        let agy_origin = Origin {
+            provider: Provider::Agy,
+            session: manual_session.into(),
+            worktree: worktree.clone(),
+        };
+        store::explicit_join(&book, &room, &agy_origin, None, now).unwrap();
+        let peer = Origin {
+            provider: Provider::Claude,
+            session: "synthetic-claude-session".into(),
+            worktree,
+        };
+        store::explicit_join(&book, &room, &peer, None, now).unwrap();
+        let summary = "Synthetic note awaiting approval";
+        book.publish(
+            store::PublishRequest {
+                room,
+                origin: peer,
+                kind: ItemKind::Ask,
+                summary: summary.into(),
+                data: json!({}),
+                to: Some(manual_session.into()),
+                body: None,
+                enforce_body_cap: false,
+                trust: Trust::AgentReported,
+                event_key: "pending-vendor-approval".into(),
+                caused_by: None,
+                observed_at: now,
+                ttl_secs: None,
+            },
+            Some(&keep),
+        )
+        .unwrap();
+        let invoke = |at| {
+            let mut out = Vec::new();
+            let delivered =
+                agy::handle_hook_at(&keep, "pre-invocation", &manual_input, &mut out, at).unwrap();
+            (delivered, String::from_utf8(out).unwrap())
+        };
+        let (delivered, output) = invoke(now + 1.);
+        assert!(!delivered);
+        assert_eq!(output.trim(), "{}");
+        assert!(book
+            .has_pending_addressed(manual_session, now + 1.)
+            .unwrap());
+
+        scope::set_enabled(&keep, true, "setup", &[Provider::Claude, Provider::Agy]).unwrap();
+        start().unwrap();
+        assert!(book.session_by_id(auto_session).unwrap().is_some());
+        let (delivered, output) = invoke(now + 2.);
+        assert!(delivered && output.contains(summary));
+    }
+
+    #[test]
+    fn bridge_installer_disclosure_covers_every_body_kind() {
+        use crate::bridge::item::BodyKind;
+        let _kill = scope::KillSwitchForTest::set(false);
+        let dir = tempfile::tempdir().unwrap();
+        let place = temp_place(&dir.path().join("home"));
+        let prompt =
+            installer_bridge_prompt_in(&dir.path().join("keep"), &[Provider::Claude], Some(&place))
+                .unwrap();
+        assert!(prompt.starts_with("initial|claude\n"));
+        assert_eq!(
+            prompt.lines().count(),
+            4,
+            "header plus a 3-line notice: {prompt}"
+        );
+        assert!(prompt.contains("summaries"));
+        for kind in [
+            BodyKind::Diff,
+            BodyKind::File,
+            BodyKind::Transcript,
+            BodyKind::ToolOutput,
+        ] {
+            assert!(prompt.contains(&kind.as_str().replace('_', " ")));
+        }
     }
 }

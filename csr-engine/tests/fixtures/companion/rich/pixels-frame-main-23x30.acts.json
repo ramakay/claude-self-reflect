@@ -11,34 +11,20 @@
   "11": {
     "key": "observe:3:0"
   },
-  "16": {
-    "key": "instrument:changes"
-  },
-  "19": {
-    "key": "instrument:figure"
-  },
   "2": {
     "key": "instrument:dreams"
-  },
-  "27": {
-    "key": "instrument:agents"
   },
   "29": {
     "key": "legend",
     "keys": [
       [
         1,
-        6,
-        "i"
-      ],
-      [
-        7,
-        12,
-        "b"
-      ],
-      [
         13,
-        20,
+        "g"
+      ],
+      [
+        14,
+        21,
         "q"
       ]
     ]

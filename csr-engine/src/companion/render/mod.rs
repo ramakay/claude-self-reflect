@@ -1,10 +1,18 @@
+pub(crate) mod bridge_card;
+pub(crate) mod bridge_section;
 mod bufpool;
 pub mod cards;
+mod dream_score_page;
+mod dreamer_heading;
+mod header;
+mod home_meters;
 pub mod instrument;
-mod instrument_gfx;
+pub(super) mod instrument_gfx;
 mod instrument_icons;
 mod instrument_mood;
+mod instrument_soak;
 pub mod kitty;
+pub(crate) mod node_map;
 pub mod observation;
 pub mod pictures;
 pub mod raster;
@@ -12,6 +20,8 @@ pub(super) mod resample;
 pub mod text;
 pub mod text_cards;
 pub mod theme;
+mod time_label;
+mod vendor_marks;
 
 /// How long a pane paints no picture before its frame caches go.
 pub const FRAME_CACHE_QUIET: std::time::Duration = std::time::Duration::from_secs(5);

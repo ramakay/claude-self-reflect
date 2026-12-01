@@ -92,6 +92,7 @@ pub struct StatusReport {
     pub provenance_coverage: ProvenanceCoverageStatus,
     pub enrichment: EnrichmentBreakdown,
     pub narratives: NarrativeStatus,
+    pub story: serde_json::Value,
     pub ratification: RatificationStatus,
     pub newest_chunk: Option<String>,
     pub db_size_bytes: u64,
@@ -334,16 +335,15 @@ impl QueuedPromptsStatus {
 /// state table. Never walks the mirror directory.
 #[derive(Serialize, Debug, Default, PartialEq)]
 pub struct MirrorStatus {
+    pub agent_capture: serde_json::Value,
     pub files: i64,
     pub source_bytes: i64,
     pub zst_bytes: i64,
     /// `source_bytes / zst_bytes`; 0 while the mirror is empty.
     pub ratio: f64,
     pub sealed: i64,
-    /// Mirrors whose source JSONL Claude Code has since deleted.
     pub sources_gone: i64,
     pub errors: i64,
-    /// The time and text of the last error, so that the count can explain itself.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
     pub last_sync: Option<String>,
@@ -360,6 +360,7 @@ impl MirrorStatus {
             0.0
         };
         Self {
+            agent_capture: crate::bridge::runs::counts(storage),
             files: totals.files,
             source_bytes: totals.source_bytes,
             zst_bytes: totals.zst_bytes,
@@ -707,7 +708,7 @@ mod aux_unimported;
 mod daemon_block;
 #[path = "status/import_ratio.rs"]
 mod import_ratio;
-use daemon_block::gather_daemon;
+use daemon_block::gather_daemon_for_db;
 pub use daemon_block::DaemonStatus;
 
 /// How far back the compact line counts dreams. A dream older than this is
@@ -1224,6 +1225,7 @@ pub fn handle(
         scope_for(compact, swiftbar),
         crate::binary_identity::default_run_dir().as_deref(),
         crate::hooks::install::default_settings_path().as_deref(),
+        dirs::home_dir().as_deref(),
     )?;
 
     if swiftbar {
@@ -1231,9 +1233,8 @@ pub fn handle(
     } else if compact {
         print_compact(&report);
     } else {
-        if let Some(note) = report.provenance_coverage.basis.note() {
-            eprintln!("{note}");
-        }
+        let note = report.provenance_coverage.basis.note();
+        crate::companion::ysk::eprint_status(db_path, projects_dir, note);
         println!("{}", crate::telemetry::status_json(&report)?);
     }
 
@@ -1252,8 +1253,11 @@ fn scope_for(compact: bool, swiftbar: bool) -> Scope {
     }
 }
 
+#[path = "status/narratives.rs"]
+mod narrative_status;
 #[path = "status/process_registry.rs"]
 mod process_registry;
+use narrative_status::gather_narratives;
 #[cfg(test)]
 use process_registry::format_stale_processes;
 pub use process_registry::handle_stale;
@@ -1275,6 +1279,7 @@ fn gather_status(db_path: &Path, projects_dir: &Path, deep: bool) -> Result<Stat
         Scope::Full,
         crate::binary_identity::default_run_dir().as_deref(),
         crate::hooks::install::default_settings_path().as_deref(),
+        dirs::home_dir().as_deref(),
     )
 }
 
@@ -1295,9 +1300,8 @@ enum Scope {
 }
 
 /// [`gather_status`] with the amount gathered switchable (`--compact` passes
-/// [`Scope::Compact`]) and the process registry's run directory and Claude
-/// Code settings file passed in, so a test reads its own and never the
-/// installation's.
+/// [`Scope::Compact`]) and the process registry's run directory, Claude Code
+/// settings file, and daemon home passed in, so a test reads its own.
 fn gather_status_with(
     db_path: &Path,
     projects_dir: &Path,
@@ -1305,6 +1309,7 @@ fn gather_status_with(
     scope: Scope,
     run_dir: Option<&Path>,
     settings: Option<&Path>,
+    home: Option<&Path>,
 ) -> Result<StatusReport> {
     let now = chrono::Utc::now();
     let dreaming = dream_state::read_active_marker(now).map(|marker| DreamingView {
@@ -1355,6 +1360,7 @@ fn gather_status_with(
                 ..Default::default()
             },
             ratification: RatificationStatus::default(),
+            story: serde_json::Value::Null,
             newest_chunk: None,
             db_size_bytes: 0,
             legacy_index: legacy_index_status(db_path),
@@ -1364,7 +1370,7 @@ fn gather_status_with(
             aux: AuxStatus::default(),
             memory_registry: MemoryRegistryStatus::default(),
             dream: DreamStatus::default(),
-            daemon: gather_daemon(dirs::home_dir().as_deref(), scope == Scope::Full),
+            daemon: gather_daemon_for_db(home, scope == Scope::Full, now, db_path),
             dream_threads: DreamThreadStatus::default(),
             trained_rerank: empty_trained_rerank_status(),
             backfill: BackfillStatus::default(),
@@ -1526,6 +1532,11 @@ fn gather_status_with(
         provenance_coverage,
         enrichment,
         narratives,
+        story: if compact {
+            serde_json::Value::Null
+        } else {
+            narrative_status::story(db_path)
+        },
         ratification,
         newest_chunk,
         db_size_bytes,
@@ -1540,7 +1551,7 @@ fn gather_status_with(
         aux,
         memory_registry,
         dream,
-        daemon: gather_daemon(dirs::home_dir().as_deref(), !compact),
+        daemon: gather_daemon_for_db(home, !compact, now, db_path),
         dream_threads,
         trained_rerank,
         backfill,
@@ -2331,24 +2342,6 @@ fn gather_aux(storage: &Storage, projects_dir: &Path, settings: Option<&Path>) -
     }
 }
 
-/// Aggregate narrative_usage via the existing Storage helper. Tolerates the
-/// table not existing (pre-migration DBs): status opens SQLite directly via
-/// Storage::open and must never fail on schema gaps.
-fn gather_narratives(storage: &Storage) -> NarrativeStatus {
-    let disabled = crate::narrative::narratives_disabled();
-    let summary = storage.narrative_usage_summary().unwrap_or_default();
-    NarrativeStatus {
-        calls_today: summary.calls_today,
-        tokens_today: summary.tokens_today,
-        calls_total: summary.calls_total,
-        tokens_total: summary.tokens_total,
-        cache_tokens_today: summary.cache_tokens_today,
-        cache_tokens_total: summary.cache_tokens_total,
-        last_model: summary.last_model,
-        disabled,
-    }
-}
-
 fn gather_ratification(storage: &Storage, total_conversations: usize) -> RatificationStatus {
     let (count, avg_score) = storage.ratification_summary().unwrap_or((0, 0.0));
     let coverage_pct = if total_conversations > 0 {
@@ -2701,16 +2694,7 @@ mod provenance_tests;
 /// installation's `~/.claude-self-reflect/run` (whose dead-pid records
 /// `stale_processes` deletes).
 #[cfg(test)]
-fn test_run_dir(db_path: &Path) -> std::path::PathBuf {
-    db_path.with_file_name("status-test-run")
-}
-
-/// The Claude Code settings file a status test reads: beside its database,
-/// never the installation's `~/.claude/settings.json`.
-#[cfg(test)]
-fn test_settings(db_path: &Path) -> std::path::PathBuf {
-    db_path.with_file_name("status-test-settings.json")
-}
+use compact_tests::{test_run_dir, test_settings};
 
 #[cfg(test)]
 mod tests {
@@ -2726,6 +2710,7 @@ mod tests {
             Scope::Full,
             Some(&test_run_dir(db_path)),
             Some(&test_settings(db_path)),
+            db_path.parent(),
         )
     }
 
@@ -2840,6 +2825,7 @@ mod tests {
             provenance_coverage: ProvenanceCoverageStatus::default(),
             enrichment: EnrichmentBreakdown::default(),
             narratives: NarrativeStatus::default(),
+            story: serde_json::Value::Null,
             ratification: RatificationStatus::default(),
             newest_chunk: None,
             db_size_bytes: 100_000_000,

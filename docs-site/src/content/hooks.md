@@ -99,6 +99,15 @@ Fires after a compaction. Stores the summary Claude Code wrote, once, as derived
 
 Records files edited with deduplication. Enables `csr_search_by_file`. It does not index the transcript, so an edit never waits on embeddings; the daemon's watcher and the Stop worker do that.
 
+## Bridge (on by default)
+
+With the Bridge on, three existing Claude Code hooks also carry notes. PostToolUse publishes a changed file and delivers a note addressed to this session. Stop can hold the turn open once for an urgent note. SessionEnd closes the session's lead role. With the Bridge off, they do none of this.
+
+Codex and agy get their own hooks when the Bridge is on:
+
+- Codex (`~/.codex/hooks.json`): SessionStart, SessionEnd, UserPromptSubmit, PostToolUse, Stop, and PreToolUse for `Bash`. The PreToolUse hook acts only inside a managed worker run.
+- agy (`~/.gemini/config/hooks.json`, block `csr-bridge`): SessionStart, PreInvocation, PostToolUse for `edit_file|write_file|run_command`, and Stop.
+
 ## Code Map: Which Directory a Session Works In
 
 SessionStart and PostToolUse each write one row for the session's working directory (one indexed upsert, 100 ms busy timeout, never a parse). The daemon maps the repos with a row from the last 24 hours (`CSR_CODEMAP_ACTIVE_HOURS`). PostToolUse also queues the edited code file with one insert, so the map picks it up without a parse in the hook.

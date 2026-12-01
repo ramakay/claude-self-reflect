@@ -503,6 +503,7 @@ fn popup_detail(card: ObsCard) -> Detail {
         copied: true,
         note: Some(("Claude is not at its prompt. Nothing was typed.", false)),
         send: String::new(),
+        bridge_recipient: None,
         lost,
         handed: None,
     }

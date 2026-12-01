@@ -655,6 +655,82 @@ fn the_lease_args_name_the_pane_folder_the_session_and_the_rank_of_this_copy() {
 }
 
 #[test]
+fn neon_sectioned_reply_with_and_without_a_dream() {
+    let sections = r#"confusing_claude: []
+should_be: []
+threads_done: []
+same_page: {"asks":3,"missed":0,"unclear":0,"line":"The reader is investigating.","intents":[],"misses":[],"next":"Trace the missing dreams."}"#;
+    let none = format!("dream: none\n{sections}");
+    assert!(parse_dream(&none).is_none());
+    assert_eq!(
+        super::text::parse_sections(&none)["should_be"],
+        serde_json::json!([])
+    );
+    let reply = format!("dream: What if we revisited the queue?\nexplain:\n**A receipt**\nThe queue came up yesterday.\n{sections}");
+    let dream = parse_dream(&reply).unwrap();
+    assert_eq!(dream.text, "The queue came up yesterday.");
+}
+
+#[test]
+fn neon_reading_first_reply_format_parses_receipt_dream_and_sections() {
+    use super::text::{parse_dream_receipt, parse_sections};
+    let reply = concat!(
+        "confusing_claude: [{\"line\":\"Missed the cache file\",\"evidence\":\"Turn 2: read state.json\"}]\n",
+        "should_be: []\n",
+        "threads_done: [{\"key\":\"k1\",\"quote\":\"Finished round 3 checks cleanly.\"}]\n",
+        "same_page: {\"asks\":2,\"missed\":0,\"unclear\":0,\"line\":\"Moving steadily on the page.\",\"intents\":[\"Ship the dashboard\"],\"misses\":[],\"next\":\"Wire live stats.\"}\n",
+        "dream_receipt: monitor.py writes live stats to state.json every 10s [session 3f2a91c0]\n",
+        "dream: What if the page read monitor.py's state.json instead of starting a second SSH loop?\n",
+        "explain:\n",
+        "**The page could reuse state.json**\n",
+        "* monitor.py already writes live totals to state.json [session 3f2a91c0].\n",
+        "* First step: point the endpoint at state.json. Cost: $0, 10 min.\n",
+    );
+    let sections = parse_sections(reply);
+    assert_eq!(sections["confusing_claude"].as_array().unwrap().len(), 1);
+    assert_eq!(sections["threads_done"].as_array().unwrap().len(), 1);
+    assert_eq!(sections["same_page"]["asks"], 2);
+    assert_eq!(
+        parse_dream_receipt(reply).as_deref(),
+        Some("monitor.py writes live stats to state.json every 10s [session 3f2a91c0]")
+    );
+    let dream = parse_dream(reply).unwrap();
+    assert_eq!(
+        dream.line,
+        "What if the page read monitor.py's state.json instead of starting a second SSH loop?"
+    );
+    assert_eq!(dream.title, "The page could reuse state.json");
+    assert!(dream.text.contains("[session 3f2a91c0]"));
+    assert!(!dream.text.contains("same_page:"));
+
+    let none_reply = concat!(
+        "confusing_claude: []\n",
+        "should_be: []\n",
+        "same_page: {\"asks\":1,\"missed\":0,\"unclear\":0,\"line\":\"Quick check.\",\"intents\":[],\"misses\":[],\"next\":\"Done.\"}\n",
+        "dream_receipt: none\n",
+        "dream: none\n",
+    );
+    assert!(parse_dream_receipt(none_reply).is_none());
+    assert!(parse_dream(none_reply).is_none());
+    assert_eq!(parse_sections(none_reply)["same_page"]["asks"], 1);
+
+    // Code fences and inline `explain:` titles still parse cleanly without leaking markers.
+    let fenced = concat!(
+        "```text\n",
+        "confusing_claude: []\n",
+        "should_be: []\n",
+        "dream_receipt: upload queue [session 3f2a91c0]\n",
+        "dream: What if imports reused the upload queue?\n",
+        "explain: **Imports could reuse the queue**\n",
+        "* Built on 07-12 [session 3f2a91c0].\n",
+        "```\n",
+    );
+    let parsed = parse_dream(fenced).unwrap();
+    assert_eq!(parsed.title, "Imports could reuse the queue");
+    assert_eq!(parsed.text, "* Built on 07-12 [session 3f2a91c0].");
+}
+
+#[test]
 fn optional_observations_are_independent_bounded_and_never_pad() {
     use super::text::parse_sections;
     let legacy = "dream: What if the upload queue could serve imports?\nexplain:\n**Reuse the queue**\nTry it.";
@@ -814,4 +890,47 @@ async fn a_look_that_found_no_dream_still_writes_the_thread_counts_even_when_all
         r.out.retired.lock().unwrap().is_empty(),
         "nothing was named, so nothing was written"
     );
+}
+
+#[tokio::test]
+async fn milestone_t2_2_new_chapter_resets_skip_trap() {
+    let r = rig(replies(&["dream: none".into()]));
+    let cx = r.cx();
+    let outside: Arc<dyn outside::Outside> = r.out.clone();
+    install(&cx, &outside);
+    r.put(SID, "pace", json!({"session": SID, "claude": 2_000_000}));
+    let _ = pace::chapter_of(&cx).await.unwrap();
+
+    for i in 1..=4 {
+        let note = json!({
+            "id": format!("dream:skip:{i}"),
+            "kind": "dream",
+            "line": DREAM_LINE,
+            "at": NOW,
+        });
+        typed_past(&cx, &note).await.unwrap();
+    }
+    assert_eq!(answers::SKIP_MAX, 4.);
+    assert_eq!(count(&cx, "typedPastInARow"), 4.);
+    assert_eq!(count(&cx, "looksToSkip"), 4.);
+
+    look::dream(&cx, 100., 6., None, look::Trigger::Main)
+        .await
+        .unwrap();
+    let skipped = r.looks().pop().unwrap();
+    assert_eq!(skipped["outcome"], "skip");
+    assert_eq!(skipped["every"], num(pace::FIRST_EVERY));
+    assert_eq!(count(&cx, "looksToSkip"), 3.);
+
+    pace::new_chapter(&cx, "two hours").await.unwrap();
+    assert_eq!(count(&cx, "typedPastInARow"), 0.);
+    assert_eq!(count(&cx, "looksToSkip"), 0.);
+
+    look::dream(&cx, 100., 6., None, look::Trigger::Main)
+        .await
+        .unwrap();
+    let next = r.looks().pop().unwrap();
+    assert_ne!(next["outcome"], "skip");
+    assert_eq!(next["outcome"], "none");
+    assert_eq!(r.forks().len(), 1);
 }

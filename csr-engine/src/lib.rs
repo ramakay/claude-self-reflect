@@ -1,5 +1,6 @@
 pub mod api;
 pub mod binary_identity;
+pub mod bridge;
 pub mod claude_sessions;
 pub mod codemap;
 pub mod companion;
@@ -34,6 +35,7 @@ pub mod mcp;
 pub mod mirror;
 pub mod mirror_cli;
 pub mod narrative;
+pub(crate) mod nightly_backup;
 pub mod private_files;
 pub mod provenance;
 pub mod reaction_shadow;

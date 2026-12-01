@@ -195,6 +195,181 @@ pub fn dream_prompt(
     agents: &str,
     threads: &[(String, String)],
 ) -> String {
+    dream_prompt_with_fleet(brief, seen, known, asked, agents, threads, None)
+}
+
+pub fn dream_prompt_with_fleet(
+    brief: &str,
+    seen: &[String],
+    known: &[String],
+    asked: &[String],
+    agents: &str,
+    threads: &[(String, String)],
+    fleet: Option<&str>,
+) -> String {
+    combined_prompt(
+        super::prompt::CLAUDE_BAR,
+        brief,
+        seen,
+        known,
+        asked,
+        agents,
+        threads,
+        fleet,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn combined_prompt(
+    bar: &str,
+    brief: &str,
+    seen: &[String],
+    known: &[String],
+    asked: &[String],
+    agents: &str,
+    threads: &[(String, String)],
+    fleet: Option<&str>,
+) -> String {
+    [
+        what_if_body(bar, brief, seen, known, asked, agents, fleet),
+        "\n\n## Two optional session observations\nAfter dream/explain (also after dream: none), append these two labelled JSON arrays:\n".into(),
+        reading_sections(threads, false),
+    ]
+    .concat()
+}
+
+fn reading_sections(threads: &[(String, String)], split: bool) -> String {
+    [
+        super::prompt::observations(split).as_str(),
+        &super::prompt::threads_block(threads),
+        super::prompt::READING,
+    ]
+    .concat()
+}
+
+pub fn reading_prompt(threads: &[(String, String)]) -> String {
+    format!(
+        "Read the session transcript. Never reproduce secrets, credentials, environment values or personal data. Give these two labelled JSON arrays:\n{}",
+        reading_sections(threads, true)
+    )
+}
+
+/// Keep the 10 newest machine-wide dreams not already listed in this repo's brief (question line
+/// only). Full 50-dream deduplication still runs deterministically in `look.rs` via `near_dream`.
+fn neon_recent_seen(seen: &[String], brief: &str) -> Vec<String> {
+    seen.iter()
+        .rev()
+        .map(|entry| entry.split(SEEN_JOIN).next().unwrap_or(entry).trim())
+        .filter(|q| !q.is_empty() && !brief.contains(q))
+        .take(10)
+        .map(str::to_string)
+        .collect()
+}
+
+pub fn neon_dream_prompt(
+    brief: &str,
+    seen: &[String],
+    known: &[String],
+    asked: &[String],
+    agents: &str,
+    threads: &[(String, String)],
+) -> String {
+    neon_dream_prompt_with_fleet(brief, seen, known, asked, agents, threads, None)
+}
+
+pub fn neon_dream_prompt_with_fleet(
+    brief: &str,
+    seen: &[String],
+    known: &[String],
+    asked: &[String],
+    agents: &str,
+    threads: &[(String, String)],
+    fleet: Option<&str>,
+) -> String {
+    let brief = js_trim(brief);
+    let brief = if brief.is_empty() {
+        "(CSR has nothing on file near this session.)"
+    } else {
+        brief
+    };
+    let agents = js_trim(agents);
+    let agents = if agents.is_empty() {
+        String::new()
+    } else {
+        format!("\n{}\n\n{agents}\n", super::prompt::NEON_AGENT_RULES)
+    };
+    let recent_seen = neon_recent_seen(seen, brief);
+    let known_section = if known.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "\n\n## Already thought of by the person (never offer again)\n{}",
+            listed(known)
+        )
+    };
+    let fleet_section = fleet
+        .map(js_trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| super::prompt::fleet_block(s, false))
+        .unwrap_or_default();
+    [
+        super::prompt::NEON_FRAME,
+        super::prompt::NEON_READING,
+        &super::prompt::threads_block(threads),
+        super::prompt::NEON_SAME_PAGE,
+        super::prompt::NEON_DREAM_GUIDE,
+        "\n## What CSR remembers near this session\n\nFacts from CSR's memory, each with its receipt in brackets. Never invent a receipt, date, or commit.\n\n",
+        brief,
+        "\n",
+        &agents,
+        "\n## Already on the table (never repeat, re-propose a step of, or undo)\n",
+        &listed(asked),
+        "\n\n## Already offered recently across repos (never repeat)\n",
+        &listed(&recent_seen),
+        &known_section,
+        &fleet_section,
+    ]
+    .concat()
+}
+
+pub fn what_if_prompt(
+    brief: &str,
+    seen: &[String],
+    known: &[String],
+    asked: &[String],
+    agents: &str,
+) -> String {
+    what_if_prompt_with_fleet(brief, seen, known, asked, agents, None)
+}
+
+pub fn what_if_prompt_with_fleet(
+    brief: &str,
+    seen: &[String],
+    known: &[String],
+    asked: &[String],
+    agents: &str,
+    fleet: Option<&str>,
+) -> String {
+    what_if_body(
+        super::prompt::CLAUDE_BAR,
+        brief,
+        seen,
+        known,
+        asked,
+        agents,
+        fleet,
+    )
+}
+
+fn what_if_body(
+    bar: &str,
+    brief: &str,
+    seen: &[String],
+    known: &[String],
+    asked: &[String],
+    agents: &str,
+    fleet: Option<&str>,
+) -> String {
     let brief = js_trim(brief);
     let brief = if brief.is_empty() {
         "(CSR has nothing on file near this session.)"
@@ -207,6 +382,11 @@ pub fn dream_prompt(
     } else {
         format!("\n{AGENT_RULES}\n\n{agents}\n")
     };
+    let fleet_section = fleet
+        .map(js_trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| super::prompt::fleet_block(s, false))
+        .unwrap_or_default();
     [
         SIDE_FRAME,
         BODY_0,
@@ -214,15 +394,15 @@ pub fn dream_prompt(
         BODY_1,
         &agents,
         BODY_2,
+        bar,
+        super::prompt::ALREADY_DECIDED,
         &listed(asked),
         BODY_3,
         &listed(seen),
         BODY_4,
         &listed(known),
         BODY_5,
-        super::prompt::OBSERVATIONS,
-        &super::prompt::threads_block(threads),
-        super::prompt::READING,
+        &fleet_section,
     ]
     .concat()
 }
@@ -272,18 +452,36 @@ fn dream_group(text: &str, label_end: usize) -> Option<(&str, usize)> {
     None
 }
 
-/// Where `/^\s*explain:\s*$/im` ends its match, if it matches.
-fn explain_end(text: &str) -> Option<usize> {
+/// Where `/^\s*explain:\s*(.*)$/im` starts its body: right after the label's line break when the
+/// label stands alone, or right after `explain:` when the title sits on the same line.
+fn explain_body(text: &str) -> Option<&str> {
     let mut from = 0;
     while let Some(i) = find_ci(text, "explain:", from) {
         from = i + 1;
         if at_line_start(text, i) {
-            if let Some(end) = eol_after(text, i + "explain:".len()) {
-                return Some(end);
+            let after_label = i + "explain:".len();
+            if let Some(end) = eol_after(text, after_label) {
+                return Some(&text[end..]);
             }
+            return Some(&text[after_label..]);
         }
     }
     None
+}
+
+/// The reply's `dream_receipt:` line, when present and not `none`.
+pub fn parse_dream_receipt(reply: &str) -> Option<String> {
+    let raw = reply.lines().find_map(|line| {
+        let trimmed = js_trim(line);
+        let bytes = trimmed.as_bytes();
+        let label = b"dream_receipt:";
+        (bytes.len() >= label.len() && bytes[..label.len()].eq_ignore_ascii_case(label))
+            .then(|| js_trim(&trimmed[label.len()..]))
+    })?;
+    if raw.is_empty() || opens_with_word(raw, "none") {
+        return None;
+    }
+    Some(raw.to_string())
 }
 
 /// `/^\*\*(.+?)\*\*\s*$/` on a trimmed line: the title between the stars.
@@ -324,10 +522,12 @@ pub fn parse_dream(reply: &str) -> Option<Dream> {
                 || line.starts_with("should_be:")
                 || line.starts_with("same_page:")
                 || line.starts_with("threads_done:")
+                || line.starts_with("dream_receipt:")
+                || line.starts_with("```")
         })
         .map_or(after.len(), |(at, _)| at);
     let after = &after[..boundary.min(after.len())];
-    let body = js_trim(explain_end(after).map_or("", |at| &after[at..]));
+    let body = js_trim(explain_body(after).unwrap_or(""));
     let lines: Vec<&str> = body.split('\n').collect();
     let bold = bold_title(js_trim(lines[0]));
     let title = bold.map(js_trim).filter(|title| !title.is_empty());
@@ -847,6 +1047,7 @@ const CARD_STAGES: [&str; 4] = [
     "compacted by csr",
 ];
 const SEND_PANE: usize = 700;
+pub(crate) const SEND_PANE_QUOTED: usize = 2_000;
 const SEND_CARD: usize = 1200;
 const SEND_STORY: usize = 700;
 const NOTE_OPENERS: [&str; 2] = [
@@ -903,7 +1104,7 @@ fn next_send(line: &str, at: usize) -> Option<(usize, usize)> {
             let question = find_from(line, "”", v2 + open.len());
             let end = match question {
                 Some(close) if line[close..].starts_with(THEN_REASONING) => {
-                    closed_end(line, v2, close + THEN_REASONING.len(), SEND_PANE)
+                    closed_end(line, v2, close + THEN_REASONING.len(), SEND_PANE_QUOTED)
                 }
                 _ => line.len(),
             };
@@ -1316,6 +1517,21 @@ pub fn with_csr_facts(prompt: &str, facts: &str) -> String {
     match prompt.rfind(YSK_ANCHOR) {
         None => format!("{prompt}\n{section}"),
         Some(at) => format!("{}\n{section}{}", &prompt[..at], &prompt[at..]),
+    }
+}
+
+/// Add the read-only bridge fleet snapshot and load-balancing order rules to a side-note
+/// (`ysk`) prompt before its conclusion (or at the end when there is no conclusion anchor).
+/// Empty snapshot or already-present header returns `prompt` byte-identically.
+pub fn with_fleet_orders(prompt: &str, fleet: &str) -> String {
+    let snap = js_trim(fleet);
+    if snap.is_empty() || prompt.contains(super::prompt::FLEET_HEAD) {
+        return prompt.to_string();
+    }
+    let section = super::prompt::fleet_block(snap, true);
+    match prompt.rfind(YSK_ANCHOR) {
+        None => format!("{prompt}{section}"),
+        Some(at) => format!("{}{section}{}", &prompt[..at], &prompt[at..]),
     }
 }
 

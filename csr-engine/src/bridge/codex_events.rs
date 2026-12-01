@@ -1,0 +1,307 @@
+//! Structured Codex rollout events. The older tool-call adapter is in codex.rs.
+use super::extract_message_text;
+use crate::bridge::{
+    claude::relative_to_worktree,
+    item::{truncate_utf8, BodyKind, ItemKind, Origin, Trust, TurnToolBrief},
+    sanitize::SanitizeError,
+    store::{BridgeStore, PublishRequest},
+    MAX_BODY_BYTES,
+};
+use anyhow::Result;
+use serde_json::{json, Value};
+use std::{fmt::Write, path::Path};
+
+/// Tagged response items can include harness-supplied user-role instructions. The
+/// UserMessage completion contains exactly the accepted input and carries its turn id.
+/// Historical rollouts without content provenance only have the response item.
+pub(super) fn user_prompt(record: &Value) -> Option<String> {
+    let p = &record["payload"];
+    if record["type"] == "event_msg"
+        && p["type"] == "item_completed"
+        && p["item"]["type"] == "UserMessage"
+    {
+        return extract_message_text(&p["item"]["content"]);
+    }
+    if record["type"] == "response_item"
+        && p["type"] == "message"
+        && p["role"] == "user"
+        && p["internal_chat_message_metadata_passthrough"]["content_item_kinds"].is_null()
+    {
+        return extract_message_text(&p["content"]);
+    }
+    None
+}
+
+/// Code-mode rollouts emit completed file changes as well as patch requests. Only older CLIs
+/// need the request-side capture, which cannot tell whether a patch was actually applied.
+pub(super) fn has_completed_edits(version: &Value) -> bool {
+    let Some(version) = version.as_str() else {
+        return false;
+    };
+    let mut fields = version.split('.');
+    let major = fields.next().and_then(|part| part.parse::<u32>().ok());
+    let minor = fields.next().and_then(|part| part.parse::<u32>().ok());
+    matches!((major, minor), (Some(0), Some(170..)) | (Some(1..), _))
+}
+
+fn timestamp(record: &Value, now: f64) -> f64 {
+    record["timestamp"]
+        .as_str()
+        .and_then(crate::companion::paths::epoch)
+        .unwrap_or(now)
+}
+
+fn sanitized<T>(result: Result<T>) -> Result<Option<T>> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(error) if error.downcast_ref::<SanitizeError>().is_some() => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+pub(super) struct Room<'a> {
+    store: &'a BridgeStore,
+    keep: &'a Path,
+    room: &'a str,
+    origin: &'a Origin,
+    now: f64,
+    has_peer: bool,
+    /// A helper thread's id and its `data.agent` tag. Its edits are the parent's items.
+    agent: Option<(&'a str, Value)>,
+}
+
+impl<'a> Room<'a> {
+    pub(super) fn new(
+        store: &'a BridgeStore,
+        keep: &'a Path,
+        room: &'a str,
+        origin: &'a Origin,
+        now: f64,
+        has_peer: bool,
+    ) -> Self {
+        Self {
+            store,
+            keep,
+            room,
+            origin,
+            now,
+            has_peer,
+            agent: None,
+        }
+    }
+
+    /// Publish this room's edits for helper thread `id`, tagged `data.agent = tag`, with an event
+    /// key that holds the helper id and no turn link (the turn is the helper's, not the parent's).
+    pub(super) fn for_agent(mut self, id: &'a str, tag: Value) -> Self {
+        self.agent = Some((id, tag));
+        self
+    }
+
+    pub(super) fn prompt(&self, text: &str, record: &Value, turn: Option<&str>) -> Result<()> {
+        // The prompt follows task_started and has no turn ID of its own. These lines can land
+        // in different tail passes, so recover the active turn from the store.
+        let found = if turn.is_none() {
+            self.store.open_turn_key(self.room, &self.origin.session)?
+        } else {
+            None
+        };
+        if let Some(turn) = turn.or(found.as_deref()) {
+            sanitized(self.store.begin_turn(
+                self.room,
+                self.origin,
+                turn,
+                Some(text),
+                timestamp(record, self.now),
+            ))?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn tool(&self, record: &Value, turn: Option<&str>) -> Result<()> {
+        let payload = &record["payload"];
+        let Some(call_id) = payload["call_id"]
+            .as_str()
+            .filter(|id| !id.is_empty() && id.len() <= 256)
+        else {
+            return Ok(());
+        };
+        let name = match payload["type"].as_str() {
+            Some("custom_tool_call" | "function_call") => {
+                let Some(name) = payload["name"].as_str() else {
+                    return Ok(());
+                };
+                Some(name)
+            }
+            Some("custom_tool_call_output" | "function_call_output") => None,
+            _ => return Ok(()),
+        };
+        sanitized(self.store.record_codex_tool(
+            self.room,
+            &self.origin.session,
+            turn,
+            call_id,
+            name,
+            timestamp(record, self.now),
+        ))?;
+        Ok(())
+    }
+
+    pub(super) fn capture(
+        &self,
+        record: &Value,
+        files: &mut Vec<String>,
+        tools: &mut Vec<TurnToolBrief>,
+    ) -> Result<usize> {
+        let payload = &record["payload"];
+        let Some(turn) = payload["turn_id"].as_str().filter(|id| !id.is_empty()) else {
+            // Historical task_complete records without IDs still use the transcript adapter.
+            return Ok(0);
+        };
+        let at = timestamp(record, self.now);
+        match payload["type"].as_str() {
+            Some("task_started") => {
+                let at = payload["started_at"].as_f64().unwrap_or(at);
+                sanitized(
+                    self.store
+                        .begin_turn(self.room, self.origin, turn, None, at),
+                )?;
+            }
+            Some("task_complete") => {
+                let at = payload["completed_at"].as_f64().unwrap_or(at);
+                let created = if let Some(reply) = payload["last_agent_message"]
+                    .as_str()
+                    .filter(|_| self.has_peer)
+                {
+                    sanitized(self.store.record_turn_reply_at(
+                        self.room,
+                        self.origin,
+                        turn,
+                        reply,
+                        at,
+                        self.now,
+                    ))?
+                    .unwrap_or_default()
+                } else {
+                    false
+                };
+                self.store
+                    .finish_turn(self.room, self.origin, turn, None, at)?;
+                return Ok(usize::from(created));
+            }
+            Some("item_completed") => {
+                let at = payload["completed_at_ms"]
+                    .as_f64()
+                    .map_or(at, |ms| ms / 1000.);
+                let item = &payload["item"];
+                match item["type"].as_str() {
+                    Some("AgentMessage") if self.has_peer && item["phase"] != "commentary" => {
+                        if let Some(reply) = extract_message_text(&item["content"]) {
+                            let created = sanitized(self.store.record_turn_reply_at(
+                                self.room,
+                                self.origin,
+                                turn,
+                                &reply,
+                                at,
+                                self.now,
+                            ))?
+                            .unwrap_or_default();
+                            return Ok(usize::from(created));
+                        }
+                    }
+                    Some("FileChange")
+                        if item["status"].as_str().is_none_or(|s| s == "completed") =>
+                    {
+                        return self.file_changes(item, turn, at, files, tools);
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        Ok(0)
+    }
+
+    pub(super) fn file_changes(
+        &self,
+        item: &Value,
+        turn: &str,
+        at: f64,
+        files: &mut Vec<String>,
+        tools: &mut Vec<TurnToolBrief>,
+    ) -> Result<usize> {
+        let (Some(id), Some(changes)) = (item["id"].as_str(), item["changes"].as_object()) else {
+            return Ok(0);
+        };
+        let mut touched = Vec::new();
+        let mut published = 0;
+        for (path, change) in changes {
+            let Some(rel) = relative_to_worktree(path, &self.origin.worktree) else {
+                continue;
+            };
+            self.store
+                .record_touched_file(&self.origin.session, &rel, at)?;
+            if !files.contains(&rel) {
+                files.push(rel.clone());
+            }
+            if self.has_peer {
+                let mut data = json!({"path": rel, "tool": "apply_patch", "type": change["type"]});
+                let (event_key, turn) = match &self.agent {
+                    Some((agent_id, tag)) => {
+                        data["agent"] = tag.clone();
+                        (format!("codex:agent:{agent_id}:change:{id}:{rel}"), None)
+                    }
+                    None => (format!("codex:change:{id}:{rel}"), Some(turn)),
+                };
+                let req = PublishRequest {
+                    room: self.room.into(),
+                    origin: self.origin.clone(),
+                    kind: ItemKind::FileChanged,
+                    summary: format!("Edited {rel}"),
+                    data,
+                    to: None,
+                    body: change_diff(&rel, change).map(|diff| (BodyKind::Diff, diff)),
+                    enforce_body_cap: false,
+                    trust: Trust::Observed,
+                    event_key,
+                    caused_by: None,
+                    observed_at: at,
+                    ttl_secs: None,
+                };
+                if sanitized(self.store.publish_at(req, Some(self.keep), turn, self.now))?
+                    .is_some_and(|outcome| outcome.created)
+                {
+                    published += 1;
+                }
+            }
+            touched.push(rel);
+        }
+        if !touched.is_empty() {
+            tools.push(TurnToolBrief {
+                name: "apply_patch".into(),
+                detail: touched.join(", "),
+            });
+        }
+        Ok(published)
+    }
+}
+
+fn change_diff(path: &str, change: &Value) -> Option<String> {
+    if let Some(diff) = change["unified_diff"].as_str() {
+        return Some(truncate_utf8(diff, MAX_BODY_BYTES).to_owned());
+    }
+    // An Add carries the new content in Codex 0.170. Format it as a diff from an empty file.
+    let content = change["content"]
+        .as_str()
+        .filter(|_| change["type"] == "add")?;
+    let mut diff = format!(
+        "--- /dev/null\n+++ b/{path}\n@@ -0,0 +1,{} @@\n",
+        content.lines().count()
+    );
+    for line in content.lines() {
+        if diff.len() >= MAX_BODY_BYTES {
+            break;
+        }
+        let _ = writeln!(diff, "+{line}");
+    }
+    Some(truncate_utf8(&diff, MAX_BODY_BYTES).to_owned())
+}

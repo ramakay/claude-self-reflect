@@ -23,13 +23,16 @@ mod prompt;
 #[cfg(test)]
 mod tests;
 pub mod text;
+mod verdicts;
+mod ysk_part;
 
 pub use self::answers::{answered, sent_to_claude, settled_in_the_pane, typed_past};
 use self::{
     look::{dream, Trigger},
     outside::{Here, Outside},
     text::{
-        cited_from, is_ysk_origin, is_ysk_propose, own_prompt, with_csr_facts, ysk_facts, ysk_line,
+        cited_from, is_ysk_origin, is_ysk_propose, own_prompt, with_csr_facts, with_fleet_orders,
+        ysk_facts, ysk_line,
     },
 };
 use super::{
@@ -53,6 +56,9 @@ const SETTLED_IN_PANE_MS: f64 = 15_000.;
 /// One brief per session per 5 minutes for You should know: it forks at turn steps 6, 12, ... of
 /// a long turn.
 const YSK_BRIEF_MS: f64 = 5. * 60. * 1000.;
+/// Short TTL for the live bridge fleet snapshot on YSK forks so worker file lists stay fresh
+/// without re-probing gates on back-to-back forks.
+const YSK_FLEET_MS: f64 = 30. * 1000.;
 /// The prompts the dreamer is told are already on the table.
 const ASKED_KEPT: usize = 3;
 
@@ -62,6 +68,8 @@ pub struct Dreamer {
     out: Option<Arc<dyn Outside>>,
     /// You should know's last brief of each session: when it was made, and its facts.
     briefs: HashMap<String, (f64, String)>,
+    /// Last bridge fleet snapshot per session for YSK forks.
+    fleets: HashMap<String, (f64, Option<String>)>,
 }
 
 // ---------------------------------------------------------------- small readers
@@ -197,6 +205,23 @@ async fn ysk_facts_for(cx: &Ctx) -> String {
     facts
 }
 
+async fn ysk_fleet_for(cx: &Ctx) -> Option<String> {
+    if !out(cx).bridge_enabled() {
+        cx.kept(|d: &mut Dreamer| d.fleets.remove(&cx.sid));
+        return None;
+    }
+    let now = cx.clock.now();
+    let held = cx.kept(|d: &mut Dreamer| d.fleets.get(&cx.sid).cloned());
+    if let Some((at, snap)) = held {
+        if now - at < YSK_FLEET_MS {
+            return snap;
+        }
+    }
+    let snap = out(cx).fleet_snapshot(&cx.cwd, &cx.sid, now).await;
+    cx.kept(|d: &mut Dreamer| d.fleets.insert(cx.sid.clone(), (now, snap.clone())));
+    snap
+}
+
 /// `model.fork`, before it runs: what only the event knows.
 fn on_fork_event(outside: Arc<dyn Outside>) -> Handler {
     handler(move |cx, e| {
@@ -228,10 +253,16 @@ fn on_fork_event(outside: Arc<dyn Outside>) -> Handler {
             let began = cx.clock.now();
             let prompt = e["prompt"].as_str().unwrap_or("").to_string();
             let propose = is_ysk_propose(&prompt);
-            let given = if propose && !out(&cx).no_ysk_brief() {
+            let skip = out(&cx).no_ysk_brief();
+            let given = if propose && !skip {
                 ysk_facts_for(&cx).await
             } else {
                 String::new()
+            };
+            let fleet = if !skip {
+                ysk_fleet_for(&cx).await
+            } else {
+                None
             };
             let left = json!({ "ysk": true, "origin": origin, "began": int(began),
                 "propose": propose, "given": given });
@@ -239,9 +270,16 @@ fn on_fork_event(outside: Arc<dyn Outside>) -> Handler {
                 left: Some(left),
                 ..Reply::none()
             };
+            let mut updated = prompt.clone();
             if !given.is_empty() {
+                updated = with_csr_facts(&updated, &given);
+            }
+            if let Some(snap) = fleet.as_deref() {
+                updated = with_fleet_orders(&updated, snap);
+            }
+            if updated != prompt {
                 let mut sent = e.clone();
-                sent["prompt"] = json!(with_csr_facts(&prompt, &given));
+                sent["prompt"] = json!(updated);
                 reply.next = Some(sent);
             }
             Ok(reply)

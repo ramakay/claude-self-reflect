@@ -6,6 +6,7 @@
 use super::instrument::{evidence_receipt, should_be_kind, CW, M, P};
 use super::instrument_gfx::*;
 use super::theme::{self, Tokens, S2, S3};
+use crate::bridge::item::{short_sid, Provider};
 use crate::companion::string;
 use serde_json::Value;
 use std::collections::BTreeSet;
@@ -22,6 +23,8 @@ pub enum ObsCard {
     Lost,
     /// What CSR told Claude: the tall popup behind the "CSR handed over" row, with the Resume key.
     Handed,
+    /// A live bridge item in full (with on-demand diff/file/body from `bridge.db`).
+    Bridge,
 }
 impl ObsCard {
     pub fn other(self) -> Self {
@@ -31,6 +34,7 @@ impl ObsCard {
             Self::More => Self::More,
             Self::Lost => Self::Lost,
             Self::Handed => Self::Handed,
+            Self::Bridge => Self::Bridge,
         }
     }
     pub fn title(self) -> &'static str {
@@ -40,6 +44,7 @@ impl ObsCard {
             Self::More => "In full",
             Self::Lost => "Lost and found",
             Self::Handed => crate::companion::handed::TITLE,
+            Self::Bridge => "Bridge",
         }
     }
 }
@@ -203,6 +208,7 @@ pub struct Detail {
     pub note: Option<Note>,
     /// What `s` types into Claude's prompt, unsent. Empty when the popup has no such key.
     pub send: String,
+    pub bridge_recipient: Option<Provider>,
     /// A Lost and found thread's editorial view: summary, session numbers, where CSR keeps it.
     pub lost: Option<crate::companion::handoff::View>,
     /// What CSR told Claude, sectioned, and the row it is scrolled to.
@@ -236,7 +242,10 @@ fn slug(line: &str) -> String {
 }
 
 fn explanation(card: ObsCard, item: &Value) -> String {
-    if matches!(card, ObsCard::More | ObsCard::Lost | ObsCard::Handed) {
+    if matches!(
+        card,
+        ObsCard::More | ObsCard::Lost | ObsCard::Handed | ObsCard::Bridge
+    ) {
         return String::new();
     }
     if let Some(said) = stated(item, "explain") {
@@ -244,7 +253,7 @@ fn explanation(card: ObsCard, item: &Value) -> String {
     }
     let cite = cited(item).unwrap_or_else(|| "its quoted evidence".into());
     match card {
-        ObsCard::More | ObsCard::Lost | ObsCard::Handed => String::new(),
+        ObsCard::More | ObsCard::Lost | ObsCard::Handed | ObsCard::Bridge => String::new(),
         ObsCard::Confusing => format!(
             "The dreamer flagged this as a place where Claude misread you, contradicted itself or repeated a mistake, citing {cite}."
         ),
@@ -256,14 +265,17 @@ fn explanation(card: ObsCard, item: &Value) -> String {
 }
 
 fn next_step(card: ObsCard, item: &Value) -> String {
-    if matches!(card, ObsCard::More | ObsCard::Lost | ObsCard::Handed) {
+    if matches!(
+        card,
+        ObsCard::More | ObsCard::Lost | ObsCard::Handed | ObsCard::Bridge
+    ) {
         return String::new();
     }
     if let Some(said) = stated(item, "next") {
         return said;
     }
     match card {
-        ObsCard::More | ObsCard::Lost | ObsCard::Handed => String::new(),
+        ObsCard::More | ObsCard::Lost | ObsCard::Handed | ObsCard::Bridge => String::new(),
         ObsCard::Confusing => format!(
             "Re-read {} in the transcript, and if Claude is still off, tell it the right reading in your next message.",
             cited(item).unwrap_or_else(|| "the quoted evidence".into())
@@ -317,7 +329,7 @@ fn send_text(card: ObsCard, item: &Value, explain: &str) -> String {
     };
     let opener = "Here is a note offered by CSR (claude-self-reflect):";
     match card {
-        ObsCard::More | ObsCard::Lost | ObsCard::Handed => String::new(),
+        ObsCard::More | ObsCard::Lost | ObsCard::Handed | ObsCard::Bridge => String::new(),
         ObsCard::Confusing => format!(
             "{opener}\n\n{}\n\nYou may have gone off course here. Please say what you got wrong and correct course.",
             quoted(&format!("What confused the agent: {line}\nEvidence: {evidence}"))
@@ -333,6 +345,29 @@ fn send_text(card: ObsCard, item: &Value, explain: &str) -> String {
             )
         }
     }
+}
+
+pub(crate) fn bridge_draft(item: &Value) -> Option<(Provider, String)> {
+    let recipient = Provider::parse(item["recipient"].as_str()?)?;
+    let id = item["id"].as_str()?;
+    let provider = item["provider"].as_str()?;
+    let session = short_sid(item["session"].as_str()?);
+    let summary = item["summary"].as_str()?.trim_end();
+    let stop = if summary.ends_with(['.', '?', '!']) {
+        ""
+    } else {
+        "."
+    };
+    Some((recipient, format!("Bridge item {id} from {provider} {session}: {summary}{stop} Answer it with csr_bridge_publish.")))
+}
+
+fn bridge_action_keys(provider: Provider) -> [(&'static str, &'static str); 2] {
+    let send = match provider {
+        Provider::Claude => "send to Claude",
+        Provider::Codex => "send to Codex",
+        Provider::Agy => "send to agy",
+    };
+    [("s", send), ("x", "dismiss")]
 }
 
 /// The popup's content for `items[at.index]` of `at.card`, or `None` when there is no such item.
@@ -351,9 +386,19 @@ pub fn detail(items: &[Value], at: PopupAt) -> Option<Detail> {
     // What Resume types and `c` copies for the "What CSR told Claude" popup: one text.
     let resume = (at.card == ObsCard::Handed)
         .then(|| crate::companion::handed::draft(item).unwrap_or_default());
+    let bridge_view =
+        (at.card == ObsCard::Bridge).then(|| crate::companion::bridge_view::popup_view(item));
+    let bridge = bridge_view
+        .as_ref()
+        .and_then(|_| bridge_draft(&item["prompt_item"]));
+    let bridge_recipient = bridge.as_ref().map(|(provider, _)| *provider);
     let copy = match at.card {
         ObsCard::Lost => handoff.clone().unwrap_or_default(),
         ObsCard::Handed => resume.clone().unwrap_or_default(),
+        ObsCard::Bridge => bridge_view
+            .as_ref()
+            .map(|v| v.plain_titled("Bridge"))
+            .unwrap_or_default(),
         ObsCard::Confusing => match item["send"].as_str() {
             Some(send) => send.to_owned(),
             None => format!(
@@ -369,13 +414,23 @@ pub fn detail(items: &[Value], at: PopupAt) -> Option<Detail> {
         }
         ObsCard::More => string(&item["title"]).to_owned(),
         ObsCard::Lost => ObsCard::Lost.title().to_owned(),
+        // The Team sheet rides the Bridge popup: its own title, and `c` copies the roster.
+        ObsCard::Bridge if item["kind"] == "team" => "Team".to_owned(),
         card => card.title().to_owned(),
+    };
+    let copy = match item["copy"].as_str() {
+        Some(roster) if at.card == ObsCard::Bridge => roster.to_owned(),
+        _ => copy,
     };
     let send = handoff
         .or(resume)
+        .or(bridge.map(|(_, draft)| draft))
         .unwrap_or_else(|| send_text(at.card, item, &explain));
-    let handed =
-        (at.card == ObsCard::Handed).then(|| (crate::companion::handed::view_of(item), at.scroll));
+    let handed = if at.card == ObsCard::Handed {
+        Some((crate::companion::handed::view_of(item), at.scroll))
+    } else {
+        bridge_view.map(|v| (v, at.scroll))
+    };
     let lost_view = (at.card == ObsCard::Lost).then(|| crate::companion::handoff::view(item));
     let line = if at.card == ObsCard::Lost {
         string(&item["text"]).to_owned()
@@ -396,6 +451,7 @@ pub fn detail(items: &[Value], at: PopupAt) -> Option<Detail> {
         copied: at.copied,
         note: at.note,
         send,
+        bridge_recipient,
         lost: lost_view,
         handed,
     })
@@ -423,7 +479,7 @@ pub fn rows(d: &Detail, cols: usize) -> Vec<String> {
         // Pieces of one word each fill a row, so the wrap puts them on rows of their own.
         text::wrap(&spread.join(" "), width, 1000)
     };
-    if d.card == ObsCard::More {
+    if d.card == ObsCard::More && d.handed.is_none() {
         let mut out = wrap(&d.heading);
         out.extend(wrap(&d.line));
         if d.copied {
@@ -433,7 +489,7 @@ pub fn rows(d: &Detail, cols: usize) -> Vec<String> {
     }
     if let Some((v, _)) = &d.handed {
         let mut out = vec![];
-        for line in v.plain().lines() {
+        for line in v.plain_titled(&d.heading).lines() {
             if line.is_empty() {
                 continue;
             }
@@ -492,6 +548,13 @@ pub fn footer_keys(d: Option<&Detail>) -> Vec<(&'static str, &'static str)> {
             ("j/k", "scroll"),
             ("esc", "close"),
         ];
+    }
+    if let Some(bridge) = d.filter(|d| d.card == ObsCard::Bridge) {
+        let mut keys = bridge
+            .bridge_recipient
+            .map_or_else(Vec::new, |p| bridge_action_keys(p).to_vec());
+        keys.extend([("c", "copy"), ("j/k", "scroll"), ("esc", "close")]);
+        return keys;
     }
     if d.is_some_and(|d| d.same_page) {
         return vec![
@@ -692,6 +755,13 @@ fn items(f: &Fonts, text: &str, st: St, w: f32, max: usize) -> Vec<String> {
 pub fn cta_keys(d: Option<&Detail>) -> Vec<(&'static str, &'static str)> {
     match d.map(|d| d.card) {
         Some(ObsCard::Handed) => vec![("r", "Resume"), ("c", "copy"), ("esc", "close")],
+        Some(ObsCard::Bridge) => {
+            let mut keys = d
+                .and_then(|d| d.bridge_recipient)
+                .map_or_else(Vec::new, |p| bridge_action_keys(p).to_vec());
+            keys.extend([("c", "copy"), ("g", "back"), ("esc", "close")]);
+            keys
+        }
         Some(ObsCard::Lost) => vec![
             ("c", "copy draft"),
             ("s", "enter"),
@@ -1103,6 +1173,8 @@ enum HRow {
         dot: Option<Rgba>,
         indent: f32,
         caption: bool,
+        mono: bool,
+        ink: Option<Rgba>,
         first: bool,
     },
 }
@@ -1121,19 +1193,37 @@ const DOT_CAPTION: f32 = 16.;
 /// The popup's scrolling rows, wrapped to the panel's text width.
 fn handed_rows(f: &Fonts, v: &crate::companion::handed::View, t: &Tokens) -> Vec<HRow> {
     use crate::companion::handed::Look;
-    let (body, caption) = (
+    let (body, caption, code) = (
         sans(POP_BODY_SIZE, t.regular),
         sans(POP_CAPTION_SIZE, t.regular),
+        mono(POP_CAPTION_SIZE, t.regular),
     );
     let mut rows = vec![];
     for section in &v.sections {
         rows.push(HRow::Rule);
         rows.push(HRow::Heading(section.heading.clone(), section.meta.clone()));
         for r in &section.rows {
-            let (st, small, indent, dot) = match section.look {
-                Look::Lead | Look::Plain => (body, false, 0., None),
-                Look::Gold => (body, false, DOT_BODY, Some(t.dream)),
-                Look::Quiet => (caption, true, DOT_CAPTION, Some(t.faint)),
+            let (st, small, is_mono, indent, dot) = match section.look {
+                Look::Lead | Look::Plain => (body, false, false, 0., None),
+                Look::Gold => (body, false, false, DOT_BODY, Some(t.dream)),
+                Look::Quiet => (caption, true, false, DOT_CAPTION, Some(t.faint)),
+                Look::Code => (code, true, true, 0., None),
+            };
+            let line_ink = if is_mono {
+                if r.text.starts_with('+') && !r.text.starts_with("+++") {
+                    Some(t.mint)
+                } else if r.text.starts_with('-') && !r.text.starts_with("---") {
+                    Some(t.warn)
+                } else if r.text.starts_with("@@")
+                    || r.text.starts_with("---")
+                    || r.text.starts_with("+++")
+                {
+                    Some(t.quiet)
+                } else {
+                    None
+                }
+            } else {
+                None
             };
             let (text, bold) = match &r.label {
                 Some(l) => (format!("{l}: {}", r.text), l.chars().count() + 1),
@@ -1151,6 +1241,8 @@ fn handed_rows(f: &Fonts, v: &crate::companion::handed::View, t: &Tokens) -> Vec
                     dot,
                     indent,
                     caption: small,
+                    mono: is_mono,
+                    ink: line_ink,
                     first: i == 0,
                 });
             }
@@ -1229,11 +1321,15 @@ fn overlay_handed(
         sans(POP_CAPTION_SIZE, t.medium),
         sans(POP_CAPTION_SIZE, t.regular),
     );
-    let (body, lead) = (sans(POP_BODY_SIZE, t.regular), sans(POP_BODY_SIZE, t.bold));
+    let (body, lead, code) = (
+        sans(POP_BODY_SIZE, t.regular),
+        sans(POP_BODY_SIZE, t.bold),
+        mono(POP_CAPTION_SIZE, t.regular),
+    );
     let mut cursor = y + P;
     canvas.text(
         f,
-        &one_line(f, crate::companion::handed::TITLE, title, TEXT_W),
+        &one_line(f, &d.heading, title, TEXT_W),
         TEXT_X,
         centred(f, title, cursor, POP_TITLE_LINE),
         title,
@@ -1280,27 +1376,36 @@ fn overlay_handed(
                 dot,
                 indent,
                 caption,
+                mono: is_mono,
+                ink,
                 first,
             } => {
-                let st = if *caption { cap } else { body };
+                let st = if *is_mono {
+                    code
+                } else if *caption {
+                    cap
+                } else {
+                    body
+                };
                 let line_h = if *caption {
                     POP_CAPTION_LINE
                 } else {
                     POP_BODY_LINE
                 };
                 let base = centred(f, st, cursor, line_h);
-                if let (Some(ink), true) = (dot, *first) {
+                if let (Some(dot_ink), true) = (dot, *first) {
                     let r = if *caption { 2.5 } else { 3.25 };
-                    canvas.circle(TEXT_X + r + 1., base - f.cap(st) / 2., r, *ink);
+                    canvas.circle(TEXT_X + r + 1., base - f.cap(st) / 2., r, *dot_ink);
                 }
                 let x = TEXT_X + indent;
+                let text_ink = ink.unwrap_or(t.ink);
                 if *bold > 0 {
                     let head: String = text.chars().take(*bold).collect();
                     let tail: String = text.chars().skip(*bold).collect();
-                    let w = canvas.text(f, &head, x, base, lead, t.ink, A::L);
-                    canvas.text(f, &tail, x + w, base, body, t.ink, A::L);
+                    let w = canvas.text(f, &head, x, base, lead, text_ink, A::L);
+                    canvas.text(f, &tail, x + w, base, body, text_ink, A::L);
                 } else {
-                    canvas.text(f, text, x, base, st, t.ink, A::L);
+                    canvas.text(f, text, x, base, st, text_ink, A::L);
                 }
             }
         }
@@ -1326,11 +1431,12 @@ pub fn overlay(
     shown: f32,
     t: &Tokens,
 ) -> Vec<KeyBox> {
-    if d.card == ObsCard::More {
-        return overlay_more(canvas, f, d, height, shown, t);
-    }
+    // A sectioned view first: "What Self-Reflect used" rides the More card (csr_use.rs).
     if d.handed.is_some() {
         return overlay_handed(canvas, f, d, height, t).0;
+    }
+    if d.card == ObsCard::More {
+        return overlay_more(canvas, f, d, height, shown, t);
     }
     if d.lost.is_some() {
         return overlay_lost(canvas, f, d, height, t);
@@ -1343,7 +1449,9 @@ pub fn overlay(
     let title = serif(POP_TITLE_SIZE, t.bold);
     let kind_col = match d.card {
         ObsCard::Confusing => t.warn,
-        ObsCard::ShouldBe | ObsCard::More | ObsCard::Lost | ObsCard::Handed => t.dream,
+        ObsCard::ShouldBe | ObsCard::More | ObsCard::Lost | ObsCard::Handed | ObsCard::Bridge => {
+            t.dream
+        }
     };
     let place = if d.same_page {
         "The dreamer's reading, a model's opinion".to_owned()

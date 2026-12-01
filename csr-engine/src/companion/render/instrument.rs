@@ -1,5 +1,8 @@
 //! The single companion surface. Both renderers consume this composition, built from live feeds.
 #![allow(clippy::too_many_arguments)]
+pub(crate) use super::instrument_soak::{draw_mix_donut, MIX_R, MIX_W};
+use super::instrument_soak::{draw_soak, soak_plan, soak_rows};
+pub use super::instrument_soak::{session_mix, session_mix_of};
 use super::{
     instrument_gfx::*,
     instrument_icons::{self as icons, Icon},
@@ -22,6 +25,8 @@ pub enum Batch {
 }
 #[derive(Clone, Debug)]
 pub struct DreamCard {
+    pub reader: &'static str,
+    pub reader_status: String,
     pub state: Batch,
     pub allowance: (usize, usize),
     pub handed: usize,
@@ -32,6 +37,7 @@ pub struct DreamCard {
     pub looks: usize,
     pub none: usize,
     pub carried: bool,
+    pub score: Value,
 }
 /// What a threads-timeline row is about. Set where the row is built, never parsed from its text.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -94,32 +100,7 @@ fn river_row(at: f64, kind: RiverKind, lead: &'static str, line: String) -> Rive
     }
 }
 pub use super::instrument_mood::{mood, started_lead, thread_mood};
-/// A timeline row's time against `now`, in `tz`: "just now" under a minute, "N min ago" under an
-/// hour, "HH:MM" on the same local day, else "Mon D HH:MM".
-pub fn time_label_in<Tz: chrono::TimeZone>(at: f64, now: f64, tz: &Tz) -> String
-where
-    Tz::Offset: std::fmt::Display,
-{
-    let ago = now - at;
-    if ago < 60. {
-        return "just now".into();
-    }
-    if ago < 3600. {
-        return format!("{} min ago", (ago / 60.).floor() as i64);
-    }
-    let Some(then) = tz.timestamp_opt(at.floor() as i64, 0).single() else {
-        return String::new();
-    };
-    let today = tz.timestamp_opt(now.floor() as i64, 0).single();
-    if today.is_some_and(|t| t.date_naive() == then.date_naive()) {
-        then.format("%H:%M").to_string()
-    } else {
-        then.format("%b %-d %H:%M").to_string()
-    }
-}
-pub fn time_label(at: f64, now: f64) -> String {
-    time_label_in(at, now, &chrono::Local)
-}
+pub use super::time_label::{time_label, time_label_in};
 /// The latest edit of the one file in this session that `scope` names. `s["edit_at"]` maps each
 /// edited path to its last edit time; a scope matches a path equal to it or ending in `/scope`.
 /// Two files answering to one scope is ambiguous, so it dates nothing.
@@ -202,6 +183,7 @@ pub struct Composition {
     pub open_lost: Vec<Value>,
     pub story: String,
     pub story_age: String,
+    pub story_neon: bool,
     pub shifts: Vec<Value>,
     pub figure: Value,
     pub tally: Value,
@@ -214,6 +196,10 @@ pub struct Composition {
     pub soak: Option<crate::companion::live_eval::Card>,
     /// The API credit left by the api-lanes ledger, when it keeps one.
     pub credit: Option<crate::companion::api_credit::Credit>,
+    /// Live bridge snapshot for this repo (empty/disabled when bridge is off).
+    pub bridge: crate::companion::bridge_view::BridgeSnapshot,
+    /// Lightweight JSON items backing `ObsCard::Bridge` popups.
+    pub bridge_items: Vec<Value>,
     pub now: f64,
 }
 /// The layout width in pt that the pictures' x positions are measured in.
@@ -252,6 +238,8 @@ pub struct Open {
     pub changes: bool,
     pub threads: bool,
     pub dreams: bool,
+    pub bridge: bool,
+    pub usage: bool,
     /// An observation item shown in full over the pane.
     pub popup: Option<PopupAt>,
     /// The stacked card open under the stack row, as a `STACKABLE` index.
@@ -261,7 +249,7 @@ pub struct Open {
 const MONOLOGUE: &str = "Monologue";
 const MONOLOGUE_SUB: &str = "the session thinking out loud";
 /// Room the Monologue heading and subtitle take above the first row, in layout points.
-const MONOLOGUE_H: f32 = 42.;
+pub(super) const MONOLOGUE_H: f32 = 42.;
 /// A timeline row's band height and the distance from one band to the next.
 const ROW_BAND: f32 = 29.;
 const ROW_PITCH: f32 = 33.;
@@ -397,18 +385,7 @@ impl Composition {
                 .iter()
                 .map(|v| river_row(num(v), RiverKind::Compact, "♻ ", "Compacted".into())),
         );
-        let raw_story = string(&data["story"]["now"]).trim();
-        let stripped_story = ["Work stands at:", "Where the work stands:", "Story:"]
-            .iter()
-            .find_map(|prefix| raw_story.strip_prefix(prefix));
-        let story = if let Some(stripped) = stripped_story {
-            let mut chars = stripped.trim().chars();
-            chars.next().map_or_else(String::new, |first| {
-                first.to_uppercase().chain(chars).collect()
-            })
-        } else {
-            raw_story.to_owned()
-        };
+        let story = crate::companion::recall::display_story(string(&data["story"]["now"]));
         let age = data["story"]["at"]
             .as_f64()
             .map(|at| format!("refreshed {} ago", age_span(now - at)))
@@ -601,6 +578,12 @@ impl Composition {
             codex_week: data["codex"]["week"].clone(),
             csr_cost: InstrumentCost::from_week(&data["value"]),
             dream: DreamCard {
+                reader: if data["reader"]["neon"] == true {
+                    "Neon"
+                } else {
+                    "Claude"
+                },
+                reader_status: super::dreamer_heading::status(&data["reader"]),
                 state,
                 handed: array(&data["dreams"])
                     .iter()
@@ -624,6 +607,7 @@ impl Composition {
                 look: look.clone(),
                 looks,
                 none,
+                score: data["dream_score"].clone(),
             },
             confusing: crate::companion::same_page::card(
                 data,
@@ -637,6 +621,7 @@ impl Composition {
             open_lost: crate::companion::start::open_threads(&s["lost"]),
             story,
             story_age: age,
+            story_neon: data["story"]["by"] == "Neon",
             shifts,
             figure: with_layout(
                 with_forecast(
@@ -652,7 +637,7 @@ impl Composition {
                     &data["forecast"],
                 ),
                 &data["rings"],
-                &data["native_window"],
+                data,
             ),
             tally: if notice
                 .as_deref()
@@ -669,6 +654,8 @@ impl Composition {
             clocks,
             soak: serde_json::from_value(data["soak"].clone()).ok(),
             credit: serde_json::from_value(data["api_credit"].clone()).ok(),
+            bridge: Default::default(),
+            bridge_items: vec![],
             now,
         }
     }
@@ -680,11 +667,12 @@ impl Composition {
             ObsCard::More => &self.more,
             ObsCard::Lost => &self.lost,
             ObsCard::Handed => &self.handed,
+            ObsCard::Bridge => &self.bridge_items,
         }
     }
     /// The popup's content for `at`, or `None` when that item is no longer on its card.
     pub fn detail(&self, at: PopupAt) -> Option<Detail> {
-        observation::detail(self.items(at.card), at)
+        crate::companion::csr_use::detail(self, at)
     }
     pub fn question(&self) -> String {
         match self.dream.state {
@@ -713,6 +701,19 @@ impl Composition {
                 .map(|a| agents::stalled(a, self.now).to_string()),
         );
         out.extend(agent_lines(self));
+        out.extend(
+            self.bridge
+                .context_windows
+                .iter()
+                .map(|w| super::bridge_card::reading_age(w.observed_at, self.now)),
+        );
+        out.extend(
+            self.bridge
+                .card
+                .nodes
+                .iter()
+                .flat_map(|n| super::bridge_card::node_display_lines(&self.bridge, n, self.now)),
+        );
         out
     }
     /// A hash of everything `draw`, `strip` and the text rows consume. Raw `now` is not in it: the
@@ -733,6 +734,7 @@ impl Composition {
         let mut cut = self.clone();
         cut.now = 0.;
         cut.clocks = Clocks::default();
+        super::bridge_card::quantize_ages(&mut cut.bridge, self.now);
         if let Some(cache) = cut.figure["cache"].as_object_mut() {
             for key in ["left", "ttl"] {
                 if let Some(n) = cache.get(key).and_then(Value::as_f64) {
@@ -764,6 +766,12 @@ impl Composition {
         let now = self.now;
         let minute = |at: f64| at + 60. * (((now - at).max(0.) / 60.).floor() + 1.);
         let mut due: Vec<f64> = vec![];
+        super::bridge_card::deadlines(
+            &self.bridge,
+            self.figure["ctx"]["observed_at"].as_f64(),
+            now,
+            &mut due,
+        );
         if open.threads {
             for at in self.river.iter().filter_map(|row| row.when) {
                 due.push(if now - at < 3600. {
@@ -983,7 +991,7 @@ pub fn shift_row(v: &Value, expanded: bool) -> String {
 }
 /// Ages count in minutes: every repaint re-uploads the whole picture, so a seconds count would
 /// blank the pane once a second for the first minute after each refresh.
-fn age_span(seconds: f64) -> String {
+pub(super) fn age_span(seconds: f64) -> String {
     let seconds = seconds.max(0.);
     if seconds < 60. {
         "<1m".to_owned()
@@ -991,46 +999,7 @@ fn age_span(seconds: f64) -> String {
         masthead::span(seconds)
     }
 }
-pub(crate) fn status_line(c: &Composition) -> String {
-    if let Some(notice) = &c.offer_notice {
-        return dreams::status_words(notice, c.dream.state == Batch::Ready);
-    }
-    // Offer CTA owns the enable instruction; status stays empty while the offer is up.
-    if c.offer {
-        return String::new();
-    }
-    match c.dream.state {
-        Batch::Nothing if c.dream.looks > 0 => format!(
-            "The last look found nothing. {} of {} looks end this way.",
-            c.dream.none, c.dream.looks
-        ),
-        Batch::Nothing if c.dream.look.is_object() => {
-            "The dreamer looked; no open what-if remains.".into()
-        }
-        Batch::Nothing => "No open what-if yet.".into(),
-        Batch::Dreaming => {
-            let names = array(&c.dream.look["threads"])
-                .iter()
-                .filter_map(Value::as_str)
-                .collect::<Vec<_>>();
-            let age = c.dream.look["at"]
-                .as_f64()
-                .map(|at| format!("started {} ago", age_span(c.now - at)))
-                .unwrap_or_default();
-            if names.is_empty() {
-                age
-            } else {
-                format!(
-                    "Following {} threads: {} · {age}",
-                    names.len(),
-                    names.join(", ")
-                )
-            }
-        }
-        Batch::Empty => "It asks a what-if from your past sessions.".into(),
-        _ => String::new(),
-    }
-}
+pub(crate) use super::dreamer_heading::status_line;
 pub(crate) fn meta(c: &Composition) -> String {
     let d = &c.dream;
     let mut bits = vec![];
@@ -1069,6 +1038,7 @@ pub struct CardSpec {
 }
 /// Every card the picture draws. A card not listed here fails the pane contract suite.
 pub const CARD_REGISTRY: &[CardSpec] = &[
+    super::header::SPEC,
     CardSpec {
         titles: &["hero"],
         tier: 0,
@@ -1096,6 +1066,16 @@ pub const CARD_REGISTRY: &[CardSpec] = &[
     },
     CardSpec {
         titles: &[CHANGES],
+        tier: 0,
+        stack: None,
+    },
+    CardSpec {
+        titles: &[super::bridge_card::TITLE],
+        tier: 0,
+        stack: None,
+    },
+    CardSpec {
+        titles: &[super::bridge_section::BRIDGE_TITLE],
         tier: 0,
         stack: None,
     },
@@ -1389,7 +1369,7 @@ fn scroll_footer(from: usize, shown: usize, total: usize) -> String {
     )
 }
 /// The line that ends a section clipped to the room it was given.
-fn more_line(hidden: usize) -> String {
+pub(super) fn more_line(hidden: usize) -> String {
     format!("+{hidden} more")
 }
 pub(super) const CONFUSED_TITLE: &str = "What confused the agent";
@@ -1706,6 +1686,10 @@ fn changes_note(c: &Composition) -> String {
     }
 }
 const NO_THREADS: &str = "No threads yet: the session has said nothing out loud.";
+#[path = "usage_page.rs"]
+mod usage_page;
+use usage_page::with_layout;
+
 /// The figure's text rows: the closed pane's facts, or with `i` open one fact to a row.
 pub fn figure_text_rows(
     c: &Composition,
@@ -1828,6 +1812,15 @@ fn assemble(
     let mut pitch_insert = None;
     let cap = rows * 3 / 10;
     let wrap = |s: &str| text::wrap(s, cols.max(1), 1000);
+    if open.usage {
+        return (usage_page::rows(c, cols, open, show_figure), false);
+    }
+    if open.bridge {
+        return (
+            super::bridge_section::bridge_page_text_rows(&c.bridge, cols, rows, open.scroll, c.now),
+            false,
+        );
+    }
     if open.threads || open.changes {
         return (page_text_rows(c, cols, rows, open), false);
     }
@@ -1842,7 +1835,11 @@ fn assemble(
     }
     if c.dream.state == Batch::Ready {
         hero.extend(fact_rows(
-            "1 helpful · 2 thought of it · 3 not relevant · 4 ask the agent",
+            if c.bridge.card.first_waiting().is_some() {
+                "y helpful · 2 thought of it · 3 not relevant · 4 ask the agent"
+            } else {
+                "1 helpful · 2 thought of it · 3 not relevant · 4 ask the agent"
+            },
             cols,
         ));
     }
@@ -1856,6 +1853,10 @@ fn assemble(
         }
     }
     out.extend(hero);
+    out.extend(wrap(&format!(
+        "powered by {}{}",
+        c.dream.reader, c.dream.reader_status
+    )));
     for (title, items, should) in [
         (CONFUSED_TITLE, &c.confusing, false),
         (SHOULD_BE_TITLE, &c.should_be, true),
@@ -1887,7 +1888,14 @@ fn assemble(
     }
     let obs_end = out.len();
     if c.offer {
-        out.extend(wrap("Press 1 to turn dreams on in all your sessions."));
+        out.extend(wrap(&format!(
+            "Press {} to turn dreams on in all your sessions.",
+            if c.bridge.card.first_waiting().is_some() {
+                "y"
+            } else {
+                "1"
+            }
+        )));
     }
     if c.dream.state != Batch::Ready {
         let status = status_line(c);
@@ -1928,9 +1936,8 @@ fn assemble(
         if collapsed_hero {
             out.extend(wrap(&c.question()));
         }
-        out.extend(wrap(string(&c.dream.top["text"])));
-        for d in &c.dream.queue {
-            out.extend(wrap(string(&d["line"])));
+        for line in super::dream_score_page::page_lines(c) {
+            out.extend(wrap(&line));
         }
     }
     if open.agents {
@@ -1970,43 +1977,15 @@ fn assemble(
             out.extend(wrap(warning));
         }
     }
-    if let Some(credit) = &c.credit {
-        out.extend(fact_rows(&credit.row(), cols));
+    let card = super::bridge_card::text_rows(&c.bridge, cols, c.now);
+    // Reserve the bottom of the home text view for the same tier-0 card as the picture.
+    let room = rows.saturating_sub(1 + card.len());
+    if !open.agents && !open.dreams && out.len() > room {
+        out.truncate(room);
+        history_insert = history_insert.filter(|&i| i <= room);
+        pitch_insert = pitch_insert.filter(|&i| i <= room);
     }
-    if show_figure {
-        out.extend(fig_lines);
-    } else {
-        let mut extra = vec![];
-        if let Some(q) = array(&c.figure["quotas"])
-            .iter()
-            .find(|q| q["code"] == "7D" && q["used"].is_number())
-        {
-            extra.push(quota_caption(c, q));
-        } else {
-            extra.push(format!("CSR cost: {}", c.csr_cost.api_line()));
-        }
-        if let Some(n) = c.codex_week["percent"].as_f64() {
-            extra.push(format!("Codex 7D {n:.0}%"));
-        }
-        if let Some((line, _)) = csr_status(&c.figure) {
-            extra.push(format!("● {line}"));
-        }
-        if c.figure["cache"]["cold"] == true {
-            let line = string(&c.figure["cache"]["long"]);
-            if let Some(line) = line.strip_prefix("COLD · ") {
-                extra.push(line.into());
-            }
-        }
-        if let Some(alternate) = array(&c.figure["payback"]["forms"])
-            .get(1)
-            .and_then(Value::as_str)
-        {
-            extra.push(alternate.strip_prefix("♻ ").unwrap_or(alternate).into());
-        }
-        if !extra.is_empty() {
-            out.extend(fact_rows(&extra.join(" · "), cols));
-        }
-    }
+    out.extend(card);
     let active: Vec<_> = c
         .agents
         .agents
@@ -2172,17 +2151,6 @@ fn history_mark(outcome: &str) -> Option<&'static str> {
 fn earlier_intent(intent: &str) -> &str {
     intent.strip_prefix("you asked: ").unwrap_or(intent)
 }
-/// A figure that asks for the older ring layouts when `rings` is true.
-fn with_layout(mut figure: Value, rings: &Value, native_window: &Value) -> Value {
-    if *rings == true {
-        figure["layout"] = json!("rings");
-    }
-    // The window Claude Code's own auto-compact works to, when settings or its env var set one.
-    if figure["ctx"].is_object() && native_window.as_f64().is_some_and(|w| w > 0.) {
-        figure["ctx"]["window"] = native_window.clone();
-    }
-    figure
-}
 /// A figure carrying the outlook of its windows (`forecast::outlook`'s shape): the dashboard's
 /// headline and window lines, and for the circles of the older layouts a short caption each.
 fn with_forecast(mut figure: Value, forecast: &Value) -> Value {
@@ -2311,7 +2279,7 @@ fn figure_facts(c: &Composition) -> (Vec<String>, Vec<String>) {
         .map(|q| {
             let line = quota_fact(q);
             if q["code"] == "7D" {
-                format!("{line} · CSR {} pts", c.csr_cost.share_label())
+                format!("{line} · CSR {} of week", c.csr_cost.week_label())
             } else {
                 line
             }
@@ -2345,9 +2313,9 @@ fn gauge_facts(c: &Composition, gauge: Gauge) -> Vec<String> {
         Gauge::Week => quota("7D")
             .map(|q| {
                 let mut out = vec![format!(
-                    "{} · CSR {} pts",
+                    "{} · CSR {} of week",
                     quota_fact(q),
-                    c.csr_cost.share_label()
+                    c.csr_cost.week_label()
                 )];
                 let money = money_fact(c);
                 if !money.is_empty() {
@@ -2506,7 +2474,7 @@ fn has_week(data: &Composition) -> bool {
 /// The same caption is used by every pixel quota layout.
 pub fn quota_caption(data: &Composition, q: &Value) -> String {
     if q["code"] == "7D" {
-        format!("7D · CSR {} pts", data.csr_cost.share_label())
+        format!("7D · CSR {} of week", data.csr_cost.week_label())
     } else {
         let pace = q["pace"]
             .as_f64()
@@ -2982,9 +2950,18 @@ const NOTICE_LINES: usize = 3;
 pub(super) const M: f32 = S4;
 pub(super) const P: f32 = S4;
 pub(super) const CW: f32 = W - 2. * M;
-const IX: f32 = M + P;
-const IW: f32 = CW - 2. * P;
-fn label(c: &mut Canvas, f: &Fonts, s: &str, x: f32, y: f32, size: f32, col: Rgba, w: f32) {
+pub(super) const IX: f32 = M + P;
+pub(super) const IW: f32 = CW - 2. * P;
+pub(super) fn label(
+    c: &mut Canvas,
+    f: &Fonts,
+    s: &str,
+    x: f32,
+    y: f32,
+    size: f32,
+    col: Rgba,
+    w: f32,
+) {
     let title_icon = match s {
         "Context" => Some(Icon::Gauge),
         "Quotas" => Some(Icon::Hourglass),
@@ -3018,14 +2995,14 @@ fn context_title_w(f: &Fonts, t: &Tokens) -> f32 {
     14. + ICON_GAP + f.width("Context", heading(t))
 }
 /// The style of every card heading: the serif the dreamer's question is set in, at one size.
-fn heading(t: &Tokens) -> St {
+pub(super) fn heading(t: &Tokens) -> St {
     serif(theme::TITLE_SIZE, t.bold)
 }
 /// The Context card's headings, at the rows' larger heading size.
 fn dash_heading(t: &Tokens) -> St {
     serif(theme::row_title_size(), t.bold)
 }
-fn panel(c: &mut Canvas, y: f32, h: f32, t: &Tokens) {
+pub(super) fn panel(c: &mut Canvas, y: f32, h: f32, t: &Tokens) {
     c.panels.push((y, h));
     c.shadow(M, y, CW, h, 24., t.ambient_shadow);
     c.shadow(M, y, CW, h, 24., t.contact_shadow);
@@ -3053,7 +3030,7 @@ fn panel(c: &mut Canvas, y: f32, h: f32, t: &Tokens) {
         t.top_highlight,
     );
 }
-fn single(
+pub(super) fn single(
     c: &mut Canvas,
     f: &Fonts,
     s: &str,
@@ -3095,30 +3072,6 @@ fn single_as(
     c.text(f, &shown, x, y, st, col, A::L);
 }
 
-/// Match token → kept punctuation (trailing spaces dropped so spaced emdash keeps " —").
-const STORY_BOUNDARIES: &[(&str, &str)] = &[
-    (". ", "."),
-    ("; ", ";"),
-    (": ", ":"),
-    (", ", ","),
-    (" — ", " —"),
-    (" – ", " –"),
-];
-
-/// Candidates that end on a clause boundary with an ellipsis appended. Shared by pixel and text.
-fn story_clause_candidates(s: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    for (i, _) in s.char_indices() {
-        let rest = &s[i..];
-        for &(needle, keep) in STORY_BOUNDARIES {
-            if rest.starts_with(needle) {
-                out.push(format!("{}{keep}…", &s[..i]));
-            }
-        }
-    }
-    out
-}
-
 /// Fit `s` into at most `n` wrapped lines. Full text when it fits; else the longest clause-boundary
 /// candidate that fits; else a standalone ellipsis. Never keeps an arbitrary first line.
 fn fit_story_lines(
@@ -3136,7 +3089,7 @@ fn fit_story_lines(
         return lines;
     }
     let mut best: Option<String> = None;
-    for candidate in story_clause_candidates(s) {
+    for candidate in crate::companion::story::story_clause_candidates(s) {
         let wrapped = wrap(&candidate);
         if wrapped.len() <= n && wrapped.iter().all(|l| line_fits(l)) {
             best = Some(candidate);
@@ -3161,8 +3114,9 @@ pub fn text_story_rows(c: &Composition, cols: usize) -> Vec<String> {
     if c.story.is_empty() {
         return vec![];
     }
-    let mut out = fact_rows(&format!("Story · {}", c.story_age), cols);
-    out.extend(story_text_lines(first_sentence(&c.story), cols, 4));
+    let source = if c.story_neon { " · Neon" } else { "" };
+    let mut out = fact_rows(&format!("Story · {}{source}", c.story_age), cols);
+    out.extend(story_text_lines(c.story_preview(), cols, c.preview_rows()));
     out
 }
 /// The story's rows in the text pane when they end in "…", with the whole story: what a click on
@@ -3171,7 +3125,7 @@ pub fn text_story_cut(c: &Composition, cols: usize) -> Option<(Vec<String>, Stri
     if c.story.is_empty() {
         return None;
     }
-    let lines = story_text_lines(first_sentence(&c.story), cols, 4);
+    let lines = story_text_lines(c.story_preview(), cols, c.preview_rows());
     lines
         .last()
         .is_some_and(|l| l.ends_with('…'))
@@ -3242,7 +3196,7 @@ pub struct CardRegion {
     pub body_rows: usize,
 }
 impl CardRegion {
-    fn new(title: &'static str, top: f32, height: f32, body_rows: usize) -> Self {
+    pub(super) fn new(title: &'static str, top: f32, height: f32, body_rows: usize) -> Self {
         Self {
             title,
             top,
@@ -3316,6 +3270,7 @@ pub struct Metrics {
     /// Every row drawn with a trailing "…", with its words in full: the click targets that open
     /// the popup.
     pub cuts: Vec<Cut>,
+    pub notice_region: Option<(f32, f32)>,
     pub agents_region: Option<(f32, f32)>,
     /// Top and height of the card an open `l`, `t`, `d` or `a` draws, in layout pt.
     pub drill_region: Option<(f32, f32)>,
@@ -3342,6 +3297,7 @@ pub struct Metrics {
     pub last_card_gap_px: f32,
     pub height: f32,
     pub question_lines: Vec<String>,
+    pub bridge_node_hits: Vec<(f32, f32, f32, f32)>,
 }
 fn question_layout(f: &Fonts, q: &str, width: u32, t: &Tokens) -> (St, Vec<String>) {
     let size = (24. + (width as f32 - 704.) / 256. * 6.).clamp(22., 30.);
@@ -3373,22 +3329,23 @@ pub fn draw(
     let f = &*fonts;
     f.used.borrow_mut().clear();
     let t = theme.tokens();
-    // `l` and `t` open a page: one card, the Changes or the Monologue, over the whole pane, and
-    // none of the dashboard's cards.
-    let page = open.threads || open.changes;
+    // `l`, `t`, and `g` open a page: one card (Changes, Monologue, or Bridge) over the whole pane.
+    let page = open.threads || open.changes || open.bridge || open.usage;
     let ratio = width as f32 / (W * S);
     let raw_h = available_height as f32 / (S * ratio);
+    let top_bar = super::header::Head::for_pane(c, raw_h); // the cards start under it (HEADER1)
+    let m_top = top_bar.top_margin();
     let maxh = raw_h.max(800.);
     // A pane at the layout's height floor cannot hold the larger rows: it keeps the sizes it had.
     let _rows = theme::RowsGuard::new(raw_h > 800.5);
     let caption = sans(theme::CAPTION_SIZE, t.regular);
     let body = sans(theme::BODY_SIZE, t.regular);
     let title = heading(t);
-    let story_st = body;
+    let story_st = sans(theme::row_body_size(), t.regular);
     let story_lines_fit = if c.story.is_empty() {
         Vec::new()
     } else {
-        wrap_clauses(f, first_sentence(&c.story), story_st, IW, 4)
+        wrap_clauses(f, c.story_preview(), story_st, IW, c.preview_rows())
     };
     let story_line_rows = story_lines_fit.len();
     let has_story = !page && (!c.story.is_empty() || !c.shifts.is_empty() || !c.learnt.is_empty());
@@ -3402,64 +3359,65 @@ pub fn draw(
         }
         let shifts = shifts.min(story_shift_rows);
         P * 2.
-            + theme::TITLE_LINE
+            + theme::row_title_line()
             + S2
             + if story_age {
-                theme::CAPTION_LINE + S3
+                theme::row_caption_line() + S3
             } else {
                 0.
             }
             + (lines.min(story_line_rows) + usize::from(!c.learnt.is_empty())) as f32
-                * theme::BODY_LINE
+                * theme::row_body_line()
             + if shifts == 0 {
                 0.
             } else {
-                S3 + shifts as f32 * theme::CAPTION_LINE
+                S3 + shifts as f32 * theme::row_caption_line()
             }
     };
-    let htitle = serif(theme::row_title_size(), t.bold);
     let hcap = sans(theme::row_caption_size(), t.regular);
-    // The dreamer card. A question takes the big serif; every other state is two rows: the title
-    // with the state in words, and one meta row of the token ring, the budget and the status.
-    let compact_hero = !c.offer && c.dream.state != Batch::Ready;
+    let no_question = !c.offer && c.dream.state != Batch::Ready;
+    let compact_hero = no_question && !dreams::says_stopped(&c.offer_notice);
     let status = status_line(c);
-    let mut parts: Vec<String> = meta(c)
-        .split(" · ")
-        .filter(|p| !p.is_empty() && *p != "carried")
-        .map(str::to_owned)
-        .collect();
-    if compact_hero {
+    let mut parts: Vec<String> = if compact_hero {
+        Vec::new()
+    } else {
+        meta(c)
+            .split(" · ")
+            .filter(|p| !p.is_empty() && *p != "carried" && !p.starts_with("dreamer "))
+            .map(str::to_owned)
+            .collect()
+    };
+    if no_question && !compact_hero {
         let wrap = |s: &str| f.wrap(s, hcap, IW);
         parts.extend(dreams::meta_parts(&c.offer_notice, &status, wrap));
-        if parts.is_empty() {
-            parts.push("It asks a what-if from your past sessions.".into());
-        }
     }
     let mut meta_rows: Vec<Vec<String>> = vec![];
-    let mut row: Vec<String> = vec![];
-    let mut row_width = 0.;
-    for part in parts {
-        let part_width = meta_part_width(f, &part, t);
-        if !row.is_empty() && row_width + S3 + part_width > IW {
-            meta_rows.push(std::mem::take(&mut row));
-            row_width = 0.;
+    if !compact_hero {
+        let mut row: Vec<String> = vec![];
+        let mut row_width = 0.;
+        for part in parts.drain(..) {
+            let part_width = meta_part_width(f, &part, t);
+            if !row.is_empty() && row_width + S3 + part_width > IW {
+                meta_rows.push(std::mem::take(&mut row));
+                row_width = 0.;
+            }
+            if !row.is_empty() {
+                row_width += S3;
+            }
+            row_width += part_width;
+            row.push(part);
         }
         if !row.is_empty() {
-            row_width += S3;
+            meta_rows.push(row);
         }
-        row_width += part_width;
-        row.push(part);
     }
-    if !row.is_empty() {
-        meta_rows.push(row);
-    }
-    let mut status_lines = if compact_hero {
+    let mut status_lines = if no_question {
         vec![]
     } else {
         f.wrap(&status, hcap, IW)
     };
     let (qs, question) = question_layout(f, &c.question(), width, t);
-    let mut question = if compact_hero { vec![] } else { question };
+    let mut question = if no_question { vec![] } else { question };
     let question_line_height = (qs.size * 1.25).round();
     let has_answers = c.dream.state == Batch::Ready || c.offer;
     // The hero keeps to 30% of the pane-derived height: a long question or status loses its
@@ -3471,7 +3429,7 @@ pub fn draw(
             + if meta == 0 {
                 0.
             } else {
-                (if compact_hero { 0. } else { S3 }) + meta as f32 * theme::row_caption_line()
+                (if no_question { 0. } else { S3 }) + meta as f32 * theme::row_caption_line()
             }
             + if has_answers {
                 S1 + theme::row_caption_line()
@@ -3538,10 +3496,14 @@ pub fn draw(
             S2 + status_lines.len() as f32 * theme::row_caption_line()
         };
     let hero_full_h = hero_h;
-    let hero_h = if page { 0. } else { hero_full_h };
-    // What the hero gives up when the pane is too short for anything else to: a question's third
-    // line and every meta row but the first.
-    let hero_lean_cut = if page {
+    let hero_h = if page {
+        0.
+    } else if compact_hero {
+        P * 2. + theme::row_caption_line()
+    } else {
+        hero_full_h
+    };
+    let hero_lean_cut = if page || compact_hero {
         0.
     } else {
         question.len().saturating_sub(2) as f32 * question_line_height
@@ -3601,9 +3563,8 @@ pub fn draw(
             drill_lines.extend(f.wrap(&line, sans(11.5, t.regular), IW));
         }
     } else if open.dreams {
-        drill_lines.extend(f.wrap(string(&c.dream.top["text"]), sans(11.5, t.regular), IW));
-        for d in &c.dream.queue {
-            drill_lines.extend(f.wrap(string(&d["line"]), sans(11.5, t.regular), IW));
+        for line in super::dream_score_page::page_lines(c) {
+            drill_lines.extend(f.wrap(&line, sans(11.5, t.regular), IW));
         }
     }
     // The room an open section asks for, and the least it is given. A page takes the pane and
@@ -3640,14 +3601,19 @@ pub fn draw(
     let (notice_full_h, notice_lean_h) = (notice_height(&notice_full), notice_height(&notice_lean));
     let notice_gap = if notice.is_some() { S3 } else { 0. };
     let ctx_missing = c.figure["ctx"]["tokens"].as_f64().is_none_or(|n| n <= 0.);
-    let mut dash = if page { None } else { dash_plan(f, c, t) };
+    let mut dash = (open.usage && usage_page::vendor_rows(c).is_none())
+        .then(|| dash_plan(f, c, t))
+        .flatten();
     // A new session with no reading yet: its dashboard has no chart to open, so `i` keeps the
     // figure's facts card under it, as it does for the quotas alone.
     let no_reading = dash.as_ref().is_some_and(|plan| plan.ctx.is_none());
     // No reading and no start to tell: the card is the quotas alone, as rings.
     let quotas_only = ctx_missing && dash.is_none();
     // The figure card's smallest height: its one-row gauge strip (or the quotas row).
-    let figure_floor: f32 = if page {
+    let home_card_h = super::bridge_card::height(&c.bridge);
+    let figure_floor: f32 = if !page {
+        home_card_h
+    } else if !open.usage {
         0.
     } else if quotas_only {
         154.
@@ -3656,7 +3622,9 @@ pub fn draw(
     };
     // A closed pane keeps the Context card tall enough for the small circles, their notes line and
     // the caption; a card an open section squeezed below that is the strip.
-    let figure_closed_floor: f32 = if page {
+    let figure_closed_floor: f32 = if !page {
+        home_card_h
+    } else if !open.usage {
         0.
     } else if let Some(plan) = &dash {
         figure_floor.max(dash_compact_h(plan))
@@ -3666,7 +3634,11 @@ pub fn draw(
         figure_floor.max(mid_min_h(&c.figure))
     };
     // `i` adds a card of the figure's facts, one to a line, under the figure.
-    let fig_detail_all: Vec<String> = if open.figure && !page && (dash.is_none() || no_reading) {
+    let fig_detail_all: Vec<String> = if open.figure
+        && open.usage
+        && (dash.is_none() || no_reading)
+        && usage_page::vendor_rows(c).is_none()
+    {
         figure_detail_lines(c, open.gauge)
             .iter()
             .flat_map(|line| f.wrap(line, sans(11.5, t.regular), IW))
@@ -3753,7 +3725,7 @@ pub fn draw(
     };
     let top_with =
         |observed_h: f32, story_h: f32, soak_h: f32, stack_h: f32, notice_h: f32, bare: bool| {
-            M + hero_h - if bare { hero_lean_cut } else { 0. }
+            m_top + hero_h - if bare { hero_lean_cut } else { 0. }
                 + S3
                 + stack_h
                 + observed_h
@@ -3780,7 +3752,9 @@ pub fn draw(
     let section_open = want > 0. || figure_wants_chart;
     // The figure card: the height it is laid out at for each choice of dashboard parts.
     let figure_target_with = |credit: bool, compact: bool, lean: u8| -> f32 {
-        if quotas_only {
+        if !page {
+            home_card_h
+        } else if quotas_only {
             empty_quota_height(c)
         } else if let Some(plan) = &dash {
             dash_heights_with(plan, true, credit, compact, lean).4
@@ -3822,16 +3796,6 @@ pub fn draw(
     };
     // `open_bit` is the open accordion card's fold bit (0 with none): the stack row stays drawn
     // while it is open, listing it, so its close control never disappears.
-    // The least Context card height at which the collapsed ring layout fits (none: only a
-    // dashboard or a layout that is not the ring, which the card may share a pane with).
-    let ring_min_h: f32 = if page || quotas_only || narrow || dash.is_some() {
-        0.
-    } else {
-        (0..500)
-            .map(|i| 100. + i as f32)
-            .find(|h| collapsed_context_fits(&c.figure, *h))
-            .unwrap_or(0.)
-    };
     let need = |step: &FitStep, open_bit: u8, lean: bool| {
         let accordion = open_bit != 0;
         let notice_h = if lean || accordion || section_open {
@@ -3855,13 +3819,6 @@ pub fn draw(
             } else {
                 figure_floor_with(step.credit, step.compact, step.level())
             };
-        // The Lost and found card never costs the Context card its collapsed ring: with the card,
-        // the figure keeps the height at which that layout fits.
-        let figure = if step.fold & FOLD_LOST == 0 && !c.open_lost.is_empty() && !accordion {
-            figure.max(ring_min_h)
-        } else {
-            figure
-        };
         (top_with(
             observed_with(step.cap, step.fold),
             step_story_h(step),
@@ -3998,7 +3955,6 @@ pub fn draw(
         squeeze,
         least: section_least,
     } = fit;
-    let keep_level = u8::from(keep_lean) + u8::from(keep_bare);
     // The bare hero, the last room a pane has: a question keeps two lines and the meta rows one.
     let hero_h = if keep_bare {
         hero_h - hero_lean_cut
@@ -4015,7 +3971,7 @@ pub fn draw(
         if meta_rows.len() > 1 {
             meta_rows.truncate(1);
             if let Some(last) = meta_rows.last_mut().and_then(|row| row.last_mut()) {
-                *last = dreams::cut_part(&c.offer_notice, &status, compact_hero);
+                *last = dreams::cut_part(&c.offer_notice, &status, no_question);
             }
         }
     }
@@ -4029,11 +3985,6 @@ pub fn draw(
         0.
     } else {
         STACK_H + S3
-    };
-    let figure_target = if accordion {
-        figure_floor_with(keep_credit, rings_compact, keep_level)
-    } else {
-        figure_target_with(keep_credit, rings_compact, keep_level)
     };
     if let Some(plan) = dash.as_mut() {
         plan.fit(DashFit {
@@ -4063,11 +4014,15 @@ pub fn draw(
     // A page keeps at least the rows its heading promises, whatever the pane.
     let maxh = if page {
         maxh.max(
-            (M + if open.threads {
-                P * 2. + MONOLOGUE_H + (PAGE_MIN_ROWS as f32 * ROW_PITCH - ROW_GAP) + DRILL_LINE
-            } else {
-                P * 2. + MONOLOGUE_H + DRILL_MIN_LINES as f32 * DRILL_LINE
-            }) / (1. - S3 / available_height as f32),
+            (m_top
+                + if open.threads {
+                    P * 2. + MONOLOGUE_H + (PAGE_MIN_ROWS as f32 * ROW_PITCH - ROW_GAP) + DRILL_LINE
+                } else if open.bridge {
+                    super::bridge_section::MIN_HEIGHT + DRILL_LINE
+                } else {
+                    P * 2. + MONOLOGUE_H + DRILL_MIN_LINES as f32 * DRILL_LINE
+                })
+                / (1. - S3 / available_height as f32),
         )
     } else {
         maxh
@@ -4084,7 +4039,7 @@ pub fn draw(
             available
         }
     };
-    let figure_pref = closed_figure_h.min(figure_target).max(figure_floor);
+    let figure_pref = closed_figure_h.min(figure_richest).max(figure_floor);
     let mut room = maxh - key_gap - top_for(observed_full_h, story_h) - tail_base - figure_pref;
     if squeeze {
         room += figure_pref - figure_floor;
@@ -4098,15 +4053,6 @@ pub fn draw(
             drill_least
         } else {
             drill_want.min(drill_least.max(space - detail_least))
-        }
-    } else {
-        0.
-    };
-    let detail_given = if detail_want > 0. {
-        if section_least {
-            detail_least
-        } else {
-            detail_want.min(detail_least.max(space - drill_given))
         }
     } else {
         0.
@@ -4126,7 +4072,7 @@ pub fn draw(
     };
     // A page is one card to the bottom of the pane. It shows the rows that fit and scrolls through
     // the rest with j and k: (the first row shown, the most the first row may be, a footer).
-    let page_h = if page { maxh - M - key_gap } else { 0. };
+    let page_h = if page { maxh - m_top - key_gap } else { 0. };
     let (page_rows, page_from, page_scroll_max, page_footer) = if open.threads {
         let spine = page_h - P * 2. - MONOLOGUE_H;
         let total = c.river.len();
@@ -4152,6 +4098,8 @@ pub fn draw(
             let from = open.scroll.min(max);
             (fit, from, max, scroll_footer(from, fit, total))
         }
+    } else if open.bridge {
+        super::bridge_section::bridge_page_plan(&c.bridge, page_h, open.scroll, DRILL_LINE)
     } else {
         (0, 0, 0, String::new())
     };
@@ -4169,15 +4117,22 @@ pub fn draw(
         clip(&drill_lines, open.scroll, drill_given, drill_want)
     };
     let thread_bands = if open.threads { page_rows } else { 0 };
-    let extra_h = if page {
+    let extra_h = if open.usage {
+        0.
+    } else if page {
         page_h
     } else if drill_rows.is_empty() {
         0.
     } else {
         line_card(drill_rows.len())
     };
-    let fig_detail_lines = if open.figure && !page {
-        clip(&fig_detail_all, 0, detail_given, detail_want)
+    let fig_detail_lines = if open.figure && open.usage {
+        clip(
+            &fig_detail_all,
+            0,
+            detail_want.min(page_h * 0.45),
+            detail_want,
+        )
     } else {
         vec![]
     };
@@ -4194,247 +4149,200 @@ pub fn draw(
         };
     let top_core = top_for(observed_h, story_card_h) + extra_h + if extra_h > 0. { S3 } else { 0. };
     let card_gap = S3;
-    let (figure_h, help_h) = if page {
-        (0., 0.)
-    } else if ctx_missing && empty_help > 0. {
-        let available = maxh - top_core - tail_core - key_gap;
-        let capped = if quotas_only {
-            empty_quota_height(c)
+    let (figure_h, help_h) = if open.usage {
+        let room = page_h - fig_detail_h - if fig_detail_h > 0. { S3 } else { 0. };
+        let height = if dash.is_none() && (!quotas_only || usage_page::vendor_rows(c).is_some()) {
+            room
         } else {
-            figure_target
+            usage_page::card_h(c, room, figure_richest.max(figure_closed_floor))
         };
-        let figure_h = available.min(capped).max(figure_floor);
-        // Cards always stack from the top. The final card owns surplus height.
-        (figure_h, empty_help + (available - figure_h).max(0.))
+        (height, 0.)
+    } else if page {
+        (0., 0.)
     } else {
-        // Past the last fit step (`clipped`) this can go below zero; never draw a negative card.
-        let room = (maxh - top_core - tail_core - key_gap).max(0.);
-        // A new session's card hugs its content: with nothing below it to take the surplus, a
-        // taller card would be a hollow tail (PANE_RULES.md #14). The live card is not capped:
-        // its chart takes what is spare.
-        let hug = dash
-            .as_ref()
-            .is_some_and(|plan| plan.start.is_some() && !figure_wants_chart);
-        (
-            if hug {
-                room.min(figure_target.max(figure_floor))
-            } else {
-                room
-            },
-            empty_help,
-        )
+        let surplus = (maxh - top_core - tail_core - key_gap - home_card_h).max(0.);
+        if empty_help > 0. {
+            (home_card_h, empty_help + surplus)
+        } else {
+            (home_card_h + surplus, 0.)
+        }
     };
     let height = maxh;
     let mut canvas = Canvas::pooled(W, height);
     canvas.output_scale = (width as f32 / W).min(available_height as f32 / height);
     canvas.background(t);
-    let mut y = M;
     let mut cards: Vec<CardRegion> = vec![];
+    top_bar.draw(&mut canvas, f, c, t, &mut cards);
+    let mut y = m_top;
     let mut overdrawn: Vec<(&'static str, f32, f32)> = vec![];
     let mut answer_spans = vec![];
     let mut offer_hit = None;
     let mut answer_y = None;
+    let mut observation_rows = vec![];
+    let mut bridge_node_hits = vec![];
+    let bridge_top = !page && c.bridge.enabled && c.bridge.card.has_live_run;
+    if bridge_top {
+        let h = super::bridge_card::draw_card(
+            &mut canvas,
+            f,
+            &c.bridge,
+            y,
+            figure_h,
+            t,
+            c.now,
+            &mut cards,
+            &mut observation_rows,
+            &mut bridge_node_hits,
+        );
+        y += h + card_gap;
+    }
     if !page {
         cards.push(CardRegion::new(
             "hero",
             y,
             hero_h,
-            if compact_hero {
-                meta_rows.len()
-            } else {
-                question.len()
-            },
+            if compact_hero { 1 } else { question.len() },
         ));
         panel(&mut canvas, y, hero_h, t);
-        let title_y = y + P + f.cap(htitle);
-        let title_text = crate::companion::contract::dreamer_title(c);
-        label(
-            &mut canvas,
-            f,
-            title_text,
-            IX,
-            title_y,
-            theme::row_title_size(),
-            t.ink,
-            t.bold,
-        );
         if compact_hero {
-            // The state in words, on the title row, in the dreamer's colour.
-            let tag = crate::companion::contract::dreamer_tag(c).unwrap_or("Looks as you work");
-            let said = &format!(" · {tag}");
-            let x = IX + f.width(title_text, htitle);
-            single(
-                &mut canvas,
-                f,
-                said,
-                x,
-                title_y,
-                W - M - P - 24. - S2 - x,
-                theme::row_body_size(),
-                t.dream,
-                t,
-            );
-        }
-        if c.dream.carried {
-            label(
-                &mut canvas,
-                f,
-                "CARRIED",
-                IX + f.width("The dreamer asks", htitle) + S3,
-                title_y,
-                theme::row_caption_size(),
-                t.dream,
-                t.medium,
-            );
-        }
-        canvas.icon(
-            f,
-            if c.offer { Icon::Moon } else { Icon::MoonStar },
-            W - M - P - 24.,
-            title_y,
-            24.,
-            theme::row_title_size(),
-            t.dream,
-        );
-        let mut cursor = y + P + theme::row_title_line() + S2;
-        for line in &question {
-            canvas.text(f, line, IX, cursor + f.cap(qs), qs, t.ink, A::L);
-            cursor += question_line_height;
-        }
-        if !meta_rows.is_empty() && !compact_hero {
-            cursor += S3;
-        }
-        for parts in &meta_rows {
-            let b = cursor + f.cap(hcap);
-            let mut x = IX;
-            for part in parts {
-                let mut shown: &str = part;
-                if let Some(rest) = part.strip_prefix("dreamer ") {
-                    // The dreamer's share of its token budget as a small ring.
-                    let spent = num(&c.dream.budget["spent"]);
-                    let cap = num(&c.dream.budget["cap"]).max(1.);
-                    let frac = (spent / cap).clamp(0., 1.) as f32;
-                    let cy = b - f.cap(hcap) / 2.;
-                    canvas.ring(
-                        x + budget_ring_r(),
-                        cy,
-                        budget_ring_r(),
-                        2.,
-                        t.track,
-                        &[(0., frac.max(4. / 360.), t.dream)],
-                    );
-                    x += 2. * budget_ring_r() + ICON_GAP;
-                    shown = rest;
-                }
-                let st = if shown.starts_with('⌗') {
-                    mono(theme::row_chip_size(), t.regular)
-                } else {
-                    hcap
-                };
-                let room = IX + IW - x;
-                let w = f.width(shown, st).min(room);
-                if shown.starts_with('⌗') {
-                    canvas.rrect(
-                        x - S1,
-                        b - f.cap(st) - S1 / 2.,
-                        w + S2,
-                        theme::row_chip_line(),
-                        S1,
-                        t.chip,
-                    );
-                    canvas.text(f, shown, x, b, st, t.dream, A::L);
-                } else {
-                    single(
-                        &mut canvas,
-                        f,
-                        shown,
-                        x,
-                        b,
-                        room,
-                        theme::row_caption_size(),
-                        t.quiet,
-                        t,
-                    );
-                }
-                x += w + S3;
+            super::dreamer_heading::draw_quiet_banner(&mut canvas, f, c, y, hero_h, t);
+        } else {
+            super::dreamer_heading::draw(&mut canvas, f, c, y, t, no_question);
+            let mut cursor = y + P + theme::row_title_line() + S2;
+            for line in &question {
+                canvas.text(f, line, IX, cursor + f.cap(qs), qs, t.ink, A::L);
+                cursor += question_line_height;
             }
-            cursor += theme::row_caption_line();
-        }
-        if has_answers {
-            cursor += S1;
-        }
-        if c.dream.state == Batch::Ready {
-            let b = cursor + f.cap(hcap);
-            answer_y = Some(b);
-            let mut x = IX;
-            for (label, answer) in [
-                ("1 ✓ helpful", "helpful"),
-                ("2 \u{e1c2} thought of it", "thought_of_it"),
-                ("3 ✗ not relevant", "not_relevant"),
-                ("4 → ask the agent", "ask_claude"),
-            ] {
-                let w = canvas.text(
-                    f,
-                    label,
-                    x,
-                    b,
-                    sans(theme::row_caption_size(), t.medium),
-                    if answer == "ask_claude" {
-                        t.asked
+            if !meta_rows.is_empty() && !no_question {
+                cursor += S3;
+            }
+            for parts in &meta_rows {
+                let b = cursor + f.cap(hcap);
+                let mut x = IX;
+                for part in parts {
+                    let shown: &str = part;
+                    let st = if shown.starts_with('⌗') {
+                        mono(theme::row_chip_size(), t.regular)
                     } else {
-                        t.quiet
-                    },
-                    A::L,
-                );
-                answer_spans.push((x, x + w, answer.into()));
-                x += w + S3;
-            }
-            cursor += theme::row_caption_line();
-        } else if c.offer {
-            let b = cursor + f.cap(hcap);
-            let mut x = IX;
-            x += canvas.text(f, "Press", x, b, hcap, t.quiet, A::L) + ICON_GAP;
-            let key_w = f.width("1", hcap);
-            canvas.rrect(
-                x - S1,
-                b - f.cap(hcap) - S1 / 2.,
-                key_w + S2,
-                theme::row_caption_line(),
-                S1,
-                t.chip,
-            );
-            canvas.text(f, "1", x, b, hcap, t.dream, A::L);
-            x += key_w + ICON_GAP;
-            x += canvas.text(
-                f,
-                "to turn dreams on in all your sessions.",
-                x,
-                b,
-                hcap,
-                t.quiet,
-                A::L,
-            );
-            offer_hit = Some((b, IX, x));
-            cursor += theme::row_caption_line();
-        }
-        if !status_lines.is_empty() {
-            cursor += S2;
-            for line in &status_lines {
-                label(
-                    &mut canvas,
-                    f,
-                    line,
-                    IX,
-                    cursor + f.cap(hcap),
-                    theme::row_caption_size(),
-                    t.quiet,
-                    t.regular,
-                );
+                        hcap
+                    };
+                    let room = IX + IW - x;
+                    let w = f.width(shown, st).min(room);
+                    if shown.starts_with('⌗') {
+                        canvas.rrect(
+                            x - S1,
+                            b - f.cap(st) - S1 / 2.,
+                            w + S2,
+                            theme::row_chip_line(),
+                            S1,
+                            t.chip,
+                        );
+                        canvas.text(f, shown, x, b, st, t.dream, A::L);
+                    } else {
+                        single(
+                            &mut canvas,
+                            f,
+                            shown,
+                            x,
+                            b,
+                            room,
+                            theme::row_caption_size(),
+                            t.quiet,
+                            t,
+                        );
+                    }
+                    x += w + S3;
+                }
                 cursor += theme::row_caption_line();
             }
-        }
-        if cursor + P > y + hero_h + 0.5 {
-            overdrawn.push(("hero", cursor + P, y + hero_h));
+            if has_answers {
+                cursor += S1;
+            }
+            if c.dream.state == Batch::Ready {
+                let b = cursor + f.cap(hcap);
+                answer_y = Some(b);
+                let mut x = IX;
+                for (label, answer) in [
+                    (
+                        if c.bridge.card.first_waiting().is_some() {
+                            "y ✓ helpful"
+                        } else {
+                            "1 ✓ helpful"
+                        },
+                        "helpful",
+                    ),
+                    ("2 \u{e1c2} thought of it", "thought_of_it"),
+                    ("3 ✗ not relevant", "not_relevant"),
+                    ("4 → ask the agent", "ask_claude"),
+                ] {
+                    let w = canvas.text(
+                        f,
+                        label,
+                        x,
+                        b,
+                        sans(theme::row_caption_size(), t.medium),
+                        if answer == "ask_claude" {
+                            t.asked
+                        } else {
+                            t.quiet
+                        },
+                        A::L,
+                    );
+                    answer_spans.push((x, x + w, answer.into()));
+                    x += w + S3;
+                }
+                cursor += theme::row_caption_line();
+            } else if c.offer {
+                let b = cursor + f.cap(hcap);
+                let mut x = IX;
+                x += canvas.text(f, "Press", x, b, hcap, t.quiet, A::L) + ICON_GAP;
+                let key = if c.bridge.card.first_waiting().is_some() {
+                    "y"
+                } else {
+                    "1"
+                };
+                let key_w = f.width(key, hcap);
+                canvas.rrect(
+                    x - S1,
+                    b - f.cap(hcap) - S1 / 2.,
+                    key_w + S2,
+                    theme::row_caption_line(),
+                    S1,
+                    t.chip,
+                );
+                canvas.text(f, key, x, b, hcap, t.dream, A::L);
+                x += key_w + ICON_GAP;
+                x += canvas.text(
+                    f,
+                    "to turn dreams on in all your sessions.",
+                    x,
+                    b,
+                    hcap,
+                    t.quiet,
+                    A::L,
+                );
+                offer_hit = Some((b, IX, x));
+                cursor += theme::row_caption_line();
+            }
+            if !status_lines.is_empty() {
+                cursor += S2;
+                for line in &status_lines {
+                    label(
+                        &mut canvas,
+                        f,
+                        line,
+                        IX,
+                        cursor + f.cap(hcap),
+                        theme::row_caption_size(),
+                        t.quiet,
+                        t.regular,
+                    );
+                    cursor += theme::row_caption_line();
+                }
+            }
+            if cursor + P > y + hero_h + 0.5 {
+                overdrawn.push(("hero", cursor + P, y + hero_h));
+            }
         }
     }
     if !page {
@@ -4449,7 +4357,6 @@ pub fn draw(
         stack_row = Some(draw_stack_row(&mut canvas, f, &stack_list, open_kind, y, t));
         y += STACK_H + card_gap;
     }
-    let mut observation_rows = vec![];
     let mut observation_titles = vec![];
     // The observation rows have their own popup: their cut rows are not recorded as shortened rows.
     let recording = std::mem::take(&mut canvas.cut_title);
@@ -4664,6 +4571,7 @@ pub fn draw(
         y += h + card_gap;
     }
     canvas.cut_title = recording;
+    let notice_region = notice.is_some().then_some((y, notice_h));
     if notice.is_some() {
         cards.push(CardRegion::new("notice", y, notice_h, notice_lines.len()));
         panel(&mut canvas, y, notice_h, t);
@@ -4697,30 +4605,45 @@ pub fn draw(
                 + story_shift_cap.min(story_shift_rows),
         ));
         panel(&mut canvas, y, story_h, t);
+        let row_body = sans(theme::row_body_size(), t.regular);
+        let row_cap = sans(theme::row_caption_size(), t.regular);
         label(
             &mut canvas,
             f,
             story_title,
             IX,
-            y + P + f.cap(title),
-            theme::TITLE_SIZE,
+            y + P + f.cap(serif(theme::row_title_size(), t.bold)),
+            theme::row_title_size(),
             t.ink,
             t.bold,
         );
-        let mut cursor = y + P + theme::TITLE_LINE + S2;
+        let mut cursor = y + P + theme::row_title_line() + S2;
         if story_age {
+            let x = if c.story_neon {
+                super::vendor_marks::before(
+                    &mut canvas,
+                    super::vendor_marks::Vendor::Antigravity,
+                    IX + 22.,
+                    cursor + f.cap(row_cap) / 2.,
+                    18.,
+                    t,
+                );
+                IX + 22.
+            } else {
+                IX
+            };
             single(
                 &mut canvas,
                 f,
                 &c.story_age,
-                IX,
-                cursor + f.cap(caption),
-                IW,
-                theme::CAPTION_SIZE,
+                x,
+                cursor + f.cap(row_cap),
+                IW - (x - IX),
+                theme::row_caption_size(),
                 t.quiet,
                 t,
             );
-            cursor += theme::CAPTION_LINE + S3;
+            cursor += theme::row_caption_line() + S3;
         }
         // The accordion may cut the story to fewer rows: its last row then ends in "…".
         let mut story_shown: Vec<String> = story_lines_fit
@@ -4730,7 +4653,7 @@ pub fn draw(
             .collect();
         if story_shown.len() < story_lines_fit.len() {
             if let Some(last) = story_shown.last_mut() {
-                *last = f.fit(&format!("{} …", last.trim_end_matches('…')), body, IW);
+                *last = f.fit(&format!("{} …", last.trim_end_matches('…')), row_body, IW);
                 if !last.ends_with('…') {
                     last.push('…');
                 }
@@ -4742,16 +4665,16 @@ pub fn draw(
         for line in &story_shown {
             if story_cut && !canvas.dry {
                 canvas.cuts.push(Cut {
-                    y: cursor + f.cap(body),
-                    size: theme::BODY_SIZE,
+                    y: cursor + f.cap(row_body),
+                    size: theme::row_body_size(),
                     title: "Where the work stands",
                     full: c.story.clone(),
                     lost: None,
                     handed: false,
                 });
             }
-            canvas.text(f, line, IX, cursor + f.cap(body), body, t.ink, A::L);
-            cursor += theme::BODY_LINE;
+            canvas.text(f, line, IX, cursor + f.cap(row_body), row_body, t.ink, A::L);
+            cursor += theme::row_body_line();
         }
         story_open = Some((y, cursor, story_title.into(), story_full(c)));
         if !c.learnt.is_empty() {
@@ -4760,21 +4683,21 @@ pub fn draw(
                 f,
                 &c.learnt.join(" · "),
                 IX,
-                cursor + f.cap(body),
+                cursor + f.cap(row_body),
                 IW,
-                theme::BODY_SIZE,
+                theme::row_body_size(),
                 t.mint,
                 t,
             );
-            cursor += theme::BODY_LINE;
+            cursor += theme::row_body_line();
         }
         let shifts_shown = story_shift_cap.min(story_shift_rows);
         if shifts_shown > 0 {
             cursor += S3;
         }
         for v in c.shifts.iter().take(shifts_shown) {
-            let b = cursor + f.cap(caption);
-            shift_hits.push(b - f.cap(caption) / 2.);
+            let b = cursor + f.cap(row_cap);
+            shift_hits.push(b - f.cap(row_cap) / 2.);
             canvas.cut_title = "A change";
             single_as(
                 &mut canvas,
@@ -4784,17 +4707,39 @@ pub fn draw(
                 IX,
                 b,
                 IW,
-                theme::CAPTION_SIZE,
+                theme::row_caption_size(),
                 if mark(v) == "!" { t.risk } else { t.mint },
                 t,
             );
             canvas.cut_title = recording;
-            cursor += theme::CAPTION_LINE;
+            cursor += theme::row_caption_line();
         }
         y += story_h + card_gap;
     }
     let drill_region = (extra_h > 0.).then_some((y, extra_h));
-    if extra_h > 0. {
+    if extra_h > 0. && open.bridge {
+        let body_rows = super::bridge_section::draw_bridge_page(
+            &mut canvas,
+            f,
+            &c.bridge,
+            c.now,
+            y,
+            extra_h,
+            page_from,
+            page_rows,
+            &page_footer,
+            DRILL_LINE,
+            t,
+            &mut observation_rows,
+        );
+        cards.push(CardRegion::new(
+            super::bridge_section::BRIDGE_TITLE,
+            y,
+            extra_h,
+            body_rows,
+        ));
+        y += extra_h + card_gap;
+    } else if extra_h > 0. {
         cards.push(CardRegion::new(
             if open.threads {
                 MONOLOGUE
@@ -4992,11 +4937,24 @@ pub fn draw(
     }
     let figure_draw_h = figure_h;
     let figure_layout_h = figure_h;
-    if !page {
+    if !page && !bridge_top {
+        super::bridge_card::draw_card(
+            &mut canvas,
+            f,
+            &c.bridge,
+            y,
+            figure_h,
+            t,
+            c.now,
+            &mut cards,
+            &mut observation_rows,
+            &mut bridge_node_hits,
+        );
+    } else if open.usage {
         cards.push(CardRegion::new("Context", y, figure_h, 1));
     }
-    let figure_region = (y, figure_draw_h);
-    let fig_info = if page {
+    let figure_region = (y, if open.usage { figure_draw_h } else { 0. });
+    let fig_info = if !open.usage {
         None
     } else {
         figure(
@@ -5011,14 +4969,14 @@ pub fn draw(
             figure_wants_chart || (open.figure && figure_h >= FIGURE_EXPANDED_BASE),
             narrow,
             DashFit {
-                credit: keep_credit,
-                compact_rings: rings_compact,
-                lean: keep_lean,
-                bare: keep_bare,
+                credit: true,
+                compact_rings: false,
+                lean: false,
+                bare: false,
             },
         )
     };
-    if let Some(d) = canvas.dash.as_ref().filter(|_| !page) {
+    if let Some(d) = canvas.dash.as_ref() {
         if d.rows_bottom > d.card_bottom + 0.5 {
             overdrawn.push(("Context", d.rows_bottom, d.card_bottom));
         }
@@ -5030,8 +4988,12 @@ pub fn draw(
         ring_formula_avail = avail;
         mid_layout = mid;
     }
-    y += figure_draw_h;
-    let mut figure_bottom = if page { y - card_gap } else { y };
+    if !bridge_top {
+        y += figure_draw_h;
+    } else {
+        y = (y - card_gap).max(m_top);
+    }
+    let mut figure_bottom = if page && !open.usage { y - card_gap } else { y };
     let figure_detail_region = (fig_detail_h > 0.).then_some((y + card_gap, fig_detail_h));
     if fig_detail_h > 0. {
         y += card_gap;
@@ -5081,11 +5043,14 @@ pub fn draw(
             );
             x += S5;
         }
-        let (words, warns) = agents_bar(&c.agents.agents, c.now);
+        let (combined, warns) = agents_bar(&c.agents.agents, c.now);
         let (words, ink) = if warns {
-            (format!("{} {words}", Icon::TriangleAlert.glyph()), t.amber)
+            (
+                format!("{} {combined}", Icon::TriangleAlert.glyph()),
+                t.amber,
+            )
         } else {
-            (words, t.quiet)
+            (combined, t.quiet)
         };
         single(
             &mut canvas,
@@ -5360,6 +5325,7 @@ pub fn draw(
             popup_scroll_max,
             page_scroll_max: page.then_some(page_scroll_max),
             cuts: canvas.cuts.clone(),
+            notice_region,
             agents_region,
             drill_region,
             figure_detail_region,
@@ -5378,6 +5344,7 @@ pub fn draw(
                 - last_card_bottom * content_h as f32 / height,
             height,
             question_lines: question,
+            bridge_node_hits,
         },
     ))
 }
@@ -5545,6 +5512,9 @@ fn figure(
     narrow: bool,
     dash_fit: DashFit,
 ) -> Option<FigureInfo> {
+    if usage_page::draw_vendor(c, f, data, y, h, t) {
+        return None;
+    }
     let g = &data.figure;
     if let Some(mut plan) = dash_plan(f, data, t) {
         plan.fit(dash_fit);
@@ -5861,8 +5831,8 @@ fn figure(
 // context with a labelled bar and a row per part, what CSR did this session, then the fresh
 // tokens per turn. The older ring layouts stay for a card too short to hold it.
 // ---------------------------------------------------------------------------------------------
-const DASH_HEAD_LINE: f32 = theme::TITLE_LINE;
-const DASH_ROW: f32 = 14.;
+pub(super) const DASH_HEAD_LINE: f32 = theme::TITLE_LINE;
+pub(super) const DASH_ROW: f32 = 14.;
 /// The Context card's rows are drawn at the rows' scale (`theme::ROW_*`): its row pitch, its row
 /// names and its lead lines, and a name's line.
 fn drow() -> f32 {
@@ -5897,81 +5867,6 @@ fn part_short_name(name: &str) -> &str {
         other => other,
     }
 }
-/// The session mix the Context card's donut shows, from the breakdown's parts alone (no new
-/// read): Tools = tool results; Context = messages and system text (`breakdown.rs` counts tool
-/// calls' input into the message text, so they land here); Other = the rest (CSR injected).
-/// Shares are of the three together. The verdict names a slice holding at least
-/// `MIX_HEAVY` (half) of it, else "mixed".
-pub fn session_mix(parts: &[(&'static str, f64, Rgba)]) -> Option<([f64; 3], &'static str)> {
-    let mut mix = [0f64; 3];
-    for (name, n, _) in parts {
-        let slot = match *name {
-            "Tool results" => 0,
-            "Setup" | "Summary + setup" | "Messages" => 1,
-            "In use" => return None,
-            _ => 2,
-        };
-        mix[slot] += n.max(0.);
-    }
-    let total: f64 = mix.iter().sum();
-    if total <= 0. {
-        return None;
-    }
-    let shares = mix.map(|n| n / total);
-    let verdict = if shares[0] >= MIX_HEAVY {
-        "tool-heavy"
-    } else if shares[1] >= MIX_HEAVY {
-        "context-heavy"
-    } else {
-        "mixed"
-    };
-    Some((shares, verdict))
-}
-/// `session_mix` for a session whose three sizes are known directly (a transcript's bytes, not
-/// the live breakdown's parts): the same shares and the same verdict words and threshold.
-pub fn session_mix_of(tools: f64, context: f64, other: f64) -> Option<([f64; 3], &'static str)> {
-    let ink = [0u8; 4];
-    session_mix(&[
-        ("Tool results", tools, ink),
-        ("Messages", context, ink),
-        ("CSR injected", other, ink),
-    ])
-}
-/// The session-mix donut at (`cx`, `cy`): a track and one arc per slice (Tools, Context, Other)
-/// with a hairline gap between slices, as between the parts bar's segments.
-pub(crate) fn draw_mix_donut(c: &mut Canvas, cx: f32, cy: f32, shares: &[f64; 3], t: &Tokens) {
-    draw_mix_donut_sized(c, cx, cy, MIX_R, MIX_W, shares, t);
-}
-/// [`draw_mix_donut`] at another size: ring radius `r` and stroke `w`, in pt. The slice inks
-/// (Tools, Context, Other) are the Context card's.
-pub(crate) fn draw_mix_donut_sized(
-    c: &mut Canvas,
-    cx: f32,
-    cy: f32,
-    r: f32,
-    w: f32,
-    shares: &[f64; 3],
-    t: &Tokens,
-) {
-    c.arc(cx, cy, r, 0., 1., w, t.track, false);
-    let mut from = 0f32;
-    for (share, ink) in shares.iter().zip(mix_inks(t)) {
-        let to = from + *share as f32;
-        // a hairline gap between slices, as between the parts bar's segments
-        c.arc(cx, cy, r, from, (to - 0.012).max(from), w, ink, false);
-        from = to;
-    }
-}
-/// The slices' inks: Tools, Context, Other.
-pub(crate) fn mix_inks(t: &Tokens) -> [Rgba; 3] {
-    [t.asked, t.sky, t.csr_share]
-}
-/// A slice is "heavy" at half the session or more.
-const MIX_HEAVY: f64 = 0.5;
-/// The session-mix donut on the parts bar's line: its radius and stroke, in pt. Its outer edge
-/// (radius + half the stroke = 7 pt) stays inside the S1 gap above the bar and the S2 gap below.
-pub(crate) const MIX_R: f32 = 5.25;
-pub(crate) const MIX_W: f32 = 3.5;
 /// The parts on each line of the legend: one line, two only when one cannot hold them.
 fn legend_lines(f: &Fonts, parts: &[(&'static str, f64, Rgba)], t: &Tokens) -> Vec<Vec<usize>> {
     let caption = sans(theme::row_caption_size(), t.regular);
@@ -5998,252 +5893,6 @@ fn legend_lines(f: &Fonts, parts: &[(&'static str, f64, Rgba)], t: &Tokens) -> V
     lines
 }
 
-/// The words and numbers the dashboard draws, from the composition alone.
-/// The CSR performance card's lines, fitted, and its height.
-struct SoakPlan {
-    head: Vec<String>,
-    h: f32,
-    /// Whether the clock line and its progress bar are drawn.
-    clock: bool,
-    /// 2: every check row. 1 and 0: only a failing check; 0 also drops the clock and bar.
-    level: u8,
-    /// The check rows drawn, and how many `level` has: fewer drawn ends in a "+N more" row.
-    shown: usize,
-    total: usize,
-    /// Whether the road line is drawn under the checks.
-    road: bool,
-}
-/// The height of the progress bar under the card's clock line.
-const SOAK_BAR_H: f32 = 6.;
-
-fn soak_plan(
-    f: &Fonts,
-    card: &crate::companion::live_eval::Card,
-    t: &Tokens,
-    level: u8,
-    max_rows: usize,
-) -> SoakPlan {
-    let head: Vec<String> = f
-        .wrap(&card.line1, heading(t), IW)
-        .into_iter()
-        .take(2)
-        .collect();
-    let clock = level >= 1 && !card.line2.is_empty();
-    let total = soak_rows(card, level).count();
-    let shown = total.min(max_rows.max(1));
-    let road = level >= 1 && card.road.is_some();
-    let rows = shown + usize::from(card.warning.is_some()) + usize::from(road);
-    let h = P
-        + theme::TITLE_LINE
-        + S2
-        + head.len() as f32 * DASH_HEAD_LINE
-        + if clock {
-            S1 + theme::CAPTION_LINE + S1 + SOAK_BAR_H
-        } else {
-            0.
-        }
-        + if rows > 0 { S2 } else { 0. }
-        + rows as f32 * DASH_ROW
-        + if road { S1 } else { 0. }
-        + P;
-    SoakPlan {
-        head,
-        h,
-        clock,
-        level,
-        shown,
-        total,
-        road,
-    }
-}
-/// The check rows a card shows at `level`: all of them at 2, only the failing ones below.
-fn soak_rows(
-    card: &crate::companion::live_eval::Card,
-    level: u8,
-) -> impl Iterator<Item = &crate::companion::live_eval::Row> {
-    card.rows
-        .iter()
-        .filter(move |row| level >= 2 || row.sev == "red")
-}
-
-/// The trial label `"<words> <sha>"` fitted to `room` pt: unchanged when it fits, else its words
-/// are cut with an ellipsis and the trailing short sha stays whole. `None` when not even the sha
-/// fits.
-fn fit_candidate(f: &Fonts, candidate: &str, st: St, room: f32) -> Option<String> {
-    if candidate.is_empty() || room <= 0. {
-        return None;
-    }
-    if f.width(candidate, st) <= room {
-        return Some(candidate.to_owned());
-    }
-    let Some((words, sha)) = candidate
-        .rsplit_once(' ')
-        .filter(|(_, s)| s.len() >= 7 && s.chars().all(|ch| ch.is_ascii_hexdigit()))
-    else {
-        // No sha to keep: cut the label itself.
-        let shown = f.fit(candidate, st, room);
-        return (shown != "\u{2026}").then_some(shown);
-    };
-    if f.width(sha, st) > room {
-        return None;
-    }
-    let tail = format!(" {sha}");
-    let cut = f.fit(words, st, room - f.width(&tail, st));
-    Some(
-        if cut == "\u{2026}" && f.width(&format!("\u{2026}{tail}"), st) > room {
-            sha.to_owned()
-        } else {
-            format!("{cut}{tail}")
-        },
-    )
-}
-
-/// The CSR performance card at `y`: its heading, the big number and headline, the clock with its
-/// progress bar, then a line to each check and the stale-data warning.
-fn draw_soak(
-    c: &mut Canvas,
-    f: &Fonts,
-    card: &crate::companion::live_eval::Card,
-    plan: &SoakPlan,
-    y: f32,
-    t: &Tokens,
-) {
-    panel(c, y, plan.h, t);
-    let caption = sans(theme::CAPTION_SIZE, t.regular);
-    let ink = dash_sev_ink(&card.sev, t);
-    label(
-        c,
-        f,
-        &card.title,
-        IX,
-        y + P + f.cap(heading(t)),
-        theme::TITLE_SIZE,
-        t.ink,
-        t.bold,
-    );
-    // The trial label sits right of the title, in what room the title leaves. A long label loses
-    // words from its end, never its trailing short sha; with no room at all it is dropped.
-    let room = IW - f.width(&icons::line(&card.title), heading(t)) - S3;
-    if let Some(shown) = fit_candidate(f, &card.candidate, caption, room) {
-        c.text(
-            f,
-            &shown,
-            IX + IW,
-            y + P + f.cap(caption),
-            caption,
-            t.quiet,
-            A::R,
-        );
-    }
-    let mut at = y + P + theme::TITLE_LINE + S2;
-    let st = heading(t);
-    for (i, line) in plan.head.iter().enumerate() {
-        let shown = if i + 1 == plan.head.len() && plan.head.len() == 2 {
-            f.fit(line, st, IW)
-        } else {
-            line.clone()
-        };
-        c.text(f, &shown, IX, at + f.cap(st), st, ink, A::L);
-        at += DASH_HEAD_LINE;
-    }
-    if plan.clock {
-        at += S1;
-        single(
-            c,
-            f,
-            &card.line2,
-            IX,
-            at + f.cap(caption),
-            IW,
-            theme::CAPTION_SIZE,
-            t.quiet,
-            t,
-        );
-        at += theme::CAPTION_LINE + S1;
-        c.rrect(IX, at, IW, SOAK_BAR_H, SOAK_BAR_H / 2., t.track);
-        if card.progress > 0. {
-            let w = (IW * card.progress as f32).clamp(SOAK_BAR_H, IW);
-            c.rrect(IX, at, w, SOAK_BAR_H, SOAK_BAR_H / 2., ink);
-        }
-        at += SOAK_BAR_H;
-    }
-    if plan.shown > 0 || card.warning.is_some() || plan.road {
-        at += S2;
-    }
-    let row_st = sans(11., t.regular);
-    let cut = plan.shown < plan.total;
-    let kept = if cut { plan.shown - 1 } else { plan.shown };
-    for row in soak_rows(card, plan.level).take(kept) {
-        let mark = match row.sev.as_str() {
-            "ok" => t.mint,
-            "red" => t.risk,
-            _ => t.quiet,
-        };
-        let base = at + f.cap(row_st);
-        c.text(f, &row.mark, IX, base, sans(11., t.bold), mark, A::L);
-        single(
-            c,
-            f,
-            &row.text,
-            IX + 16.,
-            base,
-            IW - 16.,
-            11.,
-            if row.sev == "quiet" { t.quiet } else { t.ink },
-            t,
-        );
-        at += DASH_ROW;
-    }
-    if cut {
-        c.text(
-            f,
-            &more_line(plan.total - kept),
-            IX + 16.,
-            at + f.cap(row_st),
-            row_st,
-            t.quiet,
-            A::L,
-        );
-        at += DASH_ROW;
-    }
-    if let Some(road) = card.road.as_ref().filter(|_| plan.road) {
-        // A hairline in the air above, so the road reads as its own track and not as one more check.
-        c.rect(IX, at + S1 / 2., IW, t.hair_width, t.hair);
-        at += S1;
-        let mark = match road.sev.as_str() {
-            "ok" => t.mint,
-            "red" => t.risk,
-            _ => t.quiet,
-        };
-        let base = at + f.cap(row_st);
-        c.text(f, &road.mark, IX, base, sans(11., t.bold), mark, A::L);
-        single(c, f, &road.text, IX + 16., base, IW - 16., 11., t.ink, t);
-        at += DASH_ROW;
-    }
-    if let Some(warning) = &card.warning {
-        c.icon(
-            f,
-            Icon::CircleAlert,
-            IX,
-            at + f.cap(caption) + 1.,
-            12.,
-            10.,
-            t.amber,
-        );
-        single(
-            c,
-            f,
-            warning,
-            IX + 18.,
-            at + f.cap(caption) + 1.,
-            IW - 18.,
-            theme::CAPTION_SIZE,
-            t.amber,
-            t,
-        );
-    }
-}
-
 struct DashPlan {
     head: Vec<String>,
     head_sev: String,
@@ -6251,7 +5900,7 @@ struct DashPlan {
     credit: Vec<String>,
     credit_warns: bool,
     /// Every quota window, as the limits chart draws it (limits_chart.rs).
-    limits: Vec<crate::companion::contract::Limit>,
+    limits: limits_chart::Limits,
     ctx: Option<(f64, f64, &'static str)>,
     /// Claude Code's auto-compact buffer at the window's end, when its window is known.
     buffer: Option<f64>,
@@ -6276,8 +5925,6 @@ struct DashPlan {
     /// After a compact (or past the first replies) the start block is gone, but CSR's text is
     /// not: "CSR handed over: <clause>", above the Self-Reflect row.
     told_row: Option<Handed>,
-    /// CSR told this session something: the Self-Reflect rows open what it said.
-    has_handed: bool,
 }
 
 /// What a new session's Context card tells: what it started with, from real data only, and what
@@ -6587,7 +6234,7 @@ impl FitStep {
 /// rows, the credit row and the full rings. Then it runs every step without the card, with one
 /// more try with the card at the Context card's lean layout. A session with no open threads lays
 /// out as it did before the card existed.
-const BASE_STEPS: [FitStep; 14] = [
+const BASE_STEPS: [FitStep; 16] = [
     step(2, usize::MAX, true, false, 0, false, false),
     step(1, usize::MAX, true, false, 0, false, false),
     step(0, usize::MAX, true, false, 0, false, false),
@@ -6606,6 +6253,8 @@ const BASE_STEPS: [FitStep; 14] = [
         false,
         false,
     )),
+    lean(step(0, 1, false, true, FOLD_LISTS | FOLD_STORY, true, true)),
+    bare(step(0, 1, false, true, FOLD_LISTS | FOLD_STORY, true, true)),
     lean(step(0, 1, false, true, FOLD_ALL, false, false)),
     bare(step(0, 1, false, true, FOLD_ALL, false, false)),
     bare(step(0, 1, false, true, FOLD_ALL, true, false)),
@@ -6712,7 +6361,7 @@ fn credit_lines(f: &Fonts, row: &str, st: St, w: f32, max: usize) -> Vec<String>
     lines.iter().map(|l| f.fit(l, st, w)).collect()
 }
 
-fn dash_sev_ink(sev: &str, t: &Tokens) -> Rgba {
+pub(super) fn dash_sev_ink(sev: &str, t: &Tokens) -> Rgba {
     match sev {
         "red" => t.risk,
         "amber" => t.amber,
@@ -6776,7 +6425,7 @@ fn dash_plan(f: &Fonts, c: &Composition, t: &Tokens) -> Option<DashPlan> {
         .unwrap_or_default();
     // The windows (a figure with no outlook still shows its windows, with no pace), the Codex
     // week and agy's are worded once (contract.rs), for this pane and any other.
-    let limits = crate::companion::contract::limits(c);
+    let limits = limits_chart::Limits::of(c);
     let ctx_state = match string(&g["ctx"]["sev"]) {
         "red" => "red",
         "amber" => "amber",
@@ -6857,7 +6506,6 @@ fn dash_plan(f: &Fonts, c: &Composition, t: &Tokens) -> Option<DashPlan> {
         bare: false,
         status,
         told_row: start.is_none().then(|| told_row(c)).flatten(),
-        has_handed: !c.handed.is_empty(),
         start,
     })
 }
@@ -7085,7 +6733,7 @@ fn draw_dashboard(
     t: &Tokens,
 ) {
     let full = h + 0.5 >= dash_full_h(p);
-    let (head_h, limits_h, ctx_h, csr_h, total) = dash_heights(p, full);
+    let (head_h, _, ctx_h, _, total) = dash_heights(p, full);
     // A lean card cuts its headline to one line, but not when the card has room for the second:
     // a cut headline loses the words that say how it ends.
     let whole_head = p.lean && p.head.len() > 1 && h - total >= theme::row_title_line();
@@ -7514,14 +7162,14 @@ fn draw_dashboard(
         let rest = f.fit(&parts.join(" · "), st, IW - 10. - lead_w);
         c.text(f, &rest, IX + 10. + lead_w, base, st, t.ink, A::L);
         dash.csr_row = Some(format!("{lead}{rest}"));
-        if p.has_handed && !c.dry {
+        if !c.dry {
             c.cuts.push(Cut {
                 y: base - 4.,
                 size: 8.,
-                title: "Self-Reflect this session",
+                title: crate::companion::csr_use::TITLE,
                 full: format!("{lead}{rest}"),
                 lost: None,
-                handed: true,
+                handed: false,
             });
         }
         at += dash_lead_line();
@@ -7536,14 +7184,14 @@ fn draw_dashboard(
             t.ink,
             t.bold,
         );
-        if p.has_handed && !c.dry {
+        if !c.dry {
             c.cuts.push(Cut {
-                y: at + theme::row_title_line() / 2.,
-                size: theme::row_title_line() / 2.,
-                title: "Self-Reflect this session",
+                y: at + 4. + usage_page::csr_tap(p.csr_label_lines),
+                size: usage_page::csr_tap(p.csr_label_lines),
+                title: crate::companion::csr_use::TITLE,
                 full: "Self-Reflect this session".to_owned(),
                 lost: None,
-                handed: true,
+                handed: false,
             });
         }
         at += theme::row_title_line() + S2;
@@ -7627,7 +7275,7 @@ fn draw_dashboard(
         );
         at += drow() + S1;
     }
-    let _ = (head_h, limits_h, csr_h);
+    at = limits_chart::plot(c, f, t, &p.limits, (at, y + h - P - chart_room), &mut dash);
     dash.rows_bottom = at + P;
     dash.card_bottom = y + h;
     // E. the fresh tokens per turn, under it all
@@ -7953,139 +7601,13 @@ fn draw_context_mid(
     (None, None, None, None, Some(mid))
 }
 
-/// Click rows are derived from the same live composition used by both renderers.
-pub fn acts(c: &Composition, cols: usize) -> BTreeMap<usize, Value> {
-    let mut out = BTreeMap::new();
-    if c.dream.state == Batch::Ready {
-        let send = crate::companion::send::closed_send(
-            &format!(
-                "Self-Reflect's dreamer asked this while you worked, quoted: “{}” Its reasoning:",
-                crate::companion::send::straight(string(&c.dream.top["line"]))
-            ),
-            &format!(
-                "{}. {}",
-                string(&c.dream.top["title"]),
-                string(&c.dream.top["text"])
-            ),
-            700,
-        );
-        let row = text::wrap(&format!("☾ {}", c.question()), cols.max(1), 1000).len()
-            + usize::from(!meta(c).is_empty());
-        out.insert(row,json!({"key":format!("dream:{}",string(&c.dream.top["id"])),"dream":c.dream.top["id"],"send":send,
-            "spans":[[0,cols/4,"helpful"],[cols/4,cols/2,"thought_of_it"],[cols/2,cols*3/4,"not_relevant"],[cols*3/4,cols,"ask_claude"]]}));
-    } else if c.offer {
-        let row = text::wrap(&format!("☾ {}", c.question()), cols.max(1), 1000).len()
-            + usize::from(!meta(c).is_empty());
-        out.insert(
-            row,
-            json!({
-                "key": "instrument:dreams-on",
-                "spans": [[0, cols.min(18), "dreams-on"]],
-            }),
-        );
-    }
-    out
-}
+#[path = "text_strip.rs"]
+mod text_strip;
+pub use text_strip::{acts, strip};
 
-/// A's bottom instrument strip at the terminal's actual width. Body text stays in native cells.
-pub fn strip(
-    data: &Composition,
-    width: u32,
-    theme: Theme,
-    expanded: bool,
-) -> Option<tiny_skia::Pixmap> {
-    let w = width as f32 / S;
-    if w < 220. {
-        return None;
-    }
-    let fonts = fonts()?;
-    let f = &*fonts;
-    let t = theme.tokens();
-    let g = &data.figure;
-    let h = 118.;
-    let mut c = Canvas::new(w, h);
-    c.pm.fill(tiny_skia::Color::from_rgba8(
-        t.ground[0],
-        t.ground[1],
-        t.ground[2],
-        t.ground[3],
-    ));
-    c.glass(
-        0.,
-        0.,
-        w,
-        h,
-        16.,
-        lin(
-            0.,
-            0.,
-            0.,
-            h,
-            &[(t.linear_at[0], t.glass[0]), (t.linear_at[1], t.glass[1])],
-        ),
-    );
-    let ctx = g["ctx"]["tokens"].as_f64().filter(|n| *n > 0.);
-    if let (Some(n), Some(size)) = (ctx, g["ctx"]["size"].as_f64().filter(|n| *n > 0.)) {
-        if let Some(heights) = fresh_bar_heights(&data.requests).filter(|_| expanded) {
-            let bw = 48. / heights.len() as f32;
-            for (i, height) in heights.iter().enumerate() {
-                let bar = height * 28.;
-                c.rect(12. + i as f32 * bw, 58. - bar, bw * 0.7, bar, t.fresh);
-            }
-        } else {
-            let mut segs = vec![(0., (n / size).clamp(0., 1.) as f32, t.mint)];
-            if let (Some(low), Some(high)) = (g["band"]["low"].as_f64(), g["band"]["high"].as_f64())
-            {
-                segs.push(((low / size) as f32, (high / size) as f32, t.band));
-            }
-            c.ring(36., 45., 24., t.ring, t.track, &segs);
-        }
-        c.text(f, &short(n), 36., 49., serif(14., t.medium), t.ink, A::M);
-        c.text(
-            f,
-            &format!("of {}", short(size)),
-            36.,
-            if expanded { 95. } else { 65. },
-            sans(8., t.regular),
-            t.quiet,
-            A::M,
-        );
-        if let Some(trend) = g["trend"].as_f64() {
-            c.text(
-                f,
-                &format!(
-                    "{}{}/turn",
-                    if trend >= 0. { "+" } else { "−" },
-                    short(trend.abs())
-                ),
-                76.,
-                18.,
-                sans(9., t.regular),
-                t.quiet,
-                A::L,
-            );
-        }
-    }
-    if let Some(n) = data.tally["by_csr"].as_u64().filter(|n| *n > 0) {
-        c.text(
-            f,
-            &format!("{n} by CSR"),
-            w - 10.,
-            18.,
-            sans(9., t.medium),
-            t.ink,
-            A::R,
-        );
-    }
-    let pay = payback(g);
-    if !pay.is_empty() {
-        let st = sans(10., t.medium);
-        c.text(f, &f.fit(&pay, st, w - 86.), 76., 37., st, t.mint, A::L);
-    }
-    quota_row(&mut c, f, data, 76., w - 86., 65., 16., 93., 8., false, t);
-    Some(c.pm)
-}
-
+#[cfg(test)]
+#[path = "figure_geometry_tests.rs"]
+mod figure_geometry_tests;
 #[path = "limits_chart.rs"]
 mod limits_chart;
 #[cfg(test)]

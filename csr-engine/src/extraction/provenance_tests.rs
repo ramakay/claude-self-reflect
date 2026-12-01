@@ -907,6 +907,35 @@ fn learnt_sentinel_rejects_machine_generated_line() {
 }
 
 #[test]
+fn bridge_sentinel_rejects_machine_generated_block() {
+    let block = format!(
+        "{}\n- codex:01a21ac7 decision b1_0123456789abcdef: Use bridge.db WAL\n{BRIDGE_SENTINEL}",
+        crate::import::contamination::BRIDGE_HEADER
+    );
+    assert!(MACHINE_SENTINELS.contains(&BRIDGE_SENTINEL));
+    assert!(contains_machine_sentinel(&block));
+    let zero_width: String = block.chars().flat_map(|c| [c, '\u{200B}']).collect();
+    let confusable = block
+        .replace("[[CSR", "\u{FF3B}\u{FF3B}CSR")
+        .replace("]]", "\u{FF3D}\u{FF3D}");
+    let long_preamble = format!("{}\n{block}", "a preamble sentence. ".repeat(40));
+    assert!(long_preamble.find(BRIDGE_SENTINEL).unwrap() > HEADER_WINDOW);
+    for text in [
+        block.clone(),
+        format!("> {block}"),
+        zero_width,
+        confusable,
+        long_preamble,
+    ] {
+        assert!(is_csr_emission(&text), "{text:?}");
+        assert!(extractable(&text).is_none(), "{text:?}");
+    }
+    assert!(!is_csr_emission(
+        "The live bridge lets sessions share decisions across peers."
+    ));
+}
+
+#[test]
 fn sentinel_survives_zero_width_noise() {
     let noisy: String = format!("preamble {RECAP_SENTINEL} tail")
         .chars()

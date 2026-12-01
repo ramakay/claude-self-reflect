@@ -6,8 +6,9 @@ the star of the pane, as you wanted on
 +2 more · dreamer 14k of 40k
 1 helpful · 2 thought of it
 3 not relevant · 4 ask the agent
+powered by Claude
 What confused the agent
-Misread which pane should change. ·
+Misread which pane should change.
 turn 4
 Should be a skill / memory / tool
 hook: Check the card height after each
@@ -16,15 +17,14 @@ Lost and found
 Cut off before Claude finished
 answering: “wait, hold that”
 asked while you were away
-3 notes kept · 2 findings confirmed
-1 fact retired
-Away 2h14m. The dreamer looked 4×. 3
-new what-ifs.
-Story · refreshed <1m ago
-Text parity is ready for review.
-~ reader.rs · read ⌗8e4e3f27
-+ render/instrument.rs · meta
-⌗7625eed7
-! render/instrument.rs · draw
-unverified
- d q l chg t mono i fig b thm q close
+Claude · 46% of the week left · resets
+in 3d 22h
+Codex · 59% of the week left · resets
+in 3d 22h
+Gemini · no reading
+Bridge · 3 agents · 0 for Claude
+Claude Code (Sonnet) · this session
+context 19%
+Codex · +1 more · idle
+Bridge off · w turns it on
+ v usage g bridge (0) b theme q close

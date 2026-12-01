@@ -2,7 +2,7 @@
 title: MCP Tools Reference
 ---
 
-16 tools available to Claude automatically via MCP.
+16 tools available to Claude automatically via MCP. When the Bridge is on, the server lists five more (below).
 
 ## Search Tools
 
@@ -179,3 +179,22 @@ Store insights for future retrieval. Embedded and indexed immediately.
 | Cross-project concepts | `csr_search_by_concept` |
 | Which sessions shaped this function | `csr_code_graph` |
 | Save a decision | `store_reflection` |
+
+## Bridge tools
+
+Listed only when the Bridge is on and `CSR_NO_BRIDGE` is not set, when the MCP server starts. The caller's identity comes from the agent's process, never from a tool argument.
+
+### csr_bridge_publish
+Publish a note (decision, file_changed, blocker, task, waiting_on, context_state, ask or answer) to the other sessions in the same git repository. Secrets are redacted first.
+
+### csr_bridge_pull
+Read the room's notes. A list covers the last 24 hours unless you pass `since`, `before` or `thread`. Pass `id` to read one note and its body in pages; `next_offset` continues.
+
+### csr_bridge_ack
+Mark one or more notes as read, for the other sessions and the pane.
+
+### csr_bridge_mute
+Mute or unmute deliveries to this session. A mute clears the waiting notes, so an unmute brings no burst.
+
+### csr_bridge_take_lead
+Make this session the room's lead. It checks the room and the weekly limits, then returns the newest ask, live runs and open questions. `force` is for an explicit "take lead anyway".

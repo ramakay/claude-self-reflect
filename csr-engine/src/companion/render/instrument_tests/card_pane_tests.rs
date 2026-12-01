@@ -48,7 +48,7 @@ fn the_cache_row_says_warm_with_its_time_left_and_cold_with_its_cost() {
     let row = |cache: Value| {
         let mut c = dash_composition("ok");
         c.figure["cache"] = cache;
-        let (_, m) = draw(&c, 704, 1700, Theme::Dark, Open::default(), false).unwrap();
+        let (_, m) = draw(&c, 704, 1700, Theme::Dark, usage(false), false).unwrap();
         m.dash.unwrap().cache_row
     };
     let warm = row(json!({"long": "WARM · 59m left", "cold": false, "left": 3540.}));
@@ -59,7 +59,7 @@ fn the_cache_row_says_warm_with_its_time_left_and_cold_with_its_cost() {
     assert_eq!(row(json!({"long": "--", "cold": false})), None);
     let mut c = dash_composition("ok");
     c.figure["cache"] = json!({"long": "WARM · 59m left", "cold": false});
-    let (_, m) = draw(&c, 704, 1700, Theme::Dark, Open::default(), false).unwrap();
+    let (_, m) = draw(&c, 704, 1700, Theme::Dark, usage(false), false).unwrap();
     assert!(!m.dash.unwrap().csr_row.unwrap().contains("warm"));
 }
 
@@ -67,7 +67,7 @@ fn the_cache_row_says_warm_with_its_time_left_and_cold_with_its_cost() {
 fn the_codex_bar_shows_only_when_codex_data_exists() {
     let mut c = dash_composition("ok");
     c.codex_week = json!({});
-    let (_, m) = draw(&c, 704, 1020, Theme::Dark, Open::default(), false).unwrap();
+    let (_, m) = draw(&c, 704, 1020, Theme::Dark, usage(false), false).unwrap();
     let codes: Vec<_> = m
         .dash
         .unwrap()
@@ -82,7 +82,7 @@ fn the_codex_bar_shows_only_when_codex_data_exists() {
 fn a_figure_without_an_outlook_still_shows_its_windows_and_no_headline() {
     let mut c = dash_composition("ok");
     c.figure.as_object_mut().unwrap().remove("outlook");
-    let (_, m) = draw(&c, 704, 1020, Theme::Dark, Open::default(), false).unwrap();
+    let (_, m) = draw(&c, 704, 1020, Theme::Dark, usage(false), false).unwrap();
     let d = m.dash.unwrap();
     assert!(d.headline.is_none());
     assert_eq!(d.limits.len(), 3);
@@ -97,7 +97,7 @@ fn a_figure_without_an_outlook_still_shows_its_windows_and_no_headline() {
 #[test]
 fn the_fit_drops_the_credit_row_after_the_lists_are_down_to_one_row_and_before_the_rings() {
     // perf rows, perf clock, lists to 3, lists to 1, credit, rings, the Context card's turn
-    // note and cache line, lists fold, story folds, performance folds.
+    // note and cache line, lists fold, story folds, section squeeze / Context bare, performance folds.
     let order: Vec<_> = BASE_STEPS
         .iter()
         .map(|s| (s.soak, s.cap, s.credit, s.compact, s.fold))
@@ -109,7 +109,7 @@ fn the_fit_drops_the_credit_row_after_the_lists_are_down_to_one_row_and_before_t
     );
     assert!(BASE_STEPS[lean_from..].iter().all(|s| s.lean));
     assert_eq!(
-        order[..11],
+        order[..13],
         [
             (2, usize::MAX, true, false, 0),
             (1, usize::MAX, true, false, 0),
@@ -121,16 +121,21 @@ fn the_fit_drops_the_credit_row_after_the_lists_are_down_to_one_row_and_before_t
             (0, 1, false, true, 0),
             (0, 1, false, true, FOLD_LISTS),
             (0, 1, false, true, FOLD_LISTS | FOLD_STORY),
+            (0, 1, false, true, FOLD_LISTS | FOLD_STORY),
+            (0, 1, false, true, FOLD_LISTS | FOLD_STORY),
             (0, 1, false, true, FOLD_ALL),
         ]
     );
+    assert!(BASE_STEPS[10].squeeze && BASE_STEPS[10].least && !BASE_STEPS[10].bare);
+    assert!(BASE_STEPS[11].squeeze && BASE_STEPS[11].least && BASE_STEPS[11].bare);
+    assert!(!BASE_STEPS[12].bare);
 }
 
 #[test]
 fn the_dashboard_fills_the_closed_card_at_the_live_44_column_size_without_a_blank_gap() {
     // The closed card at 44x30 is the dashboard in its compact form: the rows two to a row.
     let c = dash_composition("amber");
-    let (_, m) = draw(&c, 704, 1020, Theme::Dark, Open::default(), false).unwrap();
+    let (_, m) = draw(&c, 704, 1020, Theme::Dark, usage(false), false).unwrap();
     let d = m.dash.unwrap();
     assert!(!d.chart);
     let (top, h) = m.figure_region;
@@ -162,13 +167,19 @@ fn a_forecast_never_takes_the_breakdown_bars_row_in_the_mid_card() {
     for q in no_forecast.figure["quotas"].as_array_mut().unwrap() {
         q.as_object_mut().unwrap().remove("forecast");
     }
-    // The live 44x30 pane's closed card is 163pt tall: the mid layout, a forecast under the
-    // circles, the caption and the bar all in it.
+    // The mid layout fits the circles, forecast, caption and bar at these heights.
     let mut checked = 0;
     for (comp, forecast) in [(&c, true), (&no_forecast, false)] {
-        for (top, h, m) in figure_sweep(comp, Open::default()) {
+        for frame in figure_sweep(comp, usage(false)) {
+            let SweptFigure {
+                top,
+                height: h,
+                mid,
+                canvas: m,
+                ..
+            } = frame;
             // 160pt before the headings grew to 17pt serif: the card's title line is taller.
-            if m.mid_layout.is_none() || h < 160. + (theme::TITLE_LINE - 18.) {
+            if !mid || h < 160. + (theme::TITLE_LINE - 18.) {
                 continue;
             }
             checked += 1;
@@ -190,17 +201,17 @@ fn a_forecast_never_takes_the_breakdown_bars_row_in_the_mid_card() {
 fn the_context_card_draws_what_fills_the_context_and_what_the_last_turn_added() {
     let with = breakdown_composition();
     let bare = quota_composition();
-    for open in [
-        Open::default(),
-        Open {
-            figure: true,
-            ..Open::default()
-        },
-    ] {
+    for open in [usage(false), usage(true)] {
         let frames = figure_sweep(&with, open);
         assert!(frames.len() > 30, "{} frames drawn", frames.len());
         let mut drawn = 0;
-        for (top, h, m) in &frames {
+        for frame in &frames {
+            let SweptFigure {
+                top,
+                height: h,
+                canvas: m,
+                ..
+            } = frame;
             assert!(m.breakdown_bars.len() <= 1, "figure={}", open.figure);
             for (_, y, w, bh) in &m.breakdown_bars {
                 drawn += 1;
@@ -221,15 +232,18 @@ fn the_context_card_draws_what_fills_the_context_and_what_the_last_turn_added() 
             open.figure,
             frames.len()
         );
-        for (_, _, m) in figure_sweep(&bare, open) {
-            assert!(m.breakdown_bars.is_empty(), "no breakdown, no bar");
+        for frame in figure_sweep(&bare, open) {
+            assert!(
+                frame.canvas.breakdown_bars.is_empty(),
+                "no breakdown, no bar"
+            );
         }
     }
     // The bar shows CSR's share in CSR's ink, and the words are in the facts.
     for theme in [Theme::Dark, Theme::Light] {
         let t = theme.tokens();
         let (width, avail) = (1210_u32, 2000_u32);
-        let (pm, m) = draw(&with, width, avail, theme, Open::default(), false).expect("draws");
+        let (pm, m) = draw(&with, width, avail, theme, usage(false), false).expect("draws");
         let scale = (width as f32 / W).min(avail as f32 / m.height);
         let left = ((width as f32 - (W * scale).round().min(width as f32)) / 2.) as u32;
         let (x, y, w, bh) = *m.breakdown_bars.first().expect("a bar");
@@ -260,15 +274,16 @@ fn the_by_csr_caption_stays_inside_the_context_card() {
     let mut c = quota_composition();
     c.tally = json!({"by_csr": 3});
     let mut mid = 0;
-    for open in [
-        Open::default(),
-        Open {
-            figure: true,
-            ..Open::default()
-        },
-    ] {
-        for (top, h, m) in figure_sweep(&c, open) {
-            mid += usize::from(m.mid_layout.is_some());
+    for open in [usage(false), usage(true)] {
+        for frame in figure_sweep(&c, open) {
+            let SweptFigure {
+                top,
+                height: h,
+                mid: is_mid,
+                canvas: m,
+                ..
+            } = frame;
+            mid += usize::from(is_mid);
             assert_eq!(m.by_csr.len(), 1, "figure card {h:.1}pt: caption count");
             let (cap_top, cap_bottom) = m.by_csr[0];
             assert!(
@@ -419,7 +434,7 @@ fn the_popup_floats_over_the_pane_and_its_text_rows_replace_the_cards() {
     let mut data = observed_data();
     data["dream_records"][1]["should_be"][0]["explain"] =
         json!("You keep restating the release steps.");
-    let c = Composition::build(&data, &json!({"id":"o"}), 1000.);
+    let c = Composition::build(&data, &json!({"id":"o","prompts":[950.]}), 1000.);
     let at = |card, index| PopupAt {
         card,
         index,
@@ -604,7 +619,7 @@ fn story_fit_handles_emdash_non_ascii_and_clause_free_overflow() {
 #[test]
 fn a_new_sessions_card_tells_its_start_and_opens_lost_and_found_from_its_row() {
     let c = start_composition(None);
-    let (_, m) = draw(&c, 704, 986, Theme::Dark, Open::default(), false).expect("draws");
+    let (_, m) = draw(&c, 704, 986, Theme::Dark, usage(false), false).expect("draws");
     let d = m.dash.expect("a new session draws the dashboard");
     assert!(d.no_reading);
     assert_eq!(
@@ -645,7 +660,7 @@ fn a_new_sessions_card_tells_its_start_and_opens_lost_and_found_from_its_row() {
     let c = start_composition(Some(21_000.));
     let mut c = c;
     c.figure["ctx"] = json!({"tokens": 21_000., "size": 1_000_000., "sev": "normal"});
-    let (_, m) = draw(&c, 704, 986, Theme::Dark, Open::default(), false).expect("draws");
+    let (_, m) = draw(&c, 704, 986, Theme::Dark, usage(false), false).expect("draws");
     let d = m.dash.expect("dashboard");
     assert!(!d.no_reading);
     let row = d.start_row.expect("the started line");
@@ -659,46 +674,41 @@ fn a_new_sessions_card_tells_its_start_and_opens_lost_and_found_from_its_row() {
 
 #[test]
 fn a_short_panes_start_card_keeps_an_estimate_marker_with_its_numbers() {
-    // A pane full of other cards: the fit drops the note under the legend (the compact
-    // layout) at the sizes between "everything fits" and "the lists fold".
+    // The compact card drops its separate note under the legend. Exercise both figure heights
+    // directly, since a standalone Usage page gives the start enough room for the full version.
     let c = start_on(drill_composition(7, 4, false), None);
-    let (mut full, mut compact) = (0, 0);
-    for cols in [38, 40, 44, 46, 50, 60] {
-        for rows in 16..=44 {
-            let Some((_, m)) = draw(
-                &c,
-                cols * 16,
-                (rows - 1) * 34,
-                Theme::Dark,
-                Open::default(),
-                false,
-            ) else {
-                continue;
-            };
-            let Some(d) = m.dash.filter(|d| d.no_reading && !d.segments.is_empty()) else {
-                continue;
-            };
-            // A size is on the card, so the estimate marker is, whatever the layout.
-            let head = d.context_head.clone().unwrap();
-            let at = format!("{cols}x{rows}: {head}");
-            assert!(head.contains("est."), "{at}");
-            assert!(d.est_marks > 0, "{at}");
-            if d.start_note.is_some() {
-                full += 1;
-            } else {
-                // The note under the legend went: the heading says how many are unmeasured.
-                compact += 1;
-                assert!(head.contains("2 unmeasured"), "{at}");
+    let f = fonts().unwrap();
+    for theme in [Theme::Dark, Theme::Light] {
+        let t = theme.tokens();
+        let full = dash_plan(&f, &c, t).expect("start plan");
+        let mut compact = dash_plan(&f, &c, t).expect("start plan");
+        compact.fit(DashFit {
+            credit: true,
+            compact_rings: true,
+            lean: false,
+            bare: false,
+        });
+        assert!(dash_full_h(&compact) + 0.5 < dash_full_h(&full));
+        for (plan, full) in [(&compact, false), (&full, true)] {
+            let mut canvas = Canvas::dry();
+            draw_dashboard(&mut canvas, &f, &c, plan, P, dash_full_h(plan), false, t);
+            let d = canvas.dash.expect("start dashboard");
+            assert!(d.no_reading && !d.segments.is_empty());
+            let head = d.context_head.as_deref().expect("start heading");
+            assert!(head.contains("est."), "{theme:?}: {head}");
+            assert!(d.est_marks > 0, "{theme:?}: {head}");
+            assert_eq!(d.start_note.is_some(), full, "{theme:?}: {head}");
+            if !full {
+                assert!(head.contains("2 unmeasured"), "{theme:?}: {head}");
             }
         }
     }
-    assert!(full > 0 && compact > 0, "full {full}, compact {compact}");
 }
 
 #[test]
 fn a_new_sessions_card_with_no_start_data_names_every_part_unmeasured_and_sizes_none() {
     let c = Composition::build(&json!({}), &json!({"id":"fresh"}), 1000.);
-    let (_, m) = draw(&c, 704, 986, Theme::Dark, Open::default(), false).expect("draws");
+    let (_, m) = draw(&c, 704, 986, Theme::Dark, usage(false), false).expect("draws");
     let d = m.dash.expect("dashboard");
     assert!(d.no_reading && d.segments.is_empty() && d.mix.is_none());
     assert_eq!(
@@ -713,9 +723,9 @@ fn the_cache_ring_redraws_once_a_minute_not_every_second() {
     let draw_at = |left: f64| {
         let mut c = Composition::build(&json!({}), &json!({"id":"cache"}), 1000.);
         c.figure["cache"] = json!({"left": left, "ttl": 3600., "cold": false, "text": "CACHE"});
-        // The ring layout: a new session with no reading draws the dashboard instead.
+        // The ring layout preserves a cache gauge before the first context reading.
         c.figure["layout"] = json!("rings");
-        draw(&c, 704, 986, Theme::Light, Open::default(), false)
+        draw(&c, 704, 986, Theme::Light, usage(false), false)
             .expect("instrument draws")
             .0
     };
@@ -729,9 +739,9 @@ fn a_running_compaction_redraws_every_ten_seconds_not_every_second() {
     let draw_at = |elapsed: f64| {
         let data = json!({"compacting": {"elapsed": elapsed, "usual": {"high": 120}}});
         let mut c = Composition::build(&data, &json!({"id":"compacting"}), 1000.);
-        // The ring layout: a new session with no reading draws the dashboard instead.
+        // The live compaction meter is part of Usage's ring layout.
         c.figure["layout"] = json!("rings");
-        draw(&c, 704, 986, Theme::Light, Open::default(), false)
+        draw(&c, 704, 986, Theme::Light, usage(false), false)
             .expect("instrument draws")
             .0
     };
@@ -940,8 +950,9 @@ fn the_changes_page_replaces_the_dashboard_and_keeps_every_change() {
     // Nothing of the dashboard is drawn or clickable on it.
     assert!(open.observation_rows.is_empty());
     assert!(open.story_region.is_none());
+    // The header (HEADER1) tops every page; under it, the page alone.
     let titles: Vec<_> = open.cards.iter().map(|c| c.title).collect();
-    assert_eq!(titles, vec![CHANGES], "{titles:?}");
+    assert_eq!(titles, vec!["header", CHANGES], "{titles:?}");
 }
 
 #[test]

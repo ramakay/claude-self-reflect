@@ -5,14 +5,11 @@
   "1": {
     "key": "instrument:dreams"
   },
-  "11": {
+  "10": {
+    "key": "instrument:threads"
+  },
+  "12": {
     "key": "instrument:changes"
-  },
-  "13": {
-    "key": "instrument:figure"
-  },
-  "18": {
-    "key": "instrument:agents"
   },
   "2": {
     "dream": "newest",
@@ -41,43 +38,38 @@
       ]
     ]
   },
+  "23": {
+    "key": "instrument:agents"
+  },
   "39": {
     "key": "legend",
     "keys": [
       [
         1,
-        6,
-        "l"
+        8,
+        "v"
       ],
       [
-        7,
-        13,
-        "t"
+        9,
+        21,
+        "g"
       ],
       [
-        14,
-        19,
-        "i"
-      ],
-      [
-        20,
-        27,
+        22,
+        29,
         "b"
       ],
       [
-        28,
-        35,
+        30,
+        37,
         "q"
       ]
     ]
   },
-  "6": {
-    "key": "observe:3:0"
-  },
   "7": {
     "key": "observe:3:0"
   },
-  "9": {
-    "key": "instrument:threads"
+  "8": {
+    "key": "observe:3:0"
   }
 }

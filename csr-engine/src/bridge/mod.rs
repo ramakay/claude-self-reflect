@@ -1,0 +1,99 @@
+//! CSR live bridge (`csr.bridge.item.v1`): local multi-agent event bus across
+//! Claude Code, Codex CLI, and Antigravity (`agy`).
+//!
+//! On by default from setup (`<keep>/bridge.json`), kill switch `CSR_NO_BRIDGE=1`.
+//! All items pass through the fail-closed sanitizer (`sanitize.rs`) and carry
+//! the `[[CSR:BRIDGE]]` echo guard registered in `extraction::provenance` and
+//! `import::contamination`.
+
+pub mod agent_delivery;
+pub mod agents;
+pub mod agy;
+pub(crate) mod brief;
+mod budget;
+mod builder;
+pub mod claude;
+mod claude_agents;
+pub mod cli;
+pub mod codex;
+pub mod config;
+pub mod fleet;
+pub(crate) mod gates;
+mod guard;
+pub(crate) mod handoff_config;
+pub mod instructions;
+pub mod item;
+pub mod kits;
+mod launch;
+pub(crate) mod lead;
+mod loop_guard;
+pub(crate) mod loop_watch;
+mod message_cli;
+pub mod offer;
+pub(crate) mod pane_seat;
+mod pane_start;
+mod read_watch;
+mod recipe;
+pub mod routing;
+mod run_cli;
+pub(crate) mod run_state;
+pub(crate) mod runs;
+mod sandbox_watch;
+pub mod sanitize;
+pub mod schema;
+pub mod scope;
+pub mod setup_agy;
+pub(crate) mod setup_vendors;
+pub(crate) mod standing;
+pub mod store;
+pub mod team;
+mod verify;
+
+fn maintain_retention(keep: &std::path::Path, now: f64) {
+    let Some(data_dir) = keep.parent() else {
+        return;
+    };
+    let archive = data_dir.join("bridge-archive/archive.db");
+    let db = store::default_path(keep);
+    if db.exists() || archive.exists() {
+        match store::BridgeStore::open(&db)
+            .and_then(|store| store.maintain_retention(&archive, now))
+        {
+            Ok(0) => {}
+            Ok(imported) => tracing::info!(imported, "imported bridge archive"),
+            Err(error) => {
+                tracing::warn!(error = %store::safe_err(&error), "bridge retention maintenance failed")
+            }
+        }
+    }
+}
+
+/// Frozen schema version string for all live bridge items.
+pub const SCHEMA: &str = "csr.bridge.item.v1";
+
+/// Maximum age of a bridge hook delivery (24 hours).
+pub const PUSH_WINDOW_SECS: f64 = 86_400.0;
+
+/// Maximum UTF-8 byte length of a single-line item summary.
+pub const MAX_SUMMARY_BYTES: usize = 240;
+
+/// Maximum UTF-8 byte length of an optional item body (64 KiB).
+pub const MAX_BODY_BYTES: usize = 64 * 1024;
+
+/// Maximum provenance hop chain length (anti-echo guard).
+pub const MAX_CHAIN_LEN: usize = 3;
+
+/// Maximum items injected per turn-boundary hook push.
+pub const PUSH_MAX_ITEMS: usize = 2;
+
+/// Maximum mid-turn addressed injections allowed within one running turn (Tier 1).
+pub const MID_TURN_MAX_PER_TURN: i64 = 3;
+
+/// Maximum UTF-8 byte length of a turn-boundary hook push block (including header and sentinel).
+pub const PUSH_MAX_BYTES: usize = 512;
+
+/// Per-item summary ceiling when two items share one 512-byte push block.
+pub const PUSH_TWO_SUMMARY_BYTES: usize = 176;
+
+/// Page size for `csr_bridge_pull(id, offset)` body reads (fits inside 20 KiB MCP cap).
+pub const PULL_PAGE_BYTES: usize = 16 * 1024;

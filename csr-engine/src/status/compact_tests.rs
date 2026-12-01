@@ -27,6 +27,16 @@ pub(super) fn seeded_db() -> (tempfile::TempDir, std::path::PathBuf, std::path::
     (dir, db_path, projects_dir)
 }
 
+pub(super) fn test_run_dir(db_path: &Path) -> std::path::PathBuf {
+    db_path.with_file_name("status-test-run")
+}
+
+/// The Claude Code settings file a status test reads: beside its database,
+/// never the installation's `~/.claude/settings.json`.
+pub(super) fn test_settings(db_path: &Path) -> std::path::PathBuf {
+    db_path.with_file_name("status-test-settings.json")
+}
+
 pub(super) fn gather(
     db_path: &Path,
     projects_dir: &Path,
@@ -40,6 +50,7 @@ pub(super) fn gather(
         scope,
         Some(&test_run_dir(db_path)),
         Some(&test_settings(db_path)),
+        db_path.parent(),
     )
     .unwrap()
 }

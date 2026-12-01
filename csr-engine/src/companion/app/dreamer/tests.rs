@@ -540,3 +540,12 @@ mod dream_fork_tests;
 
 #[path = "tests/switch_tests.rs"]
 mod switch_tests;
+
+#[path = "tests/fleet_lb_tests.rs"]
+mod fleet_lb_tests;
+
+mod neon_tests;
+
+mod verdict_tests;
+
+mod ysk_tests;

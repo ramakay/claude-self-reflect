@@ -149,7 +149,10 @@ impl super::Storage {
 
     /// Drop every state row (`mirror purge --yes`). Returns how many went.
     pub fn mirror_clear(&self) -> Result<usize> {
-        self.with_connection(|conn| Ok(conn.execute("DELETE FROM transcript_mirror", [])?))
+        self.with_transaction(|tx| {
+            tx.execute("DELETE FROM meta WHERE key GLOB 'agent_capture:*'", [])?;
+            Ok(tx.execute("DELETE FROM transcript_mirror", [])?)
+        })
     }
 
     pub fn mirror_record_sync(&self, when: &str) -> Result<()> {

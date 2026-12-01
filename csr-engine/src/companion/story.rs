@@ -41,6 +41,90 @@ pub struct Spend {
     pub tokens_2h: i64,
     pub last_tokens: Option<i64>,
 }
+
+pub(super) fn pane_story(
+    db: Option<&Db>,
+    paths: &Paths,
+    sid: &str,
+    records: &[Value],
+    reader: &Value,
+) -> Value {
+    let stored = db
+        .map(|db| super::recall::session_story(db, paths, sid))
+        .unwrap_or(Value::Null);
+    with_reading(stored, sid, records, reader["neon"] == true)
+}
+
+fn with_reading(stored: Value, sid: &str, records: &[Value], neon: bool) -> Value {
+    if !neon || sid.is_empty() {
+        return stored;
+    }
+    let Some(row) = records
+        .iter()
+        .filter(|r| {
+            r["reader"] == "neon"
+                && r["session"] == sid
+                && matches!(r["kind"].as_str(), Some("look" | "dream"))
+                && !string(&r["same_page"]["line"]).trim().is_empty()
+                && r["at"].as_f64().is_some_and(|t| t > num(&stored["at"]))
+        })
+        .max_by(|a, b| num(&a["at"]).total_cmp(&num(&b["at"])))
+    else {
+        return stored;
+    };
+    let reading = &row["same_page"];
+    let text = [
+        string(&reading["line"]).trim(),
+        string(&reading["next"]).trim(),
+    ]
+    .into_iter()
+    .filter(|s| !s.is_empty())
+    .collect::<Vec<_>>()
+    .join(" ");
+    json!({"now":text,"text":text,"by":"Neon","at":row["at"]})
+}
+
+/// Match token → kept punctuation (trailing spaces dropped so spaced emdash keeps " —").
+const STORY_BOUNDARIES: &[(&str, &str)] = &[
+    (". ", "."),
+    ("; ", ";"),
+    (": ", ":"),
+    (", ", ","),
+    (" — ", " —"),
+    (" – ", " –"),
+];
+
+/// Candidates that end on a clause boundary with an ellipsis appended. Shared by pixel and text.
+pub(super) fn story_clause_candidates(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for (i, _) in s.char_indices() {
+        let rest = &s[i..];
+        for &(needle, keep) in STORY_BOUNDARIES {
+            if rest.starts_with(needle) {
+                out.push(format!("{}{keep}…", &s[..i]));
+            }
+        }
+    }
+    out
+}
+
+impl super::render::instrument::Composition {
+    pub(crate) fn story_preview(&self) -> &str {
+        if self.story_neon {
+            &self.story
+        } else {
+            super::render::instrument::first_sentence(&self.story)
+        }
+    }
+
+    pub(crate) fn preview_rows(&self) -> usize {
+        if self.story_neon {
+            usize::MAX
+        } else {
+            4
+        }
+    }
+}
 #[derive(Debug)]
 pub struct StoryMap {
     pub at: Option<f64>,
@@ -307,7 +391,7 @@ pub fn story_news_in(db: &Db, paths: &Paths, root: Option<&Path>, sid: &str, now
 //     last one, else 1600 tokens), stays within 2 tokens for every 100 Claude spends. Where
 //     Claude's tokens were not counted (dreams off), this gate has nothing to compare and the
 //     caps below stand alone.
-//  4. Caps. 60 seconds between tellings, 40 calls and $0.10 in a day. A day's spend that is
+//  4. Caps. 60 seconds between tellings, six auto starts per session and $1.50 globally in a day. A day's spend that is
 //     unknown stops the refresh; the person's own button is unchanged.
 // The first reason a gate fails is the answer, so a test (and a person asking why) can read it.
 //
@@ -324,8 +408,9 @@ pub const LEAST_MESSAGES: f64 = 12.;
 pub const STORY_SHARE: f64 = 0.02;
 pub const FIRST_GUESS: f64 = 1600.;
 pub const COOLDOWN_MS: f64 = 60_000.;
-pub const DAY_CALLS: f64 = 40.;
-pub const DAY_USD: f64 = 0.1;
+pub const DAY_MS: f64 = 86_400_000.;
+pub const DAY_CALLS: usize = 6;
+pub const DAY_USD: f64 = 1.5;
 
 /// What `story_news` says, as `decide` reads it: every count is zero where it is missing, as the
 /// TypeScript's `count` reads one.
@@ -484,7 +569,7 @@ pub fn decide(news: &Facts, starts: &[f64], now: f64, claude: f64) -> Why {
     let Some(usd) = news.usd_24h else {
         return Why::SpendUnknown;
     };
-    if news.calls_24h >= DAY_CALLS || usd >= DAY_USD {
+    if starts.iter().filter(|s| now - **s < DAY_MS).count() >= DAY_CALLS || usd >= DAY_USD {
         return Why::DayCap;
     }
     Why::Go
@@ -508,6 +593,20 @@ pub fn refresh_argv(transcript: &str, cwd: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_newer_neon_reading_of_this_session_replaces_the_stored_story() {
+        let story = json!({"now":"Stored","at":20});
+        let row = |sid, at| json!({"kind":"look","reader":"neon","session":sid,"at":at,"same_page":{"line":"The story is stale.","next":"Read the latest request."}});
+        let mut rows = vec![row("elsewhere", 40), row("here", 20)];
+        assert_eq!(with_reading(story.clone(), "here", &rows, true), story);
+        rows.push(row("here", 30));
+        assert_eq!(with_reading(story.clone(), "here", &rows, false), story);
+        let shown = with_reading(story, "here", &rows, true);
+        assert_eq!(shown["now"], "The story is stale. Read the latest request.");
+        assert_eq!(shown["at"], 30);
+        assert_eq!(shown["by"], "Neon");
+    }
 
     const NOW: f64 = 1_000_000_000.;
 
@@ -589,11 +688,11 @@ mod tests {
                 calls_24h: 40.,
                 ..news()
             }),
-            Why::DayCap
+            Why::Go
         );
         assert_eq!(
             go(&Facts {
-                usd_24h: Some(0.1),
+                usd_24h: Some(1.50),
                 ..news()
             }),
             Why::DayCap
@@ -602,6 +701,11 @@ mod tests {
 
     #[test]
     fn a_refresh_started_a_minute_ago_waits_and_a_full_chapter_stops() {
+        assert_eq!(
+            decide(&news(), &[NOW - 3. * CHAPTER_MS; 6], NOW, 0.),
+            Why::DayCap
+        );
+        assert_eq!(decide(&news(), &[NOW - DAY_MS; 6], NOW, 0.), Why::Go);
         let recent = [NOW - 30_000.];
         assert_eq!(decide(&news(), &recent, NOW, 0.), Why::Cooldown);
         let three = [NOW - 3_000_000., NOW - 2_000_000., NOW - 1_000_000.];

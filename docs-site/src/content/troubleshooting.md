@@ -28,6 +28,20 @@ csr-engine setup
 # Restart Claude Code
 ```
 
+## Bridge
+
+### Codex never shows notes
+Codex skips a hook it does not trust, with no message. Start `codex` in a terminal once and accept the CSR hook. Check with `csr-engine companion bridge status`.
+
+### An agy session does not enroll
+agy reads its hooks when it starts. Restart the session, or run `csr-engine companion bridge join --provider agy --session <id> --cwd <repo>`.
+
+### The bridge tools are missing in Claude Code
+The MCP server lists them only if the Bridge was on when it started. Restart Claude Code.
+
+### CSR_NO_BRIDGE is set but the daemon still checks leads
+The daemon keeps the environment that setup gave it. Run `csr-engine setup` again with the variable set, or use `csr-engine companion bridge off`.
+
 ## Search
 
 ### No results

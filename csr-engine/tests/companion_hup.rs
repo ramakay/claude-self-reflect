@@ -6,6 +6,8 @@
 #![cfg(unix)]
 #[path = "support/exec_script.rs"]
 mod exec_script;
+#[path = "support/spawn_retry.rs"]
+mod spawn_retry;
 use std::{
     fs,
     io::Read,
@@ -26,6 +28,65 @@ const SID: &str = "hup-test";
 /// terminal alive, so the pty and the child it feeds are made one test at a time, with the
 /// master and slave closed on exec.
 static SPAWN: Mutex<()> = Mutex::new(());
+
+#[test]
+fn a_dormant_pane_execs_the_replaced_image_on_its_first_heartbeat() {
+    let home = tempfile::tempdir().unwrap();
+    let engine = home.path().join("csr-engine");
+    let replacement = home.path().join("replacement");
+    exec_script::copy_executable(Path::new(env!("CARGO_BIN_EXE_csr-engine")), &engine);
+    exec_script::write_executable(
+        &replacement,
+        b"#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$HOME/watch-argv\"\n",
+    );
+    let args = [
+        "companion",
+        "pane",
+        "--watch",
+        "--repo",
+        home.path().to_str().unwrap(),
+        "--sid",
+        SID,
+    ];
+    let mut pane = spawn_retry::ChildGuard(spawn_retry::spawn_retrying(
+        Command::new(&engine)
+            .args(args)
+            .arg("--dormant")
+            .env("HOME", home.path())
+            .env_remove("HERDR_SOCKET_PATH")
+            .env_remove("HERDR_PANE_ID")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null()),
+    ));
+    let pid_file = home.path().join(format!(
+        ".claude-self-reflect/csr-companion/panes/{SID}.json"
+    ));
+    let start = Instant::now();
+    while !pid_file.exists() {
+        assert!(start.elapsed() < Duration::from_secs(15) && pane.0.try_wait().unwrap().is_none());
+        thread::sleep(Duration::from_millis(25));
+    }
+    fs::rename(replacement, &engine).unwrap();
+    let swapped = Instant::now();
+    loop {
+        if let Some(status) = pane.0.try_wait().unwrap() {
+            assert!(status.success());
+            break;
+        }
+        assert!(
+            swapped.elapsed() < Duration::from_secs(8),
+            "missed first five-second look"
+        );
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert_eq!(
+        fs::read_to_string(home.path().join("watch-argv"))
+            .unwrap()
+            .lines()
+            .collect::<Vec<_>>(),
+        args
+    );
+}
 
 struct Pane {
     child: Child,

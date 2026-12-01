@@ -1,0 +1,948 @@
+//! Codex CLI adapter for the CSR live bridge:
+//! 1. Incremental rollout tailer (`tail_once`) called on a 2 s timer by the
+//!    companion relay (`companion/app/pane_cmd.rs`) and `companion bridge tail`.
+//!    Reads `$CODEX_HOME/sessions/**/rollout-*.jsonl` incrementally using
+//!    `bridge_offsets` (inode + offset), advancing the offset ONLY after commit,
+//!    recovering cleanly from rotation/truncation and partial trailing lines,
+//!    extracting completed edits and replies, `update_plan`, `token_count`
+//!    context-state edges, and subscriber-only full turn transcripts.
+//!    Reads `thread_spawn` helper rollouts as child rows (`codex_agents.rs`), skips other
+//!    subagents (guardian) and skips injected `hooks.additional_context` / `[[CSR:BRIDGE]]`
+//!    messages (echo guard).
+//! 2. Codex lifecycle hook handlers (`companion bridge hook codex <event>`):
+//!    - `session-start`: enrolls `(codex_pid, started_at_us)` + git room.
+//!    - `prompt-submit`: pending lead handoff, first room brief (2,048 B), or Tier 3 push (512 B).
+//!    - `post-tool-use` (Tier 1, verified on Codex 0.170.0): fast signal-file
+//!      stat on miss; `hookSpecificOutput.additionalContext` ≤ 512 B on hit.
+//!    - `stop` (Tier 2 urgent): once per turn when `!stop_hook_active`.
+
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use anyhow::Result;
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+use super::claude::{read_turn_key, relative_to_worktree, write_turn_key};
+use super::item::{
+    format_turn_body, truncate_utf8, turn_summary_from_prompt, BodyKind, ItemKind, Origin,
+    Provider, Trust, TurnToolBrief,
+};
+use super::scope;
+use super::store::{self, BridgeStore, PublishRequest};
+use super::MAX_BODY_BYTES;
+use crate::companion::private;
+use crate::extraction::provenance::BRIDGE_SENTINEL;
+use crate::hooks::install_codex;
+
+#[path = "codex_events.rs"]
+mod events;
+#[path = "codex_agents.rs"]
+mod helper;
+#[path = "codex_host.rs"]
+pub(crate) mod host;
+
+const ROOM_BUDGET: Duration = Duration::from_millis(150);
+/// Enroll and tail rollouts written within the last 10 minutes only (prevents
+/// phantom peers from stale historical rollouts).
+const TAIL_MAX_AGE_SECS: f64 = 600.0;
+const TAIL_READ_BUDGET_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_ROLLOUT_LINE_BYTES: usize = 2 * 1024 * 1024;
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct CodexHookInput {
+    pub session_id: Option<String>,
+    pub turn_id: Option<String>,
+    pub transcript_path: Option<String>,
+    pub cwd: Option<String>,
+    pub hook_event_name: Option<String>,
+    pub prompt: Option<String>,
+    pub tool_name: Option<String>,
+    pub tool_input: Option<Value>,
+    pub stop_hook_active: Option<bool>,
+    pub last_assistant_message: Option<String>,
+    pub source: Option<String>,
+    pub agent_id: Option<String>,
+}
+
+fn is_subagent_source(source: Option<&str>) -> bool {
+    source.is_some_and(|s| s.to_ascii_lowercase().contains("subagent"))
+}
+
+/// Extract file paths touched by a Codex `apply_patch` payload.
+pub fn parse_apply_patch_paths(patch: &str) -> Vec<String> {
+    let mut paths = Vec::new();
+    for line in patch.lines() {
+        let trimmed = line.trim();
+        for prefix in [
+            "*** Update File:",
+            "*** Add File:",
+            "*** Delete File:",
+            "*** Move to:",
+        ] {
+            if let Some(rest) = trimmed.strip_prefix(prefix) {
+                let p = rest.trim();
+                if !p.is_empty() && !paths.iter().any(|existing| existing == p) {
+                    paths.push(p.to_string());
+                }
+            }
+        }
+    }
+    paths
+}
+
+#[derive(Default)]
+struct RolloutMeta {
+    session_id: Option<String>,
+    originator: Option<String>,
+    cwd: Option<String>,
+    completed_edits: bool,
+    subagent: bool,
+    /// Set for a readable `thread_spawn` helper; it is a child row, never a session.
+    helper: Option<helper::Spawn>,
+}
+
+/// Read the leading `session_meta` header from a rollout file so incremental
+/// tailing from `offset > 0` still knows `(session_id, cwd, subagent)`.
+fn read_rollout_meta(path: &Path) -> RolloutMeta {
+    let mut meta = RolloutMeta::default();
+    if path.to_string_lossy().contains("/subagents/") {
+        meta.subagent = true;
+        return meta;
+    }
+    // A hook waits for this read. A missing transcript or a pipe is an unknown mode.
+    let Ok(file) = File::options()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+    else {
+        return meta;
+    };
+    if !file.metadata().is_ok_and(|m| m.is_file()) {
+        return meta;
+    }
+    let mut reader = BufReader::new(file.take(MAX_ROLLOUT_LINE_BYTES as u64));
+    let mut line = String::new();
+    for _ in 0..8 {
+        line.clear();
+        let Ok(n) = reader.read_line(&mut line) else {
+            break;
+        };
+        if n == 0 || !line.ends_with('\n') {
+            break;
+        }
+        let Ok(val) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        if val["type"] == "session_meta" {
+            let p = &val["payload"];
+            meta.originator = p["originator"].as_str().map(str::to_owned);
+            meta.session_id = p["id"]
+                .as_str()
+                .or_else(|| p["session_id"].as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            meta.cwd = p["cwd"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            meta.completed_edits = events::has_completed_edits(&p["cli_version"]);
+            if p["source"]
+                .as_str()
+                .is_some_and(|s| s.to_ascii_lowercase().contains("subagent"))
+                || p.get("source").and_then(|v| v.get("subagent")).is_some()
+            {
+                meta.subagent = true;
+                meta.helper = helper::spawn(p);
+            }
+            break;
+        }
+    }
+    meta
+}
+
+fn collect_recent_rollouts(sessions_dir: &Path, cutoff: f64) -> Vec<(PathBuf, fs::Metadata)> {
+    let mut found = Vec::new();
+    let mut stack = vec![sessions_dir.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.is_dir() {
+                stack.push(path);
+            } else if meta.is_file() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let mtime = meta.mtime() as f64 + meta.mtime_nsec() as f64 / 1e9;
+                if name.starts_with("rollout-") && name.ends_with(".jsonl") && mtime >= cutoff {
+                    found.push((path, meta));
+                }
+            }
+        }
+    }
+    found.sort_by(|a, b| {
+        let ma = a.1.mtime() as f64 + a.1.mtime_nsec() as f64 / 1e9;
+        let mb = b.1.mtime() as f64 + b.1.mtime_nsec() as f64 / 1e9;
+        mb.total_cmp(&ma).then_with(|| a.0.cmp(&b.0))
+    });
+    found
+}
+
+pub(super) fn worker_rollout(
+    sessions: &Path,
+    sid: &str,
+    cutoff: f64,
+) -> Option<(PathBuf, fs::Metadata)> {
+    let suffix = format!("-{sid}");
+    collect_recent_rollouts(sessions, cutoff)
+        .into_iter()
+        .find(|(path, _)| {
+            let matches = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .is_some_and(|stem| {
+                    stem.ends_with(&suffix)
+                        || stem
+                            .rsplit_once('_')
+                            .is_some_and(|(prefix, _)| prefix.ends_with(&suffix))
+                });
+            if !matches {
+                return false;
+            }
+            let meta = read_rollout_meta(path);
+            !meta.subagent && meta.session_id.as_deref() == Some(sid)
+        })
+}
+
+fn is_injected_bridge_record(val: &Value) -> bool {
+    let payload = &val["payload"];
+    if payload["role"].as_str() == Some("developer")
+        && payload["internal_chat_message_metadata_passthrough"]["content_item_kinds"]
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|k| k == "hooks.additional_context"))
+    {
+        return true;
+    }
+    val.to_string().contains(BRIDGE_SENTINEL)
+}
+
+/// Run one incremental tail pass over recent Codex rollouts using the default
+/// `<keep>` and `$CODEX_HOME` (used by the 2 s relay timer), and reap any dead
+/// PID-bound bridge sessions.
+pub fn tail_default() -> usize {
+    let keep = private::default_root();
+    if !scope::is_enabled(&keep) {
+        return 0;
+    }
+    let now = store::now_secs();
+    let codex_dir = dirs::home_dir().map(|h| install_codex::codex_home(&h));
+    match codex_dir {
+        Some(dir) if dir.is_dir() => tail_once(&keep, &dir, now).unwrap_or(0),
+        _ => {
+            let db_path = store::default_path(&keep);
+            if db_path.is_file() {
+                if let Ok(store) = BridgeStore::open_for_hook(&db_path) {
+                    let _ = store.reap_dead_sessions(None, now);
+                }
+            }
+            0
+        }
+    }
+}
+
+/// Tail active Codex rollouts under `<codex_dir>/sessions/**/rollout-*.jsonl`,
+/// persisting newly extracted items and advancing `bridge_offsets` ONLY after
+/// each file's items commit. Also reaps dead PID-bound sessions when `bridge.db`
+/// already exists. Returns the number of newly published items.
+pub fn tail_once(keep: &Path, codex_dir: &Path, now: f64) -> Result<usize> {
+    if !scope::is_enabled(keep) {
+        return Ok(0);
+    }
+    let db_path = store::default_path(keep);
+    let sessions_dir = codex_dir.join("sessions");
+    let files = if sessions_dir.is_dir() && scope::is_provider_enabled(keep, Provider::Codex) {
+        collect_recent_rollouts(&sessions_dir, now - TAIL_MAX_AGE_SECS)
+    } else {
+        Vec::new()
+    };
+    if files.is_empty() {
+        if db_path.is_file() {
+            if let Ok(store) = BridgeStore::open_for_hook(&db_path) {
+                let _ = store.reap_dead_sessions(None, now);
+            }
+        }
+        return Ok(0);
+    }
+    let store = BridgeStore::open_for_hook(&db_path)?;
+    let _ = store.reap_dead_sessions(None, now);
+    let runs = super::run_state::list(keep).unwrap_or_default();
+    let mut total_published = 0usize;
+    let mut remaining_budget = TAIL_READ_BUDGET_BYTES;
+
+    for (path, file_meta) in files {
+        if remaining_budget == 0 {
+            break;
+        }
+        let path_key = path.to_string_lossy().into_owned();
+        let inode = file_meta.ino();
+        let file_len = file_meta.len();
+        let file_mtime = file_meta.mtime() as f64 + file_meta.mtime_nsec() as f64 / 1e9;
+        let saved = store.get_offset(&path_key)?;
+        let start_offset = match saved {
+            Some((old_ino, old_off)) if old_ino == inode && file_len >= old_off => old_off,
+            // New file, rotated inode, or truncated file -> start at 0.
+            _ => 0,
+        };
+        if start_offset == file_len {
+            continue;
+        }
+
+        let mut probe = read_rollout_meta(&path);
+        if let Some(sp) = probe.helper.take() {
+            // A helper thread is a child row under its parent, never a session or a turn.
+            // No live parent yet: leave the offset so the next pass retries.
+            let pos = helper::Pos {
+                start: start_offset,
+                mtime: file_mtime,
+            };
+            match helper::tail(&store, keep, &path, &sp, &pos, now, &mut remaining_budget) {
+                Ok(Some((cursor, published))) => {
+                    total_published += published;
+                    store.set_offset(&path_key, inode, cursor)?;
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    tracing::debug!(error = %store::safe_err(&error), "codex helper tail failed");
+                }
+            }
+            continue;
+        }
+        let mut header = if start_offset > 0 || probe.subagent {
+            probe
+        } else {
+            RolloutMeta::default()
+        };
+        if header.subagent {
+            store.set_offset(&path_key, inode, file_len)?;
+            continue;
+        }
+
+        let Ok(mut file) = File::open(&path) else {
+            continue;
+        };
+        if file.seek(SeekFrom::Start(start_offset)).is_err() {
+            continue;
+        }
+
+        let mut reader = BufReader::new(file);
+        let mut cursor = start_offset;
+        let mut raw_buf = Vec::new();
+        let mut last_user_prompt: Option<String> = None;
+        let mut recent_files: Vec<String> = Vec::new();
+        let mut recent_tools: Vec<TurnToolBrief> = Vec::new();
+        let mut had_error = false;
+        let mut cached_room: Option<(String, String)> = None;
+        let mut turn_hint: Option<String> = None;
+        let mut latest_ctx: Option<(&'static str, i64)> = None;
+        let mut dead_worker_checked = false;
+        let mut dead_worker = false;
+
+        while remaining_budget > 0 {
+            raw_buf.clear();
+            let line_offset = cursor;
+            let Ok(read_n) = reader.read_until(b'\n', &mut raw_buf) else {
+                break;
+            };
+            if read_n == 0 {
+                break;
+            }
+            // Partial line without trailing newline: stop WITHOUT advancing cursor
+            // so the completed line is read cleanly on the next 2 s tick.
+            if !raw_buf.ends_with(b"\n") {
+                break;
+            }
+            cursor += read_n as u64;
+            remaining_budget = remaining_budget.saturating_sub(read_n as u64);
+
+            if raw_buf.len() > MAX_ROLLOUT_LINE_BYTES {
+                continue;
+            }
+            let Ok(line_str) = std::str::from_utf8(&raw_buf) else {
+                continue;
+            };
+            let Ok(val) = serde_json::from_str::<Value>(line_str) else {
+                continue;
+            };
+            if is_injected_bridge_record(&val) {
+                continue;
+            }
+
+            let rec_type = val["type"].as_str().unwrap_or("");
+            let payload = &val["payload"];
+            if rec_type == "turn_context"
+                || (rec_type == "event_msg" && payload["type"] == "task_started")
+            {
+                turn_hint = payload["turn_id"].as_str().map(str::to_owned).or(turn_hint);
+            }
+
+            match rec_type {
+                "session_meta" => {
+                    header.completed_edits = events::has_completed_edits(&payload["cli_version"]);
+                    if let Some(id) = payload["id"]
+                        .as_str()
+                        .or_else(|| payload["session_id"].as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        header.session_id = Some(id.to_string());
+                    }
+                    if let Some(c) = payload["cwd"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        header.cwd = Some(c.to_string());
+                        cached_room = None;
+                    }
+                    if payload["source"]
+                        .as_str()
+                        .is_some_and(|s| s.to_ascii_lowercase().contains("subagent"))
+                        || payload
+                            .get("source")
+                            .and_then(|v| v.get("subagent"))
+                            .is_some()
+                    {
+                        header.subagent = true;
+                        break;
+                    }
+                }
+                "turn_context" => {
+                    if let Some(c) = payload["cwd"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        if header.cwd.as_deref() != Some(c) {
+                            header.cwd = Some(c.to_string());
+                            cached_room = None;
+                        }
+                    }
+                }
+                _ => {}
+            }
+
+            let (Some(sid), Some(cwd_str)) = (header.session_id.as_deref(), header.cwd.as_deref())
+            else {
+                continue;
+            };
+            if !dead_worker_checked {
+                dead_worker_checked = true;
+                let matching: Vec<_> = runs
+                    .iter()
+                    .filter(|r| r.conversation.as_deref() == Some(sid))
+                    .collect();
+                if !matching.is_empty()
+                    && !matching.iter().any(|r| {
+                        super::run_state::alive(r)
+                            || r.supervisor
+                                .is_some_and(|(p, s)| scope::is_agent_process_alive(p, Some(s)))
+                    })
+                {
+                    dead_worker = true;
+                    let _ = store.mark_session_left(sid, now);
+                    cursor = file_len;
+                    break;
+                }
+            }
+            if cached_room.is_none() {
+                cached_room = scope::resolve_room(Path::new(cwd_str), Instant::now() + ROOM_BUDGET);
+            }
+            let Some((ref room, ref worktree)) = cached_room else {
+                continue;
+            };
+            let origin = Origin {
+                provider: Provider::Codex,
+                session: sid.to_string(),
+                worktree: worktree.clone(),
+            };
+            if !matches!(
+                store::ensure_enrolled(&store, room, &origin, None, file_mtime.min(now)),
+                Ok(true)
+            ) {
+                continue;
+            }
+            let has_peer = store.has_other_active_peer(room, sid, now).unwrap_or(false);
+            if rec_type == "turn_context" {
+                let _ = super::lead::observe_model(&store, &origin, payload["model"].as_str());
+            }
+            let live = events::Room::new(&store, keep, room, &origin, now, has_peer);
+
+            // Capture user prompt text for subscriber-gated `turn` items.
+            if let Some(text) = events::user_prompt(&val) {
+                let turn = payload["turn_id"].as_str().or(turn_hint.as_deref());
+                live.prompt(&text, &val, turn)?;
+                last_user_prompt = Some(text);
+                recent_files.clear();
+                recent_tools.clear();
+                had_error = false;
+            } else if rec_type == "response_item" {
+                live.tool(&val, turn_hint.as_deref())?;
+            }
+
+            // 1. `apply_patch` (custom_tool_call / function_call) -> file_changed with diff body.
+            let is_patch_call = !header.completed_edits
+                && rec_type == "response_item"
+                && matches!(
+                    payload["type"].as_str(),
+                    Some("custom_tool_call" | "function_call")
+                )
+                && payload["name"].as_str() == Some("apply_patch");
+            if is_patch_call {
+                let patch_text = payload["input"]
+                    .as_str()
+                    .or_else(|| payload["arguments"].as_str())
+                    .unwrap_or("");
+                let touched = parse_apply_patch_paths(patch_text);
+                if !touched.is_empty() {
+                    let body_text = truncate_utf8(patch_text, MAX_BODY_BYTES).to_string();
+                    for (idx, raw_p) in touched.iter().enumerate() {
+                        let Some(rel) = relative_to_worktree(raw_p, worktree) else {
+                            continue;
+                        };
+                        let _ = store.record_touched_file(sid, &rel, now);
+                        if !recent_files.contains(&rel) {
+                            recent_files.push(rel.clone());
+                        }
+                        if has_peer {
+                            let req = PublishRequest {
+                                room: room.clone(),
+                                origin: origin.clone(),
+                                kind: ItemKind::FileChanged,
+                                summary: format!("Edited {rel}"),
+                                data: json!({ "path": rel, "tool": "apply_patch" }),
+                                to: None,
+                                body: Some((BodyKind::Diff, body_text.clone())),
+                                enforce_body_cap: false,
+                                trust: Trust::Observed,
+                                event_key: format!("codex:patch:{line_offset}:{idx}:{rel}"),
+                                caused_by: None,
+                                observed_at: now,
+                                ttl_secs: None,
+                            };
+                            if store.publish(req, Some(keep)).is_ok_and(|o| o.created) {
+                                total_published += 1;
+                            }
+                        }
+                    }
+                    recent_tools.push(TurnToolBrief {
+                        name: "apply_patch".into(),
+                        detail: touched.join(", "),
+                    });
+                }
+            }
+
+            if rec_type == "event_msg" {
+                total_published += live.capture(&val, &mut recent_files, &mut recent_tools)?;
+            }
+
+            // 2. `update_plan` -> task item.
+            let is_plan = has_peer
+                && rec_type == "response_item"
+                && payload["type"] == "function_call"
+                && payload["name"].as_str() == Some("update_plan");
+            if is_plan {
+                let args_val = payload["arguments"]
+                    .as_str()
+                    .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                    .unwrap_or_else(|| payload["arguments"].clone());
+                if let Some(steps) = args_val["plan"].as_array() {
+                    let active = steps
+                        .iter()
+                        .find(|s| s["status"] == "in_progress")
+                        .or_else(|| steps.iter().find(|s| s["status"] == "pending"));
+                    if let Some(step_text) = active.and_then(|s| s["step"].as_str()) {
+                        let req = PublishRequest {
+                            room: room.clone(),
+                            origin: origin.clone(),
+                            kind: ItemKind::Task,
+                            summary: step_text.to_string(),
+                            data: json!({
+                                "status": active.and_then(|s| s["status"].as_str()).unwrap_or("pending"),
+                                "step_count": steps.len(),
+                            }),
+                            to: None,
+                            body: None,
+                            enforce_body_cap: false,
+                            trust: Trust::Observed,
+                            event_key: format!("codex:plan:{line_offset}"),
+                            caused_by: None,
+                            observed_at: now,
+                            ttl_secs: None,
+                        };
+                        if store.publish(req, Some(keep)).is_ok_and(|o| o.created) {
+                            total_published += 1;
+                        }
+                    }
+                }
+            }
+
+            // 3. `token_count` -> amber/red context_state advisory (coalesced to latest per rollout).
+            if has_peer && rec_type == "event_msg" && payload["type"] == "token_count" {
+                let used = payload["info"]["last_token_usage"]["total_tokens"].as_f64();
+                let win = payload["info"]["model_context_window"].as_f64();
+                if let (Some(u), Some(w)) = (used, win) {
+                    if w > 0.0 {
+                        let pct = (u / w) * 100.0;
+                        let sev = if pct >= 90.0 {
+                            Some("red")
+                        } else if pct >= 75.0 {
+                            Some("amber")
+                        } else {
+                            None
+                        };
+                        if let Some(sev) = sev {
+                            latest_ctx = Some((sev, pct.round() as i64));
+                        }
+                    }
+                }
+            }
+
+            // Track errors for subscriber-gated `turn` metadata.
+            if rec_type == "event_msg"
+                && matches!(
+                    payload["type"].as_str(),
+                    Some("error" | "turn_aborted" | "patch_apply_failed")
+                )
+            {
+                had_error = true;
+            }
+
+            // 4. L005 subscriber-gated `turn` capture on `task_complete`.
+            if rec_type == "event_msg"
+                && payload["type"] == "task_complete"
+                && store
+                    .has_subscriber(sid, ItemKind::Turn, now)
+                    .unwrap_or(false)
+            {
+                let turn_id = payload["turn_id"]
+                    .as_str()
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("line-{line_offset}"));
+                let reply = payload["last_agent_message"].as_str();
+                let summary_src = last_user_prompt
+                    .as_deref()
+                    .or(reply)
+                    .unwrap_or("Codex turn");
+                let summary = turn_summary_from_prompt(summary_src, "Codex turn");
+                let body = format_turn_body(last_user_prompt.as_deref(), reply, &recent_tools);
+                let req = PublishRequest {
+                    room: room.clone(),
+                    origin: origin.clone(),
+                    kind: ItemKind::Turn,
+                    summary,
+                    data: json!({
+                        "turn_id": turn_id,
+                        "phase": "complete",
+                        "files": recent_files,
+                        "has_code_edit": !recent_files.is_empty(),
+                        "had_error": had_error,
+                    }),
+                    to: None,
+                    body: Some((BodyKind::Transcript, body)),
+                    enforce_body_cap: false,
+                    trust: Trust::Observed,
+                    event_key: format!("turn:{turn_id}:complete"),
+                    caused_by: None,
+                    observed_at: now,
+                    ttl_secs: None,
+                };
+                if store.publish(req, Some(keep)).is_ok_and(|o| o.created) {
+                    total_published += 1;
+                }
+            }
+        }
+
+        if !dead_worker {
+            if let (Some((sev, rounded)), Some(sid), Some((ref room, ref worktree))) = (
+                latest_ctx.filter(|_| (now - file_mtime) <= 120.0),
+                header.session_id.as_deref(),
+                cached_room.as_ref(),
+            ) {
+                let origin = Origin {
+                    provider: Provider::Codex,
+                    session: sid.to_string(),
+                    worktree: worktree.clone(),
+                };
+                if store.has_other_active_peer(room, sid, now).unwrap_or(false) {
+                    let req = PublishRequest {
+                        room: room.clone(),
+                        origin,
+                        kind: ItemKind::ContextState,
+                        summary: format!("Codex is at {rounded}% of its window"),
+                        data: json!({ "sev": sev, "pct": rounded }),
+                        to: None,
+                        body: None,
+                        enforce_body_cap: false,
+                        trust: Trust::Observed,
+                        event_key: format!("codex:ctx:{sev}:{rounded}"),
+                        caused_by: None,
+                        observed_at: now,
+                        ttl_secs: None,
+                    };
+                    if store.publish(req, Some(keep)).is_ok_and(|o| o.created) {
+                        total_published += 1;
+                    }
+                }
+            }
+        }
+
+        // Advance saved offset ONLY after all items from complete lines committed.
+        store.set_offset(&path_key, inode, cursor)?;
+    }
+
+    Ok(total_published)
+}
+
+fn extract_message_text(content: &Value) -> Option<String> {
+    if let Some(s) = content.as_str() {
+        let t = s.trim();
+        return (!t.is_empty()).then(|| t.to_string());
+    }
+    let arr = content.as_array()?;
+    let parts: Vec<&str> = arr
+        .iter()
+        .filter_map(|part| part["text"].as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("\n"))
+    }
+}
+
+/// Entrypoint for `csr-engine companion bridge hook codex <event>` reading stdin.
+pub fn handle_hook_stdio(keep: &Path, event: &str) -> Result<()> {
+    if event != "session-start" && !scope::is_enabled(keep) {
+        return Ok(());
+    }
+    let mut raw = String::new();
+    let _ = std::io::stdin().read_to_string(&mut raw);
+    let input: CodexHookInput = serde_json::from_str(&raw).unwrap_or_default();
+    if event == "session-start"
+        && input.agent_id.is_none()
+        && !is_subagent_source(input.source.as_deref())
+        && host::mode(&input) == store::Mode::Interactive
+    {
+        super::pane_start::start(
+            keep,
+            Provider::Codex,
+            input.session_id.as_deref(),
+            input.cwd.as_deref(),
+        );
+    }
+    let stdout = std::io::stdout();
+    let mut lock = stdout.lock();
+    let _ = handle_hook_at(keep, event, &input, &mut lock, store::now_secs());
+    Ok(())
+}
+
+/// Injectable core of [`handle_hook_stdio`] for deterministic tests.
+pub fn handle_hook_at(
+    keep: &Path,
+    event: &str,
+    input: &CodexHookInput,
+    writer: &mut impl Write,
+    now: f64,
+) -> Result<bool> {
+    if !scope::is_provider_enabled(keep, Provider::Codex)
+        || input.agent_id.is_some()
+        || is_subagent_source(input.source.as_deref())
+    {
+        return Ok(false);
+    }
+    let Some(sid) = input
+        .session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(false);
+    };
+    let agent = scope::agent_process_for_hook(Provider::Codex);
+    let turn_key = input
+        .turn_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| read_turn_key(keep, sid, &Default::default(), now));
+
+    match event {
+        "session-end" => {
+            let path = store::default_path(keep);
+            if path.is_file() {
+                host::end_session(&BridgeStore::open_for_hook(&path)?, keep, sid, now)?;
+            }
+            if let Some((room, _)) = input
+                .cwd
+                .as_deref()
+                .and_then(|cwd| scope::resolve_room(Path::new(cwd), Instant::now() + ROOM_BUDGET))
+            {
+                super::lead::ended(keep, &room, sid)?;
+            }
+            Ok(false)
+        }
+        "session-start" => {
+            if let Some((room, worktree)) = input
+                .cwd
+                .as_deref()
+                .filter(|c| !c.trim().is_empty())
+                .and_then(|c| scope::resolve_room(Path::new(c), Instant::now() + ROOM_BUDGET))
+            {
+                let store = BridgeStore::open_for_hook(&store::default_path(keep))?;
+                let origin = Origin {
+                    provider: Provider::Codex,
+                    session: sid.to_string(),
+                    worktree,
+                };
+                if host::enroll_hook(&store, &room, &origin, agent, now)? {
+                    store.note_presence(sid, host::mode(input), false, now)?;
+                }
+            }
+            Ok(false)
+        }
+        "prompt-submit" => {
+            write_turn_key(keep, sid, &turn_key);
+            let store = BridgeStore::open_for_hook(&store::default_path(keep))?;
+            if let Some((room, worktree)) = input
+                .cwd
+                .as_deref()
+                .filter(|c| !c.trim().is_empty())
+                .and_then(|c| scope::resolve_room(Path::new(c), Instant::now() + ROOM_BUDGET))
+            {
+                let origin = Origin {
+                    provider: Provider::Codex,
+                    session: sid.to_string(),
+                    worktree,
+                };
+                if host::enroll_hook(&store, &room, &origin, agent, now)? {
+                    let mut flushed = None;
+                    let delivered = super::brief::deliver_once(
+                        keep,
+                        &store,
+                        &room,
+                        &origin,
+                        host::mode(input),
+                        now,
+                        |block| {
+                            let ok = write_prompt_context(writer, block);
+                            flushed = Some(ok);
+                            ok
+                        },
+                    );
+                    if delivered || flushed.is_some() {
+                        return Ok(flushed == Some(true));
+                    }
+                }
+            }
+            let Some((block, ids)) = store.prepare_push(sid, now)? else {
+                return Ok(false);
+            };
+            if !write_prompt_context(writer, &block) {
+                return Ok(false);
+            }
+            let _ = store.mark_pushed(sid, &ids, now);
+            if !store.has_pending_addressed(sid, now).unwrap_or(true) {
+                store::clear_addressed_signal(keep, sid);
+            }
+            Ok(true)
+        }
+        "post-tool-use" => {
+            let res = store::with_addressed_signal(keep, sid, || {
+                let store = BridgeStore::open_for_hook(&store::default_path(keep))?;
+                let Some((block, item_id)) = store.prepare_mid_turn_push(sid, &turn_key, now)?
+                else {
+                    if !store.has_pending_addressed(sid, now).unwrap_or(true) {
+                        store::clear_addressed_signal(keep, sid);
+                    }
+                    return Ok(None);
+                };
+                let payload = json!({
+                    "hookSpecificOutput": {
+                        "hookEventName": "PostToolUse",
+                        "additionalContext": block,
+                    }
+                });
+                let line = format!("{payload}\n");
+                if writer.write_all(line.as_bytes()).is_err() || writer.flush().is_err() {
+                    return Ok(None);
+                }
+                let _ = store.mark_mid_turn_pushed(sid, &turn_key, &item_id, Some(keep), now);
+                Ok(Some(item_id))
+            })?;
+            Ok(res.is_some())
+        }
+        "stop" => {
+            if input.stop_hook_active == Some(true) {
+                return Ok(false);
+            }
+            let res = store::with_addressed_signal(keep, sid, || {
+                let store = BridgeStore::open_for_hook(&store::default_path(keep))?;
+                let Some((block, item_id)) = store.prepare_stop_urgent(
+                    sid,
+                    &turn_key,
+                    input.stop_hook_active == Some(true),
+                    now,
+                )?
+                else {
+                    return Ok(None);
+                };
+                let payload = json!({
+                    "decision": "block",
+                    "reason": block,
+                });
+                let line = format!("{payload}\n");
+                if writer.write_all(line.as_bytes()).is_err() || writer.flush().is_err() {
+                    return Ok(None);
+                }
+                let _ = store.mark_stop_blocked(sid, &turn_key, &item_id, Some(keep), now);
+                Ok(Some(item_id))
+            })?;
+            Ok(res.is_some())
+        }
+        _ => Ok(false),
+    }
+}
+
+fn write_prompt_context(writer: &mut impl Write, block: &str) -> bool {
+    let payload = json!({"hookSpecificOutput": {
+        "hookEventName": "UserPromptSubmit",
+        "additionalContext": block
+    }});
+    writeln!(writer, "{payload}").is_ok() && writer.flush().is_ok()
+}
+
+#[cfg(test)]
+mod prompt_output_tests {
+    #[test]
+    fn full_brief_budget_round_trips_in_one_hook_line() {
+        let block = "é\"\n".repeat(crate::bridge::brief::BRIEF_MAX_BYTES / 4);
+        assert_eq!(block.len(), 2048);
+        let mut bytes = Vec::new();
+        assert!(super::write_prompt_context(&mut bytes, &block));
+        assert_eq!(bytes.iter().filter(|&&b| b == b'\n').count(), 1);
+        let wire: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(wire["hookSpecificOutput"]["additionalContext"], block);
+    }
+}

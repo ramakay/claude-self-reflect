@@ -95,6 +95,7 @@ fn args_for(page: &str, cols: usize, rows: usize, sid: &str) -> PaneArgs {
 #[test]
 fn a_click_on_context_opens_the_figure_and_a_second_click_folds_it() {
     let (mut pane, _home) = pane_on("main", "sess-now", (100, 40));
+    pane.key("v");
     pane.frame(100, 40, NOW);
     let row = *pane
         .acts
@@ -106,7 +107,7 @@ fn a_click_on_context_opens_the_figure_and_a_second_click_folds_it() {
     assert!(pane.instrument_open.figure);
     assert_eq!(pane.view, "main");
     pane.frame(100, 40, NOW);
-    pane.click(row, 0, NOW);
+    pane.click(pane.act_row("instrument:figure").unwrap(), 0, NOW);
     assert!(!pane.instrument_open.figure);
 }
 
@@ -341,6 +342,9 @@ fn the_legend_of_these_pages_is_back_scroll_close_with_no_change_marks() {
 fn a_click_on_each_legend_label_toggles_its_live_panel() {
     for key in ["l", "t", "i"] {
         let (mut pane, _home) = pane_on("main", "sess-now", (100, 40));
+        if key == "i" {
+            pane.key("v");
+        }
         pane.frame(100, 40, NOW);
         let span = pane.acts[&39]["keys"]
             .as_array()
@@ -381,6 +385,7 @@ fn view_acts_keep_summary_and_threads_but_cannot_open_info() {
 #[test]
 fn context_rows_have_figure_actions_and_no_info_action() {
     let (mut pane, _home) = pane_on("main", "sess-now", (100, 40));
+    pane.key("v");
     pane.frame(100, 40, NOW);
     assert!(pane.acts.values().any(|a| a["key"] == "instrument:figure"));
     assert!(!pane.acts.values().any(|a| a["key"] == "view:info"));
@@ -559,7 +564,7 @@ fn the_cli_draws_the_three_pages() {
                 repo().to_str().unwrap(),
                 "--frame",
                 "--page",
-                if page == "figure" { "main" } else { page },
+                if page == "figure" { "usage" } else { page },
                 "--sid",
                 "sess-now",
                 "--cols",
@@ -579,7 +584,7 @@ fn the_cli_draws_the_three_pages() {
         let text = plain_rows(&[String::from_utf8(out.stdout).unwrap()]).concat();
         assert!(
             if page == "figure" {
-                text.contains("i fig") && text.contains("b th")
+                text.contains("i figure") && text.contains("b theme")
             } else {
                 text.contains("d back   j/k scroll   q close")
             },

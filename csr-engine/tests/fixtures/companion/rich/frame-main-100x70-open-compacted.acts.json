@@ -1,101 +1,54 @@
 {
   "0": {
-    "key": "instrument:dreams"
+    "key": "instrument:figure"
   },
   "1": {
-    "dream": "newest",
-    "key": "dream:newest",
-    "send": "Self-Reflect's dreamer asked this while you worked, quoted: “What if a frame failed while the agent was busy?” Its reasoning: “Keep the pane alive. - Catch a failing frame without losing the terminal. - Keep the heartbeat independent of the renderer. - Retry after a short backoff.”",
-    "spans": [
-      [
-        0,
-        25,
-        "helpful"
-      ],
-      [
-        25,
-        50,
-        "thought_of_it"
-      ],
-      [
-        50,
-        75,
-        "not_relevant"
-      ],
-      [
-        75,
-        100,
-        "ask_claude"
-      ]
-    ]
-  },
-  "10": {
     "key": "instrument:figure"
   },
-  "11": {
+  "2": {
     "key": "instrument:figure"
   },
-  "12": {
+  "3": {
     "key": "instrument:figure"
-  },
-  "13": {
-    "key": "instrument:figure"
-  },
-  "14": {
-    "key": "instrument:figure"
-  },
-  "15": {
-    "key": "instrument:figure"
-  },
-  "16": {
-    "key": "instrument:figure"
-  },
-  "17": {
-    "key": "instrument:figure"
-  },
-  "18": {
-    "key": "instrument:figure"
-  },
-  "19": {
-    "key": "instrument:agents"
   },
   "4": {
-    "key": "observe:3:0"
+    "key": "instrument:figure"
+  },
+  "5": {
+    "key": "instrument:figure"
   },
   "6": {
-    "key": "instrument:threads"
+    "key": "instrument:figure"
   },
   "69": {
     "key": "legend",
     "keys": [
       [
         1,
-        10,
-        "l"
+        7,
+        "v"
       ],
       [
-        12,
-        23,
-        "t"
-      ],
-      [
-        25,
-        33,
+        9,
+        17,
         "i"
       ],
       [
-        35,
-        42,
+        19,
+        26,
         "b"
       ],
       [
-        44,
-        51,
+        28,
+        35,
         "q"
       ]
     ]
   },
+  "7": {
+    "key": "instrument:figure"
+  },
   "8": {
-    "key": "instrument:changes"
+    "key": "instrument:figure"
   }
 }

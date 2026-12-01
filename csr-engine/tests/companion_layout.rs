@@ -147,6 +147,7 @@ fn act_key(pane: &Pane, row: usize) -> String {
 #[test]
 fn the_context_click_toggles_the_figure_on_the_single_surface() {
     let (_home, mut pane) = pane(100, 40);
+    pane.key("v");
     let lines = pane.frame(100, 40, NOW);
     assert_eq!(lines.len(), 40);
     assert!(!lines.iter().any(|l| plain(l).contains("Fuel")));
@@ -216,7 +217,7 @@ fn a_scrolled_drilldown_keeps_the_instrument_and_legend() {
 fn the_legend_names_live_actions_and_hides_an_empty_queue() {
     let (_home, mut pane) = pane(100, 40);
     let rows = pane.frame(100, 40, NOW);
-    assert!(plain(&rows[39]).contains("i figure"));
+    assert!(plain(&rows[39]).contains("v usage"));
     assert!(plain(&rows[39]).contains("b theme"));
     assert!(!plain(&rows[39]).contains("dream now"));
     let act = &pane.acts[&39];
@@ -240,6 +241,7 @@ fn the_legend_names_live_actions_and_hides_an_empty_queue() {
 fn narrow_text_stacks_the_same_live_instrument_facts() {
     let (_home, mut pane) = pane(23, 40);
     pane.pixels = false;
+    pane.key("v");
     let rows = pane.frame(23, 40, NOW);
     let text = rows.iter().map(|l| plain(l)).collect::<Vec<_>>().join("\n");
     for fact in ["CTX 78k/1M", "7D 62%", "5H 41%"] {
@@ -252,6 +254,7 @@ fn narrow_text_stacks_the_same_live_instrument_facts() {
 #[test]
 fn narrow_context_click_opens_the_figure_in_place() {
     let (_home, mut pane) = pane(23, 40);
+    pane.key("v");
     pane.pixels = false;
     pane.frame(23, 40, NOW);
     let row = *pane
@@ -264,7 +267,7 @@ fn narrow_context_click_opens_the_figure_in_place() {
     assert!(pane.instrument_open.figure);
     assert_eq!(pane.view, "main");
     pane.frame(23, 40, NOW);
-    pane.click(row, 0, NOW);
+    pane.click(pane.act_row("instrument:figure").unwrap(), 0, NOW);
     assert!(!pane.instrument_open.figure);
 }
 

@@ -17,7 +17,7 @@ fn args_with(mode: &str, sid: &str) -> PaneArgs {
         repo().to_str().unwrap(),
         mode,
         "--page",
-        "main",
+        "usage",
         "--cols",
         "44",
         "--rows",

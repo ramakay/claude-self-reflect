@@ -1,0 +1,1055 @@
+//! SUBAGENTS1 S2: subagents are worker rows under their lead on the Home card, the Bridge page
+//! node map and `bridge ps`. T8 and T9 of `.plans/bridge-card/subagents1/DESIGN.md`.
+use csr_engine::bridge::{
+    agents::{AgentKey, AgentRecord},
+    item::{ItemKind, Origin, Provider, Trust},
+    scope,
+    store::{self, BridgeStore, PublishRequest},
+};
+use csr_engine::companion::{
+    bridge_view::load_snapshot,
+    cli::PaneArgs,
+    pane::Pane,
+    paths::Paths,
+    png,
+    render::{kitty, theme::Theme},
+};
+use csr_engine::storage::Storage;
+use serde_json::{json, Value};
+use std::{
+    collections::BTreeSet,
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+    time::{Duration, Instant},
+};
+
+const VIEWER: &str = "viewer-claude";
+const RUN: &str = "0ae18241-02f2-4048-be31-204ba55e4455";
+const SUB: &str = "Claude Code (Opus) · subagent · ";
+const CELL: (u32, u32) = (26, 58);
+
+/// How a child reads at `now`: seconds since it started, since it was last seen, and since it
+/// finished.
+#[derive(Clone, Copy)]
+struct Age(f64, f64, Option<f64>);
+const WORKING: Age = Age(720., 10., None);
+const QUIET: Age = Age(900., 240., None);
+const DONE: Age = Age(900., 60., Some(40.));
+
+struct Fx {
+    home: tempfile::TempDir,
+    paths: Paths,
+    repo: PathBuf,
+    room: String,
+    worktree: String,
+    db: BridgeStore,
+    now: f64,
+}
+
+impl Fx {
+    /// A git repo with an enrolled, live viewer and the Neon reader, plus `peers` as
+    /// `(session, provider)`.
+    fn new(peers: &[(&str, Provider)]) -> Self {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths::new(home.path().to_path_buf());
+        let repo = home.path().join("repo");
+        let mut git = Command::new("git");
+        for (key, _) in std::env::vars_os().filter(|(k, _)| k.to_string_lossy().starts_with("GIT_"))
+        {
+            git.env_remove(key);
+        }
+        assert!(git
+            .args(["init", "-q"])
+            .arg(&repo)
+            .status()
+            .unwrap()
+            .success());
+        let now = store::now_secs().ceil() + 2.;
+        scope::set_enabled(
+            &paths.keep,
+            true,
+            "test",
+            &[Provider::Claude, Provider::Codex, Provider::Agy],
+        )
+        .unwrap();
+        Storage::open(&paths.db).unwrap();
+        let (room, worktree) =
+            scope::resolve_room(&repo, Instant::now() + Duration::from_secs(5)).unwrap();
+        let db = BridgeStore::open(&store::default_path(&paths.keep)).unwrap();
+        let proc = scope::proc_info(std::process::id()).unwrap();
+        let live = Some((proc.pid, proc.started_at_us));
+        let fx = Self {
+            home,
+            paths,
+            repo,
+            room,
+            worktree,
+            db,
+            now,
+        };
+        store::explicit_join(&fx.db, &fx.room, &fx.origin(VIEWER), live, now - 30.).unwrap();
+        for &(session, provider) in peers {
+            let origin = Origin {
+                provider,
+                session: session.into(),
+                worktree: fx.worktree.clone(),
+            };
+            store::explicit_join(&fx.db, &fx.room, &origin, live, now - 60.).unwrap();
+        }
+        fs::write(fx.paths.keep.join("reader"), "neon").unwrap();
+        let looks = fx.paths.keep.join("neon/looks");
+        fs::create_dir_all(&looks).unwrap();
+        fs::write(
+            looks.join(format!("{VIEWER}.json")),
+            json!({"at": now - 8400.}).to_string(),
+        )
+        .unwrap();
+        fx
+    }
+
+    fn origin(&self, session: &str) -> Origin {
+        Origin {
+            provider: Provider::Claude,
+            session: session.into(),
+            worktree: self.worktree.clone(),
+        }
+    }
+
+    /// The viewer is the room lead, so its node reads `lead`.
+    fn viewer_leads(&self) {
+        let lead = self.origin(VIEWER);
+        let records = self.paths.keep.join("bridge-leads");
+        fs::create_dir_all(&records).unwrap();
+        fs::write(
+            records.join(blake3::hash(self.room.as_bytes()).to_hex().as_str()),
+            json!({
+                "lead": lead,
+                "info": {"origin": lead, "harness": "Claude Code", "model": "Opus", "role": "lead",
+                         "label": "Claude Code (Opus)"},
+                "observers": {}, "since": self.now, "ended": false, "handoff": "Fixture",
+                "pending": false, "closing_note": "", "launchers": {}
+            })
+            .to_string(),
+        )
+        .unwrap();
+    }
+
+    /// One child of the viewer. The parent is live, so the row must be written.
+    fn child(&self, id: &str, description: &str, age: Age) {
+        let mut rec = AgentRecord::new(
+            AgentKey {
+                parent_session: VIEWER.into(),
+                agent_id: id.into(),
+            },
+            Provider::Claude,
+            self.room.clone(),
+            self.now,
+        );
+        rec.description = Some(description.into());
+        rec.agent_type = Some("general-purpose".into());
+        rec.model = Some("claude-opus-5-5".into());
+        rec.started_at = self.now - age.0;
+        rec.last_seen = self.now - age.1;
+        rec.finished_at = age.2.map(|done| self.now - done);
+        assert!(
+            self.db.upsert_agent(&rec).unwrap(),
+            "child {id} not written"
+        );
+    }
+
+    fn args(&self) -> PaneArgs {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct Args {
+            #[command(flatten)]
+            pane: PaneArgs,
+        }
+        Args::parse_from([
+            "test",
+            "--repo",
+            self.repo.to_str().unwrap(),
+            "--sid",
+            VIEWER,
+            "--frame",
+            "--cols",
+            "35",
+            "--rows",
+            "30",
+        ])
+        .pane
+    }
+
+    fn pane(&self, theme: Theme) -> Pane {
+        kitty::set_cell_override(Some(CELL));
+        let mut pane = Pane::new(self.paths.clone(), &self.args());
+        pane.theme = theme;
+        pane.pixels = true;
+        pane.enable_cards();
+        pane
+    }
+
+    fn keep(&self) -> &Path {
+        &self.paths.keep
+    }
+}
+
+fn runs(pane: &mut Pane, at: f64) -> Vec<String> {
+    pane.frame(35, 30, at);
+    pane.instrument_metrics
+        .as_ref()
+        .expect("instrument metrics")
+        .text_runs
+        .iter()
+        .map(|run| run.4.clone())
+        .collect()
+}
+
+/// Draw Home then the Bridge page, optionally saving the pictures.
+fn pages(fx: &Fx, theme: Theme, case: &str) -> (Vec<String>, Vec<String>) {
+    let mut pane = fx.pane(theme);
+    let mut out = Vec::new();
+    for page in ["home", "bridge"] {
+        if page == "bridge" {
+            pane.key("g");
+        }
+        let shown = runs(&mut pane, fx.now);
+        if let Some(dir) = std::env::var_os("CSR_SUBAGENTS_PNG") {
+            let lines = pane.frame(35, 30, fx.now);
+            let image = png::compose(&lines, &pane.placed, 35, 30, CELL, theme).unwrap();
+            let color = if theme == Theme::Dark {
+                "dark"
+            } else {
+                "light"
+            };
+            image
+                .save(Path::new(&dir).join(format!("{case}-{page}-{color}.png")))
+                .unwrap();
+        }
+        out.push(shown);
+    }
+    kitty::set_cell_override(None);
+    let bridge = out.pop().unwrap();
+    (out.pop().unwrap(), bridge)
+}
+
+fn rows_of(shown: &[String]) -> Vec<&str> {
+    shown
+        .iter()
+        .map(String::as_str)
+        .filter(|s| s.starts_with(SUB))
+        .collect()
+}
+
+#[test]
+fn t8_lead_with_three_children_says_3_sub_and_draws_three_rows() {
+    let fx = Fx::new(&[]);
+    fx.viewer_leads();
+    fx.child("a1", "Reel worker Hypit", WORKING);
+    fx.child("a2", "Cover collage worker", QUIET);
+    fx.child("a3", "Fetch pricing pages", DONE);
+    for theme in [Theme::Dark, Theme::Light] {
+        let (home, bridge) = pages(&fx, theme, "three");
+        assert!(
+            home.iter().any(|s| s == "lead · 3 sub"),
+            "Home lacks `lead · 3 sub`: {home:?}"
+        );
+        assert!(
+            !home.iter().any(|s| s.contains(SUB)),
+            "Home must count children, not list them: {home:?}"
+        );
+        assert_eq!(rows_of(&bridge).len(), 3, "{bridge:?}");
+        for state in ["working · 12m", "quiet · 4m", "done · 40s"] {
+            assert!(bridge.iter().any(|s| s == state), "{state}: {bridge:?}");
+        }
+        assert!(
+            !bridge.iter().any(|s| s.contains("more subagents")),
+            "{bridge:?}"
+        );
+    }
+}
+
+#[test]
+fn t8_a_lone_lead_with_a_child_is_not_compact() {
+    let fx = Fx::new(&[]);
+    fx.viewer_leads();
+    let (home, _) = pages(&fx, Theme::Dark, "alone");
+    assert!(
+        home.iter().any(|s| s.contains("no other agents")),
+        "no children: the Home card stays compact: {home:?}"
+    );
+    fx.child("a1", "Reel worker Hypit", WORKING);
+    let (home, _) = pages(&fx, Theme::Dark, "alone");
+    assert!(
+        !home.iter().any(|s| s.contains("no other agents")),
+        "a lead with a live child is not alone: {home:?}"
+    );
+    assert!(home.iter().any(|s| s == "lead · 1 sub"), "{home:?}");
+}
+
+#[test]
+fn t8_five_children_draw_three_rows_and_a_fold_line() {
+    let fx = Fx::new(&[]);
+    fx.viewer_leads();
+    for (i, desc) in ["One", "Two", "Three", "Four", "Five"].iter().enumerate() {
+        fx.child(&format!("a{i}"), desc, if i < 2 { WORKING } else { QUIET });
+    }
+    let (home, bridge) = pages(&fx, Theme::Dark, "five");
+    assert!(home.iter().any(|s| s == "lead · 5 sub"), "{home:?}");
+    assert_eq!(rows_of(&bridge).len(), 3, "{bridge:?}");
+    assert!(
+        bridge.iter().any(|s| s == "+2 more subagents"),
+        "fold line missing: {bridge:?}"
+    );
+    // Working children come first.
+    let states: Vec<&str> = bridge
+        .iter()
+        .map(String::as_str)
+        .filter(|s| s.starts_with("working ·") || s.starts_with("quiet ·"))
+        .collect();
+    assert_eq!(
+        states[..2],
+        ["working · 12m", "working · 12m"],
+        "{states:?}"
+    );
+}
+
+#[test]
+fn t8_children_never_change_the_drawn_nodes() {
+    let peers = [
+        ("peer-codex", Provider::Codex),
+        ("peer-claude-a", Provider::Claude),
+        ("peer-claude-b", Provider::Claude),
+        ("peer-agy", Provider::Agy),
+        ("peer-codex-b", Provider::Codex),
+    ];
+    let fx = Fx::new(&peers);
+    fx.viewer_leads();
+    let nodes = |at: f64| {
+        let snapshot = load_snapshot(fx.keep(), &fx.repo, VIEWER, at).with_card(
+            &fx.paths,
+            &fx.repo,
+            VIEWER,
+            &Value::Null,
+            &Value::Null,
+            at,
+        );
+        let card = snapshot.card;
+        let names: Vec<_> = card
+            .nodes
+            .iter()
+            .map(|n| (n.name.clone(), n.is_self, n.sessions.clone()))
+            .collect();
+        (names, card.folded_nodes, card.agent_count)
+    };
+    let strip = |shown: Vec<String>| -> BTreeSet<String> {
+        shown
+            .into_iter()
+            .map(|s| match s.rsplit_once(" · ") {
+                Some((head, tail)) if tail.ends_with(" sub") => head.to_owned(),
+                _ => s,
+            })
+            .filter(|s| !s.starts_with(SUB) && !s.contains("more subagents"))
+            .filter(|s| {
+                !["working · ", "quiet · ", "done · "]
+                    .iter()
+                    .any(|p| s.starts_with(p))
+            })
+            .collect()
+    };
+    let before = nodes(fx.now);
+    let (home0, bridge0) = pages(&fx, Theme::Dark, "nodes0");
+    assert!(
+        before.0.iter().any(|(label, ..)| label.contains("Neon")),
+        "the Neon reader must be drawn: {before:?}"
+    );
+    assert!(before.0.iter().any(|(_, is_self, _)| *is_self));
+    for (i, state) in [WORKING, WORKING, QUIET, DONE].into_iter().enumerate() {
+        fx.child(&format!("a{i}"), &format!("Worker {i}"), state);
+    }
+    let after = nodes(fx.now);
+    assert_eq!(before, after, "children changed the node list");
+    let (home4, bridge4) = pages(&fx, Theme::Dark, "nodes4");
+    assert!(home4.iter().any(|s| s.ends_with(" · 4 sub")), "{home4:?}");
+    assert!(
+        bridge4.iter().any(|s| s.ends_with("lead · 4 sub")),
+        "the Bridge map's lead line carries the count: {bridge4:?}"
+    );
+    assert_eq!(strip(home0), strip(home4), "Home nodes changed");
+    assert_eq!(strip(bridge0), strip(bridge4), "Bridge nodes changed");
+}
+
+#[test]
+fn t8_children_redraw_on_the_minute_and_leave_two_minutes_after_finishing() {
+    let fx = Fx::new(&[]);
+    fx.viewer_leads();
+    fx.child("a1", "Cover collage worker", QUIET);
+    fx.child("a2", "Fetch pricing pages", DONE);
+    let mut pane = fx.pane(Theme::Dark);
+    pane.key("g");
+    let shown = runs(&mut pane, fx.now);
+    assert!(shown.iter().any(|s| s == "quiet · 4m"), "{shown:?}");
+    assert!(shown.iter().any(|s| s == "done · 40s"), "{shown:?}");
+    let shown = runs(&mut pane, fx.now + 60.5);
+    assert!(
+        shown.iter().any(|s| s == "quiet · 5m"),
+        "missed the minute: {shown:?}"
+    );
+    assert!(shown.iter().any(|s| s == "done · 1m"), "{shown:?}");
+    // Done at now-40s: it leaves the pane 120 s after finishing.
+    let shown = runs(&mut pane, fx.now + 81.);
+    assert!(
+        !shown.iter().any(|s| s.starts_with("done ·")),
+        "a finished child must leave after 2 minutes: {shown:?}"
+    );
+    assert_eq!(rows_of(&shown).len(), 1, "{shown:?}");
+    kitty::set_cell_override(None);
+}
+
+#[test]
+fn t8_a_child_item_names_the_child_in_its_headline() {
+    let fx = Fx::new(&[]);
+    let publish = |event_key: &str, data: Value, at: f64| {
+        fx.db
+            .publish(
+                PublishRequest {
+                    room: fx.room.clone(),
+                    origin: fx.origin(VIEWER),
+                    kind: ItemKind::FileChanged,
+                    summary: "Edited src/lib.rs".into(),
+                    data,
+                    to: None,
+                    body: None,
+                    enforce_body_cap: false,
+                    trust: Trust::Observed,
+                    event_key: event_key.into(),
+                    caused_by: None,
+                    observed_at: at,
+                    ttl_secs: None,
+                },
+                None,
+            )
+            .unwrap();
+    };
+    publish("parent", json!({}), fx.now - 20.);
+    publish(
+        "child",
+        json!({"agent": {"id": "a1", "type": "general-purpose", "desc": "Reel worker Hypit", "depth": 1}}),
+        fx.now - 10.,
+    );
+    let snapshot = load_snapshot(fx.keep(), &fx.repo, VIEWER, fx.now);
+    let headlines: Vec<&str> = snapshot.rows.iter().map(|r| r.headline.as_str()).collect();
+    assert!(
+        headlines.contains(&"Claude edited src/lib.rs"),
+        "{headlines:?}"
+    );
+    assert!(
+        headlines.contains(&"Claude subagent (Reel worker Hypit) edited src/lib.rs"),
+        "{headlines:?}"
+    );
+    assert!(snapshot
+        .rows
+        .iter()
+        .all(|r| r.headline.starts_with(&r.origin_label)));
+}
+
+// T9: `bridge ps`.
+
+fn cli(fx: &Fx, args: &[&str]) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_csr-engine"))
+        .env("HOME", fx.home.path())
+        .env("CODEX_HOME", fx.home.path().join(".codex"))
+        .env_remove("CSR_BRIDGE_RUN")
+        .env_remove("CSR_NO_BRIDGE")
+        .env_remove("CLAUDE_CODE_SESSION_ID")
+        .current_dir(&fx.repo)
+        .args(["companion", "bridge"])
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+fn ps_json(fx: &Fx) -> Vec<Value> {
+    let out = cli(fx, &["ps", "--json"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    serde_json::from_slice::<Value>(&out.stdout)
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .clone()
+}
+
+/// One live Codex run in the room, written the way `bridge run` leaves it.
+fn live_run(fx: &Fx) {
+    let proc = scope::proc_info(std::process::id()).unwrap();
+    let dir = fx.home.path().join("run");
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("brief.md"), "## Build\n1. Build the pane\n").unwrap();
+    let run = json!({
+        "id": RUN, "lane": "sol", "worktree": fx.repo, "directory": dir, "label": "BRX2",
+        "room": fx.room, "lead": fx.origin(VIEWER), "task_key": "fixture",
+        "conversation": "peer-codex", "provider": "codex", "model": "", "created": fx.now - 2400.,
+        "pid": proc.pid, "start": proc.started_at_us, "argv": "", "state": "running",
+        "detail": "", "last_item": "", "grants": [], "before": [], "after": [], "attempt": 1
+    });
+    for path in [
+        dir.join("state.json"),
+        fx.keep()
+            .join("bridge-control")
+            .join(RUN)
+            .join("state.json"),
+    ] {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, run.to_string()).unwrap();
+    }
+}
+
+#[test]
+fn t9_ps_lists_children_after_the_runs_and_leaves_run_rows_alone() {
+    let fx = Fx::new(&[]);
+    fx.viewer_leads();
+    live_run(&fx);
+    let before = ps_json(&fx);
+    assert_eq!(before.len(), 1, "{before:?}");
+    assert!(
+        before[0].get("kind").is_none(),
+        "run rows stay as they were"
+    );
+    let text_before = String::from_utf8(cli(&fx, &["ps"]).stdout).unwrap();
+    assert!(!text_before.lines().any(|l| l.starts_with("sub ")));
+
+    for (i, state) in [WORKING, WORKING, QUIET, DONE, DONE]
+        .into_iter()
+        .enumerate()
+    {
+        fx.child(&format!("agent-{i}"), &format!("Worker {i}"), state);
+    }
+    let rows = ps_json(&fx);
+    let (subs, runs): (Vec<_>, Vec<_>) = rows.iter().partition(|r| r["kind"] == "subagent");
+    assert_eq!(subs.len(), 5, "{rows:?}");
+    assert_eq!(runs, before.iter().collect::<Vec<_>>(), "run rows changed");
+    // Children come after the runs.
+    assert!(rows[..1].iter().all(|r| r["kind"] != "subagent"));
+    // Every key a run row has is on every child, so an old reader of the array does not fail.
+    let keys: BTreeSet<_> = before[0].as_object().unwrap().keys().cloned().collect();
+    for sub in &subs {
+        let have: BTreeSet<_> = sub.as_object().unwrap().keys().cloned().collect();
+        assert!(
+            keys.is_subset(&have),
+            "missing {:?}",
+            keys.difference(&have)
+        );
+        assert_eq!(sub["lead"]["session"], VIEWER);
+        assert_eq!(sub["worker"], "claude");
+        assert!(sub["worker_label"].as_str().unwrap().starts_with(SUB));
+    }
+    let live: Vec<_> = subs.iter().filter(|s| s["live"] == true).collect();
+    assert_eq!(live.len(), 3, "done children are not live");
+    assert!(subs.iter().any(|s| s["state"] == "done"));
+    assert!(runs.iter().all(|r| r["live"] == true));
+
+    let text = String::from_utf8(cli(&fx, &["ps"]).stdout).unwrap();
+    let lines: Vec<_> = text.lines().collect();
+    let first_sub = lines.iter().position(|l| l.starts_with("sub ")).unwrap();
+    assert_eq!(
+        lines.iter().filter(|l| l.starts_with("sub ")).count(),
+        5,
+        "{text}"
+    );
+    assert!(
+        lines[..first_sub].iter().all(|l| l.starts_with("sol ")),
+        "{text}"
+    );
+    assert!(lines[first_sub].contains("agent-"), "{text}");
+    assert!(
+        lines[first_sub].contains(SUB.trim_end_matches(" · ")),
+        "{text}"
+    );
+}
+
+#[test]
+fn t9_ps_with_no_database_prints_the_runs_and_creates_nothing() {
+    let fx = Fx::new(&[]);
+    live_run(&fx);
+    let db = store::default_path(fx.keep());
+    for suffix in ["", "-wal", "-shm"] {
+        let mut name = db.clone().into_os_string();
+        name.push(suffix);
+        let _ = fs::remove_file(name);
+    }
+    let rows = ps_json(&fx);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert!(!db.exists(), "ps must not create bridge.db");
+}
+
+// S2b: background tasks, who leads, header words, whose peer it is.
+
+const SECRET: &str = "SECRET_TOKEN_123";
+
+/// A Claude Code 2.1.332 transcript for `session`: `started` background shells (a Bash tool_use
+/// carrying a command, then the tool result with `backgroundTaskId`), then a `<task-notification>`
+/// with a status for each id in `ended`. Last written `age` seconds ago.
+fn transcript(fx: &Fx, session: &str, started: usize, ended: &[usize], age: f64) {
+    let mut lines = Vec::new();
+    for n in 1..=started {
+        lines.push(
+            json!({"type": "assistant", "message": {"role": "assistant", "content": [
+            {"type": "tool_use", "id": format!("toolu_{n}"), "name": "Bash",
+             "input": {"command": format!("sleep 999 # {SECRET}"), "run_in_background": true}}]}}),
+        );
+        lines.push(json!({"type": "user", "message": {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": format!("toolu_{n}"), "content": "started"}]},
+            "toolUseResult": {"stdout": "", "interrupted": false, "backgroundTaskId": format!("bgtask{n}")}}));
+    }
+    for n in ended {
+        lines.push(json!({"type": "user", "message": {"role": "user", "content": format!(
+            "<task-notification>\n<task-id>bgtask{n}</task-id>\n<tool-use-id>toolu_{n}</tool-use-id>\n\
+             <output-file>/tmp/x</output-file>\n<status>completed</status>\n\
+             <summary>Background command \"sleep 999 # {SECRET}\" completed (exit code 0)</summary>\n\
+             </task-notification>")},
+            "origin": {"kind": "task-notification"}}));
+    }
+    let dir = fx.paths.projects.join("-fixture-project");
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(format!("{session}.jsonl"));
+    let text: Vec<String> = lines.iter().map(Value::to_string).collect();
+    fs::write(&path, text.join("\n") + "\n").unwrap();
+    let at = std::time::SystemTime::now() - Duration::from_secs_f64(age);
+    fs::File::open(&path).unwrap().set_modified(at).unwrap();
+}
+
+#[test]
+fn s2b_bg_shells_count_on_the_lead_line_and_never_show_a_command() {
+    let fx = Fx::new(&[]);
+    fx.viewer_leads();
+    fx.child("a1", "Reel worker Hypit", WORKING);
+    fx.child("a2", "Cover collage worker", QUIET);
+    transcript(&fx, VIEWER, 3, &[2], 30.);
+    for theme in [Theme::Dark, Theme::Light] {
+        let (home, bridge) = pages(&fx, theme, "bg");
+        assert!(
+            home.iter().any(|s| s == "lead · 2 sub · 2 bg"),
+            "Home lacks `lead · 2 sub · 2 bg`: {home:?}"
+        );
+        // The map's smaller line opens with "vendor · model" for a named session (T1.6).
+        assert!(
+            bridge.iter().any(|s| s.ends_with("lead · 2 sub · 2 bg")),
+            "the Bridge page draws `2 bg` on the lead's role line: {bridge:?}"
+        );
+        for run in home.iter().chain(&bridge) {
+            assert!(!run.contains(SECRET), "a command reached the pane: {run}");
+            assert!(
+                !run.contains("sleep 999"),
+                "a command reached the pane: {run}"
+            );
+        }
+    }
+}
+
+#[test]
+fn s2c_a_command_moved_to_the_background_after_its_timeout_counts_too() {
+    let fx = Fx::new(&[]);
+    fx.viewer_leads();
+    // One explicit background shell, two commands moved to the background by the timeout
+    // (the id is only in the tool result's words), one of the moved ones then finished.
+    transcript(&fx, VIEWER, 1, &[], 30.);
+    let path = fx
+        .paths
+        .projects
+        .join("-fixture-project")
+        .join(format!("{VIEWER}.jsonl"));
+    let mut text = fs::read_to_string(&path).unwrap();
+    for n in 1..=2 {
+        text.push_str(
+            &json!({"type": "user", "message": {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": format!("toolu_m{n}"), "content": format!(
+                "Command did not complete within its 120s timeout and was moved to the background \
+                 (ID: mvtask{n}). Output is being written to: /tmp/{SECRET}.output. You will be \
+                 notified when it completes.")}]}})
+            .to_string(),
+        );
+        text.push('\n');
+    }
+    text.push_str(
+        &json!({"type": "user", "message": {"role": "user", "content": format!(
+        "<task-notification>\n<task-id>mvtask1</task-id>\n<status>failed</status>\n\
+         <summary>{SECRET}</summary>\n</task-notification>")},
+        "origin": {"kind": "task-notification"}})
+        .to_string(),
+    );
+    text.push('\n');
+    fs::write(&path, text).unwrap();
+    let (home, bridge) = pages(&fx, Theme::Dark, "bg-moved");
+    assert!(home.iter().any(|s| s == "lead · 2 bg"), "{home:?}");
+    for run in home.iter().chain(&bridge) {
+        assert!(
+            !run.contains(SECRET),
+            "a command or path reached the pane: {run}"
+        );
+    }
+}
+
+#[test]
+fn s2b_a_lead_with_bg_shells_and_no_children_says_so() {
+    let fx = Fx::new(&[]);
+    fx.viewer_leads();
+    transcript(&fx, VIEWER, 3, &[], 30.);
+    let (home, _) = pages(&fx, Theme::Dark, "bg-only");
+    assert!(home.iter().any(|s| s == "lead · 3 bg"), "{home:?}");
+}
+
+#[test]
+fn s2b_a_killed_session_stops_counting_ten_minutes_after_its_last_write() {
+    let fx = Fx::new(&[]);
+    fx.viewer_leads();
+    fx.child("a1", "Reel worker Hypit", WORKING);
+    transcript(&fx, VIEWER, 3, &[1], 11. * 60.);
+    let (home, bridge) = pages(&fx, Theme::Dark, "bg-killed");
+    assert!(home.iter().any(|s| s == "lead · 1 sub"), "{home:?}");
+    assert!(
+        !home.iter().chain(&bridge).any(|s| s.ends_with(" bg")),
+        "a session silent for 11 minutes holds no bg tasks"
+    );
+}
+
+/// The room lead is the Codex session `peer-codex`. `ended`: its record says the lead ended,
+/// as a headless `codex exec` lead does after every turn. It is still the lead.
+fn codex_lead(fx: &Fx, ended: bool) {
+    let lead = Origin {
+        provider: Provider::Codex,
+        session: "peer-codex".into(),
+        worktree: fx.worktree.clone(),
+    };
+    let records = fx.keep().join("bridge-leads");
+    fs::create_dir_all(&records).unwrap();
+    fs::write(
+        records.join(blake3::hash(fx.room.as_bytes()).to_hex().as_str()),
+        json!({
+            "lead": lead,
+            "info": {"origin": lead, "harness": "Codex", "model": "gpt-6-astra", "role": "lead",
+                     "label": "Codex (gpt-6-astra)"},
+            "observers": {}, "since": fx.now, "ended": ended, "handoff": "Fixture",
+            "pending": false, "closing_note": "", "launchers": {}
+        })
+        .to_string(),
+    )
+    .unwrap();
+}
+
+/// Room lead Codex, viewer Claude: the Codex node says `lead`; the viewer says `you are here`.
+fn check_codex_lead(fx: &Fx, case: &str) {
+    for theme in [Theme::Dark, Theme::Light] {
+        let (home, bridge) = pages(fx, theme, case);
+        assert!(
+            bridge.iter().any(|s| s.ends_with("Codex (Astra) · lead")),
+            "the Codex lead needs its lead word in Nodes: {bridge:?}"
+        );
+        assert!(bridge.iter().any(|s| s == "you are here"), "{bridge:?}");
+        // A named node's map line is "<vendor> · <model> · lead" (T1.6).
+        assert_eq!(
+            (bridge.iter())
+                .filter(|s| *s == "lead" || s.ends_with(" · lead") && !s.contains(" (Astra)"))
+                .count(),
+            1,
+            "one lead marker on the map, on the Codex node: {bridge:?}"
+        );
+        assert!(
+            !home.iter().any(|s| s == "this session · lead"),
+            "the viewer is not the lead: {home:?}"
+        );
+        assert!(
+            home.iter().any(|s| s == "lead"),
+            "Home draws the lead word on the Codex node: {home:?}"
+        );
+    }
+}
+
+#[test]
+fn s2b_the_room_lead_draws_lead_and_the_viewer_does_not() {
+    for ended in [false, true] {
+        let fx = Fx::new(&[("peer-codex", Provider::Codex)]);
+        codex_lead(&fx, ended);
+        check_codex_lead(&fx, "lead-codex");
+    }
+}
+
+#[test]
+fn s2b_a_room_with_no_lead_record_draws_no_lead_word() {
+    let fx = Fx::new(&[("peer-codex", Provider::Codex)]);
+    let (home, bridge) = pages(&fx, Theme::Dark, "no-lead");
+    for shown in [&home, &bridge] {
+        assert!(
+            !shown.iter().any(|s| s == "lead" || s.ends_with(" · lead")),
+            "no lead record, no lead word: {shown:?}"
+        );
+    }
+    // The viewer is the root, as before.
+    let mut pane = fx.pane(Theme::Dark);
+    pane.key("g");
+    runs(&mut pane, fx.now);
+    assert!(top_of(&pane, "you are here") < top_of(&pane, "Codex"));
+    kitty::set_cell_override(None);
+}
+
+/// The top of the first run with these words on the Bridge page.
+fn top_of(pane: &Pane, words: &str) -> f32 {
+    pane.instrument_metrics
+        .as_ref()
+        .unwrap()
+        .text_runs
+        .iter()
+        .filter(|run| run.4 == words)
+        .map(|run| run.1)
+        .fold(f32::MAX, f32::min)
+}
+
+#[test]
+fn milestone_t1_2_lead_root_you_are_here() {
+    // An ended lead record is still the lead: the root, with the viewer a child.
+    let fx = Fx::new(&[("peer-codex", Provider::Codex)]);
+    codex_lead(&fx, true);
+    for theme in [Theme::Dark, Theme::Light] {
+        let mut pane = fx.pane(theme);
+        pane.key("g");
+        let shown = runs(&mut pane, fx.now);
+        // Map nodes are captioned by session name (T1.6). The header names the viewer too, at
+        // the top of the page, so the viewer's map caption is its lowest run.
+        let lead = top_of(&pane, "codex-peer");
+        let viewer = (pane.instrument_metrics.as_ref().unwrap().text_runs.iter())
+            .filter(|run| run.4 == "claude-view")
+            .map(|run| run.1)
+            .fold(f32::MIN, f32::max);
+        let here = top_of(&pane, "you are here");
+        assert!(
+            lead < viewer,
+            "the Codex lead is the root, above the viewer ({lead} vs {viewer}): {shown:?}"
+        );
+        assert!(
+            here > lead && (here - viewer).abs() < 40.,
+            "`you are here` marks the viewer below the lead ({lead} {here} {viewer}): {shown:?}"
+        );
+    }
+    kitty::set_cell_override(None);
+    // The viewer leads: it stays the root.
+    let fx = Fx::new(&[("peer-codex", Provider::Codex)]);
+    fx.viewer_leads();
+    let mut pane = fx.pane(Theme::Dark);
+    pane.key("g");
+    let shown = runs(&mut pane, fx.now);
+    // A named node's role line opens with "vendor · model" (T1.6): "Claude · Opus · lead".
+    let here = top_of(&pane, "you are here");
+    let lead = (pane.instrument_metrics.as_ref().unwrap().text_runs.iter())
+        .filter(|run| run.4 == "lead" || run.4.ends_with(" · lead"))
+        .map(|run| run.1)
+        .fold(f32::MAX, f32::min);
+    assert!(
+        here < top_of(&pane, "Codex"),
+        "the viewer that leads is the root: {shown:?}"
+    );
+    // One node carries both words: `lead` sits under the same icon as `you are here`.
+    assert_eq!(shown.iter().filter(|s| *s == "you are here").count(), 1);
+    assert!(
+        lead > here && lead - here < 90.,
+        "one node carries `lead` and `you are here` ({here} {lead}): {shown:?}"
+    );
+    kitty::set_cell_override(None);
+}
+
+#[test]
+fn s2b_a_room_lead_that_is_not_enrolled_is_still_drawn_as_lead() {
+    for ended in [false, true] {
+        let fx = Fx::new(&[]);
+        codex_lead(&fx, ended);
+        check_codex_lead(&fx, "lead-unenrolled");
+    }
+}
+
+/// A Claude transcript whose newest assistant entry runs `model`.
+fn model_transcript(fx: &Fx, session: &str, model: &str) {
+    let dir = fx.paths.projects.join("-fixture-project");
+    fs::create_dir_all(&dir).unwrap();
+    let line = json!({"type": "assistant",
+        "message": {"role": "assistant", "model": model, "content": []}});
+    fs::write(dir.join(format!("{session}.jsonl")), format!("{line}\n")).unwrap();
+}
+
+#[test]
+fn milestone_t1_3_nodes_group_under_their_open_task_and_its_lead() {
+    let fx = Fx::new(&[("peer-codex", Provider::Codex), ("peer-agy", Provider::Agy)]);
+    fx.viewer_leads();
+    let publish =
+        |kind: ItemKind, from: Provider, session: &str, to: &str, summary: &str, at: f64| {
+            fx.db
+                .publish(
+                    PublishRequest {
+                        room: fx.room.clone(),
+                        origin: Origin {
+                            provider: from,
+                            session: session.into(),
+                            worktree: fx.worktree.clone(),
+                        },
+                        kind,
+                        summary: summary.into(),
+                        data: json!({}),
+                        to: Some(to.into()),
+                        body: None,
+                        enforce_body_cap: false,
+                        trust: Trust::Observed,
+                        event_key: format!("{session}-{summary}"),
+                        caused_by: None,
+                        observed_at: at,
+                        ttl_secs: None,
+                    },
+                    None,
+                )
+                .unwrap();
+        };
+    let team = "Build the pane · led by Claude Code (Opus)";
+    // No task yet: no heading, the list is as before.
+    let (_, bridge) = pages(&fx, Theme::Dark, "teams-none");
+    assert!(
+        !bridge.iter().any(|s| s.contains(" · led by ")),
+        "{bridge:?}"
+    );
+    assert!(!bridge.iter().any(|s| s == "Other"), "{bridge:?}");
+
+    publish(
+        ItemKind::Task,
+        Provider::Claude,
+        VIEWER,
+        "peer-codex",
+        "Build the pane",
+        fx.now - 60.,
+    );
+    for theme in [Theme::Dark, Theme::Light] {
+        let mut pane = fx.pane(theme);
+        pane.key("g");
+        let shown = runs(&mut pane, fx.now);
+        assert!(shown.iter().any(|s| s == team), "{team}: {shown:?}");
+        assert!(
+            shown.iter().any(|s| s == "Other"),
+            "nodes bound to no task sit under Other: {shown:?}"
+        );
+        assert!(
+            top_of(&pane, team) < top_of(&pane, "Other"),
+            "the team comes before Other: {shown:?}"
+        );
+    }
+    kitty::set_cell_override(None);
+    pages(&fx, Theme::Dark, "teams");
+    pages(&fx, Theme::Light, "teams");
+    // The worker answers: the task is done and the team is gone.
+    publish(
+        ItemKind::Answer,
+        Provider::Codex,
+        "peer-codex",
+        VIEWER,
+        "Pane built",
+        fx.now - 30.,
+    );
+    let (_, bridge) = pages(&fx, Theme::Dark, "teams-done");
+    assert!(
+        !bridge.iter().any(|s| s.contains(" · led by ")),
+        "{bridge:?}"
+    );
+}
+
+#[test]
+fn milestone_t1_4_load_balancer_in_words_on_the_bridge_page() {
+    let fx = Fx::new(&[("peer-codex", Provider::Codex)]);
+    codex_lead(&fx, false);
+    // Setup's auto hand-off on: the words `bridge status` prints.
+    let config = fx.keep().join("bridge.toml");
+    let text = fs::read_to_string(&config).unwrap();
+    assert!(text.contains("auto_handoff = false"), "{text}");
+    fs::write(
+        &config,
+        text.replace("auto_handoff = false", "auto_handoff = true"),
+    )
+    .unwrap();
+    for theme in [Theme::Dark, Theme::Light] {
+        let (_, bridge) = pages(&fx, theme, "balancer");
+        for want in [
+            "Load balancer · Lead: Codex (Astra)",
+            "Auto lead hand-off: on (below floor + 5 points)",
+            "Week left · Claude no reading · Codex no reading · Gemini no reading",
+        ] {
+            assert!(bridge.iter().any(|s| s == want), "{want}: {bridge:?}");
+        }
+    }
+    // Off says how to turn it on.
+    fs::write(&config, text).unwrap();
+    let (_, bridge) = pages(&fx, Theme::Dark, "balancer-off");
+    assert!(
+        bridge
+            .iter()
+            .any(|s| s == "Auto lead hand-off: off (setup can turn it on)"),
+        "{bridge:?}"
+    );
+}
+
+#[test]
+fn s2c_a_cut_label_draws_the_model_word_alone_on_the_node_map() {
+    let fable = "11111111-aaaa-4aaa-8aaa-fable0000001";
+    let opus = "11111111-aaaa-4aaa-8aaa-opus00000001";
+    let fx = Fx::new(&[
+        (fable, Provider::Claude),
+        (opus, Provider::Claude),
+        ("peer-codex", Provider::Codex),
+        ("peer-agy", Provider::Agy),
+    ]);
+    model_transcript(&fx, fable, "claude-fable-5-2");
+    model_transcript(&fx, opus, "claude-opus-5-5");
+    for theme in [Theme::Dark, Theme::Light] {
+        let (_, bridge) = pages(&fx, theme, "model-word");
+        // A named node (T1.6) carries the model word on its "vendor · model" line.
+        for word in ["Fable", "Opus"] {
+            assert!(
+                bridge
+                    .iter()
+                    .any(|s| s == word || s.ends_with(&format!(" · {word}"))),
+                "{word} missing: {bridge:?}"
+            );
+        }
+        assert!(
+            !bridge.iter().any(|s| s.starts_with("Claude Code…")),
+            "a Claude label was cut to the harness: {bridge:?}"
+        );
+    }
+}
+
+#[test]
+fn s2b_the_header_says_what_it_counts() {
+    let fx = Fx::new(&[("peer-codex", Provider::Codex)]);
+    // The Bridge page. The Home card keeps its words: 216 frame goldens hold them.
+    let (_, bridge) = pages(&fx, Theme::Dark, "header");
+    assert!(
+        !bridge.iter().any(|s| s.contains(" for Claude")),
+        "old header words: {bridge:?}"
+    );
+    assert!(
+        bridge
+            .iter()
+            .any(|s| s.contains(" agents · ") && s.ends_with(" waiting for you")),
+        "no plain header: {bridge:?}"
+    );
+}
+
+#[test]
+fn s2b_a_claude_peer_row_says_whose_it_is() {
+    let fx = Fx::new(&[("e06aaf1b-1111-2222-3333-444455556666", Provider::Claude)]);
+    let (_, bridge) = pages(&fx, Theme::Dark, "whose");
+    // Its roster name (T1.6; with no registry entry, the short-id fallback) names it.
+    assert!(
+        bridge.iter().any(|s| s == "claude-e06a"),
+        "the other Claude session is not named: {bridge:?}"
+    );
+    assert!(
+        !bridge.iter().any(|s| s.contains("viewer-c")),
+        "this session is not tagged: {bridge:?}"
+    );
+}

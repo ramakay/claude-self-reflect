@@ -1,0 +1,512 @@
+use super::{
+    gates::{self, Reading},
+    item::{self, BodyKind, ItemKind, Origin, Trust},
+    scope,
+    store::{self, BridgeStore, PublishRequest},
+};
+use crate::companion::private;
+use anyhow::{bail, ensure, Context, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::{
+    collections::BTreeSet,
+    fs::{self, File, OpenOptions},
+    io::{Read, Write},
+    os::unix::fs::OpenOptionsExt,
+    path::{Path, PathBuf},
+    process::Command,
+    time::Instant,
+};
+use uuid::Uuid;
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct GuardIncident {
+    pub reason: String,
+    pub published: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct StoppedBy {
+    pub at: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider: Option<item::Provider>,
+}
+
+impl StoppedBy {
+    pub(crate) fn description(&self) -> String {
+        match (&self.session, self.provider) {
+            (Some(session), Some(provider)) => {
+                format!("stopped by {}:{session}", provider.as_str())
+            }
+            _ => "stopped by an unattributed shell".into(),
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Run {
+    #[serde(default)]
+    pub supervisor: Option<(u32, i64)>,
+    pub id: String,
+    pub lane: String,
+    pub worktree: PathBuf,
+    pub directory: PathBuf,
+    pub label: String,
+    pub room: String,
+    pub lead: Origin,
+    pub task_key: String,
+    pub conversation: Option<String>,
+    pub provider: item::Provider,
+    pub model: String,
+    pub created: f64,
+    pub pid: u32,
+    pub start: i64,
+    pub argv: String,
+    pub state: String,
+    pub detail: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stopped_by: Option<StoppedBy>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub(super) sandbox_bypasses: BTreeSet<String>,
+    pub last_item: String,
+    pub grants: Vec<String>,
+    #[serde(default)]
+    pub unguarded: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guard_incident: Option<GuardIncident>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) budget: Option<super::budget::Budget>,
+    pub before: Vec<Reading>,
+    pub after: Vec<Reading>,
+    pub attempt: u32,
+}
+pub(crate) fn supervisor_terminal(state: &str) -> bool {
+    state == "stopped" || state.starts_with("looping, ") || state.starts_with("budget, ")
+}
+
+pub fn registry(keep: &Path) -> PathBuf {
+    keep.join("bridge-control")
+}
+pub fn lock(path: &Path) -> Result<File> {
+    Ok(OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)?)
+}
+pub fn control(keep: &Path, id: &str) -> Result<PathBuf> {
+    let uuid = Uuid::parse_str(id)?;
+    Ok(registry(keep).join(uuid.to_string()))
+}
+pub fn read(keep: &Path, id: &str) -> Result<Run> {
+    let dir = control(keep, id)?;
+    let mut run: Run = serde_json::from_slice(
+        &fs::read(dir.join("state.json")).with_context(|| format!("read run {id}"))?,
+    )?;
+    match super::lead::route(keep, &run) {
+        Ok(Some(lead)) => run.lead = lead,
+        Ok(None) => {}
+        Err(e) => eprintln!("bridge: using the stored run lead: {e}"),
+    }
+    Ok(run)
+}
+pub fn save(keep: &Path, r: &Run) -> Result<()> {
+    let dir = control(keep, &r.id)?;
+    let mut value = serde_json::to_value(r)?;
+    value["argv"] = json!(if r.argv.is_empty() || r.argv.starts_with("blake3:") {
+        r.argv.clone()
+    } else {
+        argv_digest(&r.argv)
+    });
+    let clean = |s: &mut Value| -> Result<()> {
+        if let Some(text) = s.as_str() {
+            *s = json!(super::sanitize::scrub_bridge_text(text)?.0);
+        }
+        Ok(())
+    };
+    for key in ["detail", "label"] {
+        clean(&mut value[key])?;
+    }
+    if let Some(incident) = value.get_mut("guard_incident").filter(|v| v.is_object()) {
+        clean(&mut incident["reason"])?;
+    }
+    for readings in [&r.before, &r.after].into_iter().zip(["before", "after"]) {
+        for (i, reading) in readings.0.iter().enumerate() {
+            value[readings.1][i]["message"] =
+                json!(super::sanitize::scrub_bridge_text(&reading.message)?.0);
+        }
+    }
+    let data = serde_json::to_string_pretty(&value)?;
+    private::write_atomic(&dir.join("state.json"), &data, &dir)?;
+    private::write_atomic(&r.directory.join("state.json"), &data, &r.directory)?;
+    Ok(())
+}
+pub fn update<T>(keep: &Path, id: &str, f: impl FnOnce(&mut Run) -> Result<T>) -> Result<T> {
+    let guard = lock(&control(keep, id)?.join("state.lock"))?;
+    fs2::FileExt::lock_exclusive(&guard)?;
+    update_locked(keep, id, f)
+}
+
+pub(super) fn update_locked<T>(
+    keep: &Path,
+    id: &str,
+    f: impl FnOnce(&mut Run) -> Result<T>,
+) -> Result<T> {
+    let mut r = read(keep, id)?;
+    let ret = f(&mut r)?;
+    save(keep, &r)?;
+    Ok(ret)
+}
+pub fn list(keep: &Path) -> Result<Vec<Run>> {
+    let base = registry(keep);
+    if !base.try_exists()? {
+        return Ok(vec![]);
+    }
+    let mut runs = Vec::new();
+    for e in fs::read_dir(base)? {
+        let entry = e?;
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
+        let p = entry.path();
+        if p.join("state.json").try_exists()? {
+            runs.push(read(
+                keep,
+                p.file_name()
+                    .unwrap()
+                    .to_str()
+                    .context("invalid run directory")?,
+            )?);
+        }
+    }
+    runs.sort_by(|a, b| a.created.total_cmp(&b.created));
+    Ok(runs)
+}
+pub fn valid_name(name: &str) -> Result<()> {
+    ensure!(
+        !name.is_empty()
+            && name.len() <= 128
+            && !name.starts_with(['-', '.'])
+            && name
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c)),
+        "invalid name {name:?}"
+    );
+    Ok(())
+}
+pub fn input(file: &Path) -> Result<String> {
+    if file == Path::new("-") {
+        let mut s = String::new();
+        std::io::stdin().read_to_string(&mut s)?;
+        Ok(s)
+    } else {
+        Ok(fs::read_to_string(file)?)
+    }
+}
+pub fn write(r: &Run, relative: &str, text: &str) -> Result<()> {
+    let (text, _) = super::sanitize::scrub_bridge_text(text)?;
+    private::write_atomic(&r.directory.join(relative), &text, &r.directory)?;
+    Ok(())
+}
+pub(super) fn scrub_git_repo_env(cmd: &mut Command) -> &mut Command {
+    for key in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_COMMON_DIR",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_PREFIX",
+        "GIT_LITERAL_PATHSPECS",
+        "GIT_GLOB_PATHSPECS",
+        "GIT_NOGLOB_PATHSPECS",
+        "GIT_ICASE_PATHSPECS",
+    ] {
+        cmd.env_remove(key);
+    }
+    cmd
+}
+
+pub fn git(w: &Path, args: &[&str]) -> Result<String> {
+    let mut cmd = Command::new("git");
+    cmd.arg("-C").arg(w).args(args);
+    scrub_git_repo_env(&mut cmd);
+    gates::output(&mut cmd)
+}
+pub fn identity(w: &Path, keep: &Path, explicit: Option<&str>) -> Result<(String, Origin)> {
+    let (room, worktree) = scope::resolve_room(w, Instant::now() + crate::process::GIT_TIMEOUT)
+        .context("worktree has no bridge room")?;
+    let db = BridgeStore::open(&store::default_path(keep))?;
+    let origin = if let Some(spec) = explicit {
+        let (provider, session) = spec.split_once(':').context("expected provider:session")?;
+        valid_name(session)?;
+        let origin = Origin {
+            provider: item::Provider::parse(provider).context("unknown lead provider")?,
+            session: session.into(),
+            worktree,
+        };
+        if let Some(existing) = db.session_by_id(session)? {
+            ensure!(
+                existing.room == room,
+                "lead session {session} is in room {}, not this repository's room ({room})",
+                existing.room
+            );
+            ensure!(
+                existing.provider == origin.provider,
+                "lead session {session} is enrolled as {}, not {}",
+                existing.provider.as_str(),
+                origin.provider.as_str()
+            );
+            ensure!(
+                existing.left_at.is_none(),
+                "lead session {session} already left room ({room})"
+            );
+        } else {
+            bail!(
+                "lead session {session} is not enrolled in this repository's room ({room}); start a session in this repository or run `csr-engine companion bridge join`"
+            );
+        }
+        origin
+    } else {
+        match scope::bind_mcp(&db) {
+            scope::BindResult::Bound(b) if b.room == room => b.origin,
+            _ => anyhow::bail!(
+                "no enrolled provider ancestor in this room; specify --lead provider:session"
+            ),
+        }
+    };
+    Ok((room, origin))
+}
+pub fn run_id(room: &str, lead: &Origin, key: &str) -> String {
+    let item = item::item_id(room, &lead.session, ItemKind::Task, key);
+    Uuid::new_v5(&Uuid::NAMESPACE_OID, item.as_bytes()).to_string()
+}
+pub fn emit(keep: &Path, r: &Run, kind: ItemKind, text: &str, agent: bool) -> Result<String> {
+    emit_numbered(keep, r, kind, text, agent, None)
+}
+
+pub fn emit_numbered(
+    keep: &Path,
+    r: &Run,
+    kind: ItemKind,
+    text: &str,
+    agent: bool,
+    question: Option<usize>,
+) -> Result<String> {
+    ensure!(scope::is_enabled(keep), "bridge disabled");
+    let _guard = super::lead::room_lock(keep, &r.room, false)?;
+    emit_locked(keep, r, kind, text, agent, question)
+}
+
+pub(super) fn emit_locked(
+    keep: &Path,
+    r: &Run,
+    kind: ItemKind,
+    text: &str,
+    agent: bool,
+    question: Option<usize>,
+) -> Result<String> {
+    publish_locked(keep, r, kind, text, agent, question, None)
+}
+
+pub(super) fn emit_sandbox_bypass(
+    keep: &Path,
+    r: &Run,
+    step: u64,
+    command: &str,
+    fingerprint: &str,
+) -> Result<String> {
+    let _guard = super::lead::room_lock(keep, &r.room, false)?;
+    publish_locked(
+        keep,
+        r,
+        ItemKind::ContextState,
+        &format!("agy sandbox bypass: run {} step {step} · {command}", r.id),
+        true,
+        None,
+        Some((
+            format!("sandbox-bypass:{}:{fingerprint}", r.id),
+            json!({"run": r.id, "step": step, "command": command, "sandbox_bypass": true}),
+        )),
+    )
+}
+
+fn publish_locked(
+    keep: &Path,
+    r: &Run,
+    kind: ItemKind,
+    text: &str,
+    agent: bool,
+    question: Option<usize>,
+    observed: Option<(String, Value)>,
+) -> Result<String> {
+    ensure!(scope::is_enabled(keep), "bridge disabled");
+    let room = super::lead::record(keep, &r.room)?;
+    let assignment = room
+        .as_ref()
+        .filter(|room| room.launchers.contains_key(&r.id));
+    let lead = assignment.map_or(&r.lead, |room| &room.lead);
+    let launcher = assignment.map_or(&r.lead, |room| &room.launchers[&r.id]);
+    let peer = Origin {
+        provider: r.provider,
+        session: r
+            .conversation
+            .clone()
+            .context("waiting for conversation id")?,
+        worktree: r.worktree.to_string_lossy().into_owned(),
+    };
+    let db = BridgeStore::open(&store::default_path(keep))?;
+    if kind == ItemKind::Task {
+        store::explicit_join(
+            &db,
+            &r.room,
+            &peer,
+            Some((r.pid, r.start)),
+            store::now_secs(),
+        )?;
+    }
+    let (origin, to) = if agent {
+        (peer, &lead.session)
+    } else {
+        (
+            if kind == ItemKind::Task {
+                launcher.clone()
+            } else {
+                lead.clone()
+            },
+            &peer.session,
+        )
+    };
+    let task = item::item_id(&r.room, &launcher.session, ItemKind::Task, &r.task_key);
+    let summary = item::truncate_utf8(
+        text.lines()
+            .find(|s| !s.trim().is_empty())
+            .unwrap_or(kind.as_str()),
+        super::MAX_SUMMARY_BYTES,
+    )
+    .to_owned();
+    let (event_key, data, trust) = match observed {
+        Some((key, data)) => (key, data, Trust::Observed),
+        None => (
+            if kind == ItemKind::Task {
+                r.task_key.clone()
+            } else {
+                Uuid::new_v4().to_string()
+            },
+            question.map_or_else(|| json!({}), |n| json!({"question": n})),
+            Trust::AgentReported,
+        ),
+    };
+    let outcome = db.publish(
+        PublishRequest {
+            room: r.room.clone(),
+            origin,
+            kind,
+            summary,
+            data,
+            to: Some(to.clone()),
+            body: Some((BodyKind::File, text.to_owned())),
+            enforce_body_cap: false,
+            trust,
+            event_key,
+            caused_by: (agent || (kind != ItemKind::Task && launcher.session != lead.session))
+                .then_some(task),
+            observed_at: store::now_secs(),
+            ttl_secs: None,
+        },
+        Some(keep),
+    )?;
+    ensure!(
+        outcome.item.data["bridge_run"] == r.id,
+        "published item linked to another run"
+    );
+    if kind == ItemKind::Task {
+        super::runs::set_roles(
+            &db,
+            &r.id,
+            lead,
+            r.provider,
+            r.conversation.as_deref().unwrap(),
+        )?;
+    }
+    Ok(outcome.item.id)
+}
+pub fn alive(r: &Run) -> bool {
+    r.pid > 0 && scope::proc_info(r.pid).is_some_and(|p| p.started_at_us == r.start)
+}
+pub fn argv(pid: u32) -> Result<String> {
+    gates::output(Command::new("ps").args(["-ww", "-p", &pid.to_string(), "-o", "command="]))
+}
+fn argv_digest(argv: &str) -> String {
+    format!("blake3:{}", blake3::hash(argv.as_bytes()))
+}
+pub(super) fn same_process(pid: u32, start: i64, expected: &str) -> bool {
+    let alive = || pid > 0 && scope::proc_info(pid).is_some_and(|p| p.started_at_us == start);
+    alive()
+        && !expected.is_empty()
+        && argv(pid).is_ok_and(|s| s == expected || argv_digest(&s) == expected)
+        && alive()
+}
+pub fn stop(r: &Run) -> Result<()> {
+    ensure!(
+        same_process(r.pid, r.start, &r.argv),
+        "refusing stop: pid start time or argv changed"
+    );
+    ensure!(
+        unsafe { libc::kill(i32::try_from(r.pid)?, libc::SIGTERM) } == 0,
+        "signal failed: {}",
+        std::io::Error::last_os_error()
+    );
+    Ok(())
+}
+
+pub(super) fn stop_by_caller(keep: &Path, id: &str) -> Result<String> {
+    let (line, receipt, directory) = update(keep, id, |run| {
+        let _room = super::lead::room_lock(keep, &run.room, false)?;
+        super::lead::require_current(keep, &run.room)?;
+        ensure!(run.state != "stopped", "run already stopped");
+        let caller = super::lead::verified_origin(keep, &run.room);
+        stop(run)?;
+        let actor = StoppedBy {
+            at: store::now_secs(),
+            provider: caller.as_ref().map(|origin| origin.provider),
+            session: caller.map(|origin| origin.session),
+        };
+        run.detail = actor.description();
+        run.state = "stopped".into();
+        let line = format!("run {} {}", run.id, run.detail);
+        let receipt =
+            json!({"run": run.id, "state": run.state, "stopped_by": actor, "message": line});
+        run.stopped_by = Some(actor);
+        Ok((line, receipt, run.directory.clone()))
+    })?;
+    if let Err(e) = private::append(
+        &directory.join("log/supervisor.log"),
+        &format!("{receipt}\n"),
+        &directory,
+    ) {
+        eprintln!("bridge: recording stop of {id} in supervisor log: {e}");
+    }
+    Ok(line)
+}
+pub fn holder(w: &Path) -> Result<File> {
+    let dir = git(w, &["rev-parse", "--path-format=absolute", "--git-dir"])?;
+    let mut file = lock(&Path::new(&dir).join("csr-bridge.lock"))?;
+    if fs2::FileExt::try_lock_exclusive(&file).is_err() {
+        let mut s = String::new();
+        file.read_to_string(&mut s)?;
+        anyhow::bail!("worktree locked by {s}")
+    }
+    Ok(file)
+}
+pub fn mark_holder(file: &mut File, r: &Run) -> Result<()> {
+    file.set_len(0)?;
+    write!(file, "{}", json!({"run":r.id,"pid":r.pid,"start":r.start}))?;
+    file.sync_data()?;
+    Ok(())
+}

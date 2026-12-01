@@ -23,6 +23,8 @@ pub enum CompanionCmd {
         #[command(subcommand)]
         command: PluginCmd,
     },
+    Reader(super::neon::ReaderArgs),
+    Bridge(crate::bridge::cli::BridgeArgs),
 }
 
 #[derive(Subcommand, Debug)]
@@ -142,12 +144,14 @@ pub fn run(args: &CompanionArgs) -> i32 {
                 };
             }
             if !(args.watch || args.frame || args.png.is_some())
-                || !matches!(args.page.as_str(), "main" | "log" | "summary" | "threads")
+                || !matches!(
+                    args.page.as_str(),
+                    "main" | "log" | "summary" | "threads" | "usage" | "bridge"
+                )
             {
                 eprintln!("companion pane: not yet ported");
                 return 2;
             }
-            // A watching pane lives long and draws in bursts: give freed frames back.
             if args.watch {
                 crate::malloc_role::prepare_burst_process(crate::malloc_role::Role::Pane);
                 // What woke a resting pane: taken here, before any thread, exactly once.
@@ -203,6 +207,7 @@ pub fn run(args: &CompanionArgs) -> i32 {
             println!("{}", serde_json::to_string(&out)?);
             Ok(())
         }),
+        CompanionCmd::Reader(args) => super::neon::run(args),
         CompanionCmd::Private { command } => run_private(command),
         CompanionCmd::Serve(args) => {
             crate::malloc_role::prepare_burst_process(crate::malloc_role::Role::Relay);
@@ -212,6 +217,7 @@ pub fn run(args: &CompanionArgs) -> i32 {
             command: PluginCmd::Install,
         } => return crate::setup::relay_install_command(),
         CompanionCmd::Plugin { command } => run_plugin(command),
+        CompanionCmd::Bridge(args) => crate::bridge::cli::run(args),
     };
     match result {
         Ok(()) => 0,

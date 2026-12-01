@@ -1,0 +1,151 @@
+name: Candidate first-run
+
+# The ci/first-run branch probes published releases independently.
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: candidate-first-run-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Verify draft PR head
+        env:
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: test "$(git rev-parse HEAD)" = "$PR_HEAD"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - name: Build and package candidate
+        env:
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          cargo build --release --locked --manifest-path csr-engine/Cargo.toml --bin csr-engine
+          version="$(node -p 'require("./package.json").version')"
+          test "$(csr-engine/target/release/csr-engine --version)" = "csr-engine $version"
+          mkdir candidate
+          archive=csr-engine-aarch64-apple-darwin.tar.gz
+          tar -czf "candidate/$archive" -C csr-engine/target/release csr-engine
+          (cd candidate && shasum -a 256 "$archive" > checksums.txt)
+          npm pack --pack-destination candidate --ignore-scripts
+          printf '%s\n' "$PR_HEAD" > candidate/head
+      - uses: actions/upload-artifact@v4
+        with:
+          name: first-run-candidate
+          path: candidate/
+          if-no-files-found: error
+
+  install:
+    name: Candidate first-run (${{ matrix.path }})
+    needs: build
+    runs-on: macos-15
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        path: [curl, npm, npm-upgrade]
+    env:
+      CSR_NO_AI_NARRATIVES: "1"
+      CSR_NO_DREAMING: "1"
+      CSR_NO_TM_EXCLUDE: "1"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@v4
+        with:
+          name: first-run-candidate
+          path: ${{ runner.temp }}/candidate
+      - name: Validate candidate and prepare clean runner
+        env:
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$PR_HEAD"
+          test "$(cat "$RUNNER_TEMP/candidate/head")" = "$PR_HEAD"
+          launchctl print "gui/$(id -u)" >/dev/null
+          npm install -g @anthropic-ai/claude-code
+          python3 .github/scripts/first-run-bridge.py seed
+          mkdir "$RUNNER_TEMP/candidate-engine"
+          tar -xzf "$RUNNER_TEMP/candidate/csr-engine-aarch64-apple-darwin.tar.gz" \
+            -C "$RUNNER_TEMP/candidate-engine" csr-engine
+          {
+            echo "CSR_TARBALL=$RUNNER_TEMP/candidate/csr-engine-aarch64-apple-darwin.tar.gz"
+            echo "CSR_CHECKSUMS=$RUNNER_TEMP/candidate/checksums.txt"
+          } >> "$GITHUB_ENV"
+      - name: Start the upgrade leg on published 10.1.2
+        if: matrix.path == 'npm-upgrade'
+        run: |
+          npm install -g --ignore-scripts claude-self-reflect@10.1.2
+          claude-self-reflect setup </dev/null
+          test "$("$HOME/.local/bin/csr-engine" --version)" = "csr-engine 10.1.2"
+      - name: Install candidate using the checkout's shell installer
+        if: matrix.path == 'curl'
+        run: CSR_AUTO_SETUP=1 sh scripts/install.sh </dev/null
+      - name: Run setup through the candidate npm package
+        if: matrix.path != 'curl'
+        # The npm download location requires a published tag. Provide the exact
+        # candidate engine from this run, then exercise the packed npm CLI.
+        run: |
+          CSR_SKIP_SETUP=1 sh scripts/install.sh
+          npm install -g --ignore-scripts "$RUNNER_TEMP"/candidate/claude-self-reflect-*.tgz
+          CSR_SKIP_BINARY_DOWNLOAD=1 claude-self-reflect setup </dev/null
+      - name: Verify exact engine and bridge defaults
+        # No answer on any leg (no tty, CSR_AUTO_SETUP, or a 10.1.2 upgrade that
+        # never answered): the bridge is on by default, with its instruction block.
+        run: |
+          binary="$HOME/.local/bin/csr-engine"
+          cmp "$binary" "$RUNNER_TEMP/candidate-engine/csr-engine"
+          "$binary" --version
+          python3 .github/scripts/first-run-bridge.py on
+          grep -q 'csr:bridge:start' "$HOME/.claude/CLAUDE.md"
+          launchctl print "gui/$(id -u)/com.ramakay.csr-engine.daemon" >/dev/null
+      - name: Verify bridge on writes defaults in a fresh home
+        if: matrix.path == 'curl'
+        run: |
+          binary="$HOME/.local/bin/csr-engine"
+          export HOME="$RUNNER_TEMP/bridge-on-home"
+          mkdir -p "$HOME/.codex" "$HOME/.gemini/config"
+          test ! -e "$HOME/.claude-self-reflect/csr-companion/bridge.toml"
+          "$binary" companion bridge on </dev/null
+          test -s "$HOME/.claude-self-reflect/csr-companion/bridge.toml"
+          "$binary" companion bridge config check
+          python3 .github/scripts/first-run-bridge.py on "$binary"
+      - name: Verify noninteractive setup opt-in
+        run: |
+          CSR_BRIDGE_CONSENT=yes CSR_AUTO_HANDOFF_CONSENT=no \
+            "$HOME/.local/bin/csr-engine" setup </dev/null
+          test -s "$HOME/.claude-self-reflect/csr-companion/bridge.toml"
+          "$HOME/.local/bin/csr-engine" companion bridge config check
+          python3 .github/scripts/first-run-bridge.py on
+          python3 .github/scripts/first-run-bridge.py plist
+      - name: Uninstall and preserve foreign hooks and servers
+        if: always()
+        run: |
+          binary="$HOME/.local/bin/csr-engine"
+          test -x "$binary"
+          "$binary" uninstall --purge --yes
+          test ! -e "$binary"
+          test ! -e "$HOME/Library/LaunchAgents/com.ramakay.csr-engine.daemon.plist"
+          if launchctl print "gui/$(id -u)/com.ramakay.csr-engine.daemon" >/dev/null 2>&1; then
+            echo "::error::CSR daemon remains loaded"
+            exit 1
+          fi
+          python3 .github/scripts/first-run-bridge.py removed

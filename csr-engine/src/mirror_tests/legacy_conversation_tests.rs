@@ -579,8 +579,14 @@ fn archived_subagent_transcripts_are_found_in_the_mirror_by_id() {
         "agent-a1b2",
         None,
     );
-    assert!(pointer.contains("<mirror_path>"), "got: {pointer}");
-    assert!(pointer.contains("-tmp-proj"), "got: {pointer}");
+    assert!(
+        pointer.contains("<mirror_path>"),
+        "the pointer lost the mirror path marker"
+    );
+    assert!(
+        pointer.contains("-tmp-proj"),
+        "the pointer lost the project folder"
+    );
     let request = crate::transcript::TranscriptRequest {
         session: "agent-a1b2".to_string(),
         view: crate::transcript::ViewKind::Stats,
@@ -603,7 +609,10 @@ fn archived_subagent_transcripts_are_found_in_the_mirror_by_id() {
         "agent-a1b2",
         None,
     );
-    assert!(pointer.contains("ambiguous"), "got: {pointer}");
+    assert!(
+        pointer.contains("ambiguous"),
+        "the pointer does not call the id ambiguous"
+    );
 }
 
 /// Put `text` as the one prompt of a mirror copy at `<mirror>/<rel>.jsonl.zst`.

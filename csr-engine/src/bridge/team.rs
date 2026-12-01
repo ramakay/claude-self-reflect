@@ -1,0 +1,848 @@
+//! The room's team (HEADER1, release bar T1.6): every session in a bridge room, under the name
+//! the owner and the agents use for it, with its role, context use and state.
+//!
+//! One roster, three readers: the companion pane's header and Team sheet, the
+//! `csr-engine companion bridge team [--json]` command, and the room brief's `team` field.
+//!
+//! Names, per vendor, first found wins:
+//! - Claude Code: `~/.claude/sessions/<pid>.json` `name` matched on `sessionId` (the ListAgents /
+//!   SendMessage address, which `/rename` updates). The file is not in the public docs, so it is
+//!   read defensively: a file that parses but has no `sessionId` or `name` is a miss
+//!   (`aux_schema_miss:cc_session_name`). Then the transcript's `/rename` title, then its
+//!   ai-title (the pane passes both for its own session), then `claude-<id[:4]>`.
+//! - Codex: `~/.codex/session_index.jsonl` `thread_name` by `id`, the newest line winning (Codex
+//!   appends a line per rename), then `codex-<id[:4]>`.
+//! - agy: `~/.gemini/antigravity-cli/conversation_summaries.db` `title`, then `agent_name`, by
+//!   `conversation_id`, opened read-only; then `neon-<id[:4]>`. An empty string is no name.
+//!
+//! Every reader takes the home folder from the caller (never `dirs::home_dir()`), keeps what it
+//! read in a process-wide cache keyed by the file's modified time, and never fails: what cannot
+//! be read falls back. The pane calls it on every refresh, so a lookup is a few `stat`s.
+use super::{
+    item::Provider,
+    lead, run_state, scope,
+    store::{self, BridgeStore},
+};
+use anyhow::Result;
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
+
+/// A worker run stays on the sheet this long after it ends.
+const ENDED_RUN_SECS: f64 = 600.;
+/// A context reading older than this is no reading.
+const CTX_FRESH_SECS: f64 = 6. * 3600.;
+/// How long an agy title lookup is kept: its database changes every few seconds.
+const AGY_KEEP: Duration = Duration::from_secs(30);
+
+/// Who a member is to the room.
+pub const ROLE_LEAD: &str = "lead";
+pub const ROLE_WORKER: &str = "worker";
+pub const ROLE_PEER: &str = "peer";
+
+/// One session in the room. No field ticks with the clock, so the pane's picture is redrawn
+/// only when the team changes.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct TeamMember {
+    /// The name the owner and the agents use.
+    pub name: String,
+    /// Where the name came from: `registry`, `rename`, `ai_title`, `thread_name`, `title`,
+    /// `agent_name`, `run_label` or `fallback`.
+    pub name_source: String,
+    /// `claude`, `codex` or `agy`.
+    pub provider: String,
+    /// The model family when known (`Opus`, `Astra`, ...), else empty.
+    pub model: String,
+    /// The full session id.
+    pub session: String,
+    /// `lead`, `worker` or `peer`.
+    pub role: String,
+    /// This is the session that asked (the pane's own session, or `--session`).
+    pub you: bool,
+    /// Context used, 0 to 100, rounded; `None` with no fresh reading.
+    pub ctx_percent: Option<u32>,
+    /// `busy`, `idle`, `running` or `ended`.
+    pub state: String,
+    /// The session's worktree when it is not the room's root, else empty.
+    pub worktree: String,
+    /// A worker's run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<RunRef>,
+    /// The name the SendMessage tool reaches this session by (Claude Code only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub send_name: Option<String>,
+}
+
+impl TeamMember {
+    pub fn is_lead(&self) -> bool {
+        self.role == ROLE_LEAD
+    }
+    /// The vendor's display name.
+    pub fn vendor(&self) -> &'static str {
+        match self.provider.as_str() {
+            "codex" => "Codex",
+            "agy" => "agy",
+            _ => "Claude",
+        }
+    }
+    /// `ctx 62%`, or `ctx --` with no reading (never 0%).
+    pub fn ctx_label(&self) -> String {
+        ctx_label(self.ctx_percent)
+    }
+    /// The role word the sheet shows: the lead first, then `you`.
+    pub fn role_word(&self) -> &str {
+        if self.is_lead() {
+            ROLE_LEAD
+        } else if self.you {
+            "you"
+        } else {
+            &self.role
+        }
+    }
+}
+
+/// `ctx 62%`, or `ctx --` with no reading.
+pub fn ctx_label(percent: Option<u32>) -> String {
+    match percent {
+        Some(p) => format!("ctx {p}%"),
+        None => "ctx --".into(),
+    }
+}
+
+/// What the pane knows about its own session that no file outside its transcript says.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Titles<'a> {
+    /// The newest `/rename` title in the transcript.
+    pub rename: Option<&'a str>,
+    /// The newest ai-title in the transcript.
+    pub ai_title: Option<&'a str>,
+}
+
+/// The home folder that holds `keep` (`<home>/.claude-self-reflect/csr-companion`).
+pub fn home_of(keep: &Path) -> PathBuf {
+    keep.parent()
+        .and_then(Path::parent)
+        .map(Path::to_path_buf)
+        .unwrap_or_default()
+}
+
+fn clean_name(s: &str) -> Option<String> {
+    let s: String = s
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let s = s.trim();
+    (!s.is_empty()).then(|| super::item::truncate_utf8(s, 80).to_owned())
+}
+
+fn short4(session: &str) -> String {
+    session
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .take(4)
+        .collect()
+}
+
+/// The fallback name: `claude-1a2b`, `codex-1a2b` or `neon-1a2b`.
+pub fn fallback_name(provider: Provider, session: &str) -> String {
+    let word = match provider {
+        Provider::Claude => "claude",
+        Provider::Codex => "codex",
+        Provider::Agy => "neon",
+    };
+    format!("{word}-{}", short4(session))
+}
+
+/// A session's name and where it came from. Never fails.
+pub fn name_of(
+    home: &Path,
+    provider: Provider,
+    session: &str,
+    titles: Titles<'_>,
+) -> (String, &'static str) {
+    let found = match provider {
+        Provider::Claude => claude_registry_name(home, session)
+            .map(|n| (n, "registry"))
+            .or_else(|| titles.rename.and_then(clean_name).map(|n| (n, "rename")))
+            .or_else(|| {
+                titles
+                    .ai_title
+                    .and_then(clean_name)
+                    .map(|n| (n, "ai_title"))
+            }),
+        Provider::Codex => codex_thread_name(home, session).map(|n| (n, "thread_name")),
+        Provider::Agy => agy_title(home, session),
+    };
+    found.unwrap_or_else(|| (fallback_name(provider, session), "fallback"))
+}
+
+/// One file's modified time and length: what a cached read is keyed by.
+fn stamp(path: &Path) -> Option<(SystemTime, u64)> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.modified().ok()?, meta.len()))
+}
+
+/// What one Claude Code session file says: `(sessionId, name)`, or `None` for a miss.
+type ClaudeEntry = Option<(String, String)>;
+
+#[derive(Default)]
+struct ClaudeCache {
+    files: HashMap<PathBuf, ((SystemTime, u64), ClaudeEntry)>,
+}
+
+fn claude_cache() -> &'static Mutex<ClaudeCache> {
+    static CACHE: OnceLock<Mutex<ClaudeCache>> = OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+
+fn parse_claude_session(raw: &[u8]) -> ClaudeEntry {
+    let v: serde_json::Value = serde_json::from_slice(raw).ok()?;
+    let sid = v["sessionId"].as_str().filter(|s| !s.is_empty())?;
+    let name = v["name"].as_str().and_then(clean_name)?;
+    Some((sid.to_owned(), name))
+}
+
+/// Every `<pid>.json` in `<home>/.claude/sessions`, read again only when it changed:
+/// `(path, entry)`. Files that vanished leave the cache.
+fn claude_entries(home: &Path) -> Vec<(PathBuf, (SystemTime, u64), ClaudeEntry)> {
+    let dir = home.join(".claude/sessions");
+    let Ok(read) = std::fs::read_dir(&dir) else {
+        return vec![];
+    };
+    let paths: Vec<PathBuf> = read
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().is_some_and(|x| x == "json"))
+        .collect();
+    let mut cache = claude_cache().lock().unwrap_or_else(|e| e.into_inner());
+    let mut out = Vec::with_capacity(paths.len());
+    for path in paths {
+        let Some(now) = stamp(&path) else { continue };
+        let entry = match cache.files.get(&path) {
+            Some((at, entry)) if *at == now => entry.clone(),
+            _ => {
+                let entry = std::fs::read(&path)
+                    .ok()
+                    .and_then(|raw| parse_claude_session(&raw));
+                cache.files.insert(path.clone(), (now, entry.clone()));
+                entry
+            }
+        };
+        out.push((path, now, entry));
+    }
+    let kept: HashSet<&PathBuf> = out.iter().map(|(p, _, _)| p).collect();
+    cache
+        .files
+        .retain(|p, _| !p.starts_with(&dir) || kept.contains(p));
+    out
+}
+
+/// The Claude Code registry name for `session`, if a session file names it.
+pub fn claude_registry_name(home: &Path, session: &str) -> Option<String> {
+    claude_entries(home)
+        .into_iter()
+        .filter_map(|(_, _, e)| e)
+        .find(|(sid, _)| sid == session)
+        .map(|(_, name)| name)
+}
+
+/// Session files under `<claude_dir>/sessions` that do not parse or carry no `sessionId` and
+/// `name`, counted once per file per process: Claude Code rewrites these files on every status
+/// change, so a per-version count would grow without bound. The daemon adds the count to
+/// `aux_schema_miss:cc_session_name` beside its history ingest.
+pub fn new_claude_name_misses(claude_dir: &Path) -> usize {
+    static SEEN: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+    let Some(home) = claude_dir.parent() else {
+        return 0;
+    };
+    let mut seen = SEEN
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    claude_entries(home)
+        .into_iter()
+        .filter(|(_, _, entry)| entry.is_none())
+        .filter(|(path, _, _)| seen.insert(path.clone()))
+        .count()
+}
+
+/// Bump `aux_schema_miss:cc_session_name` by the session files that changed into a miss since
+/// the last call. Best effort.
+pub fn count_claude_name_misses(storage: &crate::storage::Storage, claude_dir: &Path) {
+    let misses = new_claude_name_misses(claude_dir);
+    if misses > 0 {
+        let _ = storage.bump_aux_counter_by("cc_session_name", misses);
+    }
+}
+
+#[derive(Default)]
+struct CodexCache {
+    at: Option<(PathBuf, (SystemTime, u64))>,
+    names: HashMap<String, String>,
+}
+
+/// The Codex thread name for `id`, from `<home>/.codex/session_index.jsonl`.
+pub fn codex_thread_name(home: &Path, id: &str) -> Option<String> {
+    static CACHE: OnceLock<Mutex<CodexCache>> = OnceLock::new();
+    let path = home.join(".codex/session_index.jsonl");
+    let now = stamp(&path)?;
+    let mut cache = CACHE
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if cache.at.as_ref() != Some(&(path.clone(), now)) {
+        let text = std::fs::read_to_string(&path).ok()?;
+        let mut names = HashMap::new();
+        for line in text.lines() {
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+                continue;
+            };
+            if let (Some(id), Some(name)) = (
+                v["id"].as_str(),
+                v["thread_name"].as_str().and_then(clean_name),
+            ) {
+                names.insert(id.to_owned(), name);
+            }
+        }
+        cache.at = Some((path, now));
+        cache.names = names;
+    }
+    cache.names.get(id).cloned()
+}
+
+/// The agy conversation title (then agent name) for `id`, opened read-only.
+fn agy_title(home: &Path, id: &str) -> Option<(String, &'static str)> {
+    type Kept = HashMap<(PathBuf, String), (Instant, Option<(String, &'static str)>)>;
+    static CACHE: OnceLock<Mutex<Kept>> = OnceLock::new();
+    let path = home.join(".gemini/antigravity-cli/conversation_summaries.db");
+    let key = (path.clone(), id.to_owned());
+    let cache = CACHE.get_or_init(Default::default);
+    let kept = cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .filter(|(at, _)| at.elapsed() < AGY_KEEP)
+        .map(|(_, found)| found.clone());
+    if let Some(found) = kept {
+        return found;
+    }
+    let found = path.exists().then(|| read_agy_title(&path, id)).flatten();
+    let mut kept = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if kept.len() > 256 {
+        kept.clear();
+    }
+    kept.insert(key, (Instant::now(), found.clone()));
+    found
+}
+
+fn read_agy_title(path: &Path, id: &str) -> Option<(String, &'static str)> {
+    use rusqlite::{Connection, OpenFlags, OptionalExtension};
+    let conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .ok()?;
+    conn.busy_timeout(Duration::from_millis(50)).ok()?;
+    let (title, agent): (String, String) = conn
+        .query_row(
+            "SELECT title, agent_name FROM conversation_summaries WHERE conversation_id = ?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .ok()
+        .flatten()?;
+    clean_name(&title)
+        .map(|n| (n, "title"))
+        .or_else(|| clean_name(&agent).map(|n| (n, "agent_name")))
+}
+
+/// The model family a model id names, for the sheet and the node map.
+pub(crate) fn model_word(model: &str) -> String {
+    let lower = model.to_ascii_lowercase();
+    [
+        "Orchestrator",
+        "Neon",
+        "Astra",
+        "Sol",
+        "Luna",
+        "Opus",
+        "Sonnet",
+        "Haiku",
+        "Fable",
+    ]
+    .into_iter()
+    .find(|w| lower.contains(&w.to_ascii_lowercase()))
+    .map_or_else(
+        || super::item::truncate_utf8(model.trim(), 24).to_owned(),
+        str::to_owned,
+    )
+}
+
+/// A Claude session's context use from its usage file (`<keep>/usage/<sid>.json`).
+fn claude_ctx(keep: &Path, session: &str, now: f64) -> Option<u32> {
+    if !crate::companion::paths::valid_id(session) {
+        return None;
+    }
+    let v = crate::companion::paths::read_json(
+        &keep
+            .join(crate::companion::usage::FOLDER)
+            .join(format!("{session}.json")),
+    );
+    if v["at"].as_f64().is_some_and(|at| now - at > CTX_FRESH_SECS) {
+        return None;
+    }
+    let ctx = &v["context"];
+    let percent = match (ctx["tokens"].as_f64(), ctx["window"].as_f64()) {
+        (Some(t), Some(w)) if t > 0. && w > 0. => Some(t / w * 100.),
+        _ => ctx["percent"].as_f64().filter(|p| *p > 0.),
+    }?;
+    Some(percent.clamp(0., 100.).round() as u32)
+}
+
+/// Context use, as a whole percent, from tokens and the window.
+pub fn percent_of(tokens: f64, window: f64) -> Option<u32> {
+    (tokens > 0. && window > 0.).then(|| (tokens / window * 100.).clamp(0., 100.).round() as u32)
+}
+
+/// Codex sessions' newest context readings in the room (`context_state` items).
+fn codex_ctx(db: &BridgeStore, room: &str, now: f64) -> HashMap<String, (f64, f64)> {
+    db.with_conn(|c| {
+        let mut stmt = c.prepare(
+            "SELECT origin_session, data, observed_at FROM bridge_items
+             WHERE room = ?1 AND expires_at > ?2 AND kind = 'context_state'
+               AND origin_provider = 'codex' AND observed_at <= ?2
+             ORDER BY observed_at DESC, seq DESC",
+        )?;
+        let mut out = HashMap::new();
+        for row in stmt.query_map(rusqlite::params![room, now], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, f64>(2)?,
+            ))
+        })? {
+            let (session, data, at) = row?;
+            if let Some(p) = serde_json::from_str::<serde_json::Value>(&data)
+                .ok()
+                .and_then(|v| v["pct"].as_f64())
+            {
+                out.entry(session).or_insert((at, p));
+            }
+        }
+        Ok(out)
+    })
+    .unwrap_or_default()
+}
+
+/// Sessions with an open turn in the room: they are mid-turn.
+fn busy_sessions(db: &BridgeStore, room: &str) -> HashSet<String> {
+    db.with_conn(|c| {
+        let mut stmt = c.prepare(
+            "SELECT DISTINCT session FROM bridge_turns
+             WHERE room = ?1 AND started_at IS NOT NULL AND ended_at IS NULL",
+        )?;
+        let rows = stmt
+            .query_map([room], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<HashSet<_>>>()?;
+        Ok(rows)
+    })
+    .unwrap_or_default()
+}
+
+/// Two spellings of one folder (`/var/...` and `/private/var/...`) are the same worktree.
+fn same_dir(a: &str, b: &str) -> bool {
+    let real = |p: &str| std::fs::canonicalize(p).unwrap_or_else(|_| PathBuf::from(p));
+    a == b || real(a) == real(b)
+}
+
+/// Strip the pane's `codex:`/`agy:` prefix from a session id.
+pub fn bare(session: &str) -> &str {
+    crate::companion::paths::vendor_session(session).map_or(session, |(_, id)| id)
+}
+
+/// Everything the roster needs that the caller already knows about the asking session.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Viewer<'a> {
+    /// The asking session (bare or `codex:`/`agy:`-prefixed); empty for nobody.
+    pub session: &'a str,
+    /// Its vendor when the caller knows it; else read from the prefix (none: Claude).
+    pub provider: Option<Provider>,
+    pub titles: Titles<'a>,
+    /// The asking session's context use, when the caller measured it (the pane's figure).
+    pub ctx_percent: Option<u32>,
+}
+
+impl Viewer<'_> {
+    fn provider_or_prefix(&self) -> Provider {
+        self.provider.unwrap_or_else(|| {
+            crate::companion::paths::vendor_session(self.session).map_or(Provider::Claude, |p| p.0)
+        })
+    }
+}
+
+/// A worker run behind a team member. The run id is the uuid v5 of its task item
+/// (`run_state::run_id`), so `task_item` joins the ledger exactly.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunRef {
+    pub id: String,
+    pub label: String,
+    pub lane: String,
+    pub task_item: Option<String>,
+}
+
+/// One run as the roster reads it: what the run registry says, and whether it is live or
+/// ended recently enough to stay on the sheet (the edge reads processes and file times).
+#[derive(Debug, Clone)]
+pub struct RunRow {
+    pub run: RunRef,
+    pub provider: Provider,
+    /// The run's conversation (its session id), else its run id.
+    pub session: String,
+    pub worktree: String,
+    pub model: String,
+    pub live: bool,
+}
+
+/// What a session's own files say, read at the edge: its name, context use and model.
+#[derive(Debug, Clone, Default)]
+pub struct Facts {
+    pub name: String,
+    pub name_source: &'static str,
+    pub ctx_percent: Option<u32>,
+    pub model: Option<String>,
+}
+
+/// Everything the roster is built from: the store's rows, the lead record and the runs.
+#[derive(Debug, Clone, Default)]
+pub struct RosterInput {
+    /// Live peers (dead agent processes already dropped).
+    pub peers: Vec<store::SessionRecord>,
+    /// The room's lead and its model, from the lead record.
+    pub lead: Option<(super::item::Origin, Option<String>)>,
+    /// Runs in the room, live or ended under `ENDED_RUN_SECS` ago.
+    pub runs: Vec<RunRow>,
+    /// Sessions with an open turn.
+    pub busy: HashSet<String>,
+}
+
+/// The room's team, lead first, then the asking session, then peers, then workers. The lead
+/// record counts even when its session is no live peer: the room always has a lead. Reads the
+/// store, the lead record, the run registry and the name sources, then builds with [`build`].
+pub fn roster(
+    keep: &Path,
+    db: &BridgeStore,
+    room: &str,
+    viewer: Viewer<'_>,
+    now: f64,
+) -> Result<Vec<TeamMember>> {
+    let home = home_of(keep);
+    let me = bare(viewer.session);
+    let peers = db
+        .with_conn(|c| store::room_peers(c, room, now))?
+        .into_iter()
+        .filter(|p| {
+            p.session == me
+                || p.agent_pid
+                    .is_none_or(|pid| scope::is_agent_process_alive(pid, p.agent_started_at))
+        })
+        .collect();
+    let lead = lead::room_roles(keep, room)
+        .0
+        .map(|info| (info.origin, info.model));
+    let codex = codex_ctx(db, room, now);
+    let runs = run_state::list(keep)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|r| r.room == room)
+        .filter_map(|r| {
+            let live = lead::in_progress(&r);
+            let fresh = live
+                || stamp(&run_state::registry(keep).join(&r.id).join("state.json"))
+                    .and_then(|(at, _)| at.elapsed().ok())
+                    .is_some_and(|age| age.as_secs_f64() < ENDED_RUN_SECS);
+            fresh.then(|| RunRow {
+                session: r.conversation.clone().unwrap_or_else(|| r.id.clone()),
+                run: RunRef {
+                    task_item: (!r.task_key.is_empty()).then(|| {
+                        super::item::item_id(
+                            &r.room,
+                            &r.lead.session,
+                            super::item::ItemKind::Task,
+                            &r.task_key,
+                        )
+                    }),
+                    id: r.id,
+                    label: r.label,
+                    lane: r.lane,
+                },
+                provider: r.provider,
+                worktree: r.worktree.to_string_lossy().into_owned(),
+                model: r.model,
+                live,
+            })
+        })
+        .collect();
+    let input = RosterInput {
+        peers,
+        lead,
+        runs,
+        busy: busy_sessions(db, room),
+    };
+    let facts = |provider: Provider, session: &str, titles: Titles<'_>| {
+        let (name, source) = name_of(&home, provider, session, titles);
+        let (ctx_percent, model) = match provider {
+            Provider::Claude => (
+                claude_ctx(keep, session, now),
+                lead::identity::recover_claude_from_usage(keep, session),
+            ),
+            Provider::Codex => (
+                codex
+                    .get(session)
+                    .filter(|(at, _)| now - at <= CTX_FRESH_SECS)
+                    .map(|(_, p)| p.clamp(0., 100.).round() as u32),
+                None,
+            ),
+            Provider::Agy => (None, None),
+        };
+        Facts {
+            name,
+            name_source: source,
+            ctx_percent,
+            model,
+        }
+    };
+    Ok(build(&input, viewer, &facts))
+}
+
+/// The roster from its inputs alone: no IO. `facts` names a session and reads its context.
+pub fn build(
+    input: &RosterInput,
+    viewer: Viewer<'_>,
+    facts: &dyn Fn(Provider, &str, Titles<'_>) -> Facts,
+) -> Vec<TeamMember> {
+    let me = bare(viewer.session);
+    let busy = &input.busy;
+    let root = input
+        .peers
+        .iter()
+        .map(|p| p.worktree.as_str())
+        .min_by_key(|w| w.len())
+        .unwrap_or("")
+        .to_owned();
+    let mut out: Vec<TeamMember> = Vec::new();
+    let member = |provider: Provider, session: &str, worktree: &str, model: Option<&str>| {
+        let you = !me.is_empty() && session == me;
+        let titles = if you {
+            viewer.titles
+        } else {
+            Titles::default()
+        };
+        let Facts {
+            name,
+            name_source: source,
+            ctx_percent,
+            model: own_model,
+        } = facts(provider, session, titles);
+        let ctx_percent = if you && viewer.ctx_percent.is_some() {
+            viewer.ctx_percent
+        } else {
+            ctx_percent
+        };
+        let model = model.map(str::to_owned).or(own_model);
+        TeamMember {
+            send_name: (source == "registry").then(|| name.clone()),
+            name,
+            name_source: source.into(),
+            provider: provider.as_str().into(),
+            model: model.as_deref().map(model_word).unwrap_or_default(),
+            session: session.to_owned(),
+            role: ROLE_PEER.into(),
+            you,
+            ctx_percent,
+            state: if busy.contains(session) {
+                "busy"
+            } else {
+                "idle"
+            }
+            .into(),
+            worktree: if worktree.is_empty() || same_dir(worktree, &root) {
+                String::new()
+            } else {
+                worktree.to_owned()
+            },
+            run: None,
+        }
+    };
+    let add = |out: &mut Vec<TeamMember>,
+               provider: Provider,
+               session: &str,
+               worktree: &str,
+               model: Option<&str>| {
+        if !session.is_empty() && !out.iter().any(|m| m.session == session) {
+            out.push(member(provider, session, worktree, model));
+        }
+    };
+    if let Some((lead, model)) = &input.lead {
+        add(
+            &mut out,
+            lead.provider,
+            &lead.session,
+            &lead.worktree,
+            model.as_deref(),
+        );
+        if let Some(m) = out.iter_mut().find(|m| m.session == lead.session) {
+            m.role = ROLE_LEAD.into();
+        }
+    }
+    for p in &input.peers {
+        add(&mut out, p.provider, &p.session, &p.worktree, None);
+    }
+    for row in &input.runs {
+        add(
+            &mut out,
+            row.provider,
+            &row.session,
+            &row.worktree,
+            Some(&row.model),
+        );
+        if let Some(m) = out.iter_mut().find(|m| m.session == row.session) {
+            if m.role != ROLE_LEAD {
+                m.role = ROLE_WORKER.into();
+            }
+            m.run = Some(row.run.clone());
+            m.state = if row.live { "running" } else { "ended" }.into();
+            if m.name_source == "fallback" {
+                if let Some(label) = clean_name(&row.run.label) {
+                    m.name = label;
+                    m.name_source = "run_label".into();
+                }
+            }
+        }
+    }
+    // The asking session is in its own team, enrolled or not.
+    if !me.is_empty() && !out.iter().any(|m| m.you) {
+        let provider = viewer.provider_or_prefix();
+        add(&mut out, provider, me, "", None);
+    }
+    sort(&mut out);
+    out
+}
+
+/// Lead first, then you, then peers, then workers; a stable order inside each.
+pub fn sort(members: &mut [TeamMember]) {
+    members.sort_by_key(|m| {
+        if m.is_lead() {
+            0
+        } else if m.you {
+            1
+        } else if m.role == ROLE_PEER {
+            2
+        } else {
+            3
+        }
+    });
+}
+
+/// The asking session alone: its team when the bridge is off or it is in no room.
+pub fn solo(home: &Path, viewer: Viewer<'_>) -> TeamMember {
+    let provider = viewer.provider_or_prefix();
+    let session = bare(viewer.session);
+    let (name, source) = name_of(home, provider, session, viewer.titles);
+    TeamMember {
+        send_name: (source == "registry").then(|| name.clone()),
+        name,
+        name_source: source.into(),
+        provider: provider.as_str().into(),
+        session: session.into(),
+        role: ROLE_PEER.into(),
+        you: true,
+        ctx_percent: viewer.ctx_percent,
+        state: "busy".into(),
+        ..TeamMember::default()
+    }
+}
+
+/// The roster as plain text, one line per session:
+/// `name<TAB>vendor<TAB>role<TAB>session-id<TAB>SendMessage-name`.
+pub fn copy_text(members: &[TeamMember]) -> String {
+    members
+        .iter()
+        .map(|m| {
+            format!(
+                "{}\t{}\t{}\t{}\t{}\n",
+                m.name,
+                m.vendor(),
+                m.role_word(),
+                m.session,
+                m.send_name.as_deref().unwrap_or("")
+            )
+        })
+        .collect()
+}
+
+/// `csr-engine companion bridge team [--json]`: the room's team for `cwd`. Reads only.
+pub fn run_cli(keep: &Path, cwd: Option<&Path>, session: Option<&str>, json: bool) -> Result<()> {
+    let now = store::now_secs();
+    let dir = cwd
+        .map(Path::to_path_buf)
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_default();
+    let viewer = Viewer {
+        session: session.unwrap_or(""),
+        ..Viewer::default()
+    };
+    let room = scope::is_enabled(keep)
+        .then(|| scope::resolve_room(&dir, Instant::now() + crate::process::GIT_TIMEOUT))
+        .flatten()
+        .map(|(room, _)| room);
+    let db_path = store::default_path(keep);
+    let members = match &room {
+        Some(room) if db_path.exists() => {
+            let db = BridgeStore::open_for_hook(&db_path)?;
+            roster(keep, &db, room, viewer, now)?
+        }
+        _ if !viewer.session.is_empty() => vec![solo(&home_of(keep), viewer)],
+        _ => vec![],
+    };
+    if json {
+        let out = serde_json::json!({
+            "room": room,
+            "bridge": scope::is_enabled(keep),
+            "team": members,
+        });
+        println!("{}", serde_json::to_string_pretty(&out)?);
+        return Ok(());
+    }
+    match &room {
+        Some(room) => println!("Team of room {room}: {} sessions", members.len()),
+        None if !scope::is_enabled(keep) => println!("Bridge off: no room team."),
+        None => println!("No bridge room for {}.", dir.display()),
+    }
+    for m in &members {
+        let model = if m.model.is_empty() {
+            String::new()
+        } else {
+            format!(" · {}", m.model)
+        };
+        println!(
+            "{:<24} {}{model:<10} {:<6} {:<7} {:<8} {}{}",
+            m.name,
+            m.vendor(),
+            m.role_word(),
+            m.ctx_label(),
+            m.state,
+            m.session,
+            m.run
+                .as_ref()
+                .map(|r| format!("  run {} ({})", r.id, r.label))
+                .unwrap_or_default()
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[path = "team_tests.rs"]
+mod tests;

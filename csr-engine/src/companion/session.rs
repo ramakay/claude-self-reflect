@@ -84,9 +84,11 @@ pub struct Session {
     pub id: String,
     pub path: Option<PathBuf>,
     tail: super::tail::Tail,
+    pub(super) vendor: crate::import::agent_transcripts::pane_source::View,
     dirty: bool,
     looked: f64,
     main_id: Option<String>,
+    active_tools: active_tools::ActiveTools,
     measuring: Option<usize>,
     pub data: Value,
     pub file_order: Vec<String>,
@@ -144,9 +146,11 @@ impl Session {
             id: sid.into(),
             path: None,
             tail: super::tail::Tail::default(),
+            vendor: Default::default(),
             dirty: true,
             looked: 0.,
             main_id: None,
+            active_tools: active_tools::ActiveTools::default(),
             measuring: None,
             replies: BTreeMap::new(),
             tally: super::breakdown::Tally::default(),
@@ -176,6 +180,7 @@ impl Session {
                 "summaries": [],
                 "started": 0.,
                 "turn_end": 0.,
+                "active_tool": null,
                 "messages": 0,
                 "model": null,
                 "breakdown": null,
@@ -199,6 +204,13 @@ impl Session {
         self.data[key].as_array_mut().unwrap().push(v);
     }
     fn locate(&mut self, paths: &Paths, now: f64) {
+        if super::paths::vendor_session(&self.id).is_some() {
+            if now - self.looked >= 2. {
+                self.looked = now;
+                self.path = self.vendor.refresh(paths, &self.id).map(PathBuf::from);
+            }
+            return;
+        }
         if self.path.is_some() {
             return;
         }
@@ -231,7 +243,9 @@ impl Session {
                 let Some(raw) = raw else {
                     let path = self.path.clone();
                     let tracking = self.track_readings;
+                    let vendor = std::mem::take(&mut self.vendor);
                     *self = Self::new(&self.id).keeping_rows(self.keep_rows);
+                    self.vendor = vendor;
                     self.path = path;
                     self.track_readings = tracking;
                     return;
@@ -262,13 +276,35 @@ impl Session {
             self.data["messages"] = json!(self.data["messages"].as_u64().unwrap_or(0) + 1);
         }
         let side = e["isSidechain"] == true;
+        if !side && self.active_tools.observe(&e, kind, when) {
+            self.data["active_tool"] = self.active_tools.latest();
+        }
         if kind == "ai-title" && e["aiTitle"].is_string() {
             self.data["title"] = e["aiTitle"].clone();
+        }
+        // `/rename` writes this line (the header's name when the session registry has none).
+        if kind == "custom-title" && e["customTitle"].is_string() {
+            self.data["custom_title"] = e["customTitle"].clone();
         }
         if self.track_readings {
             self.read_readings(raw, &e, when.unwrap_or(0.));
         }
         let Some(t) = when else {
+            if super::paths::vendor_session(&self.id).is_some()
+                && matches!(kind, "user" | "assistant")
+            {
+                // Some vendor steps have an order but no wall-clock timestamp.
+                let text = message_text(&e["message"]);
+                if !text.trim().is_empty() {
+                    let entry = json!([null, text]);
+                    self.push("talk", entry.clone());
+                    if kind == "user" {
+                        self.push("typed", entry);
+                    } else {
+                        self.data["said"] = entry;
+                    }
+                }
+            }
             if kind == "ai-title" && e["aiTitle"].is_string() {
                 self.data["title"] = e["aiTitle"].clone();
             }
@@ -634,6 +670,9 @@ impl Session {
         s
     }
 }
+
+#[path = "session/active_tools.rs"]
+mod active_tools;
 pub fn message_text(message: &Value) -> String {
     if let Some(s) = message["content"].as_str() {
         return s.to_owned();

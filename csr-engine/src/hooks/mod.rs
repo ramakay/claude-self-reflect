@@ -11,6 +11,7 @@ pub mod deadline;
 pub mod dream_match;
 pub mod exposure;
 pub mod install;
+pub mod install_codex;
 pub mod intent;
 pub mod learnt;
 pub mod open_items;
@@ -36,6 +37,7 @@ pub mod session_start;
 pub(crate) mod start_budget;
 pub mod statusline_retire;
 pub mod stop;
+pub mod stop_dream_verdict;
 pub mod stop_work;
 pub mod turn_marks;
 
@@ -51,6 +53,8 @@ use crate::search::cross_project::resolve_project_from_cwd;
 /// Input received from Claude Code via stdin JSON.
 #[derive(Debug, Clone, Deserialize, serde::Serialize, Default)]
 pub struct HookInput {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
     #[serde(alias = "sessionId")]
     pub session_id: Option<String>,
     #[serde(alias = "transcriptPath")]
@@ -66,6 +70,18 @@ pub struct HookInput {
     /// Whether the Stop hook is re-entering (to prevent infinite loops)
     #[serde(alias = "stopHookActive")]
     pub stop_hook_active: Option<bool>,
+    /// The Stop event's own final reply, before the transcript can advance.
+    #[serde(
+        alias = "lastAssistantMessage",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub last_assistant_message: Option<String>,
+    /// Dispatch time kept with a detached Stop for timestamped transcript fallback.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bridge_stop_at: Option<f64>,
+    /// This Stop wrote a bridge block that lets the same turn keep running.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub bridge_stop_blocked: bool,
     /// User's prompt text for UserPromptSubmit hook
     pub prompt: Option<String>,
     /// Hook event source (e.g. "startup", "resume", "compact", "clear") for SessionStart

@@ -227,6 +227,7 @@ fn opening_and_closing_agent_details_never_sends_a_prompt() {
 fn codex_week_is_part_of_the_figure_and_never_sends_a_prompt() {
     let (_home, paths) = rich_home();
     let mut pane = pane(&paths, 100, 70);
+    pane.key("v");
     let text = draw(&mut pane, NOW);
     assert!(has(&text, "Codex 7D 41%"));
     assert!(!pane.acts.values().any(|a| a["key"] == "codex:week"));
@@ -234,7 +235,7 @@ fn codex_week_is_part_of_the_figure_and_never_sends_a_prompt() {
     pane.click(row, 0, NOW);
     assert!(pane.instrument_open.figure);
     draw(&mut pane, NOW);
-    pane.click(row, 0, NOW);
+    pane.click(row_of(&pane, "instrument:figure"), 0, NOW);
     assert!(!pane.instrument_open.figure);
     assert!(pane.sent.is_null());
 }

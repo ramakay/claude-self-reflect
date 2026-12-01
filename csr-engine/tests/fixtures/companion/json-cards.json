@@ -138,6 +138,47 @@
       "2 recalls used"
     ]
   },
+  "csr_use": {
+    "caption": "M measured · E estimated, its basis given · \"not recorded\" is never 0. Each vendor in its own week; nothing is summed across vendors.",
+    "kicker": "Claude 62% · Codex 41% of each one's week",
+    "sections": [
+      {
+        "heading": "Dreamer",
+        "meta": "primary role",
+        "rows": [
+          {
+            "label": null,
+            "text": "not gathered yet: the figures come with the next frame"
+          }
+        ]
+      },
+      {
+        "heading": "Pane runner",
+        "meta": "primary role",
+        "rows": [
+          {
+            "label": "This pane",
+            "text": "Draws on this Mac. No model calls (M: the pane starts no model)."
+          },
+          {
+            "label": null,
+            "text": "A Shift Map refresh asks for a story; it counts under Narratives."
+          }
+        ]
+      },
+      {
+        "heading": "Self-Reflect's share",
+        "meta": "Claude's week",
+        "rows": [
+          {
+            "label": null,
+            "text": "not said: no plan week or no spend read yet"
+          }
+        ]
+      }
+    ],
+    "title": "What Self-Reflect used"
+  },
   "dream_tokens_7d": 0,
   "dreams": [
     {

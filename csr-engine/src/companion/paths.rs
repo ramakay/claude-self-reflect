@@ -22,7 +22,7 @@ impl Paths {
         Self::new(std::env::var_os("HOME").unwrap_or_default().into())
     }
     pub fn kept_file(&self, folder: &str, sid: &str) -> Option<PathBuf> {
-        valid_id(sid).then(|| self.keep.join(folder).join(format!("{sid}.json")))
+        valid_session_id(sid).then(|| self.keep.join(folder).join(format!("{sid}.json")))
     }
     pub fn transcript(&self, sid: &str) -> Option<PathBuf> {
         if !valid_id(sid) {
@@ -47,6 +47,19 @@ pub fn valid_id(s: &str) -> bool {
     !s.is_empty()
         && s.chars()
             .all(|c| c.is_alphanumeric() || c == '_' || c == '-')
+}
+pub(crate) fn vendor_session(s: &str) -> Option<(crate::bridge::item::Provider, &str)> {
+    use crate::bridge::item::Provider;
+    let (name, id) = s.split_once(':')?;
+    let provider = match name {
+        "codex" => Provider::Codex,
+        "agy" => Provider::Agy,
+        _ => return None,
+    };
+    valid_id(id).then_some((provider, id))
+}
+pub(crate) fn valid_session_id(s: &str) -> bool {
+    valid_id(s) || vendor_session(s).is_some()
 }
 pub fn folders(path: &Path) -> Vec<PathBuf> {
     let mut out: Vec<_> = std::fs::read_dir(path)

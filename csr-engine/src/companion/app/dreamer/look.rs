@@ -9,8 +9,9 @@ use super::{
     answers::answered,
     count, int, out,
     text::{
-        cited_commits, dream_id, dream_prompt, leans_on_old, mark_receipts, near_dream,
-        offers_another_way, parse_dream, parse_sections, seen_entry, Dream,
+        cited_commits, dream_id, dream_prompt_with_fleet, leans_on_old, mark_receipts, near_dream,
+        neon_dream_prompt_with_fleet, offers_another_way, parse_dream, parse_sections,
+        reading_prompt, seen_entry, what_if_prompt_with_fleet, Dream,
     },
 };
 use crate::companion::{
@@ -25,16 +26,21 @@ use crate::companion::{
         state::{self, strings},
     },
     lease::Step,
+    neon::{Seat, READER_BUSY},
     relay::dispatch::Ctx,
     retire,
     store::MACHINE,
 };
 use anyhow::Result;
 use serde_json::{json, Map, Value};
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Arc, Mutex,
+use std::{
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
+    time::Duration,
 };
+use tokio::time::Instant;
 
 /// The last 50 dreams are never asked again.
 pub const SEEN_KEPT: usize = 50;
@@ -42,6 +48,9 @@ pub const SEEN_KEPT: usize = 50;
 pub const FACTS_KEPT: usize = 400;
 /// The lease is renewed this often while a look runs.
 pub const LEASE_RENEW_MS: f64 = 60_000.;
+/// Minimum gap between Neon looks triggered only by a new user prompt (`asked`).
+pub const ASKED_NEWS_COOLDOWN_MS: f64 = 15. * 60. * 1000.;
+const READER_WAIT: Duration = Duration::from_secs(60);
 
 /// What started a look: the main session's own schedule, or the completion of agents (the keys
 /// of their identities).
@@ -124,8 +133,12 @@ async fn lease(cx: &Ctx, step: Step, busy: bool) -> bool {
 /// the model of the step that started the look.
 #[derive(Clone, Debug)]
 pub struct Spent {
+    pub neon: bool,
+    pub reader_retry: Option<&'static str>,
+    pub duration_seconds: Option<f64>,
     pub usage: Value,
     pub model: Option<String>,
+    pub dreamer: Option<Value>,
 }
 
 fn spent_fields(spent: Option<&Spent>) -> Map<String, Value> {
@@ -134,6 +147,16 @@ fn spent_fields(spent: Option<&Spent>) -> Map<String, Value> {
         return fields;
     };
     let mut usage = Map::new();
+    if spent.neon {
+        fields.insert("reader".into(), json!("neon"));
+        fields.insert("duration_seconds".into(), json!(spent.duration_seconds));
+        if let Some(retry) = spent.reader_retry {
+            fields.insert("reader_retry".into(), json!(retry));
+        }
+        if let Some(details) = spent.dreamer.as_ref().and_then(Value::as_object) {
+            fields.extend(details.clone());
+        }
+    }
     for name in [
         "input_tokens",
         "output_tokens",
@@ -239,12 +262,12 @@ async fn look_came_to(
     put("outcome", json!(outcome));
     put("every", int((chapter.due - base).max(0.)));
     put("tokens", int(tokens));
-    for (name, value) in spent_fields(spent) {
-        put(&name, value);
-    }
     put("left", int(dreams_left(chapter)));
     put("of", int(allowance(chapter)));
     for (name, value) in extra {
+        put(&name, value);
+    }
+    for (name, value) in spent_fields(spent) {
         put(&name, value);
     }
     (out(cx).keep())(cx.cwd.clone(), Value::Object(record)).await;
@@ -307,6 +330,9 @@ async fn dream_once(
         }
     });
     *tenure.timer.lock().unwrap_or_else(|e| e.into_inner()) = Some(id);
+    // Replies of agents to dreams sent to them, queued by the Stop hook, are judged before the look,
+    // so the look's own brief already carries what they said.
+    super::verdicts::drain(cx, &tenure, last_step).await;
     let done = look(cx, &tenure, last_step, base, model, trigger, trace).await;
     // The look has ended, however it ended: the lease stays this copy's, no longer busy.
     tenure.finish().await;
@@ -332,6 +358,36 @@ fn ours(opening: Chapter, change: Change) -> Change {
     })
 }
 
+type ReaderReply = std::result::Result<Value, &'static str>;
+
+async fn retry_neon(
+    cx: &Ctx,
+    tenure: &Tenure,
+    opening: &Chapter,
+    seat: &Seat,
+    prompt: &str,
+) -> Result<(ReaderReply, &'static str)> {
+    let deadline = Instant::now() + READER_WAIT;
+    let reader = match seat.wait_for_reader(deadline).await {
+        Ok(reader) => reader,
+        Err(READER_BUSY) => return Ok((Err(READER_BUSY), "expired")),
+        Err(error) => return Ok((Err(error), "cancelled")),
+    };
+    if !tenure.owns().await || !same(&chapter_of(cx).await?, opening) {
+        return Ok((Err("neon-denied:look expired"), "cancelled"));
+    }
+    if is_busy(cx) {
+        return Ok((Err("neon-denied:note already open"), "cancelled"));
+    }
+    if Instant::now() >= deadline {
+        return Ok((Err(READER_BUSY), "expired"));
+    }
+    let reply = seat
+        .read_locked(&cx.sid, prompt, cx.clock.now() / 1000., reader)
+        .await;
+    Ok((reply, "attempted"))
+}
+
 #[allow(clippy::too_many_lines)]
 async fn look(
     cx: &Ctx,
@@ -354,11 +410,18 @@ async fn look(
     let usual = usual_steps(cx);
     let mut pace = pace_of(cx);
     let mut reason: Option<String> = None;
+    let outside = out(cx);
+    let neon = outside.neon();
+    let neon_writes = neon
+        .as_ref()
+        .is_some_and(|seat| !crate::companion::neon::claude_dream_writer(&seat.paths));
+    let reader = if neon_writes { "neon" } else { "claude" };
     let opening = chapter_of(cx).await?;
     if !may_look(&opening) {
         // The chapter's dreams are spent: no look until the next compaction starts a new one.
         let chapter = own_chapter(spreadout(agent, base, usual)).await?;
-        let extra = more(cx, &pace, last_step, began, &reason, trigger);
+        let mut extra = more(cx, &pace, last_step, began, &reason, trigger);
+        extra.insert("reader".into(), json!(reader));
         return look_came_to(cx, tenure, "spent", &chapter, base, 0., None, extra).await;
     }
     let skip = count(cx, "looksToSkip");
@@ -368,8 +431,9 @@ async fn look(
         }
         cx.store
             .set(&cx.sid, "looksToSkip", &json!(int(skip - 1.)))?;
-        let chapter = own_chapter(spreadout(agent, base, usual)).await?;
-        let extra = more(cx, &pace, last_step, began, &reason, trigger);
+        let chapter = own_chapter(soonish(agent, base)).await?;
+        let mut extra = more(cx, &pace, last_step, began, &reason, trigger);
+        extra.insert("reader".into(), json!(reader));
         return look_came_to(cx, tenure, "skip", &chapter, base, 0., None, extra).await;
     }
     if is_busy(cx) {
@@ -377,12 +441,12 @@ async fn look(
         own_chapter(soonish(agent, base)).await?;
         return Ok(());
     }
-    if !can_afford(&pace, last_step) {
+    if neon.is_none() && !can_afford(&pace, last_step) {
         let chapter = own_chapter(soonish(agent, base)).await?;
-        let extra = more(cx, &pace, last_step, began, &reason, trigger);
+        let mut extra = more(cx, &pace, last_step, began, &reason, trigger);
+        extra.insert("reader".into(), json!(reader));
         return look_came_to(cx, tenure, "budget", &chapter, base, 0., None, extra).await;
     }
-    let outside = out(cx);
     let full = (outside.brief(&cwd, &session, cx.clock.now()).await).unwrap_or_default();
     // The brief carries the agents as a machine envelope. It is read for who is running and which
     // of the claimed runs reported, and kept out of what the dreamer reads as CSR's memory: the
@@ -398,21 +462,39 @@ async fn look(
     };
     let now = facts(&brief);
     let before = strings(cx, &session, "briefFacts");
+    let asked = strings(cx, &session, "asked");
+    let before_asked = strings(cx, &session, "briefAsked");
+    let last_neon_at = cx
+        .store
+        .get(&session, "lastNeonLookAt")
+        .ok()
+        .flatten()
+        .and_then(|v| v.as_f64())
+        .filter(|n| n.is_finite());
     // A chapter's first look is always taken: after a compaction the work has moved on even when
     // CSR's notes have not, and the feed must never wait on them forever. Later looks need a new
-    // note. A completion's look gets no such exception: it needs news like any other. The
-    // completions it was started for are news in themselves (an agent's report that is not yet
-    // in a dream), and nothing else is.
+    // note. When Neon writes dreams, a new user prompt (`asked`) also counts as news once the
+    // per-session cooldown (`ASKED_NEWS_COOLDOWN_MS`) has passed, so active chapters without `* `
+    // brief shifts are not starved by `quiet`. A completion's look gets no such exception: it
+    // needs completion news like any other.
     let first = !agent && opening.looks == 0.;
-    let news = has_news(&now, &before) || !reported.is_empty();
+    let asked_news = neon_writes
+        && !agent
+        && has_news(&asked, &before_asked)
+        && last_neon_at.is_none_or(|at| began - at >= ASKED_NEWS_COOLDOWN_MS);
+    let news = has_news(&now, &before) || !reported.is_empty() || asked_news;
     if !first && !news {
         let chapter = own_chapter(soonish(agent, base)).await?;
-        let extra = more(cx, &pace, last_step, began, &reason, trigger);
+        let mut extra = more(cx, &pace, last_step, began, &reason, trigger);
+        extra.insert("reader".into(), json!(reader));
         return look_came_to(cx, tenure, "quiet", &chapter, base, 0., None, extra).await;
     }
+    // With `ysk_watch` on: YSK's notes for this session, or CSR's heads up lens. Added to what the
+    // prompt reads, not to the brief the receipts are checked against.
+    let ysk = super::ysk_part::for_look(cx).await;
+    let prompt_brief = ysk.apply(&brief);
     let seen = strings(cx, MACHINE, "seenDreams");
     let known = strings(cx, MACHINE, "knownDreams");
-    let asked = strings(cx, &session, "asked");
     let threads = outside.quiet_threads(&session).await;
     let asked_threads = threads.len();
     if !tenure.owns().await {
@@ -424,14 +506,7 @@ async fn look(
     // lease, a compaction): money spent is spent. Owed past the share, it holds back every look
     // after it. A fork that threw may have been paid for and says nothing of what: it is charged
     // as the guess.
-    let prompt = dream_prompt(
-        &brief,
-        &seen,
-        &known,
-        &asked,
-        &agents_text(envelope.as_ref(), &reported),
-        &threads,
-    );
+    let agents = agents_text(envelope.as_ref(), &reported);
     (outside.keep())(
         cwd.clone(),
         json!({"kind":"looking","session":session,
@@ -443,36 +518,145 @@ async fn look(
         return Ok(());
     }
     trace.forked = true;
-    let reply = match cx
-        .host
-        .call("model.fork", vec![json!({ "prompt": prompt })])
-        .await
-    {
-        Ok(reply) => reply,
-        Err(error) => {
-            trace.threw = true;
-            let charge = |current: PaceRow| PaceRow {
-                looks: current.looks + 1.,
-                dreamer: current.dreamer + guess(&current, last_step),
-                ..current
-            };
-            change_pace(cx, charge, None).await?;
-            return Err(error);
-        }
+    let fleet = if outside.bridge_enabled() {
+        outside.fleet_snapshot(&cwd, &session, cx.clock.now()).await
+    } else {
+        None
     };
+    let mut reader_retry = None;
+    let reading = if let Some(seat) = &neon {
+        use crate::companion::neon::clean;
+        let threads: Vec<_> = threads.iter().map(|(k, v)| (clean(k), clean(v))).collect();
+        let prompt = if neon_writes {
+            let list = |xs: &[String]| xs.iter().map(|s| clean(s)).collect::<Vec<_>>();
+            let fleet_clean = fleet.as_deref().map(clean);
+            neon_dream_prompt_with_fleet(
+                &clean(&prompt_brief),
+                &list(&seen),
+                &list(&known),
+                &list(&asked),
+                &clean(&agents),
+                &threads,
+                fleet_clean.as_deref(),
+            )
+        } else {
+            reading_prompt(&threads)
+        };
+        let initial = seat.read(&session, &prompt, cx.clock.now() / 1000.).await;
+        let reply = if matches!(initial, Err(READER_BUSY)) {
+            let (reply, retry) = retry_neon(cx, tenure, &opening, seat, &prompt).await?;
+            reader_retry = Some(retry);
+            reply
+        } else {
+            initial
+        };
+        match reply {
+            Ok(value) => {
+                keep_reply(cx, "neon", &value).await;
+                Some(value)
+            }
+            Err(outcome) => {
+                trace.threw = outcome.starts_with("neon-error:");
+                trace.forked = trace.threw;
+                let chapter = own_chapter(ours(opening.clone(), soonish(agent, base))).await?;
+                let mut extra = more(cx, &pace, last_step, began, &reason, trigger);
+                extra.insert("reader".into(), json!("neon"));
+                extra.insert("model".into(), json!(crate::companion::neon::MODEL));
+                if let Some(retry) = reader_retry {
+                    extra.insert("reader_retry".into(), json!(retry));
+                }
+                if trace.threw {
+                    extra.insert("tokens".into(), Value::Null);
+                }
+                return look_came_to(cx, tenure, outcome, &chapter, base, 0., None, extra).await;
+            }
+        }
+    } else {
+        None
+    };
+    if reading.is_some() && !tenure.owns().await {
+        return Ok(());
+    }
+    let budget_blocked = reading.is_some() && !neon_writes && !can_afford(&pace_of(cx), last_step);
+    let mut dreamer = None;
+    let mut dream_reply = Value::Null;
+    if neon_writes {
+        dreamer = Some(json!({"dreamer":"neon"}));
+    } else if !budget_blocked
+        && (reading.is_none() || (same(&chapter_of(cx).await?, &opening) && !is_busy(cx)))
+    {
+        let prompt = if reading.is_some() {
+            what_if_prompt_with_fleet(
+                &prompt_brief,
+                &seen,
+                &known,
+                &asked,
+                &agents,
+                fleet.as_deref(),
+            )
+        } else {
+            dream_prompt_with_fleet(
+                &prompt_brief,
+                &seen,
+                &known,
+                &asked,
+                &agents,
+                &threads,
+                fleet.as_deref(),
+            )
+        };
+        let result = cx
+            .host
+            .call("model.fork", vec![json!({ "prompt": prompt })])
+            .await;
+        match result {
+            Ok(reply) => {
+                let used = tokens_of(&reply["usage"]);
+                pace = change_pace(
+                    cx,
+                    |current| PaceRow {
+                        looks: current.looks + 1.,
+                        dreamer: current.dreamer + used,
+                        last_look: if used != 0. { used } else { current.last_look },
+                        ..current
+                    },
+                    None,
+                )
+                .await?;
+                keep_reply(cx, "claude", &reply).await;
+                if reading.is_some() {
+                    dreamer = Some(json!({"dreamer":"claude",
+                        "dreamer_tokens":reply["usage"].is_object().then(|| int(used)),
+                        "dreamer_usage":reply["usage"],"dreamer_model":model,
+                        "dreamer_reason":reply["reason"]}));
+                }
+                dream_reply = reply;
+            }
+            Err(error) => {
+                trace.threw = true;
+                let charge = |current: PaceRow| PaceRow {
+                    looks: current.looks + 1.,
+                    dreamer: current.dreamer + guess(&current, last_step),
+                    ..current
+                };
+                pace = change_pace(cx, charge, None).await?;
+                if reading.is_none() {
+                    return Err(error);
+                }
+                dreamer = Some(json!({"dreamer":"claude","dreamer_tokens":null,
+                    "dreamer_outcome":"error","dreamer_model":model}));
+            }
+        }
+    } else if budget_blocked {
+        dreamer = Some(json!({"dreamer_outcome":"budget"}));
+    }
+    let reply = reading.as_ref().unwrap_or(&dream_reply);
     let has_usage = !reply["usage"].is_null();
     let used = if has_usage {
         tokens_of(&reply["usage"])
     } else {
         0.
     };
-    let pay = |current: PaceRow| PaceRow {
-        looks: current.looks + 1.,
-        dreamer: current.dreamer + used,
-        last_look: if used != 0. { used } else { current.last_look },
-        ..current
-    };
-    pace = change_pace(cx, pay, None).await?;
     if !tenure.owns().await {
         return Ok(());
     }
@@ -480,14 +664,22 @@ async fn look(
     if answered_text.is_none() {
         reason = reply["reason"].as_str().map(str::to_string);
     }
-    let spent = if has_usage {
-        let model = match model {
-            Some(model) => Some(model),
-            None => session_model(cx).await,
+    let spent = if has_usage || reading.is_some() {
+        let model = if neon.is_some() {
+            Some(crate::companion::neon::MODEL.into())
+        } else {
+            match model {
+                Some(model) => Some(model),
+                None => session_model(cx).await,
+            }
         };
         Some(Spent {
+            neon: neon.is_some(),
+            reader_retry,
+            duration_seconds: reply["duration_seconds"].as_f64(),
             usage: reply["usage"].clone(),
             model,
+            dreamer,
         })
     } else {
         None
@@ -502,8 +694,15 @@ async fn look(
         .collect();
     remembered.extend(now.iter().cloned());
     let from = remembered.len().saturating_sub(FACTS_KEPT);
-    cx.store
-        .set(&session, "briefFacts", &json!(remembered[from..]))?;
+    if !budget_blocked {
+        cx.store
+            .set(&session, "briefFacts", &json!(remembered[from..]))?;
+        if neon_writes {
+            cx.store.set(&session, "briefAsked", &json!(asked))?;
+            cx.store
+                .set(&session, "lastNeonLookAt", &json!(int(began)))?;
+        }
+    }
     // A compaction that started a new chapter while the fork ran: this answer was about the old
     // one, whose context is gone. Its tokens count; the new chapter is left as the compaction
     // made it.
@@ -533,8 +732,15 @@ async fn look(
             .retire_threads(&session, &sections["threads_done"], cx.clock.now() / 1000.)
             .await;
     }
-    let thread_record = thread_fields(asked_threads, named, &came_to);
-    let found = answered_text.and_then(parse_dream);
+    let mut thread_record = thread_fields(asked_threads, named, &came_to);
+    if let Some(block) = ysk.block {
+        thread_record.insert("ysk_block".into(), json!(block));
+    }
+    let dream_reply = if neon_writes { reply } else { &dream_reply };
+    let found = (dream_reply["isAnswered"] == true)
+        .then(|| dream_reply["text"].as_str())
+        .flatten()
+        .and_then(parse_dream);
     let repeat = found.as_ref().is_some_and(|found| {
         seen.iter()
             .chain(known.iter())
@@ -553,6 +759,9 @@ async fn look(
         let change = ours(
             opening.clone(),
             Box::new(move |current| {
+                if budget_blocked {
+                    return soonish(agent, base)(current);
+                }
                 let current = Chapter {
                     looks: current.looks + 1.,
                     ..current
@@ -598,7 +807,7 @@ async fn look(
         .await;
     let text = mark_receipts(&found.text, &brief, &session, &missing);
     let at = cx.clock.now();
-    let note = note_of(cx, &found, &text, at, used);
+    let note = note_of(cx, &found, &text, at, tokens_of(&dream_reply["usage"]));
     if !tenure.owns().await {
         return Ok(());
     }
@@ -624,6 +833,21 @@ async fn look(
     );
     let chapter = own_chapter(change).await?;
     if !is_shown {
+        if reading.is_some() {
+            let mut extra = more(cx, &pace, last_step, began, &reason, trigger);
+            extra.extend(thread_record);
+            return look_came_to(
+                cx,
+                tenure,
+                "busy",
+                &chapter,
+                base,
+                used,
+                spent.as_ref(),
+                extra,
+            )
+            .await;
+        }
         return Ok(());
     }
     if !tenure.owns().await {
@@ -655,9 +879,6 @@ async fn look(
     if sections["same_page"].is_object() {
         put("same_page", sections["same_page"].clone());
     }
-    for (name, value) in spent_fields(spent.as_ref()) {
-        put(&name, value);
-    }
     put("outcome", json!("dream"));
     put("every", int((chapter.due - base).max(0.)));
     put("left", int(dreams_left(&chapter)));
@@ -666,6 +887,9 @@ async fn look(
         put(&name, value);
     }
     for (name, value) in thread_record {
+        put(&name, value);
+    }
+    for (name, value) in spent_fields(spent.as_ref()) {
         put(&name, value);
     }
     // What the dreamer read: with the answer that settles this dream, one labelled example.
@@ -677,6 +901,13 @@ async fn look(
     // The TypeScript refreshed the pane's data here (`void refresh`); the pane reads its own
     // files and the engine has no copy of that data to refresh.
     Ok(())
+}
+
+async fn keep_reply(cx: &Ctx, reader: &str, reply: &Value) {
+    out(cx)
+        .raw_reply(json!({"at":int(cx.clock.now()/1000.),"session":cx.sid,
+        "reader":reader,"text":reply["text"],"reason":reply["reason"]}))
+        .await;
 }
 
 fn note_of(cx: &Ctx, found: &Dream, text: &str, at: f64, tokens: f64) -> Value {

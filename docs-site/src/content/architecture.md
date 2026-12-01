@@ -79,12 +79,12 @@ Hierarchical Navigable Small World graph for approximate nearest neighbor search
 Staleness detection via `IndexManifest` — rebuilds only when DB has new data.
 
 ### SQLite Storage (`src/storage/`)
-Single database at `~/.claude-self-reflect/csr-engine.db`. Thread-safe via `Mutex<Connection>`. WAL mode for concurrent reads.
+Single database at `~/.claude-self-reflect/csr-engine.db`. Thread-safe via `Mutex<Connection>`. WAL mode for concurrent reads. The Bridge uses its own store, `csr-companion/bridge.db` (SQLite, WAL), separate from the corpus database.
 
 Stores: conversation chunks, vector embeddings, reflections (stored insights), enrichment state, retrieval events (for TAD scoring), import deduplication state.
 
 ### MCP Server (`src/mcp/`)
-Built on rmcp. Exposes 16 tools via Model Context Protocol. Runs as a stdio server that Claude Code starts on demand. The MCP server opens no port. The optional `csr-engine daemon` does background work and hosts the loopback-only dream journal.
+Built on rmcp. Exposes 16 tools via Model Context Protocol. With the Bridge on, it lists 5 more. Runs as a stdio server that Claude Code starts on demand. The MCP server opens no port. The optional `csr-engine daemon` does background work and hosts the loopback-only dream journal.
 
 ### Enrichment Pipeline (`src/extraction/`)
 Three-layer progressive enrichment. Each layer supersedes the previous in the search index:

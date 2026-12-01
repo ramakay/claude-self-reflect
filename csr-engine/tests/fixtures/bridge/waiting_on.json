@@ -1,0 +1,23 @@
+{
+  "schema": "csr.bridge.item.v1",
+  "id": "b1_5566778899aabbcc",
+  "seq": 5,
+  "room": "r_112233445566",
+  "origin": {
+    "provider": "agy",
+    "session": "773b9079-f07d-412a-b07b-dde86dee9131",
+    "worktree": "/Users/dev/claude-self-reflect/.testbed/bridge-neon"
+  },
+  "kind": "waiting_on",
+  "summary": "Waiting on lead approval to install release binary for dogfooding",
+  "data": {
+    "dependency": "install-request"
+  },
+  "to": "e8804001-d74f-4f6f-b26c-076834a921a4",
+  "body": null,
+  "trust": "agent_reported",
+  "chain": ["773b9079-f07d-412a-b07b-dde86dee9131"],
+  "caused_by": null,
+  "observed_at": 1795730040.0,
+  "expires_at": 1795816440.0
+}

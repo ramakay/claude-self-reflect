@@ -1,0 +1,327 @@
+use super::*;
+use rusqlite::{params, OptionalExtension};
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct LeadInfo {
+    pub origin: Origin,
+    pub harness: String,
+    pub model: Option<String>,
+    pub role: String,
+    pub label: String,
+}
+
+pub(crate) fn label(provider: Provider, model: Option<&str>) -> String {
+    let harness = harness(provider);
+    let Some(model) = model.and_then(safe_model) else {
+        return harness.to_owned();
+    };
+    format!("{harness} ({})", family(&model).unwrap_or(&model))
+}
+
+/// The model family a model id names (`claude-fable-5-2` is Fable), when it names one.
+fn family(model: &str) -> Option<&'static str> {
+    let lower = model.to_ascii_lowercase();
+    [
+        "Orchestrator",
+        "Neon",
+        "Astra",
+        "Opus",
+        "Sonnet",
+        "Haiku",
+        "Fable",
+    ]
+    .into_iter()
+    .find(|word| {
+        lower
+            .split(|c: char| !c.is_alphanumeric())
+            .any(|s| s == word.to_ascii_lowercase())
+    })
+}
+
+pub(crate) fn format_node_label(
+    provider: Provider,
+    model: Option<&str>,
+    role: Option<&str>,
+) -> String {
+    let base = label(provider, model);
+    match role.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(role) => format!("{base} · {role}"),
+        None => base,
+    }
+}
+
+pub(crate) fn harness(provider: Provider) -> &'static str {
+    match provider {
+        Provider::Agy => "AGY",
+        Provider::Codex => "Codex",
+        Provider::Claude => "Claude Code",
+    }
+}
+
+fn safe_model(raw: &str) -> Option<String> {
+    if raw.is_empty()
+        || raw.len() > 96
+        || !raw
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b".:/_- ".contains(&c))
+    {
+        return None;
+    }
+    let (clean, hits) = super::super::sanitize::sanitize_summary(raw).ok()?;
+    (hits == 0).then_some(clean)
+}
+
+pub(in crate::bridge) fn observe(
+    db: &BridgeStore,
+    origin: &Origin,
+    model: Option<&str>,
+) -> Result<()> {
+    let Some(model) = model.and_then(safe_model) else {
+        return Ok(());
+    };
+    db.with_conn(|c| {
+        c.execute(
+            "INSERT INTO bridge_session_models(session,model) VALUES (?1,?2)
+            ON CONFLICT(session) DO UPDATE SET model=excluded.model WHERE model!=excluded.model",
+            params![origin.session, model],
+        )?;
+        Ok(())
+    })
+}
+
+pub(crate) fn recover_claude_from_usage(keep: &Path, session: &str) -> Option<String> {
+    if !crate::companion::paths::valid_id(session) {
+        return None;
+    }
+    let path = keep
+        .join(crate::companion::usage::FOLDER)
+        .join(format!("{session}.json"));
+    let v = crate::companion::paths::read_json(&path);
+    v["model"]["id"]
+        .as_str()
+        .or_else(|| v["model"]["display_name"].as_str())
+        .or_else(|| v["model"].as_str())
+        .and_then(safe_model)
+}
+
+/// How much of a transcript's end is read for its newest assistant model.
+const TAIL_BYTES: u64 = 512 * 1024;
+
+/// The newest assistant entry's `message.model` in the end of the transcript at `path`. A
+/// `<synthetic>` entry (Claude Code's own placeholder, not a model) is skipped.
+fn transcript_tail_model(path: &Path) -> Result<Option<String>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = File::open(path)?;
+    let len = file.metadata()?.len();
+    file.seek(SeekFrom::Start(len.saturating_sub(TAIL_BYTES)))?;
+    let mut bytes = Vec::new();
+    file.take(TAIL_BYTES).read_to_end(&mut bytes)?;
+    for line in bytes.rsplit(|c| *c == b'\n') {
+        let Ok(v) = serde_json::from_slice::<serde_json::Value>(line) else {
+            continue;
+        };
+        if v["type"] == "assistant" && v["isSidechain"] != true {
+            let model = v["message"]["model"].as_str();
+            if let Some(model) = model.filter(|m| *m != "<synthetic>").and_then(safe_model) {
+                return Ok(Some(model));
+            }
+        }
+    }
+    Ok(None)
+}
+
+pub(super) fn claude_transcript_model(projects: &Path, session: &str) -> Result<Option<String>> {
+    if !crate::companion::paths::valid_id(session) {
+        return Ok(None);
+    }
+    let crate::mcp::tools::ConversationLookup::Found(path, _) =
+        crate::mcp::tools::find_conversation_file(projects, session, None)
+    else {
+        return Ok(None);
+    };
+    transcript_tail_model(&path)
+}
+
+/// One transcript tail already read: the file as it was then (size and time) and its model.
+struct TailRead {
+    path: PathBuf,
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    model: Option<String>,
+}
+
+type TailKey = (PathBuf, String);
+
+/// The pane draws about once a second and finding a transcript lists every project folder, so a
+/// transcript is read again only when its size or time moved. This is a memo of reads, never a
+/// table of which session runs which model.
+static TAIL_READS: std::sync::Mutex<BTreeMap<TailKey, TailRead>> =
+    std::sync::Mutex::new(BTreeMap::new());
+
+/// The session's transcript file: the first project folder that holds `<session>.jsonl`.
+fn find_transcript(keep: &Path, session: &str) -> Option<PathBuf> {
+    projects_dirs(keep)
+        .into_iter()
+        .filter(|d| d.is_dir())
+        .find_map(
+            |dir| match crate::mcp::tools::find_conversation_file(&dir, session, None) {
+                crate::mcp::tools::ConversationLookup::Found(path, _) => Some(path),
+                _ => None,
+            },
+        )
+}
+
+fn transcript_model_now(keep: &Path, session: &str) -> Option<String> {
+    let key = (keep.to_path_buf(), session.to_owned());
+    let known = TAIL_READS
+        .lock()
+        .ok()?
+        .get(&key)
+        .map(|r| (r.path.clone(), r.len, r.modified, r.model.clone()));
+    // A working session writes its transcript all the time: a file that is still where it was
+    // is read again from its own path, and the project folders are searched only for a new one.
+    let path = match known {
+        Some((path, len, modified, model)) => match std::fs::metadata(&path) {
+            Ok(meta) if meta.len() == len && meta.modified().ok() == modified => return model,
+            Ok(_) => Some(path),
+            Err(_) => None,
+        },
+        None => None,
+    };
+    let path = path.or_else(|| find_transcript(keep, session))?;
+    let meta = std::fs::metadata(&path).ok()?;
+    let model = transcript_tail_model(&path).ok().flatten();
+    if let Ok(mut reads) = TAIL_READS.lock() {
+        reads.insert(
+            key,
+            TailRead {
+                path,
+                len: meta.len(),
+                modified: meta.modified().ok(),
+                model: model.clone(),
+            },
+        );
+    }
+    model
+}
+
+/// The model a Claude session is on right now, read from its own files each time and never kept
+/// in a table. In order: the usage file's model (the host's `session.model`, written on every
+/// measurement) when it names a model family, then the newest assistant entry in the session's
+/// transcript, then a usage model that names no family but is a full `claude-` id. An alias such
+/// as `default` would be drawn as if it were a model name, so it never stands. None when no file
+/// has one: no model is guessed.
+pub(crate) fn current_claude_model(keep: &Path, session: &str) -> Option<String> {
+    if !crate::companion::paths::valid_id(session) {
+        return None;
+    }
+    let from_usage = recover_claude_from_usage(keep, session);
+    match from_usage {
+        Some(model) if family(&model).is_some() => Some(model),
+        other => transcript_model_now(keep, session)
+            .or_else(|| other.filter(|model| model.starts_with("claude-"))),
+    }
+}
+
+pub(super) fn projects_dirs(keep: &Path) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(data) = keep.parent() {
+        if let Some(home) = data.parent() {
+            dirs.push(home.join(".claude/projects"));
+        }
+        dirs.push(data.join("projects"));
+    }
+    if let Some(home) = dirs::home_dir() {
+        let p = home.join(".claude/projects");
+        if !dirs.contains(&p) {
+            dirs.push(p);
+        }
+    }
+    dirs
+}
+
+pub(super) fn recover_claude_with_keep(
+    db: &BridgeStore,
+    keep: Option<&Path>,
+    projects: Option<&Path>,
+    origin: &Origin,
+) -> Result<Option<String>> {
+    if origin.provider != Provider::Claude {
+        return Ok(None);
+    }
+    if let Some(model) = load(db, origin)?.model {
+        return Ok(Some(model));
+    }
+    let mut found = None;
+    if let Some(projects) = projects {
+        found = claude_transcript_model(projects, &origin.session)
+            .ok()
+            .flatten();
+    }
+    if found.is_none() {
+        if let Some(keep) = keep {
+            for dir in projects_dirs(keep) {
+                if dir.is_dir() {
+                    if let Some(model) = claude_transcript_model(&dir, &origin.session)
+                        .ok()
+                        .flatten()
+                    {
+                        found = Some(model);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if found.is_none() {
+        if let Some(keep) = keep {
+            found = recover_claude_from_usage(keep, &origin.session);
+        }
+    }
+    if let Some(ref model) = found {
+        let _ = observe(db, origin, Some(model));
+    }
+    Ok(found)
+}
+
+pub(super) fn load(db: &BridgeStore, origin: &Origin) -> Result<LeadInfo> {
+    let model: Option<String> = db.with_conn(|c| {
+        Ok(c.query_row(
+            "SELECT model FROM bridge_session_models WHERE session=?",
+            [&origin.session],
+            |r| r.get(0),
+        )
+        .optional()?)
+    })?;
+    Ok(LeadInfo {
+        origin: origin.clone(),
+        harness: harness(origin.provider).into(),
+        role: "lead".into(),
+        label: label(origin.provider, model.as_deref()),
+        model,
+    })
+}
+
+pub(crate) fn load_with_keep(
+    keep: &Path,
+    db: &BridgeStore,
+    projects: Option<&Path>,
+    origin: &Origin,
+) -> Result<LeadInfo> {
+    let mut info = load(db, origin)?;
+    if origin.provider != Provider::Claude {
+        return Ok(info);
+    }
+    // What the session runs now beats a stored row, which may be from before a `/model` switch.
+    let live = current_claude_model(keep, &origin.session);
+    let model = match live {
+        Some(model) => Some(model),
+        None if info.model.is_none() => recover_claude_with_keep(db, Some(keep), projects, origin)?,
+        None => None,
+    };
+    if let Some(model) = model {
+        info.label = label(origin.provider, Some(&model));
+        info.model = Some(model);
+    }
+    Ok(info)
+}

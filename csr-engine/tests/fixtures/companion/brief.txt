@@ -6,7 +6,7 @@ Rules the person set for these files:
 Lines the person typed in past sessions, in their own words, that sit close to this work (a line older than 30 days is context only: never the main reason to ask):
 - 10-17 (fixture): “What if the importer always kept a bounded reader?” [session past-voi]
 
-Dreams already offered here, and what the person answered (where they said why, their own words):
+Dreams already offered here, and what happened (where the person or agent said why, their exact words):
 - 10-18: “What if a frame failed while the agent was busy?” [no answer]
 - 10-18: “What if every read stayed bounded?” [helpful]
 

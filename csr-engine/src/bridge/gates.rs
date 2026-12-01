@@ -1,0 +1,259 @@
+use super::schema::{Builder, Config, Gate, Unknown};
+use anyhow::{bail, ensure, Context, Result};
+use serde::{Deserialize, Serialize};
+use std::{
+    path::Path,
+    process::{Command, Output},
+};
+
+pub fn quote(v: &str) -> String {
+    format!("'{}'", v.replace('\'', "'\\''"))
+}
+pub fn remote_path(v: &str) -> String {
+    v.strip_prefix("~/")
+        .map_or_else(|| quote(v), |s| format!("\"$HOME\"/{}", quote(s)))
+}
+pub fn output(cmd: &mut Command) -> Result<String> {
+    let o = cmd
+        .output()
+        .with_context(|| format!("start {:?}", cmd.get_program()))?;
+    ensure!(
+        o.status.success(),
+        "{:?} exited {}: {}",
+        cmd.get_program(),
+        o.status,
+        String::from_utf8_lossy(&o.stderr).trim()
+    );
+    Ok(String::from_utf8(o.stdout)?.trim_end().to_owned())
+}
+pub fn host(b: &Builder) -> Result<&str> {
+    for h in std::iter::once(&b.host).chain(b.fallback_host.iter()) {
+        ensure!(
+            !h.starts_with('-')
+                && !h.is_empty()
+                && h.bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"@._-".contains(&c)),
+            "invalid builder host"
+        );
+        let out = ssh(h, "true").output()?;
+        if out.status.success() {
+            return Ok(h);
+        }
+    }
+    bail!("builder {} is unreachable", b.host)
+}
+pub fn ssh(host: &str, script: &str) -> Command {
+    let mut c = Command::new("ssh");
+    c.args([
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "ConnectTimeout=5",
+        "--",
+        host,
+        script,
+    ]);
+    c
+}
+pub fn time(zone: &str) -> Result<String> {
+    output(
+        Command::new("date")
+            .env("TZ", zone)
+            .arg("+%Y-%m-%d %H:%M:%S %Z"),
+    )
+}
+
+pub(super) fn pacific_time_at(at: f64) -> Option<String> {
+    let timestamp = chrono::DateTime::from_timestamp(at as i64, 0)?;
+    let mut cmd = Command::new("date");
+    cmd.env("TZ", "America/Los_Angeles");
+    if cfg!(target_os = "macos") {
+        cmd.args(["-r", &timestamp.timestamp().to_string()]);
+    } else {
+        cmd.args(["-d", &format!("@{}", timestamp.timestamp())]);
+    }
+    output(cmd.arg("+%Y-%m-%d %H:%M:%S %Z"))
+        .ok()
+        .or_else(|| Some(timestamp.to_rfc3339()))
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct Reading {
+    pub name: String,
+    pub at: String,
+    pub message: String,
+    pub blocked: bool,
+}
+
+pub(crate) struct LocalReading {
+    pub left: f64,
+    pub age: f64,
+    pub resets: Option<f64>,
+}
+
+pub(super) const AGY_GEMINI: &str = "Gemini Models";
+pub(super) const AGY_CLAUDE_GPT: &str = "Claude and GPT models";
+
+pub(super) fn provider_reading(
+    keep: &Path,
+    group: &str,
+    window: &str,
+    max_age_secs: u64,
+    now: f64,
+) -> Option<LocalReading> {
+    local_reading(keep, group, window, max_age_secs, now).or_else(|| {
+        if group != "Codex" || window != "weekly" {
+            return None;
+        }
+        let home = crate::hooks::install_codex::codex_home(&dirs::home_dir()?);
+        let mut index = crate::companion::codex_runs::CodexRolloutIndex::from_codex_home(home);
+        let quotas = index.refresh(now);
+        let week = &quotas["week"];
+        checked_reading(
+            now,
+            max_age_secs,
+            week["at"].as_f64()?,
+            100. - week["percent"].as_f64()?,
+            week["resets_at"].as_f64(),
+        )
+    })
+}
+
+pub(crate) fn local_reading(
+    keep: &Path,
+    group: &str,
+    window: &str,
+    max_age_secs: u64,
+    now: f64,
+) -> Option<LocalReading> {
+    let (at, left, resets) = if group == "Claude" && window == "weekly" {
+        use crate::companion::forecast;
+        let sample = forecast::last_of(&keep.join(forecast::FILE), "seven_day")?;
+        (sample.at, 100. - sample.used, Some(sample.resets))
+    } else {
+        let r = crate::companion::paths::read_json(&keep.join("agy-usage.json"));
+        let group = r["groups"]
+            .as_array()?
+            .iter()
+            .find(|g| g["name"] == group)?;
+        let bucket = group["buckets"]
+            .as_array()?
+            .iter()
+            .find(|b| b["window"] == window)?;
+        (
+            r["at"].as_f64()?,
+            100. * bucket["left"].as_f64()?,
+            bucket["resets"].as_f64(),
+        )
+    };
+    checked_reading(now, max_age_secs, at, left, resets)
+}
+
+pub(crate) fn checked_reading(
+    now: f64,
+    max_age_secs: u64,
+    at: f64,
+    left: f64,
+    resets: Option<f64>,
+) -> Option<LocalReading> {
+    let age = now - at;
+    ((0.0..=100.0).contains(&left) && (0.0..=max_age_secs as f64).contains(&age))
+        .then_some(LocalReading { left, age, resets })
+}
+
+pub fn readings(
+    c: &Config,
+    keep: &Path,
+    names: &[String],
+    label: &str,
+    phase: &str,
+) -> Result<Vec<Reading>> {
+    let mut out = Vec::new();
+    for name in names {
+        let gate = c
+            .gates
+            .get(name)
+            .with_context(|| format!("unknown gate {name}"))?;
+        let (blocked, message) = match gate {
+            Gate::Command {
+                argv,
+                when,
+                on_unknown,
+                block_exit,
+                unknown_exit,
+                ..
+            } => {
+                if phase != "now" && !when.iter().any(|p| p == phase) {
+                    continue;
+                }
+                let args: Vec<_> = argv.iter().map(|a| a.replace("{label}", label)).collect();
+                let result: Result<Output, _> = Command::new(&args[0]).args(&args[1..]).output();
+                match result {
+                    Ok(o) if o.status.success() => {
+                        (false, String::from_utf8_lossy(&o.stdout).trim().to_owned())
+                    }
+                    Ok(o) if o.status.code() == Some(*block_exit) => (
+                        true,
+                        format!(
+                            "gate blocked: {}",
+                            String::from_utf8_lossy(&o.stdout).trim()
+                        ),
+                    ),
+                    Ok(o) if o.status.code() != Some(*unknown_exit) => {
+                        (true, format!("gate error: {}", o.status))
+                    }
+                    _ => (on_unknown == &Unknown::Block, "gate unknown".into()),
+                }
+            }
+            Gate::BuilderFree {
+                builder,
+                min_free_gb,
+            } => {
+                let b = &c.builders[builder];
+                let df = output(&mut ssh(
+                    host(b)?,
+                    &format!("df -Pk {}", remote_path(&b.remote_root)),
+                ))?;
+                let free = df
+                    .lines()
+                    .last()
+                    .and_then(|l| l.split_whitespace().nth(3))
+                    .context("builder df has no available blocks")?
+                    .parse::<u64>()?
+                    / 1_048_576;
+                (
+                    free < *min_free_gb,
+                    format!("{free} GB free (floor {min_free_gb} GB)"),
+                )
+            }
+            Gate::Reading {
+                group,
+                window,
+                max_age_secs,
+                min_left_pct,
+            } => {
+                match provider_reading(keep, group, window, *max_age_secs, super::store::now_secs())
+                {
+                    Some(LocalReading { left, age, .. }) => (
+                        left < *min_left_pct,
+                        format!("{left:.1}% left, {age:.0}s old"),
+                    ),
+                    _ => (true, "gate unknown: missing or stale reading".into()),
+                }
+            }
+        };
+        out.push(Reading {
+            name: name.clone(),
+            at: time(&c.defaults.timezone)?,
+            message,
+            blocked,
+        });
+    }
+    Ok(out)
+}
+pub fn passed(r: &[Reading]) -> Result<()> {
+    for g in r {
+        ensure!(!g.blocked, "{} {}: {}", g.at, g.name, g.message);
+    }
+    Ok(())
+}

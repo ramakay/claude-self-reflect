@@ -12,7 +12,7 @@
 //! file (a link, a pipe or a folder there is skipped, and the file is opened without waiting, so
 //! that a pipe with no reader cannot stop a wake), and two panes of one session share it under
 //! a lock that is tried for a moment and then given up on: a line is lost before a pane waits.
-use super::{dormant::Focus, paths::valid_id, private};
+use super::{dormant::Focus, paths::valid_session_id as valid_id, private};
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
@@ -150,7 +150,10 @@ pub fn prune(keep: &Path) {
     {
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        if !name.ends_with(".sleep.jsonl") && !name.ends_with(".sleep.lock") {
+        if !name.ends_with(".sleep.jsonl")
+            && !name.ends_with(".sleep.lock")
+            && !name.ends_with(".frames.jsonl")
+        {
             continue;
         }
         let old = entry
@@ -162,6 +165,35 @@ pub fn prune(keep: &Path) {
         if old {
             let _ = std::fs::remove_file(entry.path());
         }
+    }
+}
+
+/// Bytes submitted to the terminal for each completed draw. A separate bounded file
+/// keeps fast animation frames from displacing the pane's sleep decisions.
+pub struct FrameJournal {
+    path: Option<PathBuf>,
+}
+
+impl FrameJournal {
+    pub fn new(keep: &Path, sid: &str) -> Self {
+        let dir = keep.join("panes");
+        let path = (valid_id(sid) && private::ensure_dir(&dir, keep).is_ok())
+            .then(|| dir.join(format!("{sid}.frames.jsonl")));
+        Self { path }
+    }
+
+    pub fn record(&self, reason: &str, bytes: usize) {
+        let Some(mut file) = self.path.as_ref().and_then(|p| open_plain(p, true, true)) else {
+            return;
+        };
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            return;
+        }
+        if file.metadata().is_ok_and(|m| m.len() >= MAX_READ) && file.set_len(0).is_err() {
+            return;
+        }
+        let line = json!({"t": super::paths::now(), "pid": std::process::id(), "reason": reason, "bytes": bytes});
+        let _ = writeln!(file, "{line}");
     }
 }
 
@@ -287,6 +319,28 @@ mod tests {
             .lines()
             .map(|l| serde_json::from_str(l).unwrap())
             .collect()
+    }
+
+    #[test]
+    fn frame_journal_preserves_the_byte_count_and_reason_for_each_draw() {
+        let dir = keep();
+        let journal = FrameJournal::new(dir.path(), "fixture");
+        journal.record("due", 0);
+        journal.record("bridge_flash", 12345);
+        let path = dir.path().join("panes/fixture.frames.jsonl");
+        let text = fs::read_to_string(&path).unwrap();
+        let rows: Vec<Value> = text
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["bytes"], 0);
+        assert_eq!(rows[1]["reason"], "bridge_flash");
+        assert_eq!(rows[1]["bytes"], 12345);
+        assert_eq!(
+            fs::metadata(path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
     }
 
     #[test]

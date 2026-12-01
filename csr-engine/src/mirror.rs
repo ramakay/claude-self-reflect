@@ -566,6 +566,37 @@ impl<'a> Mirror<'a> {
         transcripts_dir(&self.data_dir).join(format!("{rel_path}.zst"))
     }
 
+    /// Install a complete normalized agent snapshot. A failed decode or an
+    /// interrupted writer leaves the previous compressed transcript readable.
+    pub(crate) fn install_agent(
+        &self,
+        rel: &str,
+        mut frame: tempfile::NamedTempFile,
+        bytes: u64,
+        hash: String,
+    ) -> Result<()> {
+        self.check_layout()?;
+        let root = mirror_root(&self.data_dir);
+        ensure_private_dir(&root)?;
+        self.harden_root()?;
+        let target = self.zst_path(rel);
+        let dir = target.parent().unwrap();
+        ensure_private_dir(dir)?;
+        let _lock = self
+            .lock_transcript(rel, LOCK_WAIT)?
+            .ok_or_else(|| anyhow!("agent mirror busy"))?;
+        let mut row = empty_row(rel);
+        row.frames = 1;
+        row.sealed = true;
+        row.source_bytes = bytes;
+        row.tail_hash = hash;
+        row.zst_bytes = frame.as_file_mut().metadata()?.len();
+        frame.as_file().sync_all()?;
+        frame.persist(&target)?;
+        sync_dir(dir);
+        self.storage.mirror_upsert(&row)
+    }
+
     /// Source bytes the mirror has committed for `source`: always ends on a line boundary.
     pub fn committed_source_bytes(&self, source: &Path) -> Option<u64> {
         let rel = self.rel_path(source)?;
@@ -1108,7 +1139,10 @@ impl<'a> Mirror<'a> {
                 if stopping() {
                     break;
                 }
-                if self.projects_dir.join(rel).exists() {
+                if rel.starts_with("agent-codex/")
+                    || rel.starts_with("agent-agy/")
+                    || self.projects_dir.join(rel).exists()
+                {
                     continue;
                 }
                 match self.mark_source_gone(rel) {

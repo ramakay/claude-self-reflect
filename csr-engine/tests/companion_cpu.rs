@@ -468,10 +468,17 @@ fn an_ignored_key_changes_nothing_the_page_shows() {
     let mut pane = pane_in(&paths);
     pane.frame(76, 67, NOW);
     let mark = pane.ui_mark();
-    for key in ["w", "x", "9", "y"] {
+    for key in ["?", "x", "9", "y"] {
         pane.key(key);
     }
     assert_eq!(pane.ui_mark(), mark);
+    pane.key("w");
+    assert_ne!(
+        pane.ui_mark(),
+        mark,
+        "the Bridge toggle shows feedback on Home"
+    );
+    let mark = pane.ui_mark();
     pane.key("b");
     assert_ne!(pane.ui_mark(), mark);
 }

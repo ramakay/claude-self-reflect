@@ -130,6 +130,20 @@ pub struct Limit {
     pub label: String,
     /// Named parts of `used`, stacked from the bottom (a model's share of the week).
     pub parts: Vec<(String, f64)>,
+    /// Epoch seconds when this limit reading was observed (`None` when unknown).
+    pub at: Option<f64>,
+    /// The vendor's meter has no current reading: `used` means nothing and is drawn as "?",
+    /// never as 0 (vendor_meter.rs).
+    pub unknown: bool,
+}
+
+/// What a column says of itself: its percent, or "unknown".
+pub fn used_text(l: &Limit) -> String {
+    if l.unknown {
+        "unknown".into()
+    } else {
+        format!("{:.0}%", l.used.round())
+    }
 }
 
 /// A window's state from its percent used: red from 90, amber from 75.
@@ -148,24 +162,145 @@ pub fn sev_for(used: f64) -> String {
 /// Codex week, then the Antigravity CLI's groups when it has a reading (agy.rs).
 pub fn limits(c: &Composition) -> Vec<Limit> {
     let mut out = claude_limits(c);
-    super::claude_quota::fold(&mut out, &c.figure["scoped"], c.now);
-    out.extend(codex(c).map(|(n, line)| Limit {
-        code: "CX".into(),
-        name: "Codex 7D".into(),
-        used: n,
-        sev: sev_for(n),
-        line,
-        group: "Codex".into(),
-        label: "Weekly".into(),
-        ..Limit::default()
-    }));
-    out.extend(super::agy::limits(&c.figure["agy"], c.now));
+    super::claude_quota::fold_at(
+        &mut out,
+        &c.figure["scoped"],
+        c.figure["scoped_at"].as_f64().filter(|t| *t > 0.),
+        c.now,
+    );
+    let vendors = array(&c.figure["vendors"]);
+    let meter = |code: &str| vendors.iter().find(|v| v["code"] == code);
+    match codex(c) {
+        Some((n, line)) => {
+            let mut limit = Limit {
+                code: "CX".into(),
+                name: "Codex 7D".into(),
+                used: n,
+                sev: sev_for(n),
+                line,
+                group: "Codex".into(),
+                label: "Weekly".into(),
+                at: c.codex_week["at"].as_f64().filter(|t| *t > 0.),
+                ..Limit::default()
+            };
+            if let Some(v) = meter("CX").filter(|v| v["known"] == true) {
+                // The pace and the projected tick are the forecast's, worded as Claude's are.
+                limit.tick = v["tick"].as_f64();
+                limit.sev = string(&v["sev"]).to_owned();
+                limit.line = format!("Codex · {}", string(&v["line"]));
+            }
+            out.push(limit);
+        }
+        // No rollout reading this frame: the history's, when its week is still running.
+        None => out.extend(meter("CX").map(|v| match v["used"].as_f64() {
+            Some(used) => Limit {
+                code: "CX".into(),
+                name: "Codex 7D".into(),
+                used,
+                sev: string(&v["sev"]).to_owned(),
+                tick: v["tick"].as_f64(),
+                line: format!("Codex · {}", string(&v["line"])),
+                group: "Codex".into(),
+                label: "Weekly".into(),
+                at: v["at"].as_f64(),
+                ..Limit::default()
+            },
+            None => unknown_limit(v, "Codex", "Codex 7D", c.now),
+        })),
+    }
+    let mut agy = super::agy::limits(&c.figure["agy"], c.now);
+    if agy.is_empty() {
+        for v in vendors
+            .iter()
+            .filter(|v| string(&v["code"]).starts_with("AGY-") && v["known"] == false)
+        {
+            let vendor = string(&v["vendor"]);
+            out.push(unknown_limit(
+                v,
+                &format!("agy {vendor}"),
+                &format!("agy {vendor} 7D"),
+                c.now,
+            ));
+        }
+    }
+    for limit in &mut agy {
+        let Some(v) = meter(&limit.code).filter(|v| v["known"] == true) else {
+            continue;
+        };
+        limit.tick = v["tick"].as_f64();
+        if v["tick"].is_number() {
+            limit.sev = string(&v["sev"]).to_owned();
+        }
+    }
+    // The group's one line (on its tightest column) adds where its week is headed.
+    for limit in agy.iter_mut().filter(|l| !l.line.is_empty()) {
+        let week = format!(
+            "{}-7D",
+            limit.code.trim_end_matches("-5H").trim_end_matches("-7D")
+        );
+        if let Some(at) = meter(&week).and_then(|v| v["at_reset"].as_f64()) {
+            if meter(&week).is_some_and(|v| v["runs_out"].is_number()) {
+                limit
+                    .line
+                    .push_str(" · on pace to run out before its weekly reset");
+            } else {
+                limit.line.push_str(&format!(
+                    " · on pace for ~{}% by its weekly reset",
+                    at.min(100.).round() as i64
+                ));
+            }
+        }
+    }
+    out.extend(agy);
+    // A vendor this home has that was never read: unknown too, never left out.
+    let installed = &c.csr_cost.uses["installed"];
+    for (key, code, group, name) in [
+        ("codex", "CX", "Codex", "Codex 7D"),
+        ("agy", "AGY-GEMINI-7D", "agy Gemini", "agy Gemini 7D"),
+    ] {
+        let read = out
+            .iter()
+            .any(|l| l.group == group || (key == "agy" && l.group.starts_with("agy")));
+        if installed[key] == true && !read {
+            out.push(unknown_limit(
+                &serde_json::json!({"code": code}),
+                group,
+                name,
+                c.now,
+            ));
+        }
+    }
     out
+}
+
+/// A vendor installed (or seen before) whose meter has no current reading: a column that says
+/// "unknown", never a 0.
+fn unknown_limit(v: &serde_json::Value, group: &str, name: &str, now: f64) -> Limit {
+    Limit {
+        code: string(&v["code"]).to_owned(),
+        name: name.to_owned(),
+        used: 0.,
+        sev: "quiet".into(),
+        line: format!(
+            "{group} · {}",
+            super::vendor_meter::unknown_line(v["at"].as_f64(), now)
+        ),
+        group: group.to_owned(),
+        label: "Weekly".into(),
+        at: v["at"].as_f64(),
+        unknown: true,
+        ..Limit::default()
+    }
 }
 
 /// Claude's windows: the forecast's, or with no outlook the bare quotas, with no pace.
 fn claude_limits(c: &Composition) -> Vec<Limit> {
     let g = &c.figure;
+    let claude_at = g["at"]
+        .as_f64()
+        .or_else(|| g["outlook"]["at"].as_f64())
+        .or_else(|| g["ctx"]["at"].as_f64())
+        .filter(|t| *t > 0.);
     if let Some(windows) = g["outlook"]["windows"].as_array() {
         return windows
             .iter()
@@ -179,6 +314,8 @@ fn claude_limits(c: &Composition) -> Vec<Limit> {
                 group: "Claude".into(),
                 label: string(&w["name"]).to_owned(),
                 parts: vec![],
+                at: w["at"].as_f64().filter(|t| *t > 0.).or(claude_at),
+                unknown: false,
             })
             .collect();
     }
@@ -210,6 +347,8 @@ fn claude_limits(c: &Composition) -> Vec<Limit> {
                 group: "Claude".into(),
                 label: name.to_owned(),
                 parts: vec![],
+                at: q["at"].as_f64().filter(|t| *t > 0.).or(claude_at),
+                unknown: false,
             }
         })
         .collect()
@@ -254,13 +393,18 @@ pub fn csr_parts(c: &Composition) -> Vec<(String, String, Option<f64>)> {
         ));
     }
     if let Some(share) = c.csr_cost.share.filter(|s| *s > 0.) {
-        let label = c.csr_cost.share_label();
-        // The share of the weekly limit is a real fraction of a real ring.
+        // The share of Claude's weekly limit is a real fraction of a real ring. It is the week's,
+        // not this session's, so its words name their own scope; never "pts" (10.1.3 T3.2).
         out.push((
-            label.clone(),
-            format!("{label} pts of the weekly limit"),
+            format!("{}%", c.csr_cost.share_label()),
+            // est.: CSR's narratives and looks at list price over this Mac's spend (the popup).
+            format!("{} of Claude's week (est.)", c.csr_cost.week_label()),
             Some(share / 100.),
         ));
+    }
+    if out.is_empty() && c.csr_cost.uses.is_object() {
+        // Nothing measured for the session yet: the row still opens what Self-Reflect used.
+        out.push(("→".into(), "What it used, by role".into(), None));
     }
     out
 }
@@ -375,7 +519,7 @@ fn story(c: &Composition) -> Option<Card> {
     }
     let mut lines = vec![];
     if !c.story.is_empty() {
-        lines.push(line(instrument::first_sentence(&c.story), "body"));
+        lines.push(line(c.story_preview(), "body"));
     }
     if !c.learnt.is_empty() {
         lines.push(line(c.learnt.join(" · "), "mint"));
@@ -405,8 +549,12 @@ fn limits_card(c: &Composition) -> Option<Card> {
         .iter()
         .map(|w| Row {
             label: w.name.clone(),
-            value: (w.used / 100.).clamp(0., 1.),
-            text: format!("{:.0}%", w.used.round()),
+            value: if w.unknown {
+                0.
+            } else {
+                (w.used / 100.).clamp(0., 1.)
+            },
+            text: used_text(w),
             tone: w.sev.clone(),
         })
         .collect();
@@ -563,7 +711,7 @@ pub fn herdr_pane_live(paths: &super::paths::Paths, sid: &str) -> bool {
 }
 
 /// The keys only `--json --cards` adds. Plain `--json` is the summary and `schema`.
-pub const CARD_KEYS: [&str; 4] = ["cards", "csr_row", "context", "herdr_pane_live"];
+pub const CARD_KEYS: [&str; 5] = ["cards", "csr_row", "context", "herdr_pane_live", "csr_use"];
 
 /// What the contract adds to `--json`.
 #[derive(Debug, Serialize)]
@@ -576,6 +724,9 @@ pub struct Contract {
     pub context: Option<ContextFacts>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub herdr_pane_live: Option<bool>,
+    /// "What Self-Reflect used": the Self-Reflect row's tap-through as data (csr_use.rs).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub csr_use: Option<serde_json::Value>,
 }
 
 /// The contract for a composition.
@@ -586,13 +737,15 @@ pub fn contract(c: &Composition) -> Contract {
         csr_row: csr_row(c),
         context: context(c),
         herdr_pane_live: None,
+        csr_use: None,
     }
 }
 
 /// `companion pane --json`: the summary and `schema`, as cheap as the summary alone. With
 /// `--cards` and a session id, the contract joins it: the herdr pane's own composition (one
 /// composing pass on the pane's data, nothing drawn, no week's spend added up), worded into
-/// cards, on the one database both read.
+/// cards, on the one database both read. "What Self-Reflect used" (`csr_use`) is the one a live
+/// pane last kept (csr_use.rs `kept`), read from a small file, not gathered here.
 pub fn pane_json(
     paths: &super::paths::Paths,
     args: &super::cli::PaneArgs,
@@ -603,8 +756,14 @@ pub fn pane_json(
         (args.cards && !sid.is_empty()).then(|| super::pane::Pane::new(paths.clone(), args));
     let composed = pane.as_mut().and_then(|pane| {
         pane.build_frame(160, 60, now);
-        let mut out = pane.composition.take().as_ref().map(contract)?;
+        let mut composition = pane.composition.take()?;
+        // The composing pass reads no week: the tap-through's figures are a live pane's last.
+        if !composition.csr_cost.uses.is_object() {
+            composition.csr_cost.uses = super::csr_use::kept(paths, now);
+        }
+        let mut out = contract(&composition);
         out.herdr_pane_live = Some(herdr_pane_live(paths, sid));
+        out.csr_use = Some(super::csr_use::data(&composition));
         Some(out)
     });
     let opened;

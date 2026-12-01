@@ -25,7 +25,7 @@ pub const ADOPTED: [&str; 2] = ["helpful", "ask_claude"];
 /// A prompt is a reply to the dream sent before it only within this long.
 pub const REPLY_MS: f64 = 30. * 60. * 1000.;
 /// The most looks skipped after dreams typed past.
-pub const SKIP_MAX: f64 = 16.;
+pub const SKIP_MAX: f64 = 4.;
 
 /// A dream as the dream log holds it, for `dream_sent`.
 #[derive(Clone, Debug, PartialEq)]
@@ -153,9 +153,9 @@ pub async fn answered(
     Ok(())
 }
 
-/// A prompt typed past a dream: it was ignored, and the dreamer asks less often, 1, 2, 4... up to
-/// 16 looks skipped, as You should know does. The band's lifecycle calls this when the dream it
-/// holds has been typed past.
+/// A prompt typed past a dream: it was ignored, and the dreamer asks less often, 1, 2, 4 looks
+/// skipped (capped at `SKIP_MAX`), as You should know does. The band's lifecycle calls this when
+/// the dream it holds has been typed past.
 pub async fn typed_past(cx: &Ctx, note: &Value) -> Result<()> {
     answered(cx, note, "ignored", false, None).await?;
     if note["kind"] == "dream" {
@@ -241,7 +241,9 @@ pub async fn sent_to_claude(cx: &Ctx, text: &str, yours: bool) -> Result<()> {
         return Ok(());
     };
     let was = read.answers_of(&dream.id);
-    if was.iter().any(|answer| answer == "rejected") {
+    if was.iter().any(|answer| {
+        answer == "rejected" || crate::companion::dream_verdict::is_rejected_verdict(answer)
+    }) {
         return Ok(());
     }
     let said = if yours {
@@ -253,7 +255,9 @@ pub async fn sent_to_claude(cx: &Ctx, text: &str, yours: bool) -> Result<()> {
         let _ = cx.store.delete(&cx.sid, sent_key);
         return reject(cx, dream, &said, "prompt", &was).await;
     }
-    if was.iter().any(|answer| answer == "sent") {
+    if was.iter().any(|answer| {
+        answer == "sent" || crate::companion::dream_verdict::is_verdict_answer(answer)
+    }) {
         return Ok(());
     }
     let at = cx.clock.now();
@@ -292,7 +296,11 @@ async fn reject(cx: &Ctx, dream: &LoggedDream, said: &str, by: &str, was: &[Stri
     (out(cx).keep())(cx.cwd.clone(), record).await;
     zero(cx, "typedPastInARow")?;
     zero(cx, "looksToSkip")?;
-    let taken = |answer: &String| answer == "sent" || ADOPTED.contains(&answer.as_str());
+    let taken = |answer: &String| {
+        answer == "sent"
+            || ADOPTED.contains(&answer.as_str())
+            || crate::companion::dream_verdict::is_adopted_verdict(answer)
+    };
     if was.iter().any(taken) {
         let came = dream.at * 1000.;
         let take_back = |chapter: crate::companion::app::pace::Chapter| {

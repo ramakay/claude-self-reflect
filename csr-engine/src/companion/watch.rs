@@ -497,6 +497,9 @@ fn stamp(path: &Path) -> io::Result<Stamp> {
         identity: (m.dev(), m.ino()),
     })
 }
+pub(super) fn image_identity(path: &Path) -> Option<((u64, u64), u64)> {
+    stamp(path).ok().map(|file| (file.identity, file.size))
+}
 /// The file that points the pane at a development build: one line, the path of a csr-engine
 /// binary. While it names an executable file the pane runs that binary and reloads on every
 /// rebuild; once it is gone the pane goes back to the engine it was started with.
@@ -681,7 +684,7 @@ pub fn watch(paths: Paths, args: &PaneArgs) -> anyhow::Result<()> {
     }));
     let mut drawn = None;
     // The pane's pictures and the bands last cut from them.
-    let mut cut: (Vec<kitty::Placement>, Vec<kitty::Placement>) = (vec![], vec![]);
+    let mut cut = kitty::BandCache::default();
     let mut boundary = Boundary::default();
     let mut pressed = true;
     let mut last = Instant::now();
@@ -705,6 +708,7 @@ pub fn watch(paths: Paths, args: &PaneArgs) -> anyhow::Result<()> {
     let mut absence = dormant::Absence::default();
     // Every rest, wake and stay-awake decision, for finding out why a pane is not asleep.
     let mut journal = sleep_log::Journal::new(&paths.keep, sid);
+    let traffic = sleep_log::FrameJournal::new(&paths.keep, sid);
     sleep_log::prune(&paths.keep);
     let mut transcript_looked = Instant::now();
     let mut tail = dormant::Tail::default();
@@ -767,6 +771,7 @@ pub fn watch(paths: Paths, args: &PaneArgs) -> anyhow::Result<()> {
                         unsafe { libc::alarm(1) };
                     }
                     TerminalGuard::restore();
+                    pane.release_vendor_view();
                     reload_error = Some(failed_exec(
                         || {
                             unsafe { libc::alarm(0) };
@@ -800,6 +805,11 @@ pub fn watch(paths: Paths, args: &PaneArgs) -> anyhow::Result<()> {
                 let state = send::session_state(&paths, agent);
                 absence.observe(followed, &state);
                 let moved = match state {
+                    send::Session::Id(next)
+                        if paths::vendor_session(sid).is_some_and(|(_, id)| next == id) =>
+                    {
+                        None
+                    }
                     send::Session::Id(next) if next != sid => Some(next),
                     _ => None,
                 };
@@ -810,6 +820,7 @@ pub fn watch(paths: Paths, args: &PaneArgs) -> anyhow::Result<()> {
                     watchdog.stop();
                     TerminalGuard::restore();
                     let argv: Vec<_> = std::env::args_os().skip(1).collect();
+                    pane.release_vendor_view();
                     reload_error = Some(failed_exec(
                         || {
                             unsafe { libc::alarm(0) };
@@ -955,7 +966,12 @@ pub fn watch(paths: Paths, args: &PaneArgs) -> anyhow::Result<()> {
                         let handed = wake_pipe
                             .as_ref()
                             .and_then(wake::Listener::hold_across_exec);
-                        let rest = dormant::rest_env(transcript.as_deref(), tail.offset(), handed);
+                        let mut rest =
+                            dormant::rest_env(transcript.as_deref(), tail.offset(), handed);
+                        if let Some(sources) = pane.release_vendor_view() {
+                            rest = dormant::rest_env(None, None, handed);
+                            rest.push((dormant::VENDOR_SOURCES, sources.into()));
+                        }
                         let failure = failed_exec(
                             || {
                                 unsafe { libc::alarm(0) };
@@ -986,9 +1002,12 @@ pub fn watch(paths: Paths, args: &PaneArgs) -> anyhow::Result<()> {
             pressed |= pane.map_wait(now).1;
             // A compaction ended: draw it now.
             pressed |= pane.compaction_gone();
+            let tick = !pressed && pane.arrival_wait(now) == Some(Duration::ZERO);
             if (boundary.failures > 0 && (boundary.ready(now) || pressed))
                 || (boundary.failures == 0
-                    && (pressed || (last.elapsed() >= Duration::from_secs(1) && pane.due(now))))
+                    && (pressed
+                        || tick
+                        || (last.elapsed() >= Duration::from_secs(1) && pane.due(now))))
             {
                 let (cols, rows) = terminal::size().unwrap_or((60, 30));
                 // A draw a wake earned is told from the clock's and the gate's own, so a test of
@@ -1001,49 +1020,43 @@ pub fn watch(paths: Paths, args: &PaneArgs) -> anyhow::Result<()> {
                     "due"
                 };
                 let frame = boundary.run(&paths, now, || {
+                    if tick
+                        && drawn
+                            .as_ref()
+                            .is_some_and(|d| d.cols == cols as usize && d.rows == rows as usize)
+                    {
+                        if let Some(frame) = pane.arrival_frame(now) {
+                            return frame;
+                        }
+                    }
                     pane.frame(cols as usize, rows as usize, now)
                 });
                 // This draw is a full repaint already, and it clears `pressed`.
                 recover_terminal(&epoch, &mut restored, &mut drawn, || terminal.resume())?;
+                let mut output = Vec::new();
                 if let Some(written) = frame {
                     if drawn.is_none() {
-                        print!("\x1b]0;CSR\x07\x1b[?25l\x1b]11;rgb:fb/fb/f9\x1b\\");
+                        write!(output, "\x1b]0;CSR\x07\x1b[?25l\x1b]11;rgb:fb/fb/f9\x1b\\")?;
                     }
                     // Only on a full repaint: any byte, even an unchanged mode, makes herdr place every picture again.
                     if terminal.raw && drawn.is_none() {
                         terminal::enable_raw_mode()?;
-                        execute!(io::stdout(), EnableMouseCapture)?;
+                        crossterm::queue!(output, EnableMouseCapture)?;
                     }
-                    if cut.0 != pane.placed {
-                        cut = (pane.placed.clone(), kitty::bands(&pane.placed));
-                    }
-                    print!(
-                        "{}",
-                        kitty::repaint_pictures(
-                            drawn.as_ref(),
-                            cols as usize,
-                            rows as usize,
-                            &written,
-                            &cut.1
-                        )
-                    );
-                    let ids = kitty::picture_ids(
+                    let base = cut.update(&pane.placed, pane.bridge_bands());
+                    let (paint, next) = kitty::repaint_layered(
                         drawn.as_ref(),
                         cols as usize,
                         rows as usize,
-                        &written,
-                        &cut.1,
-                    );
-                    drawn = Some(Drawn {
-                        cols: cols as usize,
-                        rows: rows as usize,
                         written,
-                        placed: cut.1.clone(),
-                        ids,
-                    });
+                        base,
+                        pane.arrival_overlays(),
+                    );
+                    output.extend_from_slice(paint.as_bytes());
+                    drawn = Some(next);
                 } else {
                     drawn = None;
-                    print!("{}", boundary.card(cols as usize, now));
+                    output.extend_from_slice(boundary.card(cols as usize, now).as_bytes());
                 }
                 if let Some(error) = &reload_error {
                     let card = Boundary {
@@ -1051,10 +1064,24 @@ pub fn watch(paths: Paths, args: &PaneArgs) -> anyhow::Result<()> {
                         due: now,
                         failures: 0,
                     };
-                    print!("{}", card.card(cols as usize, now));
+                    output.extend_from_slice(card.card(cols as usize, now).as_bytes());
                     drawn = None;
                 }
-                io::stdout().flush()?;
+                let mut stdout = io::stdout().lock();
+                stdout.write_all(&output)?;
+                stdout.flush()?;
+                drop(stdout);
+                if !output.is_empty() {
+                    pane.arrival_shown(paths::now());
+                }
+                traffic.record(
+                    if tick || !pane.arrival_overlays().is_empty() {
+                        "bridge_flash"
+                    } else {
+                        why
+                    },
+                    output.len(),
+                );
                 if let Some(log) = &frame_log {
                     if let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(log)
                     {
@@ -1073,6 +1100,9 @@ pub fn watch(paths: Paths, args: &PaneArgs) -> anyhow::Result<()> {
                 at.saturating_duration_since(Instant::now())
                     .clamp(Duration::from_millis(5), Duration::from_millis(200))
             });
+            let wait = pane
+                .arrival_wait(paths::now())
+                .map_or(wait, |next| wait.min(next));
             // A scroll that woke a resting pane comes first, once the first frame is on screen.
             let replaying = drawn.is_some() && !replay.is_empty();
             let input = if replaying {
@@ -1139,6 +1169,8 @@ pub fn watch(paths: Paths, args: &PaneArgs) -> anyhow::Result<()> {
                             break;
                         }
                         let key = match k.code {
+                            // Shift+T is its own key (the Team sheet); `t` is Monologue.
+                            KeyCode::Char('T') => "T".into(),
                             KeyCode::Char(c) => c.to_lowercase().to_string(),
                             KeyCode::Esc => "escape".into(),
                             KeyCode::Tab if k.modifiers.contains(KeyModifiers::SHIFT) => {

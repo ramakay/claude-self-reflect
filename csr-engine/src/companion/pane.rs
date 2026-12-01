@@ -1,4 +1,6 @@
-use super::pane_keys::observe_key;
+use super::bridge_view::refresh_setup_notice;
+use super::pane_keys::{enable_dreams_in_home, observe_key};
+pub use super::pane_keys::{legend, legend_parts, Layout};
 use super::render::observation::{self, ObsCard, PopupAt};
 use super::{
     array, carry, cli::PaneArgs, db::Db, dreams, feed::Feed, infinite, layout, masthead, num,
@@ -6,182 +8,6 @@ use super::{
 };
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
-
-pub fn legend(
-    view: &str,
-    width: usize,
-    reload: Option<u64>,
-) -> (String, Vec<(usize, usize, String)>) {
-    legend_parts(view, width, reload, Layout::default())
-}
-/// How the pane is laid out for the legend: on a phone, in column mode (a pane narrower than
-/// `COLUMN_UNDER`), or zoomed to a phone's whole screen.
-#[derive(Clone, Copy, Default)]
-pub struct Layout {
-    pub phone: bool,
-    pub column: bool,
-    pub zoomed: bool,
-}
-/// The bottom row and where each label sits on it: (text, [(first col, past last col, key)]).
-/// On a phone the main page's keys start short, one word each, and f goes; zoomed, `z split`
-/// gives the screen back to Claude. In column mode, the keys alone.
-pub fn legend_parts(
-    view: &str,
-    width: usize,
-    reload: Option<u64>,
-    layout: Layout,
-) -> (String, Vec<(usize, usize, String)>) {
-    let Layout {
-        phone,
-        column,
-        zoomed,
-    } = layout;
-    if column {
-        let mut keys: Vec<&str> = match view {
-            "main" => vec!["l", "s", "i", "q"],
-            "summary" | "threads" => vec!["d", "j/k", "q"],
-            _ => vec!["d", "q"],
-        };
-        while keys.len() > 1 && 1 + keys.join(" ").chars().count() > width {
-            keys.remove(keys.len() - 2);
-        }
-        let mut at = 1;
-        let spans = keys
-            .iter()
-            .map(|key| {
-                let span = (at, at + len(key), (*key).to_owned());
-                at += len(key) + 1;
-                span
-            })
-            .collect();
-        let shown = keys
-            .iter()
-            .map(|key| format!("{BOLD}{}{key}{OFF}", ink("you")))
-            .collect::<Vec<_>>()
-            .join(" ");
-        return (format!(" {shown}"), spans);
-    }
-    let mut words: Vec<(String, String)> = if view == "main" && phone {
-        let mut keys = vec![("l", "changes"), ("s", "summary"), ("i", "figure")];
-        if zoomed {
-            keys.push(("z", "split"));
-        }
-        keys.push(("q", "close"));
-        keys
-    } else if view == "main" {
-        vec![
-            ("l", "changes since your sessions"),
-            ("s", "compaction summary"),
-            ("f", "every lost thread"),
-            ("i", "figure"),
-            ("q", "close"),
-        ]
-    } else if matches!(view, "summary" | "threads") {
-        vec![("d", "back"), ("j/k", "scroll"), ("q", "close")]
-    } else {
-        vec![("d", "back"), ("q", "close")]
-    }
-    .into_iter()
-    .map(|(a, b)| (a.into(), b.into()))
-    .collect();
-    if let Some(seconds) = reload.filter(|_| view == "main") {
-        let s = format!("↻ {seconds}s");
-        let s = format!("{s}{}", " ".repeat(5_usize.saturating_sub(len(&s))));
-        let n = words.len() - 1;
-        words.insert(n, ("r".into(), s));
-    }
-    let wide = |words: &[(String, String)], gap: usize, marks: &str| {
-        len(marks)
-            + words
-                .iter()
-                .map(|(k, w)| len(k) + len(w) + 1 + gap)
-                .sum::<usize>()
-            - gap
-            + 1
-    };
-    let mut marks = if matches!(view, "main" | "summary" | "threads") {
-        ""
-    } else {
-        "~ changed  - removed  + back   "
-    }
-    .to_owned();
-    if view == "main" && !phone {
-        for (i, label) in [
-            (0, "changes since your"),
-            (0, "changes since"),
-            (0, "changes"),
-            (1, "summary"),
-            (2, "thread"),
-            (3, "figure"),
-        ] {
-            if wide(&words, 2, &marks) <= width {
-                break;
-            }
-            words[i].1 = label.into();
-        }
-    }
-    let sep = if if view == "main" {
-        wide(&words, 3, &marks) <= width
-    } else {
-        len(&marks)
-            + words
-                .iter()
-                .map(|(k, w)| len(k) + len(w) + 4)
-                .sum::<usize>()
-            <= width
-    } {
-        "   "
-    } else {
-        "  "
-    };
-    let total = |words: &[(String, String)], marks: &str| {
-        1 + len(marks)
-            + words
-                .iter()
-                .map(|(k, w)| len(k) + 1 + len(w))
-                .sum::<usize>()
-            + len(sep) * words.len().saturating_sub(1)
-    };
-    if total(&words, &marks) > width {
-        marks.clear();
-    }
-    while words.len() > 1 && total(&words, &marks) > width {
-        let i = ["f", "s", "i", "r", "j/k"]
-            .iter()
-            .find_map(|name| {
-                words
-                    .iter()
-                    .enumerate()
-                    .find(|(i, (key, _))| key == name && *i > 0 && *i < words.len() - 1)
-                    .map(|(i, _)| i)
-            })
-            .unwrap_or(words.len() - 2);
-        words.remove(i);
-    }
-    if total(&words, &marks) > width {
-        let (key, said) = words[0].clone();
-        words = vec![(
-            key.clone(),
-            fit(&said, width.saturating_sub(len(&key) + 2).max(1)),
-        )];
-    }
-    let shown = words
-        .iter()
-        .map(|(key, said)| format!("{BOLD}{}{key}{OFF}{} {said}{OFF}", ink("you"), ink("faint")))
-        .collect::<Vec<_>>()
-        .join(sep);
-    let mut at = 1 + len(&marks);
-    let spans = words
-        .iter()
-        .map(|(key, said)| {
-            let start = at;
-            let end = at + len(key) + 1 + len(said);
-            at = end + len(sep);
-            (start, end, key.clone())
-        })
-        .collect();
-    (format!(" {}{marks}{OFF}{shown}", ink("faint")), spans)
-}
 
 /// What the last instrument frame drew, kept under the key of everything it drew from. The same
 /// key means the same pixels, placements, hit rows and metrics, so none is rebuilt.
@@ -280,6 +106,17 @@ pub struct Pane {
     codex: super::codex_runs::CodexRolloutIndex,
     /// The rollouts' fingerprint and when it was taken: walking them is not done every probe.
     codex_look: std::cell::Cell<Option<(f64, u64)>>,
+    /// The bridge store's fingerprint and when it was taken.
+    bridge_look: std::cell::Cell<Option<(f64, u64)>>,
+    /// Transient confirmation notice from a bridge pane action (`w`/`u`/`h`), with expiry.
+    bridge_notice: Option<(String, f64)>,
+    /// Active fresh meter handoff offer from the last main frame, ready for `h`.
+    bridge_offer: Option<crate::bridge::offer::HandoffOffer>,
+    waiting: Option<usize>,
+    bridge_actions: pane_input::BridgeActions,
+    bridge_turn_keys: Vec<usize>,
+    arrival: pane_arrival::Arrival,
+    pub data_builds: usize,
     readers: super::readings::Readers,
     pub answered: Option<(String, String, f64)>,
     /// Column mode's gauge strip: (first column, first row past it); a click there is on no row.
@@ -297,8 +134,8 @@ pub struct Pane {
     /// The API credit and when the ledger was read.
     credit: Option<(f64, Option<super::api_credit::Credit>)>,
     popup: Option<Popup>,
-    /// The lines of each observation card at the last frame, `[confusing, should_be]`.
-    obs_lines: [Vec<String>; 5],
+    /// The lines of each observation card at the last frame.
+    obs_lines: [Vec<String>; 6],
     /// The rows the last frame drew with a trailing "…", each `{title, line}` in full: what a click
     /// on such a row opens.
     more: Vec<Value>,
@@ -353,25 +190,13 @@ fn action_texts(detail: Option<&observation::Detail>) -> (Option<String>, Option
     let keep = |text: &str| (!text.is_empty()).then(|| text.to_owned());
     detail.map_or((None, None), |d| (keep(&d.copy), keep(&d.send)))
 }
-/// The row where the text Lost and found card's thread starts. The card draws last, so the last
-/// match wins over the observation lists above it, which can wrap to the same words. The whole
-/// thread must follow the title, so a thread that repeats the title is not its own card. A card
-/// cut short still has its title and first line.
-fn lost_card_first_row(rows: &[String], title: &[String], wrapped: &[String]) -> Option<usize> {
-    if title.is_empty() || wrapped.is_empty() {
-        return None;
-    }
-    let with_lines = |lines: usize| {
-        rows.windows(title.len() + lines).rposition(|w| {
-            w[..title.len()] == *title && Some(&w[title.len()..]) == wrapped.get(..lines)
-        })
-    };
-    with_lines(wrapped.len())
-        .or_else(|| with_lines(1))
-        .map(|row| row + title.len())
-}
+use pane_click::lost_card_first_row;
 /// The gate's name for the rollout files' fingerprint.
 const CODEX_ROLLOUTS: &str = "codex rollouts";
+/// The gate's name for `bridge.db` room changes.
+const BRIDGE_STATE: &str = "bridge state";
+use super::bridge_view::attach_running_tool;
+
 impl Pane {
     pub fn new(paths: Paths, args: &PaneArgs) -> Self {
         let sid = args.sid.clone().unwrap_or_default();
@@ -407,9 +232,17 @@ impl Pane {
             session: (!sid.is_empty()).then(|| Session::new(&sid).keeping_rows(persist)),
             sid,
             agent: args.agent.clone(),
-            view: args.page.clone(),
+            view: if matches!(args.page.as_str(), "usage" | "bridge") {
+                "main".into()
+            } else {
+                args.page.clone()
+            },
             theme: super::render::theme::Theme::from_env(),
-            instrument_open: super::render::instrument::Open::default(),
+            instrument_open: super::render::instrument::Open {
+                usage: args.page == "usage",
+                bridge: args.page == "bridge",
+                ..Default::default()
+            },
             instrument_metrics: None,
             composing: args.json,
             composition: None,
@@ -443,6 +276,14 @@ impl Pane {
             herdr: None,
             codex,
             codex_look: std::cell::Cell::new(None),
+            bridge_look: std::cell::Cell::new(None),
+            bridge_notice: None,
+            bridge_offer: None,
+            waiting: None,
+            bridge_actions: Default::default(),
+            bridge_turn_keys: Vec::new(),
+            arrival: Default::default(),
+            data_builds: 0,
             readers: Default::default(),
             answered: None,
             edge: None,
@@ -496,7 +337,7 @@ impl Pane {
         // Looked at first, so a change made while the frame reads is seen by the next check.
         let mut snapshot = self.look(now);
         let found = self.session.as_ref().and_then(|s| s.path.clone());
-        let out = self.build_frame(cols, rows, now);
+        let out = self.build_arrival_frame(cols, rows, now);
         // What the frame holds of Codex is what its last scan read, which can be older than the
         // files now (a scan waits two seconds): the gate keeps asking until a scan catches up.
         snapshot = snapshot.including(CODEX_ROLLOUTS, self.codex.scanned());
@@ -521,17 +362,35 @@ impl Pane {
         self.codex_look.set(Some((now, print)));
         print
     }
+    fn bridge_fingerprint(&self, now: f64) -> u64 {
+        if let Some((_, print)) = self
+            .bridge_look
+            .get()
+            .filter(|(at, _)| (0. ..super::gate::PROBE).contains(&(now - at)))
+        {
+            return print;
+        }
+        let print = super::bridge_view::bridge_fingerprint(&self.paths.keep, &self.root, now);
+        self.bridge_look.set(Some((now, print)));
+        print
+    }
     fn look(&self, now: f64) -> super::gate::Snapshot {
         let transcript = self.session.as_ref().and_then(|s| s.path.as_deref());
-        // Codex's rollouts feed the weekly figure and live outside everything else the
-        // snapshot covers; the Claude transcripts the spend reads are listed once a minute
-        // by the spend itself, a longer wait than the gate's floor.
+        // Keep CODEX_ROLLOUTS last so `frame()`'s `.including(CODEX_ROLLOUTS, ...)` preserves order.
         super::gate::Snapshot::take(&self.paths, &self.sid, transcript)
+            .watching(self.session.as_ref().map_or(&[], |s| s.vendor.sources()))
+            .including(BRIDGE_STATE, self.bridge_fingerprint(now))
             .including(CODEX_ROLLOUTS, self.codex_fingerprint(now))
     }
     /// The session's transcript, once found.
     pub fn transcript(&self) -> Option<&std::path::Path> {
         self.session.as_ref().and_then(|s| s.path.as_deref())
+    }
+    pub(super) fn release_vendor_view(&mut self) -> Option<String> {
+        super::paths::vendor_session(&self.sid)?;
+        let session = self.session.as_mut()?;
+        session.path = None;
+        session.vendor.release()
     }
     /// Statements the pane has run on its database since it started.
     pub fn queries(&self) -> usize {
@@ -596,11 +455,12 @@ impl Pane {
                 &self.folds,
                 (self.top, self.threads_top, self.summary_top, self.tall),
                 (self.phone.zoomed, self.hold.is_some(), self.loaded),
-                &self.offer_notice,
+                (&self.offer_notice, &self.bridge_notice),
             )
         )
     }
     pub(super) fn build_frame(&mut self, cols: usize, rows: usize, now: f64) -> Vec<String> {
+        self.data_builds += 1;
         self.placed.clear();
         self.hits.clear();
         let cols = cols.max(1);
@@ -658,28 +518,18 @@ impl Pane {
         self.dreams.poll(&self.paths);
         let records = &self.dreams.records;
         let root = self.root.to_string_lossy().into_owned();
-        let kept = masthead::kept_status(&self.paths, &self.sid, now);
-        let limits = masthead::account_limits(&self.paths, now);
-        // The windows the masthead shows: this session's own figures, else the account's.
-        let rates = if kept["fields"]["rate_limits"]
-            .as_object()
-            .is_some_and(|v| !v.is_empty())
-        {
-            &kept["fields"]["rate_limits"]
+        let claude_session = super::paths::vendor_session(&self.sid).is_none();
+        let kept = if claude_session {
+            masthead::kept_status(&self.paths, &self.sid, now)
         } else {
-            &limits
+            Value::Null
         };
-        if self.persist {
-            if let Some(at) = kept["at"].as_f64() {
-                super::forecast::record(&self.paths.keep, at, &kept["fields"]["rate_limits"]);
-            }
-        }
-        let forecast = super::forecast::outlook(&self.paths.keep, rates, (now / 60.).floor() * 60.);
-        let story = self
-            .db
-            .as_ref()
-            .map(|db| pages::session_story(db, &self.paths, &self.sid))
-            .unwrap_or(Value::Null);
+        let (limits, limits_at) = super::sources::account_limits_with_age(&self.paths, now);
+        let forecast =
+            super::forecast::pane_outlook(&self.paths.keep, &kept, &limits, now, self.persist);
+        let reader = super::neon::pane_reader(&self.paths, &self.sid, records);
+        let story =
+            super::story::pane_story(self.db.as_ref(), &self.paths, &self.sid, records, &reader);
         // settings.json, read once per frame: whether dreams are on, and the window Claude Code's
         // own auto-compact works to (as the compactor reads it), which the Context bar spans.
         let settings = super::paths::read_json(&self.paths.home.join(".claude/settings.json"));
@@ -690,9 +540,13 @@ impl Pane {
                 .as_deref(),
             std::env::var_os("DISABLE_AUTO_COMPACT").is_some(),
         );
-        let native_warn = self.native_warn(&settings, now);
+        let native_warn = if claude_session {
+            self.native_warn(&settings, now)
+        } else {
+            Value::Null
+        };
         let mut data = json!({
-            "native_window": native_window,
+            "native_window": claude_session.then_some(native_window),
             "native_warn": native_warn,
             "story_map": self.map.shown,
             "story_map_from": self.map.from,
@@ -706,22 +560,21 @@ impl Pane {
             "dreams": self.dreams.dreams(&root),
             "chapter": dreams::last_chapter(records, &root, &self.sid),
             "look": dreams::last_look(records, &root),
+            "reader": reader,
             "dream_records": records,
             "look_stamps": self.dreams.look_stamps(),
             "dreams_on": dreams::dreams_on_in(&settings),
             "story": story,
             "claude_fields": kept["fields"],
             "claude_at": kept["at"],
-            "limits": super::claude_quota::with(limits, &self.paths, now, self.persist),
+            "limits_at": limits_at,
+            "limits": super::claude_quota::with_bridge(limits, &self.paths, now, self.persist),
             "forecast": forecast,
             "rings": self.rings,
             "sts": masthead::csr_status_at(&self.paths, now),
-            "compacting": masthead::compacting_info(
-                &self.paths,
-                &self.sid,
-                now,
-                self.persist,
-            ),
+            "compacting": claude_session
+                .then(|| masthead::compacting_info(&self.paths, &self.sid, now, self.persist)),
+            "dream_score": super::dream_score::read(&self.paths, now),
         });
         if let Some(session) = self.session.as_mut() {
             session.read_transcript(&self.paths);
@@ -882,12 +735,54 @@ impl Pane {
                     .as_ref()
                     .and_then(|db| db.repo_recap(project, &self.sid, now)));
             }
-            let composition = super::render::instrument::Composition::build(&data, s, now);
+            let mut composition = super::render::instrument::Composition::build(&data, s, now);
+            let mut bridge =
+                super::bridge_view::load_snapshot(&self.paths.keep, &self.root, &self.sid, now);
+            let offer = if bridge.enabled {
+                super::bridge_view::evaluate_pane_offer(&composition, now)
+            } else {
+                None
+            };
+            bridge.offer_summary = offer
+                .as_ref()
+                .map(|o| format!("Handoff needs you · {}", o.summary));
+            self.bridge_offer = offer;
+            refresh_setup_notice(&self.paths.keep, &mut self.bridge_notice, now);
+            if let Some((msg, _)) = &self.bridge_notice {
+                composition.notice = Some(msg.clone());
+                bridge.action_notice = Some(msg.clone());
+            }
+            composition.notice = composition.notice.or_else(|| bridge.offer_summary.clone());
+            bridge = bridge.with_card(
+                &self.paths,
+                &self.root,
+                &self.sid,
+                &data,
+                &composition.figure,
+                now,
+            );
+            if let Some(at) = composition.figure["ctx"]["observed_at"].as_f64() {
+                if let Some(node) = bridge.card.nodes.iter_mut().find(|n| {
+                    n.lane == super::bridge_view::BridgeLane::Claude && !n.state.is_empty()
+                }) {
+                    node.state
+                        .push_str(&super::render::bridge_card::reading_age(at, now));
+                }
+            }
+            attach_running_tool(&mut bridge, &self.sid, &s["active_tool"]);
+            self.waiting = bridge
+                .card
+                .first_waiting()
+                .filter(|_| !super::render::bridge_card::compact(&bridge));
+            self.bridge_turn_keys = bridge.turns.iter().map(|turn| turn.popup_index).collect();
+            composition.bridge_items = super::bridge_view::popup_items_stub_for(&bridge);
+            composition.bridge = bridge;
+            super::bridge_view::attach_team(&mut composition, &self.paths, &self.sid, s);
             if self.composing {
                 self.composition = Some(composition);
                 return vec![];
             }
-            return self.instrument_frame(&composition, cols, rows);
+            return self.bridge_frame(&composition, cols, rows);
         }
         let cards_on = self.pixels && self.cards;
         let cell = super::render::kitty::cell_size();
@@ -1134,12 +1029,14 @@ impl Pane {
     ) -> Vec<String> {
         use super::render::{instrument, raster, text, text_cards};
         self.instrument_metrics = None;
+        self.bridge_actions.refresh(&composition.bridge_items);
         self.obs_lines = [
             ObsCard::Confusing,
             ObsCard::ShouldBe,
             ObsCard::More,
             ObsCard::Lost,
             ObsCard::Handed,
+            ObsCard::Bridge,
         ]
         .map(|card| {
             // What CSR told Claude is one item, named by its key.
@@ -1148,6 +1045,13 @@ impl Pane {
                     .handed
                     .iter()
                     .map(|i| string(&i["key"]).to_owned())
+                    .collect();
+            }
+            if card == ObsCard::Bridge {
+                return composition
+                    .bridge_items
+                    .iter()
+                    .map(|i| string(&i["id"]).to_owned())
                     .collect();
             }
             if card == ObsCard::More {
@@ -1194,6 +1098,25 @@ impl Pane {
                     c
                 };
                 &with_lost
+            }
+            None => composition,
+        };
+        let with_bridge;
+        let composition = match self.popup.clone().filter(|p| p.card == ObsCard::Bridge) {
+            Some(popup) => {
+                with_bridge = {
+                    let mut c = composition.clone();
+                    c.bridge_items = super::bridge_view::hydrate_popup_items(
+                        &self.paths.keep,
+                        &c.bridge_items,
+                        &popup.line,
+                        c.now,
+                    );
+                    self.bridge_actions
+                        .restore(&mut c.bridge_items, &popup.line);
+                    c
+                };
+                &with_bridge
             }
             None => composition,
         };
@@ -1267,7 +1190,7 @@ impl Pane {
             self.reused += 1;
             return kept.rows.clone();
         }
-        let strip = if self.pixels && self.cards && cols < 32 {
+        let strip = if self.pixels && self.cards && cols < 32 && open.usage {
             instrument::strip(composition, cols as u32 * cell.0, self.theme, open.figure)
         } else {
             None
@@ -1279,7 +1202,10 @@ impl Pane {
         // Answer placement follows the rendered rows, including wrapped metadata.
         if let Some((row, act)) = self.acts.iter().next().map(|(r, a)| (*r, a.clone())) {
             if let Some(actual) = semantic.iter().position(|line| {
-                line.starts_with("1 helpful") || line.starts_with("Press 1 to turn dreams")
+                line.starts_with("1 helpful")
+                    || line.starts_with("y helpful")
+                    || line.starts_with("Press 1 to turn dreams")
+                    || line.starts_with("Press y to turn dreams")
             }) {
                 self.acts.remove(&row);
                 self.acts.insert(actual, act);
@@ -1301,6 +1227,25 @@ impl Pane {
         // Picture rows of each Lost and found thread: its place in `lost`, then top and bottom.
         let mut lost_spans: Vec<(usize, f32, f32)> = vec![];
         let mut hits: BTreeMap<usize, (ObsCard, usize)> = BTreeMap::new();
+        if open.popup.is_none() && (!self.pixels || !self.cards || cols < 32) {
+            let bridge_hits = if open.bridge {
+                super::render::bridge_section::page_text_hits(
+                    &composition.bridge,
+                    cols,
+                    open.scroll,
+                    &semantic,
+                )
+            } else if self.home_card_visible() {
+                super::render::bridge_card::home_text_hits(&composition.bridge, cols, &semantic)
+            } else {
+                Vec::new()
+            };
+            hits.extend(
+                bridge_hits
+                    .into_iter()
+                    .map(|(row, index)| (row, (ObsCard::Bridge, index))),
+            );
+        }
         for (card, should) in [(ObsCard::Confusing, false), (ObsCard::ShouldBe, true)] {
             let items = composition.items(card);
             // The card's title opens its first item.
@@ -1496,9 +1441,11 @@ impl Pane {
                     };
                     let answer = self.acts.values().find(|a| a["dream"].is_string()).cloned();
                     self.acts.clear();
-                    if composition.dream.state == instrument::Batch::Ready {
-                        for row in 0..=to_row(metrics.dream + 16.) {
-                            self.acts.insert(row, json!({"key":"instrument:dreams"}));
+                    if metrics.dream > 0. && composition.dream.state == instrument::Batch::Ready {
+                        if let Some(hero) = metrics.cards.iter().find(|c| c.title == "hero") {
+                            for row in to_row(hero.top)..=to_row(hero.top + hero.height) {
+                                self.acts.insert(row, json!({"key":"instrument:dreams"}));
+                            }
                         }
                     }
                     if let Some((start, height)) = metrics.story_region {
@@ -1507,8 +1454,17 @@ impl Pane {
                         }
                     }
                     if let Some((start, height)) = metrics.agents_region {
+                        let key = "instrument:agents";
                         for row in to_row(start)..=to_row(start + height) {
-                            self.acts.insert(row, json!({"key":"instrument:agents"}));
+                            self.acts.insert(row, json!({"key": key}));
+                        }
+                    }
+                    if let Some((start, height)) = metrics
+                        .notice_region
+                        .filter(|_| self.bridge_offer.is_some())
+                    {
+                        for row in to_row(start)..=to_row(start + height) {
+                            self.acts.insert(row, json!({"key": "instrument:handoff"}));
                         }
                     }
                     for y in &metrics.shift_hits {
@@ -1562,6 +1518,7 @@ impl Pane {
                             );
                         }
                     }
+                    pane_click::register_header_taps(&mut self.acts, &metrics, picture_h, cell.1);
                     // A scroll never runs past the page's last row.
                     if let Some(max) = metrics.page_scroll_max {
                         self.instrument_open.scroll = self.instrument_open.scroll.min(max);
@@ -1572,27 +1529,13 @@ impl Pane {
                             + x / instrument::LAYOUT_WIDTH * metrics.content_width)
                             * cols as f32
                     };
-                    let mut taps: BTreeMap<usize, Vec<Value>> = BTreeMap::new();
-                    for gauge in &metrics.quota_gauges {
-                        let Some((x0, y0, x1, y1)) = gauge.tap else {
-                            continue;
-                        };
-                        let span = json!([
-                            to_col(x0).ceil().max(0.) as usize,
-                            (to_col(x1).floor().max(0.) as usize).min(cols),
-                            gauge.code
-                        ]);
-                        for row in to_row(y0)..=to_row(y1) {
-                            taps.entry(row).or_default().push(span.clone());
-                        }
-                    }
-                    for (row, spans) in taps {
-                        if let Some(act) = self.acts.get_mut(&row) {
-                            if act["key"] == "instrument:figure" {
-                                act["gauges"] = json!(spans);
-                            }
-                        }
-                    }
+                    pane_click::register_gauge_taps(
+                        &mut self.acts,
+                        &metrics.quota_gauges,
+                        cols,
+                        to_col,
+                        to_row,
+                    );
                     // Every row drawn with a trailing "…" opens its words in full.
                     more.clear();
                     for cut in &metrics.cuts {
@@ -1624,25 +1567,25 @@ impl Pane {
                             more.push(item);
                             more.len() - 1
                         });
+                        let key = json!({"key": format!("observe:2:{index}")});
                         for row in to_row(cut.y - cut.size)..=to_row(cut.y + cut.size * 0.3) {
-                            self.acts
-                                .insert(row, json!({"key": format!("observe:2:{index}")}));
+                            self.acts.insert(row, key.clone());
                         }
                     }
                     // A row of text spans more than one terminal row on small cells: the whole
                     // line is the target.
                     let half = metrics.list_row_line / 2. - 0.5;
                     for (card, index, y) in &metrics.observation_rows {
+                        let key = json!({"key": format!("observe:{}:{index}", *card as usize)});
                         for row in to_row(*y - half)..=to_row(*y + half) {
-                            self.acts.insert(
-                                row,
-                                json!({"key": format!("observe:{}:{index}", *card as usize)}),
-                            );
+                            self.acts.insert(row, key.clone());
                         }
                     }
-                    // Two picture rows can share a terminal row, and `acts` holds one act per row:
-                    // each terminal row opens the picture row that fills most of it. The title
-                    // opens the card's first item and the story's title and text open the story.
+                    pane_click::register_bridge_node_hits(
+                        &mut self.acts,
+                        &metrics.bridge_node_hits,
+                        to_row,
+                    );
                     story = metrics.story_open.as_ref().map(|(_, _, title, full)| {
                         let item = json!({"title": title, "line": full});
                         more.iter().position(|m| *m == item).unwrap_or_else(|| {
@@ -1756,10 +1699,12 @@ impl Pane {
         }
         out.truncate(rows.saturating_sub(1));
         out = out.into_iter().map(|line| text::safe_line(&line)).collect();
-        // Text content: the dashboard reads as cards from the top; a popup or a page sits right
-        // above the keys. Placements already own their rows.
         if self.placed.is_empty() && !out.is_empty() {
-            let dashboard = open.popup.is_none() && !open.threads && !open.changes;
+            let dashboard = open.popup.is_none()
+                && !open.threads
+                && !open.changes
+                && !open.bridge
+                && (!open.usage || open.figure);
             let moved = text_cards::place(&mut out, rows.saturating_sub(1), dashboard);
             self.acts = text_cards::remap(std::mem::take(&mut self.acts), &moved);
             hits = text_cards::remap(std::mem::take(&mut hits), &moved);
@@ -1769,7 +1714,7 @@ impl Pane {
         let rgb = [token.quiet[0], token.quiet[1], token.quiet[2]];
         let ground = [token.ground[0], token.ground[1], token.ground[2]];
         let ink = [token.ink[0], token.ink[1], token.ink[2]];
-        let weekly_csr = format!("CSR {} pts", composition.csr_cost.share_label());
+        let weekly_csr = format!("CSR {} of week", composition.csr_cost.week_label());
         for line in &mut out {
             let padding = " ".repeat(cols.saturating_sub(text_cards::width(line)));
             if line.contains(&weekly_csr) {
@@ -1794,10 +1739,29 @@ impl Pane {
         if zoom {
             keys.push(("z", "split"));
         }
-        if !composition.dream.queue.is_empty() {
+        if !open.bridge && !open.usage && !composition.dream.queue.is_empty() {
             keys.push(("d", "queue"));
         }
-        if open.threads || open.changes {
+        let bridge_label = format!("bridge ({})", composition.bridge.card.waiting_rows.len());
+        if open.usage {
+            keys.extend([("v", "back"), ("i", "figure")]);
+        } else if open.bridge {
+            keys.push(("g", "back"));
+            if !composition.bridge.enabled {
+                keys.push(("w", "on"));
+            }
+            if composition.bridge.enabled && !composition.bridge.peers.is_empty() {
+                keys.push(("u", "mute"));
+            }
+            if self
+                .instrument_metrics
+                .as_ref()
+                .and_then(|m| m.page_scroll_max)
+                .map_or(composition.bridge.turns.len() > 1, |max| max > 0)
+            {
+                keys.push(("j/k", "scroll"));
+            }
+        } else if open.threads || open.changes {
             // A full-pane page: its own key (or Esc) goes back, j/k scroll it.
             keys.push((if open.threads { "t" } else { "l" }, "back"));
             keys.push(("j/k", "scroll"));
@@ -1809,7 +1773,8 @@ impl Pane {
                 // `t` opens the Monologue page, so its key says so.
                 keys.push(("t", "monologue"));
             }
-            keys.push(("i", "figure"));
+            keys.push(("v", "usage"));
+            keys.push(("g", bridge_label.as_str()));
             // The stack's key shows only when a stack is drawn.
             // From what was drawn, not the raw request: a hidden accordion shows no `e close`.
             let stack_open = self
@@ -1841,104 +1806,7 @@ impl Pane {
             keys = observation::footer_keys(detail.as_ref());
             keys.push(("b", "theme"));
         }
-        // Same left inset as the cards (1 cell); fit labels into cols-2. Keep q close.
-        let inset = if cols > 2 { 1usize } else { 0 };
-        let usable = cols.saturating_sub(inset.saturating_mul(2)).max(1);
-        let width = |keys: &[(&str, &str)], gap: usize| {
-            keys.iter()
-                .map(|(key, label)| key.len() + usize::from(!label.is_empty()) + label.len())
-                .sum::<usize>()
-                + keys.len().saturating_sub(1) * gap
-        };
-        if open.popup.is_some() {
-            // The popup's own keys come first: theme goes, then the labels shorten.
-            if width(&keys, 1) > usable {
-                keys.retain(|(k, _)| *k != "b");
-            }
-            // A Lost and found popup keeps "copy draft" whole and gives up the rest first.
-            let lost = open.popup.is_some_and(|p| p.card == ObsCard::Lost);
-            let handed = open.popup.is_some_and(|p| p.card == ObsCard::Handed);
-            let order: &[(&str, &str)] = if handed {
-                &[("scroll", ""), ("close", ""), ("resume", "resume")]
-            } else if lost {
-                &[
-                    ("enter in Claude Code", "enter in Claude"),
-                    ("close", ""),
-                    ("next", ""),
-                    ("enter in Claude", "enter"),
-                    ("copy draft", "copy"),
-                ]
-            } else {
-                &[
-                    ("copy draft", "copy"),
-                    ("dismiss", "hide"),
-                    ("close", ""),
-                    ("next", ""),
-                ]
-            };
-            for &(full, short) in order {
-                if width(&keys, 1) <= usable {
-                    break;
-                }
-                if let Some((_, label)) = keys.iter_mut().find(|(_, label)| *label == full) {
-                    *label = short;
-                }
-            }
-        }
-        // "o details" is the optional key: it goes before the gap tightens or any label shortens.
-        if width(&keys, 2) > usable {
-            keys.retain(|(k, _)| *k != "o");
-        }
-        let mut gap = 2usize;
-        if width(&keys, gap) > usable {
-            gap = 1;
-        }
-        let shorten = if cols < 44 {
-            [
-                ("changes", "chg"),
-                ("monologue", "mono"),
-                ("figure", "fig"),
-                ("theme", "thm"),
-                ("queue", "q"),
-                ("fig", "fig"),
-                ("scroll", ""),
-                ("back", ""),
-            ]
-        } else {
-            [
-                ("figure", "fig"),
-                ("theme", "thm"),
-                ("queue", ""),
-                ("fig", ""),
-                ("changes", "chg"),
-                ("monologue", "mono"),
-                ("scroll", ""),
-                ("back", ""),
-            ]
-        };
-        for (full, short) in shorten {
-            if width(&keys, gap) <= usable {
-                break;
-            }
-            if let Some((_, label)) = keys.iter_mut().find(|(_, label)| *label == full) {
-                *label = short;
-            }
-        }
-        for key in ["o", "l", "t", "i", "d", "z"] {
-            if width(&keys, gap) <= usable {
-                break;
-            }
-            keys.retain(|(k, _)| *k != key);
-        }
-        if width(&keys, gap) > usable {
-            keys = vec![("b", "theme")];
-            if width(&keys, gap) > usable {
-                keys = vec![("b", "thm")];
-            }
-            if width(&keys, gap) > usable {
-                keys = vec![("b", "")];
-            }
-        }
+        let (keys, inset, usable, gap) = super::pane_keys::fit_instrument_keys(keys, open, cols);
         let sep = if gap == 1 { " " } else { "  " };
         let body = text::fit(
             &keys
@@ -2040,7 +1908,7 @@ impl Pane {
     }
     /// One press enables dreams in this HOME's settings.json. Never calls the live host config API.
     fn press_dreams_offer(&mut self) -> bool {
-        match Self::enable_dreams_in_home(&self.paths.home) {
+        match enable_dreams_in_home(&self.paths.home) {
             Ok(()) => {
                 self.offer_notice = None;
             }
@@ -2049,136 +1917,6 @@ impl Pane {
             }
         }
         true
-    }
-
-    /// Validate and atomically write `dreams: true` under every csr-companion pluginConfigs entry
-    /// that is currently false, preserving unrelated fields and the original file mode.
-    fn enable_dreams_in_home(home: &std::path::Path) -> Result<(), String> {
-        let path = home.join(".claude/settings.json");
-        let raw = match std::fs::read_to_string(&path) {
-            Ok(text) => text,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => "{}".into(),
-            Err(err) => {
-                return Err(format!("Couldn't turn dreams on here: {err}"));
-            }
-        };
-        let prior_mode = std::fs::metadata(&path).ok().map(|m| m.permissions());
-        let mut settings: Value = match serde_json::from_str(&raw) {
-            Ok(Value::Object(map)) => Value::Object(map),
-            Ok(_) => {
-                return Err(
-                    "Couldn't turn dreams on here. settings.json is not a JSON object.".into(),
-                );
-            }
-            Err(_) => {
-                return Err("Couldn't turn dreams on here. settings.json is malformed.".into());
-            }
-        };
-        let root = settings.as_object_mut().unwrap();
-        match root.get("pluginConfigs") {
-            None => {
-                root.insert("pluginConfigs".into(), json!({}));
-            }
-            Some(Value::Object(_)) => {}
-            Some(_) => {
-                return Err(
-                    "Couldn't turn dreams on here. pluginConfigs must be a JSON object.".into(),
-                );
-            }
-        }
-        let plugins = root
-            .get_mut("pluginConfigs")
-            .unwrap()
-            .as_object_mut()
-            .unwrap();
-        let keys: Vec<String> = plugins
-            .keys()
-            .filter(|k| k.split('@').next() == Some("csr-companion"))
-            .cloned()
-            .collect();
-        if keys.is_empty() {
-            plugins.insert(
-                "csr-companion@local".into(),
-                json!({"options": {"dreams": true}}),
-            );
-        } else {
-            for plugin_key in keys {
-                match plugins.get(&plugin_key) {
-                    Some(Value::Object(_)) => {}
-                    Some(_) => {
-                        return Err(format!(
-                            "Couldn't turn dreams on here. {plugin_key} must be a JSON object."
-                        ));
-                    }
-                    None => continue,
-                }
-                let entry = plugins
-                    .get_mut(&plugin_key)
-                    .unwrap()
-                    .as_object_mut()
-                    .unwrap();
-                match entry.get("options") {
-                    None => {
-                        entry.insert("options".into(), json!({}));
-                    }
-                    Some(Value::Object(_)) => {}
-                    Some(_) => {
-                        return Err(
-                            "Couldn't turn dreams on here. options must be a JSON object.".into(),
-                        );
-                    }
-                }
-                let options = entry.get_mut("options").unwrap().as_object_mut().unwrap();
-                if options.get("dreams") == Some(&json!(false)) {
-                    options.insert("dreams".into(), json!(true));
-                }
-            }
-        }
-        let parent = path.parent().ok_or_else(|| {
-            "Couldn't turn dreams on here: settings path has no directory".to_string()
-        })?;
-        std::fs::create_dir_all(parent)
-            .map_err(|err| format!("Couldn't turn dreams on here: {err}"))?;
-        let body = serde_json::to_string_pretty(&settings)
-            .map_err(|err| format!("Couldn't turn dreams on here: {err}"))?;
-        let mut n = 0u32;
-        let tmp = loop {
-            let candidate = parent.join(format!("settings.{}.{n}.tmp", std::process::id()));
-            match std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&candidate)
-            {
-                Ok(mut file) => {
-                    use std::io::Write;
-                    if let Err(err) = file
-                        .write_all(body.as_bytes())
-                        .and_then(|_| file.sync_all())
-                    {
-                        let _ = std::fs::remove_file(&candidate);
-                        return Err(format!("Couldn't turn dreams on here: {err}"));
-                    }
-                    break candidate;
-                }
-                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-                    n = n.saturating_add(1);
-                    if n > 10_000 {
-                        return Err("Couldn't turn dreams on here: temp file collision".into());
-                    }
-                }
-                Err(err) => {
-                    return Err(format!("Couldn't turn dreams on here: {err}"));
-                }
-            }
-        };
-        if let Some(mode) = prior_mode {
-            let _ = std::fs::set_permissions(&tmp, mode);
-        }
-        std::fs::rename(&tmp, &path).map_err(|err| {
-            let _ = std::fs::remove_file(&tmp);
-            format!("Couldn't turn dreams on here: {err}")
-        })?;
-        Ok(())
     }
     /// The first observation card with items on it: the one the number keys and `o` open.
     fn first_card(&self) -> Option<ObsCard> {
@@ -2191,10 +1929,13 @@ impl Pane {
         let Some(line) = self.obs_lines[card as usize].get(index) else {
             return false;
         };
+        if card == ObsCard::Bridge {
+            if let Some(item) = self.bridge_actions.open(line) {
+                super::bridge_view::mark_opened(&self.paths.keep, &self.sid, &[item]);
+            }
+        }
         if card == ObsCard::Lost {
-            // Opened again, it reads the conversation again: a live session has grown. What `c`
-            // and `s` would use is the draft of the read before, so none is left until the next
-            // frame has drawn this popup.
+            // Reload the handoff and draft from the live session on each open.
             self.handoff_done.remove(line);
             self.handoff_gen += 1;
             if self.handoff_wait.as_ref().is_some_and(|(k, _)| k == line) {
@@ -2494,7 +2235,7 @@ impl Pane {
         let card = match popup.card {
             ObsCard::Confusing => "confusing_claude",
             ObsCard::ShouldBe => "should_be",
-            ObsCard::More | ObsCard::Lost | ObsCard::Handed => return,
+            ObsCard::More | ObsCard::Lost | ObsCard::Handed | ObsCard::Bridge => return,
         };
         let key = observation::dismiss_key(&self.sid, card, &popup.line);
         // A PNG export reads the owner's log and never writes to it.
@@ -2507,59 +2248,6 @@ impl Pane {
         self.obs_lines[popup.card as usize].retain(|l| *l != popup.line);
         self.close_popup();
     }
-    /// Keys while the popup is up. It is modal: nothing else on the pane answers until it closes.
-    fn popup_key(&mut self, key: &str) -> bool {
-        let Some(popup) = self.popup.clone() else {
-            return false;
-        };
-        let (card, at) = (popup.card, self.popup_place(&popup).unwrap_or(0));
-        let walk = self.walk((card, at));
-        let step = |by: isize| {
-            let here = walk.iter().position(|w| *w == (card, at)).unwrap_or(0);
-            walk.get((here as isize + by).rem_euclid(walk.len().max(1) as isize) as usize)
-                .copied()
-        };
-        match key {
-            "escape" | "esc" | "q" => self.close_popup(),
-            "c" => {
-                if let Some(text) = self.popup_copy.clone().filter(|_| self.popup_drawn()) {
-                    self.copy_out = Some(text);
-                    if let Some(popup) = self.popup.as_mut() {
-                        popup.copied = true;
-                        popup.note = None;
-                    }
-                }
-            }
-            "s" => self.send_popup(),
-            // Resume: the same text `s` types, for the popup that has this key.
-            "r" if card == ObsCard::Handed => self.send_popup(),
-            "j" | "down" if card == ObsCard::Handed => self.scroll_popup(1),
-            "k" | "up" if card == ObsCard::Handed => self.scroll_popup(-1),
-            "x" if card != ObsCard::Handed => self.dismiss_popup(),
-            "n" | "right" | "tab" | "p" | "left" | "shift+tab" if card == ObsCard::Handed => (),
-            "j" | "down" | "n" | "right" | "tab" => {
-                if let Some((card, to)) = step(1) {
-                    self.open_observation(card, to);
-                }
-            }
-            "k" | "up" | "p" | "left" | "shift+tab" => {
-                if let Some((card, to)) = step(-1) {
-                    self.open_observation(card, to);
-                }
-            }
-            "b" => self.theme.toggle(),
-            digit
-                if card != ObsCard::Handed
-                    && digit.len() == 1
-                    && ('1'..='9').contains(&digit.chars().next().unwrap_or(' ')) =>
-            {
-                let to = digit.parse::<usize>().unwrap_or(1) - 1;
-                self.open_observation(card, to);
-            }
-            _ => (),
-        }
-        true
-    }
     /// The cards the last picture folded into its stack row, as `STACKABLE` indexes.
     fn stack_kinds(&self) -> Vec<usize> {
         self.instrument_metrics
@@ -2568,205 +2256,6 @@ impl Pane {
             .map(|s| s.kinds.clone())
             .unwrap_or_default()
     }
-    pub fn key(&mut self, key: &str) -> bool {
-        if self.popup_key(key) {
-            return true;
-        }
-        match key {
-            "o" if self.view == "main" => {
-                if let Some(card) = self.first_card() {
-                    self.open_observation(card, 0);
-                }
-                return true;
-            }
-            // e: open the stack's first folded card under it, or close the one open.
-            "e" if self.view == "main" => {
-                let kinds = self.stack_kinds();
-                if self.instrument_open.stack.is_some() {
-                    self.instrument_open.stack = None;
-                } else if let Some(first) = kinds.first() {
-                    self.instrument_open = super::render::instrument::Open {
-                        stack: Some(*first),
-                        ..Default::default()
-                    };
-                }
-                return true;
-            }
-            // n: the next folded card, while one is open.
-            "n" if self.view == "main" && self.instrument_open.stack.is_some() => {
-                let kinds = self.stack_kinds();
-                let here = self.instrument_open.stack;
-                let at = kinds.iter().position(|k| Some(*k) == here);
-                self.instrument_open.stack = at.map_or(kinds.first().copied(), |i| {
-                    kinds.get((i + 1) % kinds.len()).copied()
-                });
-                return true;
-            }
-            _ if key.starts_with("stack:") => {
-                let kind = key["stack:".len()..].parse::<usize>().ok();
-                if self.instrument_open.stack == kind {
-                    self.instrument_open.stack = None;
-                } else if kind.is_some_and(|k| self.stack_kinds().contains(&k)) {
-                    self.instrument_open = super::render::instrument::Open {
-                        stack: kind,
-                        ..Default::default()
-                    };
-                }
-                self.view = "main".into();
-                return true;
-            }
-            "a" if self.view == "main" => {
-                self.instrument_open.stack = None;
-                self.instrument_open.agents = !self.instrument_open.agents;
-                self.instrument_open.changes = false;
-                self.instrument_open.threads = false;
-                self.instrument_open.dreams = false;
-                self.instrument_open.scroll = 0;
-                return true;
-            }
-            "b" => {
-                self.theme.toggle();
-                return true;
-            }
-            "i" => {
-                self.instrument_open.stack = None;
-                self.instrument_open.figure = !self.instrument_open.figure;
-                self.instrument_open.gauge = None;
-                // The figure is the dashboard's: it leaves a page.
-                self.instrument_open.changes = false;
-                self.instrument_open.threads = false;
-                self.view = "main".into();
-                return true;
-            }
-            // A tap on one quota circle: the `i` page cut to that circle. Tapping the circle
-            // that is open closes the page, as `i` does.
-            _ if key.starts_with("gauge:") => {
-                let Some(gauge) =
-                    super::render::instrument::Gauge::from_code(&key["gauge:".len()..])
-                else {
-                    return true;
-                };
-                let open = &mut self.instrument_open;
-                open.changes = false;
-                open.threads = false;
-                // The figure page replaces the accordion; closing it never brings one back.
-                open.stack = None;
-                if open.figure && open.gauge == Some(gauge) {
-                    open.figure = false;
-                    open.gauge = None;
-                } else {
-                    open.figure = true;
-                    open.gauge = Some(gauge);
-                }
-                self.view = "main".into();
-                return true;
-            }
-            "l" | "m" => {
-                self.instrument_open.stack = None;
-                self.instrument_open.changes = !self.instrument_open.changes;
-                self.instrument_open.threads = false;
-                self.instrument_open.dreams = false;
-                self.instrument_open.scroll = 0;
-                self.instrument_open.agents = false;
-                self.view = "main".into();
-                return true;
-            }
-            "t" | "f" => {
-                self.instrument_open.stack = None;
-                self.instrument_open.threads = !self.instrument_open.threads;
-                self.instrument_open.changes = false;
-                self.instrument_open.dreams = false;
-                self.instrument_open.scroll = 0;
-                self.instrument_open.agents = false;
-                self.view = "main".into();
-                return true;
-            }
-            "d" => {
-                self.instrument_open.stack = None;
-                self.instrument_open.dreams = !self.instrument_open.dreams;
-                self.instrument_open.changes = false;
-                self.instrument_open.threads = false;
-                self.instrument_open.scroll = 0;
-                self.instrument_open.agents = false;
-                self.view = "main".into();
-                return true;
-            }
-            "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" if self.view == "main" => {
-                let index = key.parse::<usize>().unwrap_or(1) - 1;
-                let answer = self
-                    .acts
-                    .iter()
-                    .find(|(_, a)| a["dream"].is_string())
-                    .map(|(r, a)| (*r, a.clone()));
-                if let Some((row, act)) = answer {
-                    if let Some(span) = array(&act["spans"]).get(index) {
-                        // The middle of the span, so a shared edge cell can't answer for a neighbor.
-                        let col = (num(&span[0]) + num(&span[1])) / 2.;
-                        return self.click(row, col as usize, super::paths::now());
-                    }
-                }
-                if key == "1"
-                    && self
-                        .acts
-                        .values()
-                        .any(|a| a["key"] == "instrument:dreams-on")
-                {
-                    return self.press_dreams_offer();
-                }
-                // With no dream asking for an answer, the number keys open the first card's items.
-                if let Some(card) = self.first_card() {
-                    self.open_observation(card, index);
-                }
-                return true;
-            }
-            "escape" if self.view == "main" => {
-                self.instrument_open = Default::default();
-            }
-            _ => (),
-        }
-        match key {
-            "q" => return false,
-            "d" | "l" => {
-                self.view = if key == "d" { "main" } else { "log" }.into();
-                self.open = Value::Null;
-            }
-            "s" => {
-                let view = match key {
-                    "s" => "summary",
-                    _ => "summary",
-                };
-                self.view = if self.view == view { "main" } else { view }.into();
-                self.open = Value::Null;
-                if self.view == "threads" {
-                    self.threads_top = 0;
-                }
-            }
-            "r" => {
-                self.loaded = 0.;
-                self.hold = None;
-            }
-            "escape" if matches!(self.view.as_str(), "summary" | "threads") => {
-                self.view = "main".into();
-                self.open = Value::Null;
-            }
-            "escape" => {
-                self.open = Value::Null;
-                self.top = 0;
-                self.tall = false;
-            }
-            "m" => self.map_key(),
-            "z" => {
-                self.phone.zoom_key(self.herdr.as_ref());
-            }
-            "j" | "down" => self.scroll(3),
-            "k" | "up" => self.scroll(-3),
-            " " => self.scroll(12),
-            _ => (),
-        }
-        true
-    }
-    /// m: open the Shift Map on the main page at its full size, or fold it again. Nothing
-    /// happens with no map to open, or on another page.
     fn map_key(&mut self) {
         if self.view != "main" || !self.map.shown.is_object() {
             return;
@@ -2790,7 +2279,8 @@ impl Pane {
             && (self.instrument_open.agents
                 || self.instrument_open.changes
                 || self.instrument_open.threads
-                || self.instrument_open.dreams)
+                || self.instrument_open.dreams
+                || self.instrument_open.bridge)
         {
             self.instrument_open.scroll = self.instrument_open.scroll.saturating_add_signed(step);
             return;
@@ -2859,283 +2349,13 @@ impl Pane {
             _ => (),
         }
     }
-    /// What a click on each terminal row opens at the last frame, as `observe:<card>:<index>`.
-    pub fn hit_rows(&self) -> BTreeMap<usize, String> {
-        self.hits
-            .iter()
-            .map(|(row, (card, index))| (*row, format!("observe:{}:{index}", *card as usize)))
-            .collect()
-    }
-    /// The row a click on `act` is sent to: for an observation item the row that opens it, from
-    /// the picture row that fills most of it; for any other act the first row that has it.
-    pub fn act_row(&self, act: &str) -> Option<usize> {
-        if let Some(want) = observe_key(act) {
-            if let Some((row, _)) = self.hits.iter().find(|(_, hit)| **hit == want) {
-                return Some(*row);
-            }
-        }
-        self.acts
-            .iter()
-            .find(|(_, a)| a["key"] == act)
-            .map(|(row, _)| *row)
-    }
-    /// What a click at `row`, `col` lands on, for the click log.
-    pub fn click_target(&self, row: usize, col: usize) -> serde_json::Value {
-        json!({
-            "row": row,
-            "col": col,
-            "view": self.view,
-            "popup": self.popup.is_some(),
-            "act": self.acts.get(&row).map(|a| a["key"].clone()),
-            "hit": self.hits.get(&row).map(|(card, index)| format!("{card:?}:{index}")),
-            "foot": self.phone.foot,
-            "edge": self.edge,
-        })
-    }
-    pub fn click(&mut self, row: usize, col: usize, now: f64) -> bool {
-        let act = self.acts.get(&row).cloned();
-        if self.popup.is_some() {
-            // The popup's footer keys answer; any other click closes it.
-            let pressed = act.as_ref().filter(|a| a["key"] == "legend").and_then(|a| {
-                array(&a["keys"])
-                    .iter()
-                    .find(|s| num(&s[0]) <= col as f64 && (col as f64) < num(&s[1]))
-                    .and_then(|s| s[2].as_str().map(str::to_owned))
-            });
-            return match pressed.as_deref() {
-                Some("c" | "s" | "r" | "x" | "tab" | "b") => {
-                    self.key(pressed.as_deref().unwrap_or(""))
-                }
-                _ => {
-                    self.close_popup();
-                    true
-                }
-            };
-        }
-        // On a phone's narrow column a tap anywhere but the legend and the masthead (the i
-        // page) fills the screen.
-        if self.phone.foot == Some((true, true))
-            && self.view == "main"
-            && !act
-                .as_ref()
-                .is_some_and(|a| a["key"] == "legend" || string(&a["key"]).starts_with("view:"))
-        {
-            self.phone.zoom_key(self.herdr.as_ref());
-            return true;
-        }
-        // a click on the gauge strip is on no row
-        if self
-            .edge
-            .is_some_and(|(edge, rows)| col >= edge && row < rows)
-        {
-            return true;
-        }
-        // The picture row that fills most of this terminal row.
-        if self.view == "main" {
-            if let Some((card, index)) = self.hits.get(&row).copied() {
-                self.open_observation(card, index);
-                return true;
-            }
-        }
-        let Some(act) = act else {
-            self.open = Value::Null;
-            return true;
-        };
-        if let Some((card, index)) = observe_key(string(&act["key"])) {
-            self.open_observation(card, index);
-            return true;
-        }
-        if let Some(key) = string(&act["key"]).strip_prefix("instrument:") {
-            if key == "dreams-on" {
-                return self.press_dreams_offer();
-            }
-            // The cell under the tap decides which circle of the figure it is on.
-            if key == "figure" {
-                if let Some(span) = array(&act["gauges"])
-                    .iter()
-                    .find(|s| num(&s[0]) <= col as f64 && (col as f64) < num(&s[1]))
-                {
-                    return self.key(&format!("gauge:{}", string(&span[2])));
-                }
-            }
-            // A tap on a title in the stack row opens that card; elsewhere on the row, the first.
-            if key == "stack" {
-                if let Some(span) = array(&act["stack"])
-                    .iter()
-                    .find(|s| num(&s[0]) <= col as f64 && (col as f64) < num(&s[1]))
-                {
-                    return self.key(&format!("stack:{}", num(&span[2]) as usize));
-                }
-                return self.key("e");
-            }
-            return self.key(match key {
-                "dreams" => "d",
-                "threads" => "t",
-                "figure" => "i",
-                "changes" => "l",
-                "agents" => "a",
-                _ => "escape",
-            });
-        }
-        if act["key"] == "legend" {
-            if let Some(span) = array(&act["keys"])
-                .iter()
-                .find(|s| num(&s[0]) <= col as f64 && (col as f64) < num(&s[1]))
-            {
-                // Closing requires a deliberate keyboard q, never a stray mouse click.
-                if span[2] == "q" {
-                    return true;
-                }
-                if matches!(
-                    string(&span[2]),
-                    "d" | "l" | "r" | "s" | "f" | "t" | "i" | "b" | "q" | "z" | "e" | "n"
-                ) {
-                    return self.key(string(&span[2]));
-                }
-                return true;
-            }
-            return true;
-        }
-        if let Some(h) = act["heart"].as_array() {
-            if col as f64 >= num(&h[0]) && (col as f64) < num(&h[1]) {
-                let likes = send::read_likes(&self.paths);
-                let key = act["like"].as_str().unwrap_or(string(&act["key"]));
-                let _ = send::keep_like(&self.paths, &act, likes[key] != true, now);
-                return true;
-            }
-        }
-        if act["lost"].is_string() && act["spans"].is_array() {
-            self.lost_click(&act, col, now);
-            return true;
-        }
-        if let Some(span) = array(&act["spans"])
-            .iter()
-            .find(|s| num(&s[0]) <= col as f64 && (col as f64) < num(&s[1]))
-        {
-            let _ = dreams::keep(
-                &self.paths,
-                &json!({
-                    "kind": "answer",
-                    "id": act["dream"],
-                    "answer": span[2],
-                    "at": now,
-                    "by": "pane",
-                }),
-            );
-            if span[2] == "ask_claude" {
-                let agent = send::agent_pane(self.agent.as_deref());
-                let went = send::send_text(agent.as_deref(), string(&act["send"]));
-                self.sent = json!([act["key"], went, now]);
-                send::focus_back();
-            }
-            self.answered = Some((string(&act["dream"]).into(), string(&span[2]).into(), now));
-            self.hold = None;
-            return true;
-        }
-        if !array(&act["spans"]).is_empty() {
-            // A click that misses a row's answers closes whatever is open.
-            self.open = Value::Null;
-            return true;
-        }
-        let key = string(&act["key"]);
-        if let Some(view) = key.strip_prefix("view:") {
-            if matches!(view, "main" | "log" | "summary" | "threads") {
-                self.view = view.into();
-                self.open = Value::Null;
-            }
-            return true;
-        }
-        if let Some(fold) = key.strip_prefix("fold:") {
-            let v = json!(fold);
-            if self.folds.contains(&v) {
-                self.folds.retain(|s| s != &v);
-            } else {
-                self.folds.push(v);
-            }
-            self.hold = None;
-            return true;
-        }
-        if let Some(back) = act["back"].as_str() {
-            self.feed.back(back, now);
-            self.open = Value::Null;
-            self.hold = None;
-            self.top = 0;
-            return true;
-        }
-        if act["refresh"] == true {
-            // The shift map's refresh: csr-engine tells the story again, detached; the pane
-            // waits for a new telling.
-            let cwd = self
-                .session
-                .as_ref()
-                .and_then(|s| super::session::session_record(&self.paths, &s.id))
-                .and_then(|record| record["cwd"].as_str().map(str::to_owned))
-                .filter(|cwd| !cwd.is_empty())
-                .unwrap_or_else(|| self.root.to_string_lossy().into_owned());
-            let transcript = self
-                .session
-                .as_ref()
-                .and_then(|s| s.path.as_ref())
-                .map(|p| p.to_string_lossy().into_owned());
-            self.map.start_refresh(
-                super::shiftmap::engine_binary(),
-                transcript.as_deref(),
-                &cwd,
-            );
-            return true;
-        }
-        if act["key"] != self.open {
-            self.open = act["key"].clone();
-            if self.view == "main" {
-                self.anchor = Some((key.to_owned(), row));
-            }
-            self.sent = Value::Null;
-            self.hold = None;
-            if let Some(sig) = act["expand"].as_str() {
-                // Opening an entry is the expand signal: kept once, never sent anywhere.
-                let _ = send::keep_shift_signal(&self.paths, sig, string(&act["title"]), now);
-            }
-        } else if act["nosend"] == true {
-            // A report is its words, not yours: a second click folds the row, it sends nothing.
-            self.open = if act["expand"].is_string() {
-                json!("shifts")
-            } else {
-                Value::Null
-            };
-            self.sent = Value::Null;
-        } else {
-            let agent = send::agent_pane(self.agent.as_deref());
-            let went = send::send_text(agent.as_deref(), string(&act["send"]));
-            self.sent = json!([act["key"], went, now]);
-            if went && act["lost"].is_string() {
-                threads::keep_lost(
-                    &self.paths,
-                    string(&act["lost"]),
-                    "sent",
-                    now,
-                    threads::project_of(self.session.as_ref()).as_deref(),
-                    json!({"how": "side"}),
-                );
-            }
-            if went && act["dream"].is_string() {
-                let _ = dreams::keep(
-                    &self.paths,
-                    &json!({
-                        "kind": "answer",
-                        "id": act["dream"],
-                        "answer": "ask_claude",
-                        "at": now,
-                        "by": "pane",
-                    }),
-                );
-                self.answered = Some((string(&act["dream"]).into(), "ask_claude".into(), now));
-                self.hold = None;
-            }
-            send::focus_back();
-        }
-        true
-    }
 }
+#[path = "pane_arrival.rs"]
+mod pane_arrival;
+#[path = "pane_click.rs"]
+mod pane_click;
+#[path = "pane_input.rs"]
+mod pane_input;
 #[cfg(test)]
 #[path = "pane_tests.rs"]
 mod tests;

@@ -1,5 +1,6 @@
 ☾ The dreamer looks as you work.
 dreamer 0 of 40k
+powered by Claude
 It asks a what-if from your past sessions.
 Last time here · 1h ago
 Make the companion readable. Latest: Restore footer labels
@@ -29,12 +30,11 @@ Earlier here
 ✓ 20h ago · Verify companion history case 19
 → 21h ago · Verify companion history case 20
 22h ago · Verify companion history case 21
-✓ 23h ago · Verify companion history case 22
-→ 1d ago · Verify companion history case 23
-1d ago · Verify companion history case 24
-✓ 1d ago · Verify companion history case 25
-→ 1d ago · Verify companion history case 26
-7D 52%» · out ~Wed 06:40 · CSR 0 pts · 5H 3%
-→ ~10% at reset · Codex 7D 41%
-$0 this week
- i figure  b theme  q close
+Claude · 48% of the week left · resets in 3d 22h
+Codex · 59% of the week left · resets in 3d 22h
+Gemini · no reading
+Bridge · 3 agents · 0 for Claude
+Claude Code · this session · idle
+Codex · +1 more · idle
+Bridge off · w turns it on
+ v usage  g bridge (0)  b theme  q close

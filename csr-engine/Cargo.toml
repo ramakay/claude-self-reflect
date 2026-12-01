@@ -1,6 +1,6 @@
 [package]
 name = "csr-engine"
-version = "10.1.2"
+version = "10.1.3"
 edition = "2021"
 description = "Self-Reflect: Rust MCP server with embedded vector search"
 license = "MIT"
@@ -14,7 +14,7 @@ fastembed = "5.9"
 ort = { version = "=2.0.0-rc.13", default-features = false, features = ["ndarray", "std", "api-24"] }
 tokenizers = { version = "0.22.2", default-features = false, features = ["onig"] }
 hnsw_rs = "0.3"
-rusqlite = { version = "0.41", features = ["bundled", "vtab"] }
+rusqlite = { version = "0.41", features = ["bundled", "vtab", "hooks", "backup"] }
 notify = "8"
 tokio = { version = "1", features = ["full"] }
 serde = { version = "1", features = ["derive"] }
@@ -76,6 +76,7 @@ axum = { version = "0.8", default-features = false, features = [
 libc = "0.2"
 zstd = "0.14.2"
 usearch = "2"
+tempfile = "3"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
@@ -89,7 +90,6 @@ test-seams = []
 csr-engine = { path = ".", features = ["test-seams"] }
 tokio = { version = "1", features = ["full", "test-util"] }
 criterion = { version = "0.8", features = ["html_reports"] }
-tempfile = "3"
 # Route-level journal tests drive the axum Router through `ServiceExt::oneshot`
 # so no socket is ever bound in the test suite. tower 0.5 is already in the
 # dependency graph via reqwest/tower-http.

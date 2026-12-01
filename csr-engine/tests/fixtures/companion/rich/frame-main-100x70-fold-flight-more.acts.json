@@ -29,17 +29,11 @@
       ]
     ]
   },
-  "17": {
-    "key": "instrument:figure"
-  },
-  "21": {
+  "24": {
     "key": "instrument:agents"
   },
-  "4": {
+  "5": {
     "key": "observe:3:0"
-  },
-  "6": {
-    "key": "instrument:threads"
   },
   "69": {
     "key": "legend",
@@ -56,22 +50,30 @@
       ],
       [
         25,
-        33,
-        "i"
+        32,
+        "v"
       ],
       [
-        35,
-        42,
+        34,
+        46,
+        "g"
+      ],
+      [
+        48,
+        55,
         "b"
       ],
       [
-        44,
-        51,
+        57,
+        64,
         "q"
       ]
     ]
   },
-  "8": {
+  "7": {
+    "key": "instrument:threads"
+  },
+  "9": {
     "key": "instrument:changes"
   }
 }

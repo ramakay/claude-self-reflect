@@ -3,9 +3,9 @@
 //! `agy -p /usage --output-format json` prints the account's quota groups (Gemini models, Claude
 //! and GPT models), each with a weekly and a five-hour bucket that says what fraction is left and
 //! when it resets; `agy -p /credits` prints the AI credit balance. Each call takes about 3 s and
-//! goes to the network, so the frame never runs it: the frame reads `<keep>/agy-usage.json`, and
-//! when that file is older than `REFRESH` a detached thread asks agy again and rewrites it (tmp +
-//! rename). A stamp file claimed with `create_new` keeps every pane but one from asking at once.
+//! goes to the network. The frame reads `<keep>/agy-usage.json`. The daemon refreshes it and
+//! records quota history. A pane can also refresh it in the background. The daemon and panes
+//! share a stamp so only one reader asks at a time.
 //!
 //! The reading only runs when `<home>/.gemini/antigravity-cli` exists and an `agy` binary is found
 //! (`CSR_AGY_BIN`, then `PATH`, then `~/.local/bin/agy`): a home with no Antigravity login never
@@ -13,12 +13,20 @@
 //! is not zero.
 use super::contract::Limit;
 use super::paths::Paths;
+use super::{forecast, private};
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 use std::time::{Duration, Instant};
 
 pub const FILE: &str = "agy-usage.json";
+const HISTORY: &str = "agy-usage-history.jsonl";
 const STAMP: &str = "agy-usage.asking";
 const LOG: &str = "agy-usage.log";
 /// Seconds between readings.
@@ -32,27 +40,43 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 /// `limits` (the account's Claude windows) with the newest agy reading under `"agy"`, when there
 /// is one fresh enough to draw. Asks agy again, off the frame, when the reading is due and `ask`
 /// (a pane that keeps nothing, an export, only reads).
-pub fn with(mut limits: Value, paths: &Paths, now: f64, ask: bool) -> Value {
-    if std::env::var_os("CSR_NO_AGY").is_some_and(|v| !v.is_empty() && v != "0") {
+pub fn with(limits: Value, paths: &Paths, now: f64, ask: bool) -> Value {
+    with_meter(limits, paths, now, ask, false)
+}
+
+pub(super) fn with_meter(
+    mut limits: Value,
+    paths: &Paths,
+    now: f64,
+    ask: bool,
+    retain_old: bool,
+) -> Value {
+    if !enabled() {
         return limits;
     }
     let file = paths.keep.join(FILE);
     let kept = super::paths::read_json(&file);
     let at = kept["at"].as_f64();
-    if ask && at.is_none_or(|at| now - at >= REFRESH || now < at) {
+    if ask && due(at, now) {
         ask_later(paths, now);
     }
-    if at.is_some_and(|at| now - at < SHOWN_FOR && now >= at - 60.) && kept["groups"].is_array() {
+    if at.is_some_and(|at| now >= at - 60. && (retain_old || now - at < SHOWN_FOR))
+        && kept["groups"].is_array()
+    {
         if !limits.is_object() {
             limits = json!({});
         }
-        limits["agy"] = kept;
+        if at.is_some_and(|at| now - at < SHOWN_FOR) {
+            limits["agy"] = kept;
+        } else {
+            limits["agy_bridge"] = kept;
+        }
     }
     limits
 }
 
 /// The agy binary to run, if this home has an Antigravity login and the binary is found.
-fn binary(home: &Path) -> Option<PathBuf> {
+pub(super) fn binary(home: &Path) -> Option<PathBuf> {
     if !home.join(".gemini/antigravity-cli").is_dir() {
         return None;
     }
@@ -69,28 +93,132 @@ fn binary(home: &Path) -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
-/// Starts one detached reading unless another pane is already taking one.
-fn ask_later(paths: &Paths, now: f64) {
-    if cfg!(test) {
-        return;
-    }
-    let Some(bin) = binary(&paths.home) else {
-        return;
+pub(crate) fn enabled() -> bool {
+    std::env::var_os("CSR_NO_AGY").is_none_or(|v| v.is_empty() || v == "0")
+}
+
+fn due(at: Option<f64>, now: f64) -> bool {
+    at.is_none_or(|at| now - at >= REFRESH || now < at)
+}
+
+pub(crate) fn spawn_for_daemon(
+    data_dir: &Path,
+    shutdown: &Arc<AtomicBool>,
+) -> tokio::task::JoinHandle<()> {
+    let paths = Paths {
+        keep: data_dir.join("csr-companion"),
+        ..Paths::from_env()
     };
-    let stamp = paths.keep.join(STAMP);
-    if !claim(&stamp, now) {
-        return;
-    }
-    let keep = paths.keep.clone();
-    std::thread::spawn(move || {
-        if let Some(reading) = read_agy(&bin, &keep) {
-            let tmp = keep.join(format!("{FILE}.{}", std::process::id()));
-            if std::fs::write(&tmp, reading.to_string()).is_ok() {
-                let _ = std::fs::rename(&tmp, keep.join(FILE));
+    let shutdown = Arc::clone(shutdown);
+    tokio::spawn(async move {
+        while !shutdown.load(Ordering::SeqCst) {
+            if enabled() && !cfg!(test) {
+                let now = now_secs();
+                let at = super::paths::read_json(&paths.keep.join(FILE))["at"].as_f64();
+                if due(at, now) {
+                    if let Some(refresh) = claim_refresh(&paths, now) {
+                        let _ = tokio::task::spawn_blocking(refresh).await;
+                    }
+                }
+            }
+            for _ in 0..30 {
+                if shutdown.load(Ordering::SeqCst) {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_secs(1)).await;
             }
         }
-        let _ = std::fs::remove_file(&stamp);
-    });
+    })
+}
+
+/// Starts one detached reading when the pane needs a fresh meter.
+fn ask_later(paths: &Paths, now: f64) {
+    if !cfg!(test) {
+        if let Some(refresh) = claim_refresh(paths, now) {
+            std::thread::spawn(refresh);
+        }
+    }
+}
+
+fn claim_refresh(paths: &Paths, now: f64) -> Option<impl FnOnce() + use<>> {
+    let bin = binary(&paths.home)?;
+    private::ensure_dir(&paths.keep, &paths.keep).ok()?;
+    let stamp = paths.keep.join(STAMP);
+    if !claim(&stamp, now) {
+        return None;
+    }
+    let keep = paths.keep.clone();
+    Some(move || {
+        // Another reader may have refreshed the snapshot before we claimed the stamp.
+        let at = super::paths::read_json(&keep.join(FILE))["at"].as_f64();
+        let now = now_secs();
+        if due(at, now) {
+            if let Some(reading) = read_agy(&bin, &keep) {
+                persist(&keep, &reading);
+            }
+        }
+        let _ = std::fs::remove_file(stamp);
+    })
+}
+
+fn persist(keep: &Path, reading: &Value) {
+    let figures = quota_figures(reading);
+    if figures.is_empty() {
+        return;
+    }
+    let line = reading.to_string();
+    if let Err(e) = private::write_atomic(&keep.join(FILE), &line, keep) {
+        tracing::warn!("writing agy quota snapshot: {e}");
+    }
+    let history = keep.join(HISTORY);
+    let at = reading["at"].as_f64().unwrap_or_default();
+    if let Some(last) = last_reading(&history) {
+        let prior = quota_figures(&last);
+        let same = prior.len() == figures.len()
+            && figures.iter().all(|(key, &(left, resets))| {
+                prior.get(key).is_some_and(|&(old_left, old_resets)| {
+                    old_left == left
+                        && match (resets, old_resets) {
+                            (Some(a), Some(b)) => (a - b).abs() < forecast::SAME_WINDOW,
+                            _ => resets == old_resets,
+                        }
+                })
+            });
+        if !forecast::should_record(at, last["at"].as_f64().unwrap_or_default(), same) {
+            return;
+        }
+    }
+    if let Err(e) = private::append(&history, &format!("{line}\n"), keep) {
+        tracing::warn!("writing agy quota history: {e}");
+    }
+}
+
+fn quota_figures(reading: &Value) -> BTreeMap<(&str, &str), (f64, Option<f64>)> {
+    super::array(&reading["groups"])
+        .iter()
+        .filter_map(|group| Some((group["name"].as_str()?, super::array(&group["buckets"]))))
+        .flat_map(|(group, buckets)| {
+            buckets.iter().filter_map(move |b| {
+                Some((
+                    (group, b["window"].as_str()?),
+                    (b["left"].as_f64()?, b["resets"].as_f64()),
+                ))
+            })
+        })
+        .collect()
+}
+
+fn last_reading(path: &Path) -> Option<Value> {
+    let mut file = std::fs::File::open(path).ok()?;
+    let start = file.metadata().ok()?.len().saturating_sub(16 * 1024);
+    file.seek(SeekFrom::Start(start)).ok()?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).ok()?;
+    bytes.rsplit(|&byte| byte == b'\n').find_map(|line| {
+        serde_json::from_slice::<Value>(line)
+            .ok()
+            .filter(|row| row["at"].as_f64().is_some() && row["groups"].is_array())
+    })
 }
 
 /// Takes the stamp file, or a stale one; false while another reader holds a fresh one.
@@ -148,8 +276,9 @@ fn run(bin: &Path, keep: &Path, command: &str) -> Option<Value> {
 
 fn read_agy(bin: &Path, keep: &Path) -> Option<Value> {
     let usage = run(bin, keep, "/usage")?;
+    let at = now_secs();
     let credits = run(bin, keep, "/credits");
-    Some(reading(&usage, credits.as_ref(), now_secs()))
+    Some(reading(&usage, credits.as_ref(), at))
 }
 
 pub(super) fn now_secs() -> f64 {
@@ -203,6 +332,7 @@ pub fn reading(usage: &Value, credits: Option<&Value>, at: f64) -> Value {
 /// has passed has refilled since the reading: it reads as full. The group's one line under the
 /// chart rides on its tightest window and names the models that share the group's limits.
 pub fn limits(agy: &Value, now: f64) -> Vec<Limit> {
+    let observed_at = agy["at"].as_f64().filter(|t| *t > 0.);
     let credit = agy["credits"]
         .as_f64()
         .filter(|n| *n > 0.)
@@ -234,6 +364,7 @@ pub fn limits(agy: &Value, now: f64) -> Vec<Limit> {
                 sev: super::contract::sev_for(used),
                 group: format!("agy {group}"),
                 label: label.into(),
+                at: observed_at,
                 ..Limit::default()
             };
             cols.push((limit, resets.filter(|r| *r > now)));
@@ -324,6 +455,7 @@ mod tests {
         );
         assert_eq!(cols[1].group, "agy Gemini");
         assert_eq!(cols[1].label, "Weekly");
+        assert_eq!(cols[1].at, Some(NOW));
         assert_eq!(cols[1].used.round(), 15.);
         assert_eq!(cols[1].sev, "ok");
         assert_eq!(
@@ -393,6 +525,35 @@ mod tests {
     fn a_home_with_no_antigravity_login_finds_no_binary() {
         let dir = tempfile::tempdir().unwrap();
         assert_eq!(binary(dir.path()), None);
+    }
+
+    #[test]
+    fn ops1_agy_history_preserves_all_buckets_and_repeats_steady_readings_after_ten_minutes() {
+        let dir = tempfile::tempdir().unwrap();
+        let history = dir.path().join("agy-usage-history.jsonl");
+        let make_reading = |offset| reading(&usage(), None, NOW + offset);
+        persist(dir.path(), &make_reading(0.));
+        persist(dir.path(), &make_reading(120.));
+        let rows = std::fs::read_to_string(&history).unwrap();
+        assert_eq!(rows.lines().count(), 1);
+        persist(dir.path(), &make_reading(660.));
+        let rows: Vec<Value> = std::fs::read_to_string(&history)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(rows, [make_reading(0.), make_reading(660.)]);
+
+        let mut changed = usage();
+        changed["groups"][1]["buckets"][1]["remaining_fraction"] = json!(0.9);
+        let changed = reading(&changed, None, NOW + 720.);
+        persist(dir.path(), &changed);
+        let rows = std::fs::read_to_string(&history).unwrap();
+        assert_eq!(rows.lines().count(), 3);
+        assert_eq!(
+            serde_json::from_str::<Value>(rows.lines().last().unwrap()).unwrap(),
+            changed
+        );
     }
 
     #[test]

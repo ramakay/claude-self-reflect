@@ -29,6 +29,11 @@ use crate::engine::Engine;
 use crate::hooks;
 use crate::import;
 
+#[path = "setup_busy.rs"]
+mod busy;
+#[path = "setup_codex.rs"]
+mod codex_import;
+
 /// One line in the setup output: what calls `claude -p`, under whose account,
 /// and the switch that stops it. The README and the docs-site installation page
 /// carry the full text; keep the three in step.
@@ -79,129 +84,20 @@ pub async fn handle(
     // Step 4: Import conversations
     eprintln!("[4/8] Importing conversations...");
 
-    // Count JSONL files for progress
-    let total_files = count_total_files(projects_dir);
-    eprintln!("  Found {} JSONL files to process", total_files);
+    // A lock another process holds warns and continues; the daemon imports too.
+    busy::import_conversations_step(&eng, projects_dir).await?;
 
-    let imported = eng.import_conversations(None).await?;
-    eprintln!("  Imported {} chunks", imported);
-
-    // Optional vendor corpus: absence is intentionally silent/inert, and
-    // CSR_NO_CODEX_IMPORT=1 skips it on purpose (first import can take hours).
+    let daemon_opted_out = daemon_opted_out();
+    // The daemon starts in step 8, after the foreground imports finish.
     if crate::daemon::codex_import_disabled() {
         eprintln!("  Codex rollout import skipped (CSR_NO_CODEX_IMPORT is set)");
     } else if let Some(codex_root) = dirs::home_dir().map(|home| home.join(".codex/sessions")) {
-        if codex_root.exists() {
-            let harness_strip_root = codex_root.clone();
-            let adapter_engine = eng.clone();
-            let stats = tokio::task::spawn_blocking(move || {
-                crate::import::codex_rollout::import_changed_rollouts_printing_progress(
-                    &adapter_engine,
-                    &codex_root,
-                )
-            })
-            .await??;
-            eprintln!(
-                "  Imported {} Codex rollout chunks from {} changed files",
-                stats.chunks_imported, stats.files_imported
-            );
-
-            // One-time, meta-guarded backfill for rollouts imported before
-            // the chunk-timestamp-collapse fix (see
-            // `restamp_codex_chunk_timestamps`'s doc). Runs under this same
-            // binary, so it always applies the fixed chunker — cheap on a
-            // no-op second run (single meta lookup).
-            let restamp_storage = eng.storage().clone();
-            match tokio::task::spawn_blocking(move || {
-                crate::import::codex_rollout::restamp_codex_chunk_timestamps(&restamp_storage)
-            })
-            .await
-            {
-                Ok(Ok(restamp_stats)) if !restamp_stats.already_applied => {
-                    eprintln!(
-                        "  Restamped {} Codex rollout chunks across {} conversations ({} missing file, {} unmatched)",
-                        restamp_stats.chunks_updated,
-                        restamp_stats.conversations_updated,
-                        restamp_stats.conversations_missing_file,
-                        restamp_stats.conversations_unmatched,
-                    );
-                }
-                Ok(Ok(_)) => {} // already_applied — silent, nothing to report
-                Ok(Err(e)) => eprintln!("  Warning: Codex timestamp backfill failed: {e}"),
-                Err(e) => eprintln!("  Warning: Codex timestamp backfill failed: {e}"),
-            }
-
-            // One-time, meta-guarded backfill for rollouts imported before the
-            // harness-marker-stripping adapter fix: invalidate their stored
-            // mtime so the `import_changed_rollouts` pass just above (this
-            // same run doesn't re-run it, so do it explicitly here) picks
-            // them up through the fixed adapter. Daemon-owned installs get
-            // the stronger, self-resuming `harness_strip_batch` path instead
-            // (`daemon::mod`); this covers a one-shot `setup` run that never
-            // starts the daemon at all.
-            let strip_engine = eng.clone();
-            match tokio::task::spawn_blocking(move || {
-                crate::import::codex_rollout::invalidate_polluted_codex_rollouts(&strip_engine)
-            })
-            .await
-            {
-                Ok(Ok(strip_stats)) if !strip_stats.already_applied => {
-                    if strip_stats.conversations_invalidated > 0 {
-                        eprintln!(
-                            "  Flagged {} harness-polluted Codex rollouts for re-import",
-                            strip_stats.conversations_invalidated
-                        );
-                        let reimport_engine = eng.clone();
-                        let reimport_root = harness_strip_root.clone();
-                        match tokio::task::spawn_blocking(move || {
-                            crate::import::codex_rollout::import_changed_rollouts_printing_progress(
-                                &reimport_engine,
-                                &reimport_root,
-                            )
-                        })
-                        .await
-                        {
-                            Ok(Ok(reimport_stats)) => eprintln!(
-                                "  Re-imported {} Codex rollout chunks across {} files (harness strip)",
-                                reimport_stats.chunks_imported, reimport_stats.files_imported
-                            ),
-                            Ok(Err(e)) => {
-                                eprintln!("  Warning: Codex harness-strip re-import failed: {e}")
-                            }
-                            Err(e) => {
-                                eprintln!("  Warning: Codex harness-strip re-import failed: {e}")
-                            }
-                        }
-                    }
-                }
-                Ok(Ok(_)) => {} // already_applied — silent, nothing to report
-                Ok(Err(e)) => eprintln!("  Warning: Codex harness-strip backfill failed: {e}"),
-                Err(e) => eprintln!("  Warning: Codex harness-strip backfill failed: {e}"),
-            }
-
-            // One-time, meta-guarded backfill: flip already-imported Codex
-            // subagent (`thread_spawn`) rollouts to `is_sidechain = 1` so
-            // they don't take their own recent-work slot next to their
-            // parent (see `RolloutMetadata::is_subagent`'s doc).
-            let sidechain_storage = eng.storage().clone();
-            match tokio::task::spawn_blocking(move || {
-                crate::import::codex_rollout::backfill_codex_subagent_sidechain(&sidechain_storage)
-            })
-            .await
-            {
-                Ok(Ok(sidechain_stats)) if !sidechain_stats.already_applied => {
-                    if sidechain_stats.conversations_subagent > 0 {
-                        eprintln!(
-                            "  Marked {} Codex subagent rollouts as sidechains ({} chunks)",
-                            sidechain_stats.conversations_subagent, sidechain_stats.chunks_updated
-                        );
-                    }
-                }
-                Ok(Ok(_)) => {}
-                Ok(Err(e)) => eprintln!("  Warning: Codex subagent sidechain backfill failed: {e}"),
-                Err(e) => eprintln!("  Warning: Codex subagent sidechain backfill failed: {e}"),
-            }
-        }
+        codex_import::run(
+            &eng,
+            &codex_root,
+            cfg!(target_os = "macos") && !daemon_opted_out,
+        )
+        .await?;
     }
 
     // Memory registry spine: one initial scan so setup doesn't leave the table empty
@@ -276,11 +172,7 @@ pub async fn handle(
 
     // Step 5: Run enrichment
     eprintln!("[5/8] Running heuristic enrichment...");
-    let (backfilled, enriched) = eng.backfill_and_enrich().await?;
-    if backfilled > 0 {
-        eprintln!("  Backfilled {} import_state rows", backfilled);
-    }
-    eprintln!("  Enriched {} conversations", enriched);
+    busy::enrichment_step(&eng).await?;
 
     // Step 6: Save Anthropic API key if provided
     if let Some(key) = &anthropic_key {
@@ -296,14 +188,14 @@ pub async fn handle(
     // ON by default, with a per-night token estimate computed from the corpus
     // that was just imported — i.e. from real numbers, shown BEFORE the
     // question is asked.
-    consent::consent_steps(eng.storage())?;
+    busy::consent_step(&eng)?;
 
     // Step 8: the background daemon. Last, so it never races the import above
     // for the database. Dreams are on by default and only the daemon runs them.
     eprintln!("[8/8] Starting the background daemon...");
     let (daemon_text, daemon_failed) = {
         let (db, projects) = (db_path.to_path_buf(), projects_dir.to_path_buf());
-        tokio::task::spawn_blocking(move || daemon_step_live(&db, &projects))
+        tokio::task::spawn_blocking(move || daemon_step_live(&db, &projects, daemon_opted_out))
             .await
             .unwrap_or_else(|e| (format!("  The daemon step did not finish: {e}\n"), true))
     };
@@ -2175,16 +2067,6 @@ pub(crate) fn daemon_lock_holder(home: &Path) -> Option<u32> {
 /// own configuration and must never be written back into a plist.
 const LAUNCHD_INJECTED_ENV: [&str; 2] = ["XPC_SERVICE_NAME", "OSLogRateLimit"];
 
-/// `CSR_*` variables of one setup run (installer answers, install folder): never in the agent.
-const SETUP_ONLY_ENV: [&str; 6] = [
-    "CSR_AUTO_SETUP",
-    "CSR_SKIP_SETUP",
-    "CSR_NO_DAEMON",
-    "CSR_DREAMS_CONSENT",
-    "CSR_MODEL_LIMITS_CONSENT",
-    "CSR_INSTALL_DIR",
-];
-
 /// The `CSR_*` choices of the setup process that the daemon should keep.
 fn carried_process_env(
     vars: impl IntoIterator<Item = (String, String)>,
@@ -2192,7 +2074,7 @@ fn carried_process_env(
     vars.into_iter()
         .filter(|(key, _)| {
             key.starts_with("CSR_")
-                && !SETUP_ONLY_ENV.contains(&key.as_str())
+                && !consent::SETUP_ONLY_ENV.contains(&key.as_str())
                 && !key.starts_with("CSR_BUILD_")
         })
         .collect()
@@ -2264,7 +2146,7 @@ fn merge_agent_env(
     };
     for (source, label) in [earlier, (this_run, "this run")] {
         for (key, value) in source {
-            let foreign = [&LAUNCHD_INJECTED_ENV[..], &SETUP_ONLY_ENV[..]].concat();
+            let foreign = [&LAUNCHD_INJECTED_ENV[..], &consent::SETUP_ONLY_ENV[..]].concat();
             if key != "PATH" && !foreign.contains(&key.as_str()) {
                 merged.insert(key.clone(), (value.clone(), label));
             }
@@ -2679,7 +2561,7 @@ fn daemon_step(
 }
 
 /// [`daemon_step`] against the real machine: the text to print, and whether the step failed.
-fn daemon_step_live(db_path: &Path, projects_dir: &Path) -> (String, bool) {
+fn daemon_step_live(db_path: &Path, projects_dir: &Path, opted_out: bool) -> (String, bool) {
     let home = dirs::home_dir().unwrap_or_default();
     let engine = stable_engine_path(
         std::env::args_os().next().as_deref(),
@@ -2700,7 +2582,7 @@ fn daemon_step_live(db_path: &Path, projects_dir: &Path) -> (String, bool) {
     let uid = unsafe { libc::getuid() };
     let run = daemon_step(
         &spec,
-        daemon_opted_out(),
+        opted_out,
         cfg!(target_os = "macos"),
         uid,
         &mut real_launchctl,

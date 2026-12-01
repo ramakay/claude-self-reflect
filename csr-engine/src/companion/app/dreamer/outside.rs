@@ -28,6 +28,8 @@ use std::{
 /// A lease step and a `git cat-file` each get two seconds, as `process.run` did. The brief has no
 /// time limit: `Here::brief` waits for `brief_of` to finish.
 const STEP_LIMIT: Duration = Duration::from_secs(2);
+/// Read-only bridge fleet snapshot cap so a slow gate probe never stalls a look or fork.
+const FLEET_LIMIT: Duration = Duration::from_secs(5);
 /// Where the lease files live, under the pane's folder (`LEASES` in the TypeScript companion).
 const LEASES: &str = "dreamer-lease";
 
@@ -35,14 +37,42 @@ const LEASES: &str = "dreamer-lease";
 // async_trait marks each boxed-future method `#[must_use]`; clippy 1.99 flags that as doubled.
 #[allow(clippy::double_must_use)]
 pub trait Outside: Send + Sync {
+    async fn raw_reply(&self, _record: serde_json::Value) {}
+    fn neon(&self) -> Option<crate::companion::neon::Seat> {
+        None
+    }
     /// One lease step for `session`: whether this copy holds the lease afterwards (`lease`).
     async fn lease(&self, session: &str, step: Step, busy: bool, now: f64) -> bool;
 
     /// What the removed `pane.py --brief` printed for the session, or none when it failed (`run`).
     async fn brief(&self, cwd: &str, session: &str, now: f64) -> Option<String>;
 
+    /// Whether the live bridge is currently opted in (checked before any cache).
+    /// Defaults to the real `bridge::scope::is_enabled` check so any custom
+    /// `Outside` overriding only `fleet_snapshot` keeps working.
+    fn bridge_enabled(&self) -> bool {
+        let paths = Paths::from_env();
+        !paths.home.as_os_str().is_empty() && crate::bridge::scope::is_enabled(&paths.keep)
+    }
+
+    /// Read-only plain-text snapshot of the live bridge fleet for this repo, or `None` when
+    /// the bridge is off, unconfigured, or unavailable.
+    async fn fleet_snapshot(&self, _cwd: &str, _session: &str, _now: f64) -> Option<String> {
+        None
+    }
+
     /// Where `--keep` records go.
     fn keep(&self) -> Keep;
+
+    /// The companion's folders: where the dream log and the verdict queue live.
+    fn paths(&self) -> Paths {
+        Paths::from_env()
+    }
+
+    /// `CSR_NO_DREAM_VERDICT=1`: no agent's verdict on a sent dream is judged.
+    fn verdicts_off(&self) -> bool {
+        crate::companion::dream_verdict_queue::disabled()
+    }
 
     /// The dream log's text: none with no HOME, empty where it cannot be read.
     async fn dream_log(&self) -> Option<String>;
@@ -121,6 +151,20 @@ fn root() -> String {
 
 #[async_trait]
 impl Outside for Here {
+    async fn raw_reply(&self, record: serde_json::Value) {
+        let paths = Paths::from_env();
+        if !paths.home.as_os_str().is_empty() {
+            let result =
+                tokio::task::spawn_blocking(move || keep_reply(&paths.keep, &record)).await;
+            if !matches!(result, Ok(Ok(()))) {
+                tracing::warn!("could not keep reader reply");
+            }
+        }
+    }
+    fn neon(&self) -> Option<crate::companion::neon::Seat> {
+        // This relay is the Claude Code plugin. Codex and agy use their own adapters.
+        crate::companion::neon::Seat::selected(Paths::from_env())
+    }
     async fn lease(&self, session: &str, step: Step, busy: bool, now: f64) -> bool {
         let paths = Paths::from_env();
         if paths.home.as_os_str().is_empty() {
@@ -139,6 +183,27 @@ impl Outside for Here {
         let (cwd, session) = (cwd.to_string(), session.to_string());
         let work = tokio::task::spawn_blocking(move || brief_of(&cwd, &session, now));
         work.await.ok().flatten()
+    }
+
+    async fn fleet_snapshot(&self, cwd: &str, session: &str, now: f64) -> Option<String> {
+        let paths = Paths::from_env();
+        if paths.home.as_os_str().is_empty() {
+            return None;
+        }
+        let (cwd, session) = (cwd.to_string(), session.to_string());
+        let work = tokio::task::spawn_blocking(move || {
+            crate::bridge::fleet::snapshot_for_session(
+                &paths.keep,
+                Path::new(&cwd),
+                &session,
+                crate::bridge::item::Provider::Claude,
+                now / 1000.,
+            )
+        });
+        match tokio::time::timeout(FLEET_LIMIT, work).await {
+            Ok(Ok(snap)) => snap,
+            _ => None,
+        }
     }
 
     fn keep(&self) -> Keep {
@@ -190,6 +255,52 @@ impl Outside for Here {
             tokio::task::spawn_blocking(move || retire::retire(&paths, &session, &answers, now));
         work.await.unwrap_or_default()
     }
+}
+
+/// Private diagnostic output. This file is outside all transcript discovery roots.
+fn keep_reply(keep: &Path, record: &serde_json::Value) -> std::io::Result<()> {
+    use crate::companion::private;
+    use fs2::FileExt;
+    let lock = private::open_private(&keep.join("reader-replies.lock"), true, keep)?;
+    lock.lock_exclusive()?;
+    let path = keep.join("reader-replies.jsonl");
+    let previous = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e),
+    };
+    let mut last: Vec<_> = previous.lines().rev().take(49).collect();
+    last.reverse();
+    let row = record.to_string();
+    last.push(&row);
+    private::write_atomic(&path, &(last.join("\n") + "\n"), keep)
+}
+
+#[cfg(test)]
+#[test]
+fn reader_reply_rotation_is_private_and_preserves_raw_text() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    for i in 0..52 {
+        keep_reply(
+            dir.path(),
+            &serde_json::json!({"i":i,"text":"dream: none\nthreads_done: []"}),
+        )
+        .unwrap();
+    }
+    let file = dir.path().join("reader-replies.jsonl");
+    assert_eq!(
+        std::fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let rows: Vec<serde_json::Value> = std::fs::read_to_string(file)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(rows.len(), 50);
+    assert_eq!(rows[0]["i"], 2);
+    assert_eq!(rows[49]["text"], "dream: none\nthreads_done: []");
 }
 
 /// The removed `pane.py --brief --sid SID` run for `cwd`: its text and a newline, or nothing when
@@ -260,6 +371,7 @@ pub mod fake {
     }
 
     pub struct Fake {
+        pub reader: Mutex<Option<crate::companion::neon::Seat>>,
         keep: Keep,
         pub root: Mutex<String>,
         /// The lease files, by session: what the removed `lease.py` read and wrote.
@@ -269,6 +381,8 @@ pub mod fake {
         pub log: Mutex<Option<String>>,
         pub brief: Mutex<String>,
         pub briefs: AtomicUsize,
+        pub bridge_on: AtomicBool,
+        pub fleet: Mutex<Option<String>>,
         /// The commits `git cat-file` finds; every other one is missing.
         pub commits: Mutex<HashSet<String>>,
         pub no_ysk_brief: AtomicBool,
@@ -279,11 +393,16 @@ pub mod fake {
         pub retired: Mutex<Vec<Value>>,
         /// What the fake says the answers came to.
         pub came_to: Mutex<retire::Retired>,
+        /// The folders the verdict queue and the dream log live in; none: a HOME no test makes.
+        pub folders: Mutex<Option<Paths>>,
+        /// `CSR_NO_DREAM_VERDICT=1`.
+        pub no_verdicts: AtomicBool,
     }
 
     impl Fake {
         pub fn new(keep: Keep, brief: &str) -> Self {
             Self {
+                reader: Mutex::default(),
                 keep,
                 root: Mutex::new(ROOT.to_string()),
                 files: Mutex::default(),
@@ -291,17 +410,30 @@ pub mod fake {
                 log: Mutex::new(Some(String::new())),
                 brief: Mutex::new(brief.to_string()),
                 briefs: AtomicUsize::new(0),
+                bridge_on: AtomicBool::new(false),
+                fleet: Mutex::default(),
                 commits: Mutex::default(),
                 no_ysk_brief: AtomicBool::new(false),
                 lease_fails: AtomicBool::new(false),
                 threads: Mutex::default(),
                 retired: Mutex::default(),
                 came_to: Mutex::default(),
+                folders: Mutex::default(),
+                no_verdicts: AtomicBool::new(false),
             }
         }
 
         pub fn set_brief(&self, text: &str) {
             *self.brief.lock().unwrap() = text.to_string();
+        }
+
+        pub fn set_fleet(&self, text: Option<&str>) {
+            self.bridge_on.store(text.is_some(), Ordering::SeqCst);
+            *self.fleet.lock().unwrap() = text.map(str::to_string);
+        }
+
+        pub fn set_bridge_on(&self, on: bool) {
+            self.bridge_on.store(on, Ordering::SeqCst);
         }
 
         pub fn set_log(&self, text: &str) {
@@ -329,6 +461,9 @@ pub mod fake {
 
     #[async_trait]
     impl Outside for Fake {
+        fn neon(&self) -> Option<crate::companion::neon::Seat> {
+            self.reader.lock().unwrap().clone()
+        }
         async fn lease(&self, session: &str, step: Step, busy: bool, now: f64) -> bool {
             let paths = Paths::new(HOME.into());
             let root = self.root.lock().unwrap().clone();
@@ -361,8 +496,25 @@ pub mod fake {
             Some(self.brief.lock().unwrap().clone())
         }
 
+        fn bridge_enabled(&self) -> bool {
+            self.bridge_on.load(Ordering::SeqCst)
+        }
+
+        async fn fleet_snapshot(&self, _cwd: &str, _session: &str, _now: f64) -> Option<String> {
+            self.fleet.lock().unwrap().clone()
+        }
+
         fn keep(&self) -> Keep {
             self.keep.clone()
+        }
+
+        fn paths(&self) -> Paths {
+            let set = self.folders.lock().unwrap().clone();
+            set.unwrap_or_else(|| Paths::new(HOME.into()))
+        }
+
+        fn verdicts_off(&self) -> bool {
+            self.no_verdicts.load(Ordering::SeqCst)
         }
 
         async fn dream_log(&self) -> Option<String> {

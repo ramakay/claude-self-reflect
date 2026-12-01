@@ -125,17 +125,8 @@ pub fn page_main(data: &Value, s: &Value, now: f64, ui: &Value, db: Option<&Db>)
                 "Self-Reflect's dreamer asked this while you worked, quoted: “{}” Its reasoning:",
                 send::straight(string(&d["line"]))
             ),
-            &format!(
-                "{}. {}",
-                string(&d["title"]),
-                reasons
-                    .iter()
-                    .take(3)
-                    .copied()
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            ),
-            700,
+            &format!("{}. {}", string(&d["title"]), reasons.join(" ")),
+            2_000,
         )
     };
     if starred {
@@ -153,7 +144,7 @@ pub fn page_main(data: &Value, s: &Value, now: f64, ui: &Value, db: Option<&Db>)
             "lines": 3,
             "body": body,
             "answers": true,
-            "detail": reasons.iter().skip(1).take(2).collect::<Vec<_>>(),
+            "detail": reasons.iter().skip(1).copied().collect::<Vec<_>>(),
             "send": dream_send(star),
         }));
     }
@@ -196,7 +187,6 @@ pub fn page_main(data: &Value, s: &Value, now: f64, ui: &Value, db: Option<&Db>)
                     string(&d["text"])
                         .lines()
                         .filter(|l| !l.trim().is_empty())
-                        .take(2)
                         .map(|l| json!(l.strip_prefix(['*', '-']).map_or(l, str::trim_start))),
                 );
                 items.push(json!({

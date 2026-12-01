@@ -10,6 +10,35 @@
 use super::*;
 use crate::companion::contract::Limit;
 
+#[path = "vendor_forecast.rs"]
+mod vendor_forecast;
+pub(super) use vendor_forecast::{block as plot_block, plot, text_lines};
+
+/// The usage page's limits: the chart's columns (contract.rs `limits`), and each vendor's week for
+/// the forecast plot under the card (vendor_forecast.rs). Reads as the columns.
+pub(super) struct Limits {
+    cols: Vec<Limit>,
+    series: Vec<vendor_forecast::Series>,
+    now: f64,
+}
+
+impl Limits {
+    pub(super) fn of(c: &Composition) -> Limits {
+        Limits {
+            cols: crate::companion::contract::limits(c),
+            series: vendor_forecast::Series::all(&c.figure["series"]),
+            now: c.now,
+        }
+    }
+}
+
+impl std::ops::Deref for Limits {
+    type Target = [Limit];
+    fn deref(&self) -> &[Limit] {
+        &self.cols
+    }
+}
+
 /// The columns' height, full and when the card is lean: the chart of Claude's two windows and
 /// the Codex week is no taller than the three bars it replaced.
 const COL_H: f32 = 40.;
@@ -143,16 +172,15 @@ pub(super) fn draw(
     for (l, &x) in ls.iter().zip(&xs) {
         let ink = dash_sev_ink(&l.sev, t);
         let mid = x + w / 2.;
-        c.text(
-            f,
-            &format!("{}%", l.used.round() as i64),
-            mid,
-            at + f.cap(pct_st),
-            pct_st,
-            ink,
-            A::M,
-        );
+        // An unknown meter is an empty column under a "?", never a 0%.
+        let pct = if l.unknown {
+            "?".to_owned()
+        } else {
+            format!("{}%", l.used.round() as i64)
+        };
+        c.text(f, &pct, mid, at + f.cap(pct_st), pct_st, ink, A::M);
         c.rrect(x, top, w, h, 3., t.track);
+        // An unknown column's `used` is 0 and it has no parts: nothing fills it.
         let fill = (l.used / 100.).clamp(0., 1.) as f32;
         if l.parts.is_empty() {
             if l.used > 0. {

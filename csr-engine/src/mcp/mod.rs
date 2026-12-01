@@ -1,3 +1,4 @@
+pub mod bridge;
 pub mod completions;
 pub mod elicitation;
 pub mod opener_guard;
@@ -280,6 +281,7 @@ pub struct CsrServer {
     /// Set when a daemon is configured: vector primitives go to it, and
     /// vector-backed tools answer keyword-only while it does not answer.
     proxy: Option<Arc<crate::search::vector_ipc::VectorProxy>>,
+    bridge_test_chain: Option<Vec<crate::bridge::scope::ProcInfo>>,
 }
 
 /// How often `call_tool` re-stats the on-disk binary. Cheap between checks
@@ -323,6 +325,7 @@ impl CsrServer {
             index_dir,
             db_path,
             proxy,
+            bridge_test_chain: None,
             task_manager: TaskManager::new(),
             binary_watch: Arc::new(crate::binary_identity::ReplacementWatch::new(
                 startup_exe_path,
@@ -1116,7 +1119,9 @@ fn redact_out(text: String) -> String {
 }
 
 /// Helper to convert Result<String> to tool result.
-fn tool_result(result: anyhow::Result<String>) -> Result<CallToolResult, rmcp::ErrorData> {
+pub(super) fn tool_result(
+    result: anyhow::Result<String>,
+) -> Result<CallToolResult, rmcp::ErrorData> {
     match result {
         Ok(text) => Ok(CallToolResult::success(vec![ContentBlock::text(
             tool_guards::cap_output(redact_out(text)),
@@ -1200,8 +1205,12 @@ impl CsrServer {
     }
 
     /// [`Self::router_with`] for the current environment.
-    fn active_tool_router() -> rmcp::handler::server::router::tool::ToolRouter<Self> {
-        Self::router_with(hook_tool_enabled())
+    fn active_tool_router(&self) -> rmcp::handler::server::router::tool::ToolRouter<Self> {
+        let mut router = Self::router_with(hook_tool_enabled());
+        if crate::bridge::scope::is_enabled(&self.bridge_keep_dir()) {
+            router += Self::bridge_tool_router();
+        }
+        router
     }
 
     /// Serve MCP over a byte-stream pair: stdio in production, an in-process
@@ -1256,7 +1265,9 @@ Who touched a file: csr_search_by_file.
 What we worked on lately: get_recent_work.
 \"Remember this\": store_reflection.
 After a compact, or for a past or deleted session: csr_transcript.
-The SessionStart recap is history, not a task list.";
+The SessionStart recap is history, not a task list.
+\"The bridge\" = live notes between this repo's Claude Code, Codex and agy sessions; start with csr-engine companion bridge status.
+The Self-Reflect Companion pane shows the room: the lead, \"you are here\", agents and notes.";
 
 impl ServerHandler for CsrServer {
     fn supported_protocol_versions(&self) -> std::borrow::Cow<'static, [ProtocolVersion]> {
@@ -1290,7 +1301,7 @@ impl ServerHandler for CsrServer {
         _context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, rmcp::ErrorData> {
         Ok(ListToolsResult::with_all_items(
-            Self::active_tool_router().list_all(),
+            self.active_tool_router().list_all(),
         ))
     }
 
@@ -1324,7 +1335,7 @@ impl ServerHandler for CsrServer {
             let task = self.task_manager.spawn(task_options, move |task_context| {
                 Box::pin(async move {
                     let tool_call = ToolCallContext::new(&server, request, context);
-                    let tool_router = CsrServer::active_tool_router();
+                    let tool_router = server.active_tool_router();
                     tokio::select! {
                         _ = task_context.cancelled() => Err(TaskExit::Cancelled),
                         result = tool_router.call(tool_call) => match result {
@@ -1344,7 +1355,7 @@ impl ServerHandler for CsrServer {
         }
 
         let tool_call = ToolCallContext::new(self, request, context);
-        let response = Self::active_tool_router().call(tool_call).await?;
+        let response = self.active_tool_router().call(tool_call).await?;
         Ok(match response {
             CallToolResponse::Complete(result) => CallToolResponse::Complete(
                 crate::binary_identity::append_binary_replaced_notice(result, binary_notice),
@@ -1552,6 +1563,14 @@ mod tests {
             assert!(names.iter().any(|n| n == tool), "{tool} is not a tool");
         }
         assert!(SERVER_INSTRUCTIONS.contains("history, not a task list"));
+    }
+
+    #[test]
+    fn server_instructions_say_what_the_bridge_is_and_where_to_start() {
+        assert!(SERVER_INSTRUCTIONS.contains("bridge status"));
+        assert!(SERVER_INSTRUCTIONS.contains("Companion pane"));
+        // These reach every user, bridge on or not: no tool names that only exist when it is on.
+        assert!(!SERVER_INSTRUCTIONS.contains("csr_bridge_"));
     }
 
     #[test]

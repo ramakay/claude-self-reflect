@@ -4,6 +4,7 @@ use rusqlite::{params_from_iter, types::ValueRef};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::Arc;
 
 type RecapCache =
     BTreeMap<(String, String), (std::time::Instant, Option<super::repo_recap::RepoRecap>)>;
@@ -13,7 +14,7 @@ type Remembered = (Option<i64>, Vec<Vec<Value>>);
 const REMEMBERED: usize = 256;
 
 pub struct Db {
-    storage: Storage,
+    storage: Arc<Storage>,
     remembered: std::cell::RefCell<BTreeMap<String, Remembered>>,
     recaps: std::cell::RefCell<RecapCache>,
     shifts: std::cell::RefCell<BTreeMap<std::path::PathBuf, (std::time::Instant, Vec<Value>)>>,
@@ -23,7 +24,10 @@ pub struct Db {
 }
 impl Db {
     pub fn open(paths: &Paths) -> anyhow::Result<Self> {
-        let storage = Storage::open_read_only(&paths.db)?;
+        Self::open_path(&paths.db)
+    }
+    pub(crate) fn open_path(path: &Path) -> anyhow::Result<Self> {
+        let storage = Storage::open_read_only(path)?;
         storage.with_connection(|con| {
             con.set_prepared_statement_cache_capacity(128);
             let _: i64 = con.pragma_query_value(None, "schema_version", |row| row.get(0))?;
@@ -32,7 +36,7 @@ impl Db {
             Ok(())
         })?;
         Ok(Self {
-            storage,
+            storage: Arc::new(storage),
             remembered: Default::default(),
             recaps: Default::default(),
             shifts: Default::default(),
@@ -407,6 +411,31 @@ impl Db {
     }
 }
 impl Db {
+    pub(super) fn line_vectors(
+        &self,
+        paths: &Paths,
+        texts: &[&str],
+    ) -> anyhow::Result<Vec<Vec<f32>>> {
+        use crate::embeddings::EmbeddingEngine;
+        use crate::search::vector_ipc::{
+            daemon_configured_for_database, VectorClient, VectorProxy,
+        };
+        let home = Some(paths.home.as_path());
+        if daemon_configured_for_database(&paths.db, home) {
+            let client = VectorClient::for_database(&paths.db)
+                .ok_or_else(|| anyhow::anyhow!("missing companion database path"))?;
+            let proxy = VectorProxy::new(client, self.storage.clone()).with_daemon_home(home);
+            let engine = EmbeddingEngine::with_remote(Arc::new(proxy));
+            let mut vectors = Vec::with_capacity(texts.len());
+            for batch in texts.chunks(32) {
+                vectors.extend(engine.embed(batch)?);
+            }
+            Ok(vectors)
+        } else {
+            EmbeddingEngine::new()?.embed(texts)
+        }
+    }
+
     pub fn embeddings(&self, sid: &str, part: Option<&str>) -> Vec<Vec<f64>> {
         self.storage
             .with_connection(|con| {

@@ -7,6 +7,70 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [10.1.3] - 2026-11-30
+
+The Bridge: Claude Code, Codex and Antigravity (`agy`) can pass short notes to each other through one local store. It is on by default: setup says what it shares, names every file it writes, and tells you how to turn it off (`csr-engine companion bridge off`, or `CSR_NO_BRIDGE=1`). An answer you gave before is kept, so an upgrade never turns on a Bridge you turned off. There is no data migration. Upgrade as for any release (`npm install -g claude-self-reflect` then `claude-self-reflect setup`, or run `scripts/install.sh` again), then restart Claude Code. With the Bridge on, also accept the CSR hook once in an interactive `codex`, and restart open agy sessions.
+
+### Known limits
+
+- **Dreams need Claude Code.** The dreamer runs inside the Claude Code plugin. A machine with only Codex or only agy gets the Bridge but no dreams in 10.1.3.
+
+### Bridge (on by default)
+
+- **Notes between agents.** Each Claude Code, Codex and agy session in a git repository can publish typed notes: decision, changed file, blocker, task, waiting on, context state, ask and answer. Sessions in one repository share a room; linked worktrees are in the same room. The notes go into one local database, `~/.claude-self-reflect/csr-companion/bridge.db`, apart from the corpus.
+- **Delivery.** At its next prompt an agent gets at most 2 notes in at most 512 bytes. A note addressed to one session can also land inside its running turn, at most 3 times per turn: in Claude Code after an edit, a write or a shell command; in Codex after a tool call; in agy at its next model call. An urgent note can hold a Claude Code turn open once at Stop. A note never starts a turn and never wakes an idle session. Notes older than 24 hours are not pushed.
+- **MCP tools.** With the Bridge on, the MCP server lists five more tools: `csr_bridge_publish`, `csr_bridge_pull`, `csr_bridge_ack`, `csr_bridge_mute` and `csr_bridge_take_lead`. The caller's identity comes from the agent's process and its start time, never from a tool argument. With the Bridge off, the server lists the same 16 tools as before.
+- **What crosses.** Note summaries, and bodies up to 64 KiB: edit diffs, the contents of a file an agent wrote, tool output, and any body an agent attaches. Changed-file notes carry the diff (or, for a Claude Code `Write`, the contents) without anyone asking. An excerpt of each agent turn is kept in the store for the Bridge page. A note that reaches an agent is read by that agent's model. Secrets are replaced with `[secret redacted: <kind>]` before a note is stored; a note that still holds a credential is rejected, and with `CSR_NO_SECRET_SCRUB=1` set every note is rejected. Text in `<private>` tags is removed, an unclosed tag to the end. CSR's own output is removed, and each note carries the `[[CSR:BRIDGE]]` mark so it is never published again as new work.
+- **How long notes are kept.** Decisions, tasks, asks, answers, blockers, waiting-on notes and turn excerpts have no expiry unless the publisher set one; they stay until you delete `bridge.db`. Changed-file notes stay 7 days, context state 1 day. `csr-engine uninstall --purge` deletes `bridge.db`.
+- **Setup.** On a first run the installer and `csr-engine setup` show what the Bridge shares and the agents installed here, then ask "Keep the live bridge on? [Y/n]": Enter keeps it on, `n` turns it off. A setup run with no terminal turns it on and prints the notice. `CSR_NO_BRIDGE=1` at setup records off and writes no agent files. A later setup keeps the answer on file. With the Bridge on, setup adds CSR's hooks to `~/.codex/hooks.json` (when Codex is installed) and a `csr-bridge` block to `~/.gemini/config/hooks.json` plus the `claude-self-reflect` server in `~/.gemini/config/mcp_config.json` (when agy is installed). It keeps every other entry and writes a backup first. It never writes Codex's hook trust: Codex asks once at its next start. `csr-engine companion bridge on|off|status|join|leave` does the same by hand. `csr-engine uninstall` removes only CSR's entries.
+- **Kill switch.** `CSR_NO_BRIDGE=1` stops the Bridge in the process that has it set. The daemon sees it only after `csr-engine setup` runs again with it set; `csr-engine companion bridge off` stops it everywhere at once.
+- **Hand-off.** When Fable's weekly share is at least 90% used and the Codex week or agy's Gemini week is under 75% used, both read in the last 10 minutes, the pane offers to send the current task there, for example "Send fixture review to Codex". You press the key; the offer publishes a task note and nothing switches lanes by itself. The Fable reading needs the model limits switch (macOS, opt-in). One session per room can take the lead ("Take lead") and gets the newest ask, live runs and open questions. Automatic lead hand-off is off by default; setup asks, and the answer is `auto_handoff` in `~/.claude-self-reflect/csr-companion/bridge.toml`.
+- **Managed worker runs (advanced).** With lanes and kits defined in `bridge.toml`, the Bridge can start and watch worker runs. Each run gets a command guard; a Codex lane starts only when CSR's Codex `PreToolUse` hook is trusted. Workers are stopped when they loop, repeat output or overrun their input or quota budget. Run folders live under `<repo>/.csr/bridge-runs/`, which CSR adds to `.git/info/exclude`. `csr-engine companion bridge config check` prints each setting and its file line.
+- **Subagents take part.** Claude Code subagents and Codex helper threads are tracked as members of their lead's team. A note addressed to a subagent lands in its turn, and notes it publishes through MCP carry its identity. The node map draws subagents under their lead and counts background tasks.
+- **New sessions start informed.** A new Claude Code session gets the room brief with its first prompt, a new Codex session with its first prompt, and a new agy session on its first call. `csr-engine companion bridge brief` prints the same brief. The brief is scrubbed before the transcript is indexed.
+- **Named folders.** A folder that is not a git repository can be its own room; a nested git repository inside it keeps its own room.
+- **Instruction files.** With the Bridge on, setup writes a marked `csr:bridge` block to `~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md` and `~/.gemini/GEMINI.md` that tells each agent how to use the Bridge. `bridge off` takes the block out.
+
+### Companion
+
+- **Session header.** Every pane page names its session and its team in a header. Map nodes are captioned by session name, and each node shows its current model.
+- **Usage by vendor and role.** The usage page shows every vendor's limit with a forecast to its reset, and the tokens Self-Reflect spends by role (dreamer, pane runner).
+- **Dream learn score.** The Dreams page shows how agents judged the dreams they were sent. Their replies are read back into the next dream, and dreams run again after a run of ignored ones.
+- **"You should know" per session.** Self-Reflect sees "You should know" notes per session and keeps the notes forwarded to it when `ysk_watch` is on.
+
+- **Bridge cards.** "Bridge overview" on the home page shows one row per agent, what it is doing and how much of its week is left, then the notes waiting on Claude. The Bridge page shows the room's notes, a node map and the hand-off offer. A note's body opens in a popup, in monospace.
+- **Bridge map alignment, roles, precedence and live states.**
+  - Arrival rings and flight paths now centre on each node's icon on both the Home card row and the Bridge page's router tree (following peer → bus → hub on the Bridge page).
+  - The Bridge page shows each node's role (`lead`, `builder`, `reviewer`, `dreamer`, `browser`), highlights the node selected for the next queued ask with a ring and `next: <task>` (also shown on the Home card), ranks other eligible nodes (`2nd`, `3rd`, ...), and dims ineligible nodes with the reason (such as quota or capacity/muted), sharing the same routing logic as the dreamer's fleet block.
+  - Peer nodes show live state and time in priority order instead of plain "idle": `compacting · <n>s`, `working · <age>`, `running <label> · <age>` (with milestone if present), `paused · quota <n>%` (with reset time), `muted` (with `until <HH:MM>`), `looping, stopped` or `stopped · ceiling` (for 30 minutes after a stop), `ready` with `last turn <age> ago` (only when recently seen and gate checks pass), or `away` with `seen <age> ago`. Neon keeps its `dreamer` role line.
+- **Limits as one column chart.** The limits card draws every quota window as one chart, grouped by whose limit it is: Claude's 5 Hour and Weekly, a column per model with its own weekly share, the Codex week, and each agy group's 5 Hour and Weekly. The line under the chart names each part. Weekly reset countdowns fit on the home card.
+- **Model limits (macOS, opt-in).** Each Claude model's own weekly limit, as `/usage` shows it. To read it, CSR takes Claude Code's login token from the Keychain and asks Anthropic's usage endpoint every 5 minutes; the token is never stored or logged. Setup and the installer ask once, default no. `CSR_NO_CLAUDE_QUOTA=1` turns it off.
+- **agy limits.** When agy is installed and logged in, the pane shows its quota. The reading runs `agy -p /usage` and `agy -p /credits` outside the frame, at most once every 5 minutes. A reading over 1 hour old is not drawn. `CSR_NO_AGY=1` turns it off.
+- **Panes for Codex and agy sessions.** Inside herdr, an interactive Codex or agy session gets its own pane, opened by its session-start hook once the Bridge hooks are installed. `CSR_NO_PANE=1` turns that off.
+- **Dormant panes wake when the engine binary is replaced**, so they pick up the new build.
+- **Dream looks.** Fixes to what-if dreams and how they score your own lines. The story refreshes from recent session work, and recent receipts come first.
+- **Fleet orders in suggestions.** When the Bridge is on, a dreamer or "You should know" suggestion that proposes work ends with an assignment block (Assign, When, Watch, Step in if, Command) for the room's lead. Without a Bridge snapshot the prompts are unchanged.
+- **Neon reader (opt-in).** `csr-engine companion reader neon` makes the companion's reader Gemini 4 Neon through agy, gated on the Gemini quota. Session text from Claude Code then goes to Google through agy. `csr-engine companion reader host` switches back; `CSR_NO_NEON=1` keeps it off. The default stays the host reader.
+
+### Transcripts and search
+
+- **Codex and agy sessions in the transcript mirror.** The daemon keeps scrubbed copies of Codex and agy sessions beside Claude's, so they can be read after the vendor deletes the file. An agy session whose workspace is a project Self-Reflect already indexes is indexed too. `CSR_NO_MIRROR=1` stops the copies; `CSR_NO_CODEX_IMPORT=1` stops the Codex part.
+- **Compressed Codex rollouts are read.** Codex compresses older rollouts to `.jsonl.zst`; the importer now reads them.
+- **Linked runs.** A hand-off gets one id, so a session's transcript can bring back the agent sessions that worked on it.
+
+### Installer
+
+- `scripts/install.sh` asks the model limits question (macOS) and the Bridge question after a yes at "Run setup now?", and the automatic hand-off question when the Bridge is on or being turned on. Each is asked once. The Bridge question ("Keep the live bridge on? [Y/n]") is yes unless you type `n`; the other two are no unless you type yes. The answers reach setup as `CSR_MODEL_LIMITS_CONSENT`, `CSR_BRIDGE_CONSENT` and `CSR_AUTO_HANDOFF_CONSENT`. With `CSR_AUTO_SETUP=1` none is asked.
+- **Setup on a busy database.** Setup no longer stops with "database is locked" when the daemon, MCP servers or panes hold the database. Writes that upgrade a read now take the lock up front and wait their turn; a step that still finds the database held prints one warning line and setup goes on.
+
+### Daemon
+
+- **Less disk writing from the health check (#326).** The six-hourly duplicate count used `COUNT(DISTINCT content)`, which made SQLite build a temporary copy of every chunk's text; on a large corpus it spilled to disk, about 1.2 GB per run in the report on #326. It now keeps a 16-byte digest per row in memory and writes nothing. If you set `CSR_NO_HEALTH=1` to avoid this, you can remove it.
+
+### Docs
+
+- New page: "The Bridge". The features, privacy, installation, upgrading, configuration, MCP tools, CLI, hooks and troubleshooting pages cover the Bridge, the new limits readings and agy sessions.
+
 ## [10.1.2] - 2026-11-23
 
 A fixes release. There is no data migration. Upgrade as for any release (`npm install -g claude-self-reflect` then `claude-self-reflect setup`, or run `scripts/install.sh` again), then restart Claude Code.

@@ -86,10 +86,12 @@ pub const SESSIONS_KEPT: usize = 20;
 pub const NEVER: f64 = 9_007_199_254_740_991.;
 
 /// The keys that belong to one session (`PER_SESSION`).
-const PER_SESSION: [&str; 9] = [
+const PER_SESSION: [&str; 11] = [
     "pace",
     "chapter",
     "briefFacts",
+    "briefAsked",
+    "lastNeonLookAt",
     "looksToSkip",
     "typedPastInARow",
     "asked",
@@ -98,10 +100,12 @@ const PER_SESSION: [&str; 9] = [
     "storyStarts",
 ];
 /// The ones the sweep of old sessions takes (the TypeScript's pattern leaves `storyStarts` out).
-const SWEPT: [&str; 8] = [
+const SWEPT: [&str; 10] = [
     "pace",
     "chapter",
     "briefFacts",
+    "briefAsked",
+    "lastNeonLookAt",
     "looksToSkip",
     "typedPastInARow",
     "asked",
@@ -739,6 +743,8 @@ pub async fn new_chapter(cx: &Ctx, why: &str) -> Result<Chapter> {
     };
     cx.store
         .set(&cx.sid, "chapter", &serde_json::to_value(&chapter)?)?;
+    cx.store.delete(&cx.sid, "typedPastInARow")?;
+    cx.store.delete(&cx.sid, "looksToSkip")?;
     let interactive = cx.session.lock().ok().and_then(|s| s.interactive);
     let record = json!({
         "kind": "chapter", "at": at / 1000., "session": cx.sid, "why": why,

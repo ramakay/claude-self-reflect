@@ -264,16 +264,28 @@ fn frozen_id(sample: Option<&ProbeSample>) -> Option<String> {
 /// Exact-content duplicate rate over every `chunks` row (SQLite BINARY
 /// equality: no trimming, no normalization). Report only: nothing is deleted
 /// or changed. An empty table has zero counts and a null rate.
+///
+/// Distinct rows are counted by a 128-bit BLAKE3 digest of each row's bytes, held
+/// in memory. `COUNT(DISTINCT content)` made SQLite build a temp b-tree of every
+/// chunk's full text, which spilled to disk on a large corpus: about 1.2 GB of
+/// writes a run (issue #326). The digests take 16 bytes a row and write nothing;
+/// a collision across millions of rows is far below one in a billion.
 pub fn duplicate_report(storage: &Storage) -> Result<DuplicateReport> {
-    let (total, distinct): (i64, i64) = storage.with_connection(|conn| {
-        Ok(conn.query_row(
-            "SELECT COUNT(*), COUNT(DISTINCT content COLLATE BINARY) FROM chunks",
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )?)
+    let (total, distinct): (u64, u64) = storage.with_connection(|conn| {
+        let mut statement = conn.prepare("SELECT content FROM chunks")?;
+        let mut rows = statement.query([])?;
+        let mut seen: std::collections::HashSet<[u8; 16]> = std::collections::HashSet::new();
+        let mut total = 0u64;
+        while let Some(row) = rows.next()? {
+            let digest = blake3::hash(row.get_ref(0)?.as_bytes()?);
+            let mut key = [0u8; 16];
+            key.copy_from_slice(&digest.as_bytes()[..16]);
+            seen.insert(key);
+            total += 1;
+        }
+        Ok((total, seen.len() as u64))
     })?;
-    let total = total.max(0) as u64;
-    let distinct = (distinct.max(0) as u64).min(total);
+    let distinct = distinct.min(total);
     let duplicate_rows = total - distinct;
     Ok(DuplicateReport {
         at: Utc::now().to_rfc3339(),

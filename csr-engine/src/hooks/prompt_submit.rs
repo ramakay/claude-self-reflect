@@ -384,6 +384,8 @@ async fn handle_inner(
     // `early_exit`, which also picks the engine this process was built with.
     let pasted = input.prompt.as_deref().unwrap_or_default();
     let source = input.source.as_deref();
+    // A forwarded side-agent note is kept as that watcher's words (no model, no store read).
+    crate::companion::ysk::capture_forward(engine.data_dir(), input);
     if is_machine_prompt(source, pasted) {
         effects.reason = Some(super::prompt_log::DecisionReason::MachinePrompt);
         return Ok(());

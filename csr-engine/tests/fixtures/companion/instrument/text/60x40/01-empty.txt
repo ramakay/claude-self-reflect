@@ -1,5 +1,6 @@
 ☾ The dreamer looks as you work.
 dreamer 0 of 40k
+powered by Claude
 It asks a what-if from your past sessions.
 Ask about past work. CSR finds it.
 Code changed? CSR warns Claude.
@@ -22,19 +23,18 @@ What changed in the last session? Review the session's
 evidenced work.
 Which approach did we reject? Retrieve alternatives and
 their reasons.
-
-7D 52%» · out ~Wed 06:40 · CSR 0 pts · 5H 3%
-→ ~10% at reset · Codex 7D 41%
-$0 this week
-
-
-
-
-
+Claude · 48% of the week left · resets in 3d 22h
+Codex · 59% of the week left · resets in 3d 22h
+Gemini · no reading
+Bridge · 3 agents · 0 for Claude
+Claude Code · this session · idle
+Codex · +1 more · idle
+Bridge off · w turns it on
 
 
 
 
 
 
- i figure  b theme  q close
+
+ v usage  g bridge (0)  b theme  q close

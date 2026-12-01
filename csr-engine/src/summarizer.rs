@@ -34,12 +34,9 @@ pub struct RelatedSession {
 }
 
 const HAIKU_TIMEOUT: Duration = Duration::from_secs(30);
-const TRANSCRIPT_SAMPLE_MSGS: usize = 20;
 const TRANSCRIPT_CHAR_CAP: usize = 30_000;
 /// Numbers a session's story: `story_rev_1` is its first.
 const STORY_REV_TAG: &str = "story_rev_";
-/// The last messages a Haiku story reads beside Claude Code's summary.
-const TAIL_MSGS: usize = 20;
 /// How much of Claude Code's compaction summary a story keeps: what was asked, then where it
 /// stood.
 const ASKED_STORY_CHARS: usize = 420;
@@ -506,11 +503,15 @@ fn queued_keys(queued: &[crate::import::QueuedPrompt]) -> Vec<(usize, Option<Str
 /// story can tell what was asked mid-turn. The messages themselves, their numbering and the
 /// stored `covered` count are not touched; this is text for the prompt only. A prompt queued
 /// after the last message belongs to a range that runs to the end.
-fn with_queued_prompts(
-    messages: &[serde_json::Value],
+fn with_queued_prompts<'a>(
+    messages: &'a [serde_json::Value],
     queued: &[crate::import::QueuedPrompt],
     range: std::ops::Range<usize>,
-) -> Vec<serde_json::Value> {
+) -> Vec<std::borrow::Cow<'a, serde_json::Value>> {
+    use std::borrow::Cow;
+    if queued.is_empty() {
+        return messages[range].iter().map(Cow::Borrowed).collect();
+    }
     let keyed = queued_keys(queued);
     let twins = crate::import::queued_prompts::pair_with_rows(&keyed, &user_rows_by_text(messages));
     let extra: Vec<&crate::import::QueuedPrompt> = queued
@@ -528,15 +529,15 @@ fn with_queued_prompts(
                     .iter()
                     .filter(|prompt| prompt.place == at)
                     .map(|prompt| {
-                        serde_json::json!({
+                        Cow::Owned(serde_json::json!({
                             "type": "user",
                             "message": {"role": "user", "content": prompt.text}
-                        })
+                        }))
                     }),
             );
         }
         if at < range.end {
-            shown.push(messages[at].clone());
+            shown.push(Cow::Borrowed(&messages[at]));
         }
     }
     shown
@@ -669,11 +670,7 @@ pub async fn build_story_context(
 /// The transcript sample a story is told from, with the prompts typed while Claude was busy at
 /// their places.
 fn story_excerpt(messages: &[serde_json::Value], queued: &[crate::import::QueuedPrompt]) -> String {
-    sample_transcript(
-        &with_queued_prompts(messages, queued, 0..messages.len()),
-        TRANSCRIPT_SAMPLE_MSGS,
-        TRANSCRIPT_CHAR_CAP,
-    )
+    story_tail(messages, queued, 0..messages.len())
 }
 
 /// The messages of `range` a summary story reads beside Claude Code's summary, with the prompts
@@ -683,11 +680,48 @@ fn story_tail(
     queued: &[crate::import::QueuedPrompt],
     range: std::ops::Range<usize>,
 ) -> String {
-    sample_transcript(
-        &with_queued_prompts(messages, queued, range),
-        TAIL_MSGS,
-        TRANSCRIPT_CHAR_CAP,
-    )
+    let mut lines = Vec::new();
+    let mut remaining = TRANSCRIPT_CHAR_CAP;
+    for msg in with_queued_prompts(messages, queued, range).iter().rev() {
+        let msg = msg.as_ref();
+        if msg["isCompactSummary"] == true
+            || (msg["type"] == "system" && msg["subtype"] == "compact_boundary")
+        {
+            break;
+        }
+        let (role, words) = if msg["type"] == "assistant" {
+            let data = msg.get("message").unwrap_or(msg);
+            let text = match &data["content"] {
+                serde_json::Value::String(s) => s.clone(),
+                serde_json::Value::Array(blocks) => blocks
+                    .iter()
+                    .filter(|b| b["type"] == "text")
+                    .filter_map(|b| b["text"].as_str())
+                    .collect::<Vec<_>>()
+                    .join(" "),
+                _ => continue,
+            };
+            ("assistant", typed_words(&text))
+        } else {
+            (
+                "user",
+                typed_prompts(std::slice::from_ref(msg), 1, TRANSCRIPT_CHAR_CAP).pop(),
+            )
+        };
+        let Some(words) = words.filter(|w| !w.is_empty() && !w.contains("<task-notification>"))
+        else {
+            continue;
+        };
+        let line = format!("[{role}]: {}\n", crate::redact::redact_secrets(&words));
+        let shown: String = line.chars().take(remaining).collect();
+        remaining -= shown.chars().count();
+        lines.push(shown);
+        if remaining == 0 {
+            break;
+        }
+    }
+    lines.reverse();
+    lines.concat()
 }
 
 /// Get the latest V3 enrichment reflection for this project.
@@ -870,14 +904,9 @@ pub async fn generate_story_cli(
         }
         (StoryMode::FromCompaction, None) => Ok(()), // story_due refused it already
         (_, Some((at, text))) => {
-            // Beside the summary, Haiku reads what it never saw: the messages just before it after
-            // a compaction, everything after it at the session's end
+            // The newest summary covers the preceding chapter.
             let by_haiku = mode == StoryMode::Rewrite || story_rewrites_enabled();
-            let after = if mode == StoryMode::FromCompaction {
-                at.saturating_sub(TAIL_MSGS)..at
-            } else {
-                (at + 1).min(messages.len())..messages.len()
-            };
+            let after = (at + 1).min(messages.len())..messages.len();
             let mut told = None;
             if by_haiku {
                 let tail = story_tail(&messages, &queued, after);

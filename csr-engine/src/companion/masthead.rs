@@ -34,6 +34,15 @@ pub fn ctx_hot() -> f64 {
     threshold("CC_CTX_HOT_TOKENS", 200000.)
 }
 pub fn ctx_now(fields: &Value, at: Option<f64>, s: &Value) -> (Option<f64>, Option<f64>) {
+    let (tokens, size, _) = context_reading(fields, at, s);
+    (tokens, size)
+}
+
+fn context_reading(
+    fields: &Value,
+    at: Option<f64>,
+    s: &Value,
+) -> (Option<f64>, Option<f64>, Option<f64>) {
     let w = &fields["context_window"];
     let size = percent_of(&w["context_window_size"]).filter(|n| *n > 0.);
     if let Some(reply) = array(&s["main"])
@@ -41,7 +50,7 @@ pub fn ctx_now(fields: &Value, at: Option<f64>, s: &Value) -> (Option<f64>, Opti
         .max_by(|a, b| num(&a[0]).total_cmp(&num(&b[0])))
     {
         if num(&reply[0]) > at.unwrap_or(0.) + 5. && num(&reply[1]) > 0. {
-            return (reply[1].as_f64(), size);
+            return (reply[1].as_f64(), size, reply[0].as_f64());
         }
     }
     let tokens = percent_of(&w["total_input_tokens"]).or_else(|| {
@@ -56,7 +65,7 @@ pub fn ctx_now(fields: &Value, at: Option<f64>, s: &Value) -> (Option<f64>, Opti
             .sum()
         })
     });
-    (tokens.filter(|n| *n > 0.), size)
+    (tokens.filter(|n| *n > 0.), size, at)
 }
 pub fn median_of(values: &[f64]) -> Option<f64> {
     if values.is_empty() {
@@ -370,7 +379,7 @@ pub fn gauges(
     limits: &Value,
     sts: &Value,
 ) -> Value {
-    let (tokens, size) = ctx_now(fields, at, s);
+    let (tokens, size, context_at) = context_reading(fields, at, s);
     let sev = if tokens.is_none_or(|n| n < ctx_amber()) {
         "normal"
     } else if tokens.unwrap() < ctx_red() {
@@ -467,6 +476,11 @@ pub fn gauges(
         },
         "compacting": null,
     });
+    if tokens.is_some() {
+        if let Some(at) = context_at {
+            g["ctx"]["observed_at"] = json!(at);
+        }
+    }
     // The Antigravity CLI's reading (agy.rs) and Claude's per-model weekly shares (claude_quota.rs)
     // ride with the account's windows and are the account's, so they are kept whichever windows
     // the session's own figures supplied.
@@ -474,6 +488,9 @@ pub fn gauges(
         if limits[key].is_object() || limits[key].is_array() {
             g[key] = limits[key].clone();
         }
+    }
+    if limits["scoped_at"].is_number() {
+        g["scoped_at"] = limits["scoped_at"].clone();
     }
     g
 }

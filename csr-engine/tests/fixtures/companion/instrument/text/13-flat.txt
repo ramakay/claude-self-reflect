@@ -2,6 +2,7 @@
 of the pane, as you wanted on 10-09?
 0.82 · pane redesign · ⌗6ca2a4d5 10-09 · +2 more · dreamer 14k of 40k
 1 helpful · 2 thought of it · 3 not relevant · 4 ask the agent
+powered by Claude
 
 What confused the agent
 Misread which pane should change. · turn 4
@@ -18,15 +19,13 @@ Text parity is ready for review.
 ~ reader.rs · read ⌗8e4e3f27
 + render/instrument.rs · meta ⌗7625eed7
 ! render/instrument.rs · draw unverified
-
-CTX 190k/1M · +0/turn · ♻ >15 prompts · 1 by CSR
-7D 52%» · out ~Wed 06:40 · CSR 1.1 pts · 5H 2% · → ~7% at reset · ◷ 59m
-Codex 7D 41%
-5¢ this week
-
-
-
-
+Claude · 48% of the week left · resets in 3d 22h
+Codex · 59% of the week left · resets in 3d 22h
+Gemini · no reading
+Bridge · 3 agents · 0 for Claude
+Claude Code (Sonnet) · this session · context 19%
+Codex · +1 more · idle
+Bridge off · w turns it on
 
 
 
@@ -64,4 +63,5 @@ Codex 7D 41%
 
 
 
- d queue  l changes  t monologue  i figure  o details  b theme  q close
+
+ d queue  l changes  t monologue  v usage  g bridge (0)  b theme  q close

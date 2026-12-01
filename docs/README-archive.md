@@ -35,7 +35,7 @@ Everything runs locally in a single process from one binary of about 138 MB. No 
 - **FastEmbed** — 384-dim local embeddings
 - **AST** — code-aware search across 6 languages
 
-**8 hooks on 7 events** fire across the session lifecycle (SessionStart runs two: the recap and the async briefing). **16 MCP tools** for explicit search — including `csr_code_graph`, linking code symbols to the conversations that shaped them.
+**8 hooks on 7 events** fire across the session lifecycle (SessionStart runs two: the recap and the async briefing). **16 MCP tools** (21 with the Bridge on) for explicit search — including `csr_code_graph`, linking code symbols to the conversations that shaped them.
 
 > **[Explore the full documentation →](https://ramakay.github.io/claude-self-reflect/docs/#/docs/architecture)**
 
@@ -297,6 +297,7 @@ How to open the pane is in the [README](../README.md#the-companion-pane-optional
 | **Dreams** | The dreamer's "What if...?" question from your past sessions, with its receipt. |
 | **Context** | How full the context window is, the split between tools and conversation, the cache, and the "CSR handed over" row for what the session start gave Claude. |
 | **Agents** | Subagents and Codex runs in flight, and the ones that just finished. |
+| **Bridge overview** | One row per agent with what it is doing and how much of its week is left, then the notes waiting on Claude. |
 | **What confused the agent** | Asks Claude misread or skipped, one row each. |
 | **Same page?** | Replaces the list above when the dreamer has a reading: how many asks it saw, how many Claude missed and how many were unclear, in the dreamer's words, with a message that puts Claude back on course. |
 | **Should be a skill / memory / tool** | Asks or patterns you repeat that deserve a skill, a memory or a tool. |
@@ -304,8 +305,9 @@ How to open the pane is in the [README](../README.md#the-companion-pane-optional
 | **Where the work stands** | The session story so far. A session with no story yet reads **This session**. |
 | **CSR performance** | When a trial of the build is set up: its checks with pass and fail marks, and a clock and bar for the time left. |
 
-In a short pane the lower cards fold into one stack row that opens card by card. Two pages open from the pane:
+In a short pane the lower cards fold into one stack row that opens card by card. Three pages open from the pane:
 
+- **Bridge:** the room's notes in order, the node map, and the hand-off offer when a lane is near its limit (uses the opt-in macOS model-limits reading).
 - **Monologue:** the session thinking out loud, as a timeline of threads.
 - **Changes:** every commit that moved code your past sessions worked on.
 

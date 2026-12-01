@@ -1,5 +1,6 @@
 ☾ The dreamer looks as you work.
 dreamer 0 of 40k
+powered by Claude
 It asks a what-if from your past
 sessions.
 Last time here · 1h ago
@@ -17,14 +18,13 @@ Earlier here
 4h ago · Verify companion history …
 ✓ 5h ago · Verify companion histor…
 → 6h ago · Verify companion histor…
-7h ago · Verify companion history …
-✓ 8h ago · Verify companion histor…
-→ 9h ago · Verify companion histor…
-10h ago · Verify companion history…
-✓ 11h ago · Verify companion histo…
-→ 12h ago · Verify companion histo…
-7D 52%» · out ~Wed 06:40
-CSR 0 pts · 5H 3% · → ~10% at reset
-Codex 7D 41%
-$0 this week
- i figure  b theme  q close
+Claude · 48% of the week left
+resets in 3d 22h
+Codex · 59% of the week left
+resets in 3d 22h
+Gemini · no reading
+Bridge · 3 agents · 0 for Claude
+Claude Code · this session · idle
+Codex · +1 more · idle
+Bridge off · w turns it on
+ v usage g bridge (0) q close

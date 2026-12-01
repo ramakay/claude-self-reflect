@@ -1,8 +1,9 @@
 use csr_engine::companion::{cli::PaneArgs, pane::Pane, paths::Paths};
 use std::{fs, path::PathBuf, process::Command};
+#[path = "support/brief_fixture.rs"]
+mod brief_fixture;
 #[path = "support/spawn_retry.rs"]
 mod spawn_retry;
-
 fn fixture() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/companion")
 }
@@ -930,7 +931,7 @@ fn disabling_pixels_keeps_text_strips_even_in_kitty() {
     let actual = String::from_utf8(out.stdout).unwrap();
     assert!(!actual.contains("\x1b_G"));
     assert!(actual.contains("What if a frame failed"));
-    assert!(actual.contains("CTX "));
+    assert!(actual.contains("of the week left") && actual.contains("v usage"));
     assert_eq!(actual, golden(fixture().join("main-46x30.txt"), &actual));
 }
 
@@ -1248,42 +1249,6 @@ fn lost_and_compact_hook_goldens_are_parse_equal() {
     ] {
         let (_home, paths) = home();
         let out = hook(&paths, &argv, "");
-        assert!(
-            out.status.success(),
-            "{name}: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        assert_eq!(
-            normalized(serde_json::from_slice(&out.stdout).unwrap(), &paths),
-            normalized(
-                serde_json::from_slice(&fs::read(fixture().join(format!("{name}.json"))).unwrap())
-                    .unwrap(),
-                &paths
-            ),
-            "{name}"
-        );
-    }
-}
-
-#[test]
-fn brief_is_byte_equal_and_coach_and_story_news_are_parse_equal() {
-    let (_home, paths) = home();
-    let out = hook(&paths, &["--brief", "--sid", "sess-now"], "");
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let actual = normalized(
-        serde_json::Value::String(String::from_utf8(out.stdout).unwrap()),
-        &paths,
-    );
-    assert_eq!(
-        actual.as_str().unwrap(),
-        include_str!("fixtures/companion/brief.txt")
-    );
-    for (name, mode) in [("coach", "--coach"), ("story-news", "--story-news")] {
-        let out = hook(&paths, &[mode, "--sid", "sess-now"], "");
         assert!(
             out.status.success(),
             "{name}: {}",

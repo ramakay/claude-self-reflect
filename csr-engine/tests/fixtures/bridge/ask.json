@@ -1,0 +1,23 @@
+{
+  "schema": "csr.bridge.item.v1",
+  "id": "b1_778899aabbccddee",
+  "seq": 7,
+  "room": "r_112233445566",
+  "origin": {
+    "provider": "claude",
+    "session": "e8804001-d74f-4f6f-b26c-076834a921a4",
+    "worktree": "/Users/dev/claude-self-reflect"
+  },
+  "kind": "ask",
+  "summary": "Does agy invocationNum start at 0 or 1 on the first model call?",
+  "data": {
+    "topic": "agy-hooks"
+  },
+  "to": "773b9079-f07d-412a-b07b-dde86dee9131",
+  "body": null,
+  "trust": "agent_reported",
+  "chain": ["e8804001-d74f-4f6f-b26c-076834a921a4"],
+  "caused_by": null,
+  "observed_at": 1795730060.0,
+  "expires_at": 1795816460.0
+}

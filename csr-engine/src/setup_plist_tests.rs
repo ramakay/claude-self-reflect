@@ -83,6 +83,8 @@ fn setup_only_variables_are_not_written_into_the_agent() {
             ("CSR_NO_DAEMON", "0"),
             ("CSR_DREAMS_CONSENT", "yes"),
             ("CSR_MODEL_LIMITS_CONSENT", "yes"),
+            ("CSR_BRIDGE_CONSENT", "yes"),
+            ("CSR_BRIDGE_CONSENT_VENDORS", "claude,codex"),
             ("CSR_INSTALL_DIR", "/Users/x/.local/bin"),
             ("CSR_BUILD_GIT_SHA", "abc"),
             ("HOME", "/Users/x"),
@@ -106,6 +108,8 @@ fn setup_only_variables_are_not_written_into_the_agent() {
 fn setup_only_variables_an_older_agent_carries_are_dropped_on_rerun() {
     let older = env_of(&[
         ("CSR_DREAMS_CONSENT", "yes"),
+        ("CSR_BRIDGE_CONSENT", "yes"),
+        ("CSR_BRIDGE_CONSENT_VENDORS", "claude,codex"),
         ("CSR_INSTALL_DIR", "/Users/x/.local/bin"),
         ("CSR_NO_DREAMING", "1"),
     ]);

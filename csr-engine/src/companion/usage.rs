@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 pub const FOLDER: &str = "usage";
 
 /// The fields of a `session.measure` event that the masthead reads.
-const KEPT: [&str; 4] = ["context", "rateLimits", "cost", "dreamsStopped"];
+const KEPT: [&str; 5] = ["context", "rateLimits", "cost", "dreamsStopped", "model"];
 
 /// The event with `dreamsStopped: true` added while `CSR_NO_DREAMING` is set where Claude Code
 /// runs. The terminal pane is another process and cannot see that variable, so the usage file
@@ -33,10 +33,36 @@ async fn flagged(cx: &Ctx, mut event: Value) -> Value {
     event
 }
 
+/// How long a `session.model` question may take before the figures are written without it.
+const MODEL_ASK: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The event with `model: { id }` added: `session.measure` itself carries no model, so the host
+/// is asked for the one the session runs now, on every measurement, and a `/model` switch shows
+/// by the next one. An event that has a model keeps it. A host that does not answer, or answers
+/// with no model, leaves the event as it came and the figures are still written.
+async fn with_model(cx: &Ctx, mut event: Value) -> Value {
+    if event.get("model").is_some_and(|m| !m.is_null()) {
+        return event;
+    }
+    let asked = tokio::time::timeout(MODEL_ASK, cx.host.call("session.model", vec![])).await;
+    let Ok(Ok(said)) = asked else {
+        return event;
+    };
+    let id = said
+        .as_str()
+        .or_else(|| said["id"].as_str())
+        .map(str::trim)
+        .filter(|id| !id.is_empty() && id.len() <= 96);
+    if let (Some(id), Some(fields)) = (id, event.as_object_mut()) {
+        fields.insert("model".into(), json!({ "id": id }));
+    }
+    event
+}
+
 /// The `measure` handler: it writes under the real keep, found from `HOME` when the event comes.
 pub fn measure() -> Handler {
     handler(|cx, e| async move {
-        let e = flagged(&cx, e).await;
+        let e = with_model(&cx, flagged(&cx, e).await).await;
         write(&Paths::from_env().keep, &cx.sid, &e, cx.clock.now() / 1000.)?;
         Ok(Reply::none())
     })
@@ -47,7 +73,7 @@ pub fn measure_in(keep: PathBuf) -> Handler {
     handler(move |cx, e| {
         let keep = keep.clone();
         async move {
-            let e = flagged(&cx, e).await;
+            let e = with_model(&cx, flagged(&cx, e).await).await;
             write(&keep, &cx.sid, &e, cx.clock.now() / 1000.)?;
             Ok(Reply::none())
         }
@@ -240,6 +266,105 @@ mod tests {
         let got = read(&keep, "sess-h");
         assert_eq!(got["at"], 1792000000.5);
         assert_eq!(got["context"]["percent"], 3);
+    }
+
+    fn ctx_for(host: crate::companion::relay::host::fake::FakeHost, sid: &str) -> Ctx {
+        use crate::companion::relay::{
+            dispatch::Log, host::fake::FakeClock, session::Sessions, timers::fake::FakeTimers,
+        };
+        use std::sync::Arc;
+        let dir = tempfile::tempdir().unwrap();
+        let clock = FakeClock::new(1_792_000_000_500.);
+        Ctx {
+            host: Arc::new(host),
+            session: Sessions::default().touch(sid, "/repo", 0.).0,
+            store: Arc::new(crate::companion::store::Store::at(dir.path().join("s.db"))),
+            clock: clock.clone(),
+            log: Arc::new(Log::default()),
+            sid: sid.into(),
+            cwd: "/repo".into(),
+            id: String::new(),
+            left: None,
+            respawn: false,
+            pid: 1,
+            events: 1,
+            timers: FakeTimers::new(clock),
+            module: Arc::default(),
+        }
+    }
+
+    fn scripted(
+        answers: Vec<Result<Value, String>>,
+    ) -> crate::companion::relay::host::fake::FakeHost {
+        use crate::companion::relay::host::fake::{FakeHost, World};
+        let mut world = World::default();
+        world.script.insert("session.model".into(), answers.into());
+        FakeHost::new(world)
+    }
+
+    #[tokio::test]
+    async fn test_a_measure_keeps_the_model_the_host_says_the_session_runs_now() {
+        let d = tempfile::tempdir().unwrap();
+        let keep = d.path().join("csr-companion");
+        let host = scripted(vec![
+            Ok(json!("claude-fable-5-2")),
+            Ok(json!("claude-opus-5-5")),
+        ]);
+        for want in ["claude-fable-5-2", "claude-opus-5-5"] {
+            measure_in(keep.clone())(ctx_for(host.clone(), "sess-m"), wp0_body())
+                .await
+                .unwrap();
+            let got = read(&keep, "sess-m");
+            assert_eq!(got["model"]["id"], want);
+            assert_eq!(got["context"]["percent"], 3);
+        }
+        // What the pane and the bridge read back is the same id.
+        assert_eq!(
+            crate::bridge::lead::current_claude_model(&keep, "sess-m").as_deref(),
+            Some("claude-opus-5-5")
+        );
+    }
+
+    #[tokio::test]
+    async fn test_a_measure_still_writes_when_the_host_has_no_model() {
+        let d = tempfile::tempdir().unwrap();
+        let keep = d.path().join("csr-companion");
+        for answer in [
+            Err("no session".to_string()),
+            Ok(Value::Null),
+            Ok(json!("")),
+        ] {
+            let host = scripted(vec![answer]);
+            measure_in(keep.clone())(ctx_for(host, "sess-n"), wp0_body())
+                .await
+                .unwrap();
+            let got = read(&keep, "sess-n");
+            assert!(got.get("model").is_none(), "{got}");
+            assert_eq!(got["cost"]["usd"], 0.00381693);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_an_event_that_carries_a_model_keeps_it_and_asks_no_one() {
+        let d = tempfile::tempdir().unwrap();
+        let keep = d.path().join("csr-companion");
+        let host = scripted(vec![Ok(json!("claude-fable-5-2"))]);
+        let mut body = wp0_body();
+        body["model"] = json!({ "id": "claude-sonnet-5-5", "display_name": "Sonnet" });
+        measure_in(keep.clone())(ctx_for(host.clone(), "sess-k"), body)
+            .await
+            .unwrap();
+        assert_eq!(read(&keep, "sess-k")["model"]["id"], "claude-sonnet-5-5");
+        assert!(host.calls().iter().all(|(m, _)| m != "session.model"));
+        // The same holds for a plain write: `model.id` is one of the fields kept.
+        write(
+            &keep,
+            "sess-w",
+            &json!({ "model": { "id": "claude-opus-5-5" } }),
+            1.,
+        )
+        .unwrap();
+        assert_eq!(read(&keep, "sess-w")["model"]["id"], "claude-opus-5-5");
     }
 
     #[test]

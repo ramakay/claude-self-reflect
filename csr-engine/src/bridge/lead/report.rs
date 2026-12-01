@@ -1,0 +1,454 @@
+use super::*;
+use crate::{
+    bridge::{
+        sanitize,
+        schema::{Config, Gate},
+    },
+    transcript,
+};
+use std::collections::BTreeSet;
+
+pub(crate) fn clean(raw: &str) -> String {
+    sanitize::sanitize_body(raw, false)
+        .ok()
+        .map(|(s, _)| {
+            item::truncate_utf8(&s.split_whitespace().collect::<Vec<_>>().join(" "), 240).to_owned()
+        })
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Details withheld".into())
+}
+
+pub(crate) fn percent_left(message: &str) -> Option<f64> {
+    let (prefix, suffix) = message.split_once('%')?;
+    let pct: f64 = prefix.split_whitespace().last()?.parse().ok()?;
+    if !(0.0..=100.0).contains(&pct) {
+        return None;
+    }
+    if suffix.starts_with(" left") {
+        Some(pct)
+    } else if suffix.starts_with(" of 7d window used") {
+        Some(100.0 - pct)
+    } else {
+        None
+    }
+}
+
+pub(super) struct Quotas {
+    pub summary: String,
+    pub available: BTreeMap<String, bool>,
+    pub left: BTreeMap<String, f64>,
+    pub headroom: BTreeMap<String, f64>,
+    pub resets: BTreeMap<String, String>,
+}
+
+fn command_floor(provider: Provider, argv: &[String]) -> Option<f64> {
+    match (provider, Path::new(argv.first()?).file_name()?.to_str()?) {
+        (Provider::Codex, "codex-job.sh") if argv.get(1).is_some_and(|s| s == "usage") => {
+            let ceiling = std::env::var("CODEX_USAGE_CEILING").unwrap_or_else(|_| "90".into());
+            let ceiling: f64 = ceiling.parse().ok()?;
+            (0.0..=100.0).contains(&ceiling).then_some(100. - ceiling)
+        }
+        (Provider::Claude, "claude-usage.sh") => {
+            let cap: f64 = argv.windows(2).find(|args| args[0] == "--cap")?[1]
+                .parse()
+                .ok()?;
+            (0.0..=100.0).contains(&cap).then_some(100. - cap)
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn command_reset(message: &str) -> Option<String> {
+    let (_, reset) = message.split_once("; resets ")?;
+    let reset = reset.split(';').next()?.trim();
+    (reset != "?" && !reset.is_empty()).then(|| item::truncate_utf8(&clean(reset), 36).to_owned())
+}
+
+pub(super) fn quotas(
+    cfg: &Config,
+    keep: &Path,
+    taker: Option<Provider>,
+    labels: &BTreeMap<String, String>,
+    lead_gone: bool,
+) -> Result<Quotas> {
+    quotas_with(cfg, keep, taker, labels, store::now_secs(), lead_gone)
+}
+
+pub(super) fn quotas_at(
+    cfg: &Config,
+    keep: &Path,
+    taker: Option<Provider>,
+    labels: &BTreeMap<String, String>,
+    now: f64,
+) -> Result<Quotas> {
+    quotas_with(cfg, keep, taker, labels, now, false)
+}
+
+/// `lead_gone`: the old lead is gone or absent, so an unknown meter does not refuse the take
+/// (NEWSESSION1). A known reading under the floor still does.
+fn quotas_with(
+    cfg: &Config,
+    keep: &Path,
+    taker: Option<Provider>,
+    labels: &BTreeMap<String, String>,
+    now: f64,
+    lead_gone: bool,
+) -> Result<Quotas> {
+    let mut rows = Vec::new();
+    let mut available = BTreeMap::new();
+    let mut percentages = BTreeMap::new();
+    let mut headroom = BTreeMap::new();
+    let mut resets = BTreeMap::new();
+    for provider in [Provider::Claude, Provider::Codex, Provider::Agy] {
+        let display = labels
+            .get(provider.as_str())
+            .cloned()
+            .unwrap_or_else(|| label(provider, None));
+        let mut names = BTreeSet::new();
+        for (key, gate) in &cfg.gates {
+            let applies = match gate {
+                Gate::Reading { group, window, .. } => {
+                    window == "weekly"
+                        && matches!(
+                            (provider, group.as_str()),
+                            (Provider::Claude, "Claude")
+                                | (Provider::Codex, "Codex")
+                                | (Provider::Agy, "Gemini Models")
+                        )
+                }
+                Gate::Command { .. } => cfg.lanes.values().any(|l| {
+                    let matches_provider = matches!(
+                        (&l.provider, provider),
+                        (super::super::schema::Provider::Codex, Provider::Codex)
+                            | (super::super::schema::Provider::Claude, Provider::Claude)
+                            | (super::super::schema::Provider::Agy, Provider::Agy)
+                    );
+                    matches_provider && l.gates.contains(key)
+                }),
+                _ => false,
+            };
+            if applies {
+                names.insert(key.clone());
+            }
+        }
+        let mut tightest: Option<(f64, Option<String>)> = None;
+        let mut margin = None::<f64>;
+        let mut allowed = true;
+        let mut missing = false;
+        let mut known_low = false;
+        for name in names {
+            let (left, reset, floor, blocked) = match &cfg.gates[&name] {
+                Gate::Reading {
+                    group,
+                    window,
+                    min_left_pct,
+                    max_age_secs,
+                } => {
+                    let reading = gates::local_reading(keep, group, window, *max_age_secs, now)
+                        .filter(|reading| reading.resets.is_none_or(|reset| reset > now));
+                    let reset = reading
+                        .as_ref()
+                        .and_then(|reading| reading.resets)
+                        .and_then(|at| chrono::DateTime::from_timestamp(at as i64, 0))
+                        .map(|at| {
+                            at.with_timezone(&chrono::Local)
+                                .format("%a %b %d %H:%M %Z")
+                                .to_string()
+                        });
+                    let left = reading.map(|reading| reading.left);
+                    (
+                        left,
+                        reset,
+                        Some(*min_left_pct),
+                        left.is_none_or(|pct| pct <= *min_left_pct),
+                    )
+                }
+                Gate::Command {
+                    argv, min_left_pct, ..
+                } => {
+                    let readings = gates::readings(cfg, keep, &[name], "lead handoff", "now")?;
+                    let reading = &readings[0];
+                    let left = percent_left(&reading.message);
+                    let floor = min_left_pct.or_else(|| command_floor(provider, argv));
+                    (
+                        left,
+                        command_reset(&reading.message),
+                        floor,
+                        reading.blocked,
+                    )
+                }
+                Gate::BuilderFree { .. } => continue,
+            };
+            allowed &= !blocked;
+            // A refusal the meter actually read, as opposed to a meter nobody could read.
+            known_low |= blocked && left.is_some();
+            if let Some(left) = left {
+                if tightest.as_ref().is_none_or(|(pct, _)| left < *pct) {
+                    tightest = Some((left, reset));
+                }
+                if let Some(floor) = floor {
+                    margin = Some(margin.map_or(left - floor, |m| m.min(left - floor)));
+                    allowed &= left > floor;
+                    known_low |= left <= floor;
+                }
+            } else if floor.is_some() {
+                missing = true;
+            }
+        }
+        let (left, reset) = tightest.unzip();
+        let allowed = allowed && left.is_some() && !missing;
+        let amount = left
+            .map(|v| format!("{v:.1}% left"))
+            .unwrap_or_else(|| "weekly quota unknown".into());
+        ensure!(
+            Some(provider) != taker || allowed || (lead_gone && !known_low),
+            "{display} cannot take the lead. {amount}. Check the weekly gate."
+        );
+        if let Some(left) = left {
+            let lane = provider.as_str().to_owned();
+            available.insert(lane.clone(), allowed);
+            if !missing {
+                percentages.insert(lane.clone(), left);
+                if let Some(margin) = margin {
+                    headroom.insert(lane.clone(), margin);
+                }
+                if let Some(reset) = reset.flatten() {
+                    resets.insert(lane, reset);
+                }
+            }
+        }
+        // Keep the conservative assignment advice in the handoff report.
+        let duty =
+            if provider == Provider::Claude && (!allowed || left.is_some_and(|pct| pct <= 20.)) {
+                " (review or retrieval only)"
+            } else if !allowed {
+                " (unavailable for assignment)"
+            } else {
+                ""
+            };
+        rows.push(format!("{display} {amount}{duty}"));
+    }
+    Ok(Quotas {
+        summary: rows.join(", "),
+        available,
+        left: percentages,
+        headroom,
+        resets,
+    })
+}
+
+#[derive(Default)]
+struct History {
+    asks: Vec<String>,
+    rules: Vec<String>,
+    last: Option<String>,
+}
+
+fn history(keep: &Path, projects: &Path, old: &Origin) -> History {
+    if !crate::companion::paths::valid_id(&old.session) {
+        return History::default();
+    }
+    let sid = transcript_id(old);
+    let crate::mcp::tools::ConversationLookup::Found(path, _) =
+        transcript::resolve_session_id(projects, keep.parent(), &sid, None)
+    else {
+        return History::default();
+    };
+    let parsed = transcript::worktree_history(&path, Path::new(&old.worktree));
+    parsed
+        .map(|p| {
+            let (asks, rules) = transcript::query::handoff_owner_quotes(&p);
+            let last = p
+                .entries
+                .iter()
+                .rev()
+                .find(|entry| {
+                    entry.role == transcript::Role::Assistant
+                        && !entry.is_sidechain
+                        && !entry.text.trim().is_empty()
+                })
+                .map(|entry| clean(&entry.text));
+            History { asks, rules, last }
+        })
+        .unwrap_or_default()
+}
+
+fn transcript_id(old: &Origin) -> String {
+    match old.provider {
+        Provider::Claude => old.session.clone(),
+        provider => format!("{}:{}", provider.as_str(), old.session),
+    }
+}
+
+pub(super) fn threads(db: &BridgeStore, old: &Origin, runs: &[&Run]) -> Result<String> {
+    let mut lines = Vec::new();
+    for run in runs {
+        if run.state == "waiting on lead" {
+            lines.push(format!("{} is waiting on the lead", clean(&run.label)));
+        }
+        let asks: Vec<(String, Option<i64>)> = db.with_conn(|c| {
+            let mut stmt = c.prepare("SELECT a.summary,json_extract(i.data,'$.question') FROM bridge_run_items a
+                LEFT JOIN bridge_items i ON a.item=i.id WHERE a.run=? AND a.kind='ask'
+                AND NOT EXISTS (SELECT 1 FROM bridge_run_questions q WHERE q.item=a.item AND q.answered_at IS NOT NULL)
+                AND NOT EXISTS (SELECT 1 FROM bridge_items b WHERE b.kind='answer' AND b.caused_by=a.item)
+                ORDER BY a.seq DESC LIMIT 12")?;
+            let rows = stmt.query_map([&run.id], |r| Ok((r.get(0)?,r.get(1)?)))?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })?;
+        for (ask, number) in asks {
+            if number.is_some_and(|n| {
+                run.directory
+                    .join(format!("inbox/{n:03}-answer.md"))
+                    .is_file()
+            }) {
+                continue;
+            }
+            lines.push(format!("{} asks: {}", clean(&run.label), clean(&ask)));
+        }
+    }
+    let duties: Vec<String> = db.with_conn(|c| {
+        let mut stmt = c.prepare("SELECT running_tool FROM bridge_turns WHERE session=? AND ended_at IS NULL AND running_tool IS NOT NULL ORDER BY updated_at DESC LIMIT 3")?;
+        let rows = stmt.query_map([&old.session], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    })?;
+    for duty in duties {
+        lines.push(format!("Lead was running {}", clean(&duty)));
+    }
+    if lines.is_empty() {
+        return Ok("No open threads recorded.".into());
+    }
+    Ok(item::truncate_utf8(&lines.join("\n"), 2048).to_owned())
+}
+
+pub(crate) enum Trigger<'a> {
+    TakeLead {
+        notice: &'a str,
+        weekly: &'a str,
+        provider: Provider,
+    },
+    #[allow(dead_code)] // Called by the compact hooks in the next round.
+    Compact,
+}
+
+/// Build one fresh room report. The take and compact hooks use the same
+/// quoted owner history and resolve mutable facts from their source records.
+pub(crate) fn render(
+    trigger: Trigger<'_>,
+    room: &str,
+    keep: &Path,
+    projects: &Path,
+) -> Result<String> {
+    ensure!(scope::is_enabled(keep), "The bridge is disabled.");
+    let db = BridgeStore::open(&store::default_path(keep))?;
+    let all = run_state::list(keep)?;
+    let runs: Vec<_> = all
+        .iter()
+        .filter(|r| r.room == room && in_progress(r))
+        .collect();
+    let state = match record(keep, room)? {
+        Some(state) => Some(state),
+        None => legacy(&all, room)?,
+    };
+    let old = state.as_ref().map(|s| &s.lead);
+    let mut sources = "Read current runs with bridge ps and current commits with git log -1 --oneline in the worktree.".to_owned();
+    if let Some(old) = old {
+        sources.push_str(&format!(" Read the lead transcript with csr_transcript(session={}, view=\"yourasks\") or view=\"receipt\".", serde_json::to_string(&transcript_id(old))?));
+    }
+    let (heading, quota, provider) = match trigger {
+        Trigger::TakeLead {
+            notice,
+            weekly,
+            provider,
+        } => (notice.to_owned(), weekly.to_owned(), provider),
+        Trigger::Compact => {
+            let state = state.as_ref().context("No lead recorded in this room.")?;
+            let root = config::repo_root(Path::new(&state.lead.worktree))?;
+            let cfg = config::load(keep, &root)?.config;
+            (
+                "Room handoff after compaction".into(),
+                quotas(&cfg, keep, None, &state.labels, false)?.summary,
+                state.lead.provider,
+            )
+        }
+    };
+    let mut lines = vec![heading, format!("Weekly gates: {quota}"), sources];
+    if provider == Provider::Agy {
+        lines.push("AGY lead duties in default review mode require owner approval for verify, recipe install-csr-engine, steer, answer, grant and stop. Command rules match the executable and arguments, for example command(csr-engine companion bridge verify). Use the actual executable path and the specific duty arguments. AGY may also ask for unsandboxed execution.".into());
+    }
+    lines.push("Owner's newest asks (quoted history):".into());
+    let mut lead_history = old.map(|o| history(keep, projects, o)).unwrap_or_default();
+    if let Some(state) = &state {
+        for sid in state.previous.iter().rev().take(3) {
+            if sid == &state.lead.session {
+                continue;
+            }
+            let Some(source) = db.session_by_id(sid)? else {
+                continue;
+            };
+            let prev = Origin {
+                provider: source.provider,
+                session: source.session,
+                worktree: state.lead.worktree.clone(),
+            };
+            let older = history(keep, projects, &prev);
+            for rule in older.rules {
+                if lead_history.rules.len() < 4 && !lead_history.rules.contains(&rule) {
+                    lead_history.rules.push(rule);
+                }
+            }
+            if lead_history.asks.is_empty() {
+                lead_history.asks = older.asks;
+            }
+        }
+    }
+    let history = lead_history;
+    if history.asks.is_empty() {
+        lines.push("No owner ask available in the lead transcript.".into());
+    }
+    lines.extend(history.asks.iter().map(|ask| format!("“{}”", clean(ask))));
+    if !history.rules.is_empty() {
+        lines.push("Owner's standing rules (quoted history):".into());
+        lines.extend(
+            history
+                .rules
+                .iter()
+                .map(|rule| format!("“{}”", clean(rule))),
+        );
+    }
+    lines.push(format!("Live runs: {}", runs.len()));
+    for r in runs.iter().take(12) {
+        let next = match r.state.as_str() {
+            "waiting on lead" => "answer the worker",
+            "starting" => "worker enrollment",
+            "denied" => "review the denial",
+            _ => "next worker note",
+        };
+        lines.push(format!(
+            "{} — {} · worker · {}. Next: {next}",
+            clean(&r.label),
+            label(r.provider, Some(&r.model)),
+            clean(&r.state)
+        ));
+    }
+    if runs.len() > 12 {
+        lines.push(format!("{} more runs in bridge ps", runs.len() - 12));
+    }
+    if let Some(old) = old {
+        lines.push(format!("Open threads:\n{}", threads(&db, old, &runs)?));
+        if let Some(state) = state.as_ref() {
+            if !state.closing_note.is_empty() {
+                lines.push(format!("Closing note:\n{}", state.closing_note));
+            } else {
+                lines.extend(state.duties.values().map(|duty| clean(duty)));
+                if let Some(last) = history.last {
+                    lines.push(format!("Lead's last update: {last}"));
+                }
+            }
+        }
+    }
+    let (scrubbed, _) = sanitize::sanitize_body(&lines.join("\n"), false)?;
+    Ok(format!(
+        "{}\n[[CSR:BRIDGE]]",
+        item::truncate_utf8(&scrubbed, 8176)
+    ))
+}

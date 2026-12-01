@@ -564,12 +564,15 @@ fn lookup_by_conv_tag(
     let validity = resolve_validity_with(storage, &chunks, consumption_mode);
     apply_validity_partition(&mut enriched, &validity, active_forgetting);
     let search_ms = start.elapsed().as_millis() as u64;
-    Ok(Some(format::format_search_results(
+    Ok(Some(format::format_linked_search(
+        Some(storage),
         &enriched,
         query,
         "conv-tag exact",
         search_ms,
         0,
+        &[],
+        None,
     )))
 }
 
@@ -860,7 +863,16 @@ pub(crate) async fn keyword_fallback(
         KeywordTool::Concept => {
             results.truncate(limit);
             let (_, label) = cross_project::normalize_project_scope(storage, project)?;
-            Ok(format::format_search_results(&results, query, &label, 0, 0))
+            Ok(format::format_linked_search(
+                Some(storage),
+                &results,
+                query,
+                &label,
+                0,
+                0,
+                &[],
+                None,
+            ))
         }
         KeywordTool::More { offset } => {
             let total = results.len();
@@ -1472,7 +1484,8 @@ async fn reflect_on_past_with_vec_in_scope_mode(
     )
     .await?;
     let format_start = Instant::now();
-    let xml = format::format_search_results_with_ce(
+    let xml = format::format_linked_search(
+        Some(storage),
         &page.enriched,
         query,
         &scope.scope_label,
@@ -5658,12 +5671,15 @@ async fn search_by_concept_at_root(
     };
     // The page reports the time the call took; it used to print 0 for both.
     let search_ms = search_started.elapsed().as_millis() as u64;
-    Ok(format::format_search_results(
+    Ok(format::format_linked_search(
+        Some(storage),
         &enriched,
         concept,
         &scope_label,
         search_ms,
         embed_ms,
+        &[],
+        None,
     ))
 }
 
@@ -6052,90 +6068,7 @@ fn candidate_listing(candidates: &[&(PathBuf, String, bool)]) -> Vec<(String, St
     listing
 }
 
-/// Locate the JSONL file for a conversation. When the JSONL is gone but the
-/// transcript mirror (under `data_dir`) still has it, point at the mirror copy
-/// and say how to read it.
-pub fn get_full_conversation(
-    projects_dir: &Path,
-    data_dir: Option<&Path>,
-    conversation_id: &str,
-    project: Option<&str>,
-) -> String {
-    get_full_conversation_with_db(projects_dir, data_dir, None, conversation_id, project)
-}
-
-/// [`get_full_conversation`], and when neither the JSONL nor the mirror copy
-/// exists, answer from the session's indexed chunks in `db`: the rebuilt text
-/// under a header that says it is lossy, cut at the same cap `csr_transcript`
-/// uses. A session only the registry knows gets a registry-aware error.
-pub fn get_full_conversation_with_db(
-    projects_dir: &Path,
-    data_dir: Option<&Path>,
-    db: Option<&Storage>,
-    conversation_id: &str,
-    project: Option<&str>,
-) -> String {
-    use crate::transcript::chunks::{self, DbLookup};
-    let mut lookup = find_conversation_file(projects_dir, conversation_id, project);
-    let mut mirrored = false;
-    if let (ConversationLookup::NotFound, Some(data_dir)) = (&lookup, data_dir) {
-        lookup = find_mirrored_conversation(data_dir, conversation_id, project);
-        mirrored = true;
-    }
-    match lookup {
-        ConversationLookup::Found(path, project_name) if mirrored => {
-            format::format_mirrored_conversation(
-                conversation_id,
-                &path.to_string_lossy(),
-                &project_name,
-            )
-        }
-        ConversationLookup::Found(path, project_name) => format::format_full_conversation(
-            conversation_id,
-            Some(&path.to_string_lossy()),
-            Some(&project_name),
-        ),
-        ConversationLookup::NotFound => {
-            match db.map(|d| chunks::lookup(d, conversation_id, project)) {
-                Some(DbLookup::Rebuilt(rebuilt)) => {
-                    chunks::full_conversation_text(&rebuilt, FULL_CONVERSATION_BUDGET_BYTES)
-                }
-                Some(DbLookup::Known(known)) => chunks::known_message(&known, false),
-                Some(DbLookup::Ambiguous(candidates)) => {
-                    format_ambiguous_conversation(conversation_id, &candidates)
-                }
-                Some(DbLookup::Unknown) | None => {
-                    format::format_full_conversation(conversation_id, None, None)
-                }
-            }
-        }
-        ConversationLookup::Ambiguous(candidates) => {
-            format_ambiguous_conversation(conversation_id, &candidates)
-        }
-    }
-}
-
-/// Same envelope style as `format::format_full_conversation`'s not-found
-/// branch, for the ambiguous-substring-match case (finding 5): list every
-/// distinct candidate instead of silently picking whichever the filesystem
-/// happened to enumerate first. Kept local to this module (not added to
-/// `crate::format`, which is out of scope for this fix) but mirrors its
-/// XML-ish shape for consistency.
-fn format_ambiguous_conversation(conversation_id: &str, candidates: &[(String, String)]) -> String {
-    let listing = candidates
-        .iter()
-        .map(|(id, project)| format!("  <candidate id=\"{id}\" project=\"{project}\"/>"))
-        .collect::<Vec<_>>()
-        .join("\n");
-    format!(
-        "<conversation_file>\n<error>Conversation ID '{conversation_id}' is ambiguous: {} files match this substring.</error>\n<candidates>\n{listing}\n</candidates>\n<suggestion>Use a longer/more specific id, or pass --project to narrow the search.</suggestion>\n</conversation_file>",
-        candidates.len()
-    )
-}
-
-/// Bytes of rebuilt text `get_full_conversation` returns: under the 20 KB cap,
-/// room left for the closing envelope and the `csr_transcript` hint.
-const FULL_CONVERSATION_BUDGET_BYTES: usize = 18_000;
+pub use super::transcript_tool::{get_full_conversation, get_full_conversation_with_db};
 
 pub use super::session_learnings::get_session_learnings;
 pub use super::transcript_tool::{transcript, transcript_with_db};

@@ -99,6 +99,7 @@ mod tests {
             scope,
             Some(&test_run_dir(&db_path)),
             Some(&test_settings(&db_path)),
+            db_path.parent(),
         )
         .unwrap();
         let value = serde_json::to_value(&report).unwrap();

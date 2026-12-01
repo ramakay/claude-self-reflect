@@ -204,6 +204,7 @@ fn lost_log(paths: &Paths) -> String {
 #[test]
 fn a_click_on_the_compaction_figure_opens_it_in_place() {
     let (_home, _paths, mut pane) = pane("sess-now", false);
+    pane.key("v");
     draw(&mut pane, NOW);
     let (row, _) = find(&pane, |k| k == "instrument:figure");
     pane.click(row, 0, NOW);
@@ -216,6 +217,7 @@ fn a_click_on_the_compaction_figure_opens_it_in_place() {
 #[test]
 fn the_figure_tells_the_compaction_count_once() {
     let (_home, _paths, mut pane) = pane("sess-now", false);
+    pane.key("v");
     let shown = screen(&draw(&mut pane, NOW));
     assert!(shown.contains("2 by CSR"), "{shown}");
     assert_eq!(shown.matches("2 by CSR").count(), 1);

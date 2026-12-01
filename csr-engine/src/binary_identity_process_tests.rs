@@ -84,36 +84,74 @@ fn registry_rejects_an_exited_pid() {
     assert!(!path.exists());
 }
 
+struct ChildGuard(std::process::Child);
+
+impl ChildGuard {
+    fn id(&self) -> u32 {
+        self.0.id()
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+const STAND_IN_ENV: &str = "CSR_TEST_LIVE_ENGINE_STAND_IN";
+
+/// Run only as the child of the test below: a live process named `csr-engine`.
+#[test]
+#[ignore = "helper: started by registry_preserves_a_live_engine_with_a_superseded_identity"]
+fn live_engine_stand_in() {
+    if std::env::var_os(STAND_IN_ENV).is_some() {
+        std::thread::sleep(std::time::Duration::from_secs(60));
+    }
+}
+
 fn registry_preserves_a_live_engine_with_a_superseded_identity() {
     let dir = tempfile::tempdir().unwrap();
-    // The OS reports the executable name, independently of the registry.
+    // The OS reports the executable name, independently of the registry. A symlink
+    // named csr-engine to this test binary gives that name on Linux and macOS without
+    // copying a system binary: a copied /bin/sleep is killed at exec on macOS 27
+    // (platform signature outside a system path), and on Ubuntu 26.04 it exited at
+    // once even when started as "sleep".
     let executable = dir.path().join("csr-engine");
-    std::fs::copy("/bin/sleep", &executable).unwrap();
+    std::os::unix::fs::symlink(std::env::current_exe().unwrap(), &executable).unwrap();
     let old = dir.path().join("old");
     std::fs::write(&old, b"superseded image").unwrap();
     let old_identity = FileIdentity::capture(&old).unwrap();
     let current = FileIdentity::capture(&executable).unwrap();
-    // On Linux a parallel test can fork while the copy's write handle is still
-    // open, so exec briefly fails with ETXTBSY. Retry that one error only.
-    let mut attempt = 0;
-    let mut child = loop {
-        match std::process::Command::new(&executable).arg("2").spawn() {
-            Ok(child) => break child,
-            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && attempt < 50 => {
-                attempt += 1;
-                std::thread::sleep(std::time::Duration::from_millis(20));
-            }
-            Err(e) => panic!("spawn copied sleep: {e}"),
-        }
-    };
-    let path = write_record(dir.path(), child.id(), old_identity);
-    // Always reap our own child, including when an assertion below fails.
+    let helper = module_path!()
+        .split_once("::")
+        .map_or(module_path!(), |(_, rest)| rest)
+        .to_string()
+        + "::live_engine_stand_in";
+    let child = std::process::Command::new(&executable)
+        .args(["--exact", &helper, "--ignored", "--test-threads=1"])
+        .env(STAND_IN_ENV, "1")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn the csr-engine stand-in");
+    let mut child = ChildGuard(child);
+    // Without this check a child that died at start would still be judged.
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert!(
+        matches!(child.0.try_wait(), Ok(None)),
+        "the csr-engine stand-in must still be running"
+    );
+    let pid = child.id();
+    let path = write_record(dir.path(), pid, old_identity);
     let servers = live_mcp_servers(dir.path());
     let stale = stale_processes(dir.path(), &current);
-    child.wait().unwrap();
+    // Kill and reap before assertions; Drop also guarantees cleanup on unwind.
+    drop(child);
     assert_eq!(servers.len(), 1);
-    assert_eq!(servers[0].pid, child.id());
+    assert_eq!(servers[0].pid, pid);
     assert_eq!(stale.len(), 1);
-    assert_eq!(stale[0].pid, child.id());
+    assert_eq!(stale[0].pid, pid);
     assert!(path.exists());
 }
