@@ -22,11 +22,12 @@ use std::{path::Path, time::Duration};
 pub(crate) enum Standing {
     /// Its process (or, for a shared Codex daemon, its thread) is alive, or a headless turn runs.
     Live,
-    /// A headless lead whose turn ended while its driver session is alive (or, with no driver
-    /// known, ended under 15 minutes ago). Others follow; nobody takes it without `--force`.
+    /// A headless lead whose turn ended inside the last 15 minutes, with its driver session alive
+    /// (or, on an older record with no driver field, no live session known). Others follow;
+    /// nobody takes it without `--force`.
     BetweenTurns,
-    /// Dead, left, ended with no live driver, or quiet past the window. An interactive session
-    /// takes it.
+    /// Dead, left, ended with no live driver, or quiet for 15 minutes or more (a headless lead
+    /// included, whatever its driver does). An interactive session takes it.
     Gone,
 }
 
@@ -47,8 +48,9 @@ pub(crate) struct LeadView {
 /// A lead with no tty of its own (a Codex TUI on the shared daemon, or a row with no pid) is
 /// live while it shows a sign of life inside this window.
 const SHARED_HOST_QUIET_SECS: f64 = 1800.;
-/// A headless lead with no known driver reads as between turns this long after its last sign of
-/// life. Also the pidless window. Same 15 minutes as `lead::check_idle`.
+/// A headless lead that ended reads as between turns this long after its last sign of life, and
+/// not a second longer, driver or not. Also the pidless window. Same 15 minutes as
+/// `lead::check_idle`.
 const NO_DRIVER_SECS: f64 = 900.;
 
 /// Read the room's lead record and say where it stands. `None`: no record.
@@ -112,23 +114,22 @@ pub(super) fn of_record(
         Standing::Gone
     } else if alive {
         Standing::Live
-    } else if mode == Mode::Interactive {
+    } else if mode == Mode::Interactive || quiet >= NO_DRIVER_SECS {
+        // A headless lead that ended holds the lead only while it shows a sign of life inside
+        // the quiet window. Past it the lead is gone, whatever its driver does: a live session
+        // takes the lead without --force. (10.1.4: this retires "an ended exec turn is still
+        // the lead for as long as its driver lives".)
         Standing::Gone
     } else {
-        match &rec.driver {
-            Some(d) => {
-                if live_session(db, &d.session)?.is_some() {
-                    driver = Some(d.clone());
-                    Standing::BetweenTurns
-                } else {
-                    Standing::Gone
-                }
-            }
+        let found = match &rec.driver {
+            Some(d) => live_session(db, &d.session)?.map(|_| Some(d.clone())),
             None => {
-                // An older record: the newest live session that led before drives it.
+                // An older record: the newest live session that led before drives it. With no
+                // such session the lead is still held, inside the window, until it passes.
+                let mut newest = None;
                 for sid in rec.previous.iter().rev().filter(|s| **s != origin.session) {
                     if let Some(r) = live_session(db, sid)? {
-                        driver = Some(Origin {
+                        newest = Some(Origin {
                             provider: r.provider,
                             session: r.session,
                             worktree: r.worktree,
@@ -136,12 +137,15 @@ pub(super) fn of_record(
                         break;
                     }
                 }
-                if driver.is_some() || quiet < NO_DRIVER_SECS {
-                    Standing::BetweenTurns
-                } else {
-                    Standing::Gone
-                }
+                Some(newest)
             }
+        };
+        match found {
+            Some(d) => {
+                driver = d;
+                Standing::BetweenTurns
+            }
+            None => Standing::Gone,
         }
     };
     let label = rec

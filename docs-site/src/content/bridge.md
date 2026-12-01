@@ -89,7 +89,7 @@ Identity: CSR binds each session to the process of its agent and the start time 
 ## Hand-off and the lead
 
 - One session in a room can be the lead. Say "Take lead" in that session, and it calls `csr_bridge_take_lead`. The lead sees new asks, answers and open work.
-- The room always has a lead. A lead whose record says it ended (a headless `codex exec` lead ends after every turn) is still the lead, between turns, until another session takes the lead.
+- The room always has a lead record. A headless lead whose turn ended (a `codex exec` lead ends after every turn) is still the lead, between turns, for 15 minutes after its last sign of life. After that it is gone, and a live interactive session takes the lead with a plain `csr_bridge_take_lead`, no `--force`.
 - The pane's limits chart shows how much of each agent's week is left. When Fable's weekly share is at least 90% used and the Codex week or agy's Gemini week is under 75% used, the pane offers to send the current task to that lane, for example "Send fixture review to Codex". Both readings must be less than 10 minutes old. You press the key (`h`, or click). The offer publishes a task note; nothing switches lanes or presses Enter by itself.
 - The Fable reading comes from the model limits switch (macOS, off unless you said yes at setup). Without it, the pane makes no hand-off offer.
 - Automatic lead hand-off is off by default. Setup asks: "Move the lead to another agent when the lead's weekly allowance runs low?" The answer is stored as `auto_handoff` in `~/.claude-self-reflect/csr-companion/bridge.toml`.

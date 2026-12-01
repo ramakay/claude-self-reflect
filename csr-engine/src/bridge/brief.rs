@@ -526,7 +526,8 @@ fn next_line(verdict: Verdict, view: Option<&standing::LeadView>) -> String {
             let lead = view.map(|v| clean(&v.label)).unwrap_or_default();
             format!(
                 "Next: follow. {lead} keeps the lead; work on the open task or run above, \
-                 report to the room, and leave the lead alone (a take without --force is refused)."
+                 report to the room, and leave the lead alone (a take without --force is refused \
+                 until the lead has been quiet for 15 minutes)."
             )
         }
         Verdict::Take => format!(

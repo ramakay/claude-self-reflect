@@ -294,16 +294,16 @@ fn headless_lead_with_a_running_turn_is_live() {
 }
 
 #[test]
-fn headless_lead_between_turns_follows_its_driver() {
+fn headless_lead_between_turns_follows_its_driver_inside_the_window_only() {
     let r = Room::new(false);
     let lead = r.origin(Provider::Codex, "exec-lead");
     let driver = r.origin(Provider::Claude, "driver");
-    r.enroll(&lead, false, r.now - 3. * HOUR);
+    r.enroll(&lead, false, r.now - 5. * MIN);
     r.enroll(&driver, true, r.now - 10.);
-    // The turn ended hours ago, far past the 15-minute window: the live driver is what holds it.
+    // The turn ended 5 minutes ago, inside the 15-minute window, and the driver lives.
     r.write(
         &lead,
-        r.now - 3. * HOUR,
+        r.now - 5. * MIN,
         true,
         &[],
         json!({"mode": "headless", "driver": driver}),
@@ -312,6 +312,20 @@ fn headless_lead_between_turns_follows_its_driver() {
     assert_eq!(v.standing, Standing::BetweenTurns);
     assert_eq!(v.mode, Mode::Headless);
     assert_eq!(v.driver, Some(driver.clone()));
+    // 10.1.4: the same lead, quiet for 3 hours, is gone though its driver still lives.
+    let r4 = Room::new(false);
+    r4.enroll(&lead, false, r4.now - 3. * HOUR);
+    r4.enroll(&driver, true, r4.now - 10.);
+    r4.write(
+        &lead,
+        r4.now - 3. * HOUR,
+        true,
+        &[],
+        json!({"mode": "headless", "driver": driver}),
+    );
+    let gone = r4.view().unwrap();
+    assert_eq!(gone.standing, Standing::Gone);
+    assert_eq!(gone.driver, None);
     // The driver dies: gone.
     let r2 = Room::new(false);
     r2.enroll(&lead, false, r2.now - HOUR);
@@ -357,10 +371,10 @@ fn headless_lead_with_no_driver_known_holds_for_fifteen_minutes() {
 
 /// The shape of the CSR room's record on 2026-11-30 (design M6): a Codex exec lead, `ended: true`,
 /// no `mode`, no `driver`, `previous` holding the Claude session that drove it and the lead itself.
-fn real_shape(r: &Room, lead: &Origin) {
+fn real_shape(r: &Room, lead: &Origin, age: f64) {
     r.write(
         lead,
-        r.now - 14. * HOUR,
+        r.now - age,
         true,
         &["e8804001-d74f-4f6f-b26c-076834a921a4", &lead.session],
         json!({
@@ -375,27 +389,84 @@ fn real_shape(r: &Room, lead: &Origin) {
 }
 
 #[test]
-fn the_live_record_shape_reads_as_between_turns_while_a_previous_session_lives_then_gone() {
+fn the_live_record_shape_is_between_turns_inside_the_window_then_gone() {
     let r = Room::new(false);
     let lead = r.origin(Provider::Codex, "01a225b0-53a1-7563-a230-734ed792217d");
     let driver = r.origin(Provider::Claude, "e8804001-d74f-4f6f-b26c-076834a921a4");
-    r.enroll(&lead, false, r.now - 14. * HOUR);
+    r.enroll(&lead, false, r.now - 5. * MIN);
     r.leave(&lead);
     r.enroll(&driver, true, r.now - 30.);
-    real_shape(&r, &lead);
+    real_shape(&r, &lead, 5. * MIN);
     let before = r.bytes();
     let v = r.view().unwrap();
-    assert_eq!(v.standing, Standing::BetweenTurns, "{v:?}");
+    assert_eq!(v.standing, Standing::BetweenTurns);
     assert_eq!(v.origin, lead);
-    assert!(v.label.contains("Codex"), "{}", v.label);
+    assert!(v.label.contains("Codex"));
     assert_eq!(r.bytes(), before, "standing() never writes the record");
-    // With that session dead: gone.
+    // With that session dead and the lead quiet past the window: gone. (An old record with no
+    // driver known and the lead inside the window still holds, as `headless_lead_with_no_driver_
+    // known_holds_for_fifteen_minutes` pins.)
     let r2 = Room::new(false);
-    r2.enroll(&lead, false, r2.now - 14. * HOUR);
+    r2.enroll(&lead, false, r2.now - 20. * MIN);
     r2.leave(&lead);
     r2.enroll(&driver, false, r2.now - 30.);
-    real_shape(&r2, &lead);
+    real_shape(&r2, &lead, 20. * MIN);
     assert_eq!(r2.view().unwrap().standing, Standing::Gone);
+    // The lead's real age on 12-01 (about 19.5 h), with that session alive: gone, driver unset.
+    let r3 = Room::new(false);
+    r3.enroll(&lead, false, r3.now - 19.5 * HOUR);
+    r3.leave(&lead);
+    r3.enroll(&driver, true, r3.now - 30.);
+    real_shape(&r3, &lead, 19.5 * HOUR);
+    let v3 = r3.view().unwrap();
+    assert_eq!(v3.standing, Standing::Gone);
+    assert_eq!(v3.driver, None);
+}
+
+#[test]
+fn a_headless_lead_reads_between_turns_up_to_the_window_edge_and_gone_from_it() {
+    let at = |age: f64| {
+        let r = Room::new(false);
+        let lead = r.origin(Provider::Codex, "exec-lead");
+        let driver = r.origin(Provider::Claude, "driver");
+        r.enroll(&lead, false, r.now - age);
+        r.enroll(&driver, true, r.now - 10.);
+        r.write(
+            &lead,
+            r.now - age,
+            true,
+            &[],
+            json!({"mode": "headless", "driver": driver}),
+        );
+        r.view().unwrap().standing
+    };
+    assert_eq!(at(14. * MIN), Standing::BetweenTurns);
+    assert_eq!(at(16. * MIN), Standing::Gone);
+}
+
+/// The brief of every interactive session changes from follow to take once the lead passes the
+/// window: this is how the room finds a new lead after an exec lead ends, with no take run by
+/// anything but a live session. The auto hand-off (`lead/monitor.rs`) never reads standing.
+#[test]
+fn the_verdict_flips_from_follow_to_take_when_a_headless_lead_passes_the_window() {
+    let verdict_at = |age: f64| {
+        let r = Room::new(false);
+        let lead = r.origin(Provider::Codex, "exec-lead");
+        let driver = r.origin(Provider::Claude, "driver");
+        r.enroll(&lead, false, r.now - age);
+        r.enroll(&driver, true, r.now - 10.);
+        r.write(
+            &lead,
+            r.now - age,
+            true,
+            &[],
+            json!({"mode": "headless", "driver": driver}),
+        );
+        let other = r.origin(Provider::Claude, "new-tui");
+        verdict(r.view().as_ref(), &other, Mode::Interactive)
+    };
+    assert_eq!(verdict_at(5. * MIN), Verdict::Follow);
+    assert_eq!(verdict_at(3. * HOUR), Verdict::Take);
 }
 
 #[test]
@@ -405,7 +476,7 @@ fn standing_never_writes() {
     let driver = r.origin(Provider::Claude, "e8804001-d74f-4f6f-b26c-076834a921a4");
     r.enroll(&lead, false, r.now - HOUR);
     r.enroll(&driver, true, r.now - 30.);
-    real_shape(&r, &lead);
+    real_shape(&r, &lead, 14. * HOUR);
     let count = |r: &Room, sql: &str| -> i64 {
         r.db.with_conn(|c| Ok(c.query_row(sql, [], |row| row.get(0))?))
             .unwrap()
@@ -464,16 +535,16 @@ fn milestone_t1_5_new_session_takes_ended_lead() {
 }
 
 #[test]
-fn take_refuses_a_lead_between_turns_unless_forced() {
+fn take_refuses_a_lead_between_turns_inside_the_window_unless_forced() {
     let r = Room::new(true);
     let lead = r.origin(Provider::Codex, "exec-lead");
     let driver = r.origin(Provider::Claude, "driver");
-    r.enroll(&lead, false, r.now - HOUR);
+    r.enroll(&lead, false, r.now - 5. * MIN);
     r.leave(&lead);
     r.enroll(&driver, true, r.now - 10.);
     r.write(
         &lead,
-        r.now - HOUR,
+        r.now - 5. * MIN,
         true,
         &[],
         json!({"mode": "headless", "driver": driver}),
@@ -482,6 +553,9 @@ fn take_refuses_a_lead_between_turns_unless_forced() {
     let before = r.bytes();
     let refused = r.take(&me, false);
     assert!(refused.is_err(), "a lead between turns must not be taken");
+    let text = refused.unwrap_err().to_string();
+    assert!(text.contains("between turns"));
+    assert!(text.contains("quiet for 15 minutes"));
     assert_eq!(
         r.bytes(),
         before,
@@ -495,19 +569,97 @@ fn take_refuses_a_lead_between_turns_unless_forced() {
 }
 
 #[test]
-fn take_refuses_the_old_record_shape_between_turns_too() {
+fn take_refuses_the_old_record_shape_between_turns_inside_the_window_too() {
     let r = Room::new(true);
     let lead = r.origin(Provider::Codex, "01a225b0-53a1-7563-a230-734ed792217d");
     let driver = r.origin(Provider::Claude, "e8804001-d74f-4f6f-b26c-076834a921a4");
-    r.enroll(&lead, false, r.now - 14. * HOUR);
+    r.enroll(&lead, false, r.now - 5. * MIN);
     r.leave(&lead);
     r.enroll(&driver, true, r.now - 30.);
-    real_shape(&r, &lead);
+    real_shape(&r, &lead, 5. * MIN);
     let me = r.taker("new-session", Mode::Interactive);
     let before = r.bytes();
     assert!(r.take(&me, false).is_err());
     assert_eq!(r.bytes(), before);
     r.take(&me, true).expect("--force takes");
+}
+
+/// The 12-01 repro: a Codex exec lead that ended about 19.5 h ago, its Claude driver still
+/// alive, in the live room's record shape (no `mode`, no `driver`). A plain take succeeds.
+#[test]
+fn take_succeeds_without_force_on_the_live_record_shape_quiet_past_the_window() {
+    let r = Room::new(true);
+    let lead = r.origin(Provider::Codex, "01a225b0-53a1-7563-a230-734ed792217d");
+    let driver = r.origin(Provider::Claude, "e8804001-d74f-4f6f-b26c-076834a921a4");
+    r.enroll(&lead, false, r.now - 19.5 * HOUR);
+    r.leave(&lead);
+    r.enroll(&driver, true, r.now - 30.);
+    real_shape(&r, &lead, 19.5 * HOUR);
+    let me = r.taker("new-session", Mode::Interactive);
+    let handoff = r
+        .take(&me, false)
+        .expect("a headless lead quiet past the window is taken with no --force");
+    assert!(!handoff.is_empty());
+    let after = r.json();
+    assert_eq!(after["lead"]["session"], "new-session");
+    assert_eq!(after["ended"], false);
+    assert_eq!(after["mode"], "interactive");
+    assert_eq!(
+        after["previous"],
+        json!([
+            "e8804001-d74f-4f6f-b26c-076834a921a4",
+            "01a225b0-53a1-7563-a230-734ed792217d"
+        ])
+    );
+    assert_eq!(r.view().unwrap().standing, Standing::Live);
+}
+
+/// Same, for a new-shape record that names its driver: 3 h quiet, driver alive, no --force.
+#[test]
+fn take_succeeds_without_force_on_a_named_driver_quiet_past_the_window() {
+    let r = Room::new(true);
+    let lead = r.origin(Provider::Codex, "exec-lead");
+    let driver = r.origin(Provider::Claude, "driver");
+    r.enroll(&lead, false, r.now - 3. * HOUR);
+    r.leave(&lead);
+    r.enroll(&driver, true, r.now - 10.);
+    r.write(
+        &lead,
+        r.now - 3. * HOUR,
+        true,
+        &[],
+        json!({"mode": "headless", "driver": driver}),
+    );
+    let me = r.taker("new-session", Mode::Interactive);
+    r.take(&me, false)
+        .expect("a headless lead quiet past the window is taken with no --force");
+    assert_eq!(r.json()["lead"]["session"], "new-session");
+    assert_eq!(r.json()["previous"], json!(["exec-lead"]));
+}
+
+/// A lead with a running turn and a live driver is Live: a plain take refuses and writes nothing.
+#[test]
+fn take_refuses_a_live_headless_lead_with_a_running_turn() {
+    let r = Room::new(true);
+    let lead = r.origin(Provider::Codex, "exec-lead");
+    let driver = r.origin(Provider::Claude, "driver");
+    r.enroll(&lead, true, r.now - MIN);
+    r.enroll(&driver, true, r.now - 10.);
+    r.db.begin_turn(ROOM, &lead, "k1", Some("run it"), r.now - MIN)
+        .unwrap();
+    r.write(
+        &lead,
+        r.now - 2. * MIN,
+        false,
+        &[],
+        json!({"mode": "headless", "driver": driver}),
+    );
+    assert_eq!(r.view().unwrap().standing, Standing::Live);
+    let me = r.taker("new-session", Mode::Interactive);
+    let before = r.bytes();
+    assert!(r.take(&me, false).is_err());
+    assert_eq!(r.bytes(), before);
+    r.take(&me, true).expect("--force takes a live lead");
 }
 
 /// Register a live bridge run whose conversation is `session` (a managed worker).
@@ -752,11 +904,11 @@ fn standing_still_answers_after_an_old_binary_dropped_mode_and_driver() {
     let r = Room::new(false);
     let lead = r.origin(Provider::Codex, "exec-lead");
     let driver = r.origin(Provider::Claude, "driver");
-    r.enroll(&lead, false, r.now - HOUR);
+    r.enroll(&lead, false, r.now - 5. * MIN);
     r.enroll(&driver, true, r.now - 10.);
     r.write(
         &lead,
-        r.now - HOUR,
+        r.now - 5. * MIN,
         true,
         &["driver", "exec-lead"],
         json!({"mode": "headless", "driver": driver}),
@@ -767,9 +919,11 @@ fn standing_still_answers_after_an_old_binary_dropped_mode_and_driver() {
     assert_eq!(r.view().unwrap().standing, Standing::BetweenTurns);
 }
 
-/// "The room always has a lead": an ended exec turn is not a gone lead. Its next turn (the same
-/// session, live again) reads live; between turns with a live driver it reads between turns.
-/// Either way the session itself resumes and others follow; only Gone means take.
+/// The room always has a lead record, and an ended exec turn is not gone at once. Its next turn
+/// (the same session, live again) reads live; within 15 minutes of its last sign of life, with a
+/// live driver, it reads between turns. Either way the session itself resumes and others follow;
+/// only Gone means take, and a headless lead reads Gone once it has been quiet for 15 minutes
+/// (10.1.4; see `a_headless_lead_reads_between_turns_up_to_the_window_edge_and_gone_from_it`).
 #[test]
 fn an_ended_exec_turn_is_still_the_lead_not_gone() {
     let r = Room::new(false);
@@ -783,13 +937,13 @@ fn an_ended_exec_turn_is_still_the_lead_not_gone() {
     assert_eq!(verdict(Some(&v), &lead, Mode::Headless), Verdict::Resume);
     let follow = verdict(Some(&v), &other, Mode::Interactive);
     assert_eq!(follow, Verdict::Follow);
-    // Between turns: the exec process is gone, its driver lives.
+    // Between turns: the exec process is gone, its driver lives, it ended 5 minutes ago.
     let r = Room::new(false);
     let driver = r.origin(Provider::Claude, "driver");
-    r.enroll(&lead, false, r.now - HOUR);
+    r.enroll(&lead, false, r.now - 5. * MIN);
     r.enroll(&driver, true, r.now - 10.);
     let extra = json!({"mode": "headless", "driver": driver});
-    r.write(&lead, r.now - HOUR, true, &[], extra);
+    r.write(&lead, r.now - 5. * MIN, true, &[], extra);
     let v = r.view().unwrap();
     assert_eq!(v.standing, Standing::BetweenTurns);
     assert_eq!(verdict(Some(&v), &lead, Mode::Headless), Verdict::Resume);
