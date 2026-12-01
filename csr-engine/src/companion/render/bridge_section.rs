@@ -13,59 +13,66 @@ pub(super) const BRIDGE_TITLE: &str = "Bridge";
 pub(super) const MIN_HEIGHT: f32 = node_map::FULL_MAP_H + 170.;
 const SECTION: f32 = 24.;
 const STEP: f32 = 17.;
-/// The routing card's heading, drawn like "Nodes" (the card's first line already names the load balancer).
-const ROUTING_HEADING: &str = "Routing";
-/// Rows inside the routing card sit tighter than node-card rows, so the turns below keep their room at 35 x 30.
-const ROUTING_STEP: f32 = 16.;
+/// The routing card's rows are 12 px at a 14 px step (the size the loose lines had), so the
+/// turns below keep their room at 35 x 24 and 35 x 30.
+const ROUTING_STEP: f32 = 14.;
+const ROUTING_TEXT: f32 = 12.;
 
 /// The routing card's lines, in reading order: who leads, the route per task, then the
 /// hand-off setting, each vendor's week and the runs. The words come from `balance` and
 /// `card.routing_lines`; only the order is chosen here.
-fn routing_card_lines(b: &BridgeSnapshot) -> Vec<String> {
+fn routing_card_lines(b: &BridgeSnapshot, now: f64) -> Vec<String> {
     let mut lines: Vec<String> = b.card.balance.first().cloned().into_iter().collect();
     lines.extend(b.card.routing_lines.iter().cloned());
     lines.extend(b.card.balance.iter().skip(1).cloned());
+    // Context windows that belong to no node close the card, so no text sits outside it.
+    lines.extend(window_lines(b, now));
     lines
 }
 
-/// Height of the routing card with its gap, like a node card: 48 for one line, then a step per line.
+/// Height of the routing card with its gap: 15 down to the first baseline, 8 under the last,
+/// 6 between cards, and a step per line after the first.
 fn routing_card_height(lines: usize) -> f32 {
-    48. + ROUTING_STEP * lines.saturating_sub(1) as f32
+    29. + ROUTING_STEP * lines.saturating_sub(1) as f32
 }
 
-/// The heading and the card, drawn like the "Nodes" section. Returns the height used.
+/// The routing card, drawn like a node card. Its first line (the load balancer) is the
+/// bold title, so there is no separate heading. Returns the height used.
 fn draw_routing_card(canvas: &mut Canvas, f: &Fonts, lines: &[String], at: f32, t: &Tokens) -> f32 {
     if lines.is_empty() {
         return 0.;
     }
-    canvas.text(
-        f,
-        ROUTING_HEADING,
-        IX,
-        at + 15.,
-        sans(13., t.medium),
-        t.quiet,
-        A::L,
-    );
-    let top = at + SECTION;
     let h = routing_card_height(lines.len());
-    canvas.rrect(IX - 3., top, IW + 6., h - 6., 8., al(t.quiet, 0.08));
-    canvas.rrect(IX + 4., top + 7., 3., h - 20., 1.5, t.quiet);
+    canvas.rrect(IX - 3., at, IW + 6., h - 6., 8., al(t.quiet, 0.08));
+    canvas.rrect(IX + 4., at + 6., 3., h - 18., 1.5, t.quiet);
     for (i, line) in lines.iter().enumerate() {
-        let ink = if i == 0 { t.ink } else { t.quiet };
-        single(
-            canvas,
-            f,
-            line,
-            IX + 14.,
-            top + 19. + ROUTING_STEP * i as f32,
-            IW - 24.,
-            theme::row_caption_size(),
-            ink,
-            t,
-        );
+        let y = at + 15. + ROUTING_STEP * i as f32;
+        if i == 0 {
+            let style = sans(ROUTING_TEXT, t.bold);
+            canvas.text(
+                f,
+                &f.fit(line, style, IW - 24.),
+                IX + 14.,
+                y,
+                style,
+                t.ink,
+                A::L,
+            );
+        } else {
+            single(
+                canvas,
+                f,
+                line,
+                IX + 14.,
+                y,
+                IW - 24.,
+                ROUTING_TEXT,
+                t.quiet,
+                t,
+            );
+        }
     }
-    SECTION + h
+    h
 }
 
 enum PageEntry<'a> {
@@ -199,11 +206,11 @@ fn window_lines(b: &BridgeSnapshot, now: f64) -> Vec<String> {
 }
 
 fn strip_height(b: &BridgeSnapshot) -> f32 {
-    let routing = routing_card_lines(b).len();
+    // The number of lines does not depend on the clock.
+    let routing = routing_card_lines(b, 0.).len();
     44. + node_map::map_height(b)
-        + STEP * extra_windows(b).count() as f32
         + if routing > 0 {
-            SECTION + routing_card_height(routing)
+            routing_card_height(routing)
         } else {
             0.
         }
@@ -331,11 +338,7 @@ pub(super) fn draw_bridge_page(
     );
     let mut at = y + node_map::PAGE_INSET;
     at += node_map::draw_router_map(canvas, f, b, at, now, t);
-    at += draw_routing_card(canvas, f, &routing_card_lines(b), at, t);
-    for window in window_lines(b, now) {
-        canvas.text(f, &window, IX, at + 12., sans(12., t.medium), t.quiet, A::L);
-        at += STEP;
-    }
+    at += draw_routing_card(canvas, f, &routing_card_lines(b, now), at, t);
     let entries = page_entries(b, now);
     let mut last: Option<String> = None;
     let mut rows = 0;
@@ -483,12 +486,9 @@ pub(super) fn bridge_page_text_rows(
     if let Some(notice) = &b.action_notice {
         out.extend(wrap(notice));
     }
-    let routing = routing_card_lines(b);
     for node in bridge_card::node_lines(b, now, true)
         .into_iter()
-        .chain((!routing.is_empty()).then(|| ROUTING_HEADING.to_owned()))
-        .chain(routing)
-        .chain(window_lines(b, now))
+        .chain(routing_card_lines(b, now))
     {
         out.extend(wrap(&node));
     }
