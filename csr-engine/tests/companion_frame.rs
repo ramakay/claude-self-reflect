@@ -67,7 +67,7 @@ fn rich_home() -> (tempfile::TempDir, Paths) {
         .arg(&repo)
         .status()
         .expect("git runs");
-    assert!(init.success(), "git init {}", repo.display());
+    assert!(init.success(), "git init of the test repo failed");
     // *.db is gitignored, so the DB is built from home.sql then the overlay, never copied.
     let _ = fs::remove_file(&paths.db);
     let con = rusqlite::Connection::open(&paths.db).unwrap();
