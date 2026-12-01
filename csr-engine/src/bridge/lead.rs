@@ -357,13 +357,21 @@ fn check_idle(db: &BridgeStore, room: &str, previous: &RoomLead, now: f64) -> Re
     let view = super::standing::of_record(db, room, previous, now)?;
     match view.standing {
         Standing::Gone => return Ok(()),
-        Standing::BetweenTurns => bail!(
-            "{} is leading and is between turns{}. Follow it, or take the lead with --force.",
-            view.label,
-            view.driver
-                .map(|d| format!(" (driven by {})", identity::harness(d.provider)))
-                .unwrap_or_default()
-        ),
+        Standing::BetweenTurns => {
+            // `of_record` reads BetweenTurns only inside the 15-minute quiet window, so the
+            // wait below is never zero or negative.
+            let wait = ((900. - (now - view.last_active).max(0.)) / 60.)
+                .ceil()
+                .max(1.) as u64;
+            bail!(
+                "{} is leading and is between turns{}. Follow it, or take the lead with --force. \
+                 A plain take works once it has been quiet for 15 minutes (about {wait} min more).",
+                view.label,
+                view.driver
+                    .map(|d| format!(" (driven by {})", identity::harness(d.provider)))
+                    .unwrap_or_default()
+            )
+        }
         Standing::Live => {}
     }
     let origin = &previous.lead;
