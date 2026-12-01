@@ -164,6 +164,11 @@ fn watch(keep: &Path, id: &str, until: &Until) -> Result<()> {
             } else {
                 println!("{status} {}", r.detail);
             }
+            // Printed as known now. A line that is still waiting for a fresh reading gets its
+            // final form in `bridge ps` and the run's supervisor log. Never wait for it here.
+            for line in super::gate_delta::lines(keep, &r) {
+                println!("{line}");
+            }
             return Ok(());
         }
         if matches!(until, Until::Ready) && out.join("ready-for-review.md").is_file() {
@@ -331,6 +336,9 @@ pub(super) fn run_with_message_io(
                         row["sandbox_bypasses"],
                         row
                     );
+                    for delta in row["gate_delta"].as_array().into_iter().flatten() {
+                        println!("  {}", delta["line"].as_str().unwrap_or_default());
+                    }
                 }
             }
             if *as_json {
@@ -469,7 +477,9 @@ fn write_lead_message(keep: &Path, r: &mut Run, text: &str, question: Option<&st
 
 pub(crate) fn ps_rows(keep: &Path) -> Result<Vec<serde_json::Value>> {
     let mut rows = Vec::new();
-    for r in state::list(keep)? {
+    let runs = state::list(keep)?;
+    let now = super::store::now_secs();
+    for r in &runs {
         let reason = r
             .detail
             .strip_prefix("observed Codex command: ")
@@ -498,16 +508,17 @@ pub(crate) fn ps_rows(keep: &Path) -> Result<Vec<serde_json::Value>> {
             "worker": r.provider,
             "worker_label": worker_label,
             "pid": r.pid,
-            "live": state::alive(&r),
-            "state": observed(&r),
+            "live": state::alive(r),
+            "state": observed(r),
             "unguarded": r.unguarded,
             "reason": reason,
             "stopped_by": r.stopped_by,
             "sandbox_bypasses": r.sandbox_bypasses.len(),
-            "age_secs": (super::store::now_secs() - r.created) as u64,
+            "age_secs": (now - r.created) as u64,
             "last_item": r.last_item,
             "before": r.before,
             "after": r.after,
+            "gate_delta": super::gate_delta::compute(r, &runs, now, &state::alive),
             "budget_points": r.budget.as_ref().map(|budget| budget.points),
         }));
     }
@@ -575,6 +586,7 @@ mod tests {
                 budget: None,
                 before: vec![],
                 after: vec![],
+                window: None,
                 attempt: 1,
             };
             state::save(&keep, &run).unwrap();

@@ -171,6 +171,7 @@ pub fn create(
         budget: options.budget.or(l.budget).map(super::budget::Budget::new),
         before: vec![],
         after: vec![],
+        window: None,
         attempt: 0,
     };
     if let Some((root, branch, rev)) = new_tree {
@@ -711,6 +712,7 @@ pub fn supervise(keep: &Path, id: &str, message: Option<String>) -> Result<()> {
         r.detail.clear();
         r.stopped_by = None;
         r.after.clear();
+        r.window = Some(super::gate_delta::RunWindow::start(store::now_secs()));
         state::save(keep, &r)?;
         state::mark_holder(&mut holder, &r)?;
         drop(global);
@@ -746,8 +748,17 @@ pub fn supervise(keep: &Path, id: &str, message: Option<String>) -> Result<()> {
         } else {
             None
         };
+        let ended_at = store::now_secs();
+        let processes = super::gate_delta::other_processes();
         let after = gates::readings(&c, keep, &names, &r.label, "after");
         state::update(keep, id, |r| {
+            if let Some(window) = r.window.as_mut() {
+                window.ended_at = Some(ended_at);
+                window.processes = processes;
+            }
+            // The child is gone. Waiting for a fresh meter reading below must not make a
+            // finished run look live to the callers that check the supervisor.
+            r.supervisor = None;
             if state::supervisor_terminal(&r.state) {
                 // The stop or stream guard already recorded the terminal state and diagnostic.
             } else if let Some(detail) = stall.filter(|_| r.state != "denied") {
@@ -784,6 +795,13 @@ pub fn supervise(keep: &Path, id: &str, message: Option<String>) -> Result<()> {
             }
             Ok(())
         })?;
+    } else {
+        // The state is final. Free the worktree for a resume or grant while this process waits
+        // for a meter reading taken after the run ended.
+        drop(holder);
+        if let Err(e) = super::gate_delta::settle(keep, &c, id) {
+            eprintln!("bridge: gate delta for {id}: {e:#}");
+        }
     }
     result
 }

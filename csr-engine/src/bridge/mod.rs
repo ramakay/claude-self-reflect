@@ -18,6 +18,7 @@ pub mod cli;
 pub mod codex;
 pub mod config;
 pub mod fleet;
+mod gate_delta;
 pub(crate) mod gates;
 mod guard;
 pub(crate) mod handoff_config;

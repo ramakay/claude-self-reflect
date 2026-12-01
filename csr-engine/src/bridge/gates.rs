@@ -83,6 +83,22 @@ pub struct Reading {
     pub at: String,
     pub message: String,
     pub blocked: bool,
+    /// The numbers behind `message`, for a `Gate::Reading` that found a usable meter reading.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed: Option<Observed>,
+}
+
+/// What a meter reading said and when the meter was read. `observed_at` (epoch seconds) is the
+/// time of the meter's own sample, not the time the gate ran, so freshness can be computed.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct Observed {
+    pub group: String,
+    pub left_pct: f64,
+    pub observed_at: f64,
+    /// Age of the sample when the gate read it.
+    pub age_s: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resets: Option<f64>,
 }
 
 pub(crate) struct LocalReading {
@@ -174,6 +190,7 @@ pub fn readings(
             .gates
             .get(name)
             .with_context(|| format!("unknown gate {name}"))?;
+        let mut observed = None;
         let (blocked, message) = match gate {
             Gate::Command {
                 argv,
@@ -232,12 +249,21 @@ pub fn readings(
                 max_age_secs,
                 min_left_pct,
             } => {
-                match provider_reading(keep, group, window, *max_age_secs, super::store::now_secs())
-                {
-                    Some(LocalReading { left, age, .. }) => (
-                        left < *min_left_pct,
-                        format!("{left:.1}% left, {age:.0}s old"),
-                    ),
+                let now = super::store::now_secs();
+                match provider_reading(keep, group, window, *max_age_secs, now) {
+                    Some(LocalReading { left, age, resets }) => {
+                        observed = Some(Observed {
+                            group: group.clone(),
+                            left_pct: left,
+                            observed_at: now - age,
+                            age_s: age,
+                            resets,
+                        });
+                        (
+                            left < *min_left_pct,
+                            format!("{left:.1}% left, {age:.0}s old"),
+                        )
+                    }
                     _ => (true, "gate unknown: missing or stale reading".into()),
                 }
             }
@@ -247,6 +273,7 @@ pub fn readings(
             at: time(&c.defaults.timezone)?,
             message,
             blocked,
+            observed,
         });
     }
     Ok(out)

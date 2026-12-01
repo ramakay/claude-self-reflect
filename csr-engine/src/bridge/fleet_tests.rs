@@ -204,6 +204,7 @@ fn make_run(
         grants: vec![],
         before: vec![],
         after: vec![],
+        window: None,
         attempt: 1,
         unguarded: false,
         guard_incident: None,
@@ -1207,6 +1208,7 @@ fn snapshot_never_runs_command_gate_reads_stored_or_unknown() {
         at: "2026-11-28 15:00:00 PST".into(),
         message: "38% left (62% used)".into(),
         blocked: false,
+        observed: None,
     });
     let info_stored = read_gate_readonly(&cfg, &keep, "codex", &[&run]);
     assert!(!marker.exists(), "snapshot executed owner command gate!");
@@ -1791,6 +1793,7 @@ fn stored_gate_reading_picks_newest_reading_time_not_run_created() {
         at: "2026-11-28 10:30:00 PST".into(),
         message: "gate blocked: 5% left".into(),
         blocked: true,
+        observed: None,
     });
 
     // Run B created later at 10:10 with an earlier `before` OK reading at 10:10.
@@ -1814,6 +1817,7 @@ fn stored_gate_reading_picks_newest_reading_time_not_run_created() {
         at: "2026-11-28 10:10:00 PST".into(),
         message: "40% left".into(),
         blocked: false,
+        observed: None,
     });
 
     // Pass newest-created first (`run_b`, then `run_a`), matching load_data_with.

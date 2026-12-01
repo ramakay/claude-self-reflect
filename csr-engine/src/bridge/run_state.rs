@@ -80,6 +80,9 @@ pub struct Run {
     pub(super) budget: Option<super::budget::Budget>,
     pub before: Vec<Reading>,
     pub after: Vec<Reading>,
+    /// When this attempt ran, for the quota delta (see `gate_delta`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window: Option<super::gate_delta::RunWindow>,
     pub attempt: u32,
 }
 pub(crate) fn supervisor_terminal(state: &str) -> bool {
