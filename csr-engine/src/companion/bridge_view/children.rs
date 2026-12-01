@@ -321,6 +321,7 @@ pub(crate) fn ps_row(rec: &AgentRecord, now: f64) -> Value {
         "last_item": "",
         "before": [],
         "after": [],
+        "gate_delta": [],
         "budget_points": Value::Null,
         "room": rec.room,
         "parent_session": rec.key.parent_session,

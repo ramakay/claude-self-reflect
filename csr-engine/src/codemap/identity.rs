@@ -1407,11 +1407,16 @@ mod tests {
             real.join("a.rs")
         );
         assert_eq!(resolve_safe(&real, Some(&fx.home)).unwrap(), real);
-        // A relative path is anchored at the current directory, like canonicalize.
-        assert_eq!(
-            resolve_safe(Path::new("."), None).unwrap(),
-            std::fs::canonicalize(".").unwrap()
-        );
+        // A relative path is anchored at the current directory, like canonicalize. A test run
+        // from a volume (the Studio gate works under /Volumes/Build) gets the volume refusal.
+        let cwd = std::fs::canonicalize(".").unwrap();
+        match resolve_safe(Path::new("."), None) {
+            Ok(got) => assert_eq!(got, cwd),
+            Err(err) => assert!(
+                is_protected_error(&err) && cwd.starts_with("/Volumes"),
+                "a relative path outside /Volumes was refused"
+            ),
+        }
     }
 
     #[test]
