@@ -818,7 +818,8 @@ fn milestone_t1_2_lead_root_you_are_here() {
         let shown = runs(&mut pane, fx.now);
         // Map nodes are captioned by session name (T1.6). The header names the viewer too, at
         // the top of the page, so the viewer's map caption is its lowest run.
-        let lead = top_of(&pane, "codex-peer");
+        // The lead's session is `peer-codex`; a Codex fallback name takes the id's last four.
+        let lead = top_of(&pane, "codex-odex");
         let viewer = (pane.instrument_metrics.as_ref().unwrap().text_runs.iter())
             .filter(|run| run.4 == "claude-view")
             .map(|run| run.1)

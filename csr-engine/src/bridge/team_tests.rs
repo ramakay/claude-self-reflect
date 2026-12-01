@@ -144,16 +144,22 @@ fn milestone_t1_6_team_sheet_lists_room_and_copies_ids() {
     assert_eq!(team[2].ctx_label(), "ctx --");
     assert_eq!(team[1].role_word(), "you");
 
-    // `c` on the sheet copies one line per session, with the full id.
+    // `c` on the sheet copies a header line, then one line per session, with the full id and
+    // the address that reaches it: the SendMessage name for Claude, the bridge id otherwise.
     let copy = copy_text(&team);
     let lines: Vec<&str> = copy.lines().collect();
     assert_eq!(
         lines,
         [
-            format!("astra-01a2\tCodex\tlead\t{CODEX}\t"),
-            format!("anukriti-campaigns-88\tClaude\tyou\t{CLAUDE}\tanukriti-campaigns-88"),
-            format!("oner-kf\tagy\tworker\t{AGY}\t"),
+            "name\tvendor\trole\tsession-id\taddress (use this column to reach the session)\treach-with".to_owned(),
+            format!("astra-01a2\tCodex\tlead\t{CODEX}\t{CODEX}\tcsr_bridge_publish to=<address>"),
+            format!("anukriti-campaigns-88\tClaude\tyou\t{CLAUDE}\tanukriti-campaigns-88\tSendMessage"),
+            format!("oner-kf\tagy\tworker\t{AGY}\t{AGY}\tcsr_bridge_publish to=<address>"),
         ]
+    );
+    assert!(
+        lines.iter().all(|l| l.split('\t').count() == 6),
+        "every row has six tab-separated columns: {lines:?}"
     );
     // The pane's sheet is the Bridge popup's team item: its title, rows and `c` text.
     let item = crate::companion::bridge_view::team_item(&team);
@@ -245,7 +251,7 @@ fn roster_build_is_pure_and_marks_workers() {
     assert_eq!(
         rows,
         [
-            ("codex-01a2", "lead", "idle", false),
+            ("codex-925c", "lead", "idle", false),
             ("claude-4c1d", "peer", "idle", true),
             ("Worker r1", "worker", "running", false),
             ("Worker r2", "worker", "ended", false),
@@ -270,8 +276,19 @@ fn milestone_t1_6_names_fall_back_when_registry_missing() {
     );
     assert_eq!(
         name_of(home, Provider::Codex, CODEX, none),
-        ("codex-01a2".to_owned(), "fallback")
+        ("codex-925c".to_owned(), "fallback")
     );
+    // Codex ids are UUIDv7: two sessions of the same days share their first characters, so the
+    // name takes the random tail. Claude and agy keep the first four.
+    assert_eq!(
+        fallback_name(Provider::Codex, "01a225b0-aaaa-76e2-bf7d-2da41682d1c3"),
+        "codex-d1c3"
+    );
+    assert_eq!(
+        fallback_name(Provider::Codex, "01a21dce-bbbb-7f01-9a44-0123456789ab"),
+        "codex-89ab"
+    );
+    assert_eq!(fallback_name(Provider::Codex, "w1"), "codex-w1");
     assert_eq!(
         name_of(home, Provider::Agy, AGY, none),
         ("neon-ad14".to_owned(), "fallback")
@@ -328,4 +345,62 @@ fn milestone_t1_6_names_fall_back_when_registry_missing() {
     );
     assert_eq!((me.name.as_str(), me.you), ("Fix the header", true));
     assert_eq!(me.ctx_label(), "ctx --");
+}
+
+/// The copied roster names the address per session: a registry name for Claude, else the exact
+/// session id `csr_bridge_publish` takes as `to`. A Claude session with no registry name (a
+/// `/rename` or ai-title name is display-only) falls back to the bridge address.
+#[test]
+fn copy_text_gives_every_row_an_address() {
+    let member = |name: &str, provider: &str, session: &str, send: Option<&str>| TeamMember {
+        name: name.into(),
+        provider: provider.into(),
+        session: session.into(),
+        role: ROLE_PEER.into(),
+        send_name: send.map(str::to_owned),
+        ..TeamMember::default()
+    };
+    let team = [
+        member("csr-engine-3b", "claude", CLAUDE, Some("csr-engine-3b")),
+        member(
+            "Fix the header",
+            "claude",
+            "5e5e0000-1111-4000-8000-000000000009",
+            None,
+        ),
+        member("codex-925c", "codex", CODEX, None),
+        member("neon-ad14", "agy", AGY, None),
+        TeamMember {
+            run: Some(RunRef {
+                id: "run-1".into(),
+                label: "oner-s1".into(),
+                lane: "neon".into(),
+                task_item: None,
+            }),
+            ..member("oner-s1", "agy", "run-1", None)
+        },
+    ];
+    let copy = copy_text(&team);
+    let lines: Vec<Vec<&str>> = copy.lines().map(|l| l.split('\t').collect()).collect();
+    assert_eq!(lines.len(), 6, "a header and five rows: {copy:?}");
+    assert!(
+        lines[0][4].contains("address") && lines[0][4].contains("use this column"),
+        "the header says which column reaches the session: {:?}",
+        lines[0]
+    );
+    let addresses: Vec<(&str, &str)> = lines[1..].iter().map(|l| (l[4], l[5])).collect();
+    assert_eq!(
+        addresses,
+        [
+            ("csr-engine-3b", "SendMessage"),
+            (
+                "5e5e0000-1111-4000-8000-000000000009",
+                "csr_bridge_publish to=<address>"
+            ),
+            (CODEX, "csr_bridge_publish to=<address>"),
+            (AGY, "csr_bridge_publish to=<address>"),
+            ("", "none yet (the run has no session id)"),
+        ]
+    );
+    assert!(lines.iter().all(|l| l.len() == 6), "{lines:?}");
 }

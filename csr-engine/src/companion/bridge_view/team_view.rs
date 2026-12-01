@@ -100,7 +100,7 @@ pub fn team_view(item: &Value) -> View {
         .collect();
     View {
         kicker: format!(
-            "{} session{} · c copies every id",
+            "{} session{} · c copies addresses",
             members.len(),
             if members.len() == 1 { "" } else { "s" }
         ),
