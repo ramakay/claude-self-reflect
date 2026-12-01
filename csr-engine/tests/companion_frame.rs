@@ -18,11 +18,15 @@ fn fixture() -> PathBuf {
 fn rich() -> PathBuf {
     fixture().join("rich")
 }
-fn repo() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .to_path_buf()
+/// The repo the pane is pointed at: an empty git repo inside the private HOME. The pane needs only
+/// a git work tree there (shifts and their timeline rows are skipped without one). The tests used
+/// to point at the checkout itself, so a tree with no `.git` (a `git archive` copy, a tarball)
+/// failed the four tests that draw the Monologue page for no reason of the pane's.
+fn repo_in(home: &Path) -> PathBuf {
+    // git reports the real path (/private/var, not /var), and rows are matched to the repo by it
+    home.canonicalize()
+        .unwrap_or_else(|_| home.into())
+        .join("repo")
 }
 /// Copy a fixture tree, writing `<REPO>` and `<HOME>` into every text file the way the oracle does.
 fn copy_tree(from: &Path, to: &Path, home: &str) {
@@ -42,7 +46,7 @@ fn copy_tree(from: &Path, to: &Path, home: &str) {
     }
 }
 fn fill(text: &str, home: &str) -> String {
-    text.replace("<REPO>", &repo().to_string_lossy())
+    text.replace("<REPO>", &repo_in(Path::new(home)).to_string_lossy())
         .replace("<HOME>", home)
 }
 /// The goldens carry local times (10:37), so the clock is UTC for every test in this file.
@@ -57,6 +61,13 @@ fn rich_home() -> (tempfile::TempDir, Paths) {
     copy_tree(&fixture().join("home"), d.path(), &home);
     copy_tree(&rich().join("home"), d.path(), &home);
     let paths = Paths::new(d.path().into());
+    let repo = repo_in(d.path());
+    let init = std::process::Command::new("git")
+        .args(["init", "-q", "--template="])
+        .arg(&repo)
+        .status()
+        .expect("git runs");
+    assert!(init.success(), "git init {}", repo.display());
     // *.db is gitignored, so the DB is built from home.sql then the overlay, never copied.
     let _ = fs::remove_file(&paths.db);
     let con = rusqlite::Connection::open(&paths.db).unwrap();
@@ -74,7 +85,7 @@ fn rich_home() -> (tempfile::TempDir, Paths) {
     for (id, file) in [(1, "csr-engine/src/main.rs"), (2, "csr-engine/src/lib.rs")] {
         con.execute(
             "update witness_ledger set file=?1 where id=?2",
-            rusqlite::params![repo().join(file).to_string_lossy(), id],
+            rusqlite::params![repo.join(file).to_string_lossy(), id],
         )
         .unwrap();
     }
@@ -95,7 +106,7 @@ fn rich_home() -> (tempfile::TempDir, Paths) {
     }
     (d, paths)
 }
-fn args(sid: &str, cols: usize, rows: usize) -> PaneArgs {
+fn args(paths: &Paths, sid: &str, cols: usize, rows: usize) -> PaneArgs {
     use clap::Parser;
     #[derive(Parser)]
     struct TestArgs {
@@ -105,7 +116,7 @@ fn args(sid: &str, cols: usize, rows: usize) -> PaneArgs {
     TestArgs::parse_from([
         "test",
         "--repo",
-        repo().to_str().unwrap(),
+        repo_in(&paths.home).to_str().unwrap(),
         "--frame",
         "--page",
         "main",
@@ -148,7 +159,7 @@ fn show(name: &str) -> (tempfile::TempDir, Shown) {
     let (home, paths) = rich_home();
     let mut pane = Pane::new(
         paths.clone(),
-        &args(sc["sid"].as_str().unwrap(), cols, rows),
+        &args(&paths, sc["sid"].as_str().unwrap(), cols, rows),
     );
     pane.pixels = sc["pixels"] == true;
     if let [dream, answer, at] = sc["answered"].as_array().map_or(&[][..], Vec::as_slice) {
@@ -709,7 +720,8 @@ fn terminal_app_under_herdr_draws_text_cards_from_the_top_and_sends_no_picture()
     for sid in ["sess-now", "sess-fresh"] {
         for cols in [27, 46] {
             let (_home, paths) = rich_home();
-            let mut pane = Pane::new(paths, &args(sid, cols, 30));
+            let pane_args = args(&paths, sid, cols, 30);
+            let mut pane = Pane::new(paths, &pane_args);
             pane.pixels = pixels;
             pane.enable_cards();
             let text = pane.frame(cols, 30, 1_792_320_000.);
