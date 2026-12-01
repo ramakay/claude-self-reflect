@@ -15,7 +15,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  EXPECTED_SHA256: c30eb90980e65382ddf0f8629ee4bf992c6cf71606d7ae79dad3d9d2b6bf991c
+  EXPECTED_SHA256: ae65e7257d3d4472260925224d5d5e8db4d84055d7c371527c65a8774207e040
   DAEMON_LABEL: com.ramakay.csr-engine.daemon
   # Branch whose scripts/install.sh the curl job runs. main is the README line; set a fix
   # branch here to test it before merge, and set it back after.
