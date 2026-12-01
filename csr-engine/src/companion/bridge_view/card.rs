@@ -980,6 +980,14 @@ impl BridgeSnapshot {
 
             if let Some(worker) = worker_hit {
                 node.run = Some(worker.detail.clone());
+                // An open turn never closes when the run's process dies, so a run that is not
+                // live must not read "working" however old the turn is. A run with a recorded
+                // end shows that state and its age (`node_status::lines`).
+                if !worker.live && node.working_since.take().is_some() {
+                    if let Some(run) = node.run.as_mut() {
+                        run.ended_since = worker.ended_at;
+                    }
+                }
                 node.availability.manual_stop_until = worker.manual_stop_until;
                 if worker.ceiling_until.is_none() {
                     node.availability.loop_stop_until = worker.loop_stop_until;

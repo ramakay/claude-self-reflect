@@ -32,10 +32,23 @@ pub struct BridgeRunDetail {
     pub done_count: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub current_milestone: Option<String>,
+    /// Set when the run's process is gone and it left no end record: the last time its state
+    /// file was written. The row reads "lost", not "working".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lost_since: Option<f64>,
+    /// Set when the run recorded its end (`done`, `stopped`, `looping, stopped`, ...) but its
+    /// session still holds a turn that never closed: the last write of the run's state file.
+    /// The row reads the recorded state with its age, not "working".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_since: Option<f64>,
 }
 
 #[derive(Clone, Debug)]
 pub(super) struct WorkerRunInfo {
+    /// Whether the run is live now (`is_run_live`). A run that is not live is never "working".
+    pub live: bool,
+    /// When a run that is not live last wrote its state file.
+    pub ended_at: Option<f64>,
     pub provider: Provider,
     pub manual_stop_until: Option<f64>,
     pub loop_stop_until: Option<f64>,
@@ -94,10 +107,27 @@ fn is_run_live(r: &Run) -> bool {
     }
 }
 
+/// When the run last wrote its state file, unix seconds.
+fn state_written_at(r: &Run) -> Option<f64> {
+    fs::metadata(r.directory.join("state.json"))
+        .ok()?
+        .modified()
+        .ok()?
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .map(|t| t.as_secs_f64())
+}
+
+/// A run that claims to be going (`running`, `waiting on lead`) whose process is gone: no exit
+/// was recorded, so it is lost. Every other state is a recorded one.
+fn is_run_lost(r: &Run) -> bool {
+    matches!(r.state.as_str(), "running" | "waiting on lead") && !is_run_live(r)
+}
+
 fn observed_run_state(r: &Run) -> String {
     if let Some(actor) = r.stopped_by.as_ref().filter(|_| r.state == "stopped") {
         actor.description()
-    } else if matches!(r.state.as_str(), "running" | "waiting on lead") && !is_run_live(r) {
+    } else if is_run_lost(r) {
         "stopped".into()
     } else {
         r.state.clone()
@@ -294,15 +324,7 @@ pub(super) fn load_room_context(
         let live = is_run_live(r);
         ctx.has_live_run |= live;
         let stopped_at = (r.state == "looping, stopped")
-            .then(|| {
-                fs::metadata(r.directory.join("state.json"))
-                    .ok()?
-                    .modified()
-                    .ok()?
-                    .duration_since(UNIX_EPOCH)
-                    .ok()
-                    .map(|t| t.as_secs_f64())
-            })
+            .then(|| state_written_at(r))
             .flatten()
             .filter(|at| *at <= now);
         let loop_stop_until = stopped_at.map(|at| at + 600.).filter(|until| *until > now);
@@ -350,10 +372,13 @@ pub(super) fn load_room_context(
                     milestone: current_milestone.clone(),
                 });
             }
+            let ended_at = (!live).then(|| state_written_at(r).unwrap_or(r.created).min(now));
             if let Some(sid) = sid {
                 ctx.workers.insert(
                     sid.clone(),
                     WorkerRunInfo {
+                        live,
+                        ended_at,
                         provider: r.provider,
                         manual_stop_until: manual_stop_until(r, now),
                         loop_stop_until,
@@ -369,6 +394,8 @@ pub(super) fn load_room_context(
                             milestones,
                             done_count,
                             current_milestone,
+                            lost_since: ended_at.filter(|_| is_run_lost(r)),
+                            ended_since: None,
                         },
                     },
                 );

@@ -773,3 +773,40 @@ fn the_brief_cap_is_under_both_vendor_limits() {
     // tokens (four bytes each). One brief must sit well under both.
     assert_eq!(BRIEF_MAX_BYTES, 2048);
 }
+
+// ---- last active carries its day -------------------------------------------------------------
+
+/// The sample view read on 2026-11-26 21:53 UTC, with the lead and the owner last active
+/// `lead_ago` and `owner_ago` seconds before the read.
+fn dated_block(lead_ago: f64, owner_ago: f64) -> String {
+    crate::companion::recall::with_utc_dates(|| {
+        let mut v = sample_view();
+        v.lead.as_mut().unwrap().last_active = v.read_at - lead_ago;
+        v.owner.as_mut().unwrap().at = v.read_at - owner_ago;
+        render(&v)
+    })
+}
+
+#[test]
+fn last_active_today_stays_a_bare_clock_time() {
+    let block = dated_block(100., 50.);
+    assert!(
+        block.contains("last active 21:51 UTC."),
+        "same-day clock time: {block}"
+    );
+    assert!(block.contains("last prompt 21:52 UTC."), "{block}");
+}
+
+#[test]
+fn last_active_on_an_earlier_day_names_the_day() {
+    // Lead last active 2026-11-24 21:51 (a Tuesday); the owner's prompt, 2026-11-25 21:52.
+    let block = dated_block(2. * 86_400. + 100., 86_400. + 50.);
+    assert!(
+        block.contains("last active Tue 11-24 21:51 UTC."),
+        "an earlier day carries its date: {block}"
+    );
+    assert!(
+        block.contains("last prompt Wed 11-25 21:52 UTC."),
+        "{block}"
+    );
+}

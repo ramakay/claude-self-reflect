@@ -51,6 +51,23 @@ fn clock(at: f64) -> String {
     }
 }
 
+/// A clock time that carries its day when the day is not `now`'s: `19:58 -08:00` today,
+/// `Mon 11-30 19:58 -08:00` on another day. A bare clock time read the morning after looks like
+/// it happened a few minutes ago.
+fn clock_dated(at: f64, now: f64) -> String {
+    let day = |t: f64| crate::companion::recall::date(t, "%Y-%m-%d");
+    let (then, today) = (day(at), day(now));
+    if then.is_empty() || then == today {
+        return clock(at);
+    }
+    let text = crate::companion::recall::date(at, "%a %m-%d %H:%M %Z");
+    if text.is_empty() {
+        "unknown time".into()
+    } else {
+        text
+    }
+}
+
 /// The owner's newest asks: distinct prompts typed in this room's interactive sessions that are
 /// not run workers, newest first.
 fn owner_asks(
@@ -331,18 +348,21 @@ pub(crate) fn render(v: &BriefView) -> String {
                 l.who.short(),
                 standing,
                 l.mode.as_str(),
-                clock(l.last_active)
+                clock_dated(l.last_active, v.read_at)
             )
         }
     });
     head.push(match &v.owner {
         Some(o) if o.this_session => {
-            format!("Owner's window: this session, last prompt {}.", clock(o.at))
+            format!(
+                "Owner's window: this session, last prompt {}.",
+                clock_dated(o.at, v.read_at)
+            )
         }
         Some(o) => format!(
             "Owner's window: {}, last prompt {}.",
             o.who.short(),
-            clock(o.at)
+            clock_dated(o.at, v.read_at)
         ),
         None => "Owner's window: not seen yet.".into(),
     });
