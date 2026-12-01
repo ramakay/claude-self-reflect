@@ -13,8 +13,60 @@ pub(super) const BRIDGE_TITLE: &str = "Bridge";
 pub(super) const MIN_HEIGHT: f32 = node_map::FULL_MAP_H + 170.;
 const SECTION: f32 = 24.;
 const STEP: f32 = 17.;
-/// The load-balancer lines sit tighter, so the turns below keep their room at 35 x 30.
-const BALANCE_STEP: f32 = 14.;
+/// The routing card's heading, drawn like "Nodes" (the card's first line already names the load balancer).
+const ROUTING_HEADING: &str = "Routing";
+/// Rows inside the routing card sit tighter than node-card rows, so the turns below keep their room at 35 x 30.
+const ROUTING_STEP: f32 = 16.;
+
+/// The routing card's lines, in reading order: who leads, the route per task, then the
+/// hand-off setting, each vendor's week and the runs. The words come from `balance` and
+/// `card.routing_lines`; only the order is chosen here.
+fn routing_card_lines(b: &BridgeSnapshot) -> Vec<String> {
+    let mut lines: Vec<String> = b.card.balance.first().cloned().into_iter().collect();
+    lines.extend(b.card.routing_lines.iter().cloned());
+    lines.extend(b.card.balance.iter().skip(1).cloned());
+    lines
+}
+
+/// Height of the routing card with its gap, like a node card: 48 for one line, then a step per line.
+fn routing_card_height(lines: usize) -> f32 {
+    48. + ROUTING_STEP * lines.saturating_sub(1) as f32
+}
+
+/// The heading and the card, drawn like the "Nodes" section. Returns the height used.
+fn draw_routing_card(canvas: &mut Canvas, f: &Fonts, lines: &[String], at: f32, t: &Tokens) -> f32 {
+    if lines.is_empty() {
+        return 0.;
+    }
+    canvas.text(
+        f,
+        ROUTING_HEADING,
+        IX,
+        at + 15.,
+        sans(13., t.medium),
+        t.quiet,
+        A::L,
+    );
+    let top = at + SECTION;
+    let h = routing_card_height(lines.len());
+    canvas.rrect(IX - 3., top, IW + 6., h - 6., 8., al(t.quiet, 0.08));
+    canvas.rrect(IX + 4., top + 7., 3., h - 20., 1.5, t.quiet);
+    for (i, line) in lines.iter().enumerate() {
+        let ink = if i == 0 { t.ink } else { t.quiet };
+        single(
+            canvas,
+            f,
+            line,
+            IX + 14.,
+            top + 19. + ROUTING_STEP * i as f32,
+            IW - 24.,
+            theme::row_caption_size(),
+            ink,
+            t,
+        );
+    }
+    SECTION + h
+}
 
 enum PageEntry<'a> {
     Node(DetailBlock),
@@ -147,9 +199,14 @@ fn window_lines(b: &BridgeSnapshot, now: f64) -> Vec<String> {
 }
 
 fn strip_height(b: &BridgeSnapshot) -> f32 {
+    let routing = routing_card_lines(b).len();
     44. + node_map::map_height(b)
-        + STEP * (extra_windows(b).count() + b.card.routing_lines.len()) as f32
-        + BALANCE_STEP * b.card.balance.len() as f32
+        + STEP * extra_windows(b).count() as f32
+        + if routing > 0 {
+            SECTION + routing_card_height(routing)
+        } else {
+            0.
+        }
 }
 
 fn page_entries<'a>(b: &'a BridgeSnapshot, now: f64) -> Vec<PageEntry<'a>> {
@@ -274,29 +331,7 @@ pub(super) fn draw_bridge_page(
     );
     let mut at = y + node_map::PAGE_INSET;
     at += node_map::draw_router_map(canvas, f, b, at, now, t);
-    let route_style = sans(12., t.medium);
-    for line in &b.card.routing_lines {
-        canvas.text(
-            f,
-            &f.fit(line, route_style, IW),
-            IX,
-            at + 12.,
-            route_style,
-            t.quiet,
-            A::L,
-        );
-        at += STEP;
-    }
-    for (i, line) in b.card.balance.iter().enumerate() {
-        // The load balancer: a heading, then who leads, each vendor's meter and the runs.
-        let (style, ink) = if i == 0 {
-            (sans(12., t.bold), t.ink)
-        } else {
-            (route_style, t.quiet)
-        };
-        canvas.text(f, &f.fit(line, style, IW), IX, at + 12., style, ink, A::L);
-        at += BALANCE_STEP;
-    }
+    at += draw_routing_card(canvas, f, &routing_card_lines(b), at, t);
     for window in window_lines(b, now) {
         canvas.text(f, &window, IX, at + 12., sans(12., t.medium), t.quiet, A::L);
         at += STEP;
@@ -448,10 +483,11 @@ pub(super) fn bridge_page_text_rows(
     if let Some(notice) = &b.action_notice {
         out.extend(wrap(notice));
     }
+    let routing = routing_card_lines(b);
     for node in bridge_card::node_lines(b, now, true)
         .into_iter()
-        .chain(b.card.routing_lines.iter().cloned())
-        .chain(b.card.balance.iter().cloned())
+        .chain((!routing.is_empty()).then(|| ROUTING_HEADING.to_owned()))
+        .chain(routing)
         .chain(window_lines(b, now))
     {
         out.extend(wrap(&node));
