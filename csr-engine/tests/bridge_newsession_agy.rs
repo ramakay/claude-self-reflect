@@ -41,14 +41,26 @@ fn init_git_repo(dir: &Path) {
 struct ChildGuard(Child);
 
 impl ChildGuard {
+    /// Spawn the fixture and wait until its shell runs. On Linux, `spawn` returns once the kernel
+    /// has swapped in the new program, which is before it writes the new argv: a probe right
+    /// after `spawn` can read an empty `/proc/<pid>/cmdline` and see "unknown". The shell prints
+    /// a line only after exec has finished, so the probe reads the real argv.
     fn spawn_with_argv(extra: &[&str]) -> Self {
+        use std::io::BufRead;
         let mut cmd = Command::new("sh");
-        cmd.args(["-c", "read _dummy", "agy"])
+        cmd.args(["-c", "echo ready; read _dummy", "agy"])
             .args(extra)
             .stdin(Stdio::piped())
-            .stdout(Stdio::null())
+            .stdout(Stdio::piped())
             .stderr(Stdio::null());
-        Self(cmd.spawn().expect("spawn sh fixture for argv probe"))
+        let mut child = cmd.spawn().expect("spawn sh fixture for argv probe");
+        let stdout = child.stdout.take().expect("fixture stdout");
+        let mut line = String::new();
+        std::io::BufReader::new(stdout)
+            .read_line(&mut line)
+            .expect("read the fixture's ready line");
+        assert_eq!(line.trim(), "ready", "fixture shell did not start");
+        Self(child)
     }
 
     fn pid(&self) -> u32 {
