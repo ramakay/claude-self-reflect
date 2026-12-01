@@ -149,6 +149,12 @@ pub(crate) fn lines(node: &BridgeNode, now: f64) -> (String, Option<String>) {
     if a.manual_stop_until.is_some_and(|until| until > now) {
         return (node.state.clone(), None);
     }
+    if let Some(at) = node.run.as_ref().and_then(|run| run.lost_since) {
+        return (
+            "lost".into(),
+            Some(format!("last seen {} ago", age(now, at))),
+        );
+    }
     if let Some(seconds) = node.compacting_seconds {
         return (format!("compacting · {seconds}s"), None);
     }
@@ -191,6 +197,16 @@ pub(crate) fn lines(node: &BridgeNode, now: f64) -> (String, Option<String>) {
     if a.ceiling_until.is_some_and(|until| until > now) {
         return ("stopped · ceiling".into(), None);
     }
+    if let Some((run, at)) = node
+        .run
+        .as_ref()
+        .and_then(|run| Some((run, run.ended_since?)))
+    {
+        return (
+            run.state.clone(),
+            Some(format!("ended {} ago", age(now, at))),
+        );
+    }
     if a.ready_until.is_some_and(|until| until > now)
         && a.quota
             .iter()
@@ -228,6 +244,8 @@ pub(crate) fn deadlines(node: &BridgeNode, now: f64, due: &mut Vec<f64>) {
         a.seen,
         a.last_event,
         a.running.as_ref().map(|r| r.since),
+        node.run.as_ref().and_then(|r| r.lost_since),
+        node.run.as_ref().and_then(|r| r.ended_since),
     ]
     .into_iter()
     .flatten()
