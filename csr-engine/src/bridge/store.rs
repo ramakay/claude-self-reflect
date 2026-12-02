@@ -491,9 +491,26 @@ impl BridgeStore {
 
     /// Return whether this join enrolled or refreshed the session.
     pub fn upsert_session(&self, rec: &SessionRecord, explicit_join: bool) -> Result<bool> {
+        self.upsert_session_with_binding(rec, explicit_join, false)
+    }
+
+    /// An MCP first call may claim a fresh, PID-less, or reaped-by-other-PID row.
+    pub(super) fn claim_mcp_session(&self, rec: &SessionRecord) -> Result<bool> {
+        self.upsert_session_with_binding(rec, false, true)
+    }
+
+    fn upsert_session_with_binding(
+        &self,
+        rec: &SessionRecord,
+        explicit_join: bool,
+        mcp_claim: bool,
+    ) -> Result<bool> {
         let live = rec
             .agent_pid
             .is_some_and(|pid| scope::is_agent_process_alive(pid, rec.agent_started_at));
+        if mcp_claim && !live {
+            return Ok(false);
+        }
         let changed = self.with_conn(|conn| {
             Ok(conn.execute(
                 "INSERT INTO bridge_sessions
@@ -506,19 +523,17 @@ impl BridgeStore {
                     agent_pid = COALESCE(excluded.agent_pid, bridge_sessions.agent_pid),
                     agent_started_at = COALESCE(excluded.agent_started_at, bridge_sessions.agent_started_at),
                     last_seen = excluded.last_seen, left_at = NULL, reaped = 0
-                 WHERE ?9 OR bridge_sessions.left_at IS NULL OR
-                       (bridge_sessions.reaped AND ?10 AND excluded.agent_pid != bridge_sessions.agent_pid)",
+                 WHERE CASE WHEN ?11 THEN
+                     bridge_sessions.provider = excluded.provider AND (
+                         (bridge_sessions.left_at IS NULL AND (bridge_sessions.agent_pid IS NULL OR (bridge_sessions.agent_pid = excluded.agent_pid AND bridge_sessions.agent_started_at = excluded.agent_started_at)))
+                         OR (bridge_sessions.reaped = 1 AND (bridge_sessions.agent_pid IS NOT excluded.agent_pid OR bridge_sessions.agent_started_at IS NOT excluded.agent_started_at))
+                     )
+                 ELSE ?9 OR bridge_sessions.left_at IS NULL OR (bridge_sessions.reaped AND ?10 AND (excluded.agent_pid IS NOT bridge_sessions.agent_pid OR excluded.agent_started_at IS NOT bridge_sessions.agent_started_at))
+                 END",
                 params![
-                    rec.session,
-                    rec.provider.as_str(),
-                    rec.room,
-                    rec.worktree,
-                    rec.agent_pid.map(i64::from),
-                    rec.agent_started_at,
-                    rec.last_seen,
-                    rec.muted_until,
-                    explicit_join,
-                    live,
+                    rec.session, rec.provider.as_str(), rec.room, rec.worktree,
+                    rec.agent_pid.map(i64::from), rec.agent_started_at, rec.last_seen,
+                    rec.muted_until, explicit_join, live, mcp_claim,
                 ],
             )? != 0)
         })?;

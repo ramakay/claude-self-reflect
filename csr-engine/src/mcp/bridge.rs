@@ -3,8 +3,8 @@
 //!
 //! Mounted in [`CsrServer`] via `#[tool_router(router = bridge_tool_router)]`
 //! ONLY when `<keep>/bridge.json` has `"on": true` and `CSR_NO_BRIDGE` is unset.
-//! Caller identity is ALWAYS bound dynamically from the verified OS process
-//! lineage (`bridge::scope::bind_mcp`) and NEVER accepted in tool parameters.
+//! Caller identity is bound dynamically from the verified OS process lineage
+//! and client request metadata, outside the tool arguments.
 
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::CallToolResult;
