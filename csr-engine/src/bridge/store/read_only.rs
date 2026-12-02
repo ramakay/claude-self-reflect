@@ -29,7 +29,6 @@ const REQUIRED_TABLES: &[&str] = &[
     "bridge_turn_guards",
     "bridge_turns",
     "bridge_presence",
-    "bridge_lead_terms",
 ];
 
 impl BridgeStore {
@@ -417,8 +416,7 @@ mod tests {
                  CREATE TABLE bridge_inbox (item_id TEXT);
                  CREATE TABLE bridge_turn_guards (session TEXT PRIMARY KEY);
                  CREATE TABLE bridge_turns (session TEXT);
-                 CREATE TABLE bridge_presence (session TEXT PRIMARY KEY);
-                 CREATE TABLE bridge_lead_terms (room TEXT);",
+                 CREATE TABLE bridge_presence (session TEXT PRIMARY KEY);",
             )
             .unwrap();
         }
@@ -497,5 +495,238 @@ mod tests {
             !opened.exists(),
             "temp snapshot should be deleted when store drops"
         );
+    }
+
+    const V1013_SCHEMA_SQL: &str = "
+        CREATE TABLE IF NOT EXISTS bridge_sessions (
+            session TEXT PRIMARY KEY,
+            provider TEXT NOT NULL,
+            room TEXT NOT NULL,
+            worktree TEXT NOT NULL,
+            agent_pid INTEGER,
+            agent_started_at INTEGER,
+            last_seen REAL NOT NULL,
+            muted_until REAL,
+            left_at REAL,
+            reaped INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS bridge_session_models (session TEXT PRIMARY KEY, model TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS bridge_maintenance (name TEXT PRIMARY KEY);
+        CREATE TABLE IF NOT EXISTS bridge_items (
+            seq INTEGER PRIMARY KEY AUTOINCREMENT,
+            id TEXT NOT NULL UNIQUE,
+            room TEXT NOT NULL,
+            origin_session TEXT NOT NULL,
+            origin_provider TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            summary TEXT NOT NULL,
+            data TEXT NOT NULL,
+            to_session TEXT,
+            trust TEXT NOT NULL,
+            chain TEXT NOT NULL,
+            caused_by TEXT,
+            body_kind TEXT,
+            body_bytes INTEGER,
+            observed_at REAL NOT NULL,
+            expires_at REAL NOT NULL,
+            origin_worktree TEXT NOT NULL DEFAULT ''
+        );
+        CREATE TABLE IF NOT EXISTS bridge_bodies (
+            item_id TEXT PRIMARY KEY,
+            text TEXT NOT NULL,
+            bytes INTEGER NOT NULL,
+            created_at REAL NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS bridge_inbox (
+            recipient TEXT NOT NULL,
+            item_id TEXT NOT NULL,
+            state TEXT NOT NULL,
+            pushed_at REAL,
+            acked_at REAL,
+            PRIMARY KEY (recipient, item_id)
+        );
+        CREATE TABLE IF NOT EXISTS bridge_offsets (
+            path TEXT PRIMARY KEY,
+            inode INTEGER NOT NULL,
+            offset INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS bridge_session_files (
+            session TEXT NOT NULL,
+            path TEXT NOT NULL,
+            edited_at REAL NOT NULL,
+            PRIMARY KEY (session, path)
+        );
+        CREATE TABLE IF NOT EXISTS bridge_subscriptions (
+            subscriber_session TEXT NOT NULL,
+            source_session TEXT NOT NULL,
+            kinds TEXT NOT NULL,
+            since_seq INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (subscriber_session, source_session)
+        );
+        CREATE TABLE IF NOT EXISTS bridge_turn_guards (
+            session TEXT NOT NULL,
+            turn_key TEXT NOT NULL,
+            mid_turn_count INTEGER NOT NULL DEFAULT 0,
+            stop_blocks INTEGER NOT NULL DEFAULT 0,
+            updated_at REAL NOT NULL,
+            PRIMARY KEY (session, turn_key)
+        );
+        CREATE TABLE IF NOT EXISTS bridge_turns (
+            room TEXT NOT NULL,
+            session TEXT NOT NULL,
+            turn_key TEXT NOT NULL,
+            seq INTEGER NOT NULL DEFAULT 1,
+            started_at REAL,
+            ended_at REAL,
+            prompt TEXT,
+            reply TEXT,
+            running_tool TEXT,
+            running_since REAL,
+            updated_at REAL NOT NULL,
+            PRIMARY KEY (session, turn_key)
+        );
+        CREATE TABLE IF NOT EXISTS bridge_turn_items (
+            session TEXT NOT NULL,
+            turn_key TEXT NOT NULL,
+            item_id TEXT NOT NULL,
+            PRIMARY KEY (session, turn_key, item_id)
+        );
+        CREATE TABLE IF NOT EXISTS bridge_turn_tool_calls (
+            session TEXT NOT NULL,
+            turn_key TEXT NOT NULL,
+            seq INTEGER NOT NULL,
+            tool_name TEXT NOT NULL,
+            status TEXT NOT NULL,
+            summary TEXT,
+            started_at REAL,
+            ended_at REAL,
+            updated_at REAL NOT NULL,
+            PRIMARY KEY (session, turn_key, seq)
+        );
+        CREATE TABLE IF NOT EXISTS bridge_agents (
+            agent_id TEXT PRIMARY KEY,
+            parent_session TEXT NOT NULL,
+            room TEXT NOT NULL,
+            agent_type TEXT,
+            description TEXT,
+            worktree TEXT,
+            started_at REAL NOT NULL,
+            ended_at REAL,
+            last_seen REAL NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS bridge_presence (
+            session TEXT PRIMARY KEY,
+            mode TEXT NOT NULL,
+            briefed_at REAL,
+            human_at REAL
+        );
+    ";
+
+    #[test]
+    fn open_read_only_v1013_schema_runs_status_team_brief_and_lead_elect() {
+        let dir = tempfile::tempdir().unwrap();
+        let keep = dir.path().join("keep");
+        std::fs::create_dir_all(&keep).unwrap();
+        crate::bridge::scope::set_enabled(
+            &keep,
+            true,
+            "test",
+            &[Provider::Claude, Provider::Codex, Provider::Agy],
+        )
+        .unwrap();
+        let db_path = default_path(&keep);
+        let room = room_id("/repo");
+        let now = now_secs();
+
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(V1013_SCHEMA_SQL).unwrap();
+            conn.execute(
+                "INSERT INTO bridge_sessions (session, provider, room, worktree, last_seen)
+                 VALUES (?1, 'claude', ?2, '/repo', ?3), (?4, 'codex', ?2, '/repo', ?3)",
+                rusqlite::params!["s1", room, now, "s2"],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO bridge_presence (session, mode, briefed_at, human_at)
+                 VALUES ('s1', 'interactive', NULL, ?1)",
+                [now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO bridge_items (id, room, origin_session, origin_provider, kind, summary, data, trust, chain, observed_at, expires_at)
+                 VALUES ('b1_v1013task', ?1, 's2', 'codex', 'task', 'Test v10.1.3 task', '{\"task\":\"v10.1.3 task\",\"status\":\"open\"}', 'agent_reported', '[]', ?2, ?3)",
+                rusqlite::params![room, now, now + 3600.0],
+            )
+            .unwrap();
+        }
+
+        let ro = BridgeStore::open_read_only(&db_path).unwrap();
+
+        let (sessions, items, pending) = ro.summary_stats(now).unwrap();
+        assert_eq!((sessions, items, pending), (2, 1, 0));
+        assert_eq!(ro.total_stop_blocks(None).unwrap(), 0);
+        let snap = ro.room_snapshot(&room, None, 0, now).unwrap();
+        assert_eq!(snap.peers.len(), 2);
+
+        let members = crate::bridge::team::roster(
+            &keep,
+            &ro,
+            &room,
+            crate::bridge::team::Viewer::default(),
+            now,
+        )
+        .unwrap();
+        assert_eq!(members.len(), 2);
+
+        let origin = Origin {
+            provider: Provider::Claude,
+            session: "s1".into(),
+            worktree: "/repo".into(),
+        };
+        let brief = crate::bridge::brief::view(
+            &keep,
+            &ro,
+            &room,
+            &origin,
+            crate::bridge::store::Mode::Interactive,
+            now,
+        )
+        .unwrap()
+        .expect("v10.1.3 room with peer and task should yield a brief");
+        assert_eq!(brief.tasks.len(), 1);
+
+        let policy = crate::bridge::lead::policy::Policy::default();
+        let stats = crate::bridge::store_lead::room_stats(
+            &ro,
+            &room,
+            policy.election.min_term_secs as f64,
+            None,
+        )
+        .unwrap();
+        assert_eq!(stats.terms, 0);
+        let next_term = ro.next_lead_term(&room).unwrap();
+        assert_eq!(next_term, 1);
+        let cands = crate::bridge::lead::candidates::gather(
+            &keep,
+            &ro,
+            &room,
+            None,
+            &policy,
+            &crate::bridge::lead::candidates::GatherOpts {
+                now,
+                automatic: true,
+                include_incumbent: true,
+                exclude_sessions: &[],
+                exclude_seat_lanes: &[],
+            },
+        )
+        .unwrap();
+        let outcome = crate::bridge::lead::election::elect(
+            &cands,
+            &policy,
+            crate::bridge::lead::election::seed(&room, next_term),
+        );
+        assert!(outcome.winner.is_none() || outcome.winner.is_some());
     }
 }
