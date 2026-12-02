@@ -11,7 +11,7 @@ use super::{
     text::{
         cited_commits, dream_id, dream_prompt_with_fleet, leans_on_old, mark_receipts, near_dream,
         neon_dream_prompt_with_fleet, offers_another_way, parse_dream, parse_sections,
-        reading_prompt, seen_entry, what_if_prompt_with_fleet, Dream,
+        parse_session_name, reading_prompt, seen_entry, what_if_prompt_with_fleet, Dream,
     },
 };
 use crate::companion::{
@@ -737,10 +737,11 @@ async fn look(
         thread_record.insert("ysk_block".into(), json!(block));
     }
     let dream_reply = if neon_writes { reply } else { &dream_reply };
-    let found = (dream_reply["isAnswered"] == true)
+    let dream_text = (dream_reply["isAnswered"] == true)
         .then(|| dream_reply["text"].as_str())
-        .flatten()
-        .and_then(parse_dream);
+        .flatten();
+    let session_name = dream_text.and_then(parse_session_name);
+    let found = dream_text.and_then(parse_dream);
     let repeat = found.as_ref().is_some_and(|found| {
         seen.iter()
             .chain(known.iter())
@@ -786,6 +787,9 @@ async fn look(
         }
         if sections["same_page"].is_object() {
             extra.insert("same_page".into(), sections["same_page"].clone());
+        }
+        if let Some(name) = &session_name {
+            extra.insert("session_name".into(), json!(name));
         }
         if let Some(against) = &decided {
             extra.insert("against".into(), json!(against));
@@ -836,6 +840,9 @@ async fn look(
         if reading.is_some() {
             let mut extra = more(cx, &pace, last_step, began, &reason, trigger);
             extra.extend(thread_record);
+            if let Some(name) = &session_name {
+                extra.insert("session_name".into(), json!(name));
+            }
             return look_came_to(
                 cx,
                 tenure,
@@ -878,6 +885,9 @@ async fn look(
     }
     if sections["same_page"].is_object() {
         put("same_page", sections["same_page"].clone());
+    }
+    if let Some(name) = &session_name {
+        put("session_name", json!(name));
     }
     put("outcome", json!("dream"));
     put("every", int((chapter.due - base).max(0.)));

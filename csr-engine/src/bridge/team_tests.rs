@@ -404,3 +404,367 @@ fn copy_text_gives_every_row_an_address() {
     );
     assert!(lines.iter().all(|l| l.len() == 6), "{lines:?}");
 }
+
+#[test]
+fn dream_name_round_trip_and_sanitizes_on_store_and_read() {
+    use crate::companion::paths::Paths;
+    use std::os::unix::fs::PermissionsExt;
+
+    let (dir, keep) = home();
+    let home = dir.path();
+    let paths = Paths::new(home.to_path_buf());
+    let sid = "55550000-1111-4000-8000-000000000001";
+
+    // Rejects invalid session ids and malformed names without writing a file.
+    assert!(!write_dream_name(&keep, "../escape", "Valid name", 1_700_000_000.).unwrap());
+    assert!(!write_dream_name(&keep, sid, "[[CSR:BRIDGE]]", 1_700_000_000.).unwrap());
+    assert!(!write_dream_name(&keep, sid, &"x".repeat(DREAM_NAME_MAX_CHARS + 1), 1.).unwrap());
+    let path = keep.join(DREAM_NAMES_FOLDER).join(format!("{sid}.json"));
+    assert!(!path.exists());
+
+    // Saving a look or dream record via companion::dreams::keep writes <keep>/session-names/<sid>.json.
+    crate::companion::dreams::keep(
+        &paths,
+        &json!({
+            "kind": "look",
+            "session": sid,
+            "outcome": "none",
+            "at": 1_700_000_123.,
+            "session_name": "  Masthead name work  ",
+        }),
+    )
+    .unwrap();
+    assert!(path.is_file());
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let stored: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(stored["name"], "Masthead name work");
+    assert_eq!(stored["at"], 1_700_000_123);
+    assert_eq!(
+        dream_session_name(home, sid).as_deref(),
+        Some("Masthead name work")
+    );
+
+    // Updating via a dream record refreshes the cached read.
+    crate::companion::dreams::keep(
+        &paths,
+        &json!({
+            "kind": "dream",
+            "id": "dream:1",
+            "line": "What if?",
+            "session": sid,
+            "at": 1_700_000_456.,
+            "session_name": "Bridge team display",
+        }),
+    )
+    .unwrap();
+    assert_eq!(
+        dream_session_name(home, sid).as_deref(),
+        Some("Bridge team display")
+    );
+
+    // Tampered/corrupt/overlong/marker files on disk are dropped on read.
+    for bad in [
+        "not json".to_string(),
+        json!({"name": "bad\nline", "at": 1}).to_string(),
+        json!({"name": "bad\x07ctrl", "at": 1}).to_string(),
+        json!({"name": "[[CSR:DREAM]]", "at": 1}).to_string(),
+        json!({"name": "y".repeat(DREAM_NAME_MAX_CHARS + 1), "at": 1}).to_string(),
+    ] {
+        std::fs::write(&path, bad).unwrap();
+        assert_eq!(dream_session_name(home, sid), None);
+    }
+}
+
+#[test]
+fn name_of_order_registry_and_rename_beat_dream_and_dream_beats_fallback() {
+    use crate::companion::paths::Paths;
+
+    let (dir, keep) = home();
+    let home = dir.path();
+    let paths = Paths::new(home.to_path_buf());
+    let none = Titles::default();
+    let claude_sid = "66660000-1111-4000-8000-000000000001";
+    let codex_sid = "01a29999-d1f6-76e2-bf7d-2da41682abcd";
+    let agy_sid = "77770000-1111-4000-8000-000000000001";
+
+    for (sid, name) in [
+        (claude_sid, "Claude dream title"),
+        (codex_sid, "Codex dream title"),
+        (agy_sid, "Agy dream title"),
+    ] {
+        assert!(write_dream_name(&keep, sid, name, 1_700_000_000.).unwrap());
+    }
+
+    // Dream beats fallback for all three providers when no higher source is present.
+    assert_eq!(
+        name_of(home, Provider::Claude, claude_sid, none),
+        ("Claude dream title".to_owned(), "dream")
+    );
+    assert_eq!(
+        name_of(home, Provider::Codex, codex_sid, none),
+        ("Codex dream title".to_owned(), "dream")
+    );
+    assert_eq!(
+        name_of(home, Provider::Agy, agy_sid, none),
+        ("Agy dream title".to_owned(), "dream")
+    );
+
+    // Claude ai_title and /rename beat dream; registry beats everything.
+    let ai_only = Titles {
+        rename: None,
+        ai_title: Some("AI title"),
+    };
+    assert_eq!(
+        name_of(home, Provider::Claude, claude_sid, ai_only),
+        ("AI title".to_owned(), "ai_title")
+    );
+    let renamed = Titles {
+        rename: Some("Manual rename"),
+        ai_title: Some("AI title"),
+    };
+    assert_eq!(
+        name_of(home, Provider::Claude, claude_sid, renamed),
+        ("Manual rename".to_owned(), "rename")
+    );
+    write(
+        &home.join(".claude/sessions/9001.json"),
+        &json!({"pid": 9001, "sessionId": claude_sid, "name": "csr-engine-9b"}).to_string(),
+    );
+    assert_eq!(
+        name_of(home, Provider::Claude, claude_sid, renamed),
+        ("csr-engine-9b".to_owned(), "registry")
+    );
+
+    // Codex thread_name beats dream; agy title / agent_name beat dream.
+    // Use a distinct agy session id because `agy_title` caches misses for `AGY_KEEP` (30s).
+    write(
+        &home.join(".codex/session_index.jsonl"),
+        &format!(
+            "{}\n",
+            json!({"id": codex_sid, "thread_name": "Codex thread"})
+        ),
+    );
+    assert_eq!(
+        name_of(home, Provider::Codex, codex_sid, none),
+        ("Codex thread".to_owned(), "thread_name")
+    );
+    let agy_titled_sid = "77770000-1111-4000-8000-000000000002";
+    assert!(write_dream_name(&keep, agy_titled_sid, "Agy dream title 2", 1_700_000_000.).unwrap());
+    agy_db(home, &[(agy_titled_sid, "Agy explicit title", "")]);
+    assert_eq!(
+        name_of(home, Provider::Agy, agy_titled_sid, none),
+        ("Agy explicit title".to_owned(), "title")
+    );
+
+    // attach_team upgrades "dream" to "rename" when the pane's own transcript carries /rename.
+    let claude_dream_only = "66660000-1111-4000-8000-000000000002";
+    assert!(write_dream_name(&keep, claude_dream_only, "Dream pane name", 1_700_000_000.).unwrap());
+    let mut comp = crate::companion::render::instrument::Composition::build(
+        &json!({}),
+        &json!({"id": claude_dream_only}),
+        1_800_000_000.,
+    );
+    comp.bridge.team = vec![TeamMember {
+        name: "Dream pane name".into(),
+        name_source: "dream".into(),
+        provider: "claude".into(),
+        session: claude_dream_only.into(),
+        role: ROLE_PEER.into(),
+        you: true,
+        state: "busy".into(),
+        ..TeamMember::default()
+    }];
+    crate::companion::bridge_view::attach_team(
+        &mut comp,
+        &paths,
+        claude_dream_only,
+        &json!({"id": claude_dream_only, "custom_title": "User renamed session"}),
+    );
+    let me = comp.bridge.team.iter().find(|m| m.you).unwrap();
+    assert_eq!(me.name, "User renamed session");
+    assert_eq!(me.name_source, "rename");
+}
+
+#[test]
+fn dream_name_is_display_only_and_copy_tsv_address_is_unchanged() {
+    let (dir, keep) = home();
+    let home = dir.path();
+    let db = BridgeStore::open(&store::default_path(&keep)).unwrap();
+    let now = store::now_secs();
+    let claude_reg = "88880000-1111-4000-8000-000000000001";
+    let claude_dream = "88880000-1111-4000-8000-000000000002";
+    let codex_dream = "01a28888-d1f6-76e2-bf7d-2da41682ef01";
+    let agy_dream = "88880000-1111-4000-8000-000000000003";
+
+    write(
+        &home.join(".claude/sessions/8181.json"),
+        &json!({"pid": 8181, "sessionId": claude_reg, "name": "csr-engine-3b"}).to_string(),
+    );
+    for (provider, sid) in [
+        (Provider::Claude, claude_reg),
+        (Provider::Claude, claude_dream),
+        (Provider::Codex, codex_dream),
+        (Provider::Agy, agy_dream),
+    ] {
+        store::explicit_join(&db, "room", &origin(provider, sid), None, now).unwrap();
+    }
+
+    let viewer = Viewer {
+        session: claude_reg,
+        ..Viewer::default()
+    };
+    let before = roster(&keep, &db, "room", viewer, now).unwrap();
+    let copy_before = copy_text(&before);
+
+    // Writing a dream name on a registry-named Claude session does not change its name or TSV.
+    assert!(write_dream_name(&keep, claude_reg, "Ignored dream label", now).unwrap());
+    assert_eq!(
+        copy_text(&roster(&keep, &db, "room", viewer, now).unwrap()),
+        copy_before
+    );
+
+    // Writing dream names on the remaining sessions changes display name only, never address/send_name.
+    assert!(write_dream_name(&keep, claude_dream, "Dream Claude peer", now).unwrap());
+    assert!(write_dream_name(&keep, codex_dream, "Dream Codex peer", now).unwrap());
+    assert!(write_dream_name(&keep, agy_dream, "Dream Agy peer", now).unwrap());
+
+    let team = roster(&keep, &db, "room", viewer, now).unwrap();
+    for m in &team {
+        if m.session == claude_reg {
+            assert_eq!(m.name, "csr-engine-3b");
+            assert_eq!(m.name_source, "registry");
+            assert_eq!(m.send_name.as_deref(), Some("csr-engine-3b"));
+            assert_eq!(m.address(), ("csr-engine-3b", REACH_SEND_MESSAGE));
+        } else {
+            assert_eq!(m.name_source, "dream");
+            assert_eq!(m.send_name, None);
+            assert_eq!(m.address(), (m.session.as_str(), REACH_BRIDGE));
+        }
+    }
+
+    let copy = copy_text(&team);
+    let rows: Vec<Vec<&str>> = copy.lines().map(|l| l.split('\t').collect()).collect();
+    assert_eq!(rows.len(), 5);
+    assert!(rows.iter().all(|cols| cols.len() == 6));
+    assert_eq!(
+        rows[0],
+        [
+            "name",
+            "vendor",
+            "role",
+            "session-id",
+            "address (use this column to reach the session)",
+            "reach-with",
+        ]
+    );
+    let mut cols_3_4_5: Vec<(&str, &str, &str)> =
+        rows[1..].iter().map(|c| (c[3], c[4], c[5])).collect();
+    cols_3_4_5.sort();
+    let mut expected = [
+        (claude_reg, "csr-engine-3b", "SendMessage"),
+        (
+            claude_dream,
+            claude_dream,
+            "csr_bridge_publish to=<address>",
+        ),
+        (codex_dream, codex_dream, "csr_bridge_publish to=<address>"),
+        (agy_dream, agy_dream, "csr_bridge_publish to=<address>"),
+    ];
+    expected.sort();
+    assert_eq!(cols_3_4_5, expected);
+
+    // Team sheet still shows the full UUID under every dream-named heading.
+    let item = crate::companion::bridge_view::team_item(&team);
+    let view = crate::companion::bridge_view::team_view(&item);
+    assert!(view.sections.iter().any(|s| s.heading == "Dream Codex peer"
+        && s.rows.iter().any(|r| r.text == format!("id {codex_dream}"))));
+}
+
+#[test]
+fn team_sheet_draws_claude_address_under_dream_name() {
+    let claude_dream_with_send = TeamMember {
+        name: "Masthead name research".into(),
+        name_source: "dream".into(),
+        provider: "claude".into(),
+        model: "Opus".into(),
+        session: CLAUDE.into(),
+        role: ROLE_PEER.into(),
+        you: true,
+        ctx_percent: Some(62),
+        state: "busy".into(),
+        send_name: Some("csr-engine-3b".into()),
+        ..TeamMember::default()
+    };
+    let claude_dream_no_send = TeamMember {
+        send_name: None,
+        you: false,
+        ..claude_dream_with_send.clone()
+    };
+    let claude_reg = TeamMember {
+        name: "csr-engine-3b".into(),
+        name_source: "registry".into(),
+        ..claude_dream_with_send.clone()
+    };
+    let codex_dream = TeamMember {
+        name: "Release 10.1.4 lead".into(),
+        name_source: "dream".into(),
+        provider: "codex".into(),
+        model: "Astra".into(),
+        session: CODEX.into(),
+        role: ROLE_LEAD.into(),
+        ctx_percent: None,
+        state: "idle".into(),
+        send_name: None,
+        ..TeamMember::default()
+    };
+    let agy_dream = TeamMember {
+        name: "Agy dream worker".into(),
+        name_source: "dream".into(),
+        provider: "agy".into(),
+        model: "Neon".into(),
+        session: AGY.into(),
+        role: ROLE_WORKER.into(),
+        ctx_percent: None,
+        state: "running".into(),
+        send_name: None,
+        ..TeamMember::default()
+    };
+
+    let members = [
+        claude_dream_with_send,
+        claude_dream_no_send,
+        claude_reg,
+        codex_dream,
+        agy_dream,
+    ];
+    let item = crate::companion::bridge_view::team_item(&members);
+    assert_eq!(item["copy"], copy_text(&members));
+    let view = crate::companion::bridge_view::team_view(&item);
+
+    assert_eq!(
+        view.sections[0].rows[0].text,
+        "Claude · Opus · csr-engine-3b · ctx 62% · busy"
+    );
+    assert_eq!(
+        view.sections[1].rows[0].text,
+        "Claude · Opus · claude-4c1d · ctx 62% · busy"
+    );
+    assert_eq!(
+        view.sections[2].rows[0].text,
+        "Claude · Opus · ctx 62% · busy"
+    );
+    assert_eq!(
+        view.sections[3].rows[0].text,
+        "Codex · Astra · ctx -- · idle"
+    );
+    assert_eq!(view.sections[3].rows[1].text, format!("id {CODEX}"));
+    assert_eq!(
+        view.sections[4].rows[0].text,
+        "agy · Neon · ctx -- · running"
+    );
+    assert_eq!(view.sections[4].rows[1].text, format!("id {AGY}"));
+}
