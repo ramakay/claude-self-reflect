@@ -149,7 +149,7 @@ fn mode_from_argv(argv: &[String]) -> Mode {
 }
 
 #[cfg(target_os = "macos")]
-fn process_argv(pid: u32) -> Option<Vec<String>> {
+pub(super) fn process_argv(pid: u32) -> Option<Vec<String>> {
     let pid_c = libc::c_int::try_from(pid).ok()?;
     if pid_c <= 0 {
         return None;
@@ -219,7 +219,7 @@ fn parse_procargs2(buf: &[u8]) -> Option<Vec<String>> {
 }
 
 #[cfg(target_os = "linux")]
-fn process_argv(pid: u32) -> Option<Vec<String>> {
+pub(super) fn process_argv(pid: u32) -> Option<Vec<String>> {
     if pid == 0 {
         return None;
     }
@@ -236,7 +236,7 @@ fn process_argv(pid: u32) -> Option<Vec<String>> {
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-fn process_argv(_pid: u32) -> Option<Vec<String>> {
+pub(super) fn process_argv(_pid: u32) -> Option<Vec<String>> {
     None
 }
 
