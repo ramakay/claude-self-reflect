@@ -294,7 +294,7 @@ pub struct RoomSnapshot {
 /// Thread-safe handle to `<keep>/bridge.db`.
 pub struct BridgeStore {
     path: PathBuf,
-    conn: Mutex<Connection>,
+    conn: Mutex<read_only::OwnedConn>,
 }
 
 fn enable_wal(conn: &Connection, busy: Duration) -> Result<()> {
@@ -477,7 +477,7 @@ impl BridgeStore {
         tighten_db_files(path);
         Ok(Self {
             path: path.to_path_buf(),
-            conn: Mutex::new(conn),
+            conn: Mutex::new(read_only::OwnedConn::live(conn)),
         })
     }
 
@@ -487,7 +487,7 @@ impl BridgeStore {
 
     pub(super) fn with_conn<T>(&self, f: impl FnOnce(&mut Connection) -> Result<T>) -> Result<T> {
         let mut guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        f(&mut guard)
+        f(&mut guard.conn)
     }
 
     /// Return whether this join enrolled or refreshed the session.

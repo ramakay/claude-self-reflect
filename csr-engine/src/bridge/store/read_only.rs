@@ -1,3 +1,4 @@
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
@@ -6,6 +7,20 @@ use anyhow::{bail, Context, Result};
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 
 use super::{BridgeStore, DEFAULT_BUSY};
+
+pub(super) struct OwnedConn {
+    pub(super) conn: Connection,
+    _snapshot: Option<tempfile::NamedTempFile>,
+}
+
+impl OwnedConn {
+    pub(super) fn live(conn: Connection) -> Self {
+        Self {
+            conn,
+            _snapshot: None,
+        }
+    }
+}
 
 const REQUIRED_TABLES: &[&str] = &[
     "bridge_sessions",
@@ -27,16 +42,16 @@ impl BridgeStore {
 
     /// Open an existing `bridge.db` strictly read-only with an explicit busy timeout.
     pub fn open_read_only_with_busy(path: &Path, busy: Duration) -> Result<Self> {
-        let conn = open_conn_read_only(path, busy)?;
-        verify_read_only_schema(&conn, path)?;
+        let owned = open_conn_read_only(path, busy)?;
+        verify_read_only_schema(&owned.conn, path)?;
         Ok(Self {
             path: path.to_path_buf(),
-            conn: Mutex::new(conn),
+            conn: Mutex::new(owned),
         })
     }
 }
 
-fn open_conn_read_only(path: &Path, busy: Duration) -> Result<Connection> {
+fn open_conn_read_only(path: &Path, busy: Duration) -> Result<OwnedConn> {
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
         | OpenFlags::SQLITE_OPEN_NO_MUTEX
         | OpenFlags::SQLITE_OPEN_URI;
@@ -44,7 +59,7 @@ fn open_conn_read_only(path: &Path, busy: Duration) -> Result<Connection> {
         .with_context(|| format!("opening {} read-only", path.display()))?;
     conn.busy_timeout(busy)?;
     match probe_readable(&conn) {
-        Ok(()) => Ok(conn),
+        Ok(()) => Ok(OwnedConn::live(conn)),
         Err(err) if is_readonly_wal_open_error(&err) => {
             if !wal_is_absent_or_empty(path) {
                 return Err(err).with_context(|| {
@@ -55,16 +70,54 @@ fn open_conn_read_only(path: &Path, busy: Duration) -> Result<Connection> {
                 });
             }
             drop(conn);
-            let uri = sqlite_immutable_uri(path)?;
-            let ro_conn = Connection::open_with_flags(&uri, flags)
-                .with_context(|| format!("opening {} read-only (immutable)", path.display()))?;
-            ro_conn.busy_timeout(busy)?;
-            probe_readable(&ro_conn)
-                .with_context(|| format!("probing {} read-only (immutable)", path.display()))?;
-            Ok(ro_conn)
+            open_private_temp_snapshot(path, flags, busy)
         }
         Err(err) => Err(err).with_context(|| format!("probing {} read-only", path.display())),
     }
+}
+
+fn open_private_temp_snapshot(path: &Path, flags: OpenFlags, busy: Duration) -> Result<OwnedConn> {
+    let mut tmp = tempfile::Builder::new()
+        .prefix("csr-bridge-ro-")
+        .suffix(".db")
+        .tempfile()
+        .context("creating private temp snapshot")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o600))?;
+    }
+    let mut src = std::fs::File::open(path)
+        .with_context(|| format!("opening {} for snapshot", path.display()))?;
+    std::io::copy(&mut src, tmp.as_file_mut())
+        .with_context(|| format!("copying {} to private temp snapshot", path.display()))?;
+    tmp.as_file_mut().flush()?;
+    drop(src);
+
+    if !wal_is_absent_or_empty(path) {
+        drop(tmp);
+        let retry_conn = Connection::open_with_flags(path, flags)
+            .with_context(|| format!("retrying {} read-only", path.display()))?;
+        retry_conn.busy_timeout(busy)?;
+        probe_readable(&retry_conn)
+            .with_context(|| format!("probing {} read-only after WAL appeared", path.display()))?;
+        return Ok(OwnedConn::live(retry_conn));
+    }
+
+    let uri = sqlite_immutable_uri(tmp.path())?;
+    let ro_conn = Connection::open_with_flags(&uri, flags).with_context(|| {
+        format!(
+            "opening private snapshot {} read-only (immutable)",
+            tmp.path().display()
+        )
+    })?;
+    ro_conn.busy_timeout(busy)?;
+    probe_readable(&ro_conn)
+        .with_context(|| format!("probing private snapshot {}", tmp.path().display()))?;
+    Ok(OwnedConn {
+        conn: ro_conn,
+        _snapshot: Some(tmp),
+    })
 }
 
 fn probe_readable(conn: &Connection) -> rusqlite::Result<()> {
@@ -375,5 +428,74 @@ mod tests {
         let msg = format!("{err:#}");
         assert!(msg.contains("older schema"), "unexpected error: {msg}");
         assert!(msg.contains("origin_worktree"), "unexpected error: {msg}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_read_only_clean_closed_uses_private_temp_snapshot_not_live_file() {
+        use std::os::unix::fs::PermissionsExt;
+
+        if is_root() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let keep = dir.path().join("keep");
+        let db_path = default_path(&keep);
+        let room = room_id("/repo");
+        let now = now_secs();
+
+        let writer = populate_sample_db(&db_path, &room, now);
+        drop(writer);
+
+        let restore = chmod_readonly_bundle(&keep, &db_path);
+        let ro = BridgeStore::open_read_only(&db_path).unwrap();
+        let opened = ro
+            .with_conn(|c| Ok(c.path().map(PathBuf::from)))
+            .unwrap()
+            .expect("opened db path");
+        assert_ne!(
+            opened,
+            db_path.canonicalize().unwrap(),
+            "must never open live bridge.db immutable"
+        );
+        assert!(opened.exists(), "temp snapshot should exist while open");
+        assert_eq!(
+            std::fs::metadata(&opened).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        drop(restore);
+        let concurrent_writer = BridgeStore::open(&db_path).unwrap();
+        concurrent_writer
+            .publish(
+                PublishRequest {
+                    room: room.to_string(),
+                    origin: Origin {
+                        provider: Provider::Claude,
+                        session: "active-session".into(),
+                        worktree: "/repo".into(),
+                    },
+                    kind: ItemKind::Decision,
+                    summary: "Concurrent second decision".into(),
+                    data: json!({}),
+                    to: None,
+                    body: None,
+                    enforce_body_cap: true,
+                    trust: Trust::AgentReported,
+                    event_key: "evt-ro-2".into(),
+                    caused_by: None,
+                    observed_at: now + 1.0,
+                    ttl_secs: None,
+                },
+                None,
+            )
+            .unwrap();
+        assert_eq!(ro.summary_stats(now).unwrap().1, 1);
+
+        drop(ro);
+        assert!(
+            !opened.exists(),
+            "temp snapshot should be deleted when store drops"
+        );
     }
 }
