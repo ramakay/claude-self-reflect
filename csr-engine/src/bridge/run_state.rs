@@ -275,6 +275,23 @@ pub fn identity_with_store(
     db: &BridgeStore,
     explicit: Option<&str>,
 ) -> Result<(String, Origin)> {
+    identity_inner(w, db, explicit, false)
+}
+
+pub fn identity_read_only(
+    w: &Path,
+    db: &BridgeStore,
+    explicit: Option<&str>,
+) -> Result<(String, Origin)> {
+    identity_inner(w, db, explicit, true)
+}
+
+fn identity_inner(
+    w: &Path,
+    db: &BridgeStore,
+    explicit: Option<&str>,
+    read_only: bool,
+) -> Result<(String, Origin)> {
     let (room, worktree) = scope::resolve_room(w, Instant::now() + crate::process::GIT_TIMEOUT)
         .context("worktree has no bridge room")?;
     let origin = if let Some(spec) = explicit {
@@ -308,7 +325,12 @@ pub fn identity_with_store(
         }
         origin
     } else {
-        match scope::bind_mcp(db) {
+        let bind = if read_only {
+            scope::lookup_mcp(db)
+        } else {
+            scope::bind_mcp(db)
+        };
+        match bind {
             scope::BindResult::Bound(b) if b.room == room => b.origin,
             _ => anyhow::bail!(
                 "no enrolled provider ancestor in this room; specify --lead provider:session"

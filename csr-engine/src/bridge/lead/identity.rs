@@ -88,11 +88,18 @@ pub(super) fn safe_effort(raw: &str) -> Option<String> {
     Some(trimmed)
 }
 
+#[cfg(test)]
+thread_local! {
+    static OBSERVE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub(in crate::bridge) fn observe(
     db: &BridgeStore,
     origin: &Origin,
     model: Option<&str>,
 ) -> Result<()> {
+    #[cfg(test)]
+    OBSERVE_CALLS.with(|c| c.set(c.get() + 1));
     let Some(model) = model.and_then(safe_model) else {
         return Ok(());
     };
@@ -350,7 +357,9 @@ pub(super) fn recover_claude_with_keep(
         }
     }
     if let Some(ref model) = found {
-        let _ = observe(db, origin, Some(model));
+        if !db.is_read_only() {
+            let _ = observe(db, origin, Some(model));
+        }
     }
     Ok(found)
 }
@@ -395,4 +404,52 @@ pub(crate) fn load_with_keep(
         info.model = Some(model);
     }
     Ok(info)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn r2_f4_recover_claude_on_read_only_store_skips_model_cache_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let keep = dir.path().join("keep");
+        let db_path = crate::bridge::store::default_path(&keep);
+        let usage_dir = keep.join(crate::companion::usage::FOLDER);
+        std::fs::create_dir_all(&usage_dir).unwrap();
+        std::fs::write(
+            usage_dir.join("s-ro-model.json"),
+            r#"{"model":{"id":"claude-opus-4-6"}}"#,
+        )
+        .unwrap();
+        {
+            let rw = BridgeStore::open(&db_path).unwrap();
+            crate::bridge::store::explicit_join(
+                &rw,
+                "r_test",
+                &Origin {
+                    provider: Provider::Claude,
+                    session: "s-ro-model".into(),
+                    worktree: "/repo".into(),
+                },
+                None,
+                100.0,
+            )
+            .unwrap();
+        }
+        let ro = BridgeStore::open_read_only(&db_path).unwrap();
+        let origin = Origin {
+            provider: Provider::Claude,
+            session: "s-ro-model".into(),
+            worktree: "/repo".into(),
+        };
+        OBSERVE_CALLS.with(|c| c.set(0));
+        let model = recover_claude_with_keep(&ro, Some(&keep), None, &origin).unwrap();
+        assert_eq!(model.as_deref(), Some("claude-opus-4-6"));
+        assert_eq!(
+            OBSERVE_CALLS.with(std::cell::Cell::get),
+            0,
+            "recover_claude_with_keep must not call observe on a read-only store"
+        );
+    }
 }

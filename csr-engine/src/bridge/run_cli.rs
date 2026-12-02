@@ -664,7 +664,7 @@ fn brief_output(keep: &Path, cwd: &Path, session: Option<&str>, json: bool) -> R
         });
     }
     let db = st::BridgeStore::open_read_only(&db_path)?;
-    let (room, origin) = state::identity_with_store(cwd, &db, session)?;
+    let (room, origin) = state::identity_read_only(cwd, &db, session)?;
     let mode = db
         .with_conn(|c| st::read_presence_conn(c, &room))?
         .into_iter()

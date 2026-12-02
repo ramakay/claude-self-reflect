@@ -48,6 +48,11 @@ impl BridgeStore {
             conn: Mutex::new(owned),
         })
     }
+
+    pub(crate) fn is_read_only(&self) -> bool {
+        self.with_conn(|c| Ok(c.is_readonly("main").unwrap_or(false)))
+            .unwrap_or(false)
+    }
 }
 
 fn open_conn_read_only(path: &Path, busy: Duration) -> Result<OwnedConn> {

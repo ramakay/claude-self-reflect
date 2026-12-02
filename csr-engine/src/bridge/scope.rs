@@ -448,6 +448,15 @@ pub const UNBOUND_HELP: &str = "Session is not bound to the CSR bridge. Enable t
 
 /// Bind the current MCP process dynamically on each tool call.
 pub fn bind_mcp(store: &BridgeStore) -> BindResult {
+    bind_mcp_from_env(store, true)
+}
+
+/// Read-only identity lookup for CLI previews: never upserts, touches, or reaps.
+pub fn lookup_mcp(store: &BridgeStore) -> BindResult {
+    bind_mcp_from_env(store, false)
+}
+
+fn bind_mcp_from_env(store: &BridgeStore, allow_writes: bool) -> BindResult {
     let chain = ancestor_chain(current_ppid());
     let claude_dir = crate::claude_sessions::sessions_dir();
     let claude_env = std::env::var("CLAUDE_CODE_SESSION_ID")
@@ -456,13 +465,34 @@ pub fn bind_mcp(store: &BridgeStore) -> BindResult {
         .filter(|s| !s.is_empty());
     let cwd = std::env::current_dir().ok();
     let now = super::store::now_secs();
-    bind_mcp_with(
+    bind_mcp_core(
         store,
         &chain,
         claude_dir.as_deref(),
         claude_env.as_deref(),
         cwd.as_deref(),
         now,
+        allow_writes,
+    )
+}
+
+/// Read-only injectable identity lookup for tests and previews.
+pub fn lookup_mcp_with(
+    store: &BridgeStore,
+    chain: &[ProcInfo],
+    claude_sessions_dir: Option<&Path>,
+    claude_env_sid: Option<&str>,
+    fallback_cwd: Option<&Path>,
+    now: f64,
+) -> BindResult {
+    bind_mcp_core(
+        store,
+        chain,
+        claude_sessions_dir,
+        claude_env_sid,
+        fallback_cwd,
+        now,
+        false,
     )
 }
 
@@ -474,6 +504,26 @@ pub fn bind_mcp_with(
     claude_env_sid: Option<&str>,
     fallback_cwd: Option<&Path>,
     now: f64,
+) -> BindResult {
+    bind_mcp_core(
+        store,
+        chain,
+        claude_sessions_dir,
+        claude_env_sid,
+        fallback_cwd,
+        now,
+        true,
+    )
+}
+
+fn bind_mcp_core(
+    store: &BridgeStore,
+    chain: &[ProcInfo],
+    claude_sessions_dir: Option<&Path>,
+    claude_env_sid: Option<&str>,
+    fallback_cwd: Option<&Path>,
+    now: f64,
+    allow_writes: bool,
 ) -> BindResult {
     // An unenrolled inner agent cannot use an outer agent's identity. On a
     // shared Codex host, request metadata also selects the thread on that host.
@@ -499,12 +549,14 @@ pub fn bind_mcp_with(
                             ),
                         };
                     }
-                    let _ = store.touch_session(
-                        &cs.session_id,
-                        Some(proc.pid),
-                        Some(proc.started_at_us),
-                        now,
-                    );
+                    if allow_writes {
+                        let _ = store.touch_session(
+                            &cs.session_id,
+                            Some(proc.pid),
+                            Some(proc.started_at_us),
+                            now,
+                        );
+                    }
                     return BindResult::Bound(BoundCaller {
                         room: existing.room,
                         origin: Origin {
@@ -534,7 +586,7 @@ pub fn bind_mcp_with(
                         muted_until: None,
                         left_at: None,
                     };
-                    if matches!(store.upsert_session(&rec, false), Ok(true)) {
+                    if !allow_writes || matches!(store.upsert_session(&rec, false), Ok(true)) {
                         return BindResult::Bound(BoundCaller {
                             room,
                             origin: Origin {
@@ -561,12 +613,14 @@ pub fn bind_mcp_with(
                 }
                 match row.agent_started_at {
                     Some(started) if started == proc.started_at_us => {
-                        let _ = store.touch_session(
-                            &row.session,
-                            Some(proc.pid),
-                            Some(proc.started_at_us),
-                            now,
-                        );
+                        if allow_writes {
+                            let _ = store.touch_session(
+                                &row.session,
+                                Some(proc.pid),
+                                Some(proc.started_at_us),
+                                now,
+                            );
+                        }
                         return BindResult::Bound(BoundCaller {
                             room: row.room,
                             origin: Origin {
@@ -579,7 +633,9 @@ pub fn bind_mcp_with(
                     _ => {
                         // PID was reused by a different process (or row lacked start time):
                         // Reap it after rechecking its current binding under the write lock.
-                        let _ = store.reap_dead_sessions(Some(&row.room), now);
+                        if allow_writes {
+                            let _ = store.reap_dead_sessions(Some(&row.room), now);
+                        }
                     }
                 }
             }
@@ -590,10 +646,17 @@ pub fn bind_mcp_with(
     // first use. Never use the server's startup environment or cwd for this.
     if let Some((proc, Provider::Codex)) = host {
         if let Some(thread) = super::codex::host::request_thread() {
-            return bind_codex_first_call(store, proc, &thread, now, || {
-                let codex_home = crate::hooks::install_codex::codex_home(&dirs::home_dir()?);
-                super::codex::host::thread_cwd(&codex_home, &thread)
-            });
+            return bind_codex_first_call(
+                store,
+                proc,
+                &thread,
+                now,
+                || {
+                    let codex_home = crate::hooks::install_codex::codex_home(&dirs::home_dir()?);
+                    super::codex::host::thread_cwd(&codex_home, &thread)
+                },
+                allow_writes,
+            );
         }
     }
 
@@ -631,7 +694,7 @@ pub fn bind_mcp_with(
                     muted_until: None,
                     left_at: None,
                 };
-                if matches!(store.upsert_session(&rec, false), Ok(true)) {
+                if !allow_writes || matches!(store.upsert_session(&rec, false), Ok(true)) {
                     return BindResult::Bound(BoundCaller {
                         room,
                         origin: Origin {
@@ -656,6 +719,7 @@ fn bind_codex_first_call(
     thread: &str,
     now: f64,
     thread_cwd: impl FnOnce() -> Option<PathBuf>,
+    allow_writes: bool,
 ) -> BindResult {
     let unbound = |reason: &str| BindResult::Unbound {
         reason: reason.into(),
@@ -705,7 +769,7 @@ fn bind_codex_first_call(
         muted_until: None,
         left_at: None,
     };
-    if !matches!(store.claim_mcp_session(&rec), Ok(true)) {
+    if allow_writes && !matches!(store.claim_mcp_session(&rec), Ok(true)) {
         return unbound(UNBOUND_HELP);
     }
     BindResult::Bound(BoundCaller {
@@ -752,7 +816,7 @@ mod tests {
             std::fs::create_dir(&cwd).unwrap();
             init_git_repo(&cwd);
             let BindResult::Bound(caller) =
-                bind_codex_first_call(&store, &proc, thread, 10., || Some(cwd.clone()))
+                bind_codex_first_call(&store, &proc, thread, 10., || Some(cwd.clone()), true)
             else {
                 panic!("first call should enroll its own thread");
             };
@@ -781,7 +845,7 @@ mod tests {
         std::fs::create_dir(&repo).unwrap();
         init_git_repo(&repo);
         let call = |proc: &ProcInfo, thread, cwd: Option<PathBuf>| {
-            bind_codex_first_call(&store, proc, thread, 20., || cwd)
+            bind_codex_first_call(&store, proc, thread, 20., || cwd, true)
         };
 
         assert!(matches!(
@@ -1176,6 +1240,104 @@ mod tests {
         assert_eq!(
             agent_process_from_chain_strict(&chain_codex, Provider::Codex),
             Some((8262, 20))
+        );
+    }
+
+    #[test]
+    fn r2_f4_lookup_mcp_binds_unenrolled_claude_pid_read_only_without_writes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        init_git_repo(&repo);
+        let claude_dir = tmp.path().join("claude-sessions");
+        std::fs::create_dir_all(&claude_dir).unwrap();
+        std::fs::write(
+            claude_dir.join("12345.json"),
+            serde_json::json!({
+                "pid": 12345,
+                "sessionId": "unenrolled-claude-1",
+                "cwd": repo.to_string_lossy(),
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let db_path = tmp.path().join("bridge.db");
+        let room = room_id(&repo.join(".git").to_string_lossy());
+        {
+            let rw = BridgeStore::open(&db_path).unwrap();
+            rw.upsert_session(
+                &SessionRecord {
+                    session: "enrolled-claude-1".into(),
+                    provider: Provider::Claude,
+                    room,
+                    worktree: repo.to_string_lossy().into_owned(),
+                    agent_pid: Some(22345),
+                    agent_started_at: Some(900),
+                    last_seen: 100.0,
+                    muted_until: None,
+                    left_at: None,
+                },
+                true,
+            )
+            .unwrap();
+        }
+
+        let ro = BridgeStore::open_read_only(&db_path).unwrap();
+        let chain_unenrolled = vec![ProcInfo {
+            pid: 12345,
+            ppid: 1,
+            started_at_us: 500,
+            comm: "claude".into(),
+        }];
+        let res = lookup_mcp_with(
+            &ro,
+            &chain_unenrolled,
+            Some(&claude_dir),
+            None,
+            Some(&repo),
+            200.0,
+        );
+        match res {
+            BindResult::Bound(b) => assert_eq!(b.origin.session, "unenrolled-claude-1"),
+            other => panic!("expected Bound for unenrolled claude pid, got {other:?}"),
+        }
+        drop(ro);
+
+        let rw = BridgeStore::open(&db_path).unwrap();
+        let res_rw = lookup_mcp_with(
+            &rw,
+            &chain_unenrolled,
+            Some(&claude_dir),
+            None,
+            Some(&repo),
+            200.0,
+        );
+        assert!(matches!(res_rw, BindResult::Bound(_)));
+        assert!(
+            rw.session_by_id("unenrolled-claude-1").unwrap().is_none(),
+            "lookup_mcp_with must not upsert unenrolled session"
+        );
+
+        let chain_enrolled = vec![ProcInfo {
+            pid: 22345,
+            ppid: 1,
+            started_at_us: 900,
+            comm: "claude".into(),
+        }];
+        let res_enrolled = lookup_mcp_with(
+            &rw,
+            &chain_enrolled,
+            Some(&claude_dir),
+            None,
+            Some(&repo),
+            200.0,
+        );
+        assert!(matches!(res_enrolled, BindResult::Bound(_)));
+        let after = rw.session_by_id("enrolled-claude-1").unwrap().unwrap();
+        assert_eq!(
+            after.last_seen, 100.0,
+            "lookup_mcp_with must not write heartbeat last_seen"
         );
     }
 }
