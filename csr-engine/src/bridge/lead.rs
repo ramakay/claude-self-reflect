@@ -1123,7 +1123,6 @@ fn announce(
         .lines()
         .next()
         .context("missing handoff summary")?;
-    let key = format!("lead-moved:{}", state.since.to_bits());
     let notice = PublishRequest {
         room: caller.room.clone(),
         origin: caller.origin.clone(),
@@ -1138,13 +1137,13 @@ fn announce(
         body: None,
         enforce_body_cap: true,
         trust: Trust::Observed,
-        event_key: key.clone(),
+        event_key: format!("lead-moved:{}", state.since.to_bits()),
         caused_by: None,
         observed_at: state.since,
         ttl_secs: None,
     };
     let now = store::now_secs();
-    db.publish_at(notice.clone(), Some(keep), None, now)?;
+    db.publish_at(notice, Some(keep), None, now)?;
     for run in runs
         .iter()
         .filter(|r| in_progress(r) && state.launchers.contains_key(&r.id))
@@ -1152,22 +1151,11 @@ fn announce(
         let Some(sid) = &run.conversation else {
             continue;
         };
-        if !state.automatic {
-            let launcher = &state.launchers[&run.id];
-            let parent = item::item_id(&run.room, &launcher.session, ItemKind::Task, &run.task_key);
-            db.publish_at(
-                PublishRequest {
-                    event_key: format!("{key}:{}", run.id),
-                    to: Some(sid.clone()),
-                    caused_by: (launcher.session != caller.origin.session).then_some(parent),
-                    ..notice.clone()
-                },
-                Some(keep),
-                None,
-                now,
-            )?;
-        }
         super::runs::set_roles(db, &run.id, &caller.origin, run.provider, sid)?;
+        let launcher = &state.launchers[&run.id];
+        if launcher.session != caller.origin.session {
+            super::runs::set_roles(db, &run.id, launcher, run.provider, sid)?;
+        }
     }
     state.announced = true;
     save(keep, &caller.room, state)

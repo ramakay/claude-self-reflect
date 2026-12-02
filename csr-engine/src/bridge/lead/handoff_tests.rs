@@ -674,3 +674,62 @@ fn h1_failed_flush_keeps_pending_and_ack_checks_term_provider_session() {
         "successful flush must mark session briefed"
     );
 }
+
+#[test]
+fn h4_manual_take_with_multiple_live_runs_posts_one_decision_item() {
+    let h = Harness::new();
+    let old = h.origin(Provider::Claude, "h4-old-lead");
+    h.join_live(&old, store::Mode::Interactive, h.now - 1200.);
+    h.save_lead(&old, h.now - 1200., false, false);
+
+    let w1 = h.origin(Provider::Agy, "h4-worker-1");
+    let w2 = h.origin(Provider::Agy, "h4-worker-2");
+    h.join_live(&w1, store::Mode::Headless, h.now - 1200.);
+    h.join_live(&w2, store::Mode::Headless, h.now - 1200.);
+    let r1 = h.register_waiting_run(&old, "00000000-0000-0000-0000-000000000401", &w1.session);
+    let r2 = h.register_waiting_run(&old, "00000000-0000-0000-0000-000000000402", &w2.session);
+
+    let taker = h.origin(Provider::Agy, "h4-new-lead");
+    let taker_chain = h.join_live(&taker, store::Mode::Interactive, h.now);
+    take(
+        &h.keep,
+        &h.projects,
+        &h.db,
+        &BoundCaller {
+            room: h.room.clone(),
+            origin: taker.clone(),
+        },
+        &taker_chain,
+        false,
+    )
+    .unwrap();
+
+    let sql = rusqlite::Connection::open(store::default_path(&h.keep)).unwrap();
+    let decision_count: i64 = sql
+        .query_row(
+            "SELECT COUNT(*) FROM bridge_items WHERE room = ?1 AND kind = 'decision'",
+            [&h.room],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        decision_count, 1,
+        "one take must post one decision item regardless of live run count"
+    );
+
+    for run_id in [&r1.id, &r2.id] {
+        for sid in [&taker.session, &old.session] {
+            let has_lead: bool = sql
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM bridge_participants WHERE run = ?1 AND session = ?2 AND role = 'lead')",
+                    [run_id, sid],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(
+                has_lead,
+                "participant role='lead' missing for session {sid} on run {run_id}"
+            );
+        }
+    }
+}
