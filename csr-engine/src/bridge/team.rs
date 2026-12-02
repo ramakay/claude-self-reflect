@@ -773,7 +773,7 @@ pub fn roster(
         let (ctx_percent, model) = match provider {
             Provider::Claude => (
                 claude_ctx(keep, session, now),
-                lead::identity::recover_claude_from_usage(keep, session),
+                lead::identity::current_claude_model(keep, session),
             ),
             Provider::Codex => (
                 codex

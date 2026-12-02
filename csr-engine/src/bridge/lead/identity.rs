@@ -106,7 +106,7 @@ pub(in crate::bridge) fn observe(
     })
 }
 
-pub(crate) fn recover_claude_from_usage(keep: &Path, session: &str) -> Option<String> {
+pub(crate) fn usage_claude_model(keep: &Path, session: &str) -> Option<(String, Option<i64>)> {
     if !crate::companion::paths::valid_id(session) {
         return None;
     }
@@ -114,11 +114,20 @@ pub(crate) fn recover_claude_from_usage(keep: &Path, session: &str) -> Option<St
         .join(crate::companion::usage::FOLDER)
         .join(format!("{session}.json"));
     let v = crate::companion::paths::read_json(&path);
-    v["model"]["id"]
+    let model = v["model"]["id"]
         .as_str()
         .or_else(|| v["model"]["display_name"].as_str())
         .or_else(|| v["model"].as_str())
-        .and_then(safe_model)
+        .and_then(safe_model)?;
+    let at_ms = v["at"]
+        .as_f64()
+        .filter(|t| t.is_finite())
+        .map(|t| (t * 1000.0).round() as i64);
+    Some((model, at_ms))
+}
+
+pub(crate) fn recover_claude_from_usage(keep: &Path, session: &str) -> Option<String> {
+    usage_claude_model(keep, session).map(|(model, _)| model)
 }
 
 /// How much of a transcript's end is read for its newest assistant facts.
@@ -127,8 +136,21 @@ const TAIL_BYTES: u64 = 512 * 1024;
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct TranscriptTailFacts {
     pub model: Option<String>,
+    pub model_at_ms: Option<i64>,
     pub effort: Option<String>,
     pub cache_class: super::lease::CacheClass,
+}
+
+fn entry_timestamp_ms(v: &serde_json::Value) -> Option<i64> {
+    if let Some(ts) = v["timestamp"].as_str() {
+        if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(ts) {
+            return Some(dt.timestamp_millis());
+        }
+    }
+    v["timestamp"]
+        .as_f64()
+        .filter(|t| t.is_finite())
+        .map(|t| (t * 1000.0).round() as i64)
 }
 
 fn token_count(value: &serde_json::Value) -> u64 {
@@ -164,7 +186,10 @@ pub(super) fn transcript_tail_facts(path: &Path) -> Result<TranscriptTailFacts> 
             continue;
         }
         if facts.model.is_none() {
-            facts.model = v["message"]["model"].as_str().and_then(safe_model);
+            if let Some(model) = v["message"]["model"].as_str().and_then(safe_model) {
+                facts.model = Some(model);
+                facts.model_at_ms = entry_timestamp_ms(&v);
+            }
         }
         if facts.effort.is_none() {
             facts.effort = v["effort"].as_str().and_then(safe_effort);
@@ -277,20 +302,33 @@ pub(super) fn transcript_facts_now(keep: &Path, session: &str) -> TranscriptTail
 
 /// The model a Claude session is on right now, read from its own files each time and never kept
 /// in a table. In order: the usage file's model (the host's `session.model`, written on every
-/// measurement) when it names a model family, then the newest assistant entry in the session's
-/// transcript, then a usage model that names no family but is a full `claude-` id. An alias such
-/// as `default` would be drawn as if it were a model name, so it never stands. None when no file
-/// has one: no model is guessed.
+/// measurement) when it names a model family and is newer than the newest transcript assistant
+/// entry (or when the transcript has no dated model), then the newest assistant entry in the
+/// session's transcript, then a usage model that names no family but is a full `claude-` id.
+/// An alias such as `default` would be drawn as if it were a model name, so it never stands.
+/// None when no file has one: no model is guessed.
 pub(crate) fn current_claude_model(keep: &Path, session: &str) -> Option<String> {
     if !crate::companion::paths::valid_id(session) {
         return None;
     }
-    let from_usage = recover_claude_from_usage(keep, session);
-    match from_usage {
-        Some(model) if family(&model).is_some() => Some(model),
-        other => transcript_facts_now(keep, session)
-            .model
-            .or_else(|| other.filter(|model| model.starts_with("claude-"))),
+    let usage = usage_claude_model(keep, session);
+    let tail = transcript_facts_now(keep, session);
+    let usage_is_newer = match (usage.as_ref().and_then(|(_, at)| *at), tail.model_at_ms) {
+        (Some(u_ms), Some(t_ms)) => u_ms > t_ms,
+        (Some(_), None) => true,
+        (None, _) => false,
+    };
+    match usage {
+        Some((model, _))
+            if family(&model).is_some() && (tail.model.is_none() || usage_is_newer) =>
+        {
+            Some(model)
+        }
+        other => tail.model.or_else(|| {
+            other
+                .map(|(model, _)| model)
+                .filter(|model| model.starts_with("claude-"))
+        }),
     }
 }
 
@@ -395,4 +433,73 @@ pub(crate) fn load_with_keep(
         info.model = Some(model);
     }
     Ok(info)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn s4_model_label_stale_usage_file_yields_to_newer_transcript() {
+        let t0 = 1_792_000_000.0; // 2026-10-14T17:46:40Z
+        let write_pair = |usage: serde_json::Value, transcript_ts: Option<&str>, model: &str| {
+            let tmp = tempfile::tempdir().unwrap();
+            let keep = tmp.path().join("data/keep");
+            let projects = tmp.path().join("data/projects/fixture");
+            let sid = uuid::Uuid::new_v4().to_string();
+            std::fs::create_dir_all(keep.join("usage")).unwrap();
+            std::fs::write(
+                keep.join("usage").join(format!("{sid}.json")),
+                usage.to_string(),
+            )
+            .unwrap();
+            std::fs::create_dir_all(&projects).unwrap();
+            let mut entry = json!({
+                "type": "assistant",
+                "message": { "role": "assistant", "model": model, "content": [] }
+            });
+            if let Some(ts) = transcript_ts {
+                entry["timestamp"] = json!(ts);
+            }
+            std::fs::write(projects.join(format!("{sid}.jsonl")), format!("{entry}\n")).unwrap();
+            current_claude_model(&keep, &sid)
+        };
+
+        // Usage file says opus at t0, transcript assistant entry says fable at t0+60 -> Fable.
+        let stale = write_pair(
+            json!({"at": t0, "model": {"id": "claude-opus-5-5"}}),
+            Some("2026-10-14T17:47:40Z"),
+            "claude-fable-5-2",
+        );
+        assert_eq!(stale.as_deref(), Some("claude-fable-5-2"));
+        assert_eq!(
+            label(Provider::Claude, stale.as_deref()),
+            "Claude Code (Fable)"
+        );
+
+        // Usage file newer than transcript (t0+60 vs t0) -> usage file's model wins.
+        let newer = write_pair(
+            json!({"at": t0 + 60.0, "model": {"id": "claude-opus-5-5"}}),
+            Some("2026-10-14T17:46:40Z"),
+            "claude-fable-5-2",
+        );
+        assert_eq!(newer.as_deref(), Some("claude-opus-5-5"));
+
+        // Equal timestamps -> transcript wins.
+        let equal = write_pair(
+            json!({"at": t0, "model": {"id": "claude-opus-5-5"}}),
+            Some("2026-10-14T17:46:40Z"),
+            "claude-fable-5-2",
+        );
+        assert_eq!(equal.as_deref(), Some("claude-fable-5-2"));
+
+        // Undated usage file vs dated transcript -> transcript wins.
+        let undated = write_pair(
+            json!({"model": {"id": "claude-opus-5-5"}}),
+            Some("2026-10-14T17:46:40Z"),
+            "claude-fable-5-2",
+        );
+        assert_eq!(undated.as_deref(), Some("claude-fable-5-2"));
+    }
 }

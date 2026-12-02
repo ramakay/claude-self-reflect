@@ -768,3 +768,34 @@ fn team_sheet_draws_claude_address_under_dream_name() {
     );
     assert_eq!(view.sections[4].rows[1].text, format!("id {AGY}"));
 }
+
+#[test]
+fn s4_model_label_claude_peer_follows_newer_transcript() {
+    let (dir, keep) = home();
+    let home = dir.path();
+    let db = BridgeStore::open(&store::default_path(&keep)).unwrap();
+    let t0 = 1_792_000_000.0; // 2026-10-14T17:46:40Z
+    let now = t0 + 90.0;
+    store::explicit_join(&db, "room", &origin(Provider::Claude, CLAUDE), None, now).unwrap();
+    write(
+        &keep.join("usage").join(format!("{CLAUDE}.json")),
+        &json!({"at": t0, "model": {"id": "claude-opus-5-5"}}).to_string(),
+    );
+    write(
+        &home.join(format!(".claude/projects/fixture/{CLAUDE}.jsonl")),
+        &(json!({
+            "type": "assistant",
+            "timestamp": "2026-10-14T17:47:40Z",
+            "message": { "role": "assistant", "model": "claude-fable-5-2", "content": [] }
+        })
+        .to_string()
+            + "\n"),
+    );
+    let viewer = Viewer {
+        session: CLAUDE,
+        ..Viewer::default()
+    };
+    let team = roster(&keep, &db, "room", viewer, now).unwrap();
+    assert_eq!(team.len(), 1);
+    assert_eq!(team[0].model, "Fable");
+}
