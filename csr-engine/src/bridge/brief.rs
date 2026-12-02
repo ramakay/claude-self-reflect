@@ -416,7 +416,7 @@ pub(crate) fn view(
     let all_runs = run_state::list(keep).unwrap_or_default();
     let workers: Vec<String> = all_runs
         .iter()
-        .filter(|r| r.room == room)
+        .filter(|r| r.room == room && !r.seat)
         .filter_map(|r| r.conversation.clone())
         .collect();
     if workers.contains(&me.session) {

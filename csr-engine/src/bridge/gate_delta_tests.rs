@@ -67,6 +67,8 @@ fn run(id: &str, provider: Provider, model: &str, window: Option<RunWindow>) -> 
         after: vec![],
         window,
         attempt: 1,
+        seat: false,
+        lead_term: 0,
     }
 }
 

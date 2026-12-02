@@ -408,11 +408,12 @@ fn check_idle(db: &BridgeStore, room: &str, previous: &RoomLead, now: f64) -> Re
 
 fn worker_session(runs: &[Run], session: &str, chain: &[scope::ProcInfo]) -> bool {
     runs.iter().any(|r| {
-        r.conversation.as_deref() == Some(session)
-            || chain.iter().any(|p| {
-                (p.pid, p.started_at_us) == (r.pid, r.start)
-                    || Some((p.pid, p.started_at_us)) == r.supervisor
-            })
+        !r.seat
+            && (r.conversation.as_deref() == Some(session)
+                || chain.iter().any(|p| {
+                    (p.pid, p.started_at_us) == (r.pid, r.start)
+                        || Some((p.pid, p.started_at_us)) == r.supervisor
+                }))
     })
 }
 

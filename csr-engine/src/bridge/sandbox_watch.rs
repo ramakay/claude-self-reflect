@@ -11,9 +11,9 @@ use super::{run_state, sanitize, scope};
 
 #[derive(Default)]
 pub(super) struct SandboxWatch {
-    active: HashMap<u64, String>,
+    active: HashMap<u64, (String, bool)>,
     reported: HashSet<String>,
-    complete: Vec<(u64, String)>,
+    complete: Vec<(u64, String, bool)>,
 }
 
 impl SandboxWatch {
@@ -40,7 +40,9 @@ impl SandboxWatch {
         match step["state"].as_str() {
             Some("ACTIVE") => {
                 if let Some(command) = command {
-                    self.active.insert(index, command_prefix(command));
+                    let outside = super::guard::check_seat_sandbox_bypass(command).is_err();
+                    self.active
+                        .insert(index, (command_prefix(command), outside));
                 }
             }
             Some("DONE") => {
@@ -48,8 +50,16 @@ impl SandboxWatch {
                 if !step["tool_info"]["error"].is_null() || args["BypassSandbox"] == false {
                     return;
                 }
-                if let Some(prefix) = command.map(command_prefix).or(prior) {
-                    self.complete.push((index, prefix));
+                if let Some((prefix, outside)) = command
+                    .map(|cmd| {
+                        (
+                            command_prefix(cmd),
+                            super::guard::check_seat_sandbox_bypass(cmd).is_err(),
+                        )
+                    })
+                    .or(prior)
+                {
+                    self.complete.push((index, prefix, outside));
                 }
             }
             Some("ERROR" | "CANCELLED") => {
@@ -68,7 +78,7 @@ impl SandboxWatch {
             self.active.clear();
             return;
         }
-        for (step, prefix) in self.complete.drain(..) {
+        for (step, prefix, outside) in self.complete.drain(..) {
             let key = blake3::hash(prefix.as_bytes()).to_hex().to_string();
             if self.reported.contains(&key) {
                 continue;
@@ -77,6 +87,22 @@ impl SandboxWatch {
                 if !run.sandbox_bypasses.contains(&key) {
                     run_state::emit_sandbox_bypass(keep, run, step, &prefix, &key)?;
                     run.sandbox_bypasses.insert(key.clone());
+                }
+                if run.seat && outside {
+                    run.unguarded = true;
+                    let reason =
+                        format!("unguarded: seat sandbox bypass outside allow-list: {prefix}");
+                    if run
+                        .guard_incident
+                        .as_ref()
+                        .is_none_or(|i| i.reason != reason)
+                    {
+                        run.guard_incident = Some(run_state::GuardIncident {
+                            reason,
+                            published: false,
+                        });
+                    }
+                    super::guard::publish_incident(keep, run);
                 }
                 Ok(())
             }) {

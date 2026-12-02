@@ -362,7 +362,7 @@ pub fn handle_hook_at(
             .as_ref()
             .filter(|c| c.name.as_deref() == Some("run_command"))
             .and_then(AgyToolCall::command);
-        if let (Some(cmd), Ok(run)) = (command, std::env::var("CSR_BRIDGE_RUN")) {
+        if let (Some(cmd), Some(run)) = (command, super::run_state::env_run_id()) {
             if let Err(e) = super::guard::observe_agy(keep, &run, cmd) {
                 eprintln!("bridge: checking completed agy command: {e:#}");
             }
@@ -389,7 +389,7 @@ pub fn handle_hook_at(
     let agent = scope::agent_process_for_hook(Provider::Agy);
     if matches!(event, "session-start" | "pre-invocation")
         && input.invocation_num.unwrap_or(0) == 0
-        && std::env::var_os("CSR_BRIDGE_RUN").is_none()
+        && super::run_state::env_run_id().is_none()
     {
         if let Some(process) = agent {
             if let Err(e) = super::loop_watch::declare(

@@ -206,6 +206,8 @@ fn make_run(
         after: vec![],
         window: None,
         attempt: 1,
+        seat: false,
+        lead_term: 0,
         unguarded: false,
         guard_incident: None,
         budget: None,
