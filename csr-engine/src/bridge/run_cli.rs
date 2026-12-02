@@ -621,7 +621,8 @@ fn brief_cmd(keep: &Path, session: Option<&str>, json: bool) -> Result<()> {
     let db_path = st::default_path(keep);
     let db = st::BridgeStore::open_read_only(&db_path)?;
     let (room, origin) = state::identity_with_store(&std::env::current_dir()?, &db, session)?;
-    let mode = st::read_presence(&db_path, &room)?
+    let mode = db
+        .with_conn(|c| st::read_presence_conn(c, &room))?
         .into_iter()
         .find(|p| p.session == origin.session)
         .map_or(Mode::Interactive, |p| p.mode);

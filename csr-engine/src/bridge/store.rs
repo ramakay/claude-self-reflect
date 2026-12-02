@@ -1967,7 +1967,7 @@ pub(crate) use history::PullOptions;
 mod presence;
 pub use presence::Mode;
 #[allow(unused_imports)] // For S2's "you are here" and the CLI; no engine reader yet.
-pub(crate) use presence::{read_presence, Presence};
+pub(crate) use presence::{read_presence, read_presence_conn, Presence};
 mod read_only;
 #[path = "store_retention.rs"]
 pub(super) mod retention;
