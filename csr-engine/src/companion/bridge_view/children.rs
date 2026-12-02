@@ -308,6 +308,12 @@ pub(crate) fn ps_row(rec: &AgentRecord, now: f64) -> Value {
             "worktree": "",
         },
         "lead_label": crate::bridge::lead::format_node_label(provider, None, Some("lead")),
+        "launcher": {
+            "provider": provider,
+            "session": rec.key.parent_session,
+            "worktree": "",
+        },
+        "launcher_label": crate::bridge::lead::format_node_label(provider, None, None),
         "worker": provider,
         "worker_label": agents::label(rec),
         "pid": Value::Null,
