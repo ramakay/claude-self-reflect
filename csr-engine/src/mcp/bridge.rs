@@ -217,7 +217,7 @@ impl CsrServer {
 
     #[tool(
         name = "csr_bridge_pull",
-        description = "Pull bridge items in this repository room. Lists cover the last 24 hours by default. Use since, before (Unix seconds), or thread to read history. Pass id to read one item and its paged body. Use next_offset to continue.",
+        description = "Pull bridge items in this repository room. Lists cover the last 24 hours by default, plus open tasks older than 24 hours when kinds includes 'task'. Use since, before (Unix seconds), or thread to read history. Pass id to read one item and its paged body. Use next_offset to continue.",
         annotations(
             title = "Bridge Pull",
             read_only_hint = true,
@@ -470,10 +470,13 @@ pub(crate) fn pull(
         before: p.before,
         thread: p.thread.as_deref().map(str::trim).filter(|s| !s.is_empty()),
     };
+    let limit = options.limit.clamp(1, 50);
     let items = store
         .pull_filtered(&caller.origin.session, &caller.room, &options, now)
         .map_err(|e| rmcp::ErrorData::internal_error(store::safe_err(&e), None))?;
-    let encoded: Vec<Value> = items
+    let mut seen: std::collections::HashSet<String> =
+        items.iter().map(|v| v.item.id.clone()).collect();
+    let mut encoded: Vec<Value> = items
         .into_iter()
         .map(|view| {
             let deliveries: Vec<Value> = view
@@ -496,11 +499,71 @@ pub(crate) fn pull(
             })
         })
         .collect();
-    let reply = json!({
+    let default_window =
+        p.since.is_none() && p.before.is_none() && p.thread.is_none() && p.since_seq.is_none();
+    let mut outside_tasks: Vec<Value> = Vec::new();
+    if default_window {
+        let active_session = store
+            .session_by_id(&caller.origin.session)
+            .map_err(|e| rmcp::ErrorData::internal_error(store::safe_err(&e), None))?
+            .is_some_and(|sess| {
+                sess.left_at.is_none()
+                    && sess.room == caller.room
+                    && !sess.muted_until.is_some_and(|u| u > now)
+            });
+        if active_session {
+            let open = crate::bridge::routing::visible_open_task_ids(
+                store,
+                &caller.room,
+                &caller.origin.session,
+                now,
+            )
+            .map_err(|e| rmcp::ErrorData::internal_error(store::safe_err(&e), None))?;
+            let wants_tasks = kinds
+                .as_ref()
+                .is_some_and(|ks| ks.contains(&ItemKind::Task));
+            if wants_tasks {
+                for (id, _, _) in open {
+                    if encoded.len() >= limit {
+                        break;
+                    }
+                    if !seen.insert(id.clone()) {
+                        continue;
+                    }
+                    if let Some((item, _)) = store
+                        .pull_item(&caller.origin.session, &caller.room, &id, 0, now)
+                        .map_err(|e| rmcp::ErrorData::internal_error(store::safe_err(&e), None))?
+                    {
+                        encoded.push(json!({
+                            "item": item,
+                            "deliveries": [],
+                        }));
+                    }
+                }
+            } else if kinds.is_none() {
+                for (id, label, status) in open {
+                    if !seen.contains(&id) {
+                        outside_tasks.push(json!({
+                            "id": id,
+                            "task": label,
+                            "status": status,
+                        }));
+                    }
+                }
+            }
+        }
+    }
+    let mut reply = json!({
         "room": caller.room,
         "session": caller.origin.session,
         "items": encoded,
     });
+    if !outside_tasks.is_empty() {
+        reply["open_tasks_outside_window"] = Value::Array(outside_tasks);
+        reply["hint"] = json!(
+            "Open tasks older than 24h exist; pass kinds=[\"task\"] or since=0 to pull them."
+        );
+    }
     Ok(reply.to_string())
 }
 
@@ -567,5 +630,157 @@ mod tests {
                 "expected is_csr_tool_use to suppress {name}"
             );
         }
+    }
+
+    #[test]
+    fn pull_with_kinds_task_returns_open_tasks_older_than_24h_matching_brief() {
+        use crate::bridge::{
+            brief,
+            item::{room_id, ItemKind, Origin, Provider, Trust},
+            scope::{self, BoundCaller},
+            store::{self, BridgeStore, Mode, PublishRequest},
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let keep = tmp.path().join(".claude-self-reflect/csr-companion");
+        scope::set_enabled(
+            &keep,
+            true,
+            "test",
+            &[Provider::Claude, Provider::Codex, Provider::Agy],
+        )
+        .unwrap();
+        let db = BridgeStore::open(&store::default_path(&keep)).unwrap();
+        let room = room_id("/repo/.git");
+        let now = store::now_secs();
+        let lead = Origin {
+            provider: Provider::Claude,
+            session: "lead-0001".into(),
+            worktree: "/repo".into(),
+        };
+        let codex = Origin {
+            provider: Provider::Codex,
+            session: "codex-0002".into(),
+            worktree: "/repo".into(),
+        };
+        store::explicit_join(&db, &room, &lead, None, now - 4. * 86_400.).unwrap();
+        store::explicit_join(&db, &room, &codex, None, now).unwrap();
+
+        for label in ["REL1", "VIEW1-B", "VIEW1-A", "E2E1", "AN1"] {
+            db.publish(
+                PublishRequest {
+                    room: room.clone(),
+                    origin: lead.clone(),
+                    kind: ItemKind::Task,
+                    summary: format!("{label} open task"),
+                    data: json!({"task": label, "status": "queued"}),
+                    to: None,
+                    body: None,
+                    enforce_body_cap: true,
+                    trust: Trust::Observed,
+                    event_key: format!("task:{label}"),
+                    caused_by: None,
+                    observed_at: now - 3. * 86_400.,
+                    ttl_secs: None,
+                },
+                Some(&keep),
+            )
+            .unwrap();
+        }
+        // Completed task older than 24h should NOT appear in brief or open tasks.
+        db.publish(
+            PublishRequest {
+                room: room.clone(),
+                origin: lead.clone(),
+                kind: ItemKind::Task,
+                summary: "OLD_DONE queued".into(),
+                data: json!({"task": "OLD_DONE", "status": "queued"}),
+                to: None,
+                body: None,
+                enforce_body_cap: true,
+                trust: Trust::Observed,
+                event_key: "task:OLD_DONE:queued".into(),
+                caused_by: None,
+                observed_at: now - 4. * 86_400.,
+                ttl_secs: None,
+            },
+            Some(&keep),
+        )
+        .unwrap();
+        db.publish(
+            PublishRequest {
+                room: room.clone(),
+                origin: lead,
+                kind: ItemKind::Task,
+                summary: "OLD_DONE completed".into(),
+                data: json!({"task": "OLD_DONE", "status": "done"}),
+                to: None,
+                body: None,
+                enforce_body_cap: true,
+                trust: Trust::Observed,
+                event_key: "task:OLD_DONE:done".into(),
+                caused_by: None,
+                observed_at: now - 3. * 86_400.,
+                ttl_secs: None,
+            },
+            Some(&keep),
+        )
+        .unwrap();
+
+        let brief_data = brief::view(&keep, &db, &room, &codex, Mode::Interactive, now)
+            .unwrap()
+            .expect("brief should list the 5 open tasks");
+        let brief_tasks: Vec<&str> = brief_data.tasks.iter().map(|t| t.task.as_str()).collect();
+        assert_eq!(
+            brief_tasks,
+            vec!["AN1", "E2E1", "VIEW1-A", "VIEW1-B", "REL1"]
+        );
+
+        let caller = BoundCaller {
+            room: room.clone(),
+            origin: codex,
+        };
+        let raw = super::pull(
+            &db,
+            &caller,
+            super::BridgePullParams {
+                kinds: Some(vec!["task".into(), "blocker".into(), "waiting_on".into()]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        let items = parsed["items"].as_array().unwrap();
+        let pulled_labels: Vec<&str> = items
+            .iter()
+            .filter_map(|row| row["item"]["data"]["task"].as_str())
+            .collect();
+        for expected in ["REL1", "VIEW1-B", "VIEW1-A", "E2E1", "AN1"] {
+            assert!(
+                pulled_labels.contains(&expected),
+                "missing open task {expected} in pull result: {parsed}"
+            );
+        }
+        assert!(
+            !pulled_labels.contains(&"OLD_DONE"),
+            "completed task must not be returned as open: {parsed}"
+        );
+
+        // Default pull without kinds keeps items in the 24h window but points at the open tasks.
+        let default_raw = super::pull(&db, &caller, super::BridgePullParams::default()).unwrap();
+        let default_parsed: serde_json::Value = serde_json::from_str(&default_raw).unwrap();
+        assert!(
+            default_parsed["items"].as_array().unwrap().is_empty(),
+            "{default_parsed}"
+        );
+        assert!(
+            default_parsed["open_tasks_outside_window"].is_array()
+                && default_parsed["open_tasks_outside_window"]
+                    .as_array()
+                    .unwrap()
+                    .len()
+                    == 5,
+            "default pull should surface open_tasks_outside_window hint: {default_parsed}"
+        );
     }
 }
