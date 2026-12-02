@@ -1169,16 +1169,30 @@ fn s4_peer_subline_keeps_sub_count_when_truncated() {
             .find(|r| r.4.starts_with("Load balancer"))
             .map(|r| r.1)
             .expect("Load balancer card");
-        let map_runs: Vec<&str> = m
+        let peer_cap = m
             .text_runs
             .iter()
-            .filter(|r| r.1 < lb_y)
+            .find(|r| r.4 == "claude-e06a")
+            .expect("claude-e06a peer caption");
+        let peer_x = (peer_cap.0 + peer_cap.2) * 0.5;
+        let peer_bottom = peer_cap.3;
+        let peer_sublines: Vec<&str> = m
+            .text_runs
+            .iter()
+            .filter(|r| {
+                r.1 >= peer_bottom - 2.0
+                    && r.1 < lb_y
+                    && (((r.0 + r.2) * 0.5) - peer_x).abs() < 20.0
+                    && !r.4.starts_with("└ ")
+            })
             .map(|r| r.4.as_str())
             .collect();
-        eprintln!("=== s4 peer subline ({theme:?}) ===\n{map_runs:#?}");
+        eprintln!("=== s4 peer subline ({theme:?}) ===\n{peer_sublines:#?}");
         assert!(
-            map_runs.iter().any(|s| s.contains("1 sub") && !s.contains('…')),
-            "{theme:?}: peer subline dropped or mangled `1 sub` on router map: {map_runs:?} (all={bridge:?})"
+            peer_sublines
+                .iter()
+                .any(|s| s.contains("1 sub") && !s.contains('…')),
+            "{theme:?}: peer subline beneath claude-e06a dropped or mangled `1 sub`: {peer_sublines:?} (all={bridge:?})"
         );
         kitty::set_cell_override(None);
     }
