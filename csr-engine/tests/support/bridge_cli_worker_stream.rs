@@ -166,7 +166,7 @@ fn supervisor_stops_a_loop_and_posts_one_blocker() {
             "agy:test-lead",
             &Value::Null,
             &Value::Null,
-            csr_engine::bridge::store::now_secs() + 1.0,
+            csr_engine::bridge::store::now_secs(),
         );
         assert!(
             pane.card.nodes.iter().any(|node| {
