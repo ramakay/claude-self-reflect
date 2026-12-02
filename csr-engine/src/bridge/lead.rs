@@ -119,10 +119,29 @@ pub(super) struct RoomLead {
     pub(super) demoted_notices: BTreeMap<String, String>,
 }
 
-pub(super) fn pane_name(keep: &Path, provider: Provider, session: &str) -> String {
+pub(super) fn sanitize_published_name(raw: &str, provider: Provider, session: &str) -> String {
+    let fallback = || format!("{} {}", provider.display_name(), item::short_sid(session));
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > 40 || trimmed.contains(['/', '\\', '=']) {
+        return fallback();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if ["token", "key", "secret", "password"]
+        .iter()
+        .any(|word| lower.contains(word))
+    {
+        return fallback();
+    }
+    match super::sanitize::sanitize_summary(trimmed) {
+        Ok((sanitized, hits)) if hits == 0 && sanitized == trimmed => sanitized,
+        _ => fallback(),
+    }
+}
+
+pub(super) fn published_pane_name(keep: &Path, provider: Provider, session: &str) -> String {
     let home = super::team::home_of(keep);
     let raw = super::team::name_of(&home, provider, session, super::team::Titles::default()).0;
-    report::clean(&raw)
+    sanitize_published_name(&raw, provider, session)
 }
 
 pub(super) fn session_tag(
@@ -131,12 +150,20 @@ pub(super) fn session_tag(
     session: &str,
     left_pct: Option<&str>,
 ) -> String {
-    let name = pane_name(keep, provider, session);
+    let name = published_pane_name(keep, provider, session);
     let prov = provider.display_name();
     let sid = item::short_sid(session);
-    match left_pct {
-        Some(left) => format!("{name} ({prov}, {sid}, {left}% left)"),
-        None => format!("{name} ({prov}, {sid})"),
+    let fallback = format!("{prov} {sid}");
+    if name == fallback {
+        match left_pct {
+            Some(left) => format!("{fallback} ({left}% left)"),
+            None => fallback,
+        }
+    } else {
+        match left_pct {
+            Some(left) => format!("{name} ({prov}, {sid}, {left}% left)"),
+            None => format!("{name} ({prov}, {sid})"),
+        }
     }
 }
 
@@ -1033,10 +1060,10 @@ impl Transfer<'_> {
         }
         state.pending = true;
         state.handoff = report;
-        let to_name = pane_name(keep, caller.origin.provider, &caller.origin.session);
+        let to_name = published_pane_name(keep, caller.origin.provider, &caller.origin.session);
         let (from_name, from_session) = match &prior {
             Some(prev) => (
-                pane_name(keep, prev.lead.provider, &prev.lead.session),
+                published_pane_name(keep, prev.lead.provider, &prev.lead.session),
                 prev.lead.session.as_str(),
             ),
             None => ("unassigned".to_owned(), ""),

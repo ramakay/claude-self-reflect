@@ -192,8 +192,9 @@ fn room_moves_to_the_best_live_provider_and_only_announces_once() {
     assert_eq!(record(&room.keep, &room.key).unwrap().unwrap().lead, codex);
     let decisions = room.items(ItemKind::Decision);
     assert_eq!(decisions.len(), 1);
-    let old_name = super::super::pane_name(&room.keep, room.lead.provider, &room.lead.session);
-    let new_name = super::super::pane_name(&room.keep, codex.provider, &codex.session);
+    let old_name =
+        super::super::published_pane_name(&room.keep, room.lead.provider, &room.lead.session);
+    let new_name = super::super::published_pane_name(&room.keep, codex.provider, &codex.session);
     let old_sid8 = crate::bridge::item::short_sid(&room.lead.session);
     let new_sid8 = crate::bridge::item::short_sid(&codex.session);
     assert!(
@@ -828,4 +829,106 @@ fn prompt_submit_handoff_tells_winner_and_loser_in_you_words() {
         "{}",
         decisions[0]
     );
+}
+
+#[test]
+fn private_session_title_is_withheld_from_published_lead_move_and_kept_in_brief() {
+    let room = Room::new();
+    room.peer(Provider::Agy, true);
+    let codex = room.peer(Provider::Codex, true);
+    let private_title = r#"fix /Users/alice/secret-client/app token = "abc""#;
+    let codex_dir = room._home.path().join(".codex");
+    fs::create_dir_all(&codex_dir).unwrap();
+    fs::write(
+        codex_dir.join("session_index.jsonl"),
+        format!(
+            "{}\n",
+            json!({"id": codex.session, "thread_name": private_title})
+        ),
+    )
+    .unwrap();
+
+    room.tick(0.);
+    room.tick(61.);
+    assert_eq!(room.state().lead, codex);
+
+    let codex_sid8 = crate::bridge::item::short_sid(&codex.session);
+    let expected_fallback = format!("Codex {codex_sid8}");
+
+    let decisions: Vec<_> = room
+        .db
+        .room_snapshot(&room.key, None, 20, room.now + 300.)
+        .unwrap()
+        .items
+        .into_iter()
+        .filter(|r| r.item.kind == ItemKind::Decision)
+        .collect();
+    assert_eq!(decisions.len(), 1);
+    let summary = &decisions[0].item.summary;
+    assert!(
+        !summary.contains("/Users/alice")
+            && !summary.contains("token")
+            && !summary.contains("secret-client")
+            && !summary.contains('='),
+        "published summary must not disclose private title: {summary}"
+    );
+    assert!(
+        summary.contains(&expected_fallback),
+        "published summary must fall back to '{expected_fallback}': {summary}"
+    );
+    assert_eq!(
+        decisions[0].item.data["lead_move"]["to_name"].as_str(),
+        Some(expected_fallback.as_str()),
+        "lead_move.to_name must fall back to '{expected_fallback}': {:?}",
+        decisions[0].item.data
+    );
+
+    // Local brief shown only to the session itself still keeps the session's full name.
+    let brief_data = crate::bridge::brief::view(
+        &room.keep,
+        &room.db,
+        &room.key,
+        &codex,
+        store::Mode::Interactive,
+        room.now + 62.,
+    )
+    .unwrap()
+    .expect("codex brief");
+    let brief_text = crate::bridge::brief::render(&brief_data);
+    assert!(
+        brief_text.contains(private_title),
+        "local session brief may keep the full name: {brief_text}"
+    );
+
+    // Unit checks for all rejection rules.
+    let long_41 = "a".repeat(41);
+    for unsafe_name in [
+        "/Users/alice/repo",
+        r"C:\keys\foo",
+        "env=prod",
+        "Rotate API Key",
+        "debug Token",
+        "client_SECRET",
+        "reset Password",
+        long_41.as_str(),
+        "<private>hidden</private>",
+        "[[CSR:BRIDGE]]",
+    ] {
+        assert_eq!(
+            super::super::sanitize_published_name(unsafe_name, Provider::Codex, &codex.session),
+            expected_fallback,
+            "expected unsafe title {unsafe_name:?} to fall back"
+        );
+    }
+    for safe_name in [
+        "csr-engine-7c",
+        "release-10.1.4",
+        "1234567890123456789012345678901234567890",
+    ] {
+        assert_eq!(
+            super::super::sanitize_published_name(safe_name, Provider::Codex, &codex.session),
+            safe_name,
+            "expected safe title {safe_name:?} to pass through"
+        );
+    }
 }

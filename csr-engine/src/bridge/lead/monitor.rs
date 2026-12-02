@@ -309,11 +309,11 @@ fn refresh(keep: &Path, projects: &Path, room: &str, now: f64) -> Result<()> {
                         .as_ref()
                         .is_some_and(|o| o.session == state.lead.session));
             if !winner_is_incumbent {
-                let from_name = super::pane_name(keep, provider, &state.lead.session);
+                let from_name = super::published_pane_name(keep, provider, &state.lead.session);
                 let to_name = winner
                     .origin
                     .as_ref()
-                    .map(|o| super::pane_name(keep, o.provider, &o.session))
+                    .map(|o| super::published_pane_name(keep, o.provider, &o.session))
                     .unwrap_or_else(|| winner.label.clone());
                 let reason = explain_transfer_reason(
                     kind,

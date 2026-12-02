@@ -463,13 +463,13 @@ pub(crate) fn take_with_projects(
     state.handoff = handoff;
     let from_name = prior
         .as_ref()
-        .map(|p| super::pane_name(keep, p.lead.provider, &p.lead.session))
+        .map(|p| super::published_pane_name(keep, p.lead.provider, &p.lead.session))
         .unwrap_or_else(|| "unassigned".into());
     let from_session = prior
         .as_ref()
         .map(|p| p.lead.session.as_str())
         .unwrap_or("");
-    let to_name = super::pane_name(keep, origin.provider, sid);
+    let to_name = super::published_pane_name(keep, origin.provider, sid);
     if let Some(previous) = &prior {
         if previous.lead.session != sid {
             let new_sid = item::short_sid(sid);
