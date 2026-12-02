@@ -29,7 +29,7 @@ pub(crate) fn spawn_for_daemon(
     })
 }
 
-fn poll(keep: &Path, projects: &Path, now: f64) {
+pub(super) fn poll(keep: &Path, projects: &Path, now: f64) {
     if !scope::is_enabled(keep) {
         return;
     }
@@ -58,8 +58,61 @@ fn poll(keep: &Path, projects: &Path, now: f64) {
 }
 
 fn due(state: &RoomLead, now: f64) -> bool {
-    !state.ended
-        && (now - state.checked_at >= POLL_SECS as f64 || (state.automatic && !state.announced))
+    now - state.checked_at >= POLL_SECS as f64 || (state.automatic && !state.announced)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TriggerKind {
+    T1GoneWaitingWork,
+    PickupTimeout,
+    T3NotEligible,
+    T2QuotaOrSeatFailed,
+    T4Challenge,
+}
+
+impl TriggerKind {
+    fn how(self) -> &'static str {
+        match self {
+            Self::T1GoneWaitingWork | Self::PickupTimeout => "succession",
+            Self::T2QuotaOrSeatFailed => "quota",
+            Self::T3NotEligible | Self::T4Challenge => "election",
+        }
+    }
+}
+
+fn has_waiting_work(
+    db: &BridgeStore,
+    room: &str,
+    state: &RoomLead,
+    runs: &[Run],
+    now: f64,
+) -> Result<(bool, usize)> {
+    let live_runs = runs
+        .iter()
+        .filter(|r| !r.seat && r.room == room && in_progress(r))
+        .count();
+    let wanted = state
+        .wanted
+        .values()
+        .filter(|&&ts| (now - ts).max(0.0) <= 900.0)
+        .count();
+    let addressed: i64 = db.with_conn(|conn| {
+        conn.query_row(
+            "SELECT COUNT(*) FROM bridge_items i
+             LEFT JOIN bridge_inbox b ON b.item_id = i.id AND b.recipient = ?2
+             WHERE i.room = ?1
+               AND i.to_session = ?2
+               AND i.origin_session != ?2
+               AND i.expires_at > ?3
+               AND i.kind NOT IN ('turn', 'context_state')
+               AND COALESCE(b.state, 'unread') != 'acked'",
+            rusqlite::params![room, state.lead.session, now],
+            |r| r.get(0),
+        )
+        .map_err(Into::into)
+    })?;
+    let total = live_runs + wanted + usize::try_from(addressed.max(0)).unwrap_or(0);
+    Ok((total > 0, total))
 }
 
 fn refresh(keep: &Path, projects: &Path, room: &str, now: f64) -> Result<()> {
@@ -67,21 +120,58 @@ fn refresh(keep: &Path, projects: &Path, room: &str, now: f64) -> Result<()> {
         return Ok(());
     };
     let db = BridgeStore::open_for_hook(&store::default_path(keep))?;
-    if db.session_by_id(&state.lead.session)?.is_some_and(|s| {
-        s.left_at.is_some()
-            || s.agent_pid
-                .zip(s.agent_started_at)
-                .is_some_and(|(pid, start)| !scope::is_agent_process_alive(pid, Some(start)))
-    }) {
-        return ended(keep, room, &state.lead.session);
+    if !state.ended
+        && db.session_by_id(&state.lead.session)?.is_some_and(|s| {
+            s.left_at.is_some()
+                || s.agent_pid
+                    .zip(s.agent_started_at)
+                    .is_some_and(|(pid, start)| !scope::is_agent_process_alive(pid, Some(start)))
+        })
+    {
+        ended(keep, room, &state.lead.session)?;
     }
+    let Some(state) = record(keep, room)?.filter(|s| due(s, now)) else {
+        return Ok(());
+    };
+
+    let existing_seat = seat::read(keep, room).ok().flatten();
+    let mut seat_gate_refused = false;
+    let mut seat_failed = false;
+    if existing_seat.is_some() {
+        match drive::tick(keep, projects, room, now) {
+            Ok(drive::Outcome::Woke | drive::Outcome::LostConversationRestarted) => {
+                let _take = take_lock(keep, room, false)?;
+                let _guard = room_lock(keep, room, true)?;
+                if let Some(mut latest) = record(keep, room)? {
+                    latest.checked_at = now;
+                    save(keep, room, &latest)?;
+                }
+                return Ok(());
+            }
+            Ok(drive::Outcome::GateRefused { .. }) => {
+                seat_gate_refused = true;
+            }
+            Ok(_) => {}
+            Err(e) => {
+                eprintln!("bridge: seat driver tick: {e}");
+            }
+        }
+        if let Some(s) = seat::read(keep, room).ok().flatten() {
+            seat_failed = s.needs_election;
+        }
+    }
+
+    let view = super::super::standing::of_record_in(keep, &db, room, &state, now)?;
     let root = config::repo_root(Path::new(&state.lead.worktree))?;
     let info = identity::load_with_keep(keep, &db, Some(projects), &state.lead)?;
     let mut labels = state.labels.clone();
     labels.insert(state.lead.provider.as_str().into(), info.label.clone());
     let cfg = config::load(keep, &root)?.config;
+    let policy = policy::Policy::load(keep)?;
     let quota = report::quotas_at(&cfg, keep, None, &labels, now)?;
-    let _take = take_lock(keep, room, false)?;
+    let runs = run_state::list(keep)?;
+
+    let take_guard = take_lock(keep, room, false)?;
     let guard = room_lock(keep, room, true)?;
     let Some(mut state) = record(keep, room)?.filter(|latest| {
         due(latest, now)
@@ -93,115 +183,315 @@ fn refresh(keep: &Path, projects: &Path, room: &str, now: f64) -> Result<()> {
         return Ok(());
     };
     state.labels = labels;
-    state.info = Some(info);
+    state.info = Some(info.clone());
     if state.automatic && !state.announced {
-        let runs = run_state::list(keep)?;
         let caller = BoundCaller {
             room: room.into(),
             origin: state.lead.clone(),
         };
         announce(keep, &db, &caller, &mut state, &runs)?;
         drop(guard);
+        drop(take_guard);
         return sync_states(keep, &runs, &state);
     }
     notify_recovery(keep, &db, &mut state, &quota, now)?;
+
     let provider = state.lead.provider;
     let margin = cfg.defaults.auto_handoff_margin_pct;
-    let headroom = quota.headroom.get(provider.as_str());
-    if headroom.is_some_and(|left| *left >= margin)
-        && quota.available.get(provider.as_str()) == Some(&true)
-    {
+    let seat_run_model = existing_seat
+        .as_ref()
+        .filter(|s| s.conversation.as_deref() == Some(state.lead.session.as_str()))
+        .and_then(|s| runs.iter().find(|r| r.id == s.run))
+        .map(|r| r.model.as_str());
+    let lead_facts = eligible::facts(keep, &db, &state.lead, seat_run_model);
+    let lead_judgment = eligible::judge(&policy, &lead_facts);
+    let lead_reading =
+        report::reading_for_model(Some(&cfg), keep, provider, lead_facts.model.as_deref(), now);
+    let lead_headroom = lead_reading
+        .weekly_left_pct
+        .map(|left| left - lead_reading.weekly_floor_pct)
+        .or_else(|| quota.headroom.get(provider.as_str()).copied());
+    let lead_available = lead_reading.weekly_left_pct.map_or_else(
+        || {
+            quota
+                .available
+                .get(provider.as_str())
+                .copied()
+                .unwrap_or(false)
+        },
+        |left| left > lead_reading.weekly_floor_pct,
+    );
+    if lead_headroom.is_some_and(|left| left >= margin) && lead_available {
         state.force_hold = false;
         state.blocked_since = None;
     }
-    if cfg.defaults.auto_handoff && !state.force_hold && headroom.is_some_and(|left| *left < margin)
+
+    let (waiting_work, waiting_count) = has_waiting_work(&db, room, &state, &runs, now)?;
+    let trigger = if view.standing == Standing::Gone && waiting_work {
+        Some(TriggerKind::T1GoneWaitingWork)
+    } else if view.standing != Standing::Gone
+        && state.pending
+        && view.mode == store::Mode::Interactive
+        && (now - state.since >= policy.election.pickup_secs as f64)
+        && waiting_work
     {
-        let runs = run_state::list(keep)?;
-        if let Some(candidate) = best_candidate(keep, &state, &quota, &runs, now)? {
-            let current_left = display_percent(quota.left[provider.as_str()]);
-            let next_left = display_percent(quota.left[candidate.provider.as_str()]);
-            let current_name = provider.display_name();
-            let next_name = candidate.provider.display_name();
-            let message = format!(
-                "lead moved from {current_name} ({current_left}% left) to {next_name} ({next_left}% left); {current_name} now observes"
-            );
-            let caller = BoundCaller {
-                room: room.into(),
-                origin: candidate,
-            };
-            let mut labels = state.labels.clone();
-            labels.insert(
-                caller.origin.provider.as_str().into(),
-                identity::load(&db, &caller.origin)?.label,
-            );
-            let state = Transfer {
-                keep,
-                projects,
-                db: &db,
-                caller: &caller,
-                runs: &runs,
-                prior: Some(state),
-            }
-            .record(
+        Some(TriggerKind::PickupTimeout)
+    } else if view.standing != Standing::Gone
+        && (!lead_judgment.eligible || lead_judgment.class != Some(eligible::Class::Lead))
+    {
+        Some(TriggerKind::T3NotEligible)
+    } else if view.standing != Standing::Gone
+        && !state.force_hold
+        && (seat_gate_refused || seat_failed || lead_headroom.is_some_and(|left| left < margin))
+    {
+        Some(TriggerKind::T2QuotaOrSeatFailed)
+    } else if view.standing != Standing::Gone
+        && !state.force_hold
+        && policy.election.challenge
+        && (now - state.since >= policy.election.min_term_secs as f64)
+    {
+        Some(TriggerKind::T4Challenge)
+    } else {
+        None
+    };
+
+    if let Some(kind) = trigger {
+        let include_incumbent = matches!(kind, TriggerKind::T4Challenge);
+        let exclude_sessions = if matches!(
+            kind,
+            TriggerKind::T4Challenge | TriggerKind::T1GoneWaitingWork
+        ) {
+            Vec::new()
+        } else {
+            vec![state.lead.session.clone()]
+        };
+        let exclude_seat_lanes = if (seat_gate_refused || seat_failed) && !include_incumbent {
+            existing_seat
+                .as_ref()
+                .map(|s| vec![s.lane.clone()])
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let next_term = next_room_term(keep, &db, room, Some(&state))?;
+        let cands = candidates::gather(
+            keep,
+            &db,
+            room,
+            Some(&cfg),
+            &policy,
+            &candidates::GatherOpts {
                 now,
-                labels,
-                quota,
-                &message,
-                TakeMode::Automatic {
-                    recovery_at: margin,
-                },
-            )?;
-            drop(guard);
-            return sync_states(keep, &runs, &state);
-        }
-        if state.blocked_since.is_none() {
+                automatic: true,
+                include_incumbent,
+                exclude_sessions: &exclude_sessions,
+                exclude_seat_lanes: &exclude_seat_lanes,
+            },
+        )?;
+        let outcome = election::elect(&cands, &policy, election::seed(room, next_term));
+        if let Some(winner_idx) = outcome.winner {
+            let winner = &cands[winner_idx];
+            let winner_is_incumbent = include_incumbent
+                && (winner.incumbent
+                    || winner
+                        .origin
+                        .as_ref()
+                        .is_some_and(|o| o.session == state.lead.session));
+            if !winner_is_incumbent {
+                let reason = match kind {
+                    TriggerKind::PickupTimeout => {
+                        format!(
+                            "did not pick up the hand-off in 10 min ({})",
+                            outcome.reason
+                        )
+                    }
+                    _ => outcome.reason.clone(),
+                };
+                if !cfg.defaults.auto_handoff {
+                    let recipient = winner
+                        .origin
+                        .as_ref()
+                        .map(|o| o.session.clone())
+                        .or_else(|| db.human_window(room).ok().flatten().map(|(sid, _)| sid));
+                    if let Some(to_sid) = recipient {
+                        let status_word = if view.standing == Standing::Gone {
+                            "gone"
+                        } else {
+                            "due for hand-off"
+                        };
+                        let summary = format!(
+                            "Lead {} is {status_word} and {waiting_count} items wait. Take the lead: {} ranks first ({reason}).",
+                            info.label, winner.label
+                        );
+                        let key = format!(
+                            "auto-handoff-notice:{room}:{next_term}:{}",
+                            state.since.to_bits()
+                        );
+                        db.publish(
+                            PublishRequest {
+                                room: room.into(),
+                                origin: state.lead.clone(),
+                                to: Some(to_sid),
+                                kind: ItemKind::ContextState,
+                                summary,
+                                data: serde_json::json!({"lead_election_notice": true, "term": next_term}),
+                                trust: Trust::Observed,
+                                body: None,
+                                event_key: key,
+                                caused_by: None,
+                                observed_at: now,
+                                ttl_secs: None,
+                                enforce_body_cap: true,
+                            },
+                            Some(keep),
+                        )?;
+                    }
+                    state.checked_at = now;
+                    return save(keep, room, &state);
+                }
+
+                let scores_json = election::scores_json(&outcome).ok();
+                let runner_up = outcome
+                    .ranked
+                    .iter()
+                    .filter(|r| r.scores.is_some() && Some(r.index) != outcome.winner)
+                    .map(|r| r.label.clone())
+                    .next();
+                let gap_secs = if view.standing == Standing::Gone {
+                    let acting_until = state
+                        .lease_until
+                        .map_or(view.last_active, |u| u.max(view.last_active));
+                    Some((now - acting_until).max(0.0))
+                } else {
+                    None
+                };
+
+                if let Some(lane_name) = &winner.seat_lane {
+                    let current_left = lead_reading
+                        .weekly_left_pct
+                        .map(display_percent)
+                        .unwrap_or_else(|| "unknown".into());
+                    let next_left = winner
+                        .inputs
+                        .quota_left_pct
+                        .map(display_percent)
+                        .unwrap_or_else(|| "unknown".into());
+                    let at_str =
+                        gates::time(&cfg.defaults.timezone).unwrap_or_else(|_| format!("{now:.0}"));
+                    let notice = format!(
+                        "Lead moved from {} ({current_left}% left) to {} ({next_left}% left) at {at_str}, term {next_term}: {reason}.",
+                        info.label, winner.label
+                    );
+                    let handoff_brief = report::render(
+                        report::Trigger::TakeLead {
+                            notice: &notice,
+                            weekly: &quota.summary,
+                            provider: winner.provider,
+                        },
+                        room,
+                        keep,
+                        projects,
+                    )?;
+                    let seat_worktree = existing_seat
+                        .as_ref()
+                        .filter(|s| &s.lane == lane_name)
+                        .and_then(|s| runs.iter().find(|r| r.id == s.run))
+                        .map(|r| r.worktree.clone())
+                        .unwrap_or_else(|| PathBuf::from(&state.lead.worktree));
+                    state.checked_at = now;
+                    save(keep, room, &state)?;
+                    drop(guard);
+                    drop(take_guard);
+                    let seat_run = super::super::launch::create_seat_for_election(
+                        keep,
+                        room,
+                        &seat_worktree,
+                        lane_name,
+                        &state.lead,
+                        &handoff_brief,
+                        next_term,
+                        seat::PendingSeatElection {
+                            how: kind.how().to_owned(),
+                            reason,
+                            runner_up,
+                            scores_json,
+                            gap_secs,
+                        },
+                    )?;
+                    super::super::launch::detached(keep, &seat_run, None)?;
+                    return Ok(());
+                }
+
+                if let Some(candidate) = winner.origin.clone() {
+                    let current_left = lead_reading
+                        .weekly_left_pct
+                        .or_else(|| quota.left.get(provider.as_str()).copied())
+                        .map(display_percent)
+                        .unwrap_or_else(|| "unknown".into());
+                    let next_left = winner
+                        .inputs
+                        .quota_left_pct
+                        .or_else(|| quota.left.get(candidate.provider.as_str()).copied())
+                        .map(display_percent)
+                        .unwrap_or_else(|| "unknown".into());
+                    let current_name = provider.display_name();
+                    let next_name = candidate.provider.display_name();
+                    let at_str =
+                        gates::time(&cfg.defaults.timezone).unwrap_or_else(|_| format!("{now:.0}"));
+                    let message = format!(
+                        "lead moved from {current_name} ({current_left}% left) to {next_name} ({next_left}% left) at {at_str}, term {next_term}: {reason}; {current_name} now observes"
+                    );
+                    let caller = BoundCaller {
+                        room: room.into(),
+                        origin: candidate,
+                    };
+                    let mut labels = state.labels.clone();
+                    labels.insert(
+                        caller.origin.provider.as_str().into(),
+                        identity::load(&db, &caller.origin)?.label,
+                    );
+                    let new_state = Transfer {
+                        keep,
+                        projects,
+                        db: &db,
+                        caller: &caller,
+                        runs: &runs,
+                        prior: Some(state),
+                    }
+                    .record(
+                        now,
+                        labels,
+                        quota,
+                        &message,
+                        TakeMode::Automatic {
+                            recovery_at: margin,
+                            meta: ElectionMeta {
+                                how: kind.how(),
+                                reason,
+                                runner_up,
+                                scores_json,
+                                gap_secs,
+                            },
+                        },
+                    )?;
+                    drop(guard);
+                    drop(take_guard);
+                    return sync_states(keep, &runs, &new_state);
+                }
+            }
+        } else if matches!(
+            kind,
+            TriggerKind::T2QuotaOrSeatFailed
+                | TriggerKind::T3NotEligible
+                | TriggerKind::PickupTimeout
+        ) && state.blocked_since.is_none()
+        {
             post_blocker(keep, &db, &state, &quota, now)?;
             state.blocked_since = Some(now);
         }
     }
     state.checked_at = now;
     save(keep, room, &state)
-}
-
-fn best_candidate(
-    keep: &Path,
-    state: &RoomLead,
-    quota: &report::Quotas,
-    runs: &[Run],
-    now: f64,
-) -> Result<Option<Origin>> {
-    Ok(
-        store::read_room_peers(&store::default_path(keep), &state.room, now)?
-            .into_iter()
-            .filter(|peer| {
-                let lane = peer.provider.as_str();
-                peer.provider != state.lead.provider
-                    && !state.recovering.contains_key(lane)
-                    && quota.available.get(lane) == Some(&true)
-                    && quota.headroom.get(lane).is_some_and(|left| *left > 0.)
-                    && peer
-                        .agent_pid
-                        .zip(peer.agent_started_at)
-                        .is_some_and(|(pid, start)| {
-                            let chain = scope::ancestor_chain(pid);
-                            chain
-                                .first()
-                                .is_some_and(|p| p.pid == pid && p.started_at_us == start)
-                                && !worker_session(runs, &peer.session, &chain)
-                        })
-            })
-            .max_by(|a, b| {
-                quota.left[a.provider.as_str()]
-                    .total_cmp(&quota.left[b.provider.as_str()])
-                    .then_with(|| a.last_seen.total_cmp(&b.last_seen))
-                    .then_with(|| b.session.cmp(&a.session))
-            })
-            .map(|p| Origin {
-                provider: p.provider,
-                session: p.session,
-                worktree: p.worktree,
-            }),
-    )
 }
 
 fn post_blocker(
@@ -398,6 +688,12 @@ mod tests {
         let mut state = new_record(owner.clone(), now);
         state.room = room.clone();
         state.info = Some(identity::load(&db, &owner).unwrap());
+        fs::create_dir_all(keep.join("usage")).unwrap();
+        fs::write(
+            keep.join("usage").join(format!("{}.json", owner.session)),
+            json!({"at": now, "model": {"id": "claude-opus-5-5"}}).to_string(),
+        )
+        .unwrap();
         state.labels.insert("agy".into(), "AGY (Neon)".into());
         state.available.insert("claude".into(), false);
         fs::write(

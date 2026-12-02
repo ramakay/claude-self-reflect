@@ -88,11 +88,20 @@ Identity: CSR binds each session to the process of its agent and the start time 
 
 ## Hand-off and the lead
 
-- One session in a room can be the lead. Say "Take lead" in that session, and it calls `csr_bridge_take_lead`. The lead sees new asks, answers and open work.
-- The room always has a lead record. A headless lead whose turn ended (a `codex exec` lead ends after every turn) is still the lead, between turns, for 15 minutes after its last sign of life. After that it is gone, and a live interactive session takes the lead with a plain `csr_bridge_take_lead`, no `--force`.
+- One session in a room can be the lead. Say "Take lead" in that session, and it calls `csr_bridge_take_lead` (or run `csr-engine companion bridge lead take`). The lead sees new asks, answers and open work.
+- **Model gate (5-rung ladder):** Only top-tier lead-class models (rung 4 or above: Opus at high effort, Fable, Astra at high/xhigh effort, Neon at high effort, Orchestrator) can lead. Worker-class models (Haiku, Sonnet, Sol, Luna, Mini, Hydrogen, Carbon, Argon, Flash) and unknown models are refused even with `--force`. The ladder and weights live in `~/.claude-self-reflect/csr-companion/bridge-lead.toml` (`csr-engine companion bridge config check` prints the effective policy).
+- **Headless lead lease:** A headless lead whose turn ended holds the lead between turns for one prompt-cache lease: Claude Code 1 hour or 5 minutes (read from its transcript's cache creation class), Codex and `agy` 15 minutes by default (`[lease]` in `bridge-lead.toml`). Inside the lease, its next turn renews the same term; after the lease expires, the lead reads `gone` and another eligible session or election takes over with `term + 1`.
+- **Headless lead seats:** A lane with `job = "lead"` runs a headless lead seat (e.g. `agy` Orchestrator). The daemon's driver wakes the seat when notes, run completions or owner asks wait, subject to settle, cooldown and hourly wake limits. Reach or unpause a seat from a terminal with `csr-engine companion bridge lead say "<text>"`, `csr-engine companion bridge lead wake`, or `csr-engine companion bridge resume <run> --text "<text>"`.
+- **Lead elections and terms:** Every lead transfer increments the room's `term` and logs a row with reason and candidate scores in `bridge_lead_terms`. Elections rank eligible candidates by weekly quota headroom (40), model capability rung (30), warm cache (10), holding the work (8), owner's window (6), context headroom (4), and load (2), plus a +10 incumbent bonus (`prefer_mode = "tiebreak"` uses `prefer` only for near-ties). Inspect the live ranking or per-term outcome metrics without changing state:
+
+```bash
+csr-engine companion bridge lead elect
+csr-engine companion bridge lead elect --stats
+```
+
+- The room always has a lead record. Automatic lead hand-off (`auto_handoff` in `bridge.toml`) is off by default; when off, the monitor posts an addressed notice to the top-ranked candidate without moving the lead.
 - The pane's limits chart shows how much of each agent's week is left. When Fable's weekly share is at least 90% used and the Codex week or agy's Gemini week is under 75% used, the pane offers to send the current task to that lane, for example "Send fixture review to Codex". Both readings must be less than 10 minutes old. You press the key (`h`, or click). The offer publishes a task note; nothing switches lanes or presses Enter by itself.
 - The Fable reading comes from the model limits switch (macOS, off unless you said yes at setup). Without it, the pane makes no hand-off offer.
-- Automatic lead hand-off is off by default. Setup asks: "Move the lead to another agent when the lead's weekly allowance runs low?" The answer is stored as `auto_handoff` in `~/.claude-self-reflect/csr-companion/bridge.toml`.
 
 ## Reading the Bridge page
 
@@ -177,7 +186,7 @@ Setup writes this file when it asks the hand-off question. It starts with no lan
 | `[safety]` | `forbid_args`, `forbid_grants`, `deny`, `agy_workdir_without_env`, `one_implementer_per_worktree`, `stop_only_own_pid`, `max_live_runs`, `loop_guard` | Commands a worker may not run, and run limits. A `deny` entry is `{argv_contains = "..."}`, `{argv_prefix = [...], unless_arg_prefix = "..."}` or `{env_assign = "..."}`. `loop_guard` sets `output_tokens` (default 32,000), `input_tokens` (150,000) and `repeated_lines` (20) |
 | `[gates.<name>]` | `kind = "reading"`: `group`, `window`, `min_left_pct`, `max_age_secs` | A lane starts only when that limit reading has room. The template has `claude`, `codex`, `neon` and `agy-claude-gpt` |
 | `[kits.<name>]` | `rules`, `kickoff`, `studio` (`"none"` or `"builder"`) | The rules and the first message a worker gets |
-| `[lanes.<name>]` | `provider` (`codex`, `agy` or `claude`), `binary`, `model` (a name, or `{resolve = [command...]}`), `gates`, `kit`, `max_live`; optional `effort`, `sandbox`, `args`, `env_unset`, `budget`, `builder`, `grants`, `allow_unguarded` | One worker lane |
+| `[lanes.<name>]` | `provider` (`codex`, `agy` or `claude`), `binary`, `model` (a name, or `{resolve = [command...]}`), `gates`, `kit`, `max_live`; optional `job` (`"lead"` for a lead seat), `effort`, `sandbox`, `args`, `env_unset`, `budget`, `builder`, `grants`, `loop_guard` (`output_tokens`, `input_tokens`, `repeated_lines` overriding `[safety] loop_guard`), `allow_unguarded` | One worker or lead seat lane |
 
 Setup writes a plain kit to `~/.claude-self-reflect/csr-companion/bridge-kits/plain/` (`RULES.md`, `KICKOFF.md`). A minimal lane that uses it (delete the `lanes = {}` line first):
 

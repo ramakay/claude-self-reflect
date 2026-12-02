@@ -121,6 +121,19 @@ pub enum LeadCommand {
     Say { text: String },
     /// Clear a lead seat pause/cap/failure hold and wake the seat now.
     Wake,
+    /// Show the current lead candidate ranking or room outcome metrics (read-only).
+    Elect {
+        #[arg(long)]
+        stats: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Run one lead monitor poll pass at `now` (hidden, for testing/diagnostics).
+    #[command(hide = true)]
+    Poll {
+        #[arg(long)]
+        now: Option<f64>,
+    },
 }
 fn main_tree() -> Result<PathBuf> {
     config::repo_root(&std::env::current_dir()?)
@@ -219,29 +232,43 @@ fn with_lead_input(
     keep: &Path,
     id: &str,
     read: impl FnOnce() -> Result<String>,
-    write: impl FnOnce(&mut Run, &str) -> Result<()>,
+    write: impl FnOnce(&mut Run, &str, u64) -> Result<()>,
 ) -> Result<()> {
     let expected = state::read(keep, id)?.lead;
     let text = read()?;
-    with_write_authority(keep, id, &expected, |r| write(r, &text))
+    with_write_authority(keep, id, &expected, |r, term| write(r, &text, term))
 }
 
 pub(super) fn with_write_authority(
     keep: &Path,
     id: &str,
     expected: &super::item::Origin,
-    write: impl FnOnce(&mut Run) -> Result<()>,
+    write: impl FnOnce(&mut Run, u64) -> Result<()>,
 ) -> Result<()> {
     state::update(keep, id, |r| {
         let _guard = super::lead::room_lock(keep, &r.room, false)?;
-        super::lead::require_current(keep, &r.room)?;
+        let auth = super::lead::require_current(keep, &r.room)?;
         let recorded = super::lead::record(keep, &r.room)?;
         ensure!(
             recorded.as_ref().is_none_or(|s| &s.lead == expected) && &r.lead == expected,
             "The room lead changed while reading the message."
         );
-        write(r)
+        write(r, auth.term)
     })
+}
+
+fn log_lead_action(r: &Run, action: &str, term: u64) {
+    let line = json!({
+        "run": r.id,
+        "action": action,
+        "lead_term": term,
+        "at": super::store::now_secs(),
+    });
+    let _ = crate::companion::private::append(
+        &r.directory.join("log/supervisor.log"),
+        &format!("{line}\n"),
+        &r.directory,
+    );
 }
 
 pub fn run(keep: &Path, cmd: &Commands) -> Result<()> {
@@ -257,21 +284,26 @@ pub(super) fn run_with_message_io(
     if std::env::var_os("CSR_BRIDGE_RUN").is_some()
         && !matches!(
             cmd,
-            Commands::Evidence { .. } | Commands::Ps { .. } | Commands::Gate { .. }
+            Commands::Evidence { .. }
+                | Commands::Ps { .. }
+                | Commands::Gate { .. }
+                | Commands::Lead {
+                    command: LeadCommand::Elect { .. }
+                }
         )
     {
         bail!("this bridge command requires the lead")
     }
-    match cmd {
+    let initial_term = match cmd {
         Commands::Grant { run, .. }
         | Commands::Steer { run, .. }
         | Commands::Answer { run, .. }
         | Commands::Resume { run, .. } => {
-            super::lead::require_current(keep, &state::read(keep, run)?.room)?;
+            super::lead::require_current(keep, &state::read(keep, run)?.room)?.term
         }
-        Commands::Run(_) => super::lead::require_cwd(keep, &std::env::current_dir()?)?,
-        _ => {}
-    }
+        Commands::Run(_) => super::lead::require_cwd(keep, &std::env::current_dir()?)?.term,
+        _ => 0,
+    };
     match cmd {
         Commands::Lead {
             command: LeadCommand::Take { force },
@@ -352,6 +384,16 @@ pub(super) fn run_with_message_io(
             println!("{outcome:?}");
             Ok(())
         }
+        Commands::Lead {
+            command: LeadCommand::Elect { stats, json },
+        } => lead_elect_cmd(keep, *stats, *json),
+        Commands::Lead {
+            command: LeadCommand::Poll { now },
+        } => {
+            let projects = super::claude_agents::projects_dir().unwrap_or_default();
+            super::lead::poll_once(keep, &projects, now.unwrap_or_else(super::store::now_secs));
+            Ok(())
+        }
         Commands::Brief { json, session } => brief_cmd(keep, session.as_deref(), *json),
         Commands::Run(s) => {
             let (w, new_tree) = if let Some(w) = &s.worktree {
@@ -392,7 +434,9 @@ pub(super) fn run_with_message_io(
                     super::lead::adopt_resume(keep, r)
                 }
             })?;
-            launch::detached(keep, &state::read(keep, run)?, prompt)
+            let updated = state::read(keep, run)?;
+            log_lead_action(&updated, "resume", initial_term);
+            launch::detached(keep, &updated, prompt)
         }
         Commands::Supervise { run } => {
             (|| launch::supervise(keep, run, serde_json::from_reader(std::io::stdin())?))()
@@ -467,13 +511,19 @@ pub(super) fn run_with_message_io(
             if is_seat {
                 super::lead::seat::clear_pause_for_run(keep, &room, &run_id)?;
             }
-            launch::detached(keep, &state::read(keep, run)?, None)
+            let updated = state::read(keep, run)?;
+            log_lead_action(&updated, "grant", initial_term);
+            launch::detached(keep, &updated, None)
         }
         Commands::Steer { run, file } => with_lead_input(
             keep,
             run,
             || read(file),
-            |r, text| write(keep, r, text, None),
+            |r, text, term| {
+                write(keep, r, text, None)?;
+                log_lead_action(r, "steer", term);
+                Ok(())
+            },
         ),
         Commands::Answer { run, number, file } => {
             ensure!(
@@ -484,7 +534,11 @@ pub(super) fn run_with_message_io(
                 keep,
                 run,
                 || read(file),
-                |r, text| write(keep, r, text, Some(number)),
+                |r, text, term| {
+                    write(keep, r, text, Some(number))?;
+                    log_lead_action(r, "answer", term);
+                    Ok(())
+                },
             )
         }
         Commands::Evidence { run, name, command } => {
@@ -504,6 +558,59 @@ pub(super) fn run_with_message_io(
             evidence(&state::read(keep, run)?, name, command)
         }
     }
+}
+
+fn lead_elect_cmd(keep: &Path, stats: bool, as_json: bool) -> Result<()> {
+    ensure!(super::scope::is_enabled(keep), "The bridge is disabled.");
+    let cwd = std::env::current_dir()?;
+    let (room, _) = super::scope::resolve_room(
+        &cwd,
+        std::time::Instant::now() + crate::process::GIT_TIMEOUT,
+    )
+    .context("worktree has no bridge room")?;
+    let db = super::store::BridgeStore::open(&super::store::default_path(keep))?;
+    let policy = super::lead::policy::Policy::load(keep)?;
+    if stats {
+        let s =
+            super::store_lead::room_stats(&db, &room, policy.election.min_term_secs as f64, None)?;
+        if as_json {
+            println!("{}", serde_json::to_string_pretty(&s)?);
+        } else {
+            print!("{}", super::store_lead::format_stats(&s));
+        }
+        return Ok(());
+    }
+    let cfg = config::repo_root(&cwd)
+        .ok()
+        .and_then(|root| config::load(keep, &root).ok())
+        .map(|r| r.config);
+    let now = super::store::now_secs();
+    let cands = super::lead::candidates::gather(
+        keep,
+        &db,
+        &room,
+        cfg.as_ref(),
+        &policy,
+        &super::lead::candidates::GatherOpts {
+            now,
+            automatic: true,
+            include_incumbent: true,
+            exclude_sessions: &[],
+            exclude_seat_lanes: &[],
+        },
+    )?;
+    let next_term = db.next_lead_term(&room).unwrap_or(1);
+    let outcome = super::lead::election::elect(
+        &cands,
+        &policy,
+        super::lead::election::seed(&room, next_term),
+    );
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&outcome)?);
+    } else {
+        print!("{}", super::lead::election::table(&outcome));
+    }
+    Ok(())
 }
 
 /// `bridge brief`: print what a session's first prompt carries. Writes nothing: it does not

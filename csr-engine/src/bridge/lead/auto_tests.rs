@@ -41,7 +41,15 @@ impl Room {
         };
         let now = store::now_secs();
         store::explicit_join(&db, &key, &lead, None, now).unwrap();
-        observe_model(&db, &lead, Some("claude-opus-4")).unwrap();
+        db.note_presence(&lead.session, store::Mode::Interactive, true, now)
+            .unwrap();
+        fs::create_dir_all(keep.join("usage")).unwrap();
+        fs::write(
+            keep.join("usage").join(format!("{}.json", lead.session)),
+            json!({"at": now, "model": {"id": "claude-opus-5-5"}}).to_string(),
+        )
+        .unwrap();
+        observe_model(&db, &lead, Some("claude-opus-5-5")).unwrap();
         let mut state = new_record(lead.clone(), now);
         state.room.clone_from(&key);
         save(&keep, &key, &state).unwrap();
@@ -82,11 +90,24 @@ impl Room {
             self.now,
         )
         .unwrap();
+        self.db
+            .note_presence(&peer.session, store::Mode::Interactive, true, self.now)
+            .unwrap();
         let model = match provider {
-            Provider::Claude => "claude-opus-4",
-            Provider::Codex => "gpt-6-sol",
+            Provider::Claude => "claude-opus-5-5",
+            Provider::Codex => "gpt-6.2-astra",
             Provider::Agy => "gemini-4-neon-high",
         };
+        if provider == Provider::Claude {
+            fs::create_dir_all(self.keep.join("usage")).unwrap();
+            fs::write(
+                self.keep
+                    .join("usage")
+                    .join(format!("{}.json", peer.session)),
+                json!({"at": self.now, "model": {"id": model}}).to_string(),
+            )
+            .unwrap();
+        }
         observe_model(&self.db, &peer, Some(model)).unwrap();
         peer
     }
@@ -169,10 +190,11 @@ fn room_moves_to_the_best_live_provider_and_only_announces_once() {
     room.tick(0.);
     room.tick(61.);
     assert_eq!(record(&room.keep, &room.key).unwrap().unwrap().lead, codex);
-    assert_eq!(
-        room.items(ItemKind::Decision),
-        ["lead moved from Claude (18% left) to Codex (61% left); Claude now observes"]
-    );
+    let decisions = room.items(ItemKind::Decision);
+    assert_eq!(decisions.len(), 1);
+    assert!(decisions[0].contains("lead moved from Claude (18% left) to Codex (61% left)"));
+    assert!(decisions[0].contains("term 1"));
+    assert!(decisions[0].contains("Claude now observes"));
     let (lead, observers) = room_roles(&room.keep, &room.key);
     let lead = lead.unwrap();
     let observer = &observers[&room.lead.session];
@@ -183,7 +205,7 @@ fn room_moves_to_the_best_live_provider_and_only_announces_once() {
             Some(&info.role),
         )
     };
-    assert_eq!(node(&lead), "Codex (gpt-6-sol) · lead");
+    assert_eq!(node(&lead), "Codex (Astra) · lead");
     assert_eq!(node(observer), "Claude Code (Opus) · observer");
 }
 
@@ -321,4 +343,237 @@ fn force_take_holds_through_stale_and_missing_readings_then_rearms() {
     room.budgets(14., 61., 49.);
     room.tick(305.);
     assert_eq!(room.state().lead, codex);
+}
+
+#[test]
+fn t3_ineligible_lead_moves_to_eligible_peer_or_posts_blocker() {
+    let room = Room::new();
+    room.budgets(85., 61., 49.);
+    let codex = room.peer(Provider::Codex, true);
+    // Lead switches to worker-class Sonnet: T3 triggers immediately despite 85% quota.
+    fs::write(
+        room.keep
+            .join("usage")
+            .join(format!("{}.json", room.lead.session)),
+        json!({"at": room.now, "model": {"id": "claude-sonnet-5-5"}}).to_string(),
+    )
+    .unwrap();
+    room.tick(0.);
+    assert_eq!(room.state().lead, codex);
+    let row = crate::bridge::store_lead::latest(&room.db, &room.key)
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.how, "election");
+
+    // With no eligible candidate, T3 posts one blocker and keeps the lead.
+    let room2 = Room::new();
+    room2.budgets(85., 61., 49.);
+    fs::write(
+        room2
+            .keep
+            .join("usage")
+            .join(format!("{}.json", room2.lead.session)),
+        json!({"at": room2.now, "model": {"id": "claude-sonnet-5-5"}}).to_string(),
+    )
+    .unwrap();
+    room2.tick(0.);
+    assert_eq!(room2.state().lead, room2.lead);
+    assert_eq!(room2.items(ItemKind::Blocker).len(), 1);
+}
+
+#[test]
+fn pickup_rule_re_elects_after_ten_minutes_when_pending_and_work_waits() {
+    let room = Room::new();
+    room.budgets(85., 85., 49.);
+    let codex = room.peer(Provider::Codex, true);
+    // Mark current lead's handoff as pending (unpicked) and add a live worker (waiting work).
+    let mut state = room.state();
+    state.pending = true;
+    save(&room.keep, &room.key, &state).unwrap();
+    let agy_worker = room.peer(Provider::Agy, true);
+    let _run = room.worker(&agy_worker);
+
+    // At +300s (5 min < 10 min pickup_secs): does not re-elect.
+    room.tick(300.);
+    assert_eq!(room.state().lead, room.lead);
+
+    // At +601s (10 min+): re-elects excluding the lead that failed to pick up.
+    room.tick(601.);
+    assert_eq!(room.state().lead, codex);
+    let row = crate::bridge::store_lead::latest(&room.db, &room.key)
+        .unwrap()
+        .unwrap();
+    assert!(row
+        .reason
+        .contains("did not pick up the hand-off in 10 min"));
+}
+
+#[test]
+fn t4_challenge_respects_min_term_and_moves_when_challenger_outranks_after_900s() {
+    let room = Room::new();
+    let process = scope::proc_info(std::process::id()).unwrap();
+    store::explicit_join(
+        &room.db,
+        &room.key,
+        &room.lead,
+        Some((process.pid, process.started_at_us)),
+        room.now,
+    )
+    .unwrap();
+    // Claude is healthy (40% > 15 + 5), Codex has much higher quota (95%).
+    room.budgets(40., 95., 49.);
+    let codex = room.peer(Provider::Codex, true);
+    // Inside min_term (600s < 900s): incumbent keeps the lead.
+    room.tick(600.);
+    assert_eq!(room.state().lead, room.lead);
+    // Past min_term (901s >= 900s): challenge succeeds.
+    room.tick(901.);
+    assert_eq!(room.state().lead, codex);
+}
+
+#[test]
+fn auto_handoff_off_posts_one_notice_and_moves_nothing() {
+    let room = Room::new();
+    room.config("auto_handoff = false\n");
+    room.budgets(12., 90., 49.);
+    let codex = room.peer(Provider::Codex, true);
+    room.tick(0.);
+    room.tick(61.);
+    assert_eq!(room.state().lead, room.lead);
+    assert!(room.items(ItemKind::Decision).is_empty());
+    assert!(crate::bridge::store_lead::latest(&room.db, &room.key)
+        .unwrap()
+        .is_none());
+    let notices = room.items(ItemKind::ContextState);
+    assert_eq!(notices.len(), 1);
+    assert!(notices[0].contains("Take the lead"));
+    let snap = room
+        .db
+        .room_snapshot(&room.key, None, 20, room.now + 300.)
+        .unwrap();
+    let notice = snap
+        .items
+        .iter()
+        .find(|r| r.item.kind == ItemKind::ContextState)
+        .unwrap();
+    assert_eq!(notice.item.to.as_deref(), Some(codex.session.as_str()));
+}
+
+#[test]
+fn agy_claude_model_reads_claude_and_gpt_quota_group() {
+    let tmp = tempfile::tempdir().unwrap();
+    let keep = tmp.path().join("keep");
+    fs::create_dir_all(&keep).unwrap();
+    let now = store::now_secs();
+    fs::write(
+        keep.join("agy-usage.json"),
+        json!({
+            "at": now,
+            "groups": [
+                {"name": "Gemini Models", "buckets": [{"window": "weekly", "left": 0.12}]},
+                {"name": "Claude and GPT models", "buckets": [{"window": "weekly", "left": 0.88}, {"window": "5h", "left": 0.75}]}
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    assert_eq!(
+        report::quota_group(Provider::Agy, Some("claude-opus-5-5-high")),
+        "Claude and GPT models"
+    );
+    let reading = report::reading_for_model(
+        None,
+        &keep,
+        Provider::Agy,
+        Some("claude-opus-5-5-high"),
+        now,
+    );
+    assert_eq!(reading.weekly_left_pct, Some(88.0));
+    assert_eq!(reading.five_hour_left_pct, Some(75.0));
+
+    assert_eq!(
+        report::quota_group(Provider::Agy, Some("gemini-4-neon-high")),
+        "Gemini Models"
+    );
+    let gemini =
+        report::reading_for_model(None, &keep, Provider::Agy, Some("gemini-4-neon-high"), now);
+    assert_eq!(gemini.weekly_left_pct, Some(12.0));
+}
+
+#[test]
+fn per_lane_loop_guard_override_keeps_agy_at_600k_and_codex_claude_at_150k() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    assert!(std::process::Command::new("git")
+        .args(["init", "-q"])
+        .arg(&repo)
+        .status()
+        .unwrap()
+        .success());
+    let keep = tmp.path().join("keep");
+    fs::create_dir_all(&keep).unwrap();
+    let cfg_text = r#"schema = 1
+[defaults]
+timezone = "America/Los_Angeles"
+watch_poll_secs = 1
+[safety]
+forbid_args = []
+forbid_grants = []
+deny = []
+agy_workdir_without_env = true
+one_implementer_per_worktree = true
+stop_only_own_pid = true
+max_live_runs = 4
+[safety.loop_guard]
+output_tokens = 32000
+input_tokens = 150000
+repeated_lines = 20
+[kits.plain]
+rules = "/tmp/rules"
+studio = "none"
+kickoff = "/tmp/kickoff"
+[lanes.neon]
+provider = "agy"
+binary = "/usr/bin/true"
+model = "gemini-4-neon-high"
+gates = []
+kit = "plain"
+max_live = 2
+[lanes.neon.loop_guard]
+output_tokens = 32000
+input_tokens = 600000
+repeated_lines = 20
+[lanes.astra]
+provider = "codex"
+binary = "/usr/bin/true"
+model = "gpt-6.2-astra"
+gates = []
+kit = "plain"
+max_live = 1
+[lanes.claude]
+provider = "claude"
+binary = "/usr/bin/true"
+model = "claude-opus-5-5"
+gates = []
+kit = "plain"
+max_live = 1
+"#;
+    fs::write(keep.join("bridge.toml"), cfg_text).unwrap();
+    let cfg = crate::bridge::config::load(&keep, &repo).unwrap().config;
+    assert_eq!(
+        crate::bridge::launch::effective_loop_limits(&keep, &cfg, &cfg.lanes["neon"], false)
+            .input_tokens,
+        600_000
+    );
+    assert_eq!(
+        crate::bridge::launch::effective_loop_limits(&keep, &cfg, &cfg.lanes["astra"], false)
+            .input_tokens,
+        150_000
+    );
+    assert_eq!(
+        crate::bridge::launch::effective_loop_limits(&keep, &cfg, &cfg.lanes["claude"], false)
+            .input_tokens,
+        150_000
+    );
 }

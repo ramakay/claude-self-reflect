@@ -35,6 +35,18 @@ pub(crate) struct PendingAsk {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) struct PendingSeatElection {
+    pub how: String,
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runner_up: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scores_json: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gap_secs: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Seat {
     pub run: String,
     pub lane: String,
@@ -58,6 +70,8 @@ pub(crate) struct Seat {
     pub denied_notified_attempt: u32,
     #[serde(default)]
     pub needs_election: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_election: Option<PendingSeatElection>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -263,10 +277,9 @@ pub(crate) fn write(keep: &Path, room: &str, seat: &Seat) -> Result<()> {
     Ok(())
 }
 
-/// Compute the next lead term number from existing seat/lead records.
+/// Compute the next lead term number from existing seat, lead record, and term table.
 pub(crate) fn next_term(keep: &Path, room: &str) -> u64 {
-    let seat_term = read(keep, room).ok().flatten().map(|s| s.term).unwrap_or(0);
-    seat_term + 1
+    super::next_room_term_from_keep(keep, room)
 }
 
 /// Transfer room leadership to a newly started or recovered seat conversation.
@@ -303,6 +316,40 @@ pub(crate) fn take_with_projects(
         Some(s) => Some(s),
         None => legacy(&runs, &run.room)?,
     };
+    let mut existing = read(keep, &run.room)?;
+    let pending_election = existing
+        .as_mut()
+        .filter(|s| s.run == run.id)
+        .and_then(|s| s.pending_election.take());
+    let term = super::next_room_term(keep, &db, &run.room, prior.as_ref())?.max(run.lead_term);
+
+    let (how, effective_reason, runner_up, scores_json, gap_secs) = match pending_election {
+        Some(meta) => (
+            meta.how,
+            meta.reason,
+            meta.runner_up,
+            meta.scores_json,
+            meta.gap_secs,
+        ),
+        None => {
+            let gap = match &prior {
+                Some(old_rec) => {
+                    let old_view =
+                        super::super::standing::of_record_in(keep, &db, &run.room, old_rec, now)?;
+                    if old_view.standing == super::super::standing::Standing::Gone {
+                        let acting_until = old_rec
+                            .lease_until
+                            .map_or(old_view.last_active, |u| u.max(old_view.last_active));
+                        Some((now - acting_until).max(0.0))
+                    } else {
+                        None
+                    }
+                }
+                None => None,
+            };
+            ("seat".to_owned(), reason.to_owned(), None, None, gap)
+        }
+    };
 
     let mut labels = BTreeMap::new();
     for live in runs
@@ -332,7 +379,7 @@ pub(crate) fn take_with_projects(
     let tz = &cfg.defaults.timezone;
     let at = gates::time(tz).unwrap_or_else(|_| format!("{now:.0}"));
     let notice = format!(
-        "Lead moved from {old_name} to {} at {at} ({reason}).",
+        "Lead moved from {old_name} to {} at {at}, term {term}: {effective_reason}.",
         seat_info.label
     );
     let quotas =
@@ -369,10 +416,16 @@ pub(crate) fn take_with_projects(
 
     let mut state = new_record(origin.clone(), now);
     state.room.clone_from(&run.room);
+    state.term = term;
     state.info = Some(seat_info);
     state.labels = labels;
     state.available = quotas.available;
     state.checked_at = now;
+    state.election = Some(super::ElectionSummary {
+        at: now,
+        reason: effective_reason.clone(),
+        runner_up,
+    });
     let seat_ids: HashSet<String> = runs
         .iter()
         .filter(|r| r.seat)
@@ -409,6 +462,30 @@ pub(crate) fn take_with_projects(
     state.driver = None;
     save(keep, &run.room, &state)?;
 
+    let facts = super::eligible::facts(keep, &db, &origin, Some(&run.model));
+    let term_row = super::super::store_lead::LeadTermRow {
+        room: run.room.clone(),
+        term,
+        session: sid.to_string(),
+        provider: run.provider,
+        model: facts.model,
+        effort: facts.effort,
+        mode: Mode::Headless,
+        seat_lane: Some(run.lane.clone()),
+        how,
+        reason: effective_reason,
+        scores: scores_json,
+        at: now,
+        gap_secs,
+        handoff_tokens: None,
+        handoff_cache_read_tokens: None,
+        runs_finished: 0,
+        accept_secs: Vec::new(),
+    };
+    if let Err(err) = super::super::store_lead::log(&db, &term_row) {
+        tracing::debug!(error = %store::safe_err(&err), "bridge_lead_terms seat log skipped");
+    }
+
     let caller = BoundCaller {
         room: run.room.clone(),
         origin,
@@ -416,11 +493,6 @@ pub(crate) fn take_with_projects(
     let _ = announce(keep, &db, &caller, &mut state, &non_seat_runs);
     let _ = sync_states(keep, &non_seat_runs, &state);
 
-    let existing = read(keep, &run.room)?;
-    let term = existing
-        .as_ref()
-        .map(|s| s.term.max(run.lead_term))
-        .unwrap_or_else(|| run.lead_term.max(1));
     let seat = match existing {
         Some(mut s) => {
             s.run = run.id.clone();
@@ -431,6 +503,7 @@ pub(crate) fn take_with_projects(
             s.paused = false;
             s.pause_reason = None;
             s.needs_election = false;
+            s.pending_election = None;
             s
         }
         None => Seat {
@@ -448,6 +521,7 @@ pub(crate) fn take_with_projects(
             reported_runs: BTreeMap::new(),
             denied_notified_attempt: 0,
             needs_election: false,
+            pending_election: None,
         },
     };
     write(keep, &run.room, &seat)?;

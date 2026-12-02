@@ -308,6 +308,19 @@ fn validate(c: &Config, src: &BTreeMap<String, String>) -> Result<()> {
                 "forbidden or wildcard grant",
             )?;
         }
+        if let Some(lg) = l.loop_guard {
+            for (field, positive) in [
+                ("output_tokens", lg.output_tokens > 0),
+                ("input_tokens", lg.input_tokens > 0),
+                ("repeated_lines", lg.repeated_lines > 0),
+            ] {
+                check(
+                    k(&format!("loop_guard.{field}")),
+                    positive,
+                    "expected positive limit",
+                )?;
+            }
+        }
     }
     for (name, g) in &c.gates {
         let k = |s: &str| format!("gates.{name}.{s}");
@@ -435,5 +448,43 @@ pub fn check(keep: &Path, cwd: &Path) -> Result<()> {
             println!("{k} = {v}    # {loc}");
         }
     }
+    let policy = super::lead::policy::Policy::load(keep)?;
+    let policy_path = super::lead::policy::path(keep);
+    let src = if policy_path.is_file() {
+        policy_path.display().to_string()
+    } else {
+        "compiled default".to_owned()
+    };
+    println!(
+        "lead_policy.ladder.lead_min_rung = {}    # {src}",
+        policy.ladder.lead_min_rung
+    );
+    println!(
+        "lead_policy.election.prefer_mode = {:?}    # {src}",
+        policy.election.prefer_mode
+    );
+    println!(
+        "lead_policy.election.min_term_secs = {}    # {src}",
+        policy.election.min_term_secs
+    );
+    println!(
+        "lead_policy.election.challenge = {}    # {src}",
+        policy.election.challenge
+    );
+    println!(
+        "lead_policy.lease = claude_1h:{} claude_5m:{} codex:{} agy:{} default:{}    # {src}",
+        policy.lease.claude_1h,
+        policy.lease.claude_5m,
+        policy.lease.codex,
+        policy.lease.agy,
+        policy.lease.default
+    );
+    println!(
+        "lead_policy.seat = settle:{} gap:{} max_wakes_per_hour:{} loop_input_tokens:{}    # {src}",
+        policy.seat.settle_secs,
+        policy.seat.min_gap_secs,
+        policy.seat.max_wakes_per_hour,
+        policy.seat.loop_input_tokens
+    );
     Ok(())
 }
