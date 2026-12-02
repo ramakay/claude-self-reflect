@@ -596,21 +596,67 @@ pub(crate) fn is_current_lead(keep: &Path, room: &str, sid: &str) -> Result<bool
     Ok(record(keep, room)?.is_some_and(|rec| rec.lead.session == sid && !rec.ended))
 }
 
-/// True when `sid` is a persisted seat conversation (via room seat state or `run_state` `seat: true`).
-pub(crate) fn is_seat_conversation(keep: &Path, room: &str, sid: &str) -> bool {
-    if read(keep, room)
-        .ok()
-        .flatten()
-        .is_some_and(|s| s.conversation.as_deref() == Some(sid))
-    {
-        return true;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SeatMatch {
+    Yes,
+    No,
+    Unknown,
+}
+
+/// Check whether `sid` is a persisted seat conversation (via room seat state or `run_state`),
+/// preserving `SeatMatch::Unknown` when any seat or run-registry read/parse fails.
+pub(crate) fn seat_conversation_match(keep: &Path, room: &str, sid: &str) -> SeatMatch {
+    let mut unknown = false;
+    match read(keep, room) {
+        Ok(Some(s)) if s.conversation.as_deref() == Some(sid) => return SeatMatch::Yes,
+        Ok(_) => {}
+        Err(_) => unknown = true,
     }
-    super::super::run_state::list(keep)
-        .ok()
-        .is_some_and(|runs| {
-            runs.into_iter()
-                .any(|r| r.seat && r.conversation.as_deref() == Some(sid))
-        })
+    let base = super::super::run_state::registry(keep);
+    match fs::read_dir(&base) {
+        Ok(entries) => {
+            for entry in entries {
+                let Ok(entry) = entry else {
+                    unknown = true;
+                    continue;
+                };
+                let Ok(ft) = entry.file_type() else {
+                    unknown = true;
+                    continue;
+                };
+                if !ft.is_dir() {
+                    continue;
+                }
+                let state_path = entry.path().join("state.json");
+                match state_path.try_exists() {
+                    Ok(true) => {}
+                    Ok(false) => continue,
+                    Err(_) => {
+                        unknown = true;
+                        continue;
+                    }
+                }
+                let Some(id) = entry.file_name().to_str().map(str::to_owned) else {
+                    unknown = true;
+                    continue;
+                };
+                match super::super::run_state::read(keep, &id) {
+                    Ok(run) if run.seat && run.conversation.as_deref() == Some(sid) => {
+                        return SeatMatch::Yes;
+                    }
+                    Ok(_) => {}
+                    Err(_) => unknown = true,
+                }
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => unknown = true,
+    }
+    if unknown {
+        SeatMatch::Unknown
+    } else {
+        SeatMatch::No
+    }
 }
 
 /// Resolve `"lead"` target to the room's current lead session ID.

@@ -87,14 +87,22 @@ pub(super) fn of_record_in(
     rec: &RoomLead,
     now: f64,
 ) -> Result<LeadView> {
-    let seat = if lead::seat::is_seat_conversation(keep, room, &rec.lead.session) {
-        if lead::seat::seat_enabled() {
-            SeatKind::Enabled
-        } else {
-            SeatKind::Disabled
+    let seat = match lead::seat::seat_conversation_match(keep, room, &rec.lead.session) {
+        lead::seat::SeatMatch::Yes => {
+            if lead::seat::seat_enabled() {
+                SeatKind::Enabled
+            } else {
+                SeatKind::Disabled
+            }
         }
-    } else {
-        SeatKind::None
+        lead::seat::SeatMatch::Unknown => {
+            if lead::seat::seat_enabled() {
+                SeatKind::None
+            } else {
+                SeatKind::Disabled
+            }
+        }
+        lead::seat::SeatMatch::No => SeatKind::None,
     };
     of_record_with_seat(db, room, rec, now, seat)
 }

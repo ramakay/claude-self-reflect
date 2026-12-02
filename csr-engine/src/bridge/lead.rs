@@ -192,7 +192,8 @@ pub(crate) fn current(keep: &Path, room: &str) -> Option<LeadInfo> {
             lead.mode == Some(store::Mode::Headless)
                 && lead.lease_until.is_some_and(|until| now < until)
                 && (seat::seat_enabled()
-                    || !seat::is_seat_conversation(keep, room, &lead.lead.session))
+                    || seat::seat_conversation_match(keep, room, &lead.lead.session)
+                        == seat::SeatMatch::No)
         };
         if !holds {
             return None;
@@ -630,6 +631,11 @@ fn check_idle_in(
     Ok(())
 }
 
+fn refused_seat_taker(keep: &Path, room: &str, session: &str) -> bool {
+    !seat::seat_enabled()
+        && seat::seat_conversation_match(keep, room, session) != seat::SeatMatch::No
+}
+
 fn worker_session(runs: &[Run], session: &str, chain: &[scope::ProcInfo]) -> bool {
     runs.iter().any(|r| {
         r.conversation.as_deref() == Some(session)
@@ -674,6 +680,13 @@ pub(crate) fn take(
     ensure!(
         !worker_session(&runs, &caller.origin.session, chain),
         "A worker session cannot take the lead."
+    );
+    // Seat off: a persisted seat conversation (or an unreadable seat lookup) never
+    // takes the lead. Checked here, under take_lock and room_lock.
+    ensure!(
+        !refused_seat_taker(keep, &caller.room, &caller.origin.session),
+        "{}",
+        seat::SEAT_DISABLED_MSG
     );
     // NEWSESSION1: a headless session (codex exec, agy -p, claude -p) takes only when told to.
     let taker =
@@ -1326,22 +1339,22 @@ pub(crate) fn renew(keep: &Path, room: &str, origin: &Origin, now: f64) -> Resul
     if !scope::is_enabled(keep) {
         return Ok(false);
     }
-    if !seat::seat_enabled() && seat::is_seat_conversation(keep, room, &origin.session) {
-        return Ok(false);
-    }
     let matches_ended = |s: &RoomLead| {
         s.ended && s.lead.session == origin.session && s.lead.provider == origin.provider
     };
     if !record(keep, room)?.as_ref().is_some_and(matches_ended) {
         return Ok(false);
     }
-    let _guard = room_lock(keep, room, true)?;
-    if !seat::seat_enabled() && seat::is_seat_conversation(keep, room, &origin.session) {
+    if refused_seat_taker(keep, room, &origin.session) {
         return Ok(false);
     }
+    let _guard = room_lock(keep, room, true)?;
     let Some(mut state) = record(keep, room)?.filter(matches_ended) else {
         return Ok(false);
     };
+    if refused_seat_taker(keep, room, &origin.session) {
+        return Ok(false);
+    }
     if state.lease_until.is_some_and(|until| now >= until) {
         return Ok(false);
     }

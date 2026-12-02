@@ -711,3 +711,215 @@ fn seat_off_refuses_prompt_hook_renew_of_ended_seat_record() {
             .ended
     );
 }
+
+#[test]
+fn seat_off_fails_closed_on_malformed_run_state_and_seat_file_only_take() {
+    let me = scope::proc_info(std::process::id()).unwrap();
+
+    // Case 1a: valid seat run + unrelated malformed state.json in another run dir, no room seat file.
+    let env_a = A1Env::new(false);
+    let db_a = BridgeStore::open(&store::default_path(&env_a.keep)).unwrap();
+    let seat_sid_a = "agy-seat-corrupt-sibling";
+    let seat_origin_a = Origin {
+        provider: Provider::Agy,
+        session: seat_sid_a.into(),
+        worktree: env_a.repo.to_string_lossy().into_owned(),
+    };
+    store::explicit_join(
+        &db_a,
+        &env_a.room,
+        &seat_origin_a,
+        Some((me.pid, me.started_at_us + 1)),
+        env_a.now - 60.0,
+    )
+    .unwrap();
+    persisted_seat_run(
+        &env_a.keep,
+        &env_a.repo,
+        &env_a.room,
+        Some(seat_sid_a),
+        "done",
+        "",
+    );
+    let bad_dir_a = run_state::registry(&env_a.keep).join(Uuid::new_v4().to_string());
+    fs::create_dir_all(&bad_dir_a).unwrap();
+    fs::write(bad_dir_a.join("state.json"), "{corrupt").unwrap();
+    write_ended_headless_lead_record(
+        &env_a.keep,
+        &env_a.room,
+        &seat_origin_a,
+        None,
+        env_a.now - 120.0,
+        env_a.now + 600.0,
+        7,
+    );
+    let view_a = crate::bridge::standing::standing(&env_a.keep, &db_a, &env_a.room, env_a.now)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        view_a.standing,
+        crate::bridge::standing::Standing::Gone,
+        "valid seat run alongside corrupt sibling state.json must still read Gone"
+    );
+    assert!(lead::current(&env_a.keep, &env_a.room).is_none());
+    assert!(
+        !lead::renew(&env_a.keep, &env_a.room, &seat_origin_a, env_a.now).unwrap(),
+        "valid seat run alongside corrupt sibling state.json must refuse renew"
+    );
+    assert!(
+        lead::record(&env_a.keep, &env_a.room)
+            .unwrap()
+            .unwrap()
+            .ended
+    );
+
+    // Case 1b: indeterminate lookup (malformed state.json, no matching seat run, no room seat file)
+    // must fail closed: no driverless BetweenTurns and no renew.
+    let env_b = A1Env::new(false);
+    let db_b = BridgeStore::open(&store::default_path(&env_b.keep)).unwrap();
+    let sid_b = "agy-indeterminate-seat";
+    let origin_b = Origin {
+        provider: Provider::Agy,
+        session: sid_b.into(),
+        worktree: env_b.repo.to_string_lossy().into_owned(),
+    };
+    store::explicit_join(
+        &db_b,
+        &env_b.room,
+        &origin_b,
+        Some((me.pid, me.started_at_us + 1)),
+        env_b.now - 60.0,
+    )
+    .unwrap();
+    let bad_dir_b = run_state::registry(&env_b.keep).join(Uuid::new_v4().to_string());
+    fs::create_dir_all(&bad_dir_b).unwrap();
+    fs::write(bad_dir_b.join("state.json"), "{corrupt").unwrap();
+    write_ended_headless_lead_record(
+        &env_b.keep,
+        &env_b.room,
+        &origin_b,
+        None,
+        env_b.now - 120.0,
+        env_b.now + 600.0,
+        8,
+    );
+    let view_b = crate::bridge::standing::standing(&env_b.keep, &db_b, &env_b.room, env_b.now)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        view_b.standing,
+        crate::bridge::standing::Standing::Gone,
+        "indeterminate run registry must fail closed on driverless BetweenTurns"
+    );
+    assert!(
+        !lead::renew(&env_b.keep, &env_b.room, &origin_b, env_b.now).unwrap(),
+        "indeterminate run registry must fail closed on renew"
+    );
+    assert!(
+        lead::record(&env_b.keep, &env_b.room)
+            .unwrap()
+            .unwrap()
+            .ended
+    );
+
+    // Case 2: seat-file-only (no run record in bridge-control/) refuses renew, standing, and manual take.
+    let env_c = A1Env::new(false);
+    let db_c = BridgeStore::open(&store::default_path(&env_c.keep)).unwrap();
+    let seat_sid_c = "agy-seat-file-only";
+    let seat_origin_c = Origin {
+        provider: Provider::Agy,
+        session: seat_sid_c.into(),
+        worktree: env_c.repo.to_string_lossy().into_owned(),
+    };
+    store::explicit_join(
+        &db_c,
+        &env_c.room,
+        &seat_origin_c,
+        Some((me.pid, me.started_at_us)),
+        env_c.now - 30.0,
+    )
+    .unwrap();
+    lead::observe_model(&db_c, &seat_origin_c, Some("gemini-4-neon-high")).unwrap();
+    fs::write(
+        env_c.keep.join("agy-usage.json"),
+        json!({"at": env_c.now, "groups": [{"name": "Gemini Models", "buckets": [{"window": "weekly", "left": 0.96}]}]})
+            .to_string(),
+    )
+    .unwrap();
+    seat::write(
+        &env_c.keep,
+        &env_c.room,
+        &seat::Seat {
+            run: Uuid::new_v4().to_string(),
+            lane: "neon-lead".into(),
+            conversation: Some(seat_sid_c.into()),
+            term: 4,
+            last_wake: env_c.now - 120.0,
+            wakes: vec![],
+            failures: 0,
+            paused: false,
+            pause_reason: None,
+            wake_attempt: 1,
+            pending_asks: vec![],
+            reported_runs: Default::default(),
+            denied_notified_attempt: 0,
+            needs_election: false,
+            pending_election: None,
+        },
+    )
+    .unwrap();
+    write_ended_headless_lead_record(
+        &env_c.keep,
+        &env_c.room,
+        &seat_origin_c,
+        None,
+        env_c.now - 120.0,
+        env_c.now + 600.0,
+        4,
+    );
+
+    assert!(
+        !lead::renew(&env_c.keep, &env_c.room, &seat_origin_c, env_c.now).unwrap(),
+        "seat-file-only conversation must be refused at renew"
+    );
+    let rec_after_renew = lead::record(&env_c.keep, &env_c.room).unwrap().unwrap();
+    assert!(rec_after_renew.ended);
+
+    let caller_c = scope::BoundCaller {
+        room: env_c.room.clone(),
+        origin: seat_origin_c,
+    };
+    let chain_c = vec![scope::ProcInfo {
+        comm: "agy".into(),
+        ..me
+    }];
+    let take_plain = lead::take(
+        &env_c.keep,
+        &env_c.projects,
+        &db_c,
+        &caller_c,
+        &chain_c,
+        false,
+    )
+    .unwrap_err();
+    assert!(
+        format!("{take_plain:#}").contains("not available in 10.1.4"),
+        "unexpected plain take error for seat-file-only conversation: {take_plain:#}"
+    );
+    let take_force = lead::take(
+        &env_c.keep,
+        &env_c.projects,
+        &db_c,
+        &caller_c,
+        &chain_c,
+        true,
+    )
+    .unwrap_err();
+    assert!(
+        format!("{take_force:#}").contains("not available in 10.1.4"),
+        "unexpected force take error for seat-file-only conversation: {take_force:#}"
+    );
+    let final_rec = lead::record(&env_c.keep, &env_c.room).unwrap().unwrap();
+    assert!(final_rec.ended);
+    assert_eq!(final_rec.term, 4);
+}

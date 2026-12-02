@@ -7,10 +7,11 @@ use rusqlite::Connection;
 use serde_json::{json, Value};
 use std::{
     fs,
-    io::{BufRead, BufReader, Read, Write},
+    io::Read,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
+    sync::atomic::{AtomicU64, Ordering},
     time::{Duration, Instant},
 };
 use tempfile::TempDir;
@@ -220,17 +221,16 @@ kickoff = "{root}/kit"
 }
 
 #[test]
-#[ignore = "helper: live provider process for bridge_lead_election"]
 fn fixture_live_provider() {
-    if std::env::var_os("CSR_ELECTION_LIVE_PROVIDER").is_none() {
+    let Some(ready_path) = std::env::var_os("CSR_ELECTION_READY_FILE") else {
         return;
-    }
-    let mut out = std::io::stdout();
-    out.write_all(b"ready\n").unwrap();
-    out.flush().unwrap();
+    };
+    fs::write(ready_path, "ready\n").unwrap();
     let mut buf = Vec::new();
     let _ = std::io::stdin().read_to_end(&mut buf);
 }
+
+static READY_SEQ: AtomicU64 = AtomicU64::new(0);
 
 struct LiveProvider {
     child: Child,
@@ -241,33 +241,27 @@ impl LiveProvider {
     fn spawn(dir: &Path, provider: &str) -> Self {
         let exe = dir.join(provider);
         fs::copy(std::env::current_exe().unwrap(), &exe).unwrap();
+        let seq = READY_SEQ.fetch_add(1, Ordering::Relaxed);
+        let ready_file = dir.join(format!("live-ready-{provider}-{seq}.flag"));
+        let _ = fs::remove_file(&ready_file);
         let mut child = Command::new(&exe)
-            .args([
-                "--ignored",
-                "--exact",
-                "--nocapture",
-                "--",
-                "fixture_live_provider",
-            ])
-            .env("CSR_ELECTION_LIVE_PROVIDER", "1")
+            .args(["--exact", "--nocapture", "--", "fixture_live_provider"])
+            .env("CSR_ELECTION_READY_FILE", &ready_file)
             .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
             .spawn()
             .unwrap();
-        let stdout = child.stdout.take().unwrap();
-        let mut reader = BufReader::new(stdout);
-        let mut seen = Vec::new();
-        loop {
-            let mut line = String::new();
-            let n = reader.read_line(&mut line).unwrap();
-            assert!(
-                n > 0,
-                "live provider exited before ready; stdout lines: {seen:?}"
-            );
-            if line.trim() == "ready" {
-                break;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !ready_file.is_file() {
+            if let Some(status) = child.try_wait().unwrap() {
+                panic!("live provider exited before signaling ready: {status}");
             }
-            seen.push(line);
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for live provider ready file"
+            );
+            std::thread::sleep(Duration::from_millis(10));
         }
         let info = scope::proc_info(child.id()).unwrap();
         assert_eq!(
