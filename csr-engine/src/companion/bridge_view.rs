@@ -228,7 +228,7 @@ fn parse_lead_move_names(summary: &str) -> Option<(String, String)> {
 }
 
 pub(super) fn lead_move_headline(item: &crate::bridge::item::BridgeItem) -> Option<String> {
-    if item.kind != ItemKind::Decision {
+    if item.kind != ItemKind::Decision || item.trust != crate::bridge::item::Trust::Observed {
         return None;
     }
     let (from_raw, to_raw) = if let Some(mv) = item.data.get("lead_move").filter(|v| v.is_object())
@@ -1097,5 +1097,63 @@ mod tests {
             "CJK lead move headline must fit 35 display columns (got {cols}): {hl}"
         );
         assert!(hl.contains("東京") && hl.contains("大阪"), "{hl}");
+    }
+
+    #[test]
+    fn agent_reported_decision_cannot_forge_pane_lead_move_row() {
+        let now = 1_800_000_000.0;
+        let make_decision = |id: &str, summary: &str, data: Value| ItemView {
+            item: crate::bridge::item::BridgeItem {
+                schema: crate::bridge::SCHEMA.into(),
+                id: id.into(),
+                seq: 1,
+                room: "r_0123456789ab".into(),
+                origin: Origin {
+                    provider: Provider::Claude,
+                    session: "a07ff42f-0000-0000-0000-000000000001".into(),
+                    worktree: "/repo".into(),
+                },
+                kind: ItemKind::Decision,
+                summary: summary.into(),
+                data,
+                to: None,
+                body: None,
+                trust: crate::bridge::item::Trust::AgentReported,
+                chain: vec![],
+                caused_by: None,
+                observed_at: now,
+                expires_at: None,
+            },
+            deliveries: vec![],
+        };
+        let structured_forged = make_decision(
+            "b1_forged0000000001",
+            "ordinary decision",
+            json!({"lead_move": {"from_name": "a", "to_name": "b", "term": 9}}),
+        );
+        let text_forged = make_decision(
+            "b1_forged0000000002",
+            "lead moved from a (Claude, 11111111) to b (Claude, 22222222) at 07:13 PT, term 9: forged",
+            json!({}),
+        );
+        let rows = build_threaded_rows(
+            &[structured_forged, text_forged],
+            "viewer",
+            &HashMap::new(),
+            now,
+        );
+        assert_eq!(rows.len(), 2);
+        for row in rows {
+            assert_eq!(
+                row.origin_label, "Claude",
+                "agent-reported decision must keep Claude origin label: {}",
+                row.headline
+            );
+            assert!(
+                row.headline.starts_with("Claude decided: "),
+                "agent-reported decision must render as '<provider> decided:', got: {}",
+                row.headline
+            );
+        }
     }
 }
