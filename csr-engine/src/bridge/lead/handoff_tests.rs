@@ -733,3 +733,214 @@ fn h4_manual_take_with_multiple_live_runs_posts_one_decision_item() {
         }
     }
 }
+
+#[test]
+fn h5_launcher_keeps_control_after_lead_moves_and_ps_labels_launcher() {
+    let h = Harness::new();
+    let anchor = scope::ancestor_chain(scope::current_ppid())
+        .into_iter()
+        .next()
+        .expect("ancestor process info");
+    let a = h.origin(Provider::Claude, "h5-launcher-a");
+    store::explicit_join(
+        &h.db,
+        &h.room,
+        &a,
+        Some((anchor.pid, anchor.started_at_us)),
+        h.now - 1200.,
+    )
+    .unwrap();
+    h.db.note_presence(&a.session, store::Mode::Interactive, true, h.now - 1200.)
+        .unwrap();
+    observe_model(&h.db, &a, Some("claude-opus-5-5")).unwrap();
+    h.save_lead(&a, h.now - 1200., false, false);
+
+    let w_live = h.origin(Provider::Agy, "h5-worker-live");
+    let w_done = h.origin(Provider::Agy, "h5-worker-done");
+    h.join_live(&w_live, store::Mode::Headless, h.now - 1200.);
+    h.join_live(&w_done, store::Mode::Headless, h.now - 1200.);
+    let make_run = |key: &str, worker_sid: &str| {
+        let id = run_state::run_id(&h.room, &a, key);
+        let mut run = h.register_waiting_run(&a, &id, worker_sid);
+        run.task_key = key.into();
+        run_state::save(&h.keep, &run).unwrap();
+        run
+    };
+    let r_live = make_run("h5-live", &w_live.session);
+    run_state::emit(&h.keep, &r_live, ItemKind::Task, "Task H5 live", false).unwrap();
+    let r_done = make_run("h5-done", &w_done.session);
+    run_state::emit(&h.keep, &r_done, ItemKind::Task, "Task H5 done", false).unwrap();
+    run_state::update(&h.keep, &r_done.id, |r| {
+        r.state = "done".into();
+        Ok(())
+    })
+    .unwrap();
+
+    // Move room lead to B while A is idle past the take window.
+    let b = h.origin(Provider::Agy, "h5-room-lead-b");
+    let b_chain = h.join_live(&b, store::Mode::Interactive, h.now);
+    take(
+        &h.keep,
+        &h.projects,
+        &h.db,
+        &BoundCaller {
+            room: h.room.clone(),
+            origin: b.clone(),
+        },
+        &b_chain,
+        false,
+    )
+    .unwrap();
+
+    struct CallerGuard;
+    impl CallerGuard {
+        fn set(room: &str, origin: &Origin) -> Self {
+            CALLER_OVERRIDE.with(|c| *c.borrow_mut() = Some((room.to_owned(), origin.clone())));
+            Self
+        }
+    }
+    impl Drop for CallerGuard {
+        fn drop(&mut self) {
+            CALLER_OVERRIDE.with(|c| *c.borrow_mut() = None);
+        }
+    }
+
+    let c = h.origin(Provider::Codex, "h5-unrelated-c");
+    h.join_live(&c, store::Mode::Interactive, h.now);
+
+    let ask_id = run_state::emit_numbered(
+        &h.keep,
+        &run_state::read(&h.keep, &r_live.id).unwrap(),
+        ItemKind::Ask,
+        "Which port for H5?",
+        true,
+        Some(1),
+    )
+    .unwrap();
+
+    // Caller A (launcher) retains resume, grant/control, steer/answer, and stop after lead moves to B.
+    {
+        let _guard = CallerGuard::set(&h.room, &a);
+        let mut r_live_loaded = run_state::read(&h.keep, &r_live.id).unwrap();
+        adopt_resume(&h.keep, &mut r_live_loaded)
+            .expect("launcher A must be allowed to resume its own run after lead moved to B");
+        let mut r_done_loaded = run_state::read(&h.keep, &r_done.id).unwrap();
+        adopt_resume(&h.keep, &mut r_done_loaded)
+            .expect("launcher A must be allowed to resume its dormant run too");
+
+        assert!(
+            require_run_control(&h.keep, &r_live_loaded)
+                .unwrap()
+                .is_launcher
+        );
+        let expected_lead = r_live_loaded.lead.clone();
+        crate::bridge::run_cli::with_write_authority(
+            &h.keep,
+            &r_live.id,
+            &expected_lead,
+            |r, _| {
+                let ans_id = run_state::emit_locked(
+                    &h.keep,
+                    r,
+                    ItemKind::Answer,
+                    "Use port 8080.",
+                    false,
+                    Some(1),
+                )?;
+                r.last_item = ans_id;
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        let sql = rusqlite::Connection::open(store::default_path(&h.keep)).unwrap();
+        let (ans_origin, acked): (String, bool) = sql
+            .query_row(
+                "SELECT i.origin_session, q.answered_at IS NOT NULL
+                 FROM bridge_items i
+                 JOIN bridge_run_questions q ON q.item = ?1
+                 WHERE i.room = ?2 AND i.kind = 'answer'
+                 ORDER BY i.seq DESC LIMIT 1",
+                [&ask_id, &h.room],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            ans_origin, a.session,
+            "launcher reply must be attributed to launcher A"
+        );
+        assert!(acked, "launcher reply must ack worker's numbered question");
+    }
+
+    // Room lead B also keeps control over runs in the room.
+    {
+        let _guard = CallerGuard::set(&h.room, &b);
+        let r_live_loaded = run_state::read(&h.keep, &r_live.id).unwrap();
+        assert!(
+            !require_run_control(&h.keep, &r_live_loaded)
+                .unwrap()
+                .is_launcher
+        );
+        let expected_lead = r_live_loaded.lead.clone();
+        crate::bridge::run_cli::with_write_authority(
+            &h.keep,
+            &r_live.id,
+            &expected_lead,
+            |_, _| Ok(()),
+        )
+        .unwrap();
+    }
+
+    // Unrelated peer C is still refused.
+    {
+        let _guard = CallerGuard::set(&h.room, &c);
+        let mut r_live_loaded = run_state::read(&h.keep, &r_live.id).unwrap();
+        let err = adopt_resume(&h.keep, &mut r_live_loaded)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("is the room lead."), "got: {err}");
+    }
+
+    // `ps_rows` keeps room lead distinct from launcher and labels the launcher cleanly.
+    let rows = crate::bridge::run_cli::ps_rows(&h.keep).unwrap();
+    let row = rows.iter().find(|r| r["run"] == r_live.id).unwrap();
+    assert_eq!(row["lead"]["session"], b.session);
+    assert_eq!(row["launcher"]["session"], a.session);
+    assert!(
+        row["launcher_label"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Claude Code"),
+        "expected launcher_label for Claude Code: {row}"
+    );
+
+    // Launcher A can stop its live run and is recorded in stopped_by.
+    let mut sleeper = std::process::Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .unwrap();
+    let pid = sleeper.id();
+    let proc_info = scope::proc_info(pid).unwrap();
+    let argv = run_state::argv(pid).unwrap();
+    run_state::update(&h.keep, &r_live.id, |r| {
+        r.pid = pid;
+        r.start = proc_info.started_at_us;
+        r.argv = argv.clone();
+        Ok(())
+    })
+    .unwrap();
+    {
+        let _guard = CallerGuard::set(&h.room, &a);
+        run_state::stop_by_caller(&h.keep, &r_live.id).unwrap();
+    }
+    let _ = sleeper.wait();
+    let stopped = run_state::read(&h.keep, &r_live.id).unwrap();
+    assert_eq!(stopped.state, "stopped");
+    assert_eq!(
+        stopped
+            .stopped_by
+            .as_ref()
+            .and_then(|s| s.session.as_deref()),
+        Some(a.session.as_str())
+    );
+}

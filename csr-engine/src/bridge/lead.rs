@@ -344,6 +344,9 @@ thread_local! {
     /// one `cargo test` thread fenced the lead tests running beside it (CI 12-01).
     pub(super) static LEAD_TERM_ENV: std::cell::RefCell<Option<String>> =
         const { std::cell::RefCell::new(None) };
+    /// Test-only stand-in for `scope::bind_mcp` so multi-actor run-control tests can switch callers safely.
+    pub(super) static CALLER_OVERRIDE: std::cell::RefCell<Option<(String, Origin)>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// The seat's term fence, `CSR_LEAD_TERM`, as set by `launch` for a lead seat.
@@ -355,6 +358,37 @@ pub(super) fn lead_term_env() -> Option<String> {
     std::env::var("CSR_LEAD_TERM").ok()
 }
 
+pub(super) struct RunControl {
+    pub(super) term: u64,
+    pub(super) is_launcher: bool,
+}
+
+pub(super) fn launcher(keep: &Path, run: &Run) -> Origin {
+    if run.seat {
+        return run.lead.clone();
+    }
+    record(keep, &run.room)
+        .ok()
+        .flatten()
+        .and_then(|s| s.launchers.get(&run.id).cloned())
+        .unwrap_or_else(|| run.lead.clone())
+}
+
+fn check_term_fence(
+    hook_db: Option<&BridgeStore>,
+    room: &str,
+    state: Option<&RoomLead>,
+) -> Result<()> {
+    if let Some(raw_term) = lead_term_env().filter(|s| !s.trim().is_empty()) {
+        let env_term: u64 = raw_term.trim().parse().context("invalid CSR_LEAD_TERM")?;
+        let room_term = latest_room_term(hook_db, room, state);
+        if room_term > 0 && env_term != room_term {
+            bail!("This turn belongs to lead term {env_term}. The room is at term {room_term}.");
+        }
+    }
+    Ok(())
+}
+
 /// Existing shells can still operate legacy rooms. After a handoff, a
 /// supervisor command must come from the process enrolled as the new lead.
 pub(super) fn require_current(keep: &Path, room: &str) -> Result<Authority> {
@@ -364,13 +398,7 @@ pub(super) fn require_current(keep: &Path, room: &str) -> Result<Authority> {
         .exists()
         .then(|| BridgeStore::open_for_hook(&db_path).ok())
         .flatten();
-    if let Some(raw_term) = lead_term_env().filter(|s| !s.trim().is_empty()) {
-        let env_term: u64 = raw_term.trim().parse().context("invalid CSR_LEAD_TERM")?;
-        let room_term = latest_room_term(hook_db.as_ref(), room, state.as_ref());
-        if room_term > 0 && env_term != room_term {
-            bail!("This turn belongs to lead term {env_term}. The room is at term {room_term}.");
-        }
-    }
+    check_term_fence(hook_db.as_ref(), room, state.as_ref())?;
     if state.as_ref().is_none_or(|s| s.handoff.is_empty()) {
         let term = latest_room_term(hook_db.as_ref(), room, state.as_ref());
         return Ok(Authority { term });
@@ -386,6 +414,18 @@ pub(super) fn require_current(keep: &Path, room: &str) -> Result<Authority> {
         .as_ref()
         .map(|info| info.label.as_str())
         .unwrap_or_else(|| identity::harness(state.lead.provider));
+    #[cfg(test)]
+    if let Some((caller_room, caller_origin)) = CALLER_OVERRIDE.with(|c| c.borrow().clone()) {
+        if !(caller_room == room && caller_origin.session == state.lead.session) {
+            if caller_room == room && caller_origin.session != state.lead.session {
+                mark_wanted_caller(keep, room, Some(&db));
+            }
+            bail!("{name} is the room lead.");
+        }
+        return Ok(Authority {
+            term: effective_term(&db, room, &state),
+        });
+    }
     let scope::BindResult::Bound(caller) = scope::bind_mcp(&db) else {
         bail!("{name} is the room lead.")
     };
@@ -406,12 +446,41 @@ pub(super) fn require_current(keep: &Path, room: &str) -> Result<Authority> {
 }
 
 pub(super) fn verified_origin(keep: &Path, room: &str) -> Option<Origin> {
+    #[cfg(test)]
+    if let Some((caller_room, caller_origin)) = CALLER_OVERRIDE.with(|c| c.borrow().clone()) {
+        return (caller_room == room).then_some(caller_origin);
+    }
     let db = BridgeStore::open(&store::default_path(keep)).ok()?;
     let scope::BindResult::Bound(caller) = scope::bind_mcp(&db) else {
         return None;
     };
     let session = db.session_by_id(&caller.origin.session).ok()??;
     (caller.room == room && caller_has_ancestor(&session)).then_some(caller.origin)
+}
+
+/// Allow either the run's launcher or the current room lead to control a non-seat run.
+pub(super) fn require_run_control(keep: &Path, run: &Run) -> Result<RunControl> {
+    let state = record(keep, &run.room)?;
+    let db_path = store::default_path(keep);
+    let hook_db = db_path
+        .exists()
+        .then(|| BridgeStore::open_for_hook(&db_path).ok())
+        .flatten();
+    check_term_fence(hook_db.as_ref(), &run.room, state.as_ref())?;
+    if !run.seat {
+        let owner = launcher(keep, run);
+        if verified_origin(keep, &run.room).is_some_and(|caller| caller.session == owner.session) {
+            return Ok(RunControl {
+                term: latest_room_term(hook_db.as_ref(), &run.room, state.as_ref()),
+                is_launcher: true,
+            });
+        }
+    }
+    let auth = require_current(keep, &run.room)?;
+    Ok(RunControl {
+        term: auth.term,
+        is_launcher: false,
+    })
 }
 
 fn caller_has_ancestor(session: &super::store::SessionRecord) -> bool {
@@ -511,7 +580,22 @@ pub(super) fn in_progress(run: &Run) -> bool {
 
 pub(super) fn adopt_resume(keep: &Path, run: &mut Run) -> Result<()> {
     let _guard = room_lock(keep, &run.room, false)?;
-    require_current(keep, &run.room)?;
+    let ctl = require_run_control(keep, run)?;
+    if ctl.is_launcher {
+        let owner = launcher(keep, run);
+        if let Some(mut state) = record(keep, &run.room)? {
+            state
+                .launchers
+                .entry(run.id.clone())
+                .or_insert_with(|| owner.clone());
+            save(keep, &run.room, &state)?;
+        }
+        if let Some(worker) = &run.conversation {
+            let db = BridgeStore::open(&store::default_path(keep))?;
+            super::runs::set_roles(&db, &run.id, &owner, run.provider, worker)?;
+        }
+        return Ok(());
+    }
     adopt_resumed_run_locked(keep, run)
 }
 

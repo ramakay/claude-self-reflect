@@ -247,13 +247,15 @@ pub(super) fn with_write_authority(
 ) -> Result<()> {
     state::update(keep, id, |r| {
         let _guard = super::lead::room_lock(keep, &r.room, false)?;
-        let auth = super::lead::require_current(keep, &r.room)?;
-        let recorded = super::lead::record(keep, &r.room)?;
-        ensure!(
-            recorded.as_ref().is_none_or(|s| &s.lead == expected) && &r.lead == expected,
-            "The room lead changed while reading the message."
-        );
-        write(r, auth.term)
+        let ctl = super::lead::require_run_control(keep, r)?;
+        if !ctl.is_launcher {
+            let recorded = super::lead::record(keep, &r.room)?;
+            ensure!(
+                recorded.as_ref().is_none_or(|s| &s.lead == expected) && &r.lead == expected,
+                "The room lead changed while reading the message."
+            );
+        }
+        write(r, ctl.term)
     })
 }
 
@@ -299,7 +301,8 @@ pub(super) fn run_with_message_io(
         | Commands::Steer { run, .. }
         | Commands::Answer { run, .. }
         | Commands::Resume { run, .. } => {
-            super::lead::require_current(keep, &state::read(keep, run)?.room)?.term
+            let r = state::read(keep, run)?;
+            super::lead::require_run_control(keep, &r)?.term
         }
         Commands::Run(_) => super::lead::require_cwd(keep, &std::env::current_dir()?)?.term,
         _ => 0,
@@ -451,7 +454,7 @@ pub(super) fn run_with_message_io(
             for row in &rows {
                 if !as_json {
                     println!(
-                        "{} {} pid={} {} ({}s) lead={} {} sandbox_bypasses={} {}",
+                        "{} {} pid={} {} ({}s) room_lead={} {} launched_by={} {} sandbox_bypasses={} {}",
                         row["lane"].as_str().unwrap_or(""),
                         row["run"].as_str().unwrap_or(""),
                         row["pid"],
@@ -459,6 +462,8 @@ pub(super) fn run_with_message_io(
                         row["age_secs"],
                         row["lead_label"].as_str().unwrap_or(""),
                         row["lead"]["session"].as_str().unwrap_or(""),
+                        row["launcher_label"].as_str().unwrap_or(""),
+                        row["launcher"]["session"].as_str().unwrap_or(""),
                         row["sandbox_bypasses"],
                         row
                     );
@@ -683,11 +688,23 @@ pub(crate) fn ps_rows(keep: &Path) -> Result<Vec<serde_json::Value>> {
             .map(|i| i.reason.as_str())
             .or(reason.as_deref())
             .unwrap_or(&r.detail);
-        let lead_info = super::lead::current(keep, &r.room)
-            .filter(|i| i.origin.session == r.lead.session)
-            .or_else(|| super::lead::recover_origin_info(keep, &r.lead));
-        let lead_model = lead_info.as_ref().and_then(|i| i.model.as_deref());
-        let lead_label = super::lead::format_node_label(r.lead.provider, lead_model, Some("lead"));
+        let model_of = |origin: &super::item::Origin| -> Option<String> {
+            super::lead::current(keep, &r.room)
+                .filter(|i| i.origin.session == origin.session)
+                .or_else(|| super::lead::recover_origin_info(keep, origin))
+                .and_then(|i| i.model)
+        };
+        let lead_model = model_of(&r.lead);
+        let lead_label =
+            super::lead::format_node_label(r.lead.provider, lead_model.as_deref(), Some("lead"));
+        let launcher = super::lead::launcher(keep, r);
+        let launcher_model = if launcher.session == r.lead.session {
+            lead_model.clone()
+        } else {
+            model_of(&launcher)
+        };
+        let launcher_label =
+            super::lead::format_node_label(launcher.provider, launcher_model.as_deref(), None);
         let worker_role = if r.seat {
             "lead seat"
         } else if r.lane == "orch" {
@@ -704,6 +721,8 @@ pub(crate) fn ps_rows(keep: &Path) -> Result<Vec<serde_json::Value>> {
             "seat": r.seat,
             "lead": r.lead,
             "lead_label": lead_label,
+            "launcher": launcher,
+            "launcher_label": launcher_label,
             "worker": r.provider,
             "worker_label": worker_label,
             "pid": r.pid,
