@@ -561,66 +561,110 @@ pub(super) fn run_with_message_io(
 }
 
 fn lead_elect_cmd(keep: &Path, stats: bool, as_json: bool) -> Result<()> {
-    ensure!(super::scope::is_enabled(keep), "The bridge is disabled.");
     let cwd = std::env::current_dir()?;
-    let (room, _) = super::scope::resolve_room(
-        &cwd,
-        std::time::Instant::now() + crate::process::GIT_TIMEOUT,
-    )
-    .context("worktree has no bridge room")?;
-    let db = super::store::BridgeStore::open_read_only(&super::store::default_path(keep))?;
+    let out = lead_elect_output(keep, &cwd, stats, as_json)?;
+    if as_json {
+        println!("{out}");
+    } else {
+        print!("{out}");
+    }
+    Ok(())
+}
+
+fn lead_elect_output(keep: &Path, cwd: &Path, stats: bool, as_json: bool) -> Result<String> {
+    ensure!(super::scope::is_enabled(keep), "The bridge is disabled.");
+    let (room, _) =
+        super::scope::resolve_room(cwd, std::time::Instant::now() + crate::process::GIT_TIMEOUT)
+            .context("worktree has no bridge room")?;
+    let db_path = super::store::default_path(keep);
+    let db = if db_path.exists() {
+        Some(super::store::BridgeStore::open_read_only(&db_path)?)
+    } else {
+        None
+    };
     let policy = super::lead::policy::Policy::load(keep)?;
     if stats {
-        let s =
-            super::store_lead::room_stats(&db, &room, policy.election.min_term_secs as f64, None)?;
-        if as_json {
-            println!("{}", serde_json::to_string_pretty(&s)?);
+        let s = match db.as_ref() {
+            Some(db) => super::store_lead::room_stats(
+                db,
+                &room,
+                policy.election.min_term_secs as f64,
+                None,
+            )?,
+            None => super::store_lead::compute_stats(
+                &room,
+                &[],
+                policy.election.min_term_secs as f64,
+                None,
+            ),
+        };
+        return Ok(if as_json {
+            serde_json::to_string_pretty(&s)?
         } else {
-            print!("{}", super::store_lead::format_stats(&s));
-        }
-        return Ok(());
+            super::store_lead::format_stats(&s)
+        });
     }
-    let cfg = config::repo_root(&cwd)
+    let cfg = config::repo_root(cwd)
         .ok()
         .and_then(|root| config::load(keep, &root).ok())
         .map(|r| r.config);
     let now = super::store::now_secs();
-    let cands = super::lead::candidates::gather(
-        keep,
-        &db,
-        &room,
-        cfg.as_ref(),
-        &policy,
-        &super::lead::candidates::GatherOpts {
-            now,
-            automatic: true,
-            include_incumbent: true,
-            exclude_sessions: &[],
-            exclude_seat_lanes: &[],
-        },
-    )?;
-    let next_term = db.next_lead_term(&room).unwrap_or(1);
+    let (cands, next_term) = match db.as_ref() {
+        Some(db) => (
+            super::lead::candidates::gather(
+                keep,
+                db,
+                &room,
+                cfg.as_ref(),
+                &policy,
+                &super::lead::candidates::GatherOpts {
+                    now,
+                    automatic: true,
+                    include_incumbent: true,
+                    exclude_sessions: &[],
+                    exclude_seat_lanes: &[],
+                },
+            )?,
+            db.next_lead_term(&room).unwrap_or(1),
+        ),
+        None => (Vec::new(), 1),
+    };
     let outcome = super::lead::election::elect(
         &cands,
         &policy,
         super::lead::election::seed(&room, next_term),
     );
-    if as_json {
-        println!("{}", serde_json::to_string_pretty(&outcome)?);
+    Ok(if as_json {
+        serde_json::to_string_pretty(&outcome)?
     } else {
-        print!("{}", super::lead::election::table(&outcome));
-    }
-    Ok(())
+        super::lead::election::table(&outcome)
+    })
 }
 
 /// `bridge brief`: print what a session's first prompt carries. Writes nothing: it does not
 /// enroll, stamp `human_at` or mark the session briefed.
 fn brief_cmd(keep: &Path, session: Option<&str>, json: bool) -> Result<()> {
+    let cwd = std::env::current_dir()?;
+    println!("{}", brief_output(keep, &cwd, session, json)?);
+    Ok(())
+}
+
+fn brief_output(keep: &Path, cwd: &Path, session: Option<&str>, json: bool) -> Result<String> {
     use super::store::{self as st, Mode};
     ensure!(super::scope::is_enabled(keep), "The bridge is disabled.");
     let db_path = st::default_path(keep);
+    if !db_path.exists() {
+        super::scope::resolve_room(cwd, std::time::Instant::now() + crate::process::GIT_TIMEOUT)
+            .context("worktree has no bridge room")?;
+        return Ok(if json {
+            "null".to_owned()
+        } else {
+            "No room brief: this room has nothing to brief (solo, bridge off or no consent)."
+                .to_owned()
+        });
+    }
     let db = st::BridgeStore::open_read_only(&db_path)?;
-    let (room, origin) = state::identity_with_store(&std::env::current_dir()?, &db, session)?;
+    let (room, origin) = state::identity_with_store(cwd, &db, session)?;
     let mode = db
         .with_conn(|c| st::read_presence_conn(c, &room))?
         .into_iter()
@@ -629,15 +673,15 @@ fn brief_cmd(keep: &Path, session: Option<&str>, json: bool) -> Result<()> {
     // `view` is what the hook renders, so the CLI and the first prompt cannot disagree. It
     // never stamps presence or `briefed_at`.
     let view = super::brief::view(keep, &db, &room, &origin, mode, st::now_secs())?;
-    match (view, json) {
-        (Some(v), true) => println!("{}", serde_json::to_string(&v)?),
-        (Some(v), false) => println!("{}", super::brief::render(&v).trim_end()),
-        (None, true) => println!("null"),
-        (None, false) => println!(
+    Ok(match (view, json) {
+        (Some(v), true) => serde_json::to_string(&v)?,
+        (Some(v), false) => super::brief::render(&v).trim_end().to_owned(),
+        (None, true) => "null".to_owned(),
+        (None, false) => {
             "No room brief: this room has nothing to brief (solo, bridge off or no consent)."
-        ),
-    }
-    Ok(())
+                .to_owned()
+        }
+    })
 }
 
 fn write_lead_message(keep: &Path, r: &mut Run, text: &str, question: Option<&str>) -> Result<()> {
@@ -818,5 +862,41 @@ mod tests {
         let r2 = rows.iter().find(|r| r["run"] == id2).unwrap();
         assert_eq!(r2["lead_label"], "Claude Code (Opus) · lead");
         assert_eq!(r2["worker_label"], "AGY (Neon) · orch");
+    }
+
+    #[test]
+    fn lead_elect_and_brief_on_missing_db_return_empty_room_without_creating_db() {
+        let tmp = tempfile::tempdir().unwrap();
+        let keep = tmp.path().join(".claude-self-reflect/csr-companion");
+        let worktree = tmp.path().join("repo");
+        fs::create_dir_all(&worktree).unwrap();
+        let git = std::process::Command::new("git")
+            .arg("init")
+            .arg(&worktree)
+            .output()
+            .unwrap();
+        assert!(git.status.success(), "git init failed");
+        super::super::scope::set_enabled(&keep, true, "test", &[Provider::Claude]).unwrap();
+        assert!(!super::super::store::default_path(&keep).exists());
+
+        let elect_txt = lead_elect_output(&keep, &worktree, false, false).unwrap();
+        assert!(!elect_txt.is_empty());
+
+        let stats_json = lead_elect_output(&keep, &worktree, true, true).unwrap();
+        let stats: serde_json::Value = serde_json::from_str(&stats_json).unwrap();
+        assert_eq!(stats["terms"], 0);
+
+        let brief_txt = brief_output(&keep, &worktree, None, false).unwrap();
+        assert!(
+            brief_txt.contains("No room brief:"),
+            "unexpected brief text: {brief_txt}"
+        );
+        let brief_json = brief_output(&keep, &worktree, None, true).unwrap();
+        assert_eq!(brief_json, "null");
+
+        assert!(
+            !super::super::store::default_path(&keep).exists(),
+            "missing bridge.db must not be created"
+        );
     }
 }
