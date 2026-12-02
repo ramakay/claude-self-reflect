@@ -474,10 +474,6 @@ pub(crate) fn take_with_projects(
     let to_name = super::published_pane_name(keep, origin.provider, sid);
     if let Some(previous) = &prior {
         if previous.lead != origin {
-            let new_sid = item::short_sid(sid);
-            let lost = format!(
-                "You no longer lead this room: {to_name} ({new_sid}) leads since {at}\n[[CSR:BRIDGE]]"
-            );
             state.demoted_notices.retain(|n| {
                 !(n.provider == previous.lead.provider && n.session == previous.lead.session)
             });
@@ -485,7 +481,6 @@ pub(crate) fn take_with_projects(
                 provider: previous.lead.provider,
                 session: previous.lead.session.clone(),
                 term,
-                text: lost,
             });
         }
     }

@@ -1083,3 +1083,146 @@ fn failed_flush_preserves_winner_and_loser_notices_for_next_prompt() {
         "clearing term 5 must not clear term 6's pending flag"
     );
 }
+
+#[test]
+fn delayed_loser_is_told_current_lead_after_chain_transfer_and_scoped_by_provider() {
+    let room = Room::new();
+    let b_codex = room.peer(Provider::Codex, true);
+    let c_agy = room.peer(Provider::Agy, true);
+    room.db.mark_briefed(&room.lead.session, room.now).unwrap();
+
+    // Term 1: A (Claude) -> B (Codex).
+    room.tick(0.);
+    assert_eq!(room.state().lead, b_codex);
+
+    // Term 2: B (Codex) -> C (Agy) before A ever gets a prompt.
+    let mut agy_state = room.state();
+    agy_state.checked_at = room.now;
+    save(&room.keep, &room.key, &agy_state).unwrap();
+    room.db
+        .note_presence(
+            &c_agy.session,
+            store::Mode::Interactive,
+            true,
+            room.now + 120.,
+        )
+        .unwrap();
+    let resets = room.now + 86_400.;
+    fs::write(
+        room.keep.join("agy-usage.json"),
+        json!({
+            "at": room.now + 120.,
+            "groups": [
+                {"name": "Gemini Models", "buckets": [{"window": "weekly", "left": 0.85, "resets": resets}]},
+                {"name": "Codex", "buckets": [{"window": "weekly", "left": 0.12, "resets": resets}]}
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    room.tick(120.);
+    assert_eq!(room.state().lead, c_agy);
+
+    // Another provider reusing A's session id must not consume or receive Claude's demotion notice.
+    let wrong_provider = Origin {
+        provider: Provider::Codex,
+        session: room.lead.session.clone(),
+        worktree: room.lead.worktree.clone(),
+    };
+    assert!(!inject(&room.keep, &room.key, &wrong_provider, |_| true));
+
+    // When A finally runs a prompt, A must be told the CURRENT lead C (not B).
+    let mut a_out = Vec::new();
+    assert!(crate::bridge::brief::deliver_once(
+        &room.keep,
+        &room.db,
+        &room.key,
+        &room.lead,
+        store::Mode::Interactive,
+        room.now + 130.,
+        |block| {
+            a_out.push(block.to_owned());
+            true
+        },
+    ));
+    assert_eq!(a_out.len(), 1);
+    let c_name = published_pane_name(&room.keep, c_agy.provider, &c_agy.session);
+    let c_sid8 = item::short_sid(&c_agy.session);
+    let b_sid8 = item::short_sid(&b_codex.session);
+    assert!(
+        a_out[0].contains(&format!(
+            "You no longer lead this room: {c_name} ({c_sid8}) leads since "
+        )),
+        "delayed loser must be told current lead {c_name} ({c_sid8}), got: {:?}",
+        a_out[0]
+    );
+    assert!(
+        !a_out[0].contains(&b_sid8),
+        "delayed loser must not name superseded lead {b_sid8}: {:?}",
+        a_out[0]
+    );
+}
+
+#[test]
+fn manual_take_marks_picked_up_and_does_not_re_deliver_at_next_prompt() {
+    let room = Room::new();
+    room.budgets(60., 61., 80.);
+    let taker = room.peer(Provider::Codex, true);
+    let process = scope::proc_info(std::process::id()).unwrap();
+    let chain = vec![scope::ProcInfo {
+        comm: "codex".into(),
+        ..process
+    }];
+    let projects = room._home.path().join("projects");
+    let handoff = take(
+        &room.keep,
+        &projects,
+        &room.db,
+        &BoundCaller {
+            room: room.key.clone(),
+            origin: taker.clone(),
+        },
+        &chain,
+        true,
+    )
+    .unwrap();
+    assert!(handoff.starts_with("You are now the lead of this room (term 1, since "));
+    assert!(
+        !room.state().pending,
+        "manual take must be picked up at take time (pending=false)"
+    );
+
+    let mut next_out = Vec::new();
+    assert!(!crate::bridge::brief::deliver_once(
+        &room.keep,
+        &room.db,
+        &room.key,
+        &taker,
+        store::Mode::Interactive,
+        room.now + 10.,
+        |block| {
+            next_out.push(block.to_owned());
+            true
+        },
+    ));
+    assert!(
+        next_out.is_empty(),
+        "manual take must not re-deliver handoff or brief on next prompt: {next_out:?}"
+    );
+
+    // Displaced previous lead still receives its demotion notice on its next prompt.
+    let mut loser_out = Vec::new();
+    assert!(crate::bridge::brief::deliver_once(
+        &room.keep,
+        &room.db,
+        &room.key,
+        &room.lead,
+        store::Mode::Interactive,
+        room.now + 10.,
+        |block| {
+            loser_out.push(block.to_owned());
+            true
+        },
+    ));
+    assert!(loser_out[0].contains("You no longer lead this room: "));
+}

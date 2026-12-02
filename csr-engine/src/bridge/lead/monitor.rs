@@ -170,6 +170,7 @@ fn refresh(keep: &Path, projects: &Path, room: &str, now: f64) -> Result<()> {
     let policy = policy::Policy::load(keep)?;
     let quota = report::quotas_at(&cfg, keep, None, &labels, now)?;
     let runs = run_state::list(keep)?;
+    let at_str = gates::short_clock_at(&cfg.defaults.timezone, now);
 
     let take_guard = take_lock(keep, room, false)?;
     let guard = room_lock(keep, room, true)?;
@@ -399,7 +400,6 @@ fn refresh(keep: &Path, projects: &Path, room: &str, now: f64) -> Result<()> {
                         .quota_left_pct
                         .map(display_percent)
                         .unwrap_or_else(|| "unknown".into());
-                    let at_str = gates::short_clock_at(&cfg.defaults.timezone, now);
                     let from_tag = super::session_tag(
                         keep,
                         provider,
@@ -482,7 +482,6 @@ fn refresh(keep: &Path, projects: &Path, room: &str, now: f64) -> Result<()> {
                         &candidate.session,
                         Some(&next_left),
                     );
-                    let at_str = gates::short_clock_at(&cfg.defaults.timezone, now);
                     let message = format_auto_move(
                         &from_tag, &to_tag, &at_str, next_term, &reason, &from_name,
                     );

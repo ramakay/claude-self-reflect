@@ -128,8 +128,6 @@ pub(super) struct DemotedNotice {
     pub provider: Provider,
     pub session: String,
     pub term: u64,
-    #[serde(default)]
-    pub text: String,
 }
 
 fn deserialize_demoted_notices<'de, D>(
@@ -812,12 +810,21 @@ pub(crate) fn take(
         let _ = identity::recover_claude_with_keep(db, Some(keep), Some(projects), &old.lead);
         if old.lead.session == caller.origin.session && !old.ended && !old.handoff.is_empty() {
             let mut state = prior.expect("room just matched");
+            let mut changed = false;
             if force {
                 state.force_hold = true;
                 state.blocked_since = None;
                 state.checked_at = now;
+                changed = true;
+            }
+            if state.pending {
+                state.pending = false;
+                changed = true;
+            }
+            if changed {
                 save(keep, &caller.room, &state)?;
             }
+            let _ = db.mark_briefed(&caller.origin.session, now);
             announce(keep, db, caller, &mut state, &runs)?;
             drop(guard);
             sync_states(keep, &runs, &state)?;
@@ -831,6 +838,7 @@ pub(crate) fn take(
     let root = config::repo_root(Path::new(&caller.origin.worktree))?;
     let _ = identity::recover_claude_with_keep(db, Some(keep), Some(projects), &caller.origin);
     let cfg = config::load(keep, &root)?.config;
+    let at_str = gates::short_clock_at(&cfg.defaults.timezone, now);
     let live: Vec<_> = runs
         .iter()
         .filter(|r| r.room == caller.room && in_progress(r))
@@ -942,7 +950,6 @@ pub(crate) fn take(
     } else {
         "manual take (previous lead gone)".to_owned()
     };
-    let at_str = gates::short_clock_at(&cfg.defaults.timezone, now);
     let message = format!(
         "Lead moved from {old_tag} to {new_tag} at {at_str}, term {next_term}: {reason_text}."
     );
@@ -1089,7 +1096,8 @@ impl Transfer<'_> {
                 .entry(r.id.clone())
                 .or_insert_with(|| r.lead.clone());
         }
-        state.pending = true;
+        let is_manual = matches!(mode, TakeMode::Manual { .. });
+        state.pending = !is_manual;
         state.handoff = report;
         let to_name = published_pane_name(keep, caller.origin.provider, &caller.origin.session);
         let (from_name, from_session) = match &prior {
@@ -1101,10 +1109,6 @@ impl Transfer<'_> {
         };
         if let Some(previous) = &prior {
             if previous.lead != caller.origin {
-                let new_sid = item::short_sid(&caller.origin.session);
-                let lost = format!(
-                    "You no longer lead this room: {to_name} ({new_sid}) leads since {at_str}\n[[CSR:BRIDGE]]"
-                );
                 state.demoted_notices.retain(|n| {
                     !(n.provider == previous.lead.provider && n.session == previous.lead.session)
                 });
@@ -1112,7 +1116,6 @@ impl Transfer<'_> {
                     provider: previous.lead.provider,
                     session: previous.lead.session.clone(),
                     term,
-                    text: lost,
                 });
             }
         }
@@ -1168,6 +1171,9 @@ impl Transfer<'_> {
             runner_up: meta.runner_up,
         });
         save(keep, &caller.room, &state)?;
+        if is_manual {
+            let _ = db.mark_briefed(&caller.origin.session, now);
+        }
         let facts = eligible::facts(keep, db, &caller.origin, None);
         let term_row = super::store_lead::LeadTermRow {
             room: caller.room.clone(),
@@ -1448,11 +1454,33 @@ fn peek_demoted_notice(keep: &Path, room: &str, origin: &Origin) -> Result<Optio
     let Some(state) = record(keep, room)? else {
         return Ok(None);
     };
-    Ok(state
+    let Some(entry) = state
         .demoted_notices
         .iter()
         .find(|n| n.provider == origin.provider && n.session == origin.session)
-        .map(|n| (n.text.clone(), n.term)))
+    else {
+        return Ok(None);
+    };
+    if state.lead == *origin {
+        return Ok(None);
+    }
+    let tz = config::repo_root(Path::new(&state.lead.worktree))
+        .ok()
+        .and_then(|root| config::load(keep, &root).ok())
+        .map(|loaded| loaded.config.defaults.timezone)
+        .unwrap_or_else(|| "America/Los_Angeles".to_owned());
+    let since_str = gates::short_clock_at(&tz, state.since);
+    let current_name = published_pane_name(keep, state.lead.provider, &state.lead.session);
+    let current_sid = item::short_sid(&state.lead.session);
+    let fallback = format!("{} {current_sid}", state.lead.provider.display_name());
+    let who = if current_name == fallback {
+        current_name
+    } else {
+        format!("{current_name} ({current_sid})")
+    };
+    let notice =
+        format!("You no longer lead this room: {who} leads since {since_str}\n[[CSR:BRIDGE]]");
+    Ok(Some((notice, entry.term)))
 }
 
 fn clear_demoted_notice(keep: &Path, room: &str, origin: &Origin, term: u64) -> Result<()> {
