@@ -1336,13 +1336,10 @@ fn term_fence_refuses_stale_csr_lead_term() {
         &[],
         json!({"handoff": "Term 8 handoff", "term": 8}),
     );
-    let prior = std::env::var_os("CSR_LEAD_TERM");
-    std::env::set_var("CSR_LEAD_TERM", "7");
+    // Thread-local stand-in: a process-wide CSR_LEAD_TERM fenced parallel lead tests (CI 12-01).
+    lead::LEAD_TERM_ENV.with(|t| *t.borrow_mut() = Some("7".into()));
     let res = lead::require_current(&r.keep, ROOM);
-    match prior {
-        Some(v) => std::env::set_var("CSR_LEAD_TERM", v),
-        None => std::env::remove_var("CSR_LEAD_TERM"),
-    }
+    lead::LEAD_TERM_ENV.with(|t| *t.borrow_mut() = None);
     let msg = res.unwrap_err().to_string();
     assert!(msg.contains("This turn belongs to lead term 7. The room is at term 8."));
 }

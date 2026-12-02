@@ -431,8 +431,7 @@ fn publish_locked(
         ),
     };
     if !agent {
-        let env_term = std::env::var("CSR_LEAD_TERM")
-            .ok()
+        let env_term = super::lead::lead_term_env()
             .and_then(|s| s.trim().parse::<u64>().ok())
             .unwrap_or(0);
         let rec_term = room

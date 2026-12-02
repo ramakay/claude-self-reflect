@@ -455,20 +455,15 @@ fn bridge_off_or_a_vendor_not_consented_gets_no_brief_and_creates_no_file() {
     assert!(made.is_empty(), "no file was created: {made:?}");
 }
 
-/// `CSR_BRIDGE_RUN` is a process-wide variable (also read by `lead::take`). Fine under nextest
-/// (a process per test, the pre-commit runner); under plain `cargo test` it can disturb a take
-/// test running in parallel, so this test sits alone and restores the variable.
+/// `CSR_BRIDGE_RUN` is process-wide (also read by `lead::take`); setting it here broke briefs
+/// and takes in parallel `cargo test` threads (CI 12-01). The thread-local stand-in keeps it here.
 #[test]
 fn a_managed_run_gets_no_brief() {
     let p = populated(false);
     assert!(p.r.build(&p.me, Mode::Interactive).is_some(), "control");
-    let prior = std::env::var_os("CSR_BRIDGE_RUN");
-    std::env::set_var("CSR_BRIDGE_RUN", uuid::Uuid::new_v4().to_string());
+    super::MANAGED_RUN.with(|m| m.set(true));
     let got = p.r.build(&p.me, Mode::Interactive);
-    match prior {
-        Some(v) => std::env::set_var("CSR_BRIDGE_RUN", v),
-        None => std::env::remove_var("CSR_BRIDGE_RUN"),
-    }
+    super::MANAGED_RUN.with(|m| m.set(false));
     assert_eq!(got, None);
 }
 

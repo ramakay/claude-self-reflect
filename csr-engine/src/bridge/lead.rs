@@ -117,8 +117,7 @@ fn take_lock(keep: &Path, room: &str, force: bool) -> Result<File> {
     if force {
         fs2::FileExt::lock_exclusive(&lock)?;
     } else {
-        fs2::FileExt::try_lock_exclusive(&lock)
-            .context("Another take is in progress. Try again.")?;
+        try_lock_briefly(&lock, "Another take is in progress. Try again.")?;
     }
     Ok(lock)
 }
@@ -149,12 +148,25 @@ pub(super) fn room_lock(keep: &Path, room: &str, try_only: bool) -> Result<File>
     private::ensure_dir(&dir, keep)?;
     let lock = run_state::lock(&path(keep, room).with_extension("lock"))?;
     if try_only {
-        fs2::FileExt::try_lock_exclusive(&lock)
-            .context("Another lead operation is in progress. Try again.")?;
+        try_lock_briefly(&lock, "Another lead operation is in progress. Try again.")?;
     } else {
         fs2::FileExt::lock_exclusive(&lock)?;
     }
     Ok(lock)
+}
+
+/// A child forked by another thread (gate commands, git, agy) holds a copy of a flock until it
+/// execs, so a free lock can read as busy for a moment. Retry for up to 250 ms before refusing.
+fn try_lock_briefly(lock: &File, busy: &'static str) -> Result<()> {
+    let mut tries = 0;
+    while let Err(e) = fs2::FileExt::try_lock_exclusive(lock) {
+        tries += 1;
+        if tries >= 25 {
+            return Err(anyhow::Error::from(e).context(busy));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    Ok(())
 }
 
 pub(super) fn route(keep: &Path, run: &Run) -> Result<Option<Origin>> {
@@ -324,6 +336,23 @@ fn mark_wanted_caller(keep: &Path, room: &str, db: Option<&BridgeStore>) {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Test-only stand-in for `CSR_LEAD_TERM`: the variable is process-wide, and setting it in
+    /// one `cargo test` thread fenced the lead tests running beside it (CI 12-01).
+    pub(super) static LEAD_TERM_ENV: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The seat's term fence, `CSR_LEAD_TERM`, as set by `launch` for a lead seat.
+pub(super) fn lead_term_env() -> Option<String> {
+    #[cfg(test)]
+    if let Some(v) = LEAD_TERM_ENV.with(|c| c.borrow().clone()) {
+        return Some(v);
+    }
+    std::env::var("CSR_LEAD_TERM").ok()
+}
+
 /// Existing shells can still operate legacy rooms. After a handoff, a
 /// supervisor command must come from the process enrolled as the new lead.
 pub(super) fn require_current(keep: &Path, room: &str) -> Result<Authority> {
@@ -333,10 +362,7 @@ pub(super) fn require_current(keep: &Path, room: &str) -> Result<Authority> {
         .exists()
         .then(|| BridgeStore::open_for_hook(&db_path).ok())
         .flatten();
-    if let Some(raw_term) = std::env::var("CSR_LEAD_TERM")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-    {
+    if let Some(raw_term) = lead_term_env().filter(|s| !s.trim().is_empty()) {
         let env_term: u64 = raw_term.trim().parse().context("invalid CSR_LEAD_TERM")?;
         let room_term = latest_room_term(hook_db.as_ref(), room, state.as_ref());
         if room_term > 0 && env_term != room_term {
