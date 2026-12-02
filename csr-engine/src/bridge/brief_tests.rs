@@ -969,3 +969,85 @@ fn deliver_once_renews_headless_lead_inside_lease_before_injecting_handoff() {
     assert!(!after.ended);
     assert_eq!(after.term, 4);
 }
+
+#[test]
+fn room_brief_names_you_and_lead_from_team_name_of() {
+    let tmp = tempfile::tempdir().unwrap();
+    let keep = tmp.path().join(".claude-self-reflect/csr-companion");
+    scope::set_enabled(
+        &keep,
+        true,
+        "test",
+        &[Provider::Claude, Provider::Codex, Provider::Agy],
+    )
+    .unwrap();
+    let db = BridgeStore::open(&store::default_path(&keep)).unwrap();
+    let now = store::now_secs();
+    let sessions_dir = tmp.path().join(".claude/sessions");
+    fs::create_dir_all(&sessions_dir).unwrap();
+    let viewer_sid = "a07ff42f-0000-0000-0000-000000000001";
+    let lead_sid = "0c829848-0000-0000-0000-000000000002";
+    fs::write(
+        sessions_dir.join("1001.json"),
+        json!({"sessionId": viewer_sid, "name": "csr-engine-7c"}).to_string(),
+    )
+    .unwrap();
+    fs::write(
+        sessions_dir.join("1002.json"),
+        json!({"sessionId": lead_sid, "name": "csr-engine-3b"}).to_string(),
+    )
+    .unwrap();
+
+    let origin = |sid: &str| Origin {
+        provider: Provider::Claude,
+        session: sid.into(),
+        worktree: "/repo".into(),
+    };
+    let viewer = origin(viewer_sid);
+    let lead_origin = origin(lead_sid);
+    let (pid, start) = me_pid();
+    for o in [&lead_origin, &viewer] {
+        store::explicit_join(&db, ROOM, o, Some((pid, start)), now - 5.).unwrap();
+        db.note_presence(&o.session, Mode::Interactive, true, now - 5.)
+            .unwrap();
+    }
+    fs::create_dir_all(keep.join("usage")).unwrap();
+    fs::write(
+        keep.join("usage").join(format!("{lead_sid}.json")),
+        json!({"at": now, "model": {"id": "claude-opus-5-5"}}).to_string(),
+    )
+    .unwrap();
+
+    let rec = json!({
+        "lead": lead_origin, "info": null, "launchers": {}, "since": now - HOUR,
+        "ended": false, "closing_note": "", "handoff": "", "pending": false,
+        "announced": true, "room": ROOM, "available": {}, "checked_at": now - HOUR,
+        "duties": {}, "labels": {}, "previous": [], "observers": {}, "automatic": false,
+        "force_hold": false, "blocked_since": null, "recovering": {}, "mode": "interactive"
+    });
+    private::ensure_dir(&keep.join("bridge-leads"), &keep).unwrap();
+    let path = keep
+        .join("bridge-leads")
+        .join(blake3::hash(ROOM.as_bytes()).to_hex().as_str());
+    private::write_atomic(&path, &rec.to_string(), &keep).unwrap();
+
+    let block = build(&keep, &db, ROOM, &viewer, Mode::Interactive, now)
+        .unwrap()
+        .expect("a brief is due");
+    assert!(
+        block.contains("You: csr-engine-7c (Claude Code, a07ff42f), peer"),
+        "{block}"
+    );
+    assert!(
+        block.contains("Lead: csr-engine-3b (Claude Code Opus, 0c829848)"),
+        "{block}"
+    );
+    assert!(block.len() <= BRIEF_MAX_BYTES, "{} bytes", block.len());
+
+    let data = view(&keep, &db, ROOM, &viewer, Mode::Interactive, now)
+        .unwrap()
+        .unwrap();
+    let json = serde_json::to_value(&data).unwrap();
+    assert_eq!(json["you"]["name"], "csr-engine-7c");
+    assert_eq!(json["lead"]["name"], "csr-engine-3b");
+}

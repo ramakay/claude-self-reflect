@@ -194,8 +194,18 @@ impl Parts {
 pub(crate) struct Party {
     pub provider: Provider,
     pub session: String,
-    /// Display label, cleaned (`Codex (Astra)`, `Claude`).
+    /// Display label, cleaned (`Codex (Astra)`, `Claude Code`).
     pub label: String,
+    /// Pane / `bridge team` session name (`team::name_of`), cleaned.
+    pub name: String,
+}
+
+fn flat_label(label: &str) -> String {
+    label
+        .replace(['(', ')'], "")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 impl Party {
@@ -204,11 +214,28 @@ impl Party {
             provider,
             session: session.to_owned(),
             label: lead::label(provider, None),
+            name: super::team::fallback_name(provider, session),
+        }
+    }
+
+    fn named(home: &Path, provider: Provider, session: &str, label: String) -> Self {
+        let raw = super::team::name_of(home, provider, session, super::team::Titles::default()).0;
+        Self {
+            provider,
+            session: session.to_owned(),
+            label,
+            name: clean(&raw),
         }
     }
 
     fn short(&self) -> String {
-        format!("{} {}", self.label, short_sid(&self.session))
+        let label = flat_label(&self.label);
+        let sid = short_sid(&self.session);
+        if self.name.is_empty() {
+            format!("{label} {sid}")
+        } else {
+            format!("{} ({label}, {sid})", self.name)
+        }
     }
 }
 
@@ -330,12 +357,22 @@ pub(crate) fn build(
 
 /// Render a view as the hook block, inside `BRIEF_MAX_BYTES`.
 pub(crate) fn render(v: &BriefView) -> String {
+    let you_role = if v
+        .lead
+        .as_ref()
+        .is_some_and(|l| l.who.session == v.you.session)
+    {
+        "lead"
+    } else {
+        "peer"
+    };
     let mut head = vec![
         format!("{BRIEF_HEADER}, read {}", clock(v.read_at)),
         format!(
-            "Room: {}. You: {} ({}).",
+            "Room: {}. You: {}, {} ({}).",
             v.room,
             v.you.short(),
+            you_role,
             v.mode.as_str()
         ),
     ];
@@ -475,6 +512,7 @@ pub(crate) fn view(
         return Ok(None);
     }
 
+    let home = super::team::home_of(keep);
     let owner = match db.human_window(room)? {
         Some((session, at)) => {
             let provider = db
@@ -482,25 +520,32 @@ pub(crate) fn view(
                 .map_or(Provider::Claude, |r| r.provider);
             Some(OwnerPart {
                 this_session: session == me.session,
-                who: Party::of(provider, &session),
+                who: Party::named(&home, provider, &session, lead::label(provider, None)),
                 at,
             })
         }
         None => None,
     };
-    let lead = view.as_ref().map(|v| LeadPart {
-        who: Party {
-            provider: v.origin.provider,
-            session: v.origin.session.clone(),
-            label: clean(&v.label),
-        },
-        standing: v.standing,
-        mode: v.mode,
-        last_active: v.last_active,
-        driver: v.driver.as_ref().map(|d| Party::of(d.provider, &d.session)),
-        term: (v.term > 0).then_some(v.term),
-        lease_until: v.lease_until,
-        lease_source: v.lease_source.clone(),
+    let lead = view.as_ref().map(|v| {
+        let label = if v.origin.provider == Provider::Claude && !v.label.contains('(') {
+            lead::current_claude_model(keep, &v.origin.session)
+                .map(|m| lead::label(Provider::Claude, Some(&m)))
+                .unwrap_or_else(|| clean(&v.label))
+        } else {
+            clean(&v.label)
+        };
+        LeadPart {
+            who: Party::named(&home, v.origin.provider, &v.origin.session, label),
+            standing: v.standing,
+            mode: v.mode,
+            last_active: v.last_active,
+            driver: v.driver.as_ref().map(|d| {
+                Party::named(&home, d.provider, &d.session, lead::label(d.provider, None))
+            }),
+            term: (v.term > 0).then_some(v.term),
+            lease_until: v.lease_until,
+            lease_source: v.lease_source.clone(),
+        }
     });
     let policy = lead::policy::Policy::load(keep).unwrap_or_default();
     let me_facts = lead::eligible::facts(keep, db, me, None);
@@ -538,11 +583,18 @@ pub(crate) fn view(
                 .origin
                 .as_ref()
                 .is_some_and(|o| o.session == me.session);
-            (!is_me).then(|| (clean(&winner.label), clean(&outcome.reason)))
+            let winner_display = match &winner.origin {
+                Some(orig) => {
+                    Party::named(&home, orig.provider, &orig.session, clean(&winner.label)).short()
+                }
+                None => clean(&winner.label),
+            };
+            (!is_me).then(|| (winner_display, clean(&outcome.reason)))
         })
     } else {
         None
     };
+    let lead_who = lead.as_ref().map(|l| &l.who);
     Ok(Some(BriefView {
         read_at: now,
         room: clean(
@@ -551,9 +603,14 @@ pub(crate) fn view(
                 .and_then(|n| n.to_str())
                 .unwrap_or(&me.worktree),
         ),
-        you: Party::of(me.provider, &me.session),
+        you: Party::named(
+            &home,
+            me.provider,
+            &me.session,
+            lead::label(me.provider, None),
+        ),
         mode,
-        next: next_line(verdict, view.as_ref(), better_candidate.as_ref()),
+        next: next_line(verdict, lead_who, view.as_ref(), better_candidate.as_ref()),
         verdict,
         pane: pane_command(me),
         lead,
@@ -609,13 +666,17 @@ fn pane_command(me: &Origin) -> Option<String> {
 
 fn next_line(
     verdict: Verdict,
+    lead_who: Option<&Party>,
     view: Option<&standing::LeadView>,
     better_candidate: Option<&(String, String)>,
 ) -> String {
     let exe = engine_path();
     match verdict {
         Verdict::Follow => {
-            let lead = view.map(|v| clean(&v.label)).unwrap_or_default();
+            let lead = lead_who
+                .map(Party::short)
+                .or_else(|| view.map(|v| clean(&v.label)))
+                .unwrap_or_default();
             format!(
                 "Next: follow. {lead} keeps the lead; work on the open task or run above, \
                  report to the room, and leave the lead alone (a take without --force is refused \
