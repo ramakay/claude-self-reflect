@@ -1141,47 +1141,50 @@ fn lease_is_between_turns_before_expiry_and_gone_after_expiry() {
 
 #[test]
 fn seated_lead_with_no_driver_session_holds_the_lease_and_unseated_dead_driver_does_not() {
-    let r = Room::new(false);
-    let seat_conv = r.origin(Provider::Agy, "seat-conv-1");
-    let lease_until = r.now + 600.;
-    r.enroll(&seat_conv, false, r.now - 60.);
-    r.write(
-        &seat_conv,
-        r.now - 60.,
-        true,
-        &[],
-        json!({
-            "mode": "headless",
-            "lease_until": lease_until,
-            "lease_source": "default: no published TTL"
-        }),
-    );
-    lead::seat::write(
-        &r.keep,
-        ROOM,
-        &lead::seat::Seat {
-            run: "run-seat-1".into(),
-            lane: "neon-lead".into(),
-            conversation: Some(seat_conv.session.clone()),
-            term: 1,
-            last_wake: r.now - 60.,
-            wakes: Vec::new(),
-            failures: 0,
-            paused: false,
-            pause_reason: None,
-            wake_attempt: 1,
-            pending_asks: Vec::new(),
-            reported_runs: Default::default(),
-            denied_notified_attempt: 0,
-            needs_election: false,
-            pending_election: None,
-        },
-    )
-    .unwrap();
-    let v = standing(&r.keep, &r.db, ROOM, r.now).unwrap().unwrap();
-    assert_eq!(v.standing, Standing::BetweenTurns);
-    assert_eq!(v.driver, None);
-    assert!(lead::current(&r.keep, ROOM).is_some());
+    {
+        let _seat_guard = lead::seat::SeatEnabledGuard::enable();
+        let r = Room::new(false);
+        let seat_conv = r.origin(Provider::Agy, "seat-conv-1");
+        let lease_until = r.now + 600.;
+        r.enroll(&seat_conv, false, r.now - 60.);
+        r.write(
+            &seat_conv,
+            r.now - 60.,
+            true,
+            &[],
+            json!({
+                "mode": "headless",
+                "lease_until": lease_until,
+                "lease_source": "default: no published TTL"
+            }),
+        );
+        lead::seat::write(
+            &r.keep,
+            ROOM,
+            &lead::seat::Seat {
+                run: "run-seat-1".into(),
+                lane: "neon-lead".into(),
+                conversation: Some(seat_conv.session.clone()),
+                term: 1,
+                last_wake: r.now - 60.,
+                wakes: Vec::new(),
+                failures: 0,
+                paused: false,
+                pause_reason: None,
+                wake_attempt: 1,
+                pending_asks: Vec::new(),
+                reported_runs: Default::default(),
+                denied_notified_attempt: 0,
+                needs_election: false,
+                pending_election: None,
+            },
+        )
+        .unwrap();
+        let v = standing(&r.keep, &r.db, ROOM, r.now).unwrap().unwrap();
+        assert_eq!(v.standing, Standing::BetweenTurns);
+        assert_eq!(v.driver, None);
+        assert!(lead::current(&r.keep, ROOM).is_some());
+    }
 
     // Unseated headless lead with a dead driver reads Gone even inside the lease.
     let r2 = Room::new(false);

@@ -72,6 +72,13 @@ pub(crate) fn standing(
     of_record_in(keep, db, room, &rec, now).map(Some)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SeatKind {
+    None,
+    Enabled,
+    Disabled,
+}
+
 /// `standing()` for a record already read, checking seat state on disk.
 pub(super) fn of_record_in(
     keep: &Path,
@@ -80,11 +87,16 @@ pub(super) fn of_record_in(
     rec: &RoomLead,
     now: f64,
 ) -> Result<LeadView> {
-    let is_seated = lead::seat::read(keep, room)
-        .ok()
-        .flatten()
-        .is_some_and(|s| s.conversation.as_deref() == Some(rec.lead.session.as_str()));
-    of_record_with_seat(db, room, rec, now, is_seated)
+    let seat = if lead::seat::is_seat_conversation(keep, room, &rec.lead.session) {
+        if lead::seat::seat_enabled() {
+            SeatKind::Enabled
+        } else {
+            SeatKind::Disabled
+        }
+    } else {
+        SeatKind::None
+    };
+    of_record_with_seat(db, room, rec, now, seat)
 }
 
 /// `standing()` for a record already read (the take path holds it under the room lock).
@@ -94,7 +106,7 @@ pub(super) fn of_record(
     rec: &RoomLead,
     now: f64,
 ) -> Result<LeadView> {
-    of_record_with_seat(db, room, rec, now, false)
+    of_record_with_seat(db, room, rec, now, SeatKind::None)
 }
 
 pub(super) fn last_active_of(db: &BridgeStore, room: &str, rec: &RoomLead) -> Result<f64> {
@@ -117,7 +129,7 @@ fn of_record_with_seat(
     room: &str,
     rec: &RoomLead,
     now: f64,
-    is_seated: bool,
+    seat: SeatKind,
 ) -> Result<LeadView> {
     let origin = rec.lead.clone();
     let row = db.session_by_id(&origin.session)?;
@@ -159,16 +171,16 @@ fn of_record_with_seat(
         None => quiet < NO_DRIVER_SECS,
     };
     let mut driver = None;
-    let standing = if rec.ended && mode == Mode::Interactive {
-        // A person's session that ended (quit, /clear) is gone even if its process lives on.
+    let standing = if rec.ended && (mode == Mode::Interactive || seat == SeatKind::Disabled) {
+        // A person's session (or a disabled lead seat) that ended is gone even if its pid lives.
         Standing::Gone
     } else if alive {
         Standing::Live
-    } else if mode == Mode::Interactive || !in_lease {
+    } else if mode == Mode::Interactive || !in_lease || seat == SeatKind::Disabled {
         // A headless lead that ended holds the lead only inside its lease (or 15-min fallback
-        // for records with no `lease_until`). Past it the lead is gone, whatever its driver does.
+        // for records with no `lease_until`). Past it or for a disabled seat the lead is gone.
         Standing::Gone
-    } else if is_seated {
+    } else if seat == SeatKind::Enabled {
         // A seated lead is driven by the daemon; it needs no separate driver session.
         Standing::BetweenTurns
     } else {

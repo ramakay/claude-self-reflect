@@ -191,6 +191,8 @@ pub(crate) fn current(keep: &Path, room: &str) -> Option<LeadInfo> {
         } else {
             lead.mode == Some(store::Mode::Headless)
                 && lead.lease_until.is_some_and(|until| now < until)
+                && (seat::seat_enabled()
+                    || !seat::is_seat_conversation(keep, room, &lead.lead.session))
         };
         if !holds {
             return None;
@@ -1324,6 +1326,9 @@ pub(crate) fn renew(keep: &Path, room: &str, origin: &Origin, now: f64) -> Resul
     if !scope::is_enabled(keep) {
         return Ok(false);
     }
+    if !seat::seat_enabled() && seat::is_seat_conversation(keep, room, &origin.session) {
+        return Ok(false);
+    }
     let matches_ended = |s: &RoomLead| {
         s.ended && s.lead.session == origin.session && s.lead.provider == origin.provider
     };
@@ -1331,6 +1336,9 @@ pub(crate) fn renew(keep: &Path, room: &str, origin: &Origin, now: f64) -> Resul
         return Ok(false);
     }
     let _guard = room_lock(keep, room, true)?;
+    if !seat::seat_enabled() && seat::is_seat_conversation(keep, room, &origin.session) {
+        return Ok(false);
+    }
     let Some(mut state) = record(keep, room)?.filter(matches_ended) else {
         return Ok(false);
     };

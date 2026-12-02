@@ -596,6 +596,23 @@ pub(crate) fn is_current_lead(keep: &Path, room: &str, sid: &str) -> Result<bool
     Ok(record(keep, room)?.is_some_and(|rec| rec.lead.session == sid && !rec.ended))
 }
 
+/// True when `sid` is a persisted seat conversation (via room seat state or `run_state` `seat: true`).
+pub(crate) fn is_seat_conversation(keep: &Path, room: &str, sid: &str) -> bool {
+    if read(keep, room)
+        .ok()
+        .flatten()
+        .is_some_and(|s| s.conversation.as_deref() == Some(sid))
+    {
+        return true;
+    }
+    super::super::run_state::list(keep)
+        .ok()
+        .is_some_and(|runs| {
+            runs.into_iter()
+                .any(|r| r.seat && r.conversation.as_deref() == Some(sid))
+        })
+}
+
 /// Resolve `"lead"` target to the room's current lead session ID.
 pub(crate) fn resolve_lead_target(keep: &Path, room: &str) -> Result<String> {
     let rec = record(keep, room)?.context("no lead recorded for this room")?;

@@ -460,3 +460,254 @@ fn seat_run_session_cannot_take_lead_even_without_seat_env() {
         "seat process ancestry must be refused by worker_session: {err_b:#}"
     );
 }
+
+fn write_ended_headless_lead_record(
+    keep: &Path,
+    room: &str,
+    lead_origin: &Origin,
+    driver: Option<&Origin>,
+    since: f64,
+    lease_until: f64,
+    term: u64,
+) {
+    let dir = keep.join("bridge-leads");
+    fs::create_dir_all(&dir).unwrap();
+    let rec_path = dir.join(blake3::hash(room.as_bytes()).to_hex().as_str());
+    fs::write(
+        rec_path,
+        json!({
+            "lead": lead_origin,
+            "info": {
+                "origin": lead_origin,
+                "harness": "AGY",
+                "model": "gemini-4-neon-high",
+                "role": "lead",
+                "label": "AGY (Neon)"
+            },
+            "launchers": {},
+            "since": since,
+            "ended": true,
+            "closing_note": "ended",
+            "handoff": "SEAT_HANDOFF_BODY\n[[CSR:BRIDGE]]",
+            "pending": true,
+            "announced": true,
+            "room": room,
+            "available": {},
+            "checked_at": since,
+            "duties": {},
+            "labels": {},
+            "previous": [],
+            "observers": {},
+            "automatic": false,
+            "force_hold": false,
+            "blocked_since": null,
+            "recovering": {},
+            "mode": "headless",
+            "driver": driver,
+            "term": term,
+            "lease_until": lease_until,
+            "lease_source": "default: no published TTL"
+        })
+        .to_string(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn seat_off_refuses_prompt_hook_renew_of_ended_seat_record() {
+    let me = scope::proc_info(std::process::id()).unwrap();
+
+    // Case A: persisted bridge-seats/<hash>.json + ended headless lead record inside lease, no driver.
+    let env_a = A1Env::new(false);
+    let db_a = BridgeStore::open(&store::default_path(&env_a.keep)).unwrap();
+    let seat_sid_a = "agy-seat-renew-a";
+    let seat_origin_a = Origin {
+        provider: Provider::Agy,
+        session: seat_sid_a.into(),
+        worktree: env_a.repo.to_string_lossy().into_owned(),
+    };
+    store::explicit_join(
+        &db_a,
+        &env_a.room,
+        &seat_origin_a,
+        Some((me.pid, me.started_at_us + 1)),
+        env_a.now - 60.0,
+    )
+    .unwrap();
+    let run_a = persisted_seat_run(
+        &env_a.keep,
+        &env_a.repo,
+        &env_a.room,
+        Some(seat_sid_a),
+        "done",
+        "",
+    );
+    seat::write(
+        &env_a.keep,
+        &env_a.room,
+        &seat::Seat {
+            run: run_a.id.clone(),
+            lane: "neon-lead".into(),
+            conversation: Some(seat_sid_a.into()),
+            term: 4,
+            last_wake: env_a.now - 120.0,
+            wakes: vec![],
+            failures: 0,
+            paused: false,
+            pause_reason: None,
+            wake_attempt: 1,
+            pending_asks: vec![],
+            reported_runs: Default::default(),
+            denied_notified_attempt: 0,
+            needs_election: false,
+            pending_election: None,
+        },
+    )
+    .unwrap();
+    write_ended_headless_lead_record(
+        &env_a.keep,
+        &env_a.room,
+        &seat_origin_a,
+        None,
+        env_a.now - 120.0,
+        env_a.now + 600.0,
+        4,
+    );
+
+    let view_a = crate::bridge::standing::standing(&env_a.keep, &db_a, &env_a.room, env_a.now)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        view_a.standing,
+        crate::bridge::standing::Standing::Gone,
+        "persisted seat conversation must not hold BetweenTurns when seat_enabled() is false"
+    );
+    assert!(
+        lead::current(&env_a.keep, &env_a.room).is_none(),
+        "ended persisted seat lead must not read as current when seat_enabled() is false"
+    );
+    assert!(
+        !lead::renew(&env_a.keep, &env_a.room, &seat_origin_a, env_a.now).unwrap(),
+        "lead::renew must refuse ended persisted seat conversation when seat_enabled() is false"
+    );
+    let _ = crate::bridge::brief::deliver_once(
+        &env_a.keep,
+        &db_a,
+        &env_a.room,
+        &seat_origin_a,
+        store::Mode::Headless,
+        env_a.now,
+        |_| true,
+    );
+    let rec_a = lead::record(&env_a.keep, &env_a.room).unwrap().unwrap();
+    assert!(
+        rec_a.ended,
+        "prompt hook deliver_once must leave ended seat lead record ended"
+    );
+
+    // Case B: persisted run_state with seat = true (without bridge-seats file) also stays ended.
+    let env_b = A1Env::new(false);
+    let db_b = BridgeStore::open(&store::default_path(&env_b.keep)).unwrap();
+    let seat_sid_b = "agy-seat-renew-b";
+    let seat_origin_b = Origin {
+        provider: Provider::Agy,
+        session: seat_sid_b.into(),
+        worktree: env_b.repo.to_string_lossy().into_owned(),
+    };
+    store::explicit_join(
+        &db_b,
+        &env_b.room,
+        &seat_origin_b,
+        Some((me.pid, me.started_at_us + 1)),
+        env_b.now - 60.0,
+    )
+    .unwrap();
+    persisted_seat_run(
+        &env_b.keep,
+        &env_b.repo,
+        &env_b.room,
+        Some(seat_sid_b),
+        "done",
+        "",
+    );
+    write_ended_headless_lead_record(
+        &env_b.keep,
+        &env_b.room,
+        &seat_origin_b,
+        None,
+        env_b.now - 120.0,
+        env_b.now + 600.0,
+        5,
+    );
+    let view_b = crate::bridge::standing::standing(&env_b.keep, &db_b, &env_b.room, env_b.now)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        view_b.standing,
+        crate::bridge::standing::Standing::Gone,
+        "run_state persisted seat conversation must read Gone when seat_enabled() is false"
+    );
+    assert!(
+        !lead::renew(&env_b.keep, &env_b.room, &seat_origin_b, env_b.now).unwrap(),
+        "lead::renew must refuse run_state persisted seat conversation"
+    );
+    assert!(
+        lead::record(&env_b.keep, &env_b.room)
+            .unwrap()
+            .unwrap()
+            .ended
+    );
+
+    // Case C: ordinary non-seat headless lead with live driver inside lease still renews.
+    let env_c = A1Env::new(false);
+    let db_c = BridgeStore::open(&store::default_path(&env_c.keep)).unwrap();
+    let driver_c = Origin {
+        provider: Provider::Claude,
+        session: "claude-live-driver".into(),
+        worktree: env_c.repo.to_string_lossy().into_owned(),
+    };
+    let headless_c = Origin {
+        provider: Provider::Codex,
+        session: "codex-exec-nonseat".into(),
+        worktree: env_c.repo.to_string_lossy().into_owned(),
+    };
+    store::explicit_join(
+        &db_c,
+        &env_c.room,
+        &driver_c,
+        Some((me.pid, me.started_at_us)),
+        env_c.now - 30.0,
+    )
+    .unwrap();
+    store::explicit_join(
+        &db_c,
+        &env_c.room,
+        &headless_c,
+        Some((me.pid, me.started_at_us + 1)),
+        env_c.now - 60.0,
+    )
+    .unwrap();
+    write_ended_headless_lead_record(
+        &env_c.keep,
+        &env_c.room,
+        &headless_c,
+        Some(&driver_c),
+        env_c.now - 120.0,
+        env_c.now + 600.0,
+        6,
+    );
+    let view_c = crate::bridge::standing::standing(&env_c.keep, &db_c, &env_c.room, env_c.now)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        view_c.standing,
+        crate::bridge::standing::Standing::BetweenTurns
+    );
+    assert!(lead::renew(&env_c.keep, &env_c.room, &headless_c, env_c.now).unwrap());
+    assert!(
+        !lead::record(&env_c.keep, &env_c.room)
+            .unwrap()
+            .unwrap()
+            .ended
+    );
+}
