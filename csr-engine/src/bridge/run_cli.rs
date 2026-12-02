@@ -568,7 +568,7 @@ fn lead_elect_cmd(keep: &Path, stats: bool, as_json: bool) -> Result<()> {
         std::time::Instant::now() + crate::process::GIT_TIMEOUT,
     )
     .context("worktree has no bridge room")?;
-    let db = super::store::BridgeStore::open(&super::store::default_path(keep))?;
+    let db = super::store::BridgeStore::open_read_only(&super::store::default_path(keep))?;
     let policy = super::lead::policy::Policy::load(keep)?;
     if stats {
         let s =
@@ -618,9 +618,9 @@ fn lead_elect_cmd(keep: &Path, stats: bool, as_json: bool) -> Result<()> {
 fn brief_cmd(keep: &Path, session: Option<&str>, json: bool) -> Result<()> {
     use super::store::{self as st, Mode};
     ensure!(super::scope::is_enabled(keep), "The bridge is disabled.");
-    let (room, origin) = state::identity(&std::env::current_dir()?, keep, session)?;
     let db_path = st::default_path(keep);
-    let db = st::BridgeStore::open(&db_path)?;
+    let db = st::BridgeStore::open_read_only(&db_path)?;
+    let (room, origin) = state::identity_with_store(&std::env::current_dir()?, &db, session)?;
     let mode = st::read_presence(&db_path, &room)?
         .into_iter()
         .find(|p| p.session == origin.session)
