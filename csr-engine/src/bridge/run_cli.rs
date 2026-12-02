@@ -364,6 +364,11 @@ pub(super) fn run_with_message_io(
         Commands::Lead {
             command: LeadCommand::Wake,
         } => {
+            ensure!(
+                super::lead::seat::seat_enabled(),
+                "{}",
+                super::lead::seat::SEAT_DISABLED_MSG
+            );
             let (room, _) = super::scope::resolve_room(
                 &std::env::current_dir()?,
                 std::time::Instant::now() + crate::process::GIT_TIMEOUT,
@@ -429,6 +434,11 @@ pub(super) fn run_with_message_io(
             };
             state::update(keep, run, |r| {
                 if r.seat {
+                    ensure!(
+                        super::lead::seat::seat_enabled(),
+                        "{}",
+                        super::lead::seat::SEAT_DISABLED_MSG
+                    );
                     Ok(())
                 } else {
                     super::lead::adopt_resume(keep, r)
@@ -497,6 +507,13 @@ pub(super) fn run_with_message_io(
             );
             let (kind, v) = launch::parse_grant(grant)?;
             let (is_seat, room, run_id) = state::update(keep, run, |r| {
+                if r.seat {
+                    ensure!(
+                        super::lead::seat::seat_enabled(),
+                        "{}",
+                        super::lead::seat::SEAT_DISABLED_MSG
+                    );
+                }
                 ensure!(!state::alive(r), "worker is still live");
                 let c = config::load(keep, &config::repo_root(&r.worktree)?)?.config;
                 ensure!(

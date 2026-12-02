@@ -65,6 +65,9 @@ pub(super) fn tick_with_launcher<F>(
 where
     F: FnMut(&Path, &run_state::Run, Option<String>) -> Result<()>,
 {
+    if !seat::seat_enabled() {
+        return Ok(Outcome::NoSeat);
+    }
     let Some(mut seat) = seat::read(keep, room)? else {
         return Ok(Outcome::NoSeat);
     };

@@ -137,7 +137,7 @@ fn refresh(keep: &Path, projects: &Path, room: &str, now: f64) -> Result<()> {
     let existing_seat = seat::read(keep, room).ok().flatten();
     let mut seat_gate_refused = false;
     let mut seat_failed = false;
-    if existing_seat.is_some() {
+    if seat::seat_enabled() && existing_seat.is_some() {
         match drive::tick(keep, projects, room, now) {
             Ok(drive::Outcome::Woke | drive::Outcome::LostConversationRestarted) => {
                 let _take = take_lock(keep, room, false)?;

@@ -26,6 +26,44 @@ use crate::companion::private;
 const MAX_WAKE_BYTES: usize = 4096;
 const HOUR_SECS: f64 = 3600.0;
 
+pub(crate) const SEAT_DISABLED_MSG: &str =
+    "the headless lead seat is not available in 10.1.4; remove the job line";
+
+#[cfg(test)]
+thread_local! {
+    static SEAT_ENABLED_FOR_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Returns whether the headless lead seat is enabled (always `false` in 10.1.4 production builds).
+pub(crate) fn seat_enabled() -> bool {
+    #[cfg(test)]
+    {
+        SEAT_ENABLED_FOR_TEST.with(std::cell::Cell::get)
+    }
+    #[cfg(not(test))]
+    {
+        false
+    }
+}
+
+#[cfg(test)]
+pub(crate) struct SeatEnabledGuard(bool);
+
+#[cfg(test)]
+impl SeatEnabledGuard {
+    pub(crate) fn enable() -> Self {
+        let prev = SEAT_ENABLED_FOR_TEST.with(|c| c.replace(true));
+        Self(prev)
+    }
+}
+
+#[cfg(test)]
+impl Drop for SeatEnabledGuard {
+    fn drop(&mut self) {
+        SEAT_ENABLED_FOR_TEST.with(|c| c.set(self.0));
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct PendingAsk {
     pub item_id: String,
@@ -295,6 +333,7 @@ pub(crate) fn take_with_projects(
     sid: &str,
     reason: &str,
 ) -> Result<u64> {
+    anyhow::ensure!(seat_enabled(), "{SEAT_DISABLED_MSG}");
     let _take_guard = take_lock(keep, &run.room, true)?;
     let _room_guard = room_lock(keep, &run.room, false)?;
     let _seat_guard = seat_lock(keep, &run.room)?;
@@ -530,6 +569,7 @@ pub(crate) fn take_with_projects(
 
 /// Re-enroll a resumed seat PID and reopen its lead record for a wake turn.
 pub(crate) fn reopen_for_wake(keep: &Path, run: &Run, sid: &str) -> Result<()> {
+    anyhow::ensure!(seat_enabled(), "{SEAT_DISABLED_MSG}");
     let _room_guard = room_lock(keep, &run.room, false)?;
     let db = BridgeStore::open(&store::default_path(keep))?;
     let now = store::now_secs();

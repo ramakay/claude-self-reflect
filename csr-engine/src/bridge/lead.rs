@@ -630,12 +630,11 @@ fn check_idle_in(
 
 fn worker_session(runs: &[Run], session: &str, chain: &[scope::ProcInfo]) -> bool {
     runs.iter().any(|r| {
-        !r.seat
-            && (r.conversation.as_deref() == Some(session)
-                || chain.iter().any(|p| {
-                    (p.pid, p.started_at_us) == (r.pid, r.start)
-                        || Some((p.pid, p.started_at_us)) == r.supervisor
-                }))
+        r.conversation.as_deref() == Some(session)
+            || chain.iter().any(|p| {
+                (p.pid, p.started_at_us) == (r.pid, r.start)
+                    || Some((p.pid, p.started_at_us)) == r.supervisor
+            })
     })
 }
 

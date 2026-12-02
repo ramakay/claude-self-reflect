@@ -1,0 +1,462 @@
+use super::*;
+use crate::bridge::{
+    item::{Origin, Provider},
+    lead::{self, drive, seat},
+    run_cli::{self, Commands, LeadCommand},
+    run_state, scope,
+    store::{self, BridgeStore},
+};
+use serde_json::json;
+use std::fs;
+use std::process::Command;
+use tempfile::TempDir;
+
+fn init_repo(dir: &Path) {
+    assert!(Command::new("git")
+        .args(["init", "-q"])
+        .arg(dir)
+        .status()
+        .unwrap()
+        .success());
+    assert!(Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args([
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@invalid",
+            "commit",
+            "--allow-empty",
+            "-qm",
+            "init",
+        ])
+        .status()
+        .unwrap()
+        .success());
+}
+
+fn write_config(keep: &Path, root: &Path, with_lead_job: bool) {
+    let kit = root.join("kit");
+    fs::write(&kit, "Brief for {lead_provider}").unwrap();
+    let job_line = if with_lead_job {
+        "job = \"lead\"\n"
+    } else {
+        ""
+    };
+    let cfg = format!(
+        r#"schema = 1
+[defaults]
+timezone = "America/Los_Angeles"
+watch_poll_secs = 1
+[safety]
+forbid_args = []
+forbid_grants = []
+deny = []
+agy_workdir_without_env = false
+one_implementer_per_worktree = true
+stop_only_own_pid = true
+max_live_runs = 4
+[kits.test]
+rules = "{kit}"
+studio = "none"
+kickoff = "{kit}"
+[lanes.neon-lead]
+provider = "agy"
+{job_line}allow_unguarded = true
+binary = "/usr/bin/true"
+model = "gemini-4-neon-high"
+args = []
+env_unset = []
+gates = []
+kit = "test"
+max_live = 1
+"#,
+        kit = kit.display()
+    );
+    fs::write(keep.join("bridge.toml"), cfg).unwrap();
+}
+
+fn persisted_seat_run(
+    keep: &Path,
+    repo: &Path,
+    room: &str,
+    conv: Option<&str>,
+    state: &str,
+    detail: &str,
+) -> Run {
+    let lead = Origin {
+        provider: Provider::Claude,
+        session: "owner-win".into(),
+        worktree: repo.to_string_lossy().into_owned(),
+    };
+    let task_key = Uuid::new_v4().to_string();
+    let id = run_state::run_id(room, &lead, &task_key);
+    let dir = repo.join(".csr/bridge-runs").join(&id);
+    for sub in ["inbox", "outbox", "log", "evidence"] {
+        fs::create_dir_all(dir.join(sub)).unwrap();
+    }
+    fs::write(dir.join("brief.md"), "Lead the room").unwrap();
+    fs::write(dir.join("KICKOFF.md"), "Kickoff").unwrap();
+    let run = Run {
+        supervisor: None,
+        id: id.clone(),
+        lane: "neon-lead".into(),
+        worktree: repo.to_path_buf(),
+        directory: dir,
+        label: "neon-lead".into(),
+        room: room.into(),
+        lead,
+        task_key,
+        conversation: conv.map(str::to_owned),
+        provider: Provider::Agy,
+        model: "gemini-4-neon-high".into(),
+        created: store::now_secs() - 10.0,
+        pid: 0,
+        start: 0,
+        argv: String::new(),
+        state: state.into(),
+        detail: detail.into(),
+        stopped_by: None,
+        sandbox_bypasses: Default::default(),
+        last_item: String::new(),
+        grants: vec![],
+        unguarded: true,
+        guard_incident: None,
+        budget: None,
+        before: vec![],
+        after: vec![],
+        window: None,
+        attempt: 1,
+        seat: true,
+        lead_term: 1,
+    };
+    run_state::save(keep, &run).unwrap();
+    run
+}
+
+struct A1Env {
+    _tmp: TempDir,
+    root: PathBuf,
+    repo: PathBuf,
+    keep: PathBuf,
+    projects: PathBuf,
+    room: String,
+    now: f64,
+}
+
+impl A1Env {
+    fn new(with_lead_job: bool) -> Self {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let repo = root.join("repo");
+        let keep = root.join(".claude-self-reflect/csr-companion");
+        let projects = root.join(".claude/projects");
+        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(&keep).unwrap();
+        fs::create_dir_all(&projects).unwrap();
+        init_repo(&repo);
+        scope::set_enabled(&keep, true, "test", &[Provider::Claude, Provider::Agy]).unwrap();
+        write_config(&keep, &root, with_lead_job);
+        let (room, _) = scope::resolve_room(
+            &repo,
+            std::time::Instant::now() + std::time::Duration::from_secs(5),
+        )
+        .unwrap();
+        let _ = BridgeStore::open(&store::default_path(&keep)).unwrap();
+        Self {
+            _tmp: tmp,
+            root,
+            repo,
+            keep,
+            projects,
+            room,
+            now: store::now_secs(),
+        }
+    }
+}
+
+#[test]
+fn seat_off_refuses_lead_lane_config() {
+    let env = A1Env::new(true);
+    let err = config::load(&env.keep, &env.repo)
+        .err()
+        .expect("job = \"lead\" must be refused when lead seat is off");
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains("the headless lead seat is not available in 10.1.4; remove the job line"),
+        "unexpected config error: {msg}"
+    );
+
+    write_config(&env.keep, &env.root, false);
+    assert!(
+        config::load(&env.keep, &env.repo).is_ok(),
+        "removing job = \"lead\" must allow config::load to succeed"
+    );
+}
+
+#[test]
+fn seat_off_refuses_persisted_seat_run_at_supervise_resume_and_capture() {
+    let env = A1Env::new(false);
+    let run = persisted_seat_run(
+        &env.keep,
+        &env.repo,
+        &env.room,
+        Some("agy-seat-persisted"),
+        "done",
+        "",
+    );
+
+    // 1. supervise refuses persisted seat run before spawning.
+    let sup_err = supervise(&env.keep, &run.id, None).unwrap_err();
+    assert!(
+        format!("{sup_err:#}").contains("not available in 10.1.4"),
+        "unexpected supervise error: {sup_err:#}"
+    );
+
+    // 2. resume refuses persisted seat run.
+    let resume_err = run_cli::run(
+        &env.keep,
+        &Commands::Resume {
+            run: run.id.clone(),
+            message: None,
+            text: Some("wake".into()),
+        },
+    )
+    .unwrap_err();
+    assert!(
+        format!("{resume_err:#}").contains("not available in 10.1.4"),
+        "unexpected resume error: {resume_err:#}"
+    );
+
+    // 3. grant refuses persisted seat run without modifying grants.
+    let grant_err = run_cli::run(
+        &env.keep,
+        &Commands::Grant {
+            run: run.id.clone(),
+            grant: "command(git status)".into(),
+        },
+    )
+    .unwrap_err();
+    assert!(
+        format!("{grant_err:#}").contains("not available in 10.1.4"),
+        "unexpected grant error: {grant_err:#}"
+    );
+    assert!(
+        run_state::read(&env.keep, &run.id)
+            .unwrap()
+            .grants
+            .is_empty(),
+        "grant refusal must not persist the grant"
+    );
+
+    // 4. capture refuses seat::take / seat::reopen_for_wake and writes no lead record.
+    let cfg = config::load(&env.keep, &env.repo).unwrap().config;
+    let init_event = json!({"event": "init", "conversation_id": "agy-seat-persisted"});
+    let mut bound = false;
+    let mut watch = super::super::read_watch::ReadWatch::default();
+    let cap_err = capture(
+        &env.keep,
+        &run,
+        &mut bound,
+        &init_event,
+        &init_event,
+        &mut watch,
+        &cfg,
+    )
+    .unwrap_err();
+    assert!(
+        format!("{cap_err:#}").contains("not available in 10.1.4"),
+        "unexpected capture error: {cap_err:#}"
+    );
+    assert!(
+        lead::record(&env.keep, &env.room).unwrap().is_none(),
+        "capture refusal must not create a room lead record"
+    );
+
+    // 5. create_seat_for_election and create_seat_recovery also refuse when seat is off.
+    let elec_err = create_seat_for_election(
+        &env.keep,
+        &env.room,
+        &env.repo,
+        "neon-lead",
+        &run.lead,
+        "Lead the room",
+        2,
+        seat::PendingSeatElection {
+            how: "quota".into(),
+            reason: "quota".into(),
+            runner_up: None,
+            scores_json: None,
+            gap_secs: None,
+        },
+    )
+    .unwrap_err();
+    assert!(
+        format!("{elec_err:#}").contains("not available in 10.1.4"),
+        "unexpected create_seat_for_election error: {elec_err:#}"
+    );
+    let rec_err = create_seat_recovery(&env.keep, &run, 2, "lost").unwrap_err();
+    assert!(
+        format!("{rec_err:#}").contains("not available in 10.1.4"),
+        "unexpected create_seat_recovery error: {rec_err:#}"
+    );
+}
+
+#[test]
+fn seat_off_driver_creates_no_recovery_run() {
+    let env = A1Env::new(false);
+    let run = persisted_seat_run(
+        &env.keep,
+        &env.repo,
+        &env.room,
+        Some("agy-seat-lost"),
+        "error",
+        r#"conversation "agy-seat-lost" not found"#,
+    );
+    let seat_state = seat::Seat {
+        run: run.id.clone(),
+        lane: "neon-lead".into(),
+        conversation: Some("agy-seat-lost".into()),
+        term: 1,
+        last_wake: env.now - 120.0,
+        wakes: vec![],
+        failures: 1,
+        paused: true,
+        pause_reason: Some("paused before upgrade".into()),
+        wake_attempt: 1,
+        pending_asks: vec![],
+        reported_runs: Default::default(),
+        denied_notified_attempt: 0,
+        needs_election: false,
+        pending_election: None,
+    };
+    seat::write(&env.keep, &env.room, &seat_state).unwrap();
+
+    let out = drive::tick(&env.keep, &env.projects, &env.room, env.now).unwrap();
+    assert_eq!(out, drive::Outcome::NoSeat);
+
+    let limits = seat::limits(&env.keep);
+    let forced =
+        drive::tick_with_limits(&env.keep, &env.projects, &env.room, env.now, &limits, true)
+            .unwrap();
+    assert_eq!(forced, drive::Outcome::NoSeat);
+
+    let wake_err = run_cli::run(
+        &env.keep,
+        &Commands::Lead {
+            command: LeadCommand::Wake,
+        },
+    )
+    .unwrap_err();
+    assert!(
+        format!("{wake_err:#}").contains("not available in 10.1.4"),
+        "unexpected wake error: {wake_err:#}"
+    );
+    assert!(
+        seat::read(&env.keep, &env.room).unwrap().unwrap().paused,
+        "lead wake refusal must happen before unpause"
+    );
+
+    // Poll must not call drive::tick or spawn recovery either.
+    lead::poll_once(&env.keep, &env.projects, env.now);
+    let runs = run_state::list(&env.keep).unwrap();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].id, run.id);
+}
+
+#[test]
+fn seat_run_session_cannot_take_lead_even_without_seat_env() {
+    let env = A1Env::new(false);
+    let db = BridgeStore::open(&store::default_path(&env.keep)).unwrap();
+    let me = scope::proc_info(std::process::id()).unwrap();
+    let chain = vec![scope::ProcInfo {
+        comm: "agy".into(),
+        ..me
+    }];
+
+    // Case 1: persisted seat run bound by conversation id (pid = 0, start = 0), no env vars.
+    let seat_session = "agy-seat-conv-only".to_string();
+    let origin_a = Origin {
+        provider: Provider::Agy,
+        session: seat_session.clone(),
+        worktree: env.repo.to_string_lossy().into_owned(),
+    };
+    store::explicit_join(
+        &db,
+        &env.room,
+        &origin_a,
+        Some((me.pid, me.started_at_us)),
+        env.now,
+    )
+    .unwrap();
+    lead::observe_model(&db, &origin_a, Some("gemini-4-neon-high")).unwrap();
+    persisted_seat_run(
+        &env.keep,
+        &env.repo,
+        &env.room,
+        Some(&seat_session),
+        "running",
+        "",
+    );
+    let err_a = lead::take(
+        &env.keep,
+        &env.projects,
+        &db,
+        &scope::BoundCaller {
+            room: env.room.clone(),
+            origin: origin_a,
+        },
+        &chain,
+        true,
+    )
+    .unwrap_err();
+    assert!(
+        format!("{err_a:#}").contains("A worker session cannot take the lead."),
+        "seat conversation must be refused by worker_session: {err_a:#}"
+    );
+
+    // Case 2: persisted seat run matched only by host process ancestry (different conversation).
+    let seat_session_b = "agy-seat-pid-only".to_string();
+    let origin_b = Origin {
+        provider: Provider::Agy,
+        session: seat_session_b,
+        worktree: env.repo.to_string_lossy().into_owned(),
+    };
+    store::explicit_join(
+        &db,
+        &env.room,
+        &origin_b,
+        Some((me.pid, me.started_at_us)),
+        env.now,
+    )
+    .unwrap();
+    lead::observe_model(&db, &origin_b, Some("gemini-4-neon-high")).unwrap();
+    let mut run_b = persisted_seat_run(
+        &env.keep,
+        &env.repo,
+        &env.room,
+        Some("unrelated-conv"),
+        "running",
+        "",
+    );
+    run_b.pid = me.pid;
+    run_b.start = me.started_at_us;
+    run_state::save(&env.keep, &run_b).unwrap();
+    let err_b = lead::take(
+        &env.keep,
+        &env.projects,
+        &db,
+        &scope::BoundCaller {
+            room: env.room.clone(),
+            origin: origin_b,
+        },
+        &chain,
+        true,
+    )
+    .unwrap_err();
+    assert!(
+        format!("{err_b:#}").contains("A worker session cannot take the lead."),
+        "seat process ancestry must be refused by worker_session: {err_b:#}"
+    );
+}

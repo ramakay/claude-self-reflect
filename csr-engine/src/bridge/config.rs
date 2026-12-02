@@ -232,6 +232,13 @@ fn validate(c: &Config, src: &BTreeMap<String, String>) -> Result<()> {
     }
     for (name, l) in &c.lanes {
         let k = |s: &str| format!("lanes.{name}.{s}");
+        if l.job == Some(super::routing::Job::Lead) {
+            check(
+                k("job"),
+                super::lead::seat::seat_enabled(),
+                super::lead::seat::SEAT_DISABLED_MSG,
+            )?;
+        }
         check(
             k("binary"),
             executable(&l.binary),

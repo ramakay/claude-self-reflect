@@ -220,6 +220,7 @@ fn resume_message_and_text_conflict() {
     assert!(stderr.contains("cannot be used with"));
 }
 
+#[ignore = "lead seat is off in 10.1.4"]
 #[test]
 fn seat_launch_take_env_sandbox_grants_and_capacity_exclusion() {
     let f = SeatFixture::new();
@@ -393,6 +394,7 @@ grants.command=["git -C {{worktree}} status"]
     assert_eq!(brief["lead"]["standing"], "between_turns");
 }
 
+#[ignore = "lead seat is off in 10.1.4"]
 #[test]
 fn seat_can_run_bridge_ps_and_bridge_run_while_worker_cannot() {
     let f = SeatFixture::new();
@@ -504,6 +506,7 @@ max_live=2
     assert_eq!(worker_status.trim(), "DENIED");
 }
 
+#[ignore = "lead seat is off in 10.1.4"]
 #[test]
 fn seat_guard_denies_git_push_and_out_of_list_sandbox_bypass() {
     let f = SeatFixture::new();
@@ -608,6 +611,7 @@ max_live=1
     assert!(row["sandbox_bypasses"].as_u64().unwrap() >= 1);
 }
 
+#[ignore = "lead seat is off in 10.1.4"]
 #[test]
 fn bridge_lead_say_and_wake_start_resumed_seat_turn() {
     let f = SeatFixture::new();

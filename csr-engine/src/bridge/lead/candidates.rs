@@ -198,6 +198,7 @@ pub(crate) fn gather(
     let last_lead_session = lead_rec.as_ref().map(|r| r.lead.session.clone());
 
     let configured_seat_lanes: HashSet<&str> = cfg
+        .filter(|_| seat::seat_enabled())
         .map(|c| {
             c.lanes
                 .iter()
@@ -388,7 +389,7 @@ pub(crate) fn gather(
 
     if let Some(c) = cfg {
         for (lane_name, lane) in &c.lanes {
-            if lane.job != Some(Job::Lead) {
+            if !seat::seat_enabled() || lane.job != Some(Job::Lead) {
                 continue;
             }
             if opts.exclude_seat_lanes.iter().any(|l| l == lane_name) {
