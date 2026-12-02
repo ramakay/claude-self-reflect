@@ -689,3 +689,143 @@ fn two_claude_sessions_auto_handoff_names_both_by_pane_name_and_short_id() {
     );
     assert!(msg.len() <= crate::bridge::MAX_SUMMARY_BYTES, "{msg}");
 }
+
+#[test]
+fn prompt_submit_handoff_tells_winner_and_loser_in_you_words() {
+    let room = Room::new();
+    let sessions_dir = room._home.path().join(".claude/sessions");
+    fs::create_dir_all(&sessions_dir).unwrap();
+    let process = scope::proc_info(std::process::id()).unwrap();
+    store::explicit_join(
+        &room.db,
+        &room.key,
+        &room.lead,
+        Some((process.pid, process.started_at_us)),
+        room.now,
+    )
+    .unwrap();
+    let challenger = room.peer(Provider::Claude, true);
+    fs::write(
+        sessions_dir.join("1001.json"),
+        json!({"sessionId": room.lead.session, "name": "csr-engine-3b"}).to_string(),
+    )
+    .unwrap();
+    fs::write(
+        sessions_dir.join("1002.json"),
+        json!({"sessionId": challenger.session, "name": "csr-engine-7c"}).to_string(),
+    )
+    .unwrap();
+
+    // Both sessions have already received their initial room brief.
+    room.db.mark_briefed(&room.lead.session, room.now).unwrap();
+    room.db.mark_briefed(&challenger.session, room.now).unwrap();
+
+    let later = room.now + 510. * 60.;
+    room.db
+        .note_presence(&challenger.session, store::Mode::Interactive, true, later)
+        .unwrap();
+    let resets = later + 86400.;
+    fs::write(
+        room.keep.join("usage-history.jsonl"),
+        json!({"kind": "seven_day", "at": later, "used": 54.0, "resets": resets}).to_string(),
+    )
+    .unwrap();
+    fs::write(
+        room.keep.join("agy-usage.json"),
+        json!({"at": later, "groups": [
+            {"name": "Gemini Models", "buckets": [{"window": "weekly", "left": 0.10, "resets": resets}]},
+            {"name": "Codex", "buckets": [{"window": "weekly", "left": 0.10, "resets": resets}]}
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+
+    room.tick(510. * 60.);
+    assert_eq!(room.state().lead, challenger);
+
+    let mut winner_out = Vec::new();
+    assert!(crate::bridge::brief::deliver_once(
+        &room.keep,
+        &room.db,
+        &room.key,
+        &challenger,
+        store::Mode::Interactive,
+        later + 10.,
+        |block| {
+            winner_out.push(block.to_owned());
+            true
+        }
+    ));
+    assert_eq!(winner_out.len(), 1);
+    let win_first = winner_out[0].lines().next().unwrap_or("");
+    assert!(
+        win_first.starts_with("You are now the lead of this room (term 1, since ")
+            && win_first.contains("): ")
+            && win_first.contains("csr-engine-7c"),
+        "winner handoff must address the winner in 'you' words: {winner_out:?}"
+    );
+    assert!(winner_out[0].trim_end().ends_with("[[CSR:BRIDGE]]"));
+    // Second prompt does not repeat the hand-off.
+    assert!(!crate::bridge::brief::deliver_once(
+        &room.keep,
+        &room.db,
+        &room.key,
+        &challenger,
+        store::Mode::Interactive,
+        later + 20.,
+        |_| true
+    ));
+
+    let mut loser_out = Vec::new();
+    let delivered_loser = crate::bridge::brief::deliver_once(
+        &room.keep,
+        &room.db,
+        &room.key,
+        &room.lead,
+        store::Mode::Interactive,
+        later + 15.,
+        |block| {
+            loser_out.push(block.to_owned());
+            true
+        },
+    );
+    assert!(
+        delivered_loser && loser_out.len() == 1,
+        "loser must receive a UserPromptSubmit notice: {loser_out:?}"
+    );
+    let new_sid8 = crate::bridge::item::short_sid(&challenger.session);
+    assert!(
+        loser_out[0].contains(&format!(
+            "You no longer lead this room: csr-engine-7c ({new_sid8}) leads since "
+        )),
+        "loser notice must say 'You no longer lead this room': {loser_out:?}"
+    );
+    assert!(loser_out[0].trim_end().ends_with("[[CSR:BRIDGE]]"));
+    // Second prompt does not repeat the demotion notice.
+    assert!(!crate::bridge::brief::deliver_once(
+        &room.keep,
+        &room.db,
+        &room.key,
+        &room.lead,
+        store::Mode::Interactive,
+        later + 25.,
+        |_| true
+    ));
+
+    // Broadcast item stays room-neutral.
+    let decisions: Vec<String> = room
+        .db
+        .room_snapshot(&room.key, None, 20, later + 60.)
+        .unwrap()
+        .items
+        .into_iter()
+        .filter(|r| r.item.kind == ItemKind::Decision)
+        .map(|r| r.item.summary)
+        .collect();
+    assert_eq!(decisions.len(), 1);
+    assert!(
+        decisions[0].starts_with("lead moved from "),
+        "{}",
+        decisions[0]
+    );
+}

@@ -114,6 +114,9 @@ pub(super) struct RoomLead {
     pub(super) announcement: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) announcement_data: Option<serde_json::Value>,
+    /// S4: per-session demotion notices delivered once on the former lead's next prompt.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) demoted_notices: BTreeMap<String, String>,
 }
 
 pub(super) fn pane_name(keep: &Path, provider: Provider, session: &str) -> String {
@@ -505,6 +508,7 @@ fn new_record(lead: Origin, since: f64) -> RoomLead {
         wanted: BTreeMap::new(),
         announcement: String::new(),
         announcement_data: None,
+        demoted_notices: BTreeMap::new(),
     }
 }
 
@@ -920,7 +924,7 @@ pub(crate) fn take(
             gap_secs,
         },
     };
-    let state = transfer.record(now, labels, quotas, &message, mode)?;
+    let state = transfer.record(now, &at_str, labels, quotas, &message, mode)?;
     drop(guard);
     sync_states(keep, &runs, &state)?;
     Ok(format!("{}{note_line}", state.handoff))
@@ -960,6 +964,7 @@ impl Transfer<'_> {
     fn record(
         self,
         now: f64,
+        at_str: &str,
         labels: BTreeMap<String, String>,
         quotas: report::Quotas,
         message: &str,
@@ -973,9 +978,18 @@ impl Transfer<'_> {
             runs,
             prior,
         } = self;
+        let term = next_room_term(keep, db, &caller.room, prior.as_ref())?;
+        let meta_reason = match &mode {
+            TakeMode::Manual { meta, .. } | TakeMode::Automatic { meta, .. } => {
+                meta.reason.as_str()
+            }
+        };
+        let winner_notice = format!(
+            "You are now the lead of this room (term {term}, since {at_str}): {meta_reason}\n{message}"
+        );
         let report = report::render(
             report::Trigger::TakeLead {
-                notice: message,
+                notice: &winner_notice,
                 weekly: &quotas.summary,
                 provider: caller.origin.provider,
             },
@@ -983,7 +997,6 @@ impl Transfer<'_> {
             keep,
             projects,
         )?;
-        let term = next_room_term(keep, db, &caller.room, prior.as_ref())?;
         let mut state = new_record(caller.origin.clone(), now);
         state.room.clone_from(&caller.room);
         state.term = term;
@@ -1001,12 +1014,14 @@ impl Transfer<'_> {
             state.previous.clone_from(&previous.previous);
             state.observers.clone_from(&previous.observers);
             state.recovering.clone_from(&previous.recovering);
+            state.demoted_notices.clone_from(&previous.demoted_notices);
             if !state.previous.contains(&previous.lead.session) {
                 state.previous.push(previous.lead.session.clone());
             }
         }
         state.observers.remove(&caller.origin.session);
         state.recovering.remove(caller.origin.provider.as_str());
+        state.demoted_notices.remove(&caller.origin.session);
         for r in runs
             .iter()
             .filter(|r| r.room == caller.room && in_progress(r))
@@ -1026,6 +1041,17 @@ impl Transfer<'_> {
             ),
             None => ("unassigned".to_owned(), ""),
         };
+        if let Some(previous) = &prior {
+            if previous.lead.session != caller.origin.session {
+                let new_sid = item::short_sid(&caller.origin.session);
+                let lost = format!(
+                    "You no longer lead this room: {to_name} ({new_sid}) leads since {at_str}\n[[CSR:BRIDGE]]"
+                );
+                state
+                    .demoted_notices
+                    .insert(previous.lead.session.clone(), lost);
+            }
+        }
         state.announcement = item::truncate_utf8(message, super::MAX_SUMMARY_BYTES).to_owned();
         state.announcement_data = Some(lead_move_data(
             &from_name,
@@ -1260,7 +1286,19 @@ pub(crate) fn inject(
             }
             true // The hook has attempted its one response.
         }
-        Ok(None) => false,
+        Ok(None) => match take_demoted_notice(keep, room, origin) {
+            Ok(Some(notice)) => {
+                if !write(&notice) {
+                    eprintln!("bridge: demotion notice did not flush");
+                }
+                true
+            }
+            Ok(None) => false,
+            Err(e) => {
+                eprintln!("bridge: skipping demotion notice: {e}");
+                false
+            }
+        },
         Err(e) => {
             eprintln!("bridge: skipping handoff injection: {e}");
             false
@@ -1320,6 +1358,20 @@ fn take_pending(keep: &Path, room: &str, origin: &Origin) -> Result<Option<(Stri
     state.pending = false;
     save(keep, room, &state)?;
     Ok(Some((state.handoff, state.since)))
+}
+
+fn take_demoted_notice(keep: &Path, room: &str, origin: &Origin) -> Result<Option<String>> {
+    let has_notice = |s: &RoomLead| s.demoted_notices.contains_key(&origin.session);
+    if !record(keep, room)?.as_ref().is_some_and(has_notice) {
+        return Ok(None);
+    }
+    let _guard = room_lock(keep, room, true)?;
+    let Some(mut state) = record(keep, room)?.filter(has_notice) else {
+        return Ok(None);
+    };
+    let notice = state.demoted_notices.remove(&origin.session);
+    save(keep, room, &state)?;
+    Ok(notice)
 }
 
 pub(crate) fn ended(keep: &Path, room: &str, sid: &str) -> Result<()> {

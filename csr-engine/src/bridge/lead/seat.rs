@@ -380,6 +380,9 @@ pub(crate) fn take_with_projects(
     let new_tag = super::session_tag(keep, origin.provider, sid, None);
     let notice =
         format!("Lead moved from {old_tag} to {new_tag} at {at}, term {term}: {effective_reason}.");
+    let winner_notice = format!(
+        "You are now the lead of this room (term {term}, since {at}): {effective_reason}\n{notice}"
+    );
     let quotas =
         report::quotas(&cfg, keep, Some(origin.provider), &labels, true).unwrap_or_else(|_| {
             report::Quotas {
@@ -394,7 +397,7 @@ pub(crate) fn take_with_projects(
         .and_then(|p| {
             report::render(
                 report::Trigger::TakeLead {
-                    notice: &notice,
+                    notice: &winner_notice,
                     weekly: &quotas.summary,
                     provider: origin.provider,
                 },
@@ -406,7 +409,7 @@ pub(crate) fn take_with_projects(
         })
         .unwrap_or_else(|| {
             format!(
-                "{notice}\n{}\nBrief: {}\n",
+                "{winner_notice}\n{}\nBrief: {}\n",
                 quotas.summary,
                 run.directory.join("brief.md").display()
             )
@@ -441,9 +444,11 @@ pub(crate) fn take_with_projects(
         }
         state.observers.clone_from(&previous.observers);
         state.recovering.clone_from(&previous.recovering);
+        state.demoted_notices.clone_from(&previous.demoted_notices);
     }
     state.observers.remove(sid);
     state.recovering.remove(origin.provider.as_str());
+    state.demoted_notices.remove(sid);
     let non_seat_runs: Vec<_> = runs.into_iter().filter(|r| !r.seat).collect();
     for r in non_seat_runs
         .iter()
@@ -465,6 +470,17 @@ pub(crate) fn take_with_projects(
         .map(|p| p.lead.session.as_str())
         .unwrap_or("");
     let to_name = super::pane_name(keep, origin.provider, sid);
+    if let Some(previous) = &prior {
+        if previous.lead.session != sid {
+            let new_sid = item::short_sid(sid);
+            let lost = format!(
+                "You no longer lead this room: {to_name} ({new_sid}) leads since {at}\n[[CSR:BRIDGE]]"
+            );
+            state
+                .demoted_notices
+                .insert(previous.lead.session.clone(), lost);
+        }
+    }
     state.announcement = item::truncate_utf8(&notice, super::super::MAX_SUMMARY_BYTES).to_owned();
     state.announcement_data = Some(super::lead_move_data(
         &from_name,

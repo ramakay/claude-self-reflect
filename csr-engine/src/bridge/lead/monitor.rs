@@ -415,9 +415,12 @@ fn refresh(keep: &Path, projects: &Path, room: &str, now: f64) -> Result<()> {
                     let notice = format!(
                         "Lead moved from {from_tag} to {to_tag} at {at_str}, term {next_term}: {reason}."
                     );
+                    let winner_notice = format!(
+                        "You are now the lead of this room (term {next_term}, since {at_str}): {reason}\n{notice}"
+                    );
                     let handoff_brief = report::render(
                         report::Trigger::TakeLead {
-                            notice: &notice,
+                            notice: &winner_notice,
                             weekly: &quota.summary,
                             provider: winner.provider,
                         },
@@ -502,6 +505,7 @@ fn refresh(keep: &Path, projects: &Path, room: &str, now: f64) -> Result<()> {
                     }
                     .record(
                         now,
+                        &at_str,
                         labels,
                         quota,
                         &message,
