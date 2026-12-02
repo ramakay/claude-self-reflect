@@ -1129,7 +1129,10 @@ fn lease_is_between_turns_before_expiry_and_gone_after_expiry() {
         .unwrap()
         .unwrap();
     assert_eq!(before.standing, Standing::BetweenTurns);
-    assert_eq!(before.lease_until, Some(lease_until));
+    // The lease goes through JSON, which can move it by one ulp.
+    assert!(before
+        .lease_until
+        .is_some_and(|l| (l - lease_until).abs() < 1e-3));
     let after = standing(&r.keep, &r.db, ROOM, lease_until + 1.0)
         .unwrap()
         .unwrap();

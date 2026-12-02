@@ -172,10 +172,19 @@ pub(crate) fn checked_reading(
     left: f64,
     resets: Option<f64>,
 ) -> Option<LocalReading> {
+    // Allow a reading stamped slightly ahead of `now`, as offer.rs does: a JSON
+    // round trip can move `at` up by one ulp, and a fresh file then read as
+    // negative age and was dropped.
     let age = now - at;
-    ((0.0..=100.0).contains(&left) && (0.0..=max_age_secs as f64).contains(&age))
-        .then_some(LocalReading { left, age, resets })
+    ((0.0..=100.0).contains(&left) && (-FUTURE_SKEW_SECS..=max_age_secs as f64).contains(&age))
+        .then_some(LocalReading {
+            left,
+            age: age.max(0.0),
+            resets,
+        })
 }
+
+const FUTURE_SKEW_SECS: f64 = 60.0;
 
 pub fn readings(
     c: &Config,

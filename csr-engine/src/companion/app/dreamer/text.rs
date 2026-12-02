@@ -528,12 +528,14 @@ pub fn parse_dream(reply: &str) -> Option<Dream> {
         return None;
     }
     let after = &reply[end..];
+    // Byte offsets come from the real segment lengths: `lines()` drops "\r\n" as one, and a +1 per
+    // line drifted into a UTF-8 character on CRLF replies and panicked the slice below.
     let boundary = after
-        .lines()
-        .scan(0, |at, line| {
+        .split_inclusive('\n')
+        .scan(0, |at, seg| {
             let start = *at;
-            *at += line.len() + 1;
-            Some((start, line.trim()))
+            *at += seg.len();
+            Some((start, seg.trim()))
         })
         .find(|(_, line)| {
             line.starts_with("confusing_claude:")
@@ -547,11 +549,11 @@ pub fn parse_dream(reply: &str) -> Option<Dream> {
     let after = &after[..boundary.min(after.len())];
     let body = js_trim(explain_body(after).unwrap_or(""));
     let name_at = body
-        .lines()
-        .scan(0, |at, line| {
+        .split_inclusive('\n')
+        .scan(0, |at, seg| {
             let start = *at;
-            *at += line.len() + 1;
-            Some((start, js_trim(line)))
+            *at += seg.len();
+            Some((start, js_trim(seg.trim_end_matches(['\r', '\n']))))
         })
         .find(|(_, line)| strip_session_name_label(line).is_some())
         .map_or(body.len(), |(at, _)| at);
