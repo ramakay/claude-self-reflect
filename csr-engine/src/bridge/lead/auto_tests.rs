@@ -379,6 +379,10 @@ fn t3_ineligible_lead_moves_to_eligible_peer_or_posts_blocker() {
     room2.tick(0.);
     assert_eq!(room2.state().lead, room2.lead);
     assert_eq!(room2.items(ItemKind::Blocker).len(), 1);
+    // Later polls in the same blocked episode post nothing new (healthy quota used to re-arm it).
+    room2.tick(70.);
+    room2.tick(140.);
+    assert_eq!(room2.items(ItemKind::Blocker).len(), 1);
 }
 
 #[test]
@@ -498,6 +502,16 @@ fn agy_claude_model_reads_claude_and_gpt_quota_group() {
     let gemini =
         report::reading_for_model(None, &keep, Provider::Agy, Some("gemini-4-neon-high"), now);
     assert_eq!(gemini.weekly_left_pct, Some(12.0));
+}
+
+#[test]
+fn a_reading_one_ulp_ahead_of_now_still_counts() {
+    // serde_json can parse a written `now` back one ulp high (CI 46829640207).
+    let now = 1_796_197_721.858_038_7_f64;
+    let at = f64::from_bits(now.to_bits() + 1);
+    let r = crate::bridge::gates::checked_reading(now, 3_600, at, 88.0, None).unwrap();
+    assert_eq!(r.age, 0.0);
+    assert!(crate::bridge::gates::checked_reading(now, 3_600, now + 120., 88.0, None).is_none());
 }
 
 #[test]

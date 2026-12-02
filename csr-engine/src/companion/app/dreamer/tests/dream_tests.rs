@@ -839,3 +839,14 @@ async fn a_look_still_running_when_a_compaction_starts_the_next_chapter_leaves_t
     let stale = r.find(|record| record["outcome"] == "stale").unwrap();
     assert!(stale["tokens"].is_number());
 }
+
+/// A CRLF reply with a non-ASCII line before the session name parsed with a +1 per line and
+/// sliced inside a UTF-8 character (CodeRabbit R20). It parses, and the name stays out of the text.
+#[test]
+fn a_crlf_reply_with_accents_parses_without_a_panic() {
+    let reply = "dream: What if the cache were shared?\r\nexplain:\r\n**Shared cache**\r\nOne\r\né\r\nsession name: cache work\r\n";
+    let dream = parse_dream(reply).expect("a CRLF dream parses");
+    assert_eq!(dream.title, "Shared cache");
+    assert!(dream.text.contains('é'), "{:?}", dream.text);
+    assert!(!dream.text.contains("session name"), "{:?}", dream.text);
+}

@@ -223,7 +223,6 @@ fn refresh(keep: &Path, projects: &Path, room: &str, now: f64) -> Result<()> {
     );
     if lead_headroom.is_some_and(|left| left >= margin) && lead_available {
         state.force_hold = false;
-        state.blocked_since = None;
     }
 
     let (waiting_work, waiting_count) = has_waiting_work(&db, room, &state, &runs, now)?;
@@ -254,6 +253,18 @@ fn refresh(keep: &Path, projects: &Path, room: &str, now: f64) -> Result<()> {
     } else {
         None
     };
+    // One blocker per blocked episode: clear the mark only when nothing blocks any more. Clearing
+    // it on healthy quota re-posted a T3 or pickup blocker on every poll (CodeRabbit O09).
+    if !matches!(
+        trigger,
+        Some(
+            TriggerKind::T2QuotaOrSeatFailed
+                | TriggerKind::T3NotEligible
+                | TriggerKind::PickupTimeout
+        )
+    ) {
+        state.blocked_since = None;
+    }
 
     if let Some(kind) = trigger {
         let include_incumbent = matches!(kind, TriggerKind::T4Challenge);
