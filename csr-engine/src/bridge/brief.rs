@@ -443,6 +443,49 @@ fn managed_run() -> bool {
     std::env::var_os("CSR_BRIDGE_RUN").is_some()
 }
 
+/// Resolve the room's human-readable name from a worktree that actually
+/// belongs to `room` (handling inherited workers running in a scratch folder).
+fn room_display_name(
+    keep: &Path,
+    db: &BridgeStore,
+    room: &str,
+    me: &Origin,
+    view: Option<&standing::LeadView>,
+    now: f64,
+) -> String {
+    let budget = std::time::Instant::now() + std::time::Duration::from_millis(50);
+    let matches_room = |wt: &str| {
+        !wt.is_empty()
+            && scope::resolve_room_in(keep, Path::new(wt), budget).is_some_and(|(r, _)| r == room)
+    };
+    let direct = matches_room(&me.worktree)
+        .then_some(me.worktree.as_str())
+        .or_else(|| {
+            view.filter(|v| matches_room(&v.origin.worktree))
+                .map(|v| v.origin.worktree.as_str())
+        });
+    let owned;
+    let chosen = match direct {
+        Some(wt) => wt,
+        None => {
+            owned = db
+                .with_conn(|c| store::room_peers(c, room, now))
+                .unwrap_or_default()
+                .into_iter()
+                .find(|p| matches_room(&p.worktree))
+                .map(|p| p.worktree)
+                .unwrap_or_else(|| me.worktree.clone());
+            owned.as_str()
+        }
+    };
+    clean(
+        Path::new(chosen)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(chosen),
+    )
+}
+
 /// The room brief as data for `me`, or `None` when no brief is due. Reads only.
 pub(crate) fn view(
     keep: &Path,
@@ -545,12 +588,7 @@ pub(crate) fn view(
     };
     Ok(Some(BriefView {
         read_at: now,
-        room: clean(
-            Path::new(&me.worktree)
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or(&me.worktree),
-        ),
+        room: room_display_name(keep, db, room, me, view.as_ref(), now),
         you: Party::of(me.provider, &me.session),
         mode,
         next: next_line(verdict, view.as_ref(), better_candidate.as_ref()),

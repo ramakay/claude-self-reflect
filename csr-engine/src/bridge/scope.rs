@@ -196,61 +196,118 @@ pub fn resolve_room_in(keep: &Path, cwd: &Path, deadline: Instant) -> Option<(St
     folder_rooms::named_room(keep, cwd)
 }
 
-/// Slice `chain` starting at `pid`, or empty if `pid` is absent.
-pub fn chain_from_pid(chain: &[ProcInfo], pid: u32) -> &[ProcInfo] {
+/// Slice `chain` strictly above `pid` (its parent and earlier ancestors),
+/// or empty if `pid` is absent or has no ancestors above it.
+pub fn ancestors_above_pid(chain: &[ProcInfo], pid: u32) -> &[ProcInfo] {
     chain
         .iter()
         .position(|p| p.pid == pid)
-        .map(|idx| &chain[idx..])
+        .and_then(|idx| chain.get(idx + 1..))
         .unwrap_or(&[])
 }
 
-fn parent_room_from_chain(store: &BridgeStore, chain: &[ProcInfo]) -> Option<String> {
-    for proc in chain {
+/// True when `cwd` (after symlink resolution) sits inside `<keep>/neon/work`.
+pub(crate) fn is_neon_workspace(keep: &Path, cwd: &Path) -> bool {
+    paths::realpath(cwd).starts_with(paths::realpath(&keep.join("neon/work")))
+}
+
+fn is_git_dir(dir: &Path) -> bool {
+    dir.join(".git").exists()
+        || (dir.join("HEAD").is_file() && dir.join("objects").is_dir() && dir.join("refs").is_dir())
+}
+
+fn parent_room_from_chain(
+    store: &BridgeStore,
+    ancestors: &[ProcInfo],
+    deadline: Instant,
+) -> Option<String> {
+    for proc in ancestors {
+        if Instant::now() >= deadline {
+            return None;
+        }
         let Ok(rows) = store.sessions_for_pid(proc.pid) else {
+            return None;
+        };
+        let mut live = rows.into_iter().filter(|row| {
+            row.left_at.is_none() && row.agent_started_at == Some(proc.started_at_us)
+        });
+        let Some(first) = live.next() else {
             continue;
         };
-        for row in rows {
-            if row.left_at.is_some() {
-                continue;
-            }
-            if row.agent_started_at == Some(proc.started_at_us) {
-                return Some(row.room);
-            }
+        if live.next().is_some() {
+            // Ambiguous shared-host PID (2+ live rows): stop and decline inheritance.
+            return None;
         }
+        if first.provider == Provider::Codex && super::codex::host::shared_host(proc.pid) {
+            return None;
+        }
+        return Some(first.room);
     }
     None
 }
 
+/// Return the room already recorded on `sid`'s own active row when `cwd` is
+/// outside any git repository and `agent` matches the recorded process.
+pub(crate) fn enrolled_room_for_session(
+    store: &BridgeStore,
+    sid: &str,
+    provider: Provider,
+    agent: Option<(u32, i64)>,
+    cwd: &Path,
+) -> Option<(String, String)> {
+    let here = cwd.canonicalize().ok()?;
+    if here.ancestors().any(is_git_dir) {
+        return None;
+    }
+    let row = store.session_by_id(sid).ok().flatten()?;
+    if row.provider != provider || row.left_at.is_some() {
+        return None;
+    }
+    if let (Some((pid, started)), Some(row_pid), Some(row_started)) =
+        (agent, row.agent_pid, row.agent_started_at)
+    {
+        if row_pid != pid || row_started != started {
+            return None;
+        }
+    }
+    Some((row.room, here.to_string_lossy().into_owned()))
+}
+
 /// Fall back to an enrolled ancestor process's room when `cwd` is outside any
 /// git repository and named folder, keeping the worker's own canonical `cwd`
-/// as worktree.
+/// as worktree. Fails closed on expired deadline, broken canonicalize, git
+/// checkout/bare repo, ambiguous shared host, or lookup error.
 pub fn parent_room_for_cwd(
     store: &BridgeStore,
     cwd: &Path,
-    chain: &[ProcInfo],
+    ancestors: &[ProcInfo],
+    deadline: Instant,
 ) -> Option<(String, String)> {
-    let here = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
-    if here.ancestors().any(|dir| dir.join(".git").exists()) {
+    if Instant::now() >= deadline {
         return None;
     }
-    let room = parent_room_from_chain(store, chain)?;
+    let here = cwd.canonicalize().ok()?;
+    if here.ancestors().any(is_git_dir) {
+        return None;
+    }
+    let room = parent_room_from_chain(store, ancestors, deadline)?;
     Some((room, here.to_string_lossy().into_owned()))
 }
 
-/// Like [`resolve_room_or_parent`] against an explicit `<keep>` and pre-collected `chain`.
+/// Like [`resolve_room_or_parent`] against an explicit `<keep>` and pre-collected `ancestors`.
 pub fn resolve_room_or_parent_with_chain(
     keep: &Path,
     store: &BridgeStore,
     cwd: &Path,
-    chain: &[ProcInfo],
+    ancestors: &[ProcInfo],
     deadline: Instant,
 ) -> Option<(String, String)> {
-    resolve_room_in(keep, cwd, deadline).or_else(|| parent_room_for_cwd(store, cwd, chain))
+    resolve_room_in(keep, cwd, deadline)
+        .or_else(|| parent_room_for_cwd(store, cwd, ancestors, deadline))
 }
 
 /// Resolve `(room_id, canonical_worktree_toplevel)` for `cwd`, falling back
-/// when `None` to the nearest enrolled ancestor process in `agent_pid`'s chain.
+/// when `None` to the nearest enrolled ancestor strictly above `agent_pid`.
 pub fn resolve_room_or_parent(
     store: &BridgeStore,
     cwd: &Path,
@@ -266,7 +323,10 @@ pub fn resolve_room_or_parent(
         return Some(found);
     }
     let chain = agent_pid.map(ancestor_chain).unwrap_or_default();
-    parent_room_for_cwd(store, cwd, &chain)
+    let ancestors = agent_pid
+        .map(|pid| ancestors_above_pid(&chain, pid))
+        .unwrap_or(&[]);
+    parent_room_for_cwd(store, cwd, ancestors, deadline)
 }
 
 /// Verified OS process metadata for ancestor correlation and PID-reuse defense.
@@ -1470,6 +1530,170 @@ mod tests {
                 Instant::now() - Duration::from_secs(1),
             ),
             None
+        );
+    }
+
+    #[test]
+    fn s4_review_parent_room_declines_ambiguous_shared_host_and_expired_deadline_and_bare_repo() {
+        let tmp = tempfile::tempdir().unwrap();
+        let keep = tmp.path().join("keep");
+        let outside = tmp.path().join("outside");
+        let bare = tmp.path().join("bare.git");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::create_dir_all(&bare).unwrap();
+        let mut bare_cmd = Command::new("git");
+        for (k, _) in std::env::vars_os() {
+            if k.to_string_lossy().starts_with("GIT_") {
+                bare_cmd.env_remove(&k);
+            }
+        }
+        assert!(bare_cmd
+            .args(["init", "--bare", "-q"])
+            .arg(&bare)
+            .status()
+            .unwrap()
+            .success());
+
+        let store = BridgeStore::open(&keep.join("bridge.db")).unwrap();
+        let room_parent = room_id("/parent/.git");
+        let room_codex = room_id("/codex/.git");
+        store
+            .upsert_session(
+                &SessionRecord {
+                    session: "claude-grandparent".into(),
+                    provider: Provider::Claude,
+                    room: room_parent.clone(),
+                    worktree: "/parent".into(),
+                    agent_pid: Some(24793),
+                    agent_started_at: Some(1_000_000),
+                    last_seen: 100.0,
+                    muted_until: None,
+                    left_at: None,
+                },
+                true,
+            )
+            .unwrap();
+        // Single live Codex row on synthetic ancestor PID 90002 (unverified/shared host).
+        store
+            .upsert_session(
+                &SessionRecord {
+                    session: "codex-single".into(),
+                    provider: Provider::Codex,
+                    room: room_codex.clone(),
+                    worktree: "/codex".into(),
+                    agent_pid: Some(90002),
+                    agent_started_at: Some(2_000_000),
+                    last_seen: 101.0,
+                    muted_until: None,
+                    left_at: None,
+                },
+                true,
+            )
+            .unwrap();
+        // Two live Codex rows on ancestor PID 90001 (shared app-server host).
+        for (sid, seen) in [("codex-a", 102.0), ("codex-b", 103.0)] {
+            store
+                .upsert_session(
+                    &SessionRecord {
+                        session: sid.into(),
+                        provider: Provider::Codex,
+                        room: room_codex.clone(),
+                        worktree: "/codex".into(),
+                        agent_pid: Some(90001),
+                        agent_started_at: Some(3_000_000),
+                        last_seen: seen,
+                        muted_until: None,
+                        left_at: None,
+                    },
+                    true,
+                )
+                .unwrap();
+        }
+
+        // Ambiguous ancestor (2 live rows) must stop and return None without walking to grandparent.
+        let ambiguous_chain = vec![
+            ProcInfo {
+                pid: 90001,
+                ppid: 24793,
+                started_at_us: 3_000_000,
+                comm: "codex".into(),
+            },
+            ProcInfo {
+                pid: 24793,
+                ppid: 1,
+                started_at_us: 1_000_000,
+                comm: "claude".into(),
+            },
+        ];
+        assert_eq!(
+            resolve_room_or_parent_with_chain(
+                &keep,
+                &store,
+                &outside,
+                &ambiguous_chain,
+                Instant::now() + Duration::from_secs(5),
+            ),
+            None,
+            "ambiguous shared ancestor must block inheritance"
+        );
+
+        // Single Codex ancestor whose process argv cannot be verified as non-shared declines inheritance.
+        let codex_chain = vec![
+            ProcInfo {
+                pid: 90002,
+                ppid: 24793,
+                started_at_us: 2_000_000,
+                comm: "codex".into(),
+            },
+            ProcInfo {
+                pid: 24793,
+                ppid: 1,
+                started_at_us: 1_000_000,
+                comm: "claude".into(),
+            },
+        ];
+        assert_eq!(
+            resolve_room_or_parent_with_chain(
+                &keep,
+                &store,
+                &outside,
+                &codex_chain,
+                Instant::now() + Duration::from_secs(5),
+            ),
+            None,
+            "unverified codex ancestor must decline inheritance"
+        );
+
+        // Expired deadline must stop before ancestor DB lookup.
+        let claude_chain = vec![ProcInfo {
+            pid: 24793,
+            ppid: 1,
+            started_at_us: 1_000_000,
+            comm: "claude".into(),
+        }];
+        assert_eq!(
+            resolve_room_or_parent_with_chain(
+                &keep,
+                &store,
+                &outside,
+                &claude_chain,
+                Instant::now() - Duration::from_secs(1),
+            ),
+            None,
+            "expired deadline must decline parent DB lookup"
+        );
+
+        // Bare git repository must not fall back to parent room.
+        assert_eq!(
+            resolve_room_or_parent_with_chain(
+                &keep,
+                &store,
+                &bare,
+                &claude_chain,
+                Instant::now() + Duration::from_secs(5),
+            ),
+            None,
+            "bare git repo must not inherit parent room"
         );
     }
 }

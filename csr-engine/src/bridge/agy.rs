@@ -315,29 +315,37 @@ fn build_single_edit_diff(rel_path: &str, target: &str, replacement: &str) -> Op
 
 fn resolve_stdin_room(
     keep: &Path,
+    sid: &str,
     input: &AgyHookInput,
+    agent: Option<(u32, i64)>,
     parent_chain: &[scope::ProcInfo],
-    store: Option<&BridgeStore>,
+    store: &mut Option<BridgeStore>,
 ) -> Option<(String, String, String)> {
     let cwd = input.workspace()?;
+    let deadline = Instant::now() + ROOM_BUDGET;
     let path = Path::new(cwd);
-    if let Some((room, worktree)) = scope::resolve_room_in(keep, path, Instant::now() + ROOM_BUDGET)
+    if let Some((room, worktree)) = scope::resolve_room_in(keep, path, deadline) {
+        return Some((room, worktree, cwd.to_string()));
+    }
+    if Instant::now() >= deadline {
+        return None;
+    }
+    if store.is_none() {
+        let db_path = store::default_path(keep);
+        if db_path.is_file() {
+            *store = BridgeStore::open_for_hook(&db_path).ok();
+        }
+    }
+    let db = store.as_ref()?;
+    if let Some((room, worktree)) =
+        scope::enrolled_room_for_session(db, sid, Provider::Agy, agent, path)
     {
         return Some((room, worktree, cwd.to_string()));
     }
     if parent_chain.is_empty() {
         return None;
     }
-    let (room, worktree) = if let Some(db) = store {
-        scope::parent_room_for_cwd(db, path, parent_chain)?
-    } else {
-        let db_path = store::default_path(keep);
-        if !db_path.is_file() {
-            return None;
-        }
-        let db = BridgeStore::open_for_hook(&db_path).ok()?;
-        scope::parent_room_for_cwd(&db, path, parent_chain)?
-    };
+    let (room, worktree) = scope::parent_room_for_cwd(db, path, parent_chain, deadline)?;
     Some((room, worktree, cwd.to_string()))
 }
 
@@ -407,7 +415,7 @@ pub fn handle_hook_with_chain(
         || is_subagent(input)
         || input
             .workspace()
-            .is_some_and(|cwd| Path::new(cwd).starts_with(keep.join("neon/work")))
+            .is_some_and(|cwd| scope::is_neon_workspace(keep, Path::new(cwd)))
     {
         write_empty(writer);
         return Ok(false);
@@ -423,7 +431,7 @@ pub fn handle_hook_with_chain(
     };
     let agent = scope::agent_process_from_chain(chain, Provider::Agy);
     let parent_chain = agent
-        .map(|(pid, _)| scope::chain_from_pid(chain, pid))
+        .map(|(pid, _)| scope::ancestors_above_pid(chain, pid))
         .unwrap_or(&[]);
     if matches!(event, "session-start" | "pre-invocation")
         && input.invocation_num.unwrap_or(0) == 0
@@ -444,8 +452,13 @@ pub fn handle_hook_with_chain(
 
     match event {
         "session-start" => {
-            if let Some((room, worktree, _)) = resolve_stdin_room(keep, input, parent_chain, None) {
-                if let Ok(store) = BridgeStore::open_for_hook(&store::default_path(keep)) {
+            let mut store: Option<BridgeStore> = None;
+            if let Some((room, worktree, _)) =
+                resolve_stdin_room(keep, sid, input, agent, parent_chain, &mut store)
+            {
+                let store =
+                    store.or_else(|| BridgeStore::open_for_hook(&store::default_path(keep)).ok());
+                if let Some(store) = store {
                     let origin = Origin {
                         provider: Provider::Agy,
                         session: sid.to_string(),
@@ -499,16 +512,22 @@ fn handle_pre_invocation(
     // started before bridge was turned on (or on a long single turn), guarded by
     // a per-session marker file so steady-state misses stay 1-stat SQLite-free.
     if inv > 0 {
+        let mut store_opt: Option<BridgeStore> = None;
         if !store::has_enrolled_marker(keep, sid) {
-            if let Some((room, worktree, _)) = resolve_stdin_room(keep, input, parent_chain, None) {
-                if let Ok(store) = BridgeStore::open_for_hook(&store::default_path(keep)) {
+            if let Some((room, worktree, _)) =
+                resolve_stdin_room(keep, sid, input, agent, parent_chain, &mut store_opt)
+            {
+                if store_opt.is_none() {
+                    store_opt = BridgeStore::open_for_hook(&store::default_path(keep)).ok();
+                }
+                if let Some(ref store) = store_opt {
                     let origin = Origin {
                         provider: Provider::Agy,
                         session: sid.to_string(),
                         worktree,
                     };
                     if matches!(
-                        store::ensure_enrolled(&store, &room, &origin, agent, now),
+                        store::ensure_enrolled(store, &room, &origin, agent, now),
                         Ok(true)
                     ) {
                         let _ = store.note_presence(sid, mode(input, agent), false, now);
@@ -523,8 +542,13 @@ fn handle_pre_invocation(
             .as_ref()
             .and_then(|call| call.name.as_deref())
         {
-            if let Some((room, worktree, _)) = resolve_stdin_room(keep, input, parent_chain, None) {
-                if let Ok(store) = BridgeStore::open_for_hook(&store::default_path(keep)) {
+            if let Some((room, worktree, _)) =
+                resolve_stdin_room(keep, sid, input, agent, parent_chain, &mut store_opt)
+            {
+                if store_opt.is_none() {
+                    store_opt = BridgeStore::open_for_hook(&store::default_path(keep)).ok();
+                }
+                if let Some(ref store) = store_opt {
                     let origin = Origin {
                         provider: Provider::Agy,
                         session: sid.into(),
@@ -535,7 +559,14 @@ fn handle_pre_invocation(
             }
         }
         let delivered = store::with_addressed_signal(keep, sid, || {
-            let store = BridgeStore::open_for_hook(&store::default_path(keep))?;
+            let opened;
+            let store = match store_opt.as_ref() {
+                Some(s) => s,
+                None => {
+                    opened = BridgeStore::open_for_hook(&store::default_path(keep))?;
+                    &opened
+                }
+            };
             let Some((block, item_id)) = store.prepare_mid_turn_push(sid, &turn_key, now)? else {
                 if !store.has_pending_addressed(sid, now).unwrap_or(true) {
                     store::clear_addressed_signal(keep, sid);
@@ -570,8 +601,11 @@ fn handle_pre_invocation(
         write_empty(writer);
         return Ok(false);
     };
+    let mut store_opt = Some(store);
+    let resolved = resolve_stdin_room(keep, sid, input, agent, parent_chain, &mut store_opt);
+    let store = store_opt.expect("pre-invocation store preserved");
 
-    if let Some((room, worktree, _)) = resolve_stdin_room(keep, input, parent_chain, Some(&store)) {
+    if let Some((room, worktree, _)) = resolved {
         let origin = Origin {
             provider: Provider::Agy,
             session: sid.to_string(),
@@ -662,11 +696,14 @@ fn handle_post_tool_use(
     let Some(tool_name) = tc.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
         return;
     };
-    let Some((room, worktree, cwd_str)) = resolve_stdin_room(keep, input, parent_chain, None)
+    let mut store: Option<BridgeStore> = None;
+    let Some((room, worktree, cwd_str)) =
+        resolve_stdin_room(keep, sid, input, agent, parent_chain, &mut store)
     else {
         return;
     };
-    let Ok(store) = BridgeStore::open_for_hook(&store::default_path(keep)) else {
+    let Some(store) = store.or_else(|| BridgeStore::open_for_hook(&store::default_path(keep)).ok())
+    else {
         return;
     };
     let origin = Origin {
@@ -823,10 +860,14 @@ fn handle_stop(
     parent_chain: &[scope::ProcInfo],
     now: f64,
 ) {
-    let Some((room, worktree, _)) = resolve_stdin_room(keep, input, parent_chain, None) else {
+    let mut store: Option<BridgeStore> = None;
+    let Some((room, worktree, _)) =
+        resolve_stdin_room(keep, sid, input, agent, parent_chain, &mut store)
+    else {
         return;
     };
-    let Ok(store) = BridgeStore::open_for_hook(&store::default_path(keep)) else {
+    let Some(store) = store.or_else(|| BridgeStore::open_for_hook(&store::default_path(keep)).ok())
+    else {
         return;
     };
     let origin = Origin {

@@ -1629,3 +1629,286 @@ fn codex_worker_outside_repo_joins_parent_room_and_gets_brief() {
     .unwrap();
     assert!(store.session_by_id("codex-disabled").unwrap().is_none());
 }
+
+#[test]
+fn s4_review_codex_shared_host_prompt_only_session_end_neon_work_and_tail() {
+    let tmp = tempfile::tempdir().unwrap();
+    let keep = tmp.path().join("keep");
+    let repo_a = tmp.path().join("repo-a");
+    let outside = tmp.path().join("outside");
+    let codex_home = tmp.path().join("codex-home");
+    let sessions = codex_home.join("sessions/2026/12/02");
+    let neon_work = keep.join("neon/work/run-1");
+    let neon_link = tmp.path().join("neon-link");
+    fs::create_dir_all(&repo_a).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+    fs::create_dir_all(&sessions).unwrap();
+    fs::create_dir_all(&neon_work).unwrap();
+    std::os::unix::fs::symlink(&neon_work, &neon_link).unwrap();
+    init_git_repo(&repo_a);
+
+    scope::set_enabled(&keep, true, "test", &[Provider::Claude, Provider::Codex]).unwrap();
+    let (room_a, wt_a) =
+        scope::resolve_room(&repo_a, Instant::now() + Duration::from_secs(5)).unwrap();
+    let store = BridgeStore::open(&store::default_path(&keep)).unwrap();
+    let now = store::now_secs();
+    let me = scope::proc_info(std::process::id()).unwrap();
+    store::explicit_join(
+        &store,
+        &room_a,
+        &Origin {
+            provider: Provider::Claude,
+            session: "claude-parent".into(),
+            worktree: wt_a.clone(),
+        },
+        Some((me.pid, me.started_at_us)),
+        now,
+    )
+    .unwrap();
+
+    // 1a. Shared worker PID (sibling Codex already enrolled on PID 72740, no parent above):
+    // a new thread on PID 72740 must NOT inherit sibling's room.
+    store::explicit_join(
+        &store,
+        &room_a,
+        &Origin {
+            provider: Provider::Codex,
+            session: "codex-peer-1".into(),
+            worktree: wt_a.clone(),
+        },
+        Some((72740, 2_000_000)),
+        now,
+    )
+    .unwrap();
+    let shared_worker_chain = vec![
+        ProcInfo {
+            pid: 72740,
+            ppid: 72668,
+            started_at_us: 2_000_000,
+            comm: "codex".into(),
+        },
+        ProcInfo {
+            pid: 72668,
+            ppid: 1,
+            started_at_us: 1_500_000,
+            comm: "zsh".into(),
+        },
+    ];
+    let mut peer2_in = codex_root_hook(&outside, "codex-peer-2", "codex_exec");
+    handle_hook_with_chain(
+        &keep,
+        "session-start",
+        &peer2_in,
+        &shared_worker_chain,
+        &mut Vec::new(),
+        now + 1.,
+    )
+    .unwrap();
+    assert!(
+        store.session_by_id("codex-peer-2").unwrap().is_none(),
+        "new thread on shared worker pid must not inherit sibling room"
+    );
+    peer2_in.prompt = Some("check".into());
+    peer2_in.turn_id = Some("t1".into());
+    let mut peer2_out = Vec::new();
+    let wrote = handle_hook_with_chain(
+        &keep,
+        "prompt-submit",
+        &peer2_in,
+        &shared_worker_chain,
+        &mut peer2_out,
+        now + 2.,
+    )
+    .unwrap();
+    assert!(!wrote);
+    assert!(peer2_out.is_empty());
+
+    // 1b. Shared ancestor PID (2 live Codex rows on ancestor 72750) above worker,
+    // even with live Claude grandparent above -> stops at ambiguous ancestor and does not enroll.
+    for sid in ["codex-anc-1", "codex-anc-2"] {
+        store::explicit_join(
+            &store,
+            &room_a,
+            &Origin {
+                provider: Provider::Codex,
+                session: sid.into(),
+                worktree: wt_a.clone(),
+            },
+            Some((72750, 2_500_000)),
+            now + 2.,
+        )
+        .unwrap();
+    }
+    let shared_anc_chain = vec![
+        ProcInfo {
+            pid: 72751,
+            ppid: 72750,
+            started_at_us: 3_000_000,
+            comm: "codex".into(),
+        },
+        ProcInfo {
+            pid: 72750,
+            ppid: me.pid,
+            started_at_us: 2_500_000,
+            comm: "codex".into(),
+        },
+        ProcInfo {
+            pid: me.pid,
+            ppid: 1,
+            started_at_us: me.started_at_us,
+            comm: "claude".into(),
+        },
+    ];
+    let under_shared_in = codex_root_hook(&outside, "codex-under-shared", "codex_exec");
+    handle_hook_with_chain(
+        &keep,
+        "session-start",
+        &under_shared_in,
+        &shared_anc_chain,
+        &mut Vec::new(),
+        now + 3.,
+    )
+    .unwrap();
+    assert!(
+        store.session_by_id("codex-under-shared").unwrap().is_none(),
+        "ambiguous ancestor must block inheritance"
+    );
+
+    // 2. Prompt-only recovery (no prior session-start) with single live Claude parent ->
+    // enrolls in R_a and brief prints inherited room name ("repo-a"), not "outside".
+    let parent_chain = vec![
+        ProcInfo {
+            pid: 72760,
+            ppid: 72669,
+            started_at_us: 3_100_000,
+            comm: "codex".into(),
+        },
+        ProcInfo {
+            pid: 72669,
+            ppid: me.pid,
+            started_at_us: 1_600_000,
+            comm: "zsh".into(),
+        },
+        ProcInfo {
+            pid: me.pid,
+            ppid: 1,
+            started_at_us: me.started_at_us,
+            comm: "claude".into(),
+        },
+    ];
+    let mut prompt_only_in = codex_root_hook(&outside, "codex-prompt-only", "codex_exec");
+    prompt_only_in.prompt = Some("diagnose".into());
+    prompt_only_in.turn_id = Some("t-po".into());
+    let mut po_out = Vec::new();
+    let po_wrote = handle_hook_with_chain(
+        &keep,
+        "prompt-submit",
+        &prompt_only_in,
+        &parent_chain,
+        &mut po_out,
+        now + 4.,
+    )
+    .unwrap();
+    assert!(po_wrote, "prompt-only must enroll and deliver brief");
+    let po_row = store.session_by_id("codex-prompt-only").unwrap().unwrap();
+    assert_eq!(po_row.room, room_a);
+    let po_wire: Value = serde_json::from_slice(&po_out).unwrap();
+    let po_brief = po_wire["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    assert!(po_brief.contains("CSR BRIDGE room brief"), "{po_brief}");
+    assert!(
+        po_brief.contains("Room: repo-a."),
+        "brief must name inherited room repo-a, got: {po_brief}"
+    );
+
+    // 3. Rollout tailer captures activity for an active inherited session (outside git repo).
+    fs::write(outside.join("notes.md"), "fn a() {}\n").unwrap();
+    store::explicit_join(
+        &store,
+        &room_a,
+        &Origin {
+            provider: Provider::Codex,
+            session: "codex-tail-outside".into(),
+            worktree: outside
+                .canonicalize()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned(),
+        },
+        None,
+        now + 4.5,
+    )
+    .unwrap();
+    let rollout_path = sessions.join("rollout-2026-12-02T14-00-00-codex-tail-outside.jsonl");
+    let rollout_rows = [
+        json!({"ordinal": 0, "type": "session_meta", "payload": {
+            "id": "codex-tail-outside", "originator": "codex_exec",
+            "cwd": outside.to_string_lossy(), "cli_version": "0.170.0"
+        }}),
+        file_change(1, "po-edit", &outside.join("notes.md"), now + 5.),
+    ];
+    fs::write(&rollout_path, jsonl(&rollout_rows)).unwrap();
+    assert!(
+        tail_once(&keep, &codex_home, now + 6.).unwrap() >= 1,
+        "tailer must publish activity for inherited codex session"
+    );
+    assert!(
+        count(
+            &store,
+            "SELECT COUNT(*) FROM bridge_items WHERE room = (SELECT room FROM bridge_sessions WHERE session = 'codex-tail-outside') AND origin_session = 'codex-tail-outside' AND kind = 'file_changed'"
+        ) >= 1
+    );
+
+    // 4. neon/work exclusion (raw and symlinked paths) never enroll via parent fallback.
+    for (sid, dir) in [
+        ("codex-neon-raw", &neon_work),
+        ("codex-neon-link", &neon_link),
+    ] {
+        let neon_in = codex_root_hook(dir, sid, "codex_exec");
+        handle_hook_with_chain(
+            &keep,
+            "session-start",
+            &neon_in,
+            &parent_chain,
+            &mut Vec::new(),
+            now + 7.,
+        )
+        .unwrap();
+        assert!(
+            store.session_by_id(sid).unwrap().is_none(),
+            "{sid} inside neon/work must never enroll"
+        );
+    }
+
+    // 5. Session-end still calls lead::ended even after parent left.
+    fs::create_dir_all(keep.join("bridge-leads")).unwrap();
+    let lead_path = keep
+        .join("bridge-leads")
+        .join(blake3::hash(room_a.as_bytes()).to_hex().as_str());
+    let lead_rec = json!({
+        "lead": { "provider": "codex", "session": "codex-prompt-only", "worktree": outside.canonicalize().unwrap() },
+        "info": null, "launchers": {}, "since": now, "ended": false,
+        "closing_note": "", "handoff": "", "pending": false, "announced": true,
+        "room": room_a, "available": {}, "checked_at": now,
+        "duties": {}, "labels": {}, "previous": [], "observers": {},
+        "automatic": false, "force_hold": false, "blocked_since": null,
+        "recovering": {}, "mode": "headless"
+    });
+    fs::write(&lead_path, lead_rec.to_string()).unwrap();
+    store.mark_session_left("claude-parent", now + 8.).unwrap();
+    handle_hook_with_chain(
+        &keep,
+        "session-end",
+        &prompt_only_in,
+        &parent_chain,
+        &mut Vec::new(),
+        now + 9.,
+    )
+    .unwrap();
+    let after_lead: Value = serde_json::from_str(&fs::read_to_string(&lead_path).unwrap()).unwrap();
+    assert_eq!(
+        after_lead["ended"], true,
+        "session-end must mark lead ended via recorded session room even after parent left"
+    );
+}

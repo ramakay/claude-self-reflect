@@ -1129,3 +1129,120 @@ fn agy_worker_outside_repo_joins_parent_room_and_gets_brief() {
     .unwrap();
     assert!(store.session_by_id("agy-disabled").unwrap().is_none());
 }
+
+#[test]
+fn s4_review_agy_prompt_only_and_neon_work_symlink() {
+    let tmp = tempfile::tempdir().unwrap();
+    let keep = tmp.path().join("keep");
+    let repo_a = tmp.path().join("repo-a");
+    let outside = tmp.path().join("outside");
+    let neon_work = keep.join("neon/work/run-1");
+    let neon_link = tmp.path().join("agy-neon-link");
+    fs::create_dir_all(&repo_a).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+    fs::create_dir_all(&neon_work).unwrap();
+    std::os::unix::fs::symlink(&neon_work, &neon_link).unwrap();
+    init_git_repo(&repo_a);
+
+    scope::set_enabled(&keep, true, "test", &[Provider::Claude, Provider::Agy]).unwrap();
+    let (room_a, wt_a) =
+        scope::resolve_room(&repo_a, Instant::now() + Duration::from_secs(5)).unwrap();
+    let store = BridgeStore::open(&store::default_path(&keep)).unwrap();
+    let now = store::now_secs();
+    let me = scope::proc_info(std::process::id()).unwrap();
+    store::explicit_join(
+        &store,
+        &room_a,
+        &Origin {
+            provider: Provider::Claude,
+            session: "claude-parent".into(),
+            worktree: wt_a,
+        },
+        Some((me.pid, me.started_at_us)),
+        now,
+    )
+    .unwrap();
+
+    let matching_chain = vec![
+        ProcInfo {
+            pid: 82760,
+            ppid: 82669,
+            started_at_us: 2_100_000,
+            comm: "agy".into(),
+        },
+        ProcInfo {
+            pid: 82669,
+            ppid: me.pid,
+            started_at_us: 1_600_000,
+            comm: "zsh".into(),
+        },
+        ProcInfo {
+            pid: me.pid,
+            ppid: 1,
+            started_at_us: me.started_at_us,
+            comm: "claude".into(),
+        },
+    ];
+
+    // Prompt-only recovery (pre-invocation invocationNum=0 with no prior session-start).
+    let pre_in = AgyHookInput {
+        conversation_id: Some("agy-prompt-only".into()),
+        cwd: Some(outside.to_string_lossy().into_owned()),
+        invocation_num: Some(0),
+        last_user_input: Some("diagnose".into()),
+        ..Default::default()
+    };
+    let mut out = Vec::new();
+    let wrote = handle_hook_with_chain(
+        &keep,
+        "pre-invocation",
+        &pre_in,
+        &matching_chain,
+        &mut out,
+        now + 1.,
+    )
+    .unwrap();
+    assert!(wrote, "pre-invocation must enroll and deliver brief");
+    let row = store.session_by_id("agy-prompt-only").unwrap().unwrap();
+    assert_eq!(row.room, room_a);
+    let wire: Value = serde_json::from_slice(&out).unwrap();
+    let brief = wire["injectSteps"][0]["systemMessage"]["systemMessage"]
+        .as_str()
+        .unwrap();
+    assert!(brief.contains("CSR BRIDGE room brief"), "{brief}");
+    assert!(
+        brief.contains("Room: repo-a."),
+        "brief must name inherited room repo-a, got: {brief}"
+    );
+
+    // Symlinked neon/work must never enroll via parent fallback.
+    let link_in = AgyHookInput {
+        conversation_id: Some("agy-neon-link-sess".into()),
+        cwd: Some(neon_link.to_string_lossy().into_owned()),
+        invocation_num: Some(0),
+        last_user_input: Some("work".into()),
+        ..Default::default()
+    };
+    handle_hook_with_chain(
+        &keep,
+        "session-start",
+        &link_in,
+        &matching_chain,
+        &mut Vec::new(),
+        now + 2.,
+    )
+    .unwrap();
+    handle_hook_with_chain(
+        &keep,
+        "pre-invocation",
+        &link_in,
+        &matching_chain,
+        &mut Vec::new(),
+        now + 3.,
+    )
+    .unwrap();
+    assert!(
+        store.session_by_id("agy-neon-link-sess").unwrap().is_none(),
+        "symlinked neon/work must never enroll"
+    );
+}
