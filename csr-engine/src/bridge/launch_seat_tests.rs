@@ -923,3 +923,383 @@ fn seat_off_fails_closed_on_malformed_run_state_and_seat_file_only_take() {
     assert!(final_rec.ended);
     assert_eq!(final_rec.term, 4);
 }
+
+#[cfg(unix)]
+struct DirModeGuard {
+    path: PathBuf,
+    restore: u32,
+}
+
+#[cfg(unix)]
+impl Drop for DirModeGuard {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&self.path, fs::Permissions::from_mode(self.restore));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn seat_read_permission_error_fails_closed() {
+    use std::os::unix::fs::PermissionsExt;
+    let me = scope::proc_info(std::process::id()).unwrap();
+
+    // Case A: unreadable bridge-seats dir refuses standing, current, and renew for ended headless record.
+    let env_a = A1Env::new(false);
+    let db_a = BridgeStore::open(&store::default_path(&env_a.keep)).unwrap();
+    let sid_a = "agy-seat-perm-renew";
+    let origin_a = Origin {
+        provider: Provider::Agy,
+        session: sid_a.into(),
+        worktree: env_a.repo.to_string_lossy().into_owned(),
+    };
+    store::explicit_join(
+        &db_a,
+        &env_a.room,
+        &origin_a,
+        Some((me.pid, me.started_at_us + 1)),
+        env_a.now - 60.0,
+    )
+    .unwrap();
+    seat::write(
+        &env_a.keep,
+        &env_a.room,
+        &seat::Seat {
+            run: Uuid::new_v4().to_string(),
+            lane: "neon-lead".into(),
+            conversation: Some(sid_a.into()),
+            term: 9,
+            last_wake: env_a.now - 120.0,
+            wakes: vec![],
+            failures: 0,
+            paused: false,
+            pause_reason: None,
+            wake_attempt: 1,
+            pending_asks: vec![],
+            reported_runs: Default::default(),
+            denied_notified_attempt: 0,
+            needs_election: false,
+            pending_election: None,
+        },
+    )
+    .unwrap();
+    write_ended_headless_lead_record(
+        &env_a.keep,
+        &env_a.room,
+        &origin_a,
+        None,
+        env_a.now - 120.0,
+        env_a.now + 600.0,
+        9,
+    );
+    let seats_dir_a = env_a.keep.join("bridge-seats");
+    let _guard_a = DirModeGuard {
+        path: seats_dir_a.clone(),
+        restore: 0o700,
+    };
+    fs::set_permissions(&seats_dir_a, fs::Permissions::from_mode(0o000)).unwrap();
+
+    assert!(
+        seat::read(&env_a.keep, &env_a.room).is_err(),
+        "seat::read must surface permission error instead of Ok(None)"
+    );
+    assert_eq!(
+        seat::seat_conversation_match(&env_a.keep, &env_a.room, sid_a),
+        seat::SeatMatch::Unknown
+    );
+    let view_a = crate::bridge::standing::standing(&env_a.keep, &db_a, &env_a.room, env_a.now)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        view_a.standing,
+        crate::bridge::standing::Standing::Gone,
+        "permission error reading bridge-seats must fail closed on driverless BetweenTurns"
+    );
+    assert!(lead::current(&env_a.keep, &env_a.room).is_none());
+    assert!(
+        !lead::renew(&env_a.keep, &env_a.room, &origin_a, env_a.now).unwrap(),
+        "permission error reading bridge-seats must fail closed on renew"
+    );
+    assert!(
+        lead::record(&env_a.keep, &env_a.room)
+            .unwrap()
+            .unwrap()
+            .ended
+    );
+    drop(_guard_a);
+
+    // Case B: unreadable bridge-seats dir refuses manual lead::take (plain and --force).
+    let env_b = A1Env::new(false);
+    let db_b = BridgeStore::open(&store::default_path(&env_b.keep)).unwrap();
+    let sid_b = "agy-seat-perm-take";
+    let origin_b = Origin {
+        provider: Provider::Agy,
+        session: sid_b.into(),
+        worktree: env_b.repo.to_string_lossy().into_owned(),
+    };
+    store::explicit_join(
+        &db_b,
+        &env_b.room,
+        &origin_b,
+        Some((me.pid, me.started_at_us)),
+        env_b.now - 30.0,
+    )
+    .unwrap();
+    lead::observe_model(&db_b, &origin_b, Some("gemini-4-neon-high")).unwrap();
+    fs::write(
+        env_b.keep.join("agy-usage.json"),
+        json!({"at": env_b.now, "groups": [{"name": "Gemini Models", "buckets": [{"window": "weekly", "left": 0.96}]}]})
+            .to_string(),
+    )
+    .unwrap();
+    seat::write(
+        &env_b.keep,
+        &env_b.room,
+        &seat::Seat {
+            run: Uuid::new_v4().to_string(),
+            lane: "neon-lead".into(),
+            conversation: Some(sid_b.into()),
+            term: 10,
+            last_wake: env_b.now - 120.0,
+            wakes: vec![],
+            failures: 0,
+            paused: false,
+            pause_reason: None,
+            wake_attempt: 1,
+            pending_asks: vec![],
+            reported_runs: Default::default(),
+            denied_notified_attempt: 0,
+            needs_election: false,
+            pending_election: None,
+        },
+    )
+    .unwrap();
+    let seats_dir_b = env_b.keep.join("bridge-seats");
+    let _guard_b = DirModeGuard {
+        path: seats_dir_b.clone(),
+        restore: 0o700,
+    };
+    fs::set_permissions(&seats_dir_b, fs::Permissions::from_mode(0o000)).unwrap();
+
+    assert!(seat::read(&env_b.keep, &env_b.room).is_err());
+    assert_eq!(
+        seat::seat_conversation_match(&env_b.keep, &env_b.room, sid_b),
+        seat::SeatMatch::Unknown
+    );
+    let caller_b = scope::BoundCaller {
+        room: env_b.room.clone(),
+        origin: origin_b,
+    };
+    let chain_b = vec![scope::ProcInfo {
+        comm: "agy".into(),
+        ..me
+    }];
+    let take_plain = lead::take(
+        &env_b.keep,
+        &env_b.projects,
+        &db_b,
+        &caller_b,
+        &chain_b,
+        false,
+    )
+    .unwrap_err();
+    assert!(
+        format!("{take_plain:#}").contains("not available in 10.1.4"),
+        "unexpected plain take error on seat permission error: {take_plain:#}"
+    );
+    let take_force = lead::take(
+        &env_b.keep,
+        &env_b.projects,
+        &db_b,
+        &caller_b,
+        &chain_b,
+        true,
+    )
+    .unwrap_err();
+    assert!(
+        format!("{take_force:#}").contains("not available in 10.1.4"),
+        "unexpected force take error on seat permission error: {take_force:#}"
+    );
+    assert!(lead::record(&env_b.keep, &env_b.room).unwrap().is_none());
+}
+
+#[test]
+fn locked_seat_guard_refuses_take_and_renew_when_seat_appears_mid_flight() {
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+
+    let me = scope::proc_info(std::process::id()).unwrap();
+
+    // Subcase 1: lead::take starts with no seat file (passes first locked check), seat file
+    // appears during unlocked preparation before the second room_lock acquisition.
+    let env_t = A1Env::new(false);
+    let db_t = BridgeStore::open(&store::default_path(&env_t.keep)).unwrap();
+    let sid_t = "agy-seat-midflight-take";
+    let origin_t = Origin {
+        provider: Provider::Agy,
+        session: sid_t.into(),
+        worktree: env_t.repo.to_string_lossy().into_owned(),
+    };
+    store::explicit_join(
+        &db_t,
+        &env_t.room,
+        &origin_t,
+        Some((me.pid, me.started_at_us)),
+        env_t.now - 30.0,
+    )
+    .unwrap();
+    lead::observe_model(&db_t, &origin_t, Some("gemini-4-neon-high")).unwrap();
+    fs::write(
+        env_t.keep.join("agy-usage.json"),
+        json!({"at": env_t.now, "groups": [{"name": "Gemini Models", "buckets": [{"window": "weekly", "left": 0.96}]}]})
+            .to_string(),
+    )
+    .unwrap();
+    assert_eq!(
+        seat::seat_conversation_match(&env_t.keep, &env_t.room, sid_t),
+        seat::SeatMatch::No
+    );
+
+    let fired_t = Arc::new(AtomicBool::new(false));
+    let fired_t_cb = Arc::clone(&fired_t);
+    let keep_t = env_t.keep.clone();
+    let room_t = env_t.room.clone();
+    let now_t = env_t.now;
+    lead::set_take_before_second_lock_hook(Some(Box::new(move || {
+        fired_t_cb.store(true, Ordering::SeqCst);
+        seat::write(
+            &keep_t,
+            &room_t,
+            &seat::Seat {
+                run: Uuid::new_v4().to_string(),
+                lane: "neon-lead".into(),
+                conversation: Some(sid_t.into()),
+                term: 5,
+                last_wake: now_t - 120.0,
+                wakes: vec![],
+                failures: 0,
+                paused: false,
+                pause_reason: None,
+                wake_attempt: 1,
+                pending_asks: vec![],
+                reported_runs: Default::default(),
+                denied_notified_attempt: 0,
+                needs_election: false,
+                pending_election: None,
+            },
+        )
+        .unwrap();
+    })));
+    let caller_t = scope::BoundCaller {
+        room: env_t.room.clone(),
+        origin: origin_t,
+    };
+    let chain_t = vec![scope::ProcInfo {
+        comm: "agy".into(),
+        ..me
+    }];
+    let take_res = lead::take(
+        &env_t.keep,
+        &env_t.projects,
+        &db_t,
+        &caller_t,
+        &chain_t,
+        true,
+    );
+    lead::set_take_before_second_lock_hook(None);
+    assert!(
+        fired_t.load(Ordering::SeqCst),
+        "take mid-flight hook must run"
+    );
+    let take_err = take_res.expect_err("second locked seat check must refuse mid-flight take");
+    assert!(
+        format!("{take_err:#}").contains("not available in 10.1.4"),
+        "unexpected mid-flight take error: {take_err:#}"
+    );
+    assert!(
+        lead::record(&env_t.keep, &env_t.room).unwrap().is_none(),
+        "mid-flight locked refusal must leave room lead record absent"
+    );
+
+    // Subcase 2: lead::renew starts with no seat file (passes unlocked early check), seat file
+    // appears right before room_lock so the locked check independently refuses renewal.
+    let env_r = A1Env::new(false);
+    let db_r = BridgeStore::open(&store::default_path(&env_r.keep)).unwrap();
+    let sid_r = "agy-seat-midflight-renew";
+    let origin_r = Origin {
+        provider: Provider::Agy,
+        session: sid_r.into(),
+        worktree: env_r.repo.to_string_lossy().into_owned(),
+    };
+    store::explicit_join(
+        &db_r,
+        &env_r.room,
+        &origin_r,
+        Some((me.pid, me.started_at_us + 1)),
+        env_r.now - 60.0,
+    )
+    .unwrap();
+    write_ended_headless_lead_record(
+        &env_r.keep,
+        &env_r.room,
+        &origin_r,
+        None,
+        env_r.now - 120.0,
+        env_r.now + 600.0,
+        6,
+    );
+    assert_eq!(
+        seat::seat_conversation_match(&env_r.keep, &env_r.room, sid_r),
+        seat::SeatMatch::No
+    );
+
+    let fired_r = Arc::new(AtomicBool::new(false));
+    let fired_r_cb = Arc::clone(&fired_r);
+    let keep_r = env_r.keep.clone();
+    let room_r = env_r.room.clone();
+    let now_r = env_r.now;
+    lead::set_renew_before_lock_hook(Some(Box::new(move || {
+        fired_r_cb.store(true, Ordering::SeqCst);
+        seat::write(
+            &keep_r,
+            &room_r,
+            &seat::Seat {
+                run: Uuid::new_v4().to_string(),
+                lane: "neon-lead".into(),
+                conversation: Some(sid_r.into()),
+                term: 6,
+                last_wake: now_r - 120.0,
+                wakes: vec![],
+                failures: 0,
+                paused: false,
+                pause_reason: None,
+                wake_attempt: 1,
+                pending_asks: vec![],
+                reported_runs: Default::default(),
+                denied_notified_attempt: 0,
+                needs_election: false,
+                pending_election: None,
+            },
+        )
+        .unwrap();
+    })));
+    let renewed = lead::renew(&env_r.keep, &env_r.room, &origin_r, env_r.now).unwrap();
+    lead::set_renew_before_lock_hook(None);
+    assert!(
+        fired_r.load(Ordering::SeqCst),
+        "renew mid-flight hook must run"
+    );
+    assert!(
+        !renewed,
+        "locked seat check in renew must independently refuse when seat appears after early check"
+    );
+    assert!(
+        lead::record(&env_r.keep, &env_r.room)
+            .unwrap()
+            .unwrap()
+            .ended,
+        "locked renew refusal must leave ended record ended"
+    );
+}

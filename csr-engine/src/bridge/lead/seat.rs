@@ -298,10 +298,11 @@ pub(crate) fn seat_lock(keep: &Path, room: &str) -> Result<File> {
 
 pub(crate) fn read(keep: &Path, room: &str) -> Result<Option<Seat>> {
     let p = path(keep, room);
-    if !p.exists() {
-        return Ok(None);
-    }
-    let bytes = fs::read(&p).with_context(|| format!("reading {}", p.display()))?;
+    let bytes = match fs::read(&p) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err).with_context(|| format!("reading {}", p.display())),
+    };
     let seat =
         serde_json::from_slice(&bytes).with_context(|| format!("parsing {}", p.display()))?;
     Ok(Some(seat))

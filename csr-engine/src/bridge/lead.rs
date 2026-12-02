@@ -787,8 +787,21 @@ pub(crate) fn take(
         },
     )
     .ok();
+    #[cfg(test)]
+    fire_take_before_second_lock_hook();
     let guard = room_lock(keep, &caller.room, !force)?;
     let runs = run_state::list(keep)?;
+    // Recheck after the unlocked preparation gap so a seat/worker run or seat file created
+    // before the second lock acquisition cannot win a take.
+    ensure!(
+        !worker_session(&runs, &caller.origin.session, chain),
+        "A worker session cannot take the lead."
+    );
+    ensure!(
+        !refused_seat_taker(keep, &caller.room, &caller.origin.session),
+        "{}",
+        seat::SEAT_DISABLED_MSG
+    );
     let latest = match record(keep, &caller.room)? {
         Some(s) => Some(s),
         None => legacy(&runs, &caller.room)?,
@@ -1348,6 +1361,8 @@ pub(crate) fn renew(keep: &Path, room: &str, origin: &Origin, now: f64) -> Resul
     if refused_seat_taker(keep, room, &origin.session) {
         return Ok(false);
     }
+    #[cfg(test)]
+    fire_renew_before_lock_hook();
     let _guard = room_lock(keep, room, true)?;
     let Some(mut state) = record(keep, room)?.filter(matches_ended) else {
         return Ok(false);
@@ -1369,4 +1384,36 @@ pub(crate) fn renew(keep: &Path, room: &str, origin: &Origin, now: f64) -> Resul
     state.blocked_since = None;
     save(keep, room, &state)?;
     Ok(true)
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static TAKE_BEFORE_SECOND_LOCK_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+    static RENEW_BEFORE_LOCK_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_take_before_second_lock_hook(hook: Option<Box<dyn FnOnce()>>) {
+    TAKE_BEFORE_SECOND_LOCK_HOOK.with(|slot| *slot.borrow_mut() = hook);
+}
+
+#[cfg(test)]
+pub(crate) fn set_renew_before_lock_hook(hook: Option<Box<dyn FnOnce()>>) {
+    RENEW_BEFORE_LOCK_HOOK.with(|slot| *slot.borrow_mut() = hook);
+}
+
+#[cfg(test)]
+fn fire_take_before_second_lock_hook() {
+    if let Some(hook) = TAKE_BEFORE_SECOND_LOCK_HOOK.with(|slot| slot.borrow_mut().take()) {
+        hook();
+    }
+}
+
+#[cfg(test)]
+fn fire_renew_before_lock_hook() {
+    if let Some(hook) = RENEW_BEFORE_LOCK_HOOK.with(|slot| slot.borrow_mut().take()) {
+        hook();
+    }
 }
