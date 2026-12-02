@@ -208,7 +208,15 @@ pub fn input(file: &Path) -> Result<String> {
         std::io::stdin().read_to_string(&mut s)?;
         Ok(s)
     } else {
-        Ok(fs::read_to_string(file)?)
+        fs::read_to_string(file).map_err(|e| {
+            let raw = file.display().to_string();
+            let hint = if e.kind() == std::io::ErrorKind::NotFound && raw.contains(' ') {
+                ". `--message` takes a file. Use `--text` for the message itself."
+            } else {
+                ""
+            };
+            anyhow::anyhow!("read message file {raw}: {e}{hint}")
+        })
     }
 }
 pub fn write(r: &Run, relative: &str, text: &str) -> Result<()> {

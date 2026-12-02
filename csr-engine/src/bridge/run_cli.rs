@@ -65,8 +65,12 @@ pub enum Commands {
     /// Continue the same conversation by its captured id.
     Resume {
         run: String,
-        #[arg(long)]
+        /// File with the message. `-` reads stdin.
+        #[arg(long, conflicts_with = "text")]
         message: Option<PathBuf>,
+        /// Inline message text.
+        #[arg(long, conflicts_with = "message")]
+        text: Option<String>,
     },
     /// List runs, verified liveness, gates and the latest bridge item.
     Ps {
@@ -307,10 +311,15 @@ pub(super) fn run_with_message_io(
             )?;
             launch::detached(keep, &r, None)
         }
-        Commands::Resume { run, message } => {
-            let text = message.as_deref().map(state::input).transpose()?;
+        Commands::Resume { run, message, text } => {
+            let prompt = match (message.as_deref(), text.as_deref()) {
+                (Some(file), None) => Some(read(file)?),
+                (None, Some(inline)) => Some(inline.to_owned()),
+                (None, None) => None,
+                (Some(_), Some(_)) => bail!("pass either --message or --text"),
+            };
             state::update(keep, run, |r| super::lead::adopt_resume(keep, r))?;
-            launch::detached(keep, &state::read(keep, run)?, text)
+            launch::detached(keep, &state::read(keep, run)?, prompt)
         }
         Commands::Supervise { run } => {
             (|| launch::supervise(keep, run, serde_json::from_reader(std::io::stdin())?))()
