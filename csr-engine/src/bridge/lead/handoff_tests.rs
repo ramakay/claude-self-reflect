@@ -614,3 +614,63 @@ fn h3_finish_turn_closes_prior_open_turn_and_agy_stop_falls_back_to_enrolled_roo
         "idle"
     );
 }
+
+#[test]
+fn h1_failed_flush_keeps_pending_and_ack_checks_term_provider_session() {
+    let h = Harness::new();
+    let taker = h.origin(Provider::Claude, "flush-taker");
+    h.join_live(&taker, store::Mode::Interactive, h.now);
+    h.save_lead(&taker, h.now, true, true);
+    let mut rec = h.state();
+    rec.term = 4;
+    save(&h.keep, &h.room, &rec).unwrap();
+    store::touch_addressed_signal(&h.keep, &taker.session);
+
+    // Failed write+flush must leave pending = true, signal intact, and briefed = false.
+    assert_eq!(
+        inject_mid_turn(&h.keep, &h.db, &taker.session, h.now + 1., |_| false),
+        Some(false)
+    );
+    assert!(
+        h.state().pending,
+        "failed flush must keep state.pending = true"
+    );
+    assert!(
+        store::has_addressed_signal(&h.keep, &taker.session),
+        "failed flush must keep addressed signal intact"
+    );
+    assert!(
+        !h.db.briefed(&taker.session).unwrap(),
+        "failed flush must not mark session briefed"
+    );
+
+    // Advancing the room term during write prevents ack_pending from clearing the newer term.
+    assert_eq!(
+        inject_mid_turn(&h.keep, &h.db, &taker.session, h.now + 2., |_| {
+            let mut next = h.state();
+            next.term = 5;
+            next.pending = true;
+            save(&h.keep, &h.room, &next).unwrap();
+            true
+        }),
+        Some(true)
+    );
+    assert!(
+        h.state().pending,
+        "ack_pending must not clear pending after term changed from 4 to 5"
+    );
+
+    // Reset briefed so the final delivery tests the clean term 5 ack.
+    assert_eq!(
+        inject_mid_turn(&h.keep, &h.db, &taker.session, h.now + 3., |_| true),
+        Some(true)
+    );
+    assert!(
+        !h.state().pending,
+        "successful flush on matching (term, provider, session) must clear pending"
+    );
+    assert!(
+        h.db.briefed(&taker.session).unwrap(),
+        "successful flush must mark session briefed"
+    );
+}

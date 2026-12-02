@@ -1179,37 +1179,40 @@ pub(crate) fn inject(
     origin: &Origin,
     write: impl FnOnce(&str) -> bool,
 ) -> bool {
-    match take_pending(keep, room, origin) {
-        Ok(Some((mut block, since))) => {
+    match peek_pending(keep, room, origin) {
+        Ok(Some((mut block, since, term))) => {
             let inbox =
                 pending_updates(keep, room, origin, since, &mut block).unwrap_or_else(|e| {
                     eprintln!("bridge: reading new handoff items: {e}");
                     None
                 });
-            if write(&block) {
-                let now = store::now_secs();
-                if let Some((db, ids)) = inbox {
-                    if let Err(e) = db.mark_pushed(&origin.session, &ids, now) {
-                        eprintln!("bridge: recording delivered handoff updates: {e}");
-                    }
-                    if !db
-                        .has_pending_addressed(&origin.session, now)
-                        .unwrap_or(true)
-                    {
-                        store::clear_addressed_signal(keep, &origin.session);
-                    }
-                } else if let Ok(db) = BridgeStore::open_for_hook(&store::default_path(keep)) {
-                    if !db
-                        .has_pending_addressed(&origin.session, now)
-                        .unwrap_or(true)
-                    {
-                        store::clear_addressed_signal(keep, &origin.session);
-                    }
-                }
-            } else {
+            if !write(&block) {
                 eprintln!("bridge: handoff delivery did not flush");
+                return false;
             }
-            true // The hook has attempted its one response.
+            if let Err(e) = ack_pending(keep, room, origin, term) {
+                eprintln!("bridge: recording delivered handoff: {e}");
+            }
+            let now = store::now_secs();
+            if let Some((db, ids)) = inbox {
+                if let Err(e) = db.mark_pushed(&origin.session, &ids, now) {
+                    eprintln!("bridge: recording delivered handoff updates: {e}");
+                }
+                if !db
+                    .has_pending_addressed(&origin.session, now)
+                    .unwrap_or(true)
+                {
+                    store::clear_addressed_signal(keep, &origin.session);
+                }
+            } else if let Ok(db) = BridgeStore::open_for_hook(&store::default_path(keep)) {
+                if !db
+                    .has_pending_addressed(&origin.session, now)
+                    .unwrap_or(true)
+                {
+                    store::clear_addressed_signal(keep, &origin.session);
+                }
+            }
+            true
         }
         Ok(None) => false,
         Err(e) => {
@@ -1235,15 +1238,13 @@ pub(crate) fn inject_mid_turn(
         worktree: sess.worktree,
     };
     let mut flushed = None;
-    let attempted = inject(keep, &sess.room, &origin, |block| {
+    inject(keep, &sess.room, &origin, |block| {
         let ok = write(block);
         flushed = Some(ok);
         ok
     });
-    if !attempted {
-        return None;
-    }
-    if flushed == Some(true) {
+    let ok = flushed?;
+    if ok {
         if super::standing::presence_mode(db, sid)
             .ok()
             .flatten()
@@ -1255,7 +1256,7 @@ pub(crate) fn inject_mid_turn(
             store::clear_addressed_signal(keep, sid);
         }
     }
-    Some(flushed == Some(true))
+    Some(ok)
 }
 
 fn pending_updates(
@@ -1293,23 +1294,25 @@ fn pending_updates(
     Ok(Some((db, ids)))
 }
 
-fn take_pending(keep: &Path, room: &str, origin: &Origin) -> Result<Option<(String, f64)>> {
-    let pending = |s: &RoomLead| {
-        s.pending
-            && !s.ended
-            && s.lead.session == origin.session
-            && s.lead.provider == origin.provider
-    };
-    if !record(keep, room)?.as_ref().is_some_and(pending) {
-        return Ok(None);
-    }
+fn is_pending_for(s: &RoomLead, origin: &Origin) -> bool {
+    s.pending && !s.ended && s.lead.session == origin.session && s.lead.provider == origin.provider
+}
+
+fn peek_pending(keep: &Path, room: &str, origin: &Origin) -> Result<Option<(String, f64, u64)>> {
+    Ok(record(keep, room)?
+        .filter(|s| is_pending_for(s, origin))
+        .map(|s| (s.handoff, s.since, s.term)))
+}
+
+fn ack_pending(keep: &Path, room: &str, origin: &Origin, term: u64) -> Result<()> {
     let _guard = room_lock(keep, room, true)?;
-    let Some(mut state) = record(keep, room)?.filter(pending) else {
-        return Ok(None);
+    let Some(mut state) =
+        record(keep, room)?.filter(|s| is_pending_for(s, origin) && s.term == term)
+    else {
+        return Ok(());
     };
     state.pending = false;
-    save(keep, room, &state)?;
-    Ok(Some((state.handoff, state.since)))
+    save(keep, room, &state)
 }
 
 pub(crate) fn ended(keep: &Path, room: &str, sid: &str) -> Result<()> {
