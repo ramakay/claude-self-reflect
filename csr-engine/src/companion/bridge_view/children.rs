@@ -23,6 +23,8 @@ use super::{bg_tasks, BridgeLane, BridgeNode, BridgeSnapshot};
 
 /// Rows drawn under one lead; the rest read `+N more subagents`.
 pub(crate) const MAX_ROWS: usize = 3;
+/// Subagent branch rows drawn under one parent on the router map; the rest read `+N more`.
+pub(crate) const MAP_MAX_ROWS: usize = 2;
 
 /// One child as the pane keeps it: the vendor ids, the label split in two so only the
 /// description is ever cut, and the three times the state is derived from.
@@ -117,11 +119,29 @@ impl BridgeChild {
         format!("{} · {}", state.as_str(), age_words(now - since))
     }
 
+    fn model_word(&self) -> &str {
+        let head = self.prefix.split(" · ").next().unwrap_or(&self.prefix);
+        head.strip_suffix(')')
+            .and_then(|s| s.rsplit_once(" ("))
+            .map(|(_, m)| m.trim())
+            .filter(|m| !m.is_empty())
+            .unwrap_or_else(|| self.provider.display_name())
+    }
+
     fn row(&self, now: f64) -> ChildRow {
         ChildRow {
             prefix: self.prefix.clone(),
             desc: self.desc.clone(),
             status: self.status(now),
+        }
+    }
+
+    fn branch(&self, now: f64) -> MapBranch {
+        let (_, since) = self.state(now);
+        MapBranch::Child {
+            model: self.model_word().to_owned(),
+            desc: self.desc.clone(),
+            age: age_words(now - since),
         }
     }
 
@@ -274,6 +294,59 @@ pub(crate) fn rows(b: &BridgeSnapshot, node: &BridgeNode, now: f64) -> (Vec<Chil
     let all: Vec<&BridgeChild> = of_node(b, node).collect();
     let rows = all.iter().take(MAX_ROWS).map(|c| c.row(now)).collect();
     (rows, all.len().saturating_sub(MAX_ROWS))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum MapBranch {
+    Child {
+        model: String,
+        desc: String,
+        age: String,
+    },
+    Summary(String),
+}
+
+/// Total live/recent children across the room's drawn nodes (matches each node's `N sub`).
+pub(crate) fn total_count(b: &BridgeSnapshot) -> usize {
+    b.card.nodes.iter().map(|n| count(b, n)).sum()
+}
+
+/// How many map branch lines draw directly under `node`. Folding collapses multi-child nodes
+/// to a single `└ N subs running` line.
+pub(crate) fn branch_line_count(b: &BridgeSnapshot, node: &BridgeNode, folded: bool) -> usize {
+    let n = count(b, node);
+    if n == 0 {
+        0
+    } else if folded || n == 1 {
+        1
+    } else {
+        n.min(MAP_MAX_ROWS) + usize::from(n > MAP_MAX_ROWS)
+    }
+}
+
+/// Map branch lines for `node` under `draw_router_map`.
+pub(crate) fn branch_rows(
+    b: &BridgeSnapshot,
+    node: &BridgeNode,
+    now: f64,
+    folded: bool,
+) -> Vec<MapBranch> {
+    let all: Vec<&BridgeChild> = of_node(b, node).collect();
+    if all.is_empty() {
+        return Vec::new();
+    }
+    if folded && all.len() > 1 {
+        return vec![MapBranch::Summary(format!("└ {} subs running", all.len()))];
+    }
+    let mut out: Vec<MapBranch> = all
+        .iter()
+        .take(MAP_MAX_ROWS)
+        .map(|c| c.branch(now))
+        .collect();
+    if let Some(extra) = all.len().checked_sub(MAP_MAX_ROWS).filter(|&n| n > 0) {
+        out.push(MapBranch::Summary(format!("└ +{extra} more")));
+    }
+    out
 }
 
 pub(crate) fn quantize(b: &mut BridgeSnapshot, now: f64) {

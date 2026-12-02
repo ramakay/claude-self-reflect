@@ -31,19 +31,47 @@ fn viewer_peer(b: &BridgeSnapshot) -> Option<usize> {
     b.card.room_viewer_index().filter(|i| *i != hub_index(b))
 }
 
-pub(crate) fn node_center(b: &BridgeSnapshot, top: f32, index: usize) -> (f32, f32) {
+fn hub_branch_extra(b: &BridgeSnapshot, folded: bool) -> f32 {
+    b.card.nodes.get(hub_index(b)).map_or(0., |hub| {
+        ROUTING_ROW * children::branch_line_count(b, hub, folded) as f32
+    })
+}
+
+fn peer_branch_extra(b: &BridgeSnapshot, folded: bool) -> f32 {
+    let hub = hub_index(b);
+    let max_rows = b
+        .card
+        .nodes
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| *i != hub)
+        .map(|(_, node)| children::branch_line_count(b, node, folded))
+        .max()
+        .unwrap_or(0);
+    ROUTING_ROW * max_rows as f32
+}
+
+pub(crate) fn node_center_with(
+    b: &BridgeSnapshot,
+    top: f32,
+    index: usize,
+    folded: bool,
+) -> (f32, f32) {
     let hub = hub_index(b);
     if index == hub {
         (IX + IW / 2., top + HUB_Y)
     } else {
         let column = index - usize::from(index > hub);
         let width = IW / (b.card.nodes.len() - 1) as f32;
-        (IX + width * (column as f32 + 0.5), top + PEER_Y)
+        (
+            IX + width * (column as f32 + 0.5),
+            top + PEER_Y + hub_branch_extra(b, folded),
+        )
     }
 }
 
-pub(crate) fn bus_y(top: f32) -> f32 {
-    top + BUS_Y
+pub(crate) fn bus_y_with(b: &BridgeSnapshot, top: f32, folded: bool) -> f32 {
+    top + BUS_Y + hub_branch_extra(b, folded)
 }
 
 /// A `Harness (Model)` label that does not fit its column draws the model word alone (`Fable`,
@@ -327,9 +355,31 @@ pub(super) fn detail_blocks(b: &BridgeSnapshot, now: f64) -> Vec<DetailBlock> {
     blocks.into_iter().map(|(_, block)| block).collect()
 }
 
-pub(super) fn map_height(b: &BridgeSnapshot) -> f32 {
+fn fit_branch_line(f: &Fonts, branch: &children::MapBranch, style: St, max_w: f32) -> String {
+    match branch {
+        children::MapBranch::Summary(text) => f.fit(text, style, max_w),
+        children::MapBranch::Child { model, desc, age } => {
+            if desc.is_empty() {
+                return format!("└ {model} · {age}");
+            }
+            let head = format!("└ {model} · ");
+            let tail = format!(" · {age}");
+            let fixed = f.width(&head, style) + f.width(&tail, style);
+            let avail = max_w - fixed;
+            if avail < f.width("\u{2026}", style) {
+                format!("└ {model} · {age}")
+            } else if fixed + f.width(desc, style) <= max_w {
+                format!("{head}{desc}{tail}")
+            } else {
+                format!("{head}{}{tail}", f.fit(desc, style, avail))
+            }
+        }
+    }
+}
+
+pub(super) fn map_height_with(b: &BridgeSnapshot, folded: bool) -> f32 {
     if b.card.nodes.len() <= 1 {
-        SINGLE_MAP_H
+        SINGLE_MAP_H + hub_branch_extra(b, folded)
     } else {
         let has_peer_routing = b.card.nodes.iter().enumerate().any(|(index, node)| {
             index != hub_index(b) && (node.routing_rank.is_some() || node.routing_reason.is_some())
@@ -342,6 +392,8 @@ pub(super) fn map_height(b: &BridgeSnapshot) -> f32 {
             } else {
                 0.
             }
+            + hub_branch_extra(b, folded)
+            + peer_branch_extra(b, folded)
     }
 }
 
@@ -351,6 +403,7 @@ pub(super) fn draw_router_map(
     b: &BridgeSnapshot,
     y: f32,
     now: f64,
+    folded: bool,
     t: &Tokens,
 ) -> f32 {
     if b.card.nodes.is_empty() {
@@ -367,7 +420,7 @@ pub(super) fn draw_router_map(
         .filter(|(i, _)| *i != hub_idx)
         .collect();
 
-    let (hub_x, hub_y) = node_center(b, y, hub_idx);
+    let (hub_x, hub_y) = node_center_with(b, y, hub_idx, folded);
     let hub_ink = bridge_card::color(hub.lane, t);
     let cap_bold = sans(theme::row_caption_size(), t.bold);
     let cap_med = sans(theme::row_caption_size(), t.medium);
@@ -446,26 +499,39 @@ pub(super) fn draw_router_map(
             A::M,
         );
     }
+    let mut hub_branch_y = hub_y + if two_lines { 62. } else { 49. };
+    for branch in children::branch_rows(b, hub, now, folded) {
+        canvas.text(
+            f,
+            &fit_branch_line(f, &branch, cap_reg, IW - 24.),
+            hub_x,
+            hub_branch_y,
+            cap_reg,
+            t.quiet,
+            A::M,
+        );
+        hub_branch_y += ROUTING_ROW;
+    }
     if peers.is_empty() {
-        return SINGLE_MAP_H;
+        return map_height_with(b, folded);
     }
 
-    let bus_y = bus_y(y);
+    let bus_y = bus_y_with(b, y, folded);
     let count = peers.len();
     let col_w = IW / count as f32;
     let max_w = (col_w - 6.).max(24.);
 
-    let stem_y = hub_y + if two_lines { 51. } else { 38. };
+    let stem_y = hub_y + if two_lines { 51. } else { 38. } + hub_branch_extra(b, folded);
     canvas.line(hub_x, stem_y, hub_x, bus_y, 1.5, t.track);
-    let first_px = node_center(b, y, peers[0].0).0;
-    let last_px = node_center(b, y, peers[count - 1].0).0;
+    let first_px = node_center_with(b, y, peers[0].0, folded).0;
+    let last_px = node_center_with(b, y, peers[count - 1].0, folded).0;
     if count > 1 {
         canvas.line(first_px, bus_y, last_px, bus_y, 1.5, t.track);
     }
 
     let total_nodes = b.card.nodes.len();
     for (orig_idx, peer) in peers {
-        let (px, peer_y) = node_center(b, y, orig_idx);
+        let (px, peer_y) = node_center_with(b, y, orig_idx, folded);
         let ink = bridge_card::color(peer.lane, t);
         canvas.line(px, bus_y, px, peer_y - 18., 1.5, t.track);
         canvas.rrect(
@@ -555,8 +621,20 @@ pub(super) fn draw_router_map(
             );
             next_y += ROUTING_ROW;
         }
+        for branch in children::branch_rows(b, peer, now, folded) {
+            canvas.text(
+                f,
+                &fit_branch_line(f, &branch, cap_reg, max_w),
+                px,
+                next_y,
+                cap_reg,
+                t.quiet,
+                A::M,
+            );
+            next_y += ROUTING_ROW;
+        }
     }
-    map_height(b)
+    map_height_with(b, folded)
 }
 
 /// `Claude Code (Opus) · subagent · <description>` on the left, `working · 12m` on the right.

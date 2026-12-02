@@ -205,15 +205,93 @@ fn window_lines(b: &BridgeSnapshot, now: f64) -> Vec<String> {
         .collect()
 }
 
-fn strip_height(b: &BridgeSnapshot) -> f32 {
+fn strip_height_with(b: &BridgeSnapshot, folded: bool) -> f32 {
     // The number of lines does not depend on the clock.
     let routing = routing_card_lines(b, 0.).len();
-    44. + node_map::map_height(b)
+    node_map::PAGE_INSET
+        + node_map::map_height_with(b, folded)
         + if routing > 0 {
             routing_card_height(routing)
         } else {
             0.
         }
+}
+
+fn fit_page_entries(
+    b: &BridgeSnapshot,
+    entries: &[PageEntry<'_>],
+    from: usize,
+    space: f32,
+) -> (usize, usize) {
+    let mut used = 0.;
+    let mut last: Option<String> = None;
+    let mut count = 0;
+    let mut turn_keys = 0;
+    for entry in &entries[from..] {
+        match entry {
+            PageEntry::Node(block) => {
+                let head = "Nodes";
+                used += block.height()
+                    + if last.as_deref() == Some(head) || !b.card.teams.is_empty() {
+                        0.
+                    } else {
+                        SECTION
+                    };
+                if count > 0 && used > space {
+                    break;
+                }
+                count += 1;
+                last = Some(head.to_owned());
+            }
+            PageEntry::Turn(turn) => {
+                let group = section(turn, b);
+                used += block_height(turn)
+                    + if last.as_deref() == Some(group.as_str()) {
+                        0.
+                    } else {
+                        SECTION
+                    };
+                if count > 0 && (used > space || turn_keys == 9) {
+                    break;
+                }
+                count += 1;
+                turn_keys += 1;
+                last = Some(group);
+            }
+        }
+    }
+    (count, turn_keys)
+}
+
+fn page1_fit(
+    b: &BridgeSnapshot,
+    entries: &[PageEntry<'_>],
+    height: f32,
+    line: f32,
+    folded: bool,
+) -> (usize, usize) {
+    let space = height - strip_height_with(b, folded) - P;
+    let all = fit_page_entries(b, entries, 0, space);
+    if all.0 == entries.len() {
+        all
+    } else {
+        fit_page_entries(b, entries, 0, space - line)
+    }
+}
+
+/// Fold router-map subagent branch rows to `└ N subs running` when unfolded rows would push a
+/// turn off the first screen.
+pub(crate) fn fold_map_branches(b: &BridgeSnapshot, height: f32, line: f32) -> bool {
+    if b.turns.is_empty()
+        || (!b.enabled && b.card.nodes.is_empty())
+        || node_map::map_height_with(b, false) <= node_map::map_height_with(b, true)
+    {
+        return false;
+    }
+    let entries = page_entries(b, 0.);
+    let (uc, ut) = page1_fit(b, &entries, height, line, false);
+    let (fc, ft) = page1_fit(b, &entries, height, line, true);
+    ut < ft || (uc < fc && !b.turns.is_empty())
 }
 
 fn page_entries<'a>(b: &'a BridgeSnapshot, now: f64) -> Vec<PageEntry<'a>> {
@@ -238,47 +316,9 @@ pub(super) fn bridge_page_plan(
     if entries.is_empty() || (!b.enabled && b.card.nodes.is_empty()) {
         return (0, 0, 0, String::new());
     }
-    let space = height - strip_height(b) - P;
-    let fit = |from: usize, space: f32| {
-        let mut used = 0.;
-        let mut last: Option<String> = None;
-        let mut count = 0;
-        let mut turn_keys = 0;
-        for entry in &entries[from..] {
-            match entry {
-                PageEntry::Node(block) => {
-                    let head = "Nodes";
-                    used += block.height()
-                        + if last.as_deref() == Some(head) || !b.card.teams.is_empty() {
-                            0.
-                        } else {
-                            SECTION
-                        };
-                    if count > 0 && used > space {
-                        break;
-                    }
-                    count += 1;
-                    last = Some(head.to_owned());
-                }
-                PageEntry::Turn(turn) => {
-                    let group = section(turn, b);
-                    used += block_height(turn)
-                        + if last.as_deref() == Some(group.as_str()) {
-                            0.
-                        } else {
-                            SECTION
-                        };
-                    if count > 0 && (used > space || turn_keys == 9) {
-                        break;
-                    }
-                    count += 1;
-                    turn_keys += 1;
-                    last = Some(group);
-                }
-            }
-        }
-        count
-    };
+    let folded = fold_map_branches(b, height, line);
+    let space = height - strip_height_with(b, folded) - P;
+    let fit = |from: usize, space: f32| fit_page_entries(b, &entries, from, space).0;
     if fit(0, space) == entries.len() {
         return (entries.len(), 0, 0, String::new());
     }
@@ -312,7 +352,7 @@ pub(super) fn draw_bridge_page(
     from: usize,
     count: usize,
     footer: &str,
-    _drill_line: f32,
+    drill_line: f32,
     t: &Tokens,
     hits: &mut Vec<(ObsCard, usize, f32)>,
 ) -> usize {
@@ -336,8 +376,9 @@ pub(super) fn draw_bridge_page(
         t.quiet,
         A::R,
     );
+    let folded = fold_map_branches(b, height, drill_line);
     let mut at = y + node_map::PAGE_INSET;
-    at += node_map::draw_router_map(canvas, f, b, at, now, t);
+    at += node_map::draw_router_map(canvas, f, b, at, now, folded, t);
     at += draw_routing_card(canvas, f, &routing_card_lines(b, now), at, t);
     let entries = page_entries(b, now);
     let mut last: Option<String> = None;

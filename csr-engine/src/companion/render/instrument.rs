@@ -1327,7 +1327,7 @@ fn observation_card_h(rows: usize) -> f32 {
 }
 
 /// Line pitch of an open section's text card.
-const DRILL_LINE: f32 = 17.;
+pub(crate) const DRILL_LINE: f32 = 17.;
 /// The figure card's height for the expanded chart (95 + 40), its labels and payback (72) and the
 /// gauge offset (84).
 const FIGURE_EXPANDED_BASE: f32 = 291.;
