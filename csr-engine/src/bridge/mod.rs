@@ -47,6 +47,7 @@ pub mod setup_agy;
 pub(crate) mod setup_vendors;
 pub(crate) mod standing;
 pub mod store;
+pub(crate) mod store_lead; // S12 WP2: bridge_lead_terms (declared here, not in store.rs, which is near 2,000 lines)
 pub mod team;
 mod verify;
 

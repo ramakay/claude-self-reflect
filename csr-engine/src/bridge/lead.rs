@@ -26,6 +26,15 @@ mod review_tests;
 pub(super) use identity::observe as observe_model;
 pub(crate) use identity::{current_claude_model, format_node_label, harness, label, LeadInfo};
 mod monitor;
+// S12 parts 2, 2b, 2c and 3 (design: .plans/release-10.1.4/s12/DESIGN.md). One line per module so
+// the work packages never edit the same line.
+pub(crate) mod candidates; // WP4
+pub(crate) mod drive; // WP3
+pub(crate) mod election; // WP2
+pub(crate) mod eligible; // WP1
+pub(crate) mod lease; // WP1
+pub(crate) mod policy; // WP1
+pub(crate) mod seat; // WP3
 pub(crate) use monitor::spawn_for_daemon;
 pub(super) use monitor::Duty;
 
