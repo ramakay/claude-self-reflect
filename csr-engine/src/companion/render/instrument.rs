@@ -2175,6 +2175,7 @@ fn with_forecast(mut figure: Value, forecast: &Value) -> Value {
     if forecast["windows"].is_array() {
         figure["outlook"] = json!({
             "headline": forecast["headline"],
+            "head": forecast["head"],
             "windows": forecast["windows"],
         });
     }
@@ -2999,7 +3000,7 @@ pub(super) fn heading(t: &Tokens) -> St {
     serif(theme::TITLE_SIZE, t.bold)
 }
 /// The Context card's headings, at the rows' larger heading size.
-fn dash_heading(t: &Tokens) -> St {
+pub(super) fn dash_heading(t: &Tokens) -> St {
     serif(theme::row_title_size(), t.bold)
 }
 pub(super) fn panel(c: &mut Canvas, y: f32, h: f32, t: &Tokens) {
@@ -5896,6 +5897,7 @@ fn legend_lines(f: &Fonts, parts: &[(&'static str, f64, Rgba)], t: &Tokens) -> V
 struct DashPlan {
     head: Vec<String>,
     head_sev: String,
+    head_multi: Option<usage_page::HeadPlan>,
     /// The API credit row, wrapped, and whether it warns.
     credit: Vec<String>,
     credit_warns: bool,
@@ -6400,16 +6402,7 @@ fn dash_plan(f: &Fonts, c: &Composition, t: &Tokens) -> Option<DashPlan> {
     let buffer = native.map(|w| crate::companion::app::compactor::rules::NATIVE_UNDER.min(w));
     // The headline is worded once (contract.rs), for this pane and any other.
     let credit_head = c.credit.as_ref().and_then(|credit| credit.headline());
-    let (head, head_sev) = match crate::companion::contract::headline(c) {
-        Some((text, sev)) => (
-            f.wrap(&text, dash_heading(t), IW)
-                .into_iter()
-                .take(2)
-                .collect(),
-            sev,
-        ),
-        None => (vec![], String::new()),
-    };
+    let (head, head_sev, head_multi) = usage_page::plan_head(f, c, t);
     let credit = c
         .credit
         .as_ref()
@@ -6487,6 +6480,7 @@ fn dash_plan(f: &Fonts, c: &Composition, t: &Tokens) -> Option<DashPlan> {
     Some(DashPlan {
         head,
         head_sev,
+        head_multi,
         credit,
         credit_warns: credit_head.is_some(),
         limits,
@@ -6530,11 +6524,7 @@ fn dash_heights_with(
     level: u8,
 ) -> (f32, f32, f32, f32, f32) {
     let (lean, bare) = (level > 0, level > 1);
-    let head = if p.head.is_empty() {
-        0.
-    } else {
-        p.head.len().min(if lean { 1 } else { 2 }) as f32 * theme::row_title_line() + S2
-    };
+    let head = usage_page::head_height(p.head_multi.as_ref(), &p.head, level);
     let limits = limits_chart::height(&p.limits, lean)
         + if p.credit.is_empty() || !credit {
             0.
@@ -6736,7 +6726,10 @@ fn draw_dashboard(
     let (head_h, _, ctx_h, _, total) = dash_heights(p, full);
     // A lean card cuts its headline to one line, but not when the card has room for the second:
     // a cut headline loses the words that say how it ends.
-    let whole_head = p.lean && p.head.len() > 1 && h - total >= theme::row_title_line();
+    let whole_head = p.head_multi.is_none()
+        && p.lean
+        && p.head.len() > 1
+        && h - total >= theme::row_title_line();
     let head_h = head_h
         + if whole_head {
             theme::row_title_line()
@@ -6763,33 +6756,21 @@ fn draw_dashboard(
     };
     let mut at = y + P;
     // A. the headline
-    if !p.head.is_empty() {
-        let st = dash_heading(t);
-        let ink = dash_sev_ink(&p.head_sev, t);
-        let head: Vec<String> = if p.lean && p.head.len() > 1 && !whole_head {
-            vec![f.fit(&p.head.join(" "), st, IW)]
-        } else {
-            p.head.clone()
-        };
-        for (i, line) in head.iter().enumerate() {
-            let shown = if i + 1 == head.len() && head.len() == 2 {
-                f.fit(line, st, IW)
-            } else {
-                line.clone()
-            };
-            c.text(
-                f,
-                &shown,
-                IX,
-                at + f.cap(st) + i as f32 * theme::row_title_line(),
-                st,
-                ink,
-                A::L,
-            );
-        }
-        dash.headline = Some((p.head.join(" "), p.head_sev.clone()));
-        at += head_h + gap;
-    }
+    at = usage_page::draw_head(
+        c,
+        f,
+        p.head_multi.as_ref(),
+        &p.head,
+        &p.head_sev,
+        p.lean,
+        p.bare,
+        whole_head,
+        head_h,
+        gap,
+        at,
+        &mut dash,
+        t,
+    );
     // B. the limits: every quota window as a column, grouped by whose it is (limits_chart.rs).
     let name_st = sans(dash_name(), t.medium);
     let caption = sans(theme::row_caption_size(), t.regular);

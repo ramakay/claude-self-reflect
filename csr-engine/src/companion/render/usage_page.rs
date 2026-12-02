@@ -1,14 +1,233 @@
 use super::{
-    dash_sev_ink, fact_rows, figure_facts, figure_text_rows, panel, single, text, Composition,
-    Open, IW, IX, P,
+    dash_heading, dash_sev_ink, fact_rows, figure_facts, figure_text_rows, panel, single, text,
+    Composition, Open, IW, IX, P,
 };
 use crate::companion::contract;
 use crate::companion::render::{
     home_meters,
     instrument_gfx::*,
-    theme::{self, Tokens, S2, S3},
+    theme::{self, Tokens, S1, S2, S3},
 };
 use serde_json::{json, Value};
+
+pub(super) struct HeadPlan {
+    pub(super) lines: Vec<(String, String)>,
+    pub(super) dir_lines: Vec<String>,
+    pub(super) dir_full: String,
+    pub(super) dir_sev: String,
+    pub(super) sev: String,
+}
+
+impl HeadPlan {
+    pub(super) fn combined(&self) -> String {
+        let mut parts = vec![self.dir_full.clone()];
+        parts.extend(self.lines.iter().map(|(t, _)| t.clone()));
+        parts.join("\n")
+    }
+}
+
+pub(super) fn plan_head(
+    f: &Fonts,
+    c: &Composition,
+    t: &Tokens,
+) -> (Vec<String>, String, Option<HeadPlan>) {
+    if let Some(uh) = contract::usage_head(c) {
+        let st = sans(theme::row_body_size(), t.bold);
+        let mut dir_lines = f.wrap(&uh.direction, st, IW);
+        if dir_lines.len() > 2 {
+            let tail = dir_lines[1..].join(" ");
+            dir_lines.truncate(1);
+            dir_lines.push(f.fit(&tail, st, IW));
+        }
+        let lines = uh.lines.into_iter().map(|l| (l.text, l.sev)).collect();
+        return (
+            vec![],
+            String::new(),
+            Some(HeadPlan {
+                lines,
+                dir_lines,
+                dir_full: uh.direction,
+                dir_sev: uh.direction_sev,
+                sev: uh.sev,
+            }),
+        );
+    }
+    match contract::headline(c) {
+        Some((text, sev)) => (
+            f.wrap(&text, dash_heading(t), IW)
+                .into_iter()
+                .take(2)
+                .collect(),
+            sev,
+            None,
+        ),
+        None => (vec![], String::new(), None),
+    }
+}
+
+pub(super) fn head_height(multi: Option<&HeadPlan>, head: &[String], level: u8) -> f32 {
+    let (lean, bare) = (level > 0, level > 1);
+    if let Some(hp) = multi {
+        if bare {
+            theme::row_caption_line()
+                + S1
+                + hp.lines.len().div_ceil(2) as f32 * theme::row_caption_line()
+                + S2
+        } else if lean {
+            theme::row_body_line() + S1 + hp.lines.len() as f32 * theme::row_caption_line() + S2
+        } else {
+            hp.dir_lines.len().max(1) as f32 * theme::row_body_line()
+                + S1
+                + hp.lines.len() as f32 * theme::row_caption_line()
+                + S2
+        }
+    } else if head.is_empty() {
+        0.
+    } else {
+        head.len().min(if lean { 1 } else { 2 }) as f32 * theme::row_title_line() + S2
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn draw_head(
+    c: &mut Canvas,
+    f: &Fonts,
+    multi: Option<&HeadPlan>,
+    head: &[String],
+    head_sev: &str,
+    lean: bool,
+    bare: bool,
+    whole_head: bool,
+    head_h: f32,
+    gap: f32,
+    at: f32,
+    dash: &mut Dash,
+    t: &Tokens,
+) -> f32 {
+    if let Some(hp) = multi {
+        let mut y_cursor = at;
+        let dir_ink = if hp.dir_sev == "ok" {
+            t.ink
+        } else {
+            dash_sev_ink(&hp.dir_sev, t)
+        };
+        let body_bold_st = sans(theme::row_body_size(), t.bold);
+        let cap_bold_st = sans(theme::row_caption_size(), t.bold);
+        let cap_st = sans(theme::row_caption_size(), t.medium);
+        if bare {
+            let shown = f.fit(&hp.dir_full, cap_bold_st, IW);
+            c.text(
+                f,
+                &shown,
+                IX,
+                y_cursor + f.cap(cap_bold_st),
+                cap_bold_st,
+                dir_ink,
+                A::L,
+            );
+            y_cursor += theme::row_caption_line() + S1;
+            let col_w = (IW - S2) / 2.;
+            for chunk in hp.lines.chunks(2) {
+                for (col, (text, sev)) in chunk.iter().enumerate() {
+                    let x = if col == 0 { IX } else { IX + col_w + S2 };
+                    let shown = f.fit(text, cap_st, col_w);
+                    c.text(
+                        f,
+                        &shown,
+                        x,
+                        y_cursor + f.cap(cap_st),
+                        cap_st,
+                        dash_sev_ink(sev, t),
+                        A::L,
+                    );
+                }
+                y_cursor += theme::row_caption_line();
+            }
+        } else if lean {
+            let shown = f.fit(&hp.dir_full, body_bold_st, IW);
+            c.text(
+                f,
+                &shown,
+                IX,
+                y_cursor + f.cap(body_bold_st),
+                body_bold_st,
+                dir_ink,
+                A::L,
+            );
+            y_cursor += theme::row_body_line() + S1;
+            for (text, sev) in &hp.lines {
+                let shown = f.fit(text, cap_st, IW);
+                c.text(
+                    f,
+                    &shown,
+                    IX,
+                    y_cursor + f.cap(cap_st),
+                    cap_st,
+                    dash_sev_ink(sev, t),
+                    A::L,
+                );
+                y_cursor += theme::row_caption_line();
+            }
+        } else {
+            for line in &hp.dir_lines {
+                c.text(
+                    f,
+                    line,
+                    IX,
+                    y_cursor + f.cap(body_bold_st),
+                    body_bold_st,
+                    dir_ink,
+                    A::L,
+                );
+                y_cursor += theme::row_body_line();
+            }
+            y_cursor += S1;
+            for (text, sev) in &hp.lines {
+                let shown = f.fit(text, cap_st, IW);
+                c.text(
+                    f,
+                    &shown,
+                    IX,
+                    y_cursor + f.cap(cap_st),
+                    cap_st,
+                    dash_sev_ink(sev, t),
+                    A::L,
+                );
+                y_cursor += theme::row_caption_line();
+            }
+        }
+        dash.headline = Some((hp.combined(), hp.sev.clone()));
+        return at + head_h + gap;
+    }
+    if !head.is_empty() {
+        let st = dash_heading(t);
+        let ink = dash_sev_ink(head_sev, t);
+        let shown_lines: Vec<String> = if lean && head.len() > 1 && !whole_head {
+            vec![f.fit(&head.join(" "), st, IW)]
+        } else {
+            head.to_vec()
+        };
+        for (i, line) in shown_lines.iter().enumerate() {
+            let shown = if i + 1 == shown_lines.len() && shown_lines.len() == 2 {
+                f.fit(line, st, IW)
+            } else {
+                line.clone()
+            };
+            c.text(
+                f,
+                &shown,
+                IX,
+                at + f.cap(st) + i as f32 * theme::row_title_line(),
+                st,
+                ink,
+                A::L,
+            );
+        }
+        dash.headline = Some((head.join(" "), head_sev.to_owned()));
+        return at + head_h + gap;
+    }
+    at
+}
 
 /// The figure as the usage page draws it: its layout, Claude Code's window, and the other
 /// vendors' meters and every vendor's week from the forecast (`forecast::outlook_with`).
@@ -60,8 +279,14 @@ pub(super) fn vendor_rows(c: &Composition) -> Option<Vec<String>> {
     if c.bridge.card.viewer() == Provider::Claude {
         return None;
     }
-    // The limit warning is every vendor's (forecast.rs `headline`), in a Codex or agy session too.
-    let mut rows: Vec<String> = contract::headline(c).map(|h| h.0).into_iter().collect();
+    // The limit warning is every vendor's (forecast.rs `headline` or `forecast_head`), in a Codex or agy session too.
+    let mut rows: Vec<String> = if let Some(uh) = contract::usage_head(c) {
+        let mut out = vec![uh.direction];
+        out.extend(uh.lines.into_iter().map(|l| l.text));
+        out
+    } else {
+        contract::headline(c).map(|h| h.0).into_iter().collect()
+    };
     rows.push("Context and compaction are available in Claude sessions.".to_string());
     rows.extend(home_meters::text_lines(c.bridge.card.weekly, c.now));
     rows.extend(super::limits_chart::text_lines(&c.figure, c.now));
@@ -86,8 +311,41 @@ pub(super) fn draw_vendor(
     c.text(f, "Weekly limits", IX, title_base, title_st, t.ink, A::L);
     let mut cap_y = y + P + theme::row_title_line() + S2;
     let cap_st = sans(theme::row_caption_size(), t.regular);
-    // The limit warning is every vendor's (forecast.rs `headline`), here as on Claude's page.
-    if let Some((text, sev)) = contract::headline(data) {
+    // The limit warning is every vendor's (forecast.rs `headline` or `forecast_head`), here as on Claude's page.
+    if let Some(uh) = contract::usage_head(data) {
+        let dir_st = sans(theme::row_caption_size(), t.bold);
+        let dir_ink = if uh.direction_sev == "ok" {
+            t.ink
+        } else {
+            dash_sev_ink(&uh.direction_sev, t)
+        };
+        let shown_dir = f.fit(&uh.direction, dir_st, IW);
+        c.text(
+            f,
+            &shown_dir,
+            IX,
+            cap_y + f.cap(dir_st),
+            dir_st,
+            dir_ink,
+            A::L,
+        );
+        cap_y += theme::row_caption_line() + S1;
+        for l in &uh.lines {
+            single(
+                c,
+                f,
+                &l.text,
+                IX,
+                cap_y + f.cap(cap_st),
+                IW,
+                theme::row_caption_size(),
+                dash_sev_ink(&l.sev, t),
+                t,
+            );
+            cap_y += theme::row_caption_line();
+        }
+        cap_y += S2;
+    } else if let Some((text, sev)) = contract::headline(data) {
         single(
             c,
             f,
@@ -170,7 +428,15 @@ pub(super) fn rows(c: &Composition, cols: usize, open: Open, show_figure: bool) 
         return facts;
     }
     let wrap = |s: &str| text::wrap(s, cols.max(1), 1000);
-    let mut lines = contract::headline(c).map_or_else(Vec::new, |(s, _)| wrap(&s));
+    let mut lines = if let Some(uh) = contract::usage_head(c) {
+        let mut out = wrap(&uh.direction);
+        for l in &uh.lines {
+            out.extend(wrap(&l.text));
+        }
+        out
+    } else {
+        contract::headline(c).map_or_else(Vec::new, |(s, _)| wrap(&s))
+    };
     lines.append(&mut facts);
     for limit in contract::limits(c) {
         if matches!(limit.code.as_str(), "5H" | "7D") {

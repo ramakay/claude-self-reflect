@@ -1,0 +1,514 @@
+//! Multi-vendor usage card head: one short status line per read vendor plus a work-routing
+//! direction line derived from those same readings and `bridge::offer` headroom thresholds.
+use super::forecast::{self, Row};
+use super::vendor_meter::Meter;
+use crate::bridge::offer::{SOURCE_HIGH_PCT, TARGET_HEADROOM_MAX_USED_PCT};
+use serde_json::{json, Value};
+
+#[derive(Clone, Copy)]
+struct Candidate<'a> {
+    is_weekly: bool,
+    used: f64,
+    left: f64,
+    resets: Option<f64>,
+    row: Option<&'a Row>,
+}
+
+struct VendorEntry<'a> {
+    label: String,
+    is_agy: bool,
+    agy_short: Option<String>,
+    candidates: Vec<Candidate<'a>>,
+}
+
+struct VendorSummary {
+    label: String,
+    is_agy: bool,
+    agy_short: Option<String>,
+    text: String,
+    sev: &'static str,
+    dir_left: f64,
+    dir_window: &'static str,
+    projected_reach: f64,
+    has_headroom: bool,
+}
+
+fn sev_rank(sev: &str) -> u8 {
+    match sev {
+        "red" => 3,
+        "amber" => 2,
+        "ok" => 1,
+        _ => 0,
+    }
+}
+
+fn binding_rank(c: &Candidate<'_>) -> (u8, f64, u8) {
+    let weekly = u8::from(c.is_weekly);
+    if c.used >= 100. {
+        return (3, c.used, weekly);
+    }
+    if let Some(at) = c
+        .row
+        .filter(|r| !r.early)
+        .and_then(|r| r.estimate)
+        .and_then(|e| e.runs_out)
+    {
+        return (2, -at, weekly);
+    }
+    if let Some(e) = c.row.filter(|r| !r.early).and_then(|r| r.estimate) {
+        return (1, e.at_reset.max(c.used), weekly);
+    }
+    (0, c.used, weekly)
+}
+
+fn pick_binding<'a>(candidates: &[Candidate<'a>]) -> Candidate<'a> {
+    candidates
+        .iter()
+        .copied()
+        .max_by(|a, b| {
+            let ra = binding_rank(a);
+            let rb = binding_rank(b);
+            ra.0.cmp(&rb.0)
+                .then_with(|| ra.1.total_cmp(&rb.1))
+                .then_with(|| ra.2.cmp(&rb.2))
+        })
+        .expect("vendor entry has at least one candidate")
+}
+
+fn format_vendor_line(label: &str, binding: Candidate<'_>, now: f64) -> (String, &'static str) {
+    let prefix = if binding.is_weekly {
+        format!("{label}:")
+    } else {
+        format!("{label} 5 Hour:")
+    };
+    if binding.used >= 100. {
+        let text = match binding.resets.filter(|r| *r > now) {
+            Some(r) => format!("{prefix} limit hit, resets in {}", forecast::until(r - now)),
+            None => format!("{prefix} limit hit"),
+        };
+        return (text, "red");
+    }
+    if let Some(at) = binding
+        .row
+        .filter(|r| !r.early)
+        .and_then(|r| r.estimate)
+        .and_then(|e| e.runs_out)
+    {
+        return (
+            format!("{prefix} runs out ~{} (est.)", forecast::clock(at, now)),
+            "red",
+        );
+    }
+    if let Some(e) = binding.row.filter(|r| !r.early).and_then(|r| r.estimate) {
+        let reach = e.at_reset.max(binding.used);
+        let sev = if reach >= SOURCE_HIGH_PCT {
+            "red"
+        } else if reach >= TARGET_HEADROOM_MAX_USED_PCT {
+            "amber"
+        } else {
+            "ok"
+        };
+        return (
+            format!(
+                "{prefix} ~{:.0}% used at reset (est.)",
+                e.at_reset.clamp(0., 100.).round()
+            ),
+            sev,
+        );
+    }
+    let sev = if binding.used >= SOURCE_HIGH_PCT {
+        "red"
+    } else if binding.used >= TARGET_HEADROOM_MAX_USED_PCT {
+        "amber"
+    } else {
+        "quiet"
+    };
+    let text = if binding.used >= TARGET_HEADROOM_MAX_USED_PCT {
+        format!("{prefix} {:.0}% used", binding.used.round())
+    } else {
+        format!("{prefix} {:.0}% used so far", binding.used.round())
+    };
+    (text, sev)
+}
+
+fn pick_direction_bucket<'a>(candidates: &[Candidate<'a>]) -> Candidate<'a> {
+    candidates
+        .iter()
+        .copied()
+        .find(|c| c.is_weekly)
+        .unwrap_or(candidates[0])
+}
+
+fn summarize(entry: VendorEntry<'_>, now: f64) -> VendorSummary {
+    let binding = pick_binding(&entry.candidates);
+    let (text, sev) = format_vendor_line(&entry.label, binding, now);
+    let dir_cand = pick_direction_bucket(&entry.candidates);
+    let dir_left = dir_cand.left;
+    let dir_window = if dir_cand.is_weekly {
+        "weekly"
+    } else {
+        "5 Hour"
+    };
+    let max_used = entry
+        .candidates
+        .iter()
+        .map(|c| c.used)
+        .fold(0.0_f64, f64::max);
+    let runs_out = entry.candidates.iter().any(|c| {
+        c.used >= 100.
+            || c.row
+                .filter(|r| !r.early)
+                .and_then(|r| r.estimate)
+                .is_some_and(|e| e.runs_out.is_some())
+    });
+    let projected_reach = entry
+        .candidates
+        .iter()
+        .map(|c| {
+            c.row
+                .filter(|r| !r.early)
+                .and_then(|r| r.estimate)
+                .map_or(c.used, |e| e.at_reset.max(c.used))
+        })
+        .fold(max_used, f64::max);
+    let has_headroom = !runs_out
+        && max_used < TARGET_HEADROOM_MAX_USED_PCT
+        && projected_reach < TARGET_HEADROOM_MAX_USED_PCT;
+
+    VendorSummary {
+        label: entry.label,
+        is_agy: entry.is_agy,
+        agy_short: entry.agy_short,
+        text,
+        sev,
+        dir_left,
+        dir_window,
+        projected_reach,
+        has_headroom,
+    }
+}
+
+fn collect_entries<'a>(claude: &'a [Row], vendors: &'a [Meter]) -> Vec<VendorEntry<'a>> {
+    let mut entries = Vec::new();
+    if !claude.is_empty() {
+        let candidates = claude
+            .iter()
+            .map(|r| Candidate {
+                is_weekly: r.code == "7D",
+                used: r.used,
+                left: (100. - r.used).clamp(0., 100.),
+                resets: Some(r.resets),
+                row: Some(r),
+            })
+            .collect();
+        entries.push(VendorEntry {
+            label: "Claude".into(),
+            is_agy: false,
+            agy_short: None,
+            candidates,
+        });
+    }
+
+    let codex_candidates: Vec<Candidate<'a>> = vendors
+        .iter()
+        .filter_map(|m| {
+            if m.vendor != "Codex" {
+                return None;
+            }
+            let used = m.used?;
+            Some(Candidate {
+                is_weekly: true,
+                used,
+                left: (100. - used).clamp(0., 100.),
+                resets: m.resets,
+                row: m.row.as_ref(),
+            })
+        })
+        .collect();
+    if !codex_candidates.is_empty() {
+        entries.push(VendorEntry {
+            label: "Codex".into(),
+            is_agy: false,
+            agy_short: None,
+            candidates: codex_candidates,
+        });
+    }
+
+    let mut agy_groups: Vec<&str> = Vec::new();
+    for m in vendors {
+        if m.vendor != "Codex" && m.used.is_some() && !agy_groups.contains(&m.vendor.as_str()) {
+            agy_groups.push(m.vendor.as_str());
+        }
+    }
+    for group in agy_groups {
+        let candidates: Vec<Candidate<'a>> = vendors
+            .iter()
+            .filter_map(|m| {
+                if m.vendor != group {
+                    return None;
+                }
+                let used = m.used?;
+                Some(Candidate {
+                    is_weekly: m.code.ends_with("-7D"),
+                    used,
+                    left: (100. - used).clamp(0., 100.),
+                    resets: m.resets,
+                    row: m.row.as_ref(),
+                })
+            })
+            .collect();
+        if !candidates.is_empty() {
+            entries.push(VendorEntry {
+                label: format!("agy {group}"),
+                is_agy: true,
+                agy_short: Some(group.to_owned()),
+                candidates,
+            });
+        }
+    }
+    entries
+}
+
+fn best_by_headroom<'a>(list: &[&'a VendorSummary]) -> &'a VendorSummary {
+    list.iter()
+        .copied()
+        .max_by(|a, b| {
+            (100. - a.projected_reach)
+                .total_cmp(&(100. - b.projected_reach))
+                .then_with(|| a.dir_left.total_cmp(&b.dir_left))
+        })
+        .expect("headroom list is non-empty")
+}
+
+fn direction_for(summaries: &[VendorSummary]) -> (String, &'static str) {
+    let agy_all: Vec<&VendorSummary> = summaries.iter().filter(|s| s.is_agy).collect();
+    let others: Vec<&VendorSummary> = summaries.iter().filter(|s| !s.is_agy).collect();
+    let agy_open: Vec<&VendorSummary> =
+        agy_all.iter().copied().filter(|s| s.has_headroom).collect();
+    let other_open: Vec<&VendorSummary> =
+        others.iter().copied().filter(|s| s.has_headroom).collect();
+
+    if !agy_open.is_empty() {
+        let best_agy = agy_open
+            .iter()
+            .copied()
+            .find(|s| s.label == "agy Gemini")
+            .unwrap_or_else(|| best_by_headroom(&agy_open));
+        let short = best_agy.agy_short.as_deref().unwrap_or("agy");
+        let left = best_agy.dir_left.round() as i64;
+        let win = best_agy.dir_window;
+        let has_claude = others.iter().any(|s| s.label == "Claude");
+        let has_codex = others.iter().any(|s| s.label == "Codex");
+        let text = match (has_claude, has_codex) {
+            (true, true) => {
+                format!(
+                    "Send the bulk to agy ({short} {left}% {win} left); keep Claude and Codex for lead and review."
+                )
+            }
+            (true, false) => {
+                format!(
+                    "Send the bulk to agy ({short} {left}% {win} left); keep Claude for lead and review."
+                )
+            }
+            (false, true) => {
+                format!("Send the bulk to agy ({short} {left}% {win} left); keep Codex for review.")
+            }
+            (false, false) => format!("Send the bulk to agy ({short} {left}% {win} left)."),
+        };
+        return (text, "ok");
+    }
+
+    if !agy_all.is_empty() && !other_open.is_empty() {
+        let best = best_by_headroom(&other_open);
+        return (
+            format!(
+                "agy is near its limit; send work to {} ({:.0}% {} left).",
+                best.label,
+                best.dir_left.round(),
+                best.dir_window
+            ),
+            "amber",
+        );
+    }
+
+    if agy_all.is_empty() && !other_open.is_empty() {
+        let best = best_by_headroom(&other_open);
+        return (
+            format!(
+                "Most headroom on {} ({:.0}% {} left).",
+                best.label,
+                best.dir_left.round(),
+                best.dir_window
+            ),
+            "ok",
+        );
+    }
+
+    (
+        "All read vendors are tight; hold non-essential work until a reset.".to_owned(),
+        "red",
+    )
+}
+
+/// Build the multi-vendor usage head when at least two vendors have current readings.
+pub(super) fn build(claude: &[Row], vendors: &[Meter], now: f64) -> Option<Value> {
+    let entries = collect_entries(claude, vendors);
+    if entries.len() < 2 {
+        return None;
+    }
+    let summaries: Vec<VendorSummary> = entries.into_iter().map(|e| summarize(e, now)).collect();
+    let (direction, direction_sev) = direction_for(&summaries);
+    let overall_sev = summaries
+        .iter()
+        .map(|s| s.sev)
+        .max_by_key(|s| sev_rank(s))
+        .unwrap_or("quiet");
+    let lines: Vec<Value> = summaries
+        .iter()
+        .map(|s| {
+            json!({
+                "vendor": s.label,
+                "text": s.text,
+                "sev": s.sev,
+            })
+        })
+        .collect();
+    Some(json!({
+        "lines": lines,
+        "direction": direction,
+        "direction_sev": direction_sev,
+        "sev": overall_sev,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NOW: f64 = 1_800_000_000.;
+    const DAY: f64 = 86400.;
+
+    fn claude_row(code: &str, name: &str, len: f64, used: f64, at_reset: f64) -> Row {
+        let elapsed = (used / at_reset).clamp(0.15, 0.95);
+        let resets = NOW + (1. - elapsed) * len;
+        Row::of(&[], code, code, name, len, used, resets, NOW).expect("valid claude test row")
+    }
+
+    fn meter(vendor: &str, code: &str, used: Option<f64>, at_reset: Option<f64>) -> Meter {
+        let len = if code.ends_with("-5H") {
+            18000.
+        } else {
+            7. * DAY
+        };
+        let resets = match (used, at_reset) {
+            (Some(u), Some(reach)) => {
+                let elapsed = (u / reach).clamp(0.15, 0.95);
+                NOW + (1. - elapsed) * len
+            }
+            _ => NOW + len * 0.5,
+        };
+        let row = used.zip(at_reset).and_then(|(u, _)| {
+            Row::of(
+                &[],
+                code,
+                code,
+                &format!("{vendor} {code}"),
+                len,
+                u,
+                resets,
+                NOW,
+            )
+        });
+        Meter {
+            vendor: vendor.into(),
+            kind: code.into(),
+            code: code.into(),
+            name: code.into(),
+            len,
+            used,
+            at: Some(NOW - 30.),
+            resets: used.map(|_| resets),
+            row,
+        }
+    }
+
+    #[test]
+    fn single_vendor_returns_none() {
+        let claude = vec![claude_row("7D", "Weekly", 7. * DAY, 20., 40.)];
+        assert!(build(&claude, &[], NOW).is_none());
+    }
+
+    #[test]
+    fn unknown_vendor_is_omitted_never_zero() {
+        let claude = vec![claude_row("7D", "Weekly", 7. * DAY, 20., 40.)];
+        let vendors = vec![
+            meter("Codex", "CX", Some(30.), Some(50.)),
+            meter("Gemini", "AGY-GEMINI-7D", None, None),
+        ];
+        let head = build(&claude, &vendors, NOW).expect("two read vendors");
+        let lines = head["lines"].as_array().unwrap();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0]["vendor"], "Claude");
+        assert_eq!(lines[1]["vendor"], "Codex");
+        let dir = head["direction"].as_str().unwrap();
+        assert!(!dir.contains("agy"));
+        assert!(dir.contains("Claude") || dir.contains("Codex"));
+    }
+
+    #[test]
+    fn five_hour_binding_window_labels_five_hour_without_codes() {
+        let claude = vec![
+            claude_row("5H", "5 Hour", 18000., 80., 120.),
+            claude_row("7D", "Weekly", 7. * DAY, 15., 30.),
+        ];
+        let vendors = vec![meter("Codex", "CX", Some(20.), Some(40.))];
+        let head = build(&claude, &vendors, NOW).expect("head");
+        let line = head["lines"][0]["text"].as_str().unwrap();
+        assert!(line.starts_with("Claude 5 Hour:"));
+        assert!(!line.contains("5H"));
+        assert!(!line.contains("7D"));
+    }
+
+    #[test]
+    fn agy_near_limit_steers_away_and_all_tight_warns() {
+        let claude = vec![claude_row("7D", "Weekly", 7. * DAY, 25., 50.)];
+        let vendors = vec![
+            meter("Codex", "CX", Some(20.), Some(35.)),
+            meter("Gemini", "AGY-GEMINI-7D", Some(85.), Some(95.)),
+        ];
+        let head = build(&claude, &vendors, NOW).expect("head");
+        let dir = head["direction"].as_str().unwrap();
+        assert!(dir.contains("near its limit"));
+        assert!(dir.contains("Codex"));
+        assert_eq!(head["direction_sev"], "amber");
+
+        let tight_claude = vec![claude_row("7D", "Weekly", 7. * DAY, 88., 110.)];
+        let tight_vendors = vec![
+            meter("Codex", "CX", Some(90.), Some(120.)),
+            meter("Gemini", "AGY-GEMINI-7D", Some(85.), Some(95.)),
+        ];
+        let tight = build(&tight_claude, &tight_vendors, NOW).expect("tight head");
+        assert!(tight["direction"].as_str().unwrap().contains("tight"));
+        assert_eq!(tight["direction_sev"], "red");
+    }
+
+    #[test]
+    fn headline_number_and_window_come_from_the_same_bucket() {
+        let claude = vec![claude_row("7D", "Weekly", 7. * DAY, 30., 50.)];
+        let both_buckets = vec![
+            meter("Gemini", "AGY-GEMINI-5H", Some(40.), Some(60.)),
+            meter("Gemini", "AGY-GEMINI-7D", Some(12.), Some(30.)),
+        ];
+        let head = build(&claude, &both_buckets, NOW).expect("head");
+        let dir = head["direction"].as_str().unwrap();
+        assert!(dir.contains("88% weekly left"));
+        assert!(!dir.contains("60%"));
+        assert!(!dir.contains("5 Hour"));
+
+        let five_only = vec![meter("Gemini", "AGY-GEMINI-5H", Some(20.), Some(40.))];
+        let head_5h = build(&claude, &five_only, NOW).expect("5h head");
+        let dir_5h = head_5h["direction"].as_str().unwrap();
+        assert!(dir_5h.contains("80% 5 Hour left"));
+        assert!(!dir_5h.contains("weekly"));
+    }
+}

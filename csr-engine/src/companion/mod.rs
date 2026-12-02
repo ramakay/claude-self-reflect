@@ -26,6 +26,7 @@ mod envelopes;
 pub mod feed;
 pub mod flight;
 pub mod forecast;
+pub mod forecast_head;
 pub mod gate;
 pub mod handed;
 pub mod handoff;
