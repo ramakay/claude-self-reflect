@@ -16,9 +16,11 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 
 use csr_engine::bridge::claude::{deliver_on_prompt_at, on_post_tool_use_at};
-use csr_engine::bridge::codex::{handle_hook_at, tail_once, CodexHookInput};
+use csr_engine::bridge::codex::{
+    handle_hook_at, handle_hook_with_chain, tail_once, CodexHookInput,
+};
 use csr_engine::bridge::item::{ItemKind, Origin, Provider, Trust};
-use csr_engine::bridge::scope;
+use csr_engine::bridge::scope::{self, ProcInfo};
 use csr_engine::bridge::store::{self, BridgeStore, PublishRequest};
 use csr_engine::bridge::{MAX_BODY_BYTES, PUSH_MAX_BYTES};
 use csr_engine::hooks::{install_codex, HookInput};
@@ -1443,4 +1445,187 @@ fn codex_helper_waits_for_an_enrolled_parent_then_publishes_without_loss() {
     assert_eq!(kids.len(), 1, "{kids:#?}");
     assert_eq!(kids[0].finished_at, None);
     assert_eq!(count(&store, "SELECT COUNT(*) FROM bridge_sessions"), 2);
+}
+
+#[test]
+fn codex_worker_outside_repo_joins_parent_room_and_gets_brief() {
+    let tmp = tempfile::tempdir().unwrap();
+    let keep = tmp.path().join("keep");
+    let repo_a = tmp.path().join("repo-a");
+    let repo_b = tmp.path().join("repo-b");
+    let outside = tmp.path().join("outside");
+    fs::create_dir_all(&repo_a).unwrap();
+    fs::create_dir_all(&repo_b).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+    init_git_repo(&repo_a);
+    init_git_repo(&repo_b);
+
+    scope::set_enabled(&keep, true, "test", &[Provider::Claude, Provider::Codex]).unwrap();
+    let (room_a, wt_a) =
+        scope::resolve_room(&repo_a, Instant::now() + Duration::from_secs(5)).unwrap();
+    let (room_b, wt_b) =
+        scope::resolve_room(&repo_b, Instant::now() + Duration::from_secs(5)).unwrap();
+    assert_ne!(room_a, room_b);
+
+    let store = BridgeStore::open(&store::default_path(&keep)).unwrap();
+    let now = store::now_secs();
+    let me = scope::proc_info(std::process::id()).unwrap();
+    store::explicit_join(
+        &store,
+        &room_a,
+        &Origin {
+            provider: Provider::Claude,
+            session: "claude-parent".into(),
+            worktree: wt_a,
+        },
+        Some((me.pid, me.started_at_us)),
+        now,
+    )
+    .unwrap();
+
+    let matching_chain = vec![
+        ProcInfo {
+            pid: 72734,
+            ppid: 72668,
+            started_at_us: 2_000_000,
+            comm: "codex".into(),
+        },
+        ProcInfo {
+            pid: 72668,
+            ppid: me.pid,
+            started_at_us: 1_500_000,
+            comm: "zsh".into(),
+        },
+        ProcInfo {
+            pid: me.pid,
+            ppid: 1,
+            started_at_us: me.started_at_us,
+            comm: "claude".into(),
+        },
+    ];
+
+    // (a) Enrolled Claude parent + non-git worker cwd -> joins R_a with worker's own cwd and gets brief.
+    let mut input = codex_root_hook(&outside, "codex-outside", "codex_exec");
+    let mut out = Vec::new();
+    handle_hook_with_chain(
+        &keep,
+        "session-start",
+        &input,
+        &matching_chain,
+        &mut out,
+        now,
+    )
+    .unwrap();
+    assert!(out.is_empty());
+    let row = store
+        .session_by_id("codex-outside")
+        .unwrap()
+        .expect("session-start must enroll codex worker in parent room");
+    assert_eq!(row.room, room_a);
+    assert_eq!(Path::new(&row.worktree), outside.canonicalize().unwrap());
+    assert_eq!(row.agent_pid, Some(72734));
+
+    input.prompt = Some("diagnose".into());
+    input.turn_id = Some("turn-1".into());
+    let wrote = handle_hook_with_chain(
+        &keep,
+        "prompt-submit",
+        &input,
+        &matching_chain,
+        &mut out,
+        now + 1.,
+    )
+    .unwrap();
+    assert!(wrote, "prompt-submit must deliver room brief");
+    let text = std::str::from_utf8(&out).unwrap();
+    let wire: Value = serde_json::from_str(text).unwrap();
+    let brief = wire["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    assert!(brief.contains("CSR BRIDGE room brief"), "{brief}");
+    assert!(brief.contains("[[CSR:BRIDGE]]"), "{brief}");
+    assert!(store.briefed("codex-outside").unwrap());
+
+    // (c) No enrolled ancestor -> no room, not enrolled.
+    let orphan_chain = vec![
+        ProcInfo {
+            pid: 72735,
+            ppid: 72669,
+            started_at_us: 2_000_001,
+            comm: "codex".into(),
+        },
+        ProcInfo {
+            pid: 72669,
+            ppid: 1,
+            started_at_us: 1_500_001,
+            comm: "zsh".into(),
+        },
+    ];
+    let orphan_in = codex_root_hook(&outside, "codex-orphan", "codex_exec");
+    handle_hook_with_chain(
+        &keep,
+        "session-start",
+        &orphan_in,
+        &orphan_chain,
+        &mut Vec::new(),
+        now + 2.,
+    )
+    .unwrap();
+    assert!(store.session_by_id("codex-orphan").unwrap().is_none());
+
+    // (d) Ancestor PID reused with different start time -> no room.
+    let reused_chain = vec![
+        ProcInfo {
+            pid: 72736,
+            ppid: me.pid,
+            started_at_us: 2_000_002,
+            comm: "codex".into(),
+        },
+        ProcInfo {
+            pid: me.pid,
+            ppid: 1,
+            started_at_us: me.started_at_us + 99,
+            comm: "claude".into(),
+        },
+    ];
+    let reused_in = codex_root_hook(&outside, "codex-reused", "codex_exec");
+    handle_hook_with_chain(
+        &keep,
+        "session-start",
+        &reused_in,
+        &reused_chain,
+        &mut Vec::new(),
+        now + 3.,
+    )
+    .unwrap();
+    assert!(store.session_by_id("codex-reused").unwrap().is_none());
+
+    // (e) Worker cwd inside another git repo -> joins that repo's room, not parent's room.
+    let repo_b_in = codex_root_hook(&repo_b, "codex-repo-b", "codex_exec");
+    handle_hook_with_chain(
+        &keep,
+        "session-start",
+        &repo_b_in,
+        &matching_chain,
+        &mut Vec::new(),
+        now + 4.,
+    )
+    .unwrap();
+    let repo_b_row = store.session_by_id("codex-repo-b").unwrap().unwrap();
+    assert_eq!(repo_b_row.room, room_b);
+    assert_eq!(repo_b_row.worktree, wt_b);
+
+    // Consent check: Codex disabled in bridge.json -> nothing joins.
+    scope::set_enabled(&keep, true, "test", &[Provider::Claude]).unwrap();
+    let disabled_in = codex_root_hook(&outside, "codex-disabled", "codex_exec");
+    handle_hook_with_chain(
+        &keep,
+        "session-start",
+        &disabled_in,
+        &matching_chain,
+        &mut Vec::new(),
+        now + 5.,
+    )
+    .unwrap();
+    assert!(store.session_by_id("codex-disabled").unwrap().is_none());
 }

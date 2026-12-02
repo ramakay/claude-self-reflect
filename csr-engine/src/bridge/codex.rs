@@ -757,11 +757,52 @@ pub fn handle_hook_stdio(keep: &Path, event: &str) -> Result<()> {
     Ok(())
 }
 
+fn resolve_codex_room(
+    keep: &Path,
+    cwd: &str,
+    parent_chain: &[scope::ProcInfo],
+    store: Option<&BridgeStore>,
+) -> Option<(String, String)> {
+    let cwd = cwd.trim();
+    if cwd.is_empty() {
+        return None;
+    }
+    let path = Path::new(cwd);
+    if let Some(found) = scope::resolve_room_in(keep, path, Instant::now() + ROOM_BUDGET) {
+        return Some(found);
+    }
+    if parent_chain.is_empty() {
+        return None;
+    }
+    if let Some(db) = store {
+        return scope::parent_room_for_cwd(db, path, parent_chain);
+    }
+    let db_path = store::default_path(keep);
+    if !db_path.is_file() {
+        return None;
+    }
+    let db = BridgeStore::open_for_hook(&db_path).ok()?;
+    scope::parent_room_for_cwd(&db, path, parent_chain)
+}
+
 /// Injectable core of [`handle_hook_stdio`] for deterministic tests.
 pub fn handle_hook_at(
     keep: &Path,
     event: &str,
     input: &CodexHookInput,
+    writer: &mut impl Write,
+    now: f64,
+) -> Result<bool> {
+    let chain = scope::ancestor_chain(scope::current_ppid());
+    handle_hook_with_chain(keep, event, input, &chain, writer, now)
+}
+
+/// Like [`handle_hook_at`] with an injected process ancestor chain for tests.
+pub fn handle_hook_with_chain(
+    keep: &Path,
+    event: &str,
+    input: &CodexHookInput,
+    chain: &[scope::ProcInfo],
     writer: &mut impl Write,
     now: f64,
 ) -> Result<bool> {
@@ -779,7 +820,10 @@ pub fn handle_hook_at(
     else {
         return Ok(false);
     };
-    let agent = scope::agent_process_for_hook(Provider::Codex);
+    let agent = scope::agent_process_from_chain(chain, Provider::Codex);
+    let parent_chain = agent
+        .map(|(pid, _)| scope::chain_from_pid(chain, pid))
+        .unwrap_or(&[]);
     let turn_key = input
         .turn_id
         .as_deref()
@@ -791,33 +835,56 @@ pub fn handle_hook_at(
     match event {
         "session-end" => {
             let path = store::default_path(keep);
-            if path.is_file() {
-                host::end_session(&BridgeStore::open_for_hook(&path)?, keep, sid, now)?;
+            let store = path
+                .is_file()
+                .then(|| BridgeStore::open_for_hook(&path))
+                .transpose()?;
+            if let Some(ref db) = store {
+                host::end_session(db, keep, sid, now)?;
             }
             if let Some((room, _)) = input
                 .cwd
                 .as_deref()
-                .and_then(|cwd| scope::resolve_room(Path::new(cwd), Instant::now() + ROOM_BUDGET))
+                .and_then(|cwd| resolve_codex_room(keep, cwd, parent_chain, store.as_ref()))
             {
                 super::lead::ended(keep, &room, sid)?;
             }
             Ok(false)
         }
         "session-start" => {
-            if let Some((room, worktree)) = input
+            if let Some(cwd) = input
                 .cwd
                 .as_deref()
-                .filter(|c| !c.trim().is_empty())
-                .and_then(|c| scope::resolve_room(Path::new(c), Instant::now() + ROOM_BUDGET))
+                .map(str::trim)
+                .filter(|c| !c.is_empty())
             {
-                let store = BridgeStore::open_for_hook(&store::default_path(keep))?;
-                let origin = Origin {
-                    provider: Provider::Codex,
-                    session: sid.to_string(),
-                    worktree,
-                };
-                if host::enroll_hook(&store, &room, &origin, agent, now)? {
-                    store.note_presence(sid, host::mode(input), false, now)?;
+                let db_path = store::default_path(keep);
+                if let Some((room, worktree)) =
+                    scope::resolve_room_in(keep, Path::new(cwd), Instant::now() + ROOM_BUDGET)
+                {
+                    let store = BridgeStore::open_for_hook(&db_path)?;
+                    let origin = Origin {
+                        provider: Provider::Codex,
+                        session: sid.to_string(),
+                        worktree,
+                    };
+                    if host::enroll_hook(&store, &room, &origin, agent, now)? {
+                        store.note_presence(sid, host::mode(input), false, now)?;
+                    }
+                } else if !parent_chain.is_empty() && db_path.is_file() {
+                    let store = BridgeStore::open_for_hook(&db_path)?;
+                    if let Some((room, worktree)) =
+                        scope::parent_room_for_cwd(&store, Path::new(cwd), parent_chain)
+                    {
+                        let origin = Origin {
+                            provider: Provider::Codex,
+                            session: sid.to_string(),
+                            worktree,
+                        };
+                        if host::enroll_hook(&store, &room, &origin, agent, now)? {
+                            store.note_presence(sid, host::mode(input), false, now)?;
+                        }
+                    }
                 }
             }
             Ok(false)
@@ -828,8 +895,7 @@ pub fn handle_hook_at(
             if let Some((room, worktree)) = input
                 .cwd
                 .as_deref()
-                .filter(|c| !c.trim().is_empty())
-                .and_then(|c| scope::resolve_room(Path::new(c), Instant::now() + ROOM_BUDGET))
+                .and_then(|c| resolve_codex_room(keep, c, parent_chain, Some(&store)))
             {
                 let origin = Origin {
                     provider: Provider::Codex,

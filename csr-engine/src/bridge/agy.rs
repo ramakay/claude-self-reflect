@@ -313,9 +313,31 @@ fn build_single_edit_diff(rel_path: &str, target: &str, replacement: &str) -> Op
     Some(truncate_utf8(&out, MAX_BODY_BYTES).to_string())
 }
 
-fn resolve_stdin_room(input: &AgyHookInput) -> Option<(String, String, String)> {
+fn resolve_stdin_room(
+    keep: &Path,
+    input: &AgyHookInput,
+    parent_chain: &[scope::ProcInfo],
+    store: Option<&BridgeStore>,
+) -> Option<(String, String, String)> {
     let cwd = input.workspace()?;
-    let (room, worktree) = scope::resolve_room(Path::new(cwd), Instant::now() + ROOM_BUDGET)?;
+    let path = Path::new(cwd);
+    if let Some((room, worktree)) = scope::resolve_room_in(keep, path, Instant::now() + ROOM_BUDGET)
+    {
+        return Some((room, worktree, cwd.to_string()));
+    }
+    if parent_chain.is_empty() {
+        return None;
+    }
+    let (room, worktree) = if let Some(db) = store {
+        scope::parent_room_for_cwd(db, path, parent_chain)?
+    } else {
+        let db_path = store::default_path(keep);
+        if !db_path.is_file() {
+            return None;
+        }
+        let db = BridgeStore::open_for_hook(&db_path).ok()?;
+        scope::parent_room_for_cwd(&db, path, parent_chain)?
+    };
     Some((room, worktree, cwd.to_string()))
 }
 
@@ -355,6 +377,19 @@ pub fn handle_hook_at(
     writer: &mut impl Write,
     now: f64,
 ) -> Result<bool> {
+    let chain = scope::ancestor_chain(scope::current_ppid());
+    handle_hook_with_chain(keep, event, input, &chain, writer, now)
+}
+
+/// Like [`handle_hook_at`] with an injected process ancestor chain for tests.
+pub fn handle_hook_with_chain(
+    keep: &Path,
+    event: &str,
+    input: &AgyHookInput,
+    chain: &[scope::ProcInfo],
+    writer: &mut impl Write,
+    now: f64,
+) -> Result<bool> {
     // The managed-run guard observes local commands independently of room consent.
     if event == "post-tool-use" && scope::is_enabled(keep) {
         let command = input
@@ -386,7 +421,10 @@ pub fn handle_hook_at(
         write_empty(writer);
         return Ok(false);
     };
-    let agent = scope::agent_process_for_hook(Provider::Agy);
+    let agent = scope::agent_process_from_chain(chain, Provider::Agy);
+    let parent_chain = agent
+        .map(|(pid, _)| scope::chain_from_pid(chain, pid))
+        .unwrap_or(&[]);
     if matches!(event, "session-start" | "pre-invocation")
         && input.invocation_num.unwrap_or(0) == 0
         && super::run_state::env_run_id().is_none()
@@ -406,7 +444,7 @@ pub fn handle_hook_at(
 
     match event {
         "session-start" => {
-            if let Some((room, worktree, _)) = resolve_stdin_room(input) {
+            if let Some((room, worktree, _)) = resolve_stdin_room(keep, input, parent_chain, None) {
                 if let Ok(store) = BridgeStore::open_for_hook(&store::default_path(keep)) {
                     let origin = Origin {
                         provider: Provider::Agy,
@@ -426,14 +464,16 @@ pub fn handle_hook_at(
             write_empty(writer);
             Ok(false)
         }
-        "pre-invocation" => handle_pre_invocation(keep, sid, input, agent, writer, now),
+        "pre-invocation" => {
+            handle_pre_invocation(keep, sid, input, agent, parent_chain, writer, now)
+        }
         "post-tool-use" => {
-            handle_post_tool_use(keep, sid, input, agent, now);
+            handle_post_tool_use(keep, sid, input, agent, parent_chain, now);
             write_empty(writer);
             Ok(false)
         }
         "stop" => {
-            handle_stop(keep, sid, input, agent, now);
+            handle_stop(keep, sid, input, agent, parent_chain, now);
             write_empty(writer);
             Ok(false)
         }
@@ -449,6 +489,7 @@ fn handle_pre_invocation(
     sid: &str,
     input: &AgyHookInput,
     agent: Option<(u32, i64)>,
+    parent_chain: &[scope::ProcInfo],
     writer: &mut impl Write,
     now: f64,
 ) -> Result<bool> {
@@ -459,7 +500,7 @@ fn handle_pre_invocation(
     // a per-session marker file so steady-state misses stay 1-stat SQLite-free.
     if inv > 0 {
         if !store::has_enrolled_marker(keep, sid) {
-            if let Some((room, worktree, _)) = resolve_stdin_room(input) {
+            if let Some((room, worktree, _)) = resolve_stdin_room(keep, input, parent_chain, None) {
                 if let Ok(store) = BridgeStore::open_for_hook(&store::default_path(keep)) {
                     let origin = Origin {
                         provider: Provider::Agy,
@@ -482,7 +523,7 @@ fn handle_pre_invocation(
             .as_ref()
             .and_then(|call| call.name.as_deref())
         {
-            if let Some((room, worktree, _)) = resolve_stdin_room(input) {
+            if let Some((room, worktree, _)) = resolve_stdin_room(keep, input, parent_chain, None) {
                 if let Ok(store) = BridgeStore::open_for_hook(&store::default_path(keep)) {
                     let origin = Origin {
                         provider: Provider::Agy,
@@ -530,7 +571,7 @@ fn handle_pre_invocation(
         return Ok(false);
     };
 
-    if let Some((room, worktree, _)) = resolve_stdin_room(input) {
+    if let Some((room, worktree, _)) = resolve_stdin_room(keep, input, parent_chain, Some(&store)) {
         let origin = Origin {
             provider: Provider::Agy,
             session: sid.to_string(),
@@ -612,6 +653,7 @@ fn handle_post_tool_use(
     sid: &str,
     input: &AgyHookInput,
     agent: Option<(u32, i64)>,
+    parent_chain: &[scope::ProcInfo],
     now: f64,
 ) {
     let Some(tc) = input.tool_call.as_ref() else {
@@ -620,7 +662,8 @@ fn handle_post_tool_use(
     let Some(tool_name) = tc.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
         return;
     };
-    let Some((room, worktree, cwd_str)) = resolve_stdin_room(input) else {
+    let Some((room, worktree, cwd_str)) = resolve_stdin_room(keep, input, parent_chain, None)
+    else {
         return;
     };
     let Ok(store) = BridgeStore::open_for_hook(&store::default_path(keep)) else {
@@ -772,8 +815,15 @@ fn handle_post_tool_use(
     }
 }
 
-fn handle_stop(keep: &Path, sid: &str, input: &AgyHookInput, agent: Option<(u32, i64)>, now: f64) {
-    let Some((room, worktree, _)) = resolve_stdin_room(input) else {
+fn handle_stop(
+    keep: &Path,
+    sid: &str,
+    input: &AgyHookInput,
+    agent: Option<(u32, i64)>,
+    parent_chain: &[scope::ProcInfo],
+    now: f64,
+) {
+    let Some((room, worktree, _)) = resolve_stdin_room(keep, input, parent_chain, None) else {
         return;
     };
     let Ok(store) = BridgeStore::open_for_hook(&store::default_path(keep)) else {

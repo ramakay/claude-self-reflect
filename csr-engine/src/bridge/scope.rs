@@ -196,6 +196,79 @@ pub fn resolve_room_in(keep: &Path, cwd: &Path, deadline: Instant) -> Option<(St
     folder_rooms::named_room(keep, cwd)
 }
 
+/// Slice `chain` starting at `pid`, or empty if `pid` is absent.
+pub fn chain_from_pid(chain: &[ProcInfo], pid: u32) -> &[ProcInfo] {
+    chain
+        .iter()
+        .position(|p| p.pid == pid)
+        .map(|idx| &chain[idx..])
+        .unwrap_or(&[])
+}
+
+fn parent_room_from_chain(store: &BridgeStore, chain: &[ProcInfo]) -> Option<String> {
+    for proc in chain {
+        let Ok(rows) = store.sessions_for_pid(proc.pid) else {
+            continue;
+        };
+        for row in rows {
+            if row.left_at.is_some() {
+                continue;
+            }
+            if row.agent_started_at == Some(proc.started_at_us) {
+                return Some(row.room);
+            }
+        }
+    }
+    None
+}
+
+/// Fall back to an enrolled ancestor process's room when `cwd` is outside any
+/// git repository and named folder, keeping the worker's own canonical `cwd`
+/// as worktree.
+pub fn parent_room_for_cwd(
+    store: &BridgeStore,
+    cwd: &Path,
+    chain: &[ProcInfo],
+) -> Option<(String, String)> {
+    let here = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
+    if here.ancestors().any(|dir| dir.join(".git").exists()) {
+        return None;
+    }
+    let room = parent_room_from_chain(store, chain)?;
+    Some((room, here.to_string_lossy().into_owned()))
+}
+
+/// Like [`resolve_room_or_parent`] against an explicit `<keep>` and pre-collected `chain`.
+pub fn resolve_room_or_parent_with_chain(
+    keep: &Path,
+    store: &BridgeStore,
+    cwd: &Path,
+    chain: &[ProcInfo],
+    deadline: Instant,
+) -> Option<(String, String)> {
+    resolve_room_in(keep, cwd, deadline).or_else(|| parent_room_for_cwd(store, cwd, chain))
+}
+
+/// Resolve `(room_id, canonical_worktree_toplevel)` for `cwd`, falling back
+/// when `None` to the nearest enrolled ancestor process in `agent_pid`'s chain.
+pub fn resolve_room_or_parent(
+    store: &BridgeStore,
+    cwd: &Path,
+    agent_pid: Option<u32>,
+    deadline: Instant,
+) -> Option<(String, String)> {
+    let keep = store
+        .path()
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(private::default_root);
+    if let Some(found) = resolve_room_in(&keep, cwd, deadline) {
+        return Some(found);
+    }
+    let chain = agent_pid.map(ancestor_chain).unwrap_or_default();
+    parent_room_for_cwd(store, cwd, &chain)
+}
+
 /// Verified OS process metadata for ancestor correlation and PID-reuse defense.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProcInfo {
@@ -1176,6 +1249,227 @@ mod tests {
         assert_eq!(
             agent_process_from_chain_strict(&chain_codex, Provider::Codex),
             Some((8262, 20))
+        );
+    }
+
+    #[test]
+    fn parent_room_fallback_joins_matching_ancestor_and_keeps_worker_cwd() {
+        let tmp = tempfile::tempdir().unwrap();
+        let keep = tmp.path().join("keep");
+        let repo = tmp.path().join("repo");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        init_git_repo(&repo);
+        let (room, wt) = resolve_room_in(&keep, &repo, Instant::now() + Duration::from_secs(5))
+            .expect("git repo room");
+        let store = BridgeStore::open(&keep.join("bridge.db")).unwrap();
+        store
+            .upsert_session(
+                &SessionRecord {
+                    session: "claude-parent".into(),
+                    provider: Provider::Claude,
+                    room: room.clone(),
+                    worktree: wt,
+                    agent_pid: Some(24793),
+                    agent_started_at: Some(1_000_000),
+                    last_seen: 100.0,
+                    muted_until: None,
+                    left_at: None,
+                },
+                true,
+            )
+            .unwrap();
+
+        let chain = vec![
+            ProcInfo {
+                pid: 72734,
+                ppid: 72668,
+                started_at_us: 3_000_000,
+                comm: "codex".into(),
+            },
+            ProcInfo {
+                pid: 72668,
+                ppid: 24793,
+                started_at_us: 2_000_000,
+                comm: "zsh".into(),
+            },
+            ProcInfo {
+                pid: 24793,
+                ppid: 1,
+                started_at_us: 1_000_000,
+                comm: "claude".into(),
+            },
+        ];
+        let got = resolve_room_or_parent_with_chain(
+            &keep,
+            &store,
+            &outside,
+            &chain,
+            Instant::now() + Duration::from_secs(5),
+        );
+        assert_eq!(
+            got,
+            Some((
+                room,
+                outside
+                    .canonicalize()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned()
+            ))
+        );
+    }
+
+    #[test]
+    fn parent_room_fallback_returns_none_without_enrolled_ancestor_or_on_pid_reuse_or_left() {
+        let tmp = tempfile::tempdir().unwrap();
+        let keep = tmp.path().join("keep");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        let store = BridgeStore::open(&keep.join("bridge.db")).unwrap();
+        let room = room_id("/repo/.git");
+
+        let no_ancestor_chain = vec![
+            ProcInfo {
+                pid: 72734,
+                ppid: 72668,
+                started_at_us: 3_000_000,
+                comm: "codex".into(),
+            },
+            ProcInfo {
+                pid: 72668,
+                ppid: 1,
+                started_at_us: 2_000_000,
+                comm: "zsh".into(),
+            },
+        ];
+        assert_eq!(
+            resolve_room_or_parent_with_chain(
+                &keep,
+                &store,
+                &outside,
+                &no_ancestor_chain,
+                Instant::now() + Duration::from_secs(5),
+            ),
+            None
+        );
+
+        store
+            .upsert_session(
+                &SessionRecord {
+                    session: "claude-parent".into(),
+                    provider: Provider::Claude,
+                    room: room.clone(),
+                    worktree: "/repo".into(),
+                    agent_pid: Some(24793),
+                    agent_started_at: Some(1_000_000),
+                    last_seen: 100.0,
+                    muted_until: None,
+                    left_at: None,
+                },
+                true,
+            )
+            .unwrap();
+        let reused_pid_chain = vec![ProcInfo {
+            pid: 24793,
+            ppid: 1,
+            started_at_us: 2_000_000,
+            comm: "claude".into(),
+        }];
+        assert_eq!(
+            resolve_room_or_parent_with_chain(
+                &keep,
+                &store,
+                &outside,
+                &reused_pid_chain,
+                Instant::now() + Duration::from_secs(5),
+            ),
+            None
+        );
+
+        store.mark_session_left("claude-parent", 110.0).unwrap();
+        let matching_chain = vec![ProcInfo {
+            pid: 24793,
+            ppid: 1,
+            started_at_us: 1_000_000,
+            comm: "claude".into(),
+        }];
+        assert_eq!(
+            resolve_room_or_parent_with_chain(
+                &keep,
+                &store,
+                &outside,
+                &matching_chain,
+                Instant::now() + Duration::from_secs(5),
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn parent_room_fallback_never_overrides_other_git_repo_cwd() {
+        let tmp = tempfile::tempdir().unwrap();
+        let keep = tmp.path().join("keep");
+        let repo_a = tmp.path().join("repo-a");
+        let repo_b = tmp.path().join("repo-b");
+        std::fs::create_dir_all(&repo_a).unwrap();
+        std::fs::create_dir_all(&repo_b).unwrap();
+        init_git_repo(&repo_a);
+        init_git_repo(&repo_b);
+        let (room_a, wt_a) =
+            resolve_room_in(&keep, &repo_a, Instant::now() + Duration::from_secs(5))
+                .expect("repo_a room");
+        let (room_b, wt_b) =
+            resolve_room_in(&keep, &repo_b, Instant::now() + Duration::from_secs(5))
+                .expect("repo_b room");
+        assert_ne!(room_a, room_b);
+
+        let store = BridgeStore::open(&keep.join("bridge.db")).unwrap();
+        store
+            .upsert_session(
+                &SessionRecord {
+                    session: "claude-parent".into(),
+                    provider: Provider::Claude,
+                    room: room_a,
+                    worktree: wt_a,
+                    agent_pid: Some(24793),
+                    agent_started_at: Some(1_000_000),
+                    last_seen: 100.0,
+                    muted_until: None,
+                    left_at: None,
+                },
+                true,
+            )
+            .unwrap();
+        let chain = vec![ProcInfo {
+            pid: 24793,
+            ppid: 1,
+            started_at_us: 1_000_000,
+            comm: "claude".into(),
+        }];
+        assert_eq!(
+            resolve_room_or_parent_with_chain(
+                &keep,
+                &store,
+                &repo_b,
+                &chain,
+                Instant::now() + Duration::from_secs(5),
+            ),
+            Some((room_b, wt_b))
+        );
+        // Even if git room resolution misses a tight deadline inside repo_b, it never joins room_a.
+        let repo_b_sub = repo_b.join("sub");
+        std::fs::create_dir_all(&repo_b_sub).unwrap();
+        assert_eq!(
+            resolve_room_or_parent_with_chain(
+                &keep,
+                &store,
+                &repo_b_sub,
+                &chain,
+                Instant::now() - Duration::from_secs(1),
+            ),
+            None
         );
     }
 }
