@@ -220,6 +220,12 @@ pub(crate) struct LeadPart {
     pub mode: Mode,
     pub last_active: f64,
     pub driver: Option<Party>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub term: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_until: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_source: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -283,6 +289,9 @@ pub(crate) fn sample_view() -> BriefView {
             mode: Mode::Interactive,
             last_active: 1_795_729_900.0,
             driver: None,
+            term: None,
+            lease_until: None,
+            lease_source: None,
         }),
         owner: Some(OwnerPart {
             who: Party::of(Provider::Claude, "e8804001-aaaa"),
@@ -343,8 +352,31 @@ pub(crate) fn render(v: &BriefView) -> String {
                 .as_ref()
                 .map(|d| format!(", driven by {}", d.short()))
                 .unwrap_or_default();
+            let lease_note = if l.standing == Standing::BetweenTurns {
+                if let Some(until) = l.lease_until {
+                    let mins = ((until - l.last_active).max(0.) / 60.).round().max(1.) as u64;
+                    let src = l
+                        .lease_source
+                        .as_deref()
+                        .map(|s| format!("; {s}"))
+                        .unwrap_or_default();
+                    format!(
+                        ", lease until {} ({mins} min after its last request{src})",
+                        clock_dated(until, v.read_at)
+                    )
+                } else {
+                    String::new()
+                }
+            } else {
+                String::new()
+            };
+            let term_note = l
+                .term
+                .filter(|t| *t > 0)
+                .map(|t| format!(", term {t}"))
+                .unwrap_or_default();
             format!(
-                "Lead: {}, {} ({}{driver}), last active {}.",
+                "Lead: {}, {} ({}{driver}){lease_note}{term_note}, last active {}.",
                 l.who.short(),
                 standing,
                 l.mode.as_str(),
@@ -453,8 +485,51 @@ pub(crate) fn view(
         mode: v.mode,
         last_active: v.last_active,
         driver: v.driver.as_ref().map(|d| Party::of(d.provider, &d.session)),
+        term: (v.term > 0).then_some(v.term),
+        lease_until: v.lease_until,
+        lease_source: v.lease_source.clone(),
     });
-    let verdict = standing::verdict(view.as_ref(), me, mode);
+    let policy = lead::policy::Policy::load(keep).unwrap_or_default();
+    let me_facts = lead::eligible::facts(keep, db, me, None);
+    let me_judgment = lead::eligible::judge(&policy, &me_facts);
+    let me_eligible =
+        me_judgment.eligible && me_judgment.class == Some(lead::eligible::Class::Lead);
+    let verdict = standing::verdict(view.as_ref(), me, mode, me_eligible);
+    let better_candidate = if verdict == Verdict::Take {
+        let cfg = super::config::repo_root(Path::new(&me.worktree))
+            .ok()
+            .and_then(|root| super::config::load(keep, &root).ok())
+            .map(|r| r.config);
+        let next_term = db.next_lead_term(room).unwrap_or(1);
+        lead::candidates::gather(
+            keep,
+            db,
+            room,
+            cfg.as_ref(),
+            &policy,
+            &lead::candidates::GatherOpts {
+                now,
+                automatic: true,
+                include_incumbent: false,
+                exclude_sessions: &[],
+                exclude_seat_lanes: &[],
+            },
+        )
+        .ok()
+        .and_then(|cands| {
+            let outcome =
+                lead::election::elect(&cands, &policy, lead::election::seed(room, next_term));
+            let w_idx = outcome.winner?;
+            let winner = &cands[w_idx];
+            let is_me = winner
+                .origin
+                .as_ref()
+                .is_some_and(|o| o.session == me.session);
+            (!is_me).then(|| (clean(&winner.label), clean(&outcome.reason)))
+        })
+    } else {
+        None
+    };
     Ok(Some(BriefView {
         read_at: now,
         room: clean(
@@ -465,7 +540,7 @@ pub(crate) fn view(
         ),
         you: Party::of(me.provider, &me.session),
         mode,
-        next: next_line(verdict, view.as_ref()),
+        next: next_line(verdict, view.as_ref(), better_candidate.as_ref()),
         verdict,
         pane: pane_command(me),
         lead,
@@ -519,7 +594,11 @@ fn pane_command(me: &Origin) -> Option<String> {
     })
 }
 
-fn next_line(verdict: Verdict, view: Option<&standing::LeadView>) -> String {
+fn next_line(
+    verdict: Verdict,
+    view: Option<&standing::LeadView>,
+    better_candidate: Option<&(String, String)>,
+) -> String {
     let exe = engine_path();
     match verdict {
         Verdict::Follow => {
@@ -530,18 +609,29 @@ fn next_line(verdict: Verdict, view: Option<&standing::LeadView>) -> String {
                  until the lead has been quiet for 15 minutes)."
             )
         }
-        Verdict::Take => format!(
-            "Next: take. The lead is {}. Take it with the MCP tool csr_bridge_take_lead, or run \
-             {exe} companion bridge lead take, then read the handoff and continue the open work. \
-             A refusal means another session took the lead first or the weekly gate is under its \
-             floor: then follow, and tell the owner the refusal line.",
-            if view.is_some() { "gone" } else { "unassigned" }
-        ),
+        Verdict::Take => {
+            if let Some((winner, reason)) = better_candidate {
+                return format!(
+                    "Next: follow. {winner} is the better candidate ({reason}). Take the lead if it has not taken in 10 minutes."
+                );
+            }
+            format!(
+                "Next: take. The lead is {}. Take it with the MCP tool csr_bridge_take_lead, or run \
+                 {exe} companion bridge lead take, then read the handoff and continue the open work. \
+                 A refusal means another session took the lead first or the weekly gate is under its \
+                 floor: then follow, and tell the owner the refusal line.",
+                if view.is_some() { "gone" } else { "unassigned" }
+            )
+        }
         Verdict::Resume => "Next: resume. This session is the recorded lead; continue the open \
              work above."
             .into(),
         Verdict::HeadlessNoTake => {
             "Next: headless: does not take. Report to the lead and finish this run's task.".into()
+        }
+        Verdict::NotEligible => {
+            "Next: this session's model does not lead. Report to the lead and work on the open task."
+                .into()
         }
     }
 }
@@ -568,6 +658,7 @@ pub(crate) fn deliver_once(
     if let Err(e) = db.note_presence(&me.session, mode, mode == Mode::Interactive, now) {
         tracing::debug!(error = %store::safe_err(&e), "bridge presence skipped");
     }
+    let _ = lead::renew(keep, room, me, now);
     let mut write = Some(write);
     if lead::inject(keep, room, me, |block| {
         write.take().is_some_and(|w| w(block))
@@ -625,6 +716,12 @@ mod smoke {
         .unwrap();
         let db = BridgeStore::open(&store::default_path(&keep)).unwrap();
         let now = store::now_secs();
+        std::fs::create_dir_all(keep.join("usage")).unwrap();
+        std::fs::write(
+            keep.join("usage").join("me.json"),
+            serde_json::json!({"at": now, "model": {"id": "claude-opus-5-5"}}).to_string(),
+        )
+        .unwrap();
         store::explicit_join(&db, "room", &origin("me"), None, now).unwrap();
         assert_eq!(
             build(&keep, &db, "room", &origin("me"), Mode::Interactive, now).unwrap(),

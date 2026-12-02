@@ -121,6 +121,12 @@ grants.command=["git -C {{worktree}} status"]
             repo,
             keep,
         };
+        fs::create_dir_all(f.keep.join("usage")).unwrap();
+        fs::write(
+            f.keep.join("usage/test-lead.json"),
+            r#"{"at":9999999999.0,"model":{"id":"claude-opus-5-5"}}"#,
+        )
+        .unwrap();
         f.call(&["join", "--provider", "claude", "--session", "test-lead"]);
         f
     }
@@ -487,7 +493,8 @@ max_live=2
     fs::write(f.keep.join("bridge.toml"), policy).unwrap();
 
     let seat_run = f.start("neon-lead", &seat_wt);
-    assert!(f.call(&["watch", &seat_run]).contains("done"));
+    let watched = f.call(&["watch", &seat_run]);
+    assert!(watched.contains("done") || watched.contains("unguarded"));
     assert!(f.root.join("seat.ps.out").exists());
     let spawned_val: Value =
         serde_json::from_str(&fs::read_to_string(f.root.join("seat.run.out")).unwrap()).unwrap();
@@ -558,7 +565,8 @@ max_live=1
     fs::write(f.keep.join("bridge.toml"), policy).unwrap();
 
     let seat_run = f.start("neon-lead", &seat_wt);
-    assert!(f.call(&["watch", &seat_run]).contains("done"));
+    let watched = f.call(&["watch", &seat_run]);
+    assert!(watched.contains("done") || watched.contains("unguarded"));
 
     let hook_case = |payload: &str| -> Value {
         let mut child = f
@@ -660,7 +668,8 @@ max_live=1
     fs::write(f.keep.join("bridge.toml"), policy).unwrap();
 
     let seat_run = f.start("neon-lead", &seat_wt);
-    assert!(f.call(&["watch", &seat_run]).contains("done"));
+    let watched = f.call(&["watch", &seat_run]);
+    assert!(watched.contains("done") || watched.contains("unguarded"));
 
     // Bind test process PID via ~/.claude/sessions/<pid>.json for `bridge lead say`.
     let sessions_dir = f.root.join(".claude/sessions");

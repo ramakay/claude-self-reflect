@@ -41,6 +41,92 @@ pub(super) struct Quotas {
     pub resets: BTreeMap<String, String>,
 }
 
+#[derive(Debug, Clone)]
+pub(super) struct QuotaReading {
+    pub weekly_left_pct: Option<f64>,
+    pub weekly_floor_pct: f64,
+    pub five_hour_left_pct: Option<f64>,
+}
+
+pub(super) fn quota_group(provider: Provider, model: Option<&str>) -> &'static str {
+    match provider {
+        Provider::Claude => "Claude",
+        Provider::Codex => "Codex",
+        Provider::Agy => model
+            .and_then(super::super::budget::agy_group)
+            .unwrap_or(gates::AGY_GEMINI),
+    }
+}
+
+fn agy_group_from_label(label_text: &str) -> Option<&'static str> {
+    if let Some(group) = super::super::budget::agy_group(label_text) {
+        return Some(group);
+    }
+    let low = label_text.to_ascii_lowercase();
+    if low.contains("claude")
+        || low.contains("opus")
+        || low.contains("sonnet")
+        || low.contains("haiku")
+        || low.contains("fable")
+        || low.contains("gpt")
+        || low.contains("astra")
+        || low.contains("sol")
+    {
+        Some(gates::AGY_CLAUDE_GPT)
+    } else {
+        None
+    }
+}
+
+pub(super) fn reading_for_model(
+    cfg: Option<&Config>,
+    keep: &Path,
+    provider: Provider,
+    model: Option<&str>,
+    now: f64,
+) -> QuotaReading {
+    let group = quota_group(provider, model);
+    let (floor, max_age) = cfg
+        .and_then(|c| {
+            c.gates.values().find_map(|g| match g {
+                Gate::Reading {
+                    group: grp,
+                    window,
+                    min_left_pct,
+                    max_age_secs,
+                } if grp == group && window == "weekly" => Some((*min_left_pct, *max_age_secs)),
+                _ => None,
+            })
+        })
+        .unwrap_or_else(|| {
+            let default_floor = match provider {
+                Provider::Agy if group == gates::AGY_GEMINI => 15.0,
+                _ => 10.0,
+            };
+            (default_floor, 3_600)
+        });
+    let weekly = gates::local_reading(keep, group, "weekly", max_age, now)
+        .filter(|r| r.resets.is_none_or(|reset| reset > now));
+    let five_hour_left_pct = if group == "Claude" {
+        crate::companion::forecast::last_of(
+            &keep.join(crate::companion::forecast::FILE),
+            "five_hour",
+        )
+        .and_then(|s| gates::checked_reading(now, max_age, s.at, 100.0 - s.used, Some(s.resets)))
+        .filter(|r| r.resets.is_none_or(|reset| reset > now))
+        .map(|r| r.left)
+    } else {
+        gates::local_reading(keep, group, "5h", max_age, now)
+            .filter(|r| r.resets.is_none_or(|reset| reset > now))
+            .map(|r| r.left)
+    };
+    QuotaReading {
+        weekly_left_pct: weekly.map(|r| r.left),
+        weekly_floor_pct: floor,
+        five_hour_left_pct,
+    }
+}
+
 fn command_floor(provider: Provider, argv: &[String]) -> Option<f64> {
     match (provider, Path::new(argv.first()?).file_name()?.to_str()?) {
         (Provider::Codex, "codex-job.sh") if argv.get(1).is_some_and(|s| s == "usage") => {
@@ -104,17 +190,20 @@ fn quotas_with(
             .get(provider.as_str())
             .cloned()
             .unwrap_or_else(|| label(provider, None));
+        let agy_group = labels
+            .get("agy")
+            .and_then(|l| agy_group_from_label(l))
+            .unwrap_or(gates::AGY_GEMINI);
         let mut names = BTreeSet::new();
         for (key, gate) in &cfg.gates {
             let applies = match gate {
                 Gate::Reading { group, window, .. } => {
                     window == "weekly"
-                        && matches!(
-                            (provider, group.as_str()),
-                            (Provider::Claude, "Claude")
-                                | (Provider::Codex, "Codex")
-                                | (Provider::Agy, "Gemini Models")
-                        )
+                        && match provider {
+                            Provider::Claude => group == "Claude",
+                            Provider::Codex => group == "Codex",
+                            Provider::Agy => group == agy_group,
+                        }
                 }
                 Gate::Command { .. } => cfg.lanes.values().any(|l| {
                     let matches_provider = matches!(

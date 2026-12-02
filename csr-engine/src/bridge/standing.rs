@@ -43,6 +43,12 @@ pub(crate) struct LeadView {
     pub mode: Mode,
     /// The live session that started a headless lead, when known.
     pub driver: Option<Origin>,
+    /// When a headless lead's lease expires (unix seconds), if recorded.
+    pub lease_until: Option<f64>,
+    /// Why the lease has that duration.
+    pub lease_source: Option<String>,
+    /// Effective term of the current lead.
+    pub term: u64,
 }
 
 /// A lead with no tty of its own (a Codex TUI on the shared daemon, or a row with no pid) is
@@ -63,7 +69,22 @@ pub(crate) fn standing(
     let Some(rec) = lead::record(keep, room)? else {
         return Ok(None);
     };
-    of_record(db, room, &rec, now).map(Some)
+    of_record_in(keep, db, room, &rec, now).map(Some)
+}
+
+/// `standing()` for a record already read, checking seat state on disk.
+pub(super) fn of_record_in(
+    keep: &Path,
+    db: &BridgeStore,
+    room: &str,
+    rec: &RoomLead,
+    now: f64,
+) -> Result<LeadView> {
+    let is_seated = lead::seat::read(keep, room)
+        .ok()
+        .flatten()
+        .is_some_and(|s| s.conversation.as_deref() == Some(rec.lead.session.as_str()));
+    of_record_with_seat(db, room, rec, now, is_seated)
 }
 
 /// `standing()` for a record already read (the take path holds it under the room lock).
@@ -72,6 +93,31 @@ pub(super) fn of_record(
     room: &str,
     rec: &RoomLead,
     now: f64,
+) -> Result<LeadView> {
+    of_record_with_seat(db, room, rec, now, false)
+}
+
+pub(super) fn last_active_of(db: &BridgeStore, room: &str, rec: &RoomLead) -> Result<f64> {
+    let row = db.session_by_id(&rec.lead.session)?;
+    let turn: Option<f64> = db.with_conn(|c| {
+        Ok(c.query_row(
+            "SELECT MAX(updated_at) FROM bridge_turns WHERE room = ?1 AND session = ?2",
+            rusqlite::params![room, rec.lead.session],
+            |r| r.get(0),
+        )?)
+    })?;
+    Ok(turn
+        .unwrap_or(rec.since)
+        .max(row.as_ref().map_or(rec.since, |r| r.last_seen))
+        .max(rec.since))
+}
+
+fn of_record_with_seat(
+    db: &BridgeStore,
+    room: &str,
+    rec: &RoomLead,
+    now: f64,
+    is_seated: bool,
 ) -> Result<LeadView> {
     let origin = rec.lead.clone();
     let row = db.session_by_id(&origin.session)?;
@@ -108,18 +154,23 @@ pub(super) fn of_record(
             None => !rec.ended && quiet < NO_DRIVER_SECS,
         },
     };
+    let in_lease = match rec.lease_until {
+        Some(until) => now < until,
+        None => quiet < NO_DRIVER_SECS,
+    };
     let mut driver = None;
     let standing = if rec.ended && mode == Mode::Interactive {
         // A person's session that ended (quit, /clear) is gone even if its process lives on.
         Standing::Gone
     } else if alive {
         Standing::Live
-    } else if mode == Mode::Interactive || quiet >= NO_DRIVER_SECS {
-        // A headless lead that ended holds the lead only while it shows a sign of life inside
-        // the quiet window. Past it the lead is gone, whatever its driver does: a live session
-        // takes the lead without --force. (10.1.4: this retires "an ended exec turn is still
-        // the lead for as long as its driver lives".)
+    } else if mode == Mode::Interactive || !in_lease {
+        // A headless lead that ended holds the lead only inside its lease (or 15-min fallback
+        // for records with no `lease_until`). Past it the lead is gone, whatever its driver does.
         Standing::Gone
+    } else if is_seated {
+        // A seated lead is driven by the daemon; it needs no separate driver session.
+        Standing::BetweenTurns
     } else {
         let found = match &rec.driver {
             Some(d) => live_session(db, &d.session)?.map(|_| Some(d.clone())),
@@ -161,10 +212,13 @@ pub(super) fn of_record(
         last_active,
         mode,
         driver,
+        lease_until: rec.lease_until,
+        lease_source: rec.lease_source.clone(),
+        term: lead::effective_term(db, room, rec),
     })
 }
 
-fn presence_mode(db: &BridgeStore, session: &str) -> Result<Option<Mode>> {
+pub(super) fn presence_mode(db: &BridgeStore, session: &str) -> Result<Option<Mode>> {
     db.with_conn(|c| {
         Ok(c.query_row(
             "SELECT mode FROM bridge_presence WHERE session = ?1",
@@ -272,22 +326,28 @@ pub(super) fn driver_from_chain(
 pub(crate) enum Verdict {
     /// The lead is live or between turns: follow it.
     Follow,
-    /// No lead, or the lead is gone, and this session is interactive: take it.
+    /// No lead, or the lead is gone, and this session is interactive and eligible: take it.
     Take,
     /// This session is the recorded lead (a resume, a clear, a compact): carry on leading.
     Resume,
     /// A headless session never takes the lead.
     HeadlessNoTake,
+    /// This session's model is worker-class or unknown and cannot lead.
+    NotEligible,
 }
 
-/// The decision for `me`, given the lead view. Pure.
-pub(crate) fn verdict(lead: Option<&LeadView>, me: &Origin, mode: Mode) -> Verdict {
+/// The decision for `me`, given the lead view and whether `me` passes the model gate. Pure.
+pub(crate) fn verdict(lead: Option<&LeadView>, me: &Origin, mode: Mode, eligible: bool) -> Verdict {
     if let Some(lead) = lead {
         if lead.origin.provider == me.provider && lead.origin.session == me.session {
             // Its own record that reads gone (it ended, or its row left) refuses lead commands
             // until it is taken back; a take of one's own record needs no --force.
             return if lead.standing == Standing::Gone {
-                Verdict::Take
+                if eligible {
+                    Verdict::Take
+                } else {
+                    Verdict::NotEligible
+                }
             } else {
                 Verdict::Resume
             };
@@ -297,7 +357,8 @@ pub(crate) fn verdict(lead: Option<&LeadView>, me: &Origin, mode: Mode) -> Verdi
         }
     }
     match mode {
-        Mode::Interactive => Verdict::Take,
+        Mode::Interactive if eligible => Verdict::Take,
+        Mode::Interactive => Verdict::NotEligible,
         Mode::Headless => Verdict::HeadlessNoTake,
     }
 }

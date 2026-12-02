@@ -51,6 +51,10 @@ pub(crate) mod store_lead; // S12 WP2: bridge_lead_terms (declared here, not in 
 pub mod team;
 mod verify;
 
+pub fn poll_lead_monitor(keep: &std::path::Path, projects: &std::path::Path, now: f64) {
+    lead::poll_once(keep, projects, now);
+}
+
 fn maintain_retention(keep: &std::path::Path, now: f64) {
     let Some(data_dir) = keep.parent() else {
         return;

@@ -46,7 +46,7 @@ pub struct Safety {
     pub loop_guard: LoopLimits,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct LoopLimits {
     pub output_tokens: u64,
@@ -163,6 +163,8 @@ pub struct Lane {
     pub builder: Option<String>,
     pub kit: String,
     pub max_live: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loop_guard: Option<LoopLimits>,
     #[serde(default)]
     pub grants: Grants,
 }

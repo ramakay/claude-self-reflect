@@ -119,6 +119,7 @@ impl Room {
             self.now,
         )
         .unwrap();
+        observe_model(&self.db, &origin, Some("gemini-4-neon-high")).unwrap();
         (
             BoundCaller {
                 room: self.key.clone(),
@@ -375,7 +376,7 @@ fn write_callback_is_refused_if_the_recorded_actor_changed() {
     current.launchers.insert(run.id.clone(), run.lead.clone());
     save(&r.keep, &r.key, &current).unwrap();
     let mut wrote = false;
-    let result = super::super::run_cli::with_write_authority(&r.keep, &run.id, &r.lead, |_| {
+    let result = super::super::run_cli::with_write_authority(&r.keep, &run.id, &r.lead, |_, _| {
         wrote = true;
         Ok(())
     });

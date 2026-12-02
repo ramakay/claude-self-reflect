@@ -377,6 +377,12 @@ grants.command=["git -C {{worktree}} status"]
             policy,
         };
         f.call(&["join", "--provider", "agy", "--session", "test-lead"]);
+        let conn = rusqlite::Connection::open(f.keep.join("bridge.db")).unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO bridge_session_models (session, model) VALUES ('test-lead', 'gemini-4-neon-high')",
+            [],
+        )
+        .unwrap();
         f
     }
     fn cli(&self) -> Command {
@@ -1855,6 +1861,12 @@ fn local_commit_rollback_preserves_unrelated_staged_work_and_handles_staging_fai
         .args(["join", "--provider", "agy", "--session", "unborn-lead"])
         .output()
         .unwrap());
+    let conn = rusqlite::Connection::open(f.keep.join("bridge.db")).unwrap();
+    conn.execute(
+        "INSERT OR REPLACE INTO bridge_session_models (session, model) VALUES ('unborn-lead', 'gemini-4-neon-high')",
+        [],
+    )
+    .unwrap();
     let out = ok(f
         .cli()
         .current_dir(&unborn)

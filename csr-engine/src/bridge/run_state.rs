@@ -418,7 +418,7 @@ fn publish_locked(
         super::MAX_SUMMARY_BYTES,
     )
     .to_owned();
-    let (event_key, data, trust) = match observed {
+    let (event_key, mut data, trust) = match observed {
         Some((key, data)) => (key, data, Trust::Observed),
         None => (
             if kind == ItemKind::Task {
@@ -430,6 +430,21 @@ fn publish_locked(
             Trust::AgentReported,
         ),
     };
+    if !agent {
+        let env_term = std::env::var("CSR_LEAD_TERM")
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(0);
+        let rec_term = room
+            .as_ref()
+            .map_or(0, |rec| super::lead::effective_term(&db, &r.room, rec));
+        let term = env_term.max(rec_term);
+        if term > 0 {
+            if let Some(obj) = data.as_object_mut() {
+                obj.insert("lead_term".into(), json!(term));
+            }
+        }
+    }
     let outcome = db.publish(
         PublishRequest {
             room: r.room.clone(),
@@ -496,7 +511,7 @@ pub fn stop(r: &Run) -> Result<()> {
 pub(super) fn stop_by_caller(keep: &Path, id: &str) -> Result<String> {
     let (line, receipt, directory) = update(keep, id, |run| {
         let _room = super::lead::room_lock(keep, &run.room, false)?;
-        super::lead::require_current(keep, &run.room)?;
+        let auth = super::lead::require_current(keep, &run.room)?;
         ensure!(run.state != "stopped", "run already stopped");
         let caller = super::lead::verified_origin(keep, &run.room);
         stop(run)?;
@@ -508,8 +523,13 @@ pub(super) fn stop_by_caller(keep: &Path, id: &str) -> Result<String> {
         run.detail = actor.description();
         run.state = "stopped".into();
         let line = format!("run {} {}", run.id, run.detail);
-        let receipt =
-            json!({"run": run.id, "state": run.state, "stopped_by": actor, "message": line});
+        let receipt = json!({
+            "run": run.id,
+            "state": run.state,
+            "lead_term": auth.term,
+            "stopped_by": actor,
+            "message": line
+        });
         run.stopped_by = Some(actor);
         Ok((line, receipt, run.directory.clone()))
     })?;

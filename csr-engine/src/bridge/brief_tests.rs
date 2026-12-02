@@ -65,7 +65,7 @@ impl Room {
         }
     }
 
-    /// Enroll `o` (alive: bound to this test process) with a presence row.
+    /// Enroll `o` (alive: bound to this test process) with a presence row and eligible model.
     fn join(&self, o: &Origin, mode: Mode, human_at: Option<f64>) {
         let (pid, start) = me_pid();
         store::explicit_join(&self.db, ROOM, o, Some((pid, start)), self.now - 5.).unwrap();
@@ -74,6 +74,22 @@ impl Room {
             .unwrap();
         if let Some(at) = human_at {
             self.db.note_presence(&o.session, mode, true, at).unwrap();
+        }
+        match o.provider {
+            Provider::Claude => {
+                fs::create_dir_all(self.keep.join("usage")).unwrap();
+                fs::write(
+                    self.keep.join("usage").join(format!("{}.json", o.session)),
+                    json!({"at": self.now, "model": {"id": "claude-opus-5-5"}}).to_string(),
+                )
+                .unwrap();
+            }
+            Provider::Codex => {
+                lead::observe_model(&self.db, o, Some("gpt-6.2-astra")).unwrap();
+            }
+            Provider::Agy => {
+                lead::observe_model(&self.db, o, Some("gemini-4-neon-high")).unwrap();
+            }
         }
     }
 
@@ -809,4 +825,152 @@ fn last_active_on_an_earlier_day_names_the_day() {
         block.contains("last prompt Wed 11-25 21:52 UTC."),
         "{block}"
     );
+}
+
+#[test]
+fn worker_model_and_unknown_model_get_not_eligible_next_line() {
+    let p = populated(false);
+    p.r.record(&p.lead, true, false, "", "interactive");
+    p.r.db.mark_session_left(&p.lead.session, p.r.now).unwrap();
+    // Worker-class Codex model (sol) cannot lead.
+    lead::observe_model(&p.r.db, &p.me, Some("gpt-6.2-sol")).unwrap();
+    let block = p.r.build(&p.me, Mode::Interactive).unwrap();
+    assert!(block.contains(
+        "Next: this session's model does not lead. Report to the lead and work on the open task."
+    ));
+    let data = view(&p.r.keep, &p.r.db, ROOM, &p.me, Mode::Interactive, p.r.now)
+        .unwrap()
+        .unwrap();
+    assert_eq!(data.verdict, Verdict::NotEligible);
+
+    // Unknown Claude model (no usage file) cannot lead.
+    let unknown_claude = p.r.origin(Provider::Claude, "unknown-claude-0000");
+    store::explicit_join(&p.r.db, ROOM, &unknown_claude, Some(me_pid()), p.r.now).unwrap();
+    p.r.db
+        .note_presence(&unknown_claude.session, Mode::Interactive, true, p.r.now)
+        .unwrap();
+    let block2 = p.r.build(&unknown_claude, Mode::Interactive).unwrap();
+    assert!(block2.contains("Next: this session's model does not lead."));
+}
+
+#[test]
+fn between_turns_lead_renders_lease_end_and_term() {
+    crate::companion::recall::with_utc_dates(|| {
+        let mut v = sample_view();
+        let l = v.lead.as_mut().unwrap();
+        l.standing = Standing::BetweenTurns;
+        l.mode = Mode::Headless;
+        l.last_active = v.read_at - 300.;
+        l.lease_until = Some(v.read_at + 600.);
+        l.lease_source = Some("default: no published TTL".into());
+        l.term = Some(7);
+        let block = render(&v);
+        assert!(block.contains("between turns (headless), lease until"));
+        assert!(block.contains("15 min after its last request; default: no published TTL"));
+        assert!(block.contains("term 7"));
+    });
+}
+
+#[test]
+fn election_aware_brief_tells_non_winner_to_follow_better_candidate() {
+    let r = Room::new();
+    let repo_dir = r._tmp.path().join("real-repo");
+    fs::create_dir_all(&repo_dir).unwrap();
+    assert!(std::process::Command::new("git")
+        .args(["init", "-q"])
+        .arg(&repo_dir)
+        .status()
+        .unwrap()
+        .success());
+    fs::write(
+        r.keep.join("bridge.toml"),
+        include_str!("../../tests/fixtures/bridge/lead.toml"),
+    )
+    .unwrap();
+    fs::write(
+        r.keep.join("agy-usage.json"),
+        json!({"at": r.now, "groups": [
+            {"name": "Gemini Models", "buckets": [{"window": "weekly", "left": 0.95}]},
+            {"name": "Codex", "buckets": [{"window": "weekly", "left": 0.35}]}
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+    let worktree = repo_dir.to_string_lossy().into_owned();
+    let me = Origin {
+        provider: Provider::Codex,
+        session: "codex-low-0000".into(),
+        worktree: worktree.clone(),
+    };
+    let better = Origin {
+        provider: Provider::Agy,
+        session: "agy-high-0000".into(),
+        worktree,
+    };
+    r.join(&me, Mode::Interactive, Some(r.now));
+    r.join(&better, Mode::Interactive, Some(r.now));
+    let block = r.build(&me, Mode::Interactive).unwrap();
+    assert!(block.contains("is the better candidate"));
+    assert!(block.contains("Take the lead if it has not taken in 10 minutes."));
+}
+
+#[test]
+fn deliver_once_renews_headless_lead_inside_lease_before_injecting_handoff() {
+    let p = populated(false);
+    let r = &p.r;
+    let headless = r.origin(Provider::Agy, "headless-lead-0000");
+    r.join(&headless, Mode::Headless, None);
+    let path = r
+        .keep
+        .join("bridge-leads")
+        .join(blake3::hash(ROOM.as_bytes()).to_hex().as_str());
+    private::ensure_dir(&r.keep.join("bridge-leads"), &r.keep).unwrap();
+    // Add a driver so `of_record_in` reads BetweenTurns/Live inside lease for this unseated headless lead.
+    let updated = json!({
+        "lead": headless,
+        "info": null,
+        "launchers": {},
+        "since": r.now - 120.,
+        "ended": true,
+        "closing_note": "",
+        "handoff": "RENEWED_HANDOFF\n[[CSR:BRIDGE]]",
+        "pending": true,
+        "announced": true,
+        "room": ROOM,
+        "available": {},
+        "checked_at": r.now - 60.,
+        "duties": {},
+        "labels": {},
+        "previous": [],
+        "observers": {},
+        "automatic": false,
+        "force_hold": false,
+        "blocked_since": null,
+        "recovering": {},
+        "mode": "headless",
+        "driver": p.owner,
+        "term": 4,
+        "lease_until": r.now + 600.,
+        "lease_source": "default: no published TTL"
+    });
+    private::write_atomic(&path, &updated.to_string(), &r.keep).unwrap();
+
+    let mut out = Vec::new();
+    assert!(deliver_once(
+        &r.keep,
+        &r.db,
+        ROOM,
+        &headless,
+        Mode::Headless,
+        r.now,
+        |b| {
+            out.push(b.to_owned());
+            true
+        }
+    ));
+    assert_eq!(out.len(), 1);
+    assert!(out[0].contains("RENEWED_HANDOFF"));
+    let after = lead::record(&r.keep, ROOM).unwrap().unwrap();
+    assert!(!after.ended);
+    assert_eq!(after.term, 4);
 }

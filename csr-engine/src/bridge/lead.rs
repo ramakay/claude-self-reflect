@@ -36,7 +36,22 @@ pub(crate) mod lease; // WP1
 pub(crate) mod policy; // WP1
 pub(crate) mod seat; // WP3
 pub(crate) use monitor::spawn_for_daemon;
+pub fn poll_once(keep: &Path, projects: &Path, now: f64) {
+    monitor::poll(keep, projects, now);
+}
 pub(super) use monitor::Duty;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(super) struct ElectionSummary {
+    pub at: f64,
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runner_up: Option<String>,
+}
+
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
 
 #[derive(Serialize, Deserialize)]
 pub(super) struct RoomLead {
@@ -79,6 +94,21 @@ pub(super) struct RoomLead {
     /// NEWSESSION1: the live session that started a headless lead, written only by `take`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) driver: Option<Origin>,
+    /// S12: monotonically increasing term number per room.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub(super) term: u64,
+    /// S12 part 2: unix seconds until which an ended headless lead holds its lease.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) lease_until: Option<f64>,
+    /// S12 part 2: explanation of the lease duration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) lease_source: Option<String>,
+    /// S12 part 3: last election outcome summary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) election: Option<ElectionSummary>,
+    /// S12 part 3: sessions recently refused a lead command (session -> unix seconds).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) wanted: BTreeMap<String, f64>,
 }
 
 fn take_lock(keep: &Path, room: &str, force: bool) -> Result<File> {
@@ -137,8 +167,72 @@ pub(crate) fn current(keep: &Path, room: &str) -> Option<LeadInfo> {
     if !scope::is_enabled(keep) {
         return None;
     }
-    let lead = record(keep, room).ok().flatten().filter(|r| !r.ended)?;
+    let lead = record(keep, room).ok().flatten()?;
+    if lead.ended {
+        let now = store::now_secs();
+        let db_path = store::default_path(keep);
+        let holds = if db_path.exists() {
+            BridgeStore::open_for_hook(&db_path)
+                .ok()
+                .and_then(|db| super::standing::of_record_in(keep, &db, room, &lead, now).ok())
+                .is_some_and(|v| v.standing == Standing::BetweenTurns)
+        } else {
+            lead.mode == Some(store::Mode::Headless)
+                && lead.lease_until.is_some_and(|until| now < until)
+        };
+        if !holds {
+            return None;
+        }
+    }
     current_info(keep, lead)
+}
+
+pub(super) fn effective_term(db: &BridgeStore, room: &str, state: &RoomLead) -> u64 {
+    let table_term = super::store_lead::latest(db, room)
+        .ok()
+        .flatten()
+        .filter(|r| r.session == state.lead.session)
+        .map_or(0, |r| r.term);
+    state.term.max(table_term)
+}
+
+pub(super) fn latest_room_term(
+    db: Option<&BridgeStore>,
+    room: &str,
+    state: Option<&RoomLead>,
+) -> u64 {
+    let rec_term = state.map_or(0, |s| s.term);
+    let table_term = db
+        .and_then(|d| super::store_lead::latest(d, room).ok().flatten())
+        .map_or(0, |r| r.term);
+    rec_term.max(table_term)
+}
+
+pub(super) fn next_room_term(
+    keep: &Path,
+    db: &BridgeStore,
+    room: &str,
+    prior: Option<&RoomLead>,
+) -> Result<u64> {
+    let db_next = db.next_lead_term(room)?;
+    let rec_next = prior.map_or(0, |p| p.term) + 1;
+    let seat_next = seat::read(keep, room).ok().flatten().map_or(0, |s| s.term) + 1;
+    Ok(db_next.max(rec_next).max(seat_next))
+}
+
+pub(super) fn next_room_term_from_keep(keep: &Path, room: &str) -> u64 {
+    let prior = record(keep, room).ok().flatten();
+    let db_path = store::default_path(keep);
+    if db_path.exists() {
+        if let Ok(db) = BridgeStore::open_for_hook(&db_path) {
+            if let Ok(t) = next_room_term(keep, &db, room, prior.as_ref()) {
+                return t;
+            }
+        }
+    }
+    let rec_next = prior.map_or(0, |p| p.term) + 1;
+    let seat_next = seat::read(keep, room).ok().flatten().map_or(0, |s| s.term) + 1;
+    rec_next.max(seat_next)
 }
 
 pub(crate) fn room_roles(
@@ -204,17 +298,61 @@ pub(crate) fn recover_origin_info(keep: &Path, origin: &Origin) -> Option<LeadIn
     identity::load_with_keep(keep, &db, None, origin).ok()
 }
 
+#[derive(Debug, Clone)]
+pub(super) struct Authority {
+    pub term: u64,
+}
+
+fn mark_wanted_caller(keep: &Path, room: &str, db: Option<&BridgeStore>) {
+    let Some(db) = db else { return };
+    let scope::BindResult::Bound(caller) = scope::bind_mcp(db) else {
+        return;
+    };
+    if caller.room != room {
+        return;
+    }
+    let now = store::now_secs();
+    let Ok(_guard) = room_lock(keep, room, true) else {
+        return;
+    };
+    if let Ok(Some(mut state)) = record(keep, room) {
+        if state.lead.session != caller.origin.session {
+            state.wanted.retain(|_, ts| now - *ts <= 900.0);
+            state.wanted.insert(caller.origin.session, now);
+            let _ = save(keep, room, &state);
+        }
+    }
+}
+
 /// Existing shells can still operate legacy rooms. After a handoff, a
 /// supervisor command must come from the process enrolled as the new lead.
-pub(super) fn require_current(keep: &Path, room: &str) -> Result<()> {
-    let Some(state) = record(keep, room)?.filter(|s| !s.handoff.is_empty()) else {
-        return Ok(());
-    };
-    ensure!(
-        !state.ended,
-        "This lead session ended. Take the lead first."
-    );
-    let db = BridgeStore::open(&store::default_path(keep))?;
+pub(super) fn require_current(keep: &Path, room: &str) -> Result<Authority> {
+    let state = record(keep, room)?;
+    let db_path = store::default_path(keep);
+    let hook_db = db_path
+        .exists()
+        .then(|| BridgeStore::open_for_hook(&db_path).ok())
+        .flatten();
+    if let Some(raw_term) = std::env::var("CSR_LEAD_TERM")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+    {
+        let env_term: u64 = raw_term.trim().parse().context("invalid CSR_LEAD_TERM")?;
+        let room_term = latest_room_term(hook_db.as_ref(), room, state.as_ref());
+        if room_term > 0 && env_term != room_term {
+            bail!("This turn belongs to lead term {env_term}. The room is at term {room_term}.");
+        }
+    }
+    if state.as_ref().is_none_or(|s| s.handoff.is_empty()) {
+        let term = latest_room_term(hook_db.as_ref(), room, state.as_ref());
+        return Ok(Authority { term });
+    }
+    let state = state.expect("checked non-empty handoff");
+    if state.ended {
+        mark_wanted_caller(keep, room, hook_db.as_ref());
+        bail!("This lead session ended. Take the lead first.");
+    }
+    let db = BridgeStore::open(&db_path)?;
     let name = state
         .info
         .as_ref()
@@ -226,13 +364,17 @@ pub(super) fn require_current(keep: &Path, room: &str) -> Result<()> {
     let session = db
         .session_by_id(&caller.origin.session)?
         .context("Unenrolled lead session.")?;
-    ensure!(
-        caller.room == room
-            && caller.origin.session == state.lead.session
-            && caller_has_ancestor(&session),
-        "{name} is the room lead."
-    );
-    Ok(())
+    if !(caller.room == room
+        && caller.origin.session == state.lead.session
+        && caller_has_ancestor(&session))
+    {
+        if caller.room == room && caller.origin.session != state.lead.session {
+            mark_wanted_caller(keep, room, Some(&db));
+        }
+        bail!("{name} is the room lead.");
+    }
+    let term = effective_term(&db, room, &state);
+    Ok(Authority { term })
 }
 
 pub(super) fn verified_origin(keep: &Path, room: &str) -> Option<Origin> {
@@ -252,14 +394,14 @@ fn caller_has_ancestor(session: &super::store::SessionRecord) -> bool {
         })
 }
 
-pub(super) fn require_cwd(keep: &Path, cwd: &Path) -> Result<()> {
+pub(super) fn require_cwd(keep: &Path, cwd: &Path) -> Result<Authority> {
     if let Some((room, _)) = scope::resolve_room(
         cwd,
         std::time::Instant::now() + std::time::Duration::from_millis(150),
     ) {
-        require_current(keep, &room)?;
+        return require_current(keep, &room);
     }
-    Ok(())
+    Ok(Authority { term: 0 })
 }
 
 fn new_record(lead: Origin, since: f64) -> RoomLead {
@@ -286,12 +428,19 @@ fn new_record(lead: Origin, since: f64) -> RoomLead {
         recovering: BTreeMap::new(),
         mode: None,
         driver: None,
+        term: 0,
+        lease_until: None,
+        lease_source: None,
+        election: None,
+        wanted: BTreeMap::new(),
     }
 }
 
 pub(super) fn register_run(keep: &Path, run: &Run) -> Result<()> {
     let _guard = room_lock(keep, &run.room, false)?;
-    let mut room = match record(keep, &run.room)? {
+    let existing = record(keep, &run.room)?;
+    let is_new = existing.is_none();
+    let mut room = match existing {
         Some(room) => room,
         None => legacy(&run_state::list(keep)?, &run.room)?
             .unwrap_or_else(|| new_record(run.lead.clone(), run.created)),
@@ -299,6 +448,17 @@ pub(super) fn register_run(keep: &Path, run: &Run) -> Result<()> {
     room.room.clone_from(&run.room);
     let db = BridgeStore::open(&store::default_path(keep))?;
     room.info = Some(identity::load_with_keep(keep, &db, None, &room.lead)?);
+    if is_new {
+        let policy = policy::Policy::load(keep)?;
+        let facts = eligible::facts(keep, &db, &room.lead, None);
+        let judgment = eligible::judge(&policy, &facts);
+        ensure!(
+            judgment.eligible && judgment.class == Some(eligible::Class::Lead),
+            "{} cannot lead: {}",
+            room.info.as_ref().map_or("Session", |i| i.label.as_str()),
+            judgment.reason
+        );
+    }
     ensure!(
         !room.ended && room.lead.session == run.lead.session,
         "{} is the room lead.",
@@ -361,14 +521,50 @@ fn legacy(runs: &[Run], room: &str) -> Result<Option<RoomLead>> {
     Ok(Some(new_record(last.lead.clone(), last.created)))
 }
 
+#[cfg(test)]
 fn check_idle(db: &BridgeStore, room: &str, previous: &RoomLead, now: f64) -> Result<()> {
+    check_idle_in(None, db, room, previous, now)
+}
+
+fn check_idle_in(
+    keep: Option<&Path>,
+    db: &BridgeStore,
+    room: &str,
+    previous: &RoomLead,
+    now: f64,
+) -> Result<()> {
     // NEWSESSION1: a gone lead is taken; a headless lead between turns is followed.
-    let view = super::standing::of_record(db, room, previous, now)?;
+    let view = match keep {
+        Some(k) => super::standing::of_record_in(k, db, room, previous, now)?,
+        None => super::standing::of_record(db, room, previous, now)?,
+    };
     match view.standing {
         Standing::Gone => return Ok(()),
         Standing::BetweenTurns => {
-            // `of_record` reads BetweenTurns only inside the 15-minute quiet window, so the
-            // wait below is never zero or negative.
+            if let Some(until) = previous.lease_until {
+                let wait = ((until - now).max(0.) / 60.).ceil().max(1.) as u64;
+                let mins = ((until - view.last_active).max(0.) / 60.).round().max(1.) as u64;
+                let until_clock = crate::companion::recall::date(until, "%H:%M %Z");
+                let source_part = previous
+                    .lease_source
+                    .as_deref()
+                    .map(|s| format!("; {s}"))
+                    .unwrap_or_default();
+                let term_part = if view.term > 0 {
+                    format!(", term {}", view.term)
+                } else {
+                    String::new()
+                };
+                let driver_part = view
+                    .driver
+                    .map(|d| format!(" (driven by {})", identity::harness(d.provider)))
+                    .unwrap_or_default();
+                bail!(
+                    "{} is leading and is between turns{driver_part}, lease until {until_clock} ({mins} min after its last request{source_part}){term_part}. \
+                     Follow it, or take the lead with --force. A plain take works once the lease ends (about {wait} min more).",
+                    view.label,
+                )
+            }
             let wait = ((900. - (now - view.last_active).max(0.)) / 60.)
                 .ceil()
                 .max(1.) as u64;
@@ -455,6 +651,17 @@ pub(crate) fn take(
     // NEWSESSION1: a headless session (codex exec, agy -p, claude -p) takes only when told to.
     let taker =
         super::standing::caller_mode(db, caller.origin.provider, &caller.origin.session, host.pid)?;
+    // S12 part 2b: model capability gate (rung >= 4); --force never bypasses the gate.
+    let policy = policy::Policy::load(keep)?;
+    let _ = identity::recover_claude_with_keep(db, Some(keep), Some(projects), &caller.origin);
+    let taker_facts = eligible::facts(keep, db, &caller.origin, None);
+    let taker_judgment = eligible::judge(&policy, &taker_facts);
+    if !taker_judgment.eligible || taker_judgment.class != Some(eligible::Class::Lead) {
+        let who = identity::load_with_keep(keep, db, Some(projects), &caller.origin)
+            .map(|i| i.label)
+            .unwrap_or_else(|_| label(caller.origin.provider, taker_facts.model.as_deref()));
+        bail!("{who} cannot lead: {}", taker_judgment.reason);
+    }
     let now = store::now_secs();
     let prior = match record(keep, &caller.room)? {
         Some(state) => Some(state),
@@ -485,7 +692,7 @@ pub(crate) fn take(
             return Ok(state.handoff);
         }
         if !force && old.lead.session != caller.origin.session {
-            check_idle(db, &caller.room, old, now)?;
+            check_idle_in(Some(keep), db, &caller.room, old, now)?;
         }
     }
     drop(guard);
@@ -512,7 +719,10 @@ pub(crate) fn take(
     }
     // An unknown meter refuses only while the old lead still stands (NEWSESSION1).
     let lead_gone = match &prior {
-        Some(p) => super::standing::of_record(db, &caller.room, p, now)?.standing == Standing::Gone,
+        Some(p) => {
+            super::standing::of_record_in(keep, db, &caller.room, p, now)?.standing
+                == Standing::Gone
+        }
         None => true,
     };
     let quotas = report::quotas(&cfg, keep, Some(caller.origin.provider), &labels, lead_gone)?;
@@ -522,17 +732,72 @@ pub(crate) fn take(
         }
         store::Mode::Interactive => None,
     };
+    let cands = candidates::gather(
+        keep,
+        db,
+        &caller.room,
+        Some(&cfg),
+        &policy,
+        &candidates::GatherOpts {
+            now,
+            automatic: false,
+            include_incumbent: false,
+            exclude_sessions: &[],
+            exclude_seat_lanes: &[],
+        },
+    )
+    .ok();
     let guard = room_lock(keep, &caller.room, !force)?;
     let runs = run_state::list(keep)?;
     let latest = match record(keep, &caller.room)? {
         Some(s) => Some(s),
         None => legacy(&runs, &caller.room)?,
     };
-    let version = |s: &RoomLead| (s.lead.session.clone(), s.since.to_bits());
+    let version = |s: &RoomLead| (s.lead.session.clone(), s.since.to_bits(), s.term);
     ensure!(
         prior.as_ref().map(version) == latest.as_ref().map(version),
         "Room leadership changed. Try again."
     );
+    let next_term = next_room_term(keep, db, &caller.room, latest.as_ref())?;
+    let election_outcome = cands.as_deref().map(|list| {
+        (
+            list,
+            election::elect(list, &policy, election::seed(&caller.room, next_term)),
+        )
+    });
+    let scores_json = election_outcome
+        .as_ref()
+        .and_then(|(_, outcome)| election::scores_json(outcome).ok());
+    let mut runner_up: Option<String> = None;
+    let mut note_line = String::new();
+    if let Some((list, outcome)) = &election_outcome {
+        runner_up = outcome
+            .ranked
+            .iter()
+            .filter(|r| r.scores.is_some() && Some(r.index) != outcome.winner)
+            .map(|r| r.label.clone())
+            .next();
+        if let Some(w_idx) = outcome.winner {
+            let winner = &list[w_idx];
+            let is_caller = winner
+                .origin
+                .as_ref()
+                .is_some_and(|o| o.session == caller.origin.session);
+            if !is_caller {
+                if let Some(lane) = &winner.seat_lane {
+                    note_line = format!(
+                        "\nTaken, term {next_term}. Note: {} ranked first ({}). Hand over with `bridge run {lane} --brief <FILE> --worktree <W>`.",
+                        winner.label, outcome.reason
+                    );
+                } else {
+                    note_line = format!(
+                        "\nTaken, term {next_term}. Note: {} ranked first ({}).",
+                        winner.label, outcome.reason
+                    );
+                }
+            }
+        }
+    }
     let old = latest.as_ref().map(|r| &r.lead);
     let old_name = old
         .map(|o| identity::load(db, o))
@@ -540,11 +805,32 @@ pub(crate) fn take(
         .map(|i| i.label)
         .unwrap_or_else(|| "unassigned".into());
     let info = identity::load(db, &caller.origin)?;
+    let reason_text = if force {
+        "forced manual take".to_owned()
+    } else if latest.is_none() {
+        "initial take".to_owned()
+    } else {
+        "manual take (previous lead gone)".to_owned()
+    };
     let message = format!(
-        "Lead moved from {old_name} to {} at {}.",
+        "Lead moved from {old_name} to {} at {}, term {next_term}: {reason_text}.",
         info.label,
         gates::time(&cfg.defaults.timezone)?
     );
+    let gap_secs = match &latest {
+        Some(old_rec) => {
+            let old_view = super::standing::of_record_in(keep, db, &caller.room, old_rec, now)?;
+            if old_view.standing == Standing::Gone {
+                let acting_until = old_rec
+                    .lease_until
+                    .map_or(old_view.last_active, |u| u.max(old_view.last_active));
+                Some((now - acting_until).max(0.0))
+            } else {
+                None
+            }
+        }
+        None => None,
+    };
     let transfer = Transfer {
         keep,
         projects,
@@ -557,11 +843,26 @@ pub(crate) fn take(
         force,
         taker,
         driver,
+        meta: ElectionMeta {
+            how: if force { "force" } else { "manual" },
+            reason: reason_text,
+            runner_up,
+            scores_json,
+            gap_secs,
+        },
     };
     let state = transfer.record(now, labels, quotas, &message, mode)?;
     drop(guard);
     sync_states(keep, &runs, &state)?;
-    Ok(state.handoff)
+    Ok(format!("{}{note_line}", state.handoff))
+}
+
+struct ElectionMeta {
+    how: &'static str,
+    reason: String,
+    runner_up: Option<String>,
+    scores_json: Option<String>,
+    gap_secs: Option<f64>,
 }
 
 enum TakeMode {
@@ -569,9 +870,11 @@ enum TakeMode {
         force: bool,
         taker: store::Mode,
         driver: Option<Origin>,
+        meta: ElectionMeta,
     },
     Automatic {
         recovery_at: f64,
+        meta: ElectionMeta,
     },
 }
 
@@ -611,8 +914,10 @@ impl Transfer<'_> {
             keep,
             projects,
         )?;
+        let term = next_room_term(keep, db, &caller.room, prior.as_ref())?;
         let mut state = new_record(caller.origin.clone(), now);
         state.room.clone_from(&caller.room);
+        state.term = term;
         state.info = Some(identity::load_with_keep(
             keep,
             db,
@@ -644,11 +949,12 @@ impl Transfer<'_> {
         }
         state.pending = true;
         state.handoff = report;
-        match mode {
+        let (lead_mode, meta) = match mode {
             TakeMode::Manual {
                 force,
                 taker,
                 driver,
+                meta,
             } => {
                 state.force_hold = force;
                 state.mode = Some(taker);
@@ -657,10 +963,11 @@ impl Transfer<'_> {
                     .as_ref()
                     .filter(|s| !force && s.lead.session != caller.origin.session)
                 {
-                    check_idle(db, &caller.room, old, store::now_secs())?;
+                    check_idle_in(Some(keep), db, &caller.room, old, store::now_secs())?;
                 }
+                (taker, meta)
             }
-            TakeMode::Automatic { recovery_at } => {
+            TakeMode::Automatic { recovery_at, meta } => {
                 let previous = prior
                     .as_ref()
                     .context("Automatic handoff requires a room lead")?;
@@ -674,9 +981,41 @@ impl Transfer<'_> {
                     .recovering
                     .insert(previous.lead.provider.as_str().into(), recovery_at);
                 state.automatic = true;
+                let taker_mode = super::standing::presence_mode(db, &caller.origin.session)?
+                    .unwrap_or(store::Mode::Interactive);
+                state.mode = Some(taker_mode);
+                (taker_mode, meta)
             }
-        }
+        };
+        state.election = Some(ElectionSummary {
+            at: now,
+            reason: meta.reason.clone(),
+            runner_up: meta.runner_up,
+        });
         save(keep, &caller.room, &state)?;
+        let facts = eligible::facts(keep, db, &caller.origin, None);
+        let term_row = super::store_lead::LeadTermRow {
+            room: caller.room.clone(),
+            term,
+            session: caller.origin.session.clone(),
+            provider: caller.origin.provider,
+            model: facts.model,
+            effort: facts.effort,
+            mode: lead_mode,
+            seat_lane: None,
+            how: meta.how.to_owned(),
+            reason: meta.reason,
+            scores: meta.scores_json,
+            at: now,
+            gap_secs: meta.gap_secs,
+            handoff_tokens: None,
+            handoff_cache_read_tokens: None,
+            runs_finished: 0,
+            accept_secs: Vec::new(),
+        };
+        if let Err(err) = super::store_lead::log(db, &term_row) {
+            tracing::debug!(error = %store::safe_err(&err), "bridge_lead_terms log skipped");
+        }
         announce(keep, db, caller, &mut state, runs)?;
         Ok(state)
     }
@@ -919,7 +1258,69 @@ pub(crate) fn ended(keep: &Path, room: &str, sid: &str) -> Result<()> {
         state.closing_note.push('\n');
         state.closing_note.push_str(duty);
     }
+    let is_seat = seat::read(keep, room)
+        .ok()
+        .flatten()
+        .is_some_and(|s| s.conversation.as_deref() == Some(sid));
+    let mode = state
+        .mode
+        .or_else(|| super::standing::presence_mode(&db, sid).ok().flatten())
+        .unwrap_or(if is_seat {
+            store::Mode::Headless
+        } else {
+            match state.lead.provider {
+                Provider::Claude => store::Mode::Interactive,
+                Provider::Codex | Provider::Agy => store::Mode::Headless,
+            }
+        });
     state.ended = true;
-    state.pending = false;
+    if mode == store::Mode::Headless {
+        let policy = policy::Policy::load(keep).unwrap_or_default();
+        let class = if state.lead.provider == Provider::Claude {
+            lease::claude_cache_class(keep, sid)
+        } else {
+            lease::CacheClass::Unknown
+        };
+        let lease_len = lease::length(&policy, state.lead.provider, class);
+        let last_active = super::standing::last_active_of(&db, room, &state).unwrap_or(state.since);
+        state.mode = Some(store::Mode::Headless);
+        state.lease_until = Some(last_active + lease_len.secs);
+        state.lease_source = Some(lease_len.source.to_owned());
+    } else {
+        state.lease_until = None;
+        state.lease_source = None;
+        state.pending = false;
+    }
     save(keep, room, &state)
+}
+
+/// Reopen an ended headless lead record inside its lease (same term, same `since`).
+pub(crate) fn renew(keep: &Path, room: &str, origin: &Origin, now: f64) -> Result<bool> {
+    if !scope::is_enabled(keep) {
+        return Ok(false);
+    }
+    let matches_ended = |s: &RoomLead| {
+        s.ended && s.lead.session == origin.session && s.lead.provider == origin.provider
+    };
+    if !record(keep, room)?.as_ref().is_some_and(matches_ended) {
+        return Ok(false);
+    }
+    let _guard = room_lock(keep, room, true)?;
+    let Some(mut state) = record(keep, room)?.filter(matches_ended) else {
+        return Ok(false);
+    };
+    if state.lease_until.is_some_and(|until| now >= until) {
+        return Ok(false);
+    }
+    let db = BridgeStore::open_for_hook(&store::default_path(keep))?;
+    let view = super::standing::of_record_in(keep, &db, room, &state, now)?;
+    if view.mode != store::Mode::Headless || view.standing == Standing::Gone {
+        return Ok(false);
+    }
+    state.ended = false;
+    state.lease_until = None;
+    state.lease_source = None;
+    state.blocked_since = None;
+    save(keep, room, &state)?;
+    Ok(true)
 }

@@ -200,6 +200,7 @@ fn sample_seat() -> Seat {
         reported_runs: BTreeMap::new(),
         denied_notified_attempt: 0,
         needs_election: false,
+        pending_election: None,
     }
 }
 

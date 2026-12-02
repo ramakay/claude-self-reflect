@@ -317,6 +317,59 @@ fn run_status(keep: &std::path::Path, cwd: Option<&std::path::Path>, as_json: bo
         Err(error) => return Err(error.into()),
     };
 
+    let (lead_view, lead_rec, seat_rec) = if let Some((r, _)) = &room {
+        let rec = super::lead::record(keep, r).ok().flatten();
+        let seat = super::lead::seat::read(keep, r).ok().flatten();
+        let view = rec.as_ref().and_then(|rec| {
+            db_path
+                .exists()
+                .then(|| BridgeStore::open_for_hook(&db_path).ok())
+                .flatten()
+                .and_then(|db| super::standing::of_record_in(keep, &db, r, rec, now).ok())
+        });
+        (view, rec, seat)
+    } else {
+        (None, None, None)
+    };
+
+    let lead_json = lead_rec.as_ref().map(|rec| {
+        let standing = lead_view.as_ref().map(|v| v.standing);
+        let term = lead_view.as_ref().map_or(rec.term, |v| v.term);
+        let label = lead_view
+            .as_ref()
+            .map(|v| v.label.clone())
+            .or_else(|| rec.info.as_ref().map(|i| i.label.clone()))
+            .unwrap_or_else(|| super::lead::label(rec.lead.provider, None));
+        json!({
+            "session": rec.lead.session,
+            "provider": rec.lead.provider,
+            "label": label,
+            "standing": standing,
+            "mode": lead_view.as_ref().map(|v| v.mode).or(rec.mode),
+            "term": term,
+            "lease_until": rec.lease_until,
+            "lease_source": rec.lease_source,
+            "last_election": rec.election,
+        })
+    });
+    let seat_json = seat_rec.as_ref().map(|s| {
+        let wakes_1h = s
+            .wakes
+            .iter()
+            .filter(|&&ts| ts <= now && now - ts < 3600.0)
+            .count();
+        json!({
+            "lane": s.lane,
+            "run": s.run,
+            "conversation": s.conversation,
+            "term": s.term,
+            "last_wake": s.last_wake,
+            "wakes_last_hour": wakes_1h,
+            "paused": s.paused,
+            "pause_reason": s.pause_reason,
+        })
+    });
+
     if as_json {
         let out = json!({
             "enabled": enabled,
@@ -332,6 +385,8 @@ fn run_status(keep: &std::path::Path, cwd: Option<&std::path::Path>, as_json: bo
             "stop_blocks": stop_blocks,
             "db_bytes": db_bytes,
             "agy": agy,
+            "lead": lead_json,
+            "seat": seat_json,
         });
         println!("{}", serde_json::to_string_pretty(&out)?);
     } else {
@@ -352,6 +407,65 @@ fn run_status(keep: &std::path::Path, cwd: Option<&std::path::Path>, as_json: bo
             println!("  room: {r} ({w}) — {room_peers} active peer(s)");
         } else {
             println!("  room: none (not inside a git repository or a named folder)");
+        }
+        if let Some(rec) = &lead_rec {
+            let label = lead_view
+                .as_ref()
+                .map(|v| v.label.as_str())
+                .or_else(|| rec.info.as_ref().map(|i| i.label.as_str()))
+                .unwrap_or("unknown");
+            let standing_str = match lead_view.as_ref().map(|v| v.standing) {
+                Some(super::standing::Standing::Live) => "live",
+                Some(super::standing::Standing::BetweenTurns) => "between turns",
+                Some(super::standing::Standing::Gone) => "gone",
+                None if rec.ended => "ended",
+                None => "live",
+            };
+            let term = lead_view.as_ref().map_or(rec.term, |v| v.term);
+            let term_part = if term > 0 {
+                format!(", term {term}")
+            } else {
+                String::new()
+            };
+            let lease_part = if lead_view
+                .as_ref()
+                .is_some_and(|v| v.standing == super::standing::Standing::BetweenTurns)
+            {
+                rec.lease_until
+                    .and_then(super::gates::pacific_time_at)
+                    .map(|t| format!(", lease until {t}"))
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+            println!("  lead: {label} ({standing_str}{term_part}{lease_part})");
+            if let Some(elec) = &rec.election {
+                println!("  last election: {}", elec.reason);
+            }
+        }
+        if let Some(s) = &seat_rec {
+            let wakes_1h = s
+                .wakes
+                .iter()
+                .filter(|&&ts| ts <= now && now - ts < 3600.0)
+                .count();
+            let last_wake_str = if s.last_wake > 0.0 {
+                super::gates::pacific_time_at(s.last_wake).unwrap_or_else(|| "unknown".into())
+            } else {
+                "never".into()
+            };
+            let pause_part = if s.paused {
+                format!(
+                    ", paused ({})",
+                    s.pause_reason.as_deref().unwrap_or("manual/cap")
+                )
+            } else {
+                String::new()
+            };
+            println!(
+                "  lead seat: {} (run {}, term {}, last wake {}, {} wake(s) in last hour{})",
+                s.lane, s.run, s.term, last_wake_str, wakes_1h, pause_part
+            );
         }
         println!(
             "  store: {sessions} active session(s), {items} item(s), {pending} pending, {stop_blocks} stop block(s)"

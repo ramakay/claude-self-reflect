@@ -302,6 +302,7 @@ pub(crate) fn ps_row(rec: &AgentRecord, now: f64) -> Value {
         "kind": "subagent",
         "lane": "subagent",
         "run": rec.key.agent_id,
+        "seat": false,
         "lead": {
             "provider": provider,
             "session": rec.key.parent_session,

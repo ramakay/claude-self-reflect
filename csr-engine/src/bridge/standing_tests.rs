@@ -153,6 +153,7 @@ impl Room {
         let (pid, start) = me();
         store::explicit_join(&self.db, ROOM, &origin, Some((pid, start)), self.now).unwrap();
         self.db.note_presence(sid, mode, true, self.now).unwrap();
+        lead::observe_model(&self.db, &origin, Some("gemini-4-neon-high")).unwrap();
         let process = scope::proc_info(pid).unwrap();
         (
             BoundCaller {
@@ -181,6 +182,9 @@ fn view(origin: &Origin, standing: Standing) -> LeadView {
         last_active: 0.,
         mode: Mode::Interactive,
         driver: None,
+        lease_until: None,
+        lease_source: None,
+        term: 0,
     }
 }
 
@@ -199,25 +203,36 @@ fn verdict_table_follows_live_and_between_takes_gone_resumes_self_and_never_take
         view(&lead, Standing::Gone),
     );
     for who in [Mode::Interactive, Mode::Headless] {
-        assert_eq!(verdict(Some(&live), &other, who), Verdict::Follow);
-        assert_eq!(verdict(Some(&between), &other, who), Verdict::Follow);
+        assert_eq!(verdict(Some(&live), &other, who, true), Verdict::Follow);
+        assert_eq!(verdict(Some(&between), &other, who, true), Verdict::Follow);
         // The recorded lead itself carries on (resume, clear, compact). Its own record that reads
         // gone (ended, row left) refuses lead commands ("Take the lead first"), so it takes it
         // back; that take needs no --force, headless or not.
-        assert_eq!(verdict(Some(&live), &lead, who), Verdict::Resume);
-        assert_eq!(verdict(Some(&gone), &lead, who), Verdict::Take);
+        assert_eq!(verdict(Some(&live), &lead, who, true), Verdict::Resume);
+        assert_eq!(verdict(Some(&gone), &lead, who, true), Verdict::Take);
     }
     assert_eq!(
-        verdict(Some(&gone), &other, Mode::Interactive),
+        verdict(Some(&gone), &other, Mode::Interactive, true),
         Verdict::Take
     );
-    assert_eq!(verdict(None, &other, Mode::Interactive), Verdict::Take);
     assert_eq!(
-        verdict(Some(&gone), &other, Mode::Headless),
+        verdict(None, &other, Mode::Interactive, true),
+        Verdict::Take
+    );
+    assert_eq!(
+        verdict(Some(&gone), &other, Mode::Interactive, false),
+        Verdict::NotEligible
+    );
+    assert_eq!(
+        verdict(None, &other, Mode::Interactive, false),
+        Verdict::NotEligible
+    );
+    assert_eq!(
+        verdict(Some(&gone), &other, Mode::Headless, true),
         Verdict::HeadlessNoTake
     );
     assert_eq!(
-        verdict(None, &other, Mode::Headless),
+        verdict(None, &other, Mode::Headless, true),
         Verdict::HeadlessNoTake
     );
 }
@@ -463,7 +478,7 @@ fn the_verdict_flips_from_follow_to_take_when_a_headless_lead_passes_the_window(
             json!({"mode": "headless", "driver": driver}),
         );
         let other = r.origin(Provider::Claude, "new-tui");
-        verdict(r.view().as_ref(), &other, Mode::Interactive)
+        verdict(r.view().as_ref(), &other, Mode::Interactive, true)
     };
     assert_eq!(verdict_at(5. * MIN), Verdict::Follow);
     assert_eq!(verdict_at(3. * HOUR), Verdict::Take);
@@ -934,8 +949,11 @@ fn an_ended_exec_turn_is_still_the_lead_not_gone() {
     r.write(&lead, r.now - HOUR, true, &[], json!({"mode": "headless"}));
     let v = r.view().unwrap();
     assert_eq!(v.standing, Standing::Live);
-    assert_eq!(verdict(Some(&v), &lead, Mode::Headless), Verdict::Resume);
-    let follow = verdict(Some(&v), &other, Mode::Interactive);
+    assert_eq!(
+        verdict(Some(&v), &lead, Mode::Headless, true),
+        Verdict::Resume
+    );
+    let follow = verdict(Some(&v), &other, Mode::Interactive, true);
     assert_eq!(follow, Verdict::Follow);
     // Between turns: the exec process is gone, its driver lives, it ended 5 minutes ago.
     let r = Room::new(false);
@@ -946,8 +964,11 @@ fn an_ended_exec_turn_is_still_the_lead_not_gone() {
     r.write(&lead, r.now - 5. * MIN, true, &[], extra);
     let v = r.view().unwrap();
     assert_eq!(v.standing, Standing::BetweenTurns);
-    assert_eq!(verdict(Some(&v), &lead, Mode::Headless), Verdict::Resume);
-    let follow = verdict(Some(&v), &other, Mode::Interactive);
+    assert_eq!(
+        verdict(Some(&v), &lead, Mode::Headless, true),
+        Verdict::Resume
+    );
+    let follow = verdict(Some(&v), &other, Mode::Interactive, true);
     assert_eq!(follow, Verdict::Follow);
 }
 
@@ -1079,4 +1100,249 @@ fn rows_sharing_one_daemon_pid_are_judged_by_their_own_sign_of_life() {
     store::explicit_join(&r.db, ROOM, &other, Some(d.bound()), r.now).unwrap();
     assert_eq!(r.view().unwrap().origin, lead);
     assert_eq!(r.view().unwrap().standing, Standing::Gone);
+}
+
+// ---- S12 WP4: lease lifecycle, seated standing, renew, model gate, term fence ---------------
+
+#[test]
+fn lease_is_between_turns_before_expiry_and_gone_after_expiry() {
+    let r = Room::new(false);
+    let lead = r.origin(Provider::Claude, "headless-claude");
+    let driver = r.origin(Provider::Codex, "driver");
+    let last_req = r.now - 30. * MIN;
+    let lease_until = last_req + 3_600.;
+    r.enroll(&lead, false, last_req);
+    r.enroll(&driver, true, r.now - 10.);
+    r.write(
+        &lead,
+        last_req,
+        true,
+        &[],
+        json!({
+            "mode": "headless",
+            "driver": driver,
+            "lease_until": lease_until,
+            "lease_source": "transcript: 1h cache"
+        }),
+    );
+    let before = standing(&r.keep, &r.db, ROOM, lease_until - 1.0)
+        .unwrap()
+        .unwrap();
+    assert_eq!(before.standing, Standing::BetweenTurns);
+    assert_eq!(before.lease_until, Some(lease_until));
+    let after = standing(&r.keep, &r.db, ROOM, lease_until + 1.0)
+        .unwrap()
+        .unwrap();
+    assert_eq!(after.standing, Standing::Gone);
+}
+
+#[test]
+fn seated_lead_with_no_driver_session_holds_the_lease_and_unseated_dead_driver_does_not() {
+    let r = Room::new(false);
+    let seat_conv = r.origin(Provider::Agy, "seat-conv-1");
+    let lease_until = r.now + 600.;
+    r.enroll(&seat_conv, false, r.now - 60.);
+    r.write(
+        &seat_conv,
+        r.now - 60.,
+        true,
+        &[],
+        json!({
+            "mode": "headless",
+            "lease_until": lease_until,
+            "lease_source": "default: no published TTL"
+        }),
+    );
+    lead::seat::write(
+        &r.keep,
+        ROOM,
+        &lead::seat::Seat {
+            run: "run-seat-1".into(),
+            lane: "neon-lead".into(),
+            conversation: Some(seat_conv.session.clone()),
+            term: 1,
+            last_wake: r.now - 60.,
+            wakes: Vec::new(),
+            failures: 0,
+            paused: false,
+            pause_reason: None,
+            wake_attempt: 1,
+            pending_asks: Vec::new(),
+            reported_runs: Default::default(),
+            denied_notified_attempt: 0,
+            needs_election: false,
+            pending_election: None,
+        },
+    )
+    .unwrap();
+    let v = standing(&r.keep, &r.db, ROOM, r.now).unwrap().unwrap();
+    assert_eq!(v.standing, Standing::BetweenTurns);
+    assert_eq!(v.driver, None);
+    assert!(lead::current(&r.keep, ROOM).is_some());
+
+    // Unseated headless lead with a dead driver reads Gone even inside the lease.
+    let r2 = Room::new(false);
+    let unseated = r2.origin(Provider::Codex, "unseated-exec");
+    let dead_driver = r2.origin(Provider::Claude, "dead-driver");
+    r2.enroll(&unseated, false, r2.now - 60.);
+    r2.enroll(&dead_driver, false, r2.now - 60.);
+    r2.write(
+        &unseated,
+        r2.now - 60.,
+        true,
+        &[],
+        json!({
+            "mode": "headless",
+            "driver": dead_driver,
+            "lease_until": r2.now + 600.
+        }),
+    );
+    assert_eq!(r2.view().unwrap().standing, Standing::Gone);
+    assert!(lead::current(&r2.keep, ROOM).is_none());
+}
+
+#[test]
+fn renew_reopens_headless_lead_inside_lease_keeps_term_and_since_and_injects_handoff() {
+    let r = Room::new(false);
+    let seat_conv = r.origin(Provider::Agy, "seat-conv-renew");
+    let driver = r.origin(Provider::Claude, "driver");
+    let since = r.now - 120.;
+    let lease_until = r.now + 600.;
+    r.enroll(&seat_conv, false, r.now - 60.);
+    r.enroll(&driver, true, r.now - 10.);
+    r.write(
+        &seat_conv,
+        since,
+        true,
+        &[],
+        json!({
+            "mode": "headless",
+            "driver": driver,
+            "term": 7,
+            "pending": true,
+            "handoff": "HANDOFF_BODY\n[[CSR:BRIDGE]]",
+            "lease_until": lease_until,
+            "lease_source": "default: no published TTL"
+        }),
+    );
+    // Past lease: renew does nothing.
+    assert!(!lead::renew(&r.keep, ROOM, &seat_conv, lease_until + 5.0).unwrap());
+    // Wrong session: renew does nothing.
+    let other = r.origin(Provider::Agy, "other-session");
+    assert!(!lead::renew(&r.keep, ROOM, &other, r.now).unwrap());
+    // Inside lease for the recorded headless lead: reopens and preserves term & since.
+    assert!(lead::renew(&r.keep, ROOM, &seat_conv, r.now).unwrap());
+    let rec = lead::record(&r.keep, ROOM).unwrap().unwrap();
+    assert!(!rec.ended);
+    assert_eq!(rec.term, 7);
+    assert!((rec.since - since).abs() < 1e-6);
+    assert!(rec.lease_until.is_none());
+    // Now inject delivers the pending handoff.
+    let mut delivered = String::new();
+    assert!(lead::inject(&r.keep, ROOM, &seat_conv, |b| {
+        delivered = b.to_owned();
+        true
+    }));
+    assert!(delivered.contains("HANDOFF_BODY"));
+
+    // Interactive lead that ended is never renewed.
+    let r2 = Room::new(false);
+    let interactive = r2.origin(Provider::Claude, "interactive-ended");
+    r2.enroll(&interactive, true, r2.now - 30.);
+    r2.write(
+        &interactive,
+        r2.now - 60.,
+        true,
+        &[],
+        json!({"mode": "interactive", "lease_until": r2.now + 600.}),
+    );
+    assert!(!lead::renew(&r2.keep, ROOM, &interactive, r2.now).unwrap());
+}
+
+#[test]
+fn model_gate_blocks_worker_and_unknown_models_even_with_force_and_register_run() {
+    let r = Room::new(true);
+    let worker_model = r.taker("sonnet-taker", Mode::Interactive);
+    lead::observe_model(&r.db, &worker_model.0.origin, Some("claude-sonnet-5-5")).unwrap();
+    // Remove observed neon model? Wait: `taker()` observed neon on Agy; switch to `claude` or observe `gemini-4-hydrogen-high` on Agy.
+    lead::observe_model(
+        &r.db,
+        &worker_model.0.origin,
+        Some("gemini-4-hydrogen-high"),
+    )
+    .unwrap();
+    assert!(r.take(&worker_model, false).is_err());
+    assert!(r.take(&worker_model, true).is_err());
+    assert!(!r.record_path().exists());
+
+    // Unknown model on Claude (no usage file, no transcript) is also refused even with --force.
+    let unknown = r.origin(Provider::Claude, "unknown-claude");
+    let (pid, start) = me();
+    store::explicit_join(&r.db, ROOM, &unknown, Some((pid, start)), r.now).unwrap();
+    r.db.note_presence(&unknown.session, Mode::Interactive, true, r.now)
+        .unwrap();
+    let proc_info = scope::proc_info(pid).unwrap();
+    let caller = (
+        BoundCaller {
+            room: ROOM.into(),
+            origin: unknown,
+        },
+        vec![ProcInfo {
+            comm: "claude".into(),
+            ..proc_info
+        }],
+    );
+    assert!(r.take(&caller, false).is_err());
+    assert!(r.take(&caller, true).is_err());
+
+    // Eligible taker succeeds and logs a bridge_lead_terms row.
+    let ok_taker = r.taker("good-neon", Mode::Interactive);
+    assert!(r.take(&ok_taker, false).is_ok());
+    let latest = crate::bridge::store_lead::latest(&r.db, ROOM)
+        .unwrap()
+        .unwrap();
+    assert_eq!(latest.session, "good-neon");
+    assert_eq!(latest.term, 1);
+    assert_eq!(latest.how, "manual");
+
+    // register_run on a fresh room enforces the model gate too.
+    let r2 = Room::new(true);
+    let bad_lead = r2.origin(Provider::Agy, "bad-lead");
+    r2.enroll(&bad_lead, true, r2.now);
+    lead::observe_model(&r2.db, &bad_lead, Some("gemini-2-flash")).unwrap();
+    let run_id = uuid::Uuid::new_v4().to_string();
+    let run: crate::bridge::run_state::Run = serde_json::from_value(json!({
+        "id": run_id, "room": ROOM, "lead": bad_lead, "worktree": r2.repo,
+        "directory": r2.keep.join(&run_id), "lane": "fixture", "provider": "agy",
+        "label": "fixture", "model": "neon", "created": r2.now, "task_key": "test",
+        "conversation": null, "pid": 0, "start": 0,
+        "argv": "", "state": "starting", "detail": "", "last_item": "", "grants": [],
+        "before": [], "after": [], "attempt": 0
+    }))
+    .unwrap();
+    let err = lead::register_run(&r2.keep, &run).unwrap_err().to_string();
+    assert!(err.contains("cannot lead"));
+}
+
+#[test]
+fn term_fence_refuses_stale_csr_lead_term() {
+    let r = Room::new(false);
+    let lead = r.origin(Provider::Agy, "term8-lead");
+    r.enroll(&lead, true, r.now);
+    r.write(
+        &lead,
+        r.now,
+        false,
+        &[],
+        json!({"handoff": "Term 8 handoff", "term": 8}),
+    );
+    let prior = std::env::var_os("CSR_LEAD_TERM");
+    std::env::set_var("CSR_LEAD_TERM", "7");
+    let res = lead::require_current(&r.keep, ROOM);
+    match prior {
+        Some(v) => std::env::set_var("CSR_LEAD_TERM", v),
+        None => std::env::remove_var("CSR_LEAD_TERM"),
+    }
+    let msg = res.unwrap_err().to_string();
+    assert!(msg.contains("This turn belongs to lead term 7. The room is at term 8."));
 }
