@@ -36,6 +36,7 @@ CREATE INDEX IF NOT EXISTS idx_bridge_turn_items_turn ON bridge_turn_items(turn_
 #[derive(Clone, Default)]
 pub(crate) struct TurnActivity {
     pub working_since: Option<f64>,
+    pub has_open_turn: bool,
     pub event_id: Option<String>,
     pub observed_at: Option<f64>,
 }
@@ -347,14 +348,17 @@ pub(super) fn room_turns(
         })? {
             let (id, session, start, end, revision, updated_at) = row?;
             if viewer == Some(session.as_str()) || peers.iter().any(|p| p.session == session) {
+                let has_open_turn = start.is_some() && end.is_none();
                 let open_since = start.filter(|_| {
                     end.is_none() && updated_at > now - crate::bridge::standing::IDLE_SECS
                 });
                 let activity = activity.entry(session).or_insert_with(|| TurnActivity {
                     working_since: None,
+                    has_open_turn: false,
                     event_id: Some(format!("turn:{id}:{revision}")),
                     observed_at: None,
                 });
+                activity.has_open_turn |= has_open_turn;
                 if open_since > activity.working_since {
                     activity.working_since = open_since;
                 }
