@@ -107,6 +107,63 @@ fn with_kind(words: &Option<(String, String)>, line: String) -> String {
     }
 }
 
+/// Fit a peer's router-map subline into `max_w`. When the peer has subagents, keep `N sub`
+/// visible: drop `N bg` first, then drop the model word, before falling back to `N sub`.
+fn fit_peer_subline(
+    f: &Fonts,
+    b: &BridgeSnapshot,
+    peer: &BridgeNode,
+    words: &Option<(String, String)>,
+    base_sub: &str,
+    style: St,
+    max_w: f32,
+) -> String {
+    let with_words = match (words, whose(peer)) {
+        (Some(_), _) => with_kind(words, base_sub.to_owned()),
+        (None, Some(id)) if base_sub.is_empty() => id,
+        (None, Some(id)) => format!("{base_sub} · {id}"),
+        (None, None) => base_sub.to_owned(),
+    };
+    let full = children::with_count(b, peer, with_words.clone());
+    if f.width(&full, style) <= max_w {
+        return full;
+    }
+    let subs = children::count(b, peer);
+    if subs == 0 {
+        return f.fit(&full, style, max_w);
+    }
+    let sub_tag = format!("{subs} sub");
+    let join = |head: &str| {
+        if head.is_empty() {
+            sub_tag.clone()
+        } else {
+            format!("{head} · {sub_tag}")
+        }
+    };
+    let no_bg = join(&with_words);
+    if f.width(&no_bg, style) <= max_w {
+        return no_bg;
+    }
+    let no_model_head = match (words, whose(peer)) {
+        (Some((_, kind)), _) => {
+            let vendor = kind.split(" · ").next().unwrap_or(kind);
+            if base_sub.is_empty() {
+                vendor.to_owned()
+            } else {
+                format!("{vendor} · {base_sub}")
+            }
+        }
+        (None, Some(id)) if base_sub.is_empty() => id,
+        (None, Some(id)) => format!("{base_sub} · {id}"),
+        (None, None) => base_sub.to_owned(),
+    };
+    let no_model = join(&no_model_head);
+    if f.width(&no_model, style) <= max_w {
+        return no_model;
+    }
+    f.fit(&sub_tag, style, max_w)
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct DetailBlock {
     pub title: String,
@@ -453,18 +510,12 @@ pub(super) fn draw_router_map(
         let sub =
             bridge_card::node_subline(peer, orig_idx + 1 == total_nodes, b.card.folded_nodes, true);
         let peer_status = bridge_card::uses_peer_status(b, peer);
-        let (sub, style, color) = if sub.is_empty() && !peer_status {
+        let (base_sub, style, color) = if sub.is_empty() && !peer_status {
             (bridge_card::legacy_state_line(peer, now), cap_reg, t.quiet)
         } else {
             (sub, cap_med, ink)
         };
-        let sub = match (&words, whose(peer)) {
-            (Some(_), _) => with_kind(&words, sub),
-            (None, Some(id)) if sub.is_empty() => id,
-            (None, Some(id)) => format!("{sub} · {id}"),
-            (None, None) => sub,
-        };
-        let sub = children::with_count(b, peer, sub);
+        let sub = fit_peer_subline(f, b, peer, &words, &base_sub, style, max_w);
         let mut next_y = peer_y + if peer_status { 49. } else { 50. };
         if viewer == Some(orig_idx) {
             // The viewer is a child here, not the root: say where it is.
@@ -472,15 +523,7 @@ pub(super) fn draw_router_map(
             next_y += ROUTING_ROW;
         }
         if !sub.is_empty() {
-            canvas.text(
-                f,
-                &f.fit(&sub, cap_med, max_w),
-                px,
-                next_y,
-                style,
-                color,
-                A::M,
-            );
+            canvas.text(f, &sub, px, next_y, style, color, A::M);
             next_y += ROUTING_ROW;
         }
         if let Some(route) = bridge_card::routing_line(b, peer) {

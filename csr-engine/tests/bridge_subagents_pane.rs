@@ -1111,3 +1111,64 @@ fn s4_stale_unfinished_subagent_never_reads_running_or_working() {
         "recently staled child must read done · 30s: {bridge:?}"
     );
 }
+
+#[test]
+fn s4_peer_subline_keeps_sub_count_when_truncated() {
+    let peer_claude = "e06aaf1b-1111-2222-3333-444455556666";
+    let fx = Fx::new(&[
+        (peer_claude, Provider::Claude),
+        ("peer-codex", Provider::Codex),
+        ("peer-agy", Provider::Agy),
+    ]);
+    fx.viewer_leads();
+    model_transcript(&fx, peer_claude, "claude-opus-5-5");
+    fs::create_dir_all(fx.keep().join("usage")).unwrap();
+    fs::write(
+        fx.keep().join("usage").join(format!("{peer_claude}.json")),
+        json!({"at": fx.now, "model": {"id": "claude-opus-5-5"}}).to_string(),
+    )
+    .unwrap();
+    transcript(&fx, peer_claude, 3, &[], 30.);
+
+    let mut child = AgentRecord::new(
+        AgentKey {
+            parent_session: peer_claude.into(),
+            agent_id: "aa65e075d7ae4fdf8".into(),
+        },
+        Provider::Claude,
+        fx.room.clone(),
+        fx.now,
+    );
+    child.description = Some("diagnose maayakaar-77 bridge".into());
+    child.agent_type = Some("general-purpose".into());
+    child.model = Some("opus".into());
+    child.shape = Some("background".into());
+    child.started_at = fx.now - 60.;
+    child.last_seen = fx.now - 10.;
+    assert!(fx.db.upsert_agent(&child).unwrap());
+
+    for theme in [Theme::Dark, Theme::Light] {
+        let mut pane = fx.pane(theme);
+        pane.key("g");
+        let bridge = runs(&mut pane, fx.now);
+        let m = pane.instrument_metrics.as_ref().unwrap();
+        let lb_y = m
+            .text_runs
+            .iter()
+            .find(|r| r.4.starts_with("Load balancer"))
+            .map(|r| r.1)
+            .expect("Load balancer card");
+        let map_runs: Vec<&str> = m
+            .text_runs
+            .iter()
+            .filter(|r| r.1 < lb_y)
+            .map(|r| r.4.as_str())
+            .collect();
+        eprintln!("=== s4 peer subline ({theme:?}) ===\n{map_runs:#?}");
+        assert!(
+            map_runs.iter().any(|s| s.contains("1 sub") && !s.contains('…')),
+            "{theme:?}: peer subline dropped or mangled `1 sub` on router map: {map_runs:?} (all={bridge:?})"
+        );
+        kitty::set_cell_override(None);
+    }
+}
