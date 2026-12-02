@@ -609,7 +609,7 @@ fn check_idle_in(
     }
     let age = (now - view.last_active).max(0.);
     ensure!(
-        age >= super::standing::IDLE_SECS,
+        super::standing::session_idle_gone(view.last_active, now),
         "{} is leading and was active {} min ago.",
         identity::load(db, &previous.lead)?.label,
         (age / 60.) as u64

@@ -614,20 +614,7 @@ fn codex_ctx(db: &BridgeStore, room: &str, now: f64) -> HashMap<String, (f64, f6
     .unwrap_or_default()
 }
 
-/// Sessions with an open turn in the room: they are mid-turn.
-fn busy_sessions(db: &BridgeStore, room: &str) -> HashSet<String> {
-    db.with_conn(|c| {
-        let mut stmt = c.prepare(
-            "SELECT DISTINCT session FROM bridge_turns
-             WHERE room = ?1 AND started_at IS NOT NULL AND ended_at IS NULL",
-        )?;
-        let rows = stmt
-            .query_map([room], |r| r.get::<_, String>(0))?
-            .collect::<rusqlite::Result<HashSet<_>>>()?;
-        Ok(rows)
-    })
-    .unwrap_or_default()
-}
+// `standing::active_turns` owns the shared open-turn definition for `team` and `election`.
 
 /// Two spellings of one folder (`/var/...` and `/private/var/...`) are the same worktree.
 fn same_dir(a: &str, b: &str) -> bool {
@@ -766,7 +753,7 @@ pub fn roster(
         peers,
         lead,
         runs,
-        busy: busy_sessions(db, room),
+        busy: super::standing::active_turns(db, room, now).unwrap_or_default(),
     };
     let facts = |provider: Provider, session: &str, titles: Titles<'_>| {
         let (name, source) = name_of(&home, provider, session, titles);

@@ -778,21 +778,33 @@ fn handle_post_tool_use(
 }
 
 fn handle_stop(keep: &Path, sid: &str, input: &AgyHookInput, agent: Option<(u32, i64)>, now: f64) {
-    let Some((room, worktree, _)) = resolve_stdin_room(input) else {
-        return;
-    };
     let Ok(store) = BridgeStore::open_for_hook(&store::default_path(keep)) else {
         return;
     };
+    let (room, worktree, already_enrolled) =
+        if let Some((room, worktree, _)) = resolve_stdin_room(input) {
+            (room, worktree, false)
+        } else if let Some(sess) = store
+            .session_by_id(sid)
+            .ok()
+            .flatten()
+            .filter(|s| s.left_at.is_none())
+        {
+            (sess.room, sess.worktree, true)
+        } else {
+            return;
+        };
     let origin = Origin {
         provider: Provider::Agy,
         session: sid.to_string(),
         worktree,
     };
-    if !matches!(
-        store::ensure_enrolled(&store, &room, &origin, agent, now),
-        Ok(true)
-    ) {
+    if !already_enrolled
+        && !matches!(
+            store::ensure_enrolled(&store, &room, &origin, agent, now),
+            Ok(true)
+        )
+    {
         return;
     }
 

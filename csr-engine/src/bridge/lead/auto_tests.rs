@@ -430,7 +430,10 @@ fn t4_challenge_respects_min_term_and_moves_when_challenger_outranks_after_900s(
     // Inside min_term (600s < 900s): incumbent keeps the lead.
     room.tick(600.);
     assert_eq!(room.state().lead, room.lead);
-    // Past min_term (901s >= 900s): challenge succeeds.
+    // Past min_term (901s >= 900s) with an active challenger: challenge succeeds.
+    room.db
+        .touch_session(&codex.session, None, None, room.now + 600.)
+        .unwrap();
     room.tick(901.);
     assert_eq!(room.state().lead, codex);
 }

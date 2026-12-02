@@ -179,7 +179,16 @@ impl BridgeStore {
         now: f64,
     ) -> Result<()> {
         self.with_conn(|conn| {
-            conn.execute(
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            tx.execute(
+                "UPDATE bridge_turns
+                 SET ended_at = ?4, running_tool = NULL,
+                     updated_at = MAX(updated_at, ?4), revision = revision + 1
+                 WHERE room = ?1 AND session = ?2 AND key != ?3
+                   AND ended_at IS NULL AND (started_at IS NULL OR started_at <= ?4)",
+                params![room, origin.session, key, now],
+            )?;
+            tx.execute(
                 "INSERT INTO bridge_turns (room, session, key, provider, ended_at, updated_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?5)
                  ON CONFLICT(room, session, key) DO UPDATE SET
@@ -190,7 +199,9 @@ impl BridgeStore {
                    AND (bridge_turns.started_at IS NULL OR excluded.ended_at >= bridge_turns.started_at)",
                 params![room, origin.session, key, origin.provider.as_str(), now],
             )?;
-            prune(conn, now)
+            prune(&tx, now)?;
+            tx.commit()?;
+            Ok(())
         })?;
         if let Some(reply) = reply {
             self.record_turn_reply(room, origin, key, reply, now)?;
@@ -320,7 +331,7 @@ pub(super) fn room_turns(
     let mut activity = HashMap::<String, TurnActivity>::new();
     {
         let mut recent = conn.prepare(
-            "SELECT id, session, started_at, ended_at, revision FROM bridge_turns
+            "SELECT id, session, started_at, ended_at, revision, updated_at FROM bridge_turns
              WHERE room = ?1 AND updated_at > ?2
              ORDER BY updated_at DESC, id DESC",
         )?;
@@ -331,11 +342,14 @@ pub(super) fn room_turns(
                 r.get::<_, Option<f64>>(2)?,
                 r.get::<_, Option<f64>>(3)?,
                 r.get::<_, i64>(4)?,
+                r.get::<_, f64>(5)?,
             ))
         })? {
-            let (id, session, start, end, revision) = row?;
+            let (id, session, start, end, revision, updated_at) = row?;
             if viewer == Some(session.as_str()) || peers.iter().any(|p| p.session == session) {
-                let open_since = start.filter(|_| end.is_none());
+                let open_since = start.filter(|_| {
+                    end.is_none() && updated_at > now - crate::bridge::standing::IDLE_SECS
+                });
                 let activity = activity.entry(session).or_insert_with(|| TurnActivity {
                     working_since: None,
                     event_id: Some(format!("turn:{id}:{revision}")),

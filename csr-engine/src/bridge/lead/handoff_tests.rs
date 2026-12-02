@@ -407,3 +407,210 @@ fn h2_gone_lead_with_fresh_monitor_items_allows_no_force_take() {
     .expect("automatic transfer 3 min ago to an idle lead must allow no-force take");
     assert_eq!(h2.state().lead, taker2);
 }
+
+#[test]
+fn h3_stale_open_turn_is_idle_in_team_and_rejected_by_election() {
+    let h = Harness::new();
+    let stale_at = h.now - 4200.;
+    let agy_idle = h.origin(Provider::Agy, "agy-9030f49f");
+    h.join_live(&agy_idle, store::Mode::Interactive, stale_at);
+    h.db.begin_turn(&h.room, &agy_idle, "open-0733", Some("07:33 ask"), stale_at)
+        .unwrap();
+    h.save_lead(&agy_idle, stale_at, false, false);
+
+    // 1. `bridge team` must read the stale open turn as idle, not busy.
+    let roster = crate::bridge::team::roster(
+        &h.keep,
+        &h.db,
+        &h.room,
+        crate::bridge::team::Viewer::default(),
+        h.now,
+    )
+    .unwrap();
+    let agy_member = roster
+        .iter()
+        .find(|m| m.session == agy_idle.session)
+        .expect("agy member in team");
+    assert_eq!(
+        agy_member.state, "idle",
+        "stale open turn from 70 min ago must not read busy"
+    );
+
+    // 2. Election must reject the stale-turn idle session.
+    let policy = policy::Policy::load(&h.keep).unwrap();
+    let cfg = config::load(&h.keep, &h.repo).unwrap().config;
+    let cands = candidates::gather(
+        &h.keep,
+        &h.db,
+        &h.room,
+        Some(&cfg),
+        &policy,
+        &candidates::GatherOpts {
+            now: h.now,
+            automatic: true,
+            include_incumbent: true,
+            exclude_sessions: &[],
+            exclude_seat_lanes: &[],
+        },
+    )
+    .unwrap();
+    let agy_cand = cands
+        .iter()
+        .find(|c| {
+            c.origin
+                .as_ref()
+                .is_some_and(|o| o.session == agy_idle.session)
+        })
+        .expect("agy candidate gathered");
+    assert!(
+        agy_cand.filters.can_turn.is_err(),
+        "stale open turn must not bypass election idle check: {:?}",
+        agy_cand.filters
+    );
+    let outcome = election::elect(&cands, &policy, election::seed(&h.room, 5));
+    assert!(
+        outcome.winner.is_none(),
+        "only-candidate idle agy window must not be elected: {:?}",
+        outcome
+    );
+
+    // 3. No-force take agrees it is gone/idle.
+    let taker = h.origin(Provider::Claude, "release-taker");
+    let taker_chain = h.join_live(&taker, store::Mode::Interactive, h.now);
+    take(
+        &h.keep,
+        &h.projects,
+        &h.db,
+        &BoundCaller {
+            room: h.room.clone(),
+            origin: taker.clone(),
+        },
+        &taker_chain,
+        false,
+    )
+    .expect("no-force take succeeds on idle agy lead");
+    assert_eq!(h.state().lead, taker);
+}
+
+#[test]
+fn h3_idle_past_take_window_is_rejected_by_automatic_election() {
+    let h = Harness::new();
+    let idle_at = h.now - 1200.; // 20 min: past 15 min take window, under 30 min attended_secs.
+    let agy_idle = h.origin(Provider::Agy, "agy-20m-idle");
+    h.join_live(&agy_idle, store::Mode::Interactive, idle_at);
+    h.db.begin_turn(&h.room, &agy_idle, "t1", Some("ask"), idle_at)
+        .unwrap();
+    h.db.finish_turn(&h.room, &agy_idle, "t1", Some("done"), idle_at + 5.)
+        .unwrap();
+    h.save_lead(&agy_idle, idle_at, false, false);
+
+    let policy = policy::Policy::load(&h.keep).unwrap();
+    let cfg = config::load(&h.keep, &h.repo).unwrap().config;
+    let cands = candidates::gather(
+        &h.keep,
+        &h.db,
+        &h.room,
+        Some(&cfg),
+        &policy,
+        &candidates::GatherOpts {
+            now: h.now,
+            automatic: true,
+            include_incumbent: true,
+            exclude_sessions: &[],
+            exclude_seat_lanes: &[],
+        },
+    )
+    .unwrap();
+    let cand = cands
+        .iter()
+        .find(|c| {
+            c.origin
+                .as_ref()
+                .is_some_and(|o| o.session == agy_idle.session)
+        })
+        .unwrap();
+    assert!(
+        cand.filters.can_turn.is_err(),
+        "20 min idle session (takeable without --force) must be rejected by automatic election"
+    );
+
+    let taker = h.origin(Provider::Claude, "taker-20m");
+    let taker_chain = h.join_live(&taker, store::Mode::Interactive, h.now);
+    assert!(take(
+        &h.keep,
+        &h.projects,
+        &h.db,
+        &BoundCaller {
+            room: h.room.clone(),
+            origin: taker,
+        },
+        &taker_chain,
+        false,
+    )
+    .is_ok());
+}
+
+#[test]
+fn h3_finish_turn_closes_prior_open_turn_and_agy_stop_falls_back_to_enrolled_room() {
+    let h = Harness::new();
+    let s1 = h.origin(Provider::Agy, "agy-s1");
+    h.join_live(&s1, store::Mode::Interactive, h.now - 60.);
+    h.db.begin_turn(&h.room, &s1, "agy:agy-s1:s0:1000", Some("ask"), h.now - 60.)
+        .unwrap();
+    // Mismatched fallback turn key on finish_turn must still close the prior open turn.
+    h.db.finish_turn(&h.room, &s1, "turn:999", Some("done"), h.now)
+        .unwrap();
+    let roster = crate::bridge::team::roster(
+        &h.keep,
+        &h.db,
+        &h.room,
+        crate::bridge::team::Viewer::default(),
+        h.now,
+    )
+    .unwrap();
+    assert_eq!(
+        roster
+            .iter()
+            .find(|m| m.session == s1.session)
+            .unwrap()
+            .state,
+        "idle"
+    );
+
+    // `agy` stop with cwd: None and 2 workspace_paths recovers the enrolled room and closes the turn.
+    let s2 = h.origin(Provider::Agy, "agy-s2-multiws");
+    h.join_live(&s2, store::Mode::Interactive, h.now - 30.);
+    h.db.begin_turn(
+        &h.room,
+        &s2,
+        "agy:agy-s2-multiws:s0:2000",
+        Some("ask"),
+        h.now - 30.,
+    )
+    .unwrap();
+    let stop_input = crate::bridge::agy::AgyHookInput {
+        conversation_id: Some(s2.session.clone()),
+        cwd: None,
+        workspace_paths: vec![h.worktree.clone(), "/tmp/other-ws".into()],
+        response: Some("finished".into()),
+        ..Default::default()
+    };
+    crate::bridge::agy::handle_hook_at(&h.keep, "stop", &stop_input, &mut Vec::new(), h.now)
+        .unwrap();
+    let roster2 = crate::bridge::team::roster(
+        &h.keep,
+        &h.db,
+        &h.room,
+        crate::bridge::team::Viewer::default(),
+        h.now,
+    )
+    .unwrap();
+    assert_eq!(
+        roster2
+            .iter()
+            .find(|m| m.session == s2.session)
+            .unwrap()
+            .state,
+        "idle"
+    );
+}

@@ -58,6 +58,50 @@ const SHARED_HOST_QUIET_SECS: f64 = 1800.;
 /// not a second longer, driver or not. Also the pidless window and the take idle threshold.
 pub(crate) const IDLE_SECS: f64 = 900.;
 
+/// Shared idle check used by `take`, `election`, and `standing`.
+pub(crate) fn session_idle_gone(last_active: f64, now: f64) -> bool {
+    (now - last_active).max(0.0) >= IDLE_SECS
+}
+
+/// Sessions in `room` with a fresh open turn (`updated_at > now - IDLE_SECS`) whose enrolled
+/// process is still alive (used by both `team` and `election`).
+pub(crate) fn active_turns(
+    db: &BridgeStore,
+    room: &str,
+    now: f64,
+) -> Result<std::collections::HashSet<String>> {
+    let cutoff = now - IDLE_SECS;
+    db.with_conn(|c| {
+        let mut stmt = c.prepare(
+            "SELECT DISTINCT t.session, s.agent_pid, s.agent_started_at
+             FROM bridge_turns t
+             JOIN bridge_sessions s ON s.session = t.session
+             WHERE t.room = ?1
+               AND t.started_at IS NOT NULL
+               AND t.ended_at IS NULL
+               AND t.updated_at > ?2
+               AND s.left_at IS NULL",
+        )?;
+        let rows = stmt
+            .query_map(rusqlite::params![room, cutoff], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<i64>>(1)?,
+                    r.get::<_, Option<i64>>(2)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows
+            .into_iter()
+            .filter(|(_, pid, start)| {
+                pid.and_then(|p| u32::try_from(p).ok())
+                    .is_none_or(|p| scope::is_agent_process_alive(p, *start))
+            })
+            .map(|(session, _, _)| session)
+            .collect())
+    })
+}
+
 /// Read the room's lead record and say where it stands. `None`: no record.
 pub(crate) fn standing(
     keep: &Path,
