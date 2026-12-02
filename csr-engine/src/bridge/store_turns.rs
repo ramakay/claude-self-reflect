@@ -231,13 +231,26 @@ fn first_sentence(body: &str) -> String {
     line[..cut].to_owned()
 }
 
+/// Items the lead monitor posts on the room's behalf carry `Trust::Observed` and a monitor
+/// marker. They must not link into a session's open turn or refresh its activity timestamp.
+fn is_monitor_item(item: &BridgeItem) -> bool {
+    item.trust == Trust::Observed
+        && (item.data["monitor"] == true
+            || item.data["auto_handoff"] == true
+            || item.data["lead_election_notice"] == true
+            || item.data["local_weekly_gate"] == true)
+}
+
 pub(super) fn link_item(
     conn: &Connection,
     item: &BridgeItem,
     explicit_key: Option<&str>,
     peer_reply: bool,
 ) -> Result<()> {
-    if item.kind == ItemKind::ContextState || (item.kind.is_stream_only() && !peer_reply) {
+    if item.kind == ItemKind::ContextState
+        || (item.kind.is_stream_only() && !peer_reply)
+        || is_monitor_item(item)
+    {
         return Ok(());
     }
     let key = explicit_key.or(item.data["turn_id"].as_str());
@@ -337,7 +350,13 @@ pub(super) fn room_turns(
             "SELECT origin_session,
                     MAX(seq) FILTER (WHERE kind != 'context_state'
                       AND (kind != 'turn' OR json_extract(data, '$.channel') = 'peer_reply')),
-                    MAX(observed_at) FILTER (WHERE observed_at <= ?2)
+                    MAX(observed_at) FILTER (WHERE observed_at <= ?2
+                      AND NOT (trust = 'observed' AND (
+                        COALESCE(json_extract(data, '$.monitor'), 0) = 1
+                        OR COALESCE(json_extract(data, '$.auto_handoff'), 0) = 1
+                        OR COALESCE(json_extract(data, '$.lead_election_notice'), 0) = 1
+                        OR COALESCE(json_extract(data, '$.local_weekly_gate'), 0) = 1
+                      )))
              FROM bridge_items WHERE room = ?1 AND expires_at > ?2
                AND (to_session IS NULL OR to_session = ?3 OR origin_session = ?3)
              GROUP BY origin_session",

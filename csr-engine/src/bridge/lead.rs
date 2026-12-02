@@ -83,7 +83,7 @@ pub(super) struct RoomLead {
     #[serde(default)]
     observers: BTreeMap<String, LeadInfo>,
     #[serde(default)]
-    automatic: bool,
+    pub(super) automatic: bool,
     #[serde(default)]
     force_hold: bool,
     #[serde(default)]
@@ -607,24 +607,11 @@ fn check_idle_in(
         }
         Standing::Live => {}
     }
-    let origin = &previous.lead;
-    let rec = db.session_by_id(&origin.session)?;
-    let turn: Option<f64> = db.with_conn(|c| {
-        Ok(c.query_row(
-            "SELECT MAX(updated_at) FROM bridge_turns WHERE room=? AND session=?",
-            rusqlite::params![room, origin.session],
-            |r| r.get(0),
-        )?)
-    })?;
-    let at = turn
-        .unwrap_or(previous.since)
-        .max(rec.map_or(previous.since, |s| s.last_seen))
-        .max(previous.since);
-    let age = (now - at).max(0.);
+    let age = (now - view.last_active).max(0.);
     ensure!(
-        age >= 900.,
+        age >= super::standing::IDLE_SECS,
         "{} is leading and was active {} min ago.",
-        identity::load(db, origin)?.label,
+        identity::load(db, &previous.lead)?.label,
         (age / 60.) as u64
     );
     Ok(())
@@ -1142,7 +1129,11 @@ fn announce(
         origin: caller.origin.clone(),
         kind: ItemKind::Decision,
         summary: message.into(),
-        data: serde_json::json!({}),
+        data: if state.automatic {
+            serde_json::json!({"monitor": true})
+        } else {
+            serde_json::json!({})
+        },
         to: None,
         body: None,
         enforce_body_cap: true,

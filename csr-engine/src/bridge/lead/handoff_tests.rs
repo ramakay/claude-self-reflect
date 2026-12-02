@@ -300,3 +300,110 @@ fn h1_auto_transfer_to_busy_session_delivers_once_on_post_tool_use() {
     ));
     assert!(out2.is_empty());
 }
+
+#[test]
+fn h2_gone_lead_with_fresh_monitor_items_allows_no_force_take() {
+    // (a) Gone/idle lead + fresh monitor blocker item: link_item must not refresh lead turn activity.
+    let h = Harness::new();
+    let idle_lead = h.origin(Provider::Agy, "idle-agy-lead");
+    h.join_live(&idle_lead, store::Mode::Interactive, h.now - 2700.);
+    h.db.begin_turn(
+        &h.room,
+        &idle_lead,
+        "stale-turn",
+        Some("old prompt"),
+        h.now - 2700.,
+    )
+    .unwrap();
+    h.save_lead(&idle_lead, h.now - 2700., false, false);
+
+    h.db.publish_at(
+        PublishRequest {
+            room: h.room.clone(),
+            origin: idle_lead.clone(),
+            kind: ItemKind::Blocker,
+            summary: "No live lead candidate.".into(),
+            data: json!({"auto_handoff": true, "monitor": true}),
+            to: None,
+            body: None,
+            enforce_body_cap: true,
+            trust: Trust::Observed,
+            event_key: "auto-lead-blocked:test".into(),
+            caused_by: None,
+            observed_at: h.now,
+            ttl_secs: None,
+        },
+        Some(&h.keep),
+        None,
+        h.now,
+    )
+    .unwrap();
+
+    let taker = h.origin(Provider::Claude, "taker-a");
+    let taker_chain = h.join_live(&taker, store::Mode::Interactive, h.now);
+    take(
+        &h.keep,
+        &h.projects,
+        &h.db,
+        &BoundCaller {
+            room: h.room.clone(),
+            origin: taker.clone(),
+        },
+        &taker_chain,
+        false,
+    )
+    .expect("fresh monitor blocker must not count as lead activity");
+    assert_eq!(h.state().lead, taker);
+
+    // (b) Idle lead promoted by an automatic monitor transfer 3 min ago:
+    // neither rec.since nor the monitor's lead-moved Decision counts as activity.
+    let h2 = Harness::new();
+    let idle_agy = h2.origin(Provider::Agy, "idle-agy-9030f49f");
+    h2.join_live(&idle_agy, store::Mode::Interactive, h2.now - 2700.);
+    h2.db
+        .begin_turn(
+            &h2.room,
+            &idle_agy,
+            "stale-agy-turn",
+            Some("07:33 prompt"),
+            h2.now - 2700.,
+        )
+        .unwrap();
+    let mut auto_state = new_record(idle_agy.clone(), h2.now - 180.);
+    auto_state.room.clone_from(&h2.room);
+    auto_state.automatic = true;
+    auto_state.announced = false;
+    auto_state.mode = Some(store::Mode::Interactive);
+    auto_state.info = Some(identity::load(&h2.db, &idle_agy).unwrap());
+    auto_state.handoff = "lead moved from Claude to Neon at 08:43, term 5".into();
+    save(&h2.keep, &h2.room, &auto_state).unwrap();
+
+    let runs = run_state::list(&h2.keep).unwrap_or_default();
+    announce(
+        &h2.keep,
+        &h2.db,
+        &BoundCaller {
+            room: h2.room.clone(),
+            origin: idle_agy.clone(),
+        },
+        &mut auto_state,
+        &runs,
+    )
+    .unwrap();
+
+    let taker2 = h2.origin(Provider::Claude, "release-session");
+    let taker2_chain = h2.join_live(&taker2, store::Mode::Interactive, h2.now);
+    take(
+        &h2.keep,
+        &h2.projects,
+        &h2.db,
+        &BoundCaller {
+            room: h2.room.clone(),
+            origin: taker2.clone(),
+        },
+        &taker2_chain,
+        false,
+    )
+    .expect("automatic transfer 3 min ago to an idle lead must allow no-force take");
+    assert_eq!(h2.state().lead, taker2);
+}

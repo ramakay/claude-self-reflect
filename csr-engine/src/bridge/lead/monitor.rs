@@ -345,7 +345,7 @@ fn refresh(keep: &Path, projects: &Path, room: &str, now: f64) -> Result<()> {
                                 to: Some(to_sid),
                                 kind: ItemKind::ContextState,
                                 summary,
-                                data: serde_json::json!({"lead_election_notice": true, "term": next_term}),
+                                data: serde_json::json!({"lead_election_notice": true, "monitor": true, "term": next_term}),
                                 trust: Trust::Observed,
                                 body: None,
                                 event_key: key,
@@ -535,7 +535,7 @@ fn post_blocker(
             to: None,
             kind: ItemKind::Blocker,
             summary: format!("No live lead candidate. {}", details.join(", ")),
-            data: serde_json::json!({"auto_handoff":true}),
+            data: serde_json::json!({"auto_handoff": true, "monitor": true}),
             trust: Trust::Observed,
             body: None,
             event_key: format!(
@@ -583,7 +583,7 @@ fn notify_recovery(
                     to: Some(state.lead.session.clone()),
                     kind: ItemKind::ContextState,
                     summary: format!("{display} lane available again ({left:.1}% left)"),
-                    data: serde_json::json!({"local_weekly_gate":true}),
+                    data: serde_json::json!({"local_weekly_gate": true, "monitor": true}),
                     trust: Trust::Observed,
                     body: None,
                     event_key: format!(
