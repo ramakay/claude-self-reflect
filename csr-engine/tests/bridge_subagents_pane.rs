@@ -1172,3 +1172,36 @@ fn s4_peer_subline_keeps_sub_count_when_truncated() {
         kitty::set_cell_override(None);
     }
 }
+
+#[test]
+fn s4_unenrolled_lead_counts_bg_tasks() {
+    let fx = Fx::new(&[]);
+    let lead_id = "lead-unenrolled";
+    let lead = fx.origin(lead_id);
+    let records = fx.keep().join("bridge-leads");
+    fs::create_dir_all(&records).unwrap();
+    fs::write(
+        records.join(blake3::hash(fx.room.as_bytes()).to_hex().as_str()),
+        json!({
+            "lead": lead,
+            "info": {"origin": lead, "harness": "Claude Code", "model": "Opus", "role": "lead",
+                     "label": "Claude Code (Opus)"},
+            "observers": {}, "since": fx.now, "ended": false, "handoff": "Fixture",
+            "pending": false, "closing_note": "", "launchers": {}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    transcript(&fx, lead_id, 2, &[], 30.);
+
+    let (home, bridge) = pages(&fx, Theme::Dark, "s4-unenrolled-bg");
+    eprintln!("=== s4 unenrolled lead bg ===\nhome={home:#?}\nbridge={bridge:#?}");
+    assert!(
+        home.iter().any(|s| s == "lead · 2 bg"),
+        "Home missed `2 bg` for unenrolled lead: {home:?}"
+    );
+    assert!(
+        bridge.iter().any(|s| s.ends_with("lead · 2 bg")),
+        "Bridge missed `2 bg` for unenrolled lead: {bridge:?}"
+    );
+}
