@@ -1454,13 +1454,7 @@ impl BridgeStore {
                 params![now],
                 |r| r.get(0),
             )?;
-            let pending: i64 = conn.query_row(
-                "SELECT COUNT(*) FROM bridge_inbox b
-                 JOIN bridge_items i ON i.id = b.item_id
-                 WHERE i.expires_at > ?1 AND i.observed_at > ?2 AND b.state IN ('pending', 'pushed')",
-                params![now, now - PUSH_WINDOW_SECS],
-                |r| r.get(0),
-            )?;
+            let pending = read_only::count_pending(conn, now, &dead, persisted)?;
             Ok((
                 (sessions as usize, items as usize, pending as usize),
                 dead,

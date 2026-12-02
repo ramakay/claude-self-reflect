@@ -246,6 +246,51 @@ fn verify_read_only_schema(conn: &Connection, path: &Path) -> Result<()> {
     Ok(())
 }
 
+pub(super) fn count_pending(
+    conn: &Connection,
+    now: f64,
+    dead: &[String],
+    persisted: bool,
+) -> Result<i64> {
+    if persisted || dead.is_empty() {
+        return Ok(conn.query_row(
+            "SELECT COUNT(*) FROM bridge_inbox b
+             JOIN bridge_items i ON i.id = b.item_id
+             WHERE i.expires_at > ?1 AND i.observed_at > ?2 AND b.state IN ('pending', 'pushed')",
+            rusqlite::params![now, now - super::PUSH_WINDOW_SECS],
+            |r| r.get(0),
+        )?);
+    }
+    let dead_set: std::collections::HashSet<&str> = dead.iter().map(String::as_str).collect();
+    let mut stmt = conn.prepare(
+        "SELECT b.recipient, b.state, i.origin_session, i.kind
+         FROM bridge_inbox b
+         JOIN bridge_items i ON i.id = b.item_id
+         WHERE i.expires_at > ?1 AND i.observed_at > ?2 AND b.state IN ('pending', 'pushed')",
+    )?;
+    let rows = stmt.query_map(rusqlite::params![now, now - super::PUSH_WINDOW_SECS], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+        ))
+    })?;
+    let mut count = 0i64;
+    for row in rows {
+        let (recipient, state, origin_session, kind) = row?;
+        if dead_set.contains(recipient.as_str())
+            || (state == "pending"
+                && kind == "context_state"
+                && dead_set.contains(origin_session.as_str()))
+        {
+            continue;
+        }
+        count += 1;
+    }
+    Ok(count)
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
@@ -793,5 +838,110 @@ mod tests {
             .expect("symlinked bridge.db must be refused");
         let msg = format!("{err:#}");
         assert!(!msg.is_empty());
+    }
+
+    #[test]
+    fn summary_stats_read_only_excludes_pending_for_dead_recipients_like_writable() {
+        let dir = tempfile::tempdir().unwrap();
+        let ro_db = dir.path().join("ro/bridge.db");
+        let rw_db = dir.path().join("rw/bridge.db");
+        std::fs::create_dir_all(rw_db.parent().unwrap()).unwrap();
+        let room = room_id("/repo");
+        let now = now_secs();
+
+        {
+            let writer = BridgeStore::open(&ro_db).unwrap();
+            explicit_join(
+                &writer,
+                &room,
+                &Origin {
+                    provider: Provider::Claude,
+                    session: "active-session".into(),
+                    worktree: "/repo".into(),
+                },
+                None,
+                now,
+            )
+            .unwrap();
+            explicit_join(
+                &writer,
+                &room,
+                &Origin {
+                    provider: Provider::Codex,
+                    session: "dead-session".into(),
+                    worktree: "/repo".into(),
+                },
+                None,
+                now,
+            )
+            .unwrap();
+            writer
+                .publish(
+                    PublishRequest {
+                        room: room.clone(),
+                        origin: Origin {
+                            provider: Provider::Claude,
+                            session: "active-session".into(),
+                            worktree: "/repo".into(),
+                        },
+                        kind: ItemKind::Decision,
+                        summary: "Addressed to dead session".into(),
+                        data: json!({}),
+                        to: Some("dead-session".into()),
+                        body: None,
+                        enforce_body_cap: true,
+                        trust: Trust::AgentReported,
+                        event_key: "evt-dead-recipient".into(),
+                        caused_by: None,
+                        observed_at: now,
+                        ttl_secs: None,
+                    },
+                    None,
+                )
+                .unwrap();
+            writer
+                .publish(
+                    PublishRequest {
+                        room: room.clone(),
+                        origin: Origin {
+                            provider: Provider::Codex,
+                            session: "dead-session".into(),
+                            worktree: "/repo".into(),
+                        },
+                        kind: ItemKind::ContextState,
+                        summary: "Amber context from dead session".into(),
+                        data: json!({"pct": 85, "sev": "amber"}),
+                        to: None,
+                        body: None,
+                        enforce_body_cap: true,
+                        trust: Trust::AgentReported,
+                        event_key: "evt-dead-ctx".into(),
+                        caused_by: None,
+                        observed_at: now,
+                        ttl_secs: None,
+                    },
+                    None,
+                )
+                .unwrap();
+            writer
+                .with_conn(|c| {
+                    c.execute(
+                        "UPDATE bridge_sessions SET agent_pid = 999999, agent_started_at = 1 WHERE session = 'dead-session'",
+                        [],
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+        }
+        std::fs::copy(&ro_db, &rw_db).unwrap();
+
+        let ro = BridgeStore::open_read_only(&ro_db).unwrap();
+        let (ro_s, ro_i, ro_p) = ro.summary_stats(now).unwrap();
+
+        let rw = BridgeStore::open(&rw_db).unwrap();
+        let (rw_s, rw_i, rw_p) = rw.summary_stats(now).unwrap();
+
+        assert_eq!((ro_s, ro_i, ro_p), (rw_s, rw_i, rw_p));
+        assert_eq!(ro_p, 0);
     }
 }
