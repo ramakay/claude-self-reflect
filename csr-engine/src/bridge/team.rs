@@ -331,6 +331,118 @@ pub fn fallback_name(provider: Provider, session: &str) -> String {
     format!("{word}-{id}")
 }
 
+type TranscriptTitlesCache =
+    HashMap<PathBuf, ((SystemTime, u64), (Option<String>, Option<String>))>;
+
+fn transcript_titles_cache() -> &'static Mutex<TranscriptTitlesCache> {
+    static CACHE: OnceLock<Mutex<TranscriptTitlesCache>> = OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+
+fn find_claude_transcript(keep: &Path, session: &str) -> Option<PathBuf> {
+    if !crate::companion::paths::valid_id(session) {
+        return None;
+    }
+    let home = home_of(keep);
+    let mut dirs = Vec::new();
+    if !home.as_os_str().is_empty() {
+        dirs.push(home.join(".claude/projects"));
+    }
+    if let Some(data) = keep.parent() {
+        let p = data.join("projects");
+        if !dirs.contains(&p) {
+            dirs.push(p);
+        }
+    }
+    dirs.into_iter().filter(|d| d.is_dir()).find_map(|dir| {
+        match crate::mcp::tools::find_conversation_file(&dir, session, None) {
+            crate::mcp::tools::ConversationLookup::Found(path, _) => Some(path),
+            _ => None,
+        }
+    })
+}
+
+fn parse_claude_transcript_titles(path: &Path) -> (Option<String>, Option<String>) {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return (None, None);
+    };
+    let mut rename: Option<String> = None;
+    let mut ai_title: Option<String> = None;
+    for line in text.lines() {
+        if !line.contains("custom-title") && !line.contains("ai-title") {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        match v["type"].as_str() {
+            Some("custom-title") => {
+                if let Some(t) = v["customTitle"].as_str().and_then(clean_name) {
+                    rename = Some(t);
+                }
+            }
+            Some("ai-title") => {
+                if let Some(t) = v["aiTitle"].as_str().and_then(clean_name) {
+                    ai_title = Some(t);
+                }
+            }
+            _ => {}
+        }
+    }
+    (rename, ai_title)
+}
+
+pub(crate) fn claude_transcript_titles(
+    keep: &Path,
+    session: &str,
+) -> (Option<String>, Option<String>) {
+    let Some(path) = find_claude_transcript(keep, session) else {
+        return (None, None);
+    };
+    let Some(now) = stamp(&path) else {
+        return (None, None);
+    };
+    let mut cache = transcript_titles_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some((at, titles)) = cache.get(&path) {
+        if *at == now {
+            return titles.clone();
+        }
+    }
+    let titles = parse_claude_transcript_titles(&path);
+    cache.insert(path, (now, titles.clone()));
+    titles
+}
+
+/// Like [`name_of`], falling back to the session's Claude transcript `/rename` / `ai-title`
+/// when `titles` is empty and no session registry file exists. Never fails.
+pub(crate) fn name_of_in_keep(
+    keep: &Path,
+    provider: Provider,
+    session: &str,
+    titles: Titles<'_>,
+) -> (String, &'static str) {
+    let home = home_of(keep);
+    if provider == Provider::Claude
+        && titles.rename.is_none()
+        && titles.ai_title.is_none()
+        && claude_registry_name(&home, session).is_none()
+    {
+        let (rename, ai_title) = claude_transcript_titles(keep, session);
+        return name_of(
+            &home,
+            provider,
+            session,
+            Titles {
+                rename: rename.as_deref(),
+                ai_title: ai_title.as_deref(),
+            },
+        );
+    }
+    name_of(&home, provider, session, titles)
+}
+
 /// A session's name and where it came from. Never fails.
 pub fn name_of(
     home: &Path,
@@ -715,7 +827,6 @@ pub fn roster(
     viewer: Viewer<'_>,
     now: f64,
 ) -> Result<Vec<TeamMember>> {
-    let home = home_of(keep);
     let me = bare(viewer.session);
     let peers = db
         .with_conn(|c| store::room_peers(c, room, now))?
@@ -769,7 +880,7 @@ pub fn roster(
         busy: busy_sessions(db, room),
     };
     let facts = |provider: Provider, session: &str, titles: Titles<'_>| {
-        let (name, source) = name_of(&home, provider, session, titles);
+        let (name, source) = name_of_in_keep(keep, provider, session, titles);
         let (ctx_percent, model) = match provider {
             Provider::Claude => (
                 claude_ctx(keep, session, now),

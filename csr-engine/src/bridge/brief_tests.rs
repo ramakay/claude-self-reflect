@@ -1051,3 +1051,53 @@ fn room_brief_names_you_and_lead_from_team_name_of() {
     assert_eq!(json["you"]["name"], "csr-engine-7c");
     assert_eq!(json["lead"]["name"], "csr-engine-3b");
 }
+
+#[test]
+fn room_brief_uses_claude_transcript_rename_when_no_registry_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let keep = tmp.path().join(".claude-self-reflect/csr-companion");
+    scope::set_enabled(
+        &keep,
+        true,
+        "test",
+        &[Provider::Claude, Provider::Codex, Provider::Agy],
+    )
+    .unwrap();
+    let db = BridgeStore::open(&store::default_path(&keep)).unwrap();
+    let now = store::now_secs();
+    let viewer_sid = "a07ff42f-0000-0000-0000-000000000001";
+    let peer_sid = "0c829848-0000-0000-0000-000000000002";
+
+    // No ~/.claude/sessions registry file; only the Claude transcript `/rename` entry exists.
+    let proj = tmp.path().join(".claude/projects/repo");
+    fs::create_dir_all(&proj).unwrap();
+    fs::write(
+        proj.join(format!("{viewer_sid}.jsonl")),
+        format!(
+            "{}\n",
+            json!({"type": "custom-title", "customTitle": "rename-from-transcript"})
+        ),
+    )
+    .unwrap();
+
+    let origin = |sid: &str| Origin {
+        provider: Provider::Claude,
+        session: sid.into(),
+        worktree: "/repo".into(),
+    };
+    let viewer = origin(viewer_sid);
+    let peer = origin(peer_sid);
+    let (pid, start) = me_pid();
+    for o in [&viewer, &peer] {
+        store::explicit_join(&db, ROOM, o, Some((pid, start)), now - 5.).unwrap();
+        db.note_presence(&o.session, Mode::Interactive, true, now - 5.)
+            .unwrap();
+    }
+    let block = build(&keep, &db, ROOM, &viewer, Mode::Interactive, now)
+        .unwrap()
+        .expect("a brief is due");
+    assert!(
+        block.contains("You: rename-from-transcript (Claude Code, a07ff42f)"),
+        "brief must read transcript /rename when registry file is absent: {block}"
+    );
+}

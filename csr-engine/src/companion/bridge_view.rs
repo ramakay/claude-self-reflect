@@ -170,19 +170,46 @@ fn headline_who(item: &crate::bridge::item::BridgeItem) -> String {
     }
 }
 
-fn compact_pane_name(name: &str, max_chars: usize) -> String {
-    let chars: Vec<char> = name.chars().collect();
-    if chars.len() <= max_chars || max_chars < 3 {
+fn display_width(s: &str) -> usize {
+    ratatui::text::Span::raw(s).width()
+}
+
+fn char_display_width(c: char) -> usize {
+    let mut buf = [0u8; 4];
+    display_width(c.encode_utf8(&mut buf))
+}
+
+fn compact_pane_name(name: &str, max_cols: usize) -> String {
+    if display_width(name) <= max_cols || max_cols < 3 {
         return name.to_owned();
     }
-    let keep = max_chars - 1;
-    let head = keep.div_ceil(2);
-    let tail = keep - head;
-    chars[..head]
-        .iter()
-        .chain(std::iter::once(&'…'))
-        .chain(chars[chars.len() - tail..].iter())
-        .collect()
+    let chars: Vec<(char, usize)> = name.chars().map(|c| (c, char_display_width(c))).collect();
+    let budget = max_cols - 1;
+    let head_budget = budget.div_ceil(2);
+    let mut head = String::new();
+    let mut head_w = 0usize;
+    let mut head_idx = 0usize;
+    for &(c, w) in &chars {
+        if head_w + w > head_budget {
+            break;
+        }
+        head.push(c);
+        head_w += w;
+        head_idx += 1;
+    }
+    let tail_budget = budget.saturating_sub(head_w);
+    let mut tail_chars: Vec<char> = Vec::new();
+    let mut tail_w = 0usize;
+    for &(c, w) in chars[head_idx..].iter().rev() {
+        if tail_w + w > tail_budget {
+            break;
+        }
+        tail_chars.push(c);
+        tail_w += w;
+    }
+    tail_chars.reverse();
+    let tail: String = tail_chars.into_iter().collect();
+    format!("{head}…{tail}")
 }
 
 fn parse_lead_move_names(summary: &str) -> Option<(String, String)> {
@@ -1009,10 +1036,10 @@ mod tests {
             hl.contains("csr-engine-3b") && hl.contains("csr-engine-7c"),
             "lead move row must name both sessions: {hl}"
         );
+        let cols = super::display_width(hl);
         assert!(
-            hl.chars().count() <= 35,
-            "lead move row must fit 35 columns ({} chars): {hl}",
-            hl.chars().count()
+            cols <= 35,
+            "lead move row must fit 35 columns ({cols} cols): {hl}"
         );
         assert!(
             hl.starts_with(&rows[0].origin_label),
@@ -1020,5 +1047,55 @@ mod tests {
             rows[0].origin_label,
             hl
         );
+    }
+
+    #[test]
+    fn pane_lead_move_elides_cjk_names_by_display_width_within_35_cols() {
+        let now = 1_800_000_000.0;
+        let item = crate::bridge::item::BridgeItem {
+            schema: crate::bridge::SCHEMA.into(),
+            id: "b1_0123456789abcdef".into(),
+            seq: 1,
+            room: "r_0123456789ab".into(),
+            origin: Origin {
+                provider: Provider::Claude,
+                session: "a07ff42f-0000-0000-0000-000000000001".into(),
+                worktree: "/repo".into(),
+            },
+            kind: ItemKind::Decision,
+            summary: "lead moved from a to b at 07:13 PT, term 1".into(),
+            data: json!({
+                "lead_move": {
+                    "from_name": "東京プロジェクト開発部屋一二三",
+                    "from_session": "0c829848-0000-0000-0000-000000000002",
+                    "to_name": "大阪リリース確認作業部屋一二三",
+                    "to_session": "a07ff42f-0000-0000-0000-000000000001",
+                    "term": 1
+                }
+            }),
+            to: None,
+            body: None,
+            trust: crate::bridge::item::Trust::Observed,
+            chain: vec![],
+            caused_by: None,
+            observed_at: now,
+            expires_at: None,
+        };
+        let rows = build_threaded_rows(
+            &[ItemView {
+                item,
+                deliveries: vec![],
+            }],
+            "viewer",
+            &HashMap::new(),
+            now,
+        );
+        let hl = &rows[0].headline;
+        let cols = super::display_width(hl);
+        assert!(
+            cols <= 35,
+            "CJK lead move headline must fit 35 display columns (got {cols}): {hl}"
+        );
+        assert!(hl.contains("東京") && hl.contains("大阪"), "{hl}");
     }
 }

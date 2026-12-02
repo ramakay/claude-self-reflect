@@ -218,8 +218,9 @@ impl Party {
         }
     }
 
-    fn named(home: &Path, provider: Provider, session: &str, label: String) -> Self {
-        let raw = super::team::name_of(home, provider, session, super::team::Titles::default()).0;
+    fn named(keep: &Path, provider: Provider, session: &str, label: String) -> Self {
+        let raw =
+            super::team::name_of_in_keep(keep, provider, session, super::team::Titles::default()).0;
         Self {
             provider,
             session: session.to_owned(),
@@ -512,7 +513,6 @@ pub(crate) fn view(
         return Ok(None);
     }
 
-    let home = super::team::home_of(keep);
     let owner = match db.human_window(room)? {
         Some((session, at)) => {
             let provider = db
@@ -520,7 +520,7 @@ pub(crate) fn view(
                 .map_or(Provider::Claude, |r| r.provider);
             Some(OwnerPart {
                 this_session: session == me.session,
-                who: Party::named(&home, provider, &session, lead::label(provider, None)),
+                who: Party::named(keep, provider, &session, lead::label(provider, None)),
                 at,
             })
         }
@@ -535,13 +535,14 @@ pub(crate) fn view(
             clean(&v.label)
         };
         LeadPart {
-            who: Party::named(&home, v.origin.provider, &v.origin.session, label),
+            who: Party::named(keep, v.origin.provider, &v.origin.session, label),
             standing: v.standing,
             mode: v.mode,
             last_active: v.last_active,
-            driver: v.driver.as_ref().map(|d| {
-                Party::named(&home, d.provider, &d.session, lead::label(d.provider, None))
-            }),
+            driver: v
+                .driver
+                .as_ref()
+                .map(|d| Party::named(keep, d.provider, &d.session, lead::label(d.provider, None))),
             term: (v.term > 0).then_some(v.term),
             lease_until: v.lease_until,
             lease_source: v.lease_source.clone(),
@@ -585,7 +586,7 @@ pub(crate) fn view(
                 .is_some_and(|o| o.session == me.session);
             let winner_display = match &winner.origin {
                 Some(orig) => {
-                    Party::named(&home, orig.provider, &orig.session, clean(&winner.label)).short()
+                    Party::named(keep, orig.provider, &orig.session, clean(&winner.label)).short()
                 }
                 None => clean(&winner.label),
             };
@@ -604,7 +605,7 @@ pub(crate) fn view(
                 .unwrap_or(&me.worktree),
         ),
         you: Party::named(
-            &home,
+            keep,
             me.provider,
             &me.session,
             lead::label(me.provider, None),

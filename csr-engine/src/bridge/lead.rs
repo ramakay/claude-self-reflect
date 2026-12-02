@@ -166,8 +166,8 @@ pub(super) fn sanitize_published_name(raw: &str, provider: Provider, session: &s
 }
 
 pub(super) fn published_pane_name(keep: &Path, provider: Provider, session: &str) -> String {
-    let home = super::team::home_of(keep);
-    let raw = super::team::name_of(&home, provider, session, super::team::Titles::default()).0;
+    let raw =
+        super::team::name_of_in_keep(keep, provider, session, super::team::Titles::default()).0;
     sanitize_published_name(&raw, provider, session)
 }
 
