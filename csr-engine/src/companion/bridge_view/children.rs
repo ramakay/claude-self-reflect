@@ -317,6 +317,8 @@ pub(crate) fn ps_row(rec: &AgentRecord, now: f64) -> Value {
         "reason": rec.last_note,
         "stopped_by": Value::Null,
         "sandbox_bypasses": 0,
+        // A subagent is never a lead seat; run rows carry `seat` since S12 WP3.
+        "seat": false,
         "age_secs": (now - since).max(0.) as u64,
         "last_item": "",
         "before": [],
