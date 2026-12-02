@@ -1054,3 +1054,60 @@ fn s2b_a_claude_peer_row_says_whose_it_is() {
         "this session is not tagged: {bridge:?}"
     );
 }
+
+#[test]
+fn s4_stale_unfinished_subagent_never_reads_running_or_working() {
+    use csr_engine::bridge::agents::{state, AgentState, PANE_DONE_SECS, STALE_SECS};
+
+    let now = 1_800_000_000.0;
+    let mut rec = AgentRecord::new(
+        AgentKey {
+            parent_session: VIEWER.into(),
+            agent_id: "a97a0e0931c87903a".into(),
+        },
+        Provider::Claude,
+        "r_test",
+        now - STALE_SECS - 60.0,
+    );
+    rec.started_at = now - STALE_SECS - 120.0;
+    rec.finished_at = None;
+    let (st, since) = state(&rec, now);
+    eprintln!("=== s4 stale direct state ===\nstate={st:?} since={since}");
+    assert_eq!(
+        st,
+        AgentState::Done,
+        "stale unfinished record must read Done"
+    );
+    assert_eq!(since, rec.last_seen + STALE_SECS);
+
+    let fx = Fx::new(&[]);
+    fx.viewer_leads();
+    // Stale past PANE_DONE_SECS: must not show at all.
+    fx.child(
+        "a97a0e0931c87903a",
+        "Very stale worker",
+        Age(STALE_SECS + 400., STALE_SECS + PANE_DONE_SECS + 60., None),
+    );
+    // Just turned stale (30s past STALE_SECS, within PANE_DONE_SECS): must read done, not working/quiet.
+    fx.child(
+        "a97a0e0931c87903b",
+        "Recently staled worker",
+        Age(STALE_SECS + 120., STALE_SECS + 30., None),
+    );
+    let (home, bridge) = pages(&fx, Theme::Dark, "s4-stale");
+    eprintln!("=== s4 stale pane ===\nhome={home:#?}\nbridge={bridge:#?}");
+    assert!(
+        !bridge.iter().any(|s| s.contains("Very stale worker")),
+        "very stale child must not be shown: {bridge:?}"
+    );
+    assert!(
+        !bridge
+            .iter()
+            .any(|s| s.starts_with("working ·") || s.starts_with("quiet ·")),
+        "stale unfinished children must never read working or quiet: {bridge:?}"
+    );
+    assert!(
+        bridge.iter().any(|s| s == "done · 30s"),
+        "recently staled child must read done · 30s: {bridge:?}"
+    );
+}
