@@ -9,11 +9,14 @@
 //!   SendMessage address, which `/rename` updates). The file is not in the public docs, so it is
 //!   read defensively: a file that parses but has no `sessionId` or `name` is a miss
 //!   (`aux_schema_miss:cc_session_name`). Then the transcript's `/rename` title, then its
-//!   ai-title (the pane passes both for its own session), then `claude-<id[:4]>`.
+//!   ai-title (the pane passes both for its own session), then a dreamer-given session name
+//!   (`<keep>/session-names/<sid>.json`), then `claude-<id[:4]>`.
 //! - Codex: `~/.codex/session_index.jsonl` `thread_name` by `id`, the newest line winning (Codex
-//!   appends a line per rename), then `codex-<id[-4:]>` (a UUIDv7 starts with the clock).
+//!   appends a line per rename), then a dreamer-given session name, then `codex-<id[-4:]>` (a
+//!   UUIDv7 starts with the clock).
 //! - agy: `~/.gemini/antigravity-cli/conversation_summaries.db` `title`, then `agent_name`, by
-//!   `conversation_id`, opened read-only; then `neon-<id[:4]>`. An empty string is no name.
+//!   `conversation_id`, opened read-only; then a dreamer-given session name, then
+//!   `neon-<id[:4]>`. An empty string is no name.
 //!
 //! Every reader takes the home folder from the caller (never `dirs::home_dir()`), keeps what it
 //! read in a process-wide cache keyed by the file's modified time, and never fails: what cannot
@@ -36,6 +39,10 @@ const ENDED_RUN_SECS: f64 = 600.;
 const CTX_FRESH_SECS: f64 = 6. * 3600.;
 /// How long an agy title lookup is kept: its database changes every few seconds.
 const AGY_KEEP: Duration = Duration::from_secs(30);
+/// Folder under `<keep>` storing display-only session names written by the dreamer.
+pub const DREAM_NAMES_FOLDER: &str = "session-names";
+/// Maximum character count accepted for a dreamer-given session name; overlong names are dropped.
+pub const DREAM_NAME_MAX_CHARS: usize = 48;
 
 /// Who a member is to the room.
 pub const ROLE_LEAD: &str = "lead";
@@ -49,7 +56,7 @@ pub struct TeamMember {
     /// The name the owner and the agents use.
     pub name: String,
     /// Where the name came from: `registry`, `rename`, `ai_title`, `thread_name`, `title`,
-    /// `agent_name`, `run_label` or `fallback`.
+    /// `agent_name`, `dream`, `run_label` or `fallback`.
     pub name_source: String,
     /// `claude`, `codex` or `agy`.
     pub provider: String,
@@ -137,6 +144,159 @@ fn clean_name(s: &str) -> Option<String> {
     (!s.is_empty()).then(|| super::item::truncate_utf8(s, 80).to_owned())
 }
 
+fn is_zero_width(c: char) -> bool {
+    matches!(
+        c,
+        '\u{200B}' | '\u{200C}' | '\u{200D}' | '\u{2060}' | '\u{FEFF}' | '\u{00AD}'
+    )
+}
+
+fn has_csr_marker(text: &str) -> bool {
+    if crate::extraction::provenance::contains_machine_sentinel(text)
+        || crate::extraction::provenance::is_csr_emission(text)
+    {
+        return true;
+    }
+    let normalized: String = text
+        .chars()
+        .filter(|&c| !is_zero_width(c))
+        .map(|c| match c {
+            '\u{FF3B}' | '\u{27E6}' | '\u{2E28}' => '[',
+            '\u{FF3D}' | '\u{27E7}' | '\u{2E29}' => ']',
+            other => other,
+        })
+        .collect::<String>()
+        .to_ascii_lowercase();
+    [
+        "[[csr:",
+        "[[/csr:",
+        "<system-reminder>",
+        "</system-reminder>",
+    ]
+    .iter()
+    .any(|marker| normalized.contains(marker))
+}
+
+/// Sanitize a dreamer-given session name before storing or drawing it.
+///
+/// Rejects multi-line strings, control characters, CSR markers/sentinels, secrets,
+/// unfilled template placeholders, and overlong names (> [`DREAM_NAME_MAX_CHARS`] chars).
+pub fn sanitize_dream_name(raw: &str) -> Option<String> {
+    if raw
+        .chars()
+        .any(|c| matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}'))
+    {
+        return None;
+    }
+    if raw.chars().any(|c| c.is_control() && c != '\t') {
+        return None;
+    }
+    if has_csr_marker(raw) {
+        return None;
+    }
+    let mut s = String::with_capacity(raw.len());
+    let mut prev_space = true;
+    for c in raw.chars().filter(|&c| !is_zero_width(c)) {
+        let c = if c == '\t' { ' ' } else { c };
+        if c.is_whitespace() {
+            if !prev_space {
+                s.push(' ');
+                prev_space = true;
+            }
+        } else {
+            s.push(c);
+            prev_space = false;
+        }
+    }
+    let mut s = s.trim();
+    if s.starts_with("**") && s.ends_with("**") && s.len() > 4 {
+        s = s[2..s.len() - 2].trim();
+    }
+    let outer = |c: char| {
+        matches!(
+            c,
+            '"' | '\'' | '`' | '\u{201C}' | '\u{201D}' | '\u{2018}' | '\u{2019}' | '«' | '»'
+        ) || c.is_whitespace()
+    };
+    let s = s.trim_matches(outer).trim_end_matches(['.', ':']).trim();
+    if s.is_empty() {
+        return None;
+    }
+    if (s.starts_with('<') && s.ends_with('>')) || (s.starts_with('[') && s.ends_with(']')) {
+        return None;
+    }
+    if ["none", "n/a", "null", "unknown", "untitled"]
+        .iter()
+        .any(|p| s.eq_ignore_ascii_case(p))
+    {
+        return None;
+    }
+    if !s.chars().any(char::is_alphanumeric) {
+        return None;
+    }
+    if s.chars().count() > DREAM_NAME_MAX_CHARS {
+        return None;
+    }
+    if crate::redact::redact_private(s) != s {
+        return None;
+    }
+    if has_csr_marker(s) {
+        return None;
+    }
+    Some(s.to_owned())
+}
+
+/// Write a sanitized dreamer-given session name to `<keep>/session-names/<sid>.json`.
+pub fn write_dream_name(keep: &Path, session: &str, name: &str, at: f64) -> std::io::Result<bool> {
+    let sid = bare(session);
+    if !crate::companion::paths::valid_id(sid) {
+        return Ok(false);
+    }
+    let Some(clean) = sanitize_dream_name(name) else {
+        return Ok(false);
+    };
+    let at = if at.is_finite() {
+        at.trunc() as i64
+    } else {
+        crate::companion::paths::now().trunc() as i64
+    };
+    let path = keep.join(DREAM_NAMES_FOLDER).join(format!("{sid}.json"));
+    let body = serde_json::json!({"name": clean, "at": at}).to_string();
+    crate::companion::private::write_atomic(&path, &body, keep)?;
+    Ok(true)
+}
+
+/// Read the cached dreamer-given session name from `<home>/.claude-self-reflect/csr-companion/session-names/<sid>.json`.
+pub fn dream_session_name(home: &Path, session: &str) -> Option<String> {
+    type DreamNameCache = HashMap<PathBuf, ((SystemTime, u64), Option<String>)>;
+    static CACHE: OnceLock<Mutex<DreamNameCache>> = OnceLock::new();
+    let sid = bare(session);
+    if !crate::companion::paths::valid_id(sid) {
+        return None;
+    }
+    let path = home
+        .join(".claude-self-reflect/csr-companion")
+        .join(DREAM_NAMES_FOLDER)
+        .join(format!("{sid}.json"));
+    let now = stamp(&path)?;
+    let cache = CACHE.get_or_init(Default::default);
+    if let Some((at, entry)) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&path) {
+        if *at == now {
+            return entry.clone();
+        }
+    }
+    let entry = std::fs::read(&path)
+        .ok()
+        .and_then(|raw| serde_json::from_slice::<serde_json::Value>(&raw).ok())
+        .and_then(|v| v["name"].as_str().and_then(sanitize_dream_name));
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.len() > 256 {
+        guard.clear();
+    }
+    guard.insert(path, (now, entry.clone()));
+    entry
+}
+
 /// The first four alphanumerics of an id.
 fn short4(session: &str) -> String {
     session
@@ -191,7 +351,9 @@ pub fn name_of(
         Provider::Codex => codex_thread_name(home, session).map(|n| (n, "thread_name")),
         Provider::Agy => agy_title(home, session),
     };
-    found.unwrap_or_else(|| (fallback_name(provider, session), "fallback"))
+    found
+        .or_else(|| dream_session_name(home, session).map(|n| (n, "dream")))
+        .unwrap_or_else(|| (fallback_name(provider, session), "fallback"))
 }
 
 /// One file's modified time and length: what a cached read is keyed by.

@@ -38,7 +38,7 @@ pub fn attach_team(c: &mut Composition, paths: &Paths, sid: &str, s: &Value) {
     let mut members = std::mem::take(&mut c.bridge.team);
     match members.iter_mut().find(|m| m.you) {
         Some(me) => {
-            if me.name_source == "fallback" {
+            if matches!(me.name_source.as_str(), "fallback" | "dream") {
                 let solo = team::solo(&paths.home, viewer);
                 me.name = solo.name;
                 me.name_source = solo.name_source;
@@ -72,9 +72,33 @@ pub fn team_view(item: &Value) -> View {
             } else {
                 format!(" · {}", m.model)
             };
+            let handle = if m.provider == "claude"
+                && !matches!(m.name_source.as_str(), "" | "registry" | "fallback")
+            {
+                let addr = m
+                    .send_name
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| {
+                        team::fallback_name(crate::bridge::item::Provider::Claude, &m.session)
+                    });
+                if !addr.is_empty() && addr != m.name {
+                    format!(" · {addr}")
+                } else {
+                    String::new()
+                }
+            } else {
+                String::new()
+            };
             let mut rows = vec![Row {
                 label: None,
-                text: format!("{}{model} · {} · {}", m.vendor(), m.ctx_label(), m.state),
+                text: format!(
+                    "{}{model}{handle} · {} · {}",
+                    m.vendor(),
+                    m.ctx_label(),
+                    m.state
+                ),
             }];
             let mut id = format!("id {}", m.session);
             if let Some(run) = &m.run {

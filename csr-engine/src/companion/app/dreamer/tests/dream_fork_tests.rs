@@ -934,3 +934,161 @@ async fn milestone_t2_2_new_chapter_resets_skip_trap() {
     assert_eq!(next["outcome"], "none");
     assert_eq!(r.forks().len(), 1);
 }
+
+#[test]
+fn parse_session_name_with_and_without_line() {
+    use super::text::{neon_dream_prompt, parse_session_name, what_if_prompt};
+
+    for prompt in [
+        dream_prompt("* a fact", &[], &[], &[], "", &[]),
+        what_if_prompt("* a fact", &[], &[], &[], ""),
+        neon_dream_prompt("* a fact", &[], &[], &[], "", &[]),
+    ] {
+        assert!(
+            prompt.contains("session name:"),
+            "dreamer prompt asks for session name"
+        );
+    }
+
+    // With a dream, before dream:
+    let before = concat!(
+        "session name: Masthead name research\n",
+        "dream: What if the pane named sessions?\n",
+        "explain:\n",
+        "**Short session label**\n",
+        "* Saves scanning UUIDs.\n",
+    );
+    assert_eq!(
+        parse_session_name(before).as_deref(),
+        Some("Masthead name research")
+    );
+    let parsed_before = parse_dream(before).unwrap();
+    assert_eq!(parsed_before.title, "Short session label");
+    assert_eq!(parsed_before.text, "* Saves scanning UUIDs.");
+
+    // Between dream: and explain:
+    let between = concat!(
+        "dream: What if the pane named sessions?\n",
+        "session_name: **\"Masthead name research\"**\n",
+        "explain:\n",
+        "**Short session label**\n",
+        "* Saves scanning UUIDs.\n",
+    );
+    assert_eq!(
+        parse_session_name(between).as_deref(),
+        Some("Masthead name research")
+    );
+    let parsed_between = parse_dream(between).unwrap();
+    assert_eq!(parsed_between.title, "Short session label");
+    assert_eq!(parsed_between.text, "* Saves scanning UUIDs.");
+
+    // Trailing after explain: does not leak into Dream.text.
+    let trailing = concat!(
+        "dream: What if the pane named sessions?\n",
+        "explain:\n",
+        "**Short session label**\n",
+        "* Saves scanning UUIDs.\n",
+        "session name: Masthead name research\n",
+    );
+    assert_eq!(
+        parse_session_name(trailing).as_deref(),
+        Some("Masthead name research")
+    );
+    let parsed_trailing = parse_dream(trailing).unwrap();
+    assert_eq!(parsed_trailing.text, "* Saves scanning UUIDs.");
+
+    // With dream: none
+    let with_none = "session name: Quiet triage check\ndream: none\n";
+    assert_eq!(
+        parse_session_name(with_none).as_deref(),
+        Some("Quiet triage check")
+    );
+    assert!(parse_dream(with_none).is_none());
+
+    // Without the line
+    let legacy = "dream: What if the pane named sessions?\nexplain:\n**Title**\nBody.";
+    assert_eq!(parse_session_name(legacy), None);
+    assert!(parse_dream(legacy).is_some());
+}
+
+#[test]
+fn parse_session_name_drops_malformed_overlong_and_csr_markers() {
+    use super::text::parse_session_name;
+
+    let max_ok = "a".repeat(crate::bridge::team::DREAM_NAME_MAX_CHARS);
+    assert_eq!(
+        parse_session_name(&format!("session name: {max_ok}")).as_deref(),
+        Some(max_ok.as_str())
+    );
+    let overlong = "a".repeat(crate::bridge::team::DREAM_NAME_MAX_CHARS + 1);
+    assert_eq!(
+        parse_session_name(&format!("session name: {overlong}")),
+        None
+    );
+
+    let zw = "\u{200B}";
+    let confusable = "\u{FF3B}\u{FF3B}CSR:BRIDGE\u{FF3D}\u{FF3D}";
+    let secret = ["sk-", "ant-", "api03-", "0123456789abcdef0123456789abcdef"].concat();
+    let bad_inputs = [
+        "session name:",
+        "session name:   ",
+        "session name: none",
+        "session name: N/A",
+        "session name: null",
+        "session name: unknown",
+        "session name: untitled",
+        "session name: <2-4 words>",
+        "session name: [session name]",
+        "session name: ---",
+        "session name: bad\x07bell",
+        "session name: bad\x1b[31mcolor",
+        "session name: bad\x00nul",
+        "session name: line1\u{2028}line2",
+        "session name: [[CSR:BRIDGE]]",
+        "session name: [[CSR:DREAM]]",
+        "session name: <system-reminder>x</system-reminder>",
+        "session name: Work [[CSR:BRIDGE]] name",
+    ];
+    for raw in bad_inputs {
+        assert_eq!(parse_session_name(raw), None);
+    }
+    assert_eq!(
+        parse_session_name(&format!("session name: [[C{zw}SR:RECAP]]")),
+        None
+    );
+    assert_eq!(
+        parse_session_name(&format!("session name: {confusable}")),
+        None
+    );
+    assert_eq!(
+        parse_session_name(&format!("session name: Key {secret}")),
+        None
+    );
+    assert_eq!(
+        crate::bridge::team::sanitize_dream_name("line1\nline2"),
+        None
+    );
+    assert_eq!(
+        crate::bridge::team::sanitize_dream_name("line1\rline2"),
+        None
+    );
+}
+
+#[tokio::test]
+async fn dream_look_persists_session_name_in_record_with_and_without_dream() {
+    let with_dream = format!(
+        "session name: Masthead name work\n{}",
+        reply_of(DREAM_LINE, TITLE, "* Body [session dc24d328].")
+    );
+    let r1 = rig(replies(&[with_dream]));
+    r1.go(12).await;
+    assert!(until(|| !r1.dreams().is_empty()).await);
+    assert_eq!(r1.dreams()[0]["session_name"], "Masthead name work");
+
+    let without_dream = "session name: Routine cleanup pass\ndream: none\n";
+    let r2 = rig(replies(&[without_dream.into()]));
+    r2.go(12).await;
+    assert!(until(|| r2.outcomes("none") > 0).await);
+    let none = r2.find(|record| record["outcome"] == "none").unwrap();
+    assert_eq!(none["session_name"], "Routine cleanup pass");
+}
