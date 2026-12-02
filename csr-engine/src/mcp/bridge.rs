@@ -367,13 +367,21 @@ pub(crate) fn publish_with_tool_use(
                 .unwrap_or(0);
             format!("mcp:{nanos}:{}", p.kind)
         });
+    let to = match p.to.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(target) if target.eq_ignore_ascii_case("lead") => Some(
+            crate::bridge::lead::seat::resolve_lead_target(keep, &caller.room)
+                .map_err(|e| rmcp::ErrorData::invalid_params(store::safe_err(&e), None))?,
+        ),
+        Some(target) => Some(target.to_string()),
+        None => None,
+    };
     let req = PublishRequest {
         room: caller.room,
         origin: caller.origin,
         kind,
         summary: p.summary,
         data,
-        to: p.to.filter(|s| !s.trim().is_empty()),
+        to,
         body,
         enforce_body_cap: true,
         trust: Trust::AgentReported,

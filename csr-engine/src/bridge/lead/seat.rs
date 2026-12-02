@@ -1,1 +1,524 @@
-//! S12 part 2c: the headless lead seat (WP3). See DESIGN.md 7.2.
+//! Headless-lead seat state, pure wake rules, and lead transfer (S12 WP3).
+
+use std::{
+    collections::{BTreeMap, HashSet},
+    fs::{self, File},
+    path::Path,
+};
+
+use anyhow::{Context, Result};
+use fs2::FileExt;
+use serde::{Deserialize, Serialize};
+
+use super::super::{
+    config, gates,
+    item::{self, Origin},
+    run_state::{self, Run},
+    scope::BoundCaller,
+    store::{self, BridgeStore, Mode},
+};
+use super::{
+    announce, identity, label, legacy, new_record, observe_model, record, report, room_lock, save,
+    sync_states, take_lock,
+};
+use crate::companion::private;
+
+const MAX_WAKE_BYTES: usize = 4096;
+const HOUR_SECS: f64 = 3600.0;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct PendingAsk {
+    pub item_id: String,
+    pub asker: String,
+    #[serde(default)]
+    pub owner: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Seat {
+    pub run: String,
+    pub lane: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation: Option<String>,
+    pub term: u64,
+    pub last_wake: f64,
+    #[serde(default)]
+    pub wakes: Vec<f64>,
+    pub failures: u8,
+    pub paused: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pause_reason: Option<String>,
+    #[serde(default)]
+    pub wake_attempt: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_asks: Vec<PendingAsk>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub reported_runs: BTreeMap<String, String>,
+    #[serde(default)]
+    pub denied_notified_attempt: u32,
+    #[serde(default)]
+    pub needs_election: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct SeatLimits {
+    pub settle_secs: f64,
+    pub min_gap_secs: f64,
+    pub max_wakes_per_hour: usize,
+    pub loop_input_tokens: u64,
+}
+
+impl Default for SeatLimits {
+    fn default() -> Self {
+        Self {
+            settle_secs: 20.0,
+            min_gap_secs: 60.0,
+            max_wakes_per_hour: 20,
+            loop_input_tokens: 600_000,
+        }
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct LeadPolicyToml {
+    #[serde(default)]
+    seat: Option<SeatLimitsPatch>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct SeatLimitsPatch {
+    settle_secs: Option<f64>,
+    min_gap_secs: Option<f64>,
+    max_wakes_per_hour: Option<usize>,
+    loop_input_tokens: Option<u64>,
+}
+
+/// Read optional `[seat]` tuning from `<keep>/bridge-lead.toml`, falling back to defaults.
+pub(crate) fn limits(keep: &Path) -> SeatLimits {
+    let mut out = SeatLimits::default();
+    let path = keep.join("bridge-lead.toml");
+    let Ok(raw) = fs::read_to_string(path) else {
+        return out;
+    };
+    let Ok(parsed) = toml::from_str::<LeadPolicyToml>(&raw) else {
+        return out;
+    };
+    if let Some(patch) = parsed.seat {
+        if let Some(v) = patch.settle_secs {
+            out.settle_secs = v.max(0.0);
+        }
+        if let Some(v) = patch.min_gap_secs {
+            out.min_gap_secs = v.max(0.0);
+        }
+        if let Some(v) = patch.max_wakes_per_hour {
+            out.max_wakes_per_hour = v;
+        }
+        if let Some(v) = patch.loop_input_tokens {
+            out.loop_input_tokens = v;
+        }
+    }
+    out
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct WakeReason {
+    pub id: String,
+    pub kind: String,
+    pub sender: String,
+    pub summary: String,
+    pub observed_at: f64,
+    pub owner_ask: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum WakeDecision {
+    NoReasons,
+    Paused,
+    Settling { wait_secs: f64 },
+    Cooldown { wait_secs: f64 },
+    HourlyCap,
+    Wake,
+}
+
+/// Pure wake-gate decision enforcing settle window, cooldown, and hourly cap.
+pub(crate) fn wake_due(
+    reasons: &[WakeReason],
+    seat: &Seat,
+    limits: &SeatLimits,
+    now: f64,
+) -> WakeDecision {
+    if seat.paused {
+        return WakeDecision::Paused;
+    }
+    if reasons.is_empty() {
+        return WakeDecision::NoReasons;
+    }
+    let newest = reasons
+        .iter()
+        .map(|r| r.observed_at)
+        .fold(f64::NEG_INFINITY, f64::max);
+    if newest.is_finite() && now < newest + limits.settle_secs {
+        return WakeDecision::Settling {
+            wait_secs: (newest + limits.settle_secs - now).max(0.0),
+        };
+    }
+    if seat.last_wake > 0.0 && now < seat.last_wake + limits.min_gap_secs {
+        return WakeDecision::Cooldown {
+            wait_secs: (seat.last_wake + limits.min_gap_secs - now).max(0.0),
+        };
+    }
+    let recent = seat
+        .wakes
+        .iter()
+        .filter(|&&ts| ts <= now && now - ts < HOUR_SECS)
+        .count();
+    if recent >= limits.max_wakes_per_hour {
+        return WakeDecision::HourlyCap;
+    }
+    WakeDecision::Wake
+}
+
+/// Format a wake prompt capped at 4 KiB while always preserving the closing footer and term.
+pub(crate) fn wake_message(reasons: &[WakeReason], term: u64) -> String {
+    let footer = format!(
+        "Read bodies with `bridge pull`. Answer an owner ask with `bridge publish --kind answer --caused-by <id> --to <session>`. End your turn when nothing is left. The bridge wakes you on the next note. Term {term}."
+    );
+    let header = "Bridge wake items:\n";
+    let trailer = format!("\n{footer}");
+    let budget = MAX_WAKE_BYTES.saturating_sub(header.len() + trailer.len());
+
+    let mut body = String::new();
+    for reason in reasons {
+        let single_line = reason
+            .summary
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let owner_suffix = if reason.owner_ask.is_some() {
+            " [owner ask]"
+        } else {
+            ""
+        };
+        let entry = format!(
+            "- {} {} ({}){owner_suffix}: {single_line}\n",
+            reason.kind, reason.sender, reason.id
+        );
+        if body.len() + entry.len() <= budget {
+            body.push_str(&entry);
+            continue;
+        }
+        if body.is_empty() && budget > 0 {
+            let truncated = item::truncate_utf8(&entry, budget.saturating_sub(1));
+            body.push_str(truncated);
+            if !body.ends_with('\n') {
+                body.push('\n');
+            }
+        }
+        break;
+    }
+    format!("{header}{body}{footer}")
+}
+
+fn dir(keep: &Path) -> std::path::PathBuf {
+    keep.join("bridge-seats")
+}
+
+fn key(room: &str) -> String {
+    blake3::hash(room.as_bytes()).to_hex().to_string()
+}
+
+pub(crate) fn path(keep: &Path, room: &str) -> std::path::PathBuf {
+    dir(keep).join(format!("{}.json", key(room)))
+}
+
+fn lock_path(keep: &Path, room: &str) -> std::path::PathBuf {
+    dir(keep).join(format!("{}.lock", key(room)))
+}
+
+/// Acquire the per-room seat lock file exclusively.
+pub(crate) fn seat_lock(keep: &Path, room: &str) -> Result<File> {
+    let folder = dir(keep);
+    private::ensure_dir(&folder, keep)?;
+    let lock = run_state::lock(&lock_path(keep, room))?;
+    lock.lock_exclusive()?;
+    Ok(lock)
+}
+
+pub(crate) fn read(keep: &Path, room: &str) -> Result<Option<Seat>> {
+    let p = path(keep, room);
+    if !p.exists() {
+        return Ok(None);
+    }
+    let bytes = fs::read(&p).with_context(|| format!("reading {}", p.display()))?;
+    let seat =
+        serde_json::from_slice(&bytes).with_context(|| format!("parsing {}", p.display()))?;
+    Ok(Some(seat))
+}
+
+pub(crate) fn write(keep: &Path, room: &str, seat: &Seat) -> Result<()> {
+    let folder = dir(keep);
+    private::ensure_dir(&folder, keep)?;
+    let text = serde_json::to_string_pretty(seat)?;
+    private::write_atomic(&path(keep, room), &text, &folder)?;
+    Ok(())
+}
+
+/// Compute the next lead term number from existing seat/lead records.
+pub(crate) fn next_term(keep: &Path, room: &str) -> u64 {
+    let seat_term = read(keep, room).ok().flatten().map(|s| s.term).unwrap_or(0);
+    seat_term + 1
+}
+
+/// Transfer room leadership to a newly started or recovered seat conversation.
+pub(crate) fn take(keep: &Path, run: &Run, sid: &str, reason: &str) -> Result<u64> {
+    let projects = super::super::claude_agents::projects_dir();
+    take_with_projects(keep, projects.as_deref(), run, sid, reason)
+}
+
+pub(crate) fn take_with_projects(
+    keep: &Path,
+    projects: Option<&Path>,
+    run: &Run,
+    sid: &str,
+    reason: &str,
+) -> Result<u64> {
+    let _take_guard = take_lock(keep, &run.room, true)?;
+    let _room_guard = room_lock(keep, &run.room, false)?;
+    let _seat_guard = seat_lock(keep, &run.room)?;
+
+    let db = BridgeStore::open(&store::default_path(keep))?;
+    let now = store::now_secs();
+    let origin = Origin {
+        provider: run.provider,
+        session: sid.to_string(),
+        worktree: run.worktree.to_string_lossy().into_owned(),
+    };
+    let proc_id = (run.pid > 0).then_some((run.pid, run.start));
+    store::explicit_join(&db, &run.room, &origin, proc_id, now)?;
+    db.note_presence(sid, Mode::Headless, false, now)?;
+    let _ = observe_model(&db, &origin, Some(&run.model));
+
+    let runs = run_state::list(keep)?;
+    let prior = match record(keep, &run.room)? {
+        Some(s) => Some(s),
+        None => legacy(&runs, &run.room)?,
+    };
+
+    let mut labels = BTreeMap::new();
+    for live in runs
+        .iter()
+        .filter(|r| !r.seat && r.room == run.room && super::in_progress(r))
+    {
+        labels.insert(
+            live.provider.as_str().into(),
+            label(live.provider, Some(&live.model)),
+        );
+    }
+    let old_name = prior
+        .as_ref()
+        .and_then(|p| identity::load_with_keep(keep, &db, projects, &p.lead).ok())
+        .map(|i| i.label)
+        .unwrap_or_else(|| "unassigned".into());
+    if let Some(old) = prior.as_ref().map(|p| &p.lead) {
+        if let Ok(info) = identity::load_with_keep(keep, &db, projects, old) {
+            labels.insert(old.provider.as_str().into(), info.label);
+        }
+    }
+    let seat_info = identity::load_with_keep(keep, &db, projects, &origin)?;
+    labels.insert(origin.provider.as_str().into(), seat_info.label.clone());
+
+    let root = config::repo_root(&run.worktree).unwrap_or_else(|_| run.worktree.clone());
+    let cfg = config::load(keep, &root)?.config;
+    let tz = &cfg.defaults.timezone;
+    let at = gates::time(tz).unwrap_or_else(|_| format!("{now:.0}"));
+    let notice = format!(
+        "Lead moved from {old_name} to {} at {at} ({reason}).",
+        seat_info.label
+    );
+    let quotas =
+        report::quotas(&cfg, keep, Some(origin.provider), &labels, true).unwrap_or_else(|_| {
+            report::Quotas {
+                summary: "Quota: unknown".into(),
+                available: BTreeMap::new(),
+                left: BTreeMap::new(),
+                headroom: BTreeMap::new(),
+                resets: BTreeMap::new(),
+            }
+        });
+    let handoff = projects
+        .and_then(|p| {
+            report::render(
+                report::Trigger::TakeLead {
+                    notice: &notice,
+                    weekly: &quotas.summary,
+                    provider: origin.provider,
+                },
+                &run.room,
+                keep,
+                p,
+            )
+            .ok()
+        })
+        .unwrap_or_else(|| {
+            format!(
+                "{notice}\n{}\nBrief: {}\n",
+                quotas.summary,
+                run.directory.join("brief.md").display()
+            )
+        });
+
+    let mut state = new_record(origin.clone(), now);
+    state.room.clone_from(&run.room);
+    state.info = Some(seat_info);
+    state.labels = labels;
+    state.available = quotas.available;
+    state.checked_at = now;
+    let seat_ids: HashSet<String> = runs
+        .iter()
+        .filter(|r| r.seat)
+        .map(|r| r.id.clone())
+        .collect();
+    if let Some(previous) = &prior {
+        for (id, launcher) in &previous.launchers {
+            if id != &run.id && !seat_ids.contains(id) {
+                state.launchers.insert(id.clone(), launcher.clone());
+            }
+        }
+        state.previous.clone_from(&previous.previous);
+        if !state.previous.contains(&previous.lead.session) {
+            state.previous.push(previous.lead.session.clone());
+        }
+        state.observers.clone_from(&previous.observers);
+        state.recovering.clone_from(&previous.recovering);
+    }
+    state.observers.remove(sid);
+    state.recovering.remove(origin.provider.as_str());
+    let non_seat_runs: Vec<_> = runs.into_iter().filter(|r| !r.seat).collect();
+    for r in non_seat_runs
+        .iter()
+        .filter(|r| r.room == run.room && super::in_progress(r))
+    {
+        state
+            .launchers
+            .entry(r.id.clone())
+            .or_insert_with(|| r.lead.clone());
+    }
+    state.pending = true;
+    state.handoff = handoff;
+    state.mode = Some(Mode::Headless);
+    state.driver = None;
+    save(keep, &run.room, &state)?;
+
+    let caller = BoundCaller {
+        room: run.room.clone(),
+        origin,
+    };
+    let _ = announce(keep, &db, &caller, &mut state, &non_seat_runs);
+    let _ = sync_states(keep, &non_seat_runs, &state);
+
+    let existing = read(keep, &run.room)?;
+    let term = existing
+        .as_ref()
+        .map(|s| s.term.max(run.lead_term))
+        .unwrap_or_else(|| run.lead_term.max(1));
+    let seat = match existing {
+        Some(mut s) => {
+            s.run = run.id.clone();
+            s.lane = run.lane.clone();
+            s.conversation = Some(sid.to_string());
+            s.term = term;
+            s.failures = 0;
+            s.paused = false;
+            s.pause_reason = None;
+            s.needs_election = false;
+            s
+        }
+        None => Seat {
+            run: run.id.clone(),
+            lane: run.lane.clone(),
+            conversation: Some(sid.to_string()),
+            term,
+            last_wake: now,
+            wakes: Vec::new(),
+            failures: 0,
+            paused: false,
+            pause_reason: None,
+            wake_attempt: run.attempt,
+            pending_asks: Vec::new(),
+            reported_runs: BTreeMap::new(),
+            denied_notified_attempt: 0,
+            needs_election: false,
+        },
+    };
+    write(keep, &run.room, &seat)?;
+    Ok(term)
+}
+
+/// Re-enroll a resumed seat PID and reopen its lead record for a wake turn.
+pub(crate) fn reopen_for_wake(keep: &Path, run: &Run, sid: &str) -> Result<()> {
+    let _room_guard = room_lock(keep, &run.room, false)?;
+    let db = BridgeStore::open(&store::default_path(keep))?;
+    let now = store::now_secs();
+    let origin = Origin {
+        provider: run.provider,
+        session: sid.to_string(),
+        worktree: run.worktree.to_string_lossy().into_owned(),
+    };
+    let proc_id = (run.pid > 0).then_some((run.pid, run.start));
+    store::explicit_join(&db, &run.room, &origin, proc_id, now)?;
+    db.note_presence(sid, Mode::Headless, false, now)?;
+    if let Some(mut state) = record(keep, &run.room)? {
+        if state.lead.session == sid && state.ended {
+            state.ended = false;
+            state.blocked_since = None;
+            save(keep, &run.room, &state)?;
+        }
+    }
+    Ok(())
+}
+
+/// Return true when `sid` is the currently active (non-ended) room lead.
+pub(crate) fn is_current_lead(keep: &Path, room: &str, sid: &str) -> Result<bool> {
+    Ok(record(keep, room)?.is_some_and(|rec| rec.lead.session == sid && !rec.ended))
+}
+
+/// Resolve `"lead"` target to the room's current lead session ID.
+pub(crate) fn resolve_lead_target(keep: &Path, room: &str) -> Result<String> {
+    let rec = record(keep, room)?.context("no lead recorded for this room")?;
+    Ok(rec.lead.session)
+}
+
+/// Clear manual/cap/failure pause state on a room's seat (`bridge lead wake`).
+pub(crate) fn unpause(keep: &Path, room: &str) -> Result<Option<Seat>> {
+    let _seat_guard = seat_lock(keep, room)?;
+    let Some(mut seat) = read(keep, room)? else {
+        return Ok(None);
+    };
+    seat.paused = false;
+    seat.pause_reason = None;
+    seat.failures = 0;
+    seat.needs_election = false;
+    seat.wakes.clear();
+    write(keep, room, &seat)?;
+    Ok(Some(seat))
+}
+
+/// Clear a denied/failure pause when `bridge grant` runs against the seat's run id.
+pub(crate) fn clear_pause_for_run(keep: &Path, room: &str, run_id: &str) -> Result<()> {
+    let _seat_guard = seat_lock(keep, room)?;
+    let Some(mut seat) = read(keep, room)? else {
+        return Ok(());
+    };
+    if seat.run == run_id {
+        seat.paused = false;
+        seat.pause_reason = None;
+        seat.failures = 0;
+        seat.needs_election = false;
+        write(keep, room, &seat)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[path = "seat_tests.rs"]
+mod tests;

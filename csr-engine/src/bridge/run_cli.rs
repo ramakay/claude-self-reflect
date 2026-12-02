@@ -65,8 +65,12 @@ pub enum Commands {
     /// Continue the same conversation by its captured id.
     Resume {
         run: String,
-        #[arg(long)]
+        /// File with the message. `-` reads stdin.
+        #[arg(long, conflicts_with = "text")]
         message: Option<PathBuf>,
+        /// Inline message text.
+        #[arg(long, conflicts_with = "message")]
+        text: Option<String>,
     },
     /// List runs, verified liveness, gates and the latest bridge item.
     Ps {
@@ -113,6 +117,10 @@ pub enum LeadCommand {
         #[arg(long)]
         force: bool,
     },
+    /// Send an ask to the room's lead (or lead seat) and wake it.
+    Say { text: String },
+    /// Clear a lead seat pause/cap/failure hold and wake the seat now.
+    Wake,
 }
 fn main_tree() -> Result<PathBuf> {
     config::repo_root(&std::env::current_dir()?)
@@ -281,6 +289,69 @@ pub(super) fn run_with_message_io(
             );
             Ok(())
         }
+        Commands::Lead {
+            command: LeadCommand::Say { text },
+        } => {
+            let (room, origin) = state::identity(&std::env::current_dir()?, keep, None)?;
+            let db = super::store::BridgeStore::open(&super::store::default_path(keep))?;
+            let target = super::lead::seat::resolve_lead_target(keep, &room)?;
+            let is_owner = db
+                .human_window(&room)?
+                .is_some_and(|(sid, _)| sid == origin.session);
+            let now = super::store::now_secs();
+            let (clean, _) = super::sanitize::scrub_bridge_text(text)?;
+            let summary_line = clean
+                .lines()
+                .find(|s| !s.trim().is_empty())
+                .unwrap_or("ask");
+            let summary = super::item::truncate_utf8(summary_line, super::MAX_SUMMARY_BYTES).into();
+            let outcome = super::lead::publish_from_session(
+                keep,
+                &db,
+                super::store::PublishRequest {
+                    room: room.clone(),
+                    origin,
+                    kind: ItemKind::Ask,
+                    summary,
+                    data: json!({ "owner": is_owner }),
+                    to: Some(target),
+                    body: Some((super::item::BodyKind::Transcript, clean)),
+                    enforce_body_cap: true,
+                    trust: super::item::Trust::AgentReported,
+                    event_key: format!("lead-say:{}", uuid::Uuid::new_v4()),
+                    caused_by: None,
+                    observed_at: now,
+                    ttl_secs: None,
+                },
+            )?;
+            let projects = super::claude_agents::projects_dir().unwrap_or_default();
+            let _ = super::lead::drive::tick(keep, &projects, &room, super::store::now_secs());
+            println!("{}", outcome.item.id);
+            Ok(())
+        }
+        Commands::Lead {
+            command: LeadCommand::Wake,
+        } => {
+            let (room, _) = super::scope::resolve_room(
+                &std::env::current_dir()?,
+                std::time::Instant::now() + crate::process::GIT_TIMEOUT,
+            )
+            .context("worktree has no bridge room")?;
+            let _ = super::lead::seat::unpause(keep, &room)?
+                .context("no lead seat recorded for this room")?;
+            let limits = super::lead::seat::limits(keep);
+            let projects = super::claude_agents::projects_dir().unwrap_or_default();
+            let outcome = super::lead::drive::tick_with_limits(
+                keep,
+                &projects,
+                &room,
+                super::store::now_secs(),
+                &limits,
+                true,
+            )?;
+            println!("{outcome:?}");
+            Ok(())
+        }
         Commands::Brief { json, session } => brief_cmd(keep, session.as_deref(), *json),
         Commands::Run(s) => {
             let (w, new_tree) = if let Some(w) = &s.worktree {
@@ -307,10 +378,21 @@ pub(super) fn run_with_message_io(
             )?;
             launch::detached(keep, &r, None)
         }
-        Commands::Resume { run, message } => {
-            let text = message.as_deref().map(state::input).transpose()?;
-            state::update(keep, run, |r| super::lead::adopt_resume(keep, r))?;
-            launch::detached(keep, &state::read(keep, run)?, text)
+        Commands::Resume { run, message, text } => {
+            let prompt = match (message.as_deref(), text.as_deref()) {
+                (Some(file), None) => Some(read(file)?),
+                (None, Some(inline)) => Some(inline.to_owned()),
+                (None, None) => None,
+                (Some(_), Some(_)) => bail!("pass either --message or --text"),
+            };
+            state::update(keep, run, |r| {
+                if r.seat {
+                    Ok(())
+                } else {
+                    super::lead::adopt_resume(keep, r)
+                }
+            })?;
+            launch::detached(keep, &state::read(keep, run)?, prompt)
         }
         Commands::Supervise { run } => {
             (|| launch::supervise(keep, run, serde_json::from_reader(std::io::stdin())?))()
@@ -370,7 +452,7 @@ pub(super) fn run_with_message_io(
                 "grant contains private text"
             );
             let (kind, v) = launch::parse_grant(grant)?;
-            state::update(keep, run, |r| {
+            let (is_seat, room, run_id) = state::update(keep, run, |r| {
                 ensure!(!state::alive(r), "worker is still live");
                 let c = config::load(keep, &config::repo_root(&r.worktree)?)?.config;
                 ensure!(
@@ -380,8 +462,11 @@ pub(super) fn run_with_message_io(
                 if !r.grants.contains(grant) {
                     r.grants.push(grant.clone())
                 }
-                Ok(())
+                Ok((r.seat, r.room.clone(), r.id.clone()))
             })?;
+            if is_seat {
+                super::lead::seat::clear_pause_for_run(keep, &room, &run_id)?;
+            }
             launch::detached(keep, &state::read(keep, run)?, None)
         }
         Commands::Steer { run, file } => with_lead_input(
@@ -496,13 +581,20 @@ pub(crate) fn ps_rows(keep: &Path) -> Result<Vec<serde_json::Value>> {
             .or_else(|| super::lead::recover_origin_info(keep, &r.lead));
         let lead_model = lead_info.as_ref().and_then(|i| i.model.as_deref());
         let lead_label = super::lead::format_node_label(r.lead.provider, lead_model, Some("lead"));
-        let worker_role = if r.lane == "orch" { "orch" } else { "worker" };
+        let worker_role = if r.seat {
+            "lead seat"
+        } else if r.lane == "orch" {
+            "orch"
+        } else {
+            "worker"
+        };
         let worker_model = (!r.model.is_empty()).then_some(r.model.as_str());
         let worker_label =
             super::lead::format_node_label(r.provider, worker_model, Some(worker_role));
         rows.push(json!({
             "lane": r.lane,
             "run": r.id,
+            "seat": r.seat,
             "lead": r.lead,
             "lead_label": lead_label,
             "worker": r.provider,
@@ -588,6 +680,8 @@ mod tests {
                 after: vec![],
                 window: None,
                 attempt: 1,
+                seat: false,
+                lead_term: 0,
             };
             state::save(&keep, &run).unwrap();
         };

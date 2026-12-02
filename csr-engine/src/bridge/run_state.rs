@@ -84,6 +84,22 @@ pub struct Run {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub window: Option<super::gate_delta::RunWindow>,
     pub attempt: u32,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub seat: bool,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub lead_term: u64,
+}
+
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
+pub(crate) fn env_run_id() -> Option<String> {
+    std::env::var("CSR_BRIDGE_RUN")
+        .ok()
+        .or_else(|| std::env::var("CSR_BRIDGE_SEAT").ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
 }
 pub(crate) fn supervisor_terminal(state: &str) -> bool {
     state == "stopped" || state.starts_with("looping, ") || state.starts_with("budget, ")
@@ -208,7 +224,15 @@ pub fn input(file: &Path) -> Result<String> {
         std::io::stdin().read_to_string(&mut s)?;
         Ok(s)
     } else {
-        Ok(fs::read_to_string(file)?)
+        fs::read_to_string(file).map_err(|e| {
+            let raw = file.display().to_string();
+            let hint = if e.kind() == std::io::ErrorKind::NotFound && raw.contains(' ') {
+                ". `--message` takes a file. Use `--text` for the message itself."
+            } else {
+                ""
+            };
+            anyhow::anyhow!("read message file {raw}: {e}{hint}")
+        })
     }
 }
 pub fn write(r: &Run, relative: &str, text: &str) -> Result<()> {
@@ -350,8 +374,9 @@ fn publish_locked(
 ) -> Result<String> {
     ensure!(scope::is_enabled(keep), "bridge disabled");
     let room = super::lead::record(keep, &r.room)?;
-    let assignment = room
-        .as_ref()
+    let assignment = (!r.seat)
+        .then_some(room.as_ref())
+        .flatten()
         .filter(|room| room.launchers.contains_key(&r.id));
     let lead = assignment.map_or(&r.lead, |room| &room.lead);
     let launcher = assignment.map_or(&r.lead, |room| &room.launchers[&r.id]);

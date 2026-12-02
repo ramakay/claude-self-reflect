@@ -138,6 +138,12 @@ pub fn create(
         };
         check_env(&directory, &top)?;
     }
+    let is_seat = l.job == Some(super::routing::Job::Lead);
+    let lead_term = if is_seat {
+        super::lead::seat::next_term(keep, &room)
+    } else {
+        0
+    };
     let r = Run {
         supervisor: None,
         id,
@@ -173,6 +179,8 @@ pub fn create(
         after: vec![],
         window: None,
         attempt: 0,
+        seat: is_seat,
+        lead_term,
     };
     if let Some((root, branch, rev)) = new_tree {
         command(&c, &r, "")?;
@@ -226,11 +234,11 @@ pub fn create(
     state::write(&r, "brief.md", &text)?;
     let contact=format!("The lead is {} session {}. Work in {}. Read {}. Use csr-engine companion bridge ask and note to contact the lead.",r.lead.provider.as_str(),r.lead.session,r.worktree.display(),r.directory.join("brief.md").display());
     for (dest, contents) in [("RULES.md", rules), ("KICKOFF.md", kickoff)] {
-        state::write(
-            &r,
-            dest,
-            &format!("{}\n\n{contact}\n", expand(&contents, &r)),
-        )?;
+        let mut body = format!("{}\n\n{contact}\n", expand(&contents, &r));
+        if dest == "KICKOFF.md" && r.seat {
+            body.push_str(&seat_kickoff_footer(keep, &r));
+        }
+        state::write(&r, dest, &body)?;
     }
     if let Some(builder_name) = &l.builder {
         let b = &c.builders[builder_name];
@@ -259,7 +267,127 @@ pub fn create(
         );
         state::write(&r, "LOCAL.md", &guide)?;
     }
-    super::lead::register_run(keep, &r)?;
+    if r.seat {
+        state::save(keep, &r)?;
+    } else {
+        super::lead::register_run(keep, &r)?;
+    }
+    Ok(r)
+}
+
+fn seat_kickoff_footer(keep: &Path, r: &Run) -> String {
+    let mut out = format!(
+        "\nLead seat instructions (term {}):\n\
+        - You are the headless room lead for `{}`.\n\
+        - Keep `--sandbox` rules: set `BypassSandbox: true` ONLY for `csr-engine companion bridge` subcommands ({}), and nothing else.\n\
+        - Read your brief at `{}`.\n\
+        - End your turn when nothing is left. The bridge wakes you on the next note.\n",
+        r.lead_term,
+        r.room,
+        super::guard::SEAT_BRIDGE_SUBCOMMANDS.join(", "),
+        r.directory.join("brief.md").display(),
+    );
+    if let Some(projects) = super::claude_agents::projects_dir() {
+        if let Ok(report) = super::lead::report::render(
+            super::lead::report::Trigger::TakeLead {
+                notice: "Seated headless lead.",
+                weekly: "Quota: check gates",
+                provider: r.provider,
+            },
+            &r.room,
+            keep,
+            &projects,
+        ) {
+            out.push_str("\nHand-off report:\n");
+            out.push_str(super::item::truncate_utf8(&report, 8192));
+            out.push('\n');
+        }
+    }
+    out
+}
+
+/// Create a fresh seat `Run` on `prior.worktree` after an unrecoverable conversation loss.
+pub(crate) fn create_seat_recovery(
+    keep: &Path,
+    prior: &Run,
+    new_term: u64,
+    reason: &str,
+) -> Result<Run> {
+    ensure!(scope::is_enabled(keep), "enable the live bridge first");
+    let root = config::repo_root(&prior.worktree)?;
+    let c = config::load(keep, &root)?.config;
+    let l = c.lanes.get(&prior.lane).context("lane removed")?;
+    let unguarded = unguarded(l)?;
+    let kit = &c.kits[&l.kit];
+    let rules = fs::read_to_string(&kit.rules)?;
+    let kickoff = fs::read_to_string(&kit.kickoff)?;
+    let key = Uuid::new_v4().to_string();
+    let id = state::run_id(&prior.room, &prior.lead, &key);
+    let run_root = if prior.provider == item::Provider::Agy {
+        &prior.worktree
+    } else {
+        &root
+    };
+    let directory = run_root.join(".csr/bridge-runs").join(&id);
+    ensure!(
+        !run_root.join(".csr").is_symlink() && !run_root.join(".csr/bridge-runs").is_symlink(),
+        "unsafe run root"
+    );
+    let brief_text = fs::read_to_string(prior.directory.join("brief.md"))
+        .unwrap_or_else(|_| format!("Lead seat recovery ({reason}) for room {}.", prior.room));
+    let r = Run {
+        supervisor: None,
+        id,
+        lane: prior.lane.clone(),
+        label: prior.label.clone(),
+        directory,
+        worktree: prior.worktree.clone(),
+        room: prior.room.clone(),
+        lead: prior.lead.clone(),
+        task_key: key,
+        conversation: None,
+        provider: prior.provider,
+        model: model(l).unwrap_or_else(|_| prior.model.clone()),
+        created: store::now_secs(),
+        pid: 0,
+        start: 0,
+        argv: String::new(),
+        state: "starting".into(),
+        detail: String::new(),
+        stopped_by: None,
+        sandbox_bypasses: Default::default(),
+        last_item: String::new(),
+        grants: prior.grants.clone(),
+        unguarded,
+        guard_incident: None,
+        budget: l.budget.map(super::budget::Budget::new),
+        before: vec![],
+        after: vec![],
+        window: None,
+        attempt: 0,
+        seat: true,
+        lead_term: new_term,
+    };
+    for folder in ["inbox", "outbox", "log", "evidence"] {
+        private::ensure_dir(&r.directory.join(folder), &r.directory)?;
+    }
+    state::write(&r, "brief.md", &brief_text)?;
+    let contact = format!(
+        "The lead is {} session {}. Work in {}. Read {}. Use csr-engine companion bridge ask and note to contact the lead.",
+        r.lead.provider.as_str(),
+        r.lead.session,
+        r.worktree.display(),
+        r.directory.join("brief.md").display()
+    );
+    for (dest, contents) in [("RULES.md", rules), ("KICKOFF.md", kickoff)] {
+        let mut body = format!("{}\n\n{contact}\n", expand(&contents, &r));
+        if dest == "KICKOFF.md" {
+            body.push_str(&format!("\nRecovery note: {reason}.\n"));
+            body.push_str(&seat_kickoff_footer(keep, &r));
+        }
+        state::write(&r, dest, &body)?;
+    }
+    state::save(keep, &r)?;
     Ok(r)
 }
 
@@ -324,6 +452,11 @@ fn grants(c: &Config, r: &Run) -> Result<Vec<String>> {
         .map(|(k, v)| format!("{k}({})", expand(v, r)))
         .collect();
     all.extend(r.grants.clone());
+    if r.seat && !all.iter().any(|g| g.starts_with("command(")) {
+        for sub in super::guard::SEAT_BRIDGE_SUBCOMMANDS {
+            all.push(format!("command(csr-engine companion bridge {sub})"));
+        }
+    }
     for g in &all {
         ensure!(
             super::sanitize::scrub_bridge_text(g)?.1 == 0,
@@ -413,8 +546,14 @@ pub fn command(c: &Config, r: &Run, prompt: &str) -> Result<Command> {
     cmd.env_remove("HERDR_PANE_ID")
         .env_remove("HERDR_TAB_ID")
         .env_remove("HERDR_WORKSPACE_ID")
-        .env("CSR_BRIDGE_RUN", &r.id)
         .env("CSR_NO_PANE", "1");
+    if r.seat {
+        cmd.env_remove("CSR_BRIDGE_RUN")
+            .env("CSR_BRIDGE_SEAT", &r.id)
+            .env("CSR_LEAD_TERM", r.lead_term.to_string());
+    } else {
+        cmd.env("CSR_BRIDGE_RUN", &r.id);
+    }
     match r.provider {
         item::Provider::Agy => {
             cmd.current_dir(&r.directory)
@@ -523,6 +662,15 @@ fn capture(
                 super::guard::publish_incident(keep, r);
                 Ok(())
             })?;
+            if r.seat {
+                let fresh = state::read(keep, id)?;
+                let already_lead = super::lead::seat::is_current_lead(keep, &r.room, sid)?;
+                if !already_lead && (fresh.attempt <= 1 || r.conversation.as_deref() != Some(sid)) {
+                    super::lead::seat::take(keep, &fresh, sid, "seated lead")?;
+                } else {
+                    super::lead::seat::reopen_for_wake(keep, &fresh, sid)?;
+                }
+            }
             *bound = true;
         }
     }
@@ -601,8 +749,9 @@ fn denied(e: &Value) -> Option<String> {
 fn check_capacity(c: &Config, lane: &Lane, r: &Run, keep: &Path) -> Result<()> {
     let all = state::list(keep)?;
     let live: Vec<_> = all.iter().filter(|s| state::alive(s)).collect();
+    let worker_live = live.iter().filter(|s| !s.seat).count();
     ensure!(
-        live.len() < c.safety.max_live_runs
+        (r.seat || worker_live < c.safety.max_live_runs)
             && live.iter().filter(|s| s.lane == r.lane).count() < lane.max_live,
         "live run cap reached"
     );
@@ -715,18 +864,29 @@ pub fn supervise(keep: &Path, id: &str, message: Option<String>) -> Result<()> {
         r.window = Some(super::gate_delta::RunWindow::start(store::now_secs()));
         state::save(keep, &r)?;
         state::mark_holder(&mut holder, &r)?;
+        if r.seat {
+            if let Some(sid) = r.conversation.as_deref() {
+                super::lead::seat::reopen_for_wake(keep, &r, sid)?;
+            }
+        }
         drop(global);
         println!("{}", json!({"run":id,"pid":r.pid,"log":log}));
         std::io::stdout().flush()?;
         let mut bound = false;
         let mut watch = super::read_watch::ReadWatch::default();
         let mut scrub = super::sanitize::StreamScrub::default();
+        let mut loop_limits = c.safety.loop_guard;
+        if r.seat {
+            loop_limits.input_tokens = loop_limits
+                .input_tokens
+                .max(super::lead::seat::limits(keep).loop_input_tokens);
+        }
         let (status, stderr_tail) = loop_guard::supervise_stream(
             keep,
             &r,
             &mut child,
             &mut err_file,
-            c.safety.loop_guard,
+            loop_limits,
             codex_usage,
             |line, event| {
                 let redacted = if let Some(event) = event {
@@ -748,6 +908,9 @@ pub fn supervise(keep: &Path, id: &str, message: Option<String>) -> Result<()> {
         } else {
             None
         };
+        let lost_line = (!status.success())
+            .then(|| lost_conversation_line(&stderr_tail))
+            .flatten();
         let ended_at = store::now_secs();
         let processes = super::gate_delta::other_processes();
         let after = gates::readings(&c, keep, &names, &r.label, "after");
@@ -773,7 +936,7 @@ pub fn supervise(keep: &Path, id: &str, message: Option<String>) -> Result<()> {
                     "error"
                 }
                 .into();
-                r.detail = status.to_string();
+                r.detail = lost_line.unwrap_or_else(|| status.to_string());
             }
             match after {
                 Ok(a) => r.after = a,
@@ -781,6 +944,13 @@ pub fn supervise(keep: &Path, id: &str, message: Option<String>) -> Result<()> {
             }
             Ok(())
         })?;
+        if r.seat {
+            if let Ok(latest) = state::read(keep, id) {
+                if let Some(sid) = latest.conversation.as_deref() {
+                    let _ = super::lead::ended(keep, &latest.room, sid);
+                }
+            }
+        }
         Ok(())
     })();
     if let Err(e) = &result {
@@ -804,6 +974,15 @@ pub fn supervise(keep: &Path, id: &str, message: Option<String>) -> Result<()> {
         }
     }
     result
+}
+
+fn lost_conversation_line(tail: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(tail);
+    text.lines().rev().find_map(|line| {
+        let lower = line.to_ascii_lowercase();
+        (lower.contains("conversation") && lower.contains("not found"))
+            .then(|| line.trim().to_string())
+    })
 }
 
 /// Inspect this attempt's raw tail, including a final unterminated line.
