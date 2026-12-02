@@ -115,8 +115,37 @@ pub(super) struct RoomLead {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) announcement_data: Option<serde_json::Value>,
     /// S4: per-session demotion notices delivered once on the former lead's next prompt.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub(super) demoted_notices: BTreeMap<String, String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "deserialize_demoted_notices"
+    )]
+    pub(super) demoted_notices: Vec<DemotedNotice>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct DemotedNotice {
+    pub provider: Provider,
+    pub session: String,
+    pub term: u64,
+    #[serde(default)]
+    pub text: String,
+}
+
+fn deserialize_demoted_notices<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Vec<DemotedNotice>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = Option::<serde_json::Value>::deserialize(deserializer)?;
+    match raw {
+        Some(serde_json::Value::Array(items)) => {
+            serde_json::from_value(serde_json::Value::Array(items))
+                .map_err(serde::de::Error::custom)
+        }
+        _ => Ok(Vec::new()),
+    }
 }
 
 pub(super) fn sanitize_published_name(raw: &str, provider: Provider, session: &str) -> String {
@@ -535,7 +564,7 @@ fn new_record(lead: Origin, since: f64) -> RoomLead {
         wanted: BTreeMap::new(),
         announcement: String::new(),
         announcement_data: None,
-        demoted_notices: BTreeMap::new(),
+        demoted_notices: Vec::new(),
     }
 }
 
@@ -1048,7 +1077,9 @@ impl Transfer<'_> {
         }
         state.observers.remove(&caller.origin.session);
         state.recovering.remove(caller.origin.provider.as_str());
-        state.demoted_notices.remove(&caller.origin.session);
+        state.demoted_notices.retain(|n| {
+            !(n.provider == caller.origin.provider && n.session == caller.origin.session)
+        });
         for r in runs
             .iter()
             .filter(|r| r.room == caller.room && in_progress(r))
@@ -1069,14 +1100,20 @@ impl Transfer<'_> {
             None => ("unassigned".to_owned(), ""),
         };
         if let Some(previous) = &prior {
-            if previous.lead.session != caller.origin.session {
+            if previous.lead != caller.origin {
                 let new_sid = item::short_sid(&caller.origin.session);
                 let lost = format!(
                     "You no longer lead this room: {to_name} ({new_sid}) leads since {at_str}\n[[CSR:BRIDGE]]"
                 );
-                state
-                    .demoted_notices
-                    .insert(previous.lead.session.clone(), lost);
+                state.demoted_notices.retain(|n| {
+                    !(n.provider == previous.lead.provider && n.session == previous.lead.session)
+                });
+                state.demoted_notices.push(DemotedNotice {
+                    provider: previous.lead.provider,
+                    session: previous.lead.session.clone(),
+                    term,
+                    text: lost,
+                });
             }
         }
         state.announcement = item::truncate_utf8(message, super::MAX_SUMMARY_BYTES).to_owned();
@@ -1295,30 +1332,39 @@ pub(crate) fn inject(
     origin: &Origin,
     write: impl FnOnce(&str) -> bool,
 ) -> bool {
-    match take_pending(keep, room, origin) {
-        Ok(Some((mut block, since))) => {
+    match peek_pending(keep, room, origin) {
+        Ok(Some((mut block, since, term))) => {
             let inbox =
                 pending_updates(keep, room, origin, since, &mut block).unwrap_or_else(|e| {
                     eprintln!("bridge: reading new handoff items: {e}");
                     None
                 });
             if write(&block) {
+                if let Err(e) = clear_pending(keep, room, origin, term) {
+                    eprintln!("bridge: clearing delivered handoff: {e}");
+                }
                 if let Some((db, ids)) = inbox {
                     if let Err(e) = db.mark_pushed(&origin.session, &ids, store::now_secs()) {
                         eprintln!("bridge: recording delivered handoff updates: {e}");
                     }
                 }
+                true
             } else {
                 eprintln!("bridge: handoff delivery did not flush");
+                false
             }
-            true // The hook has attempted its one response.
         }
-        Ok(None) => match take_demoted_notice(keep, room, origin) {
-            Ok(Some(notice)) => {
-                if !write(&notice) {
+        Ok(None) => match peek_demoted_notice(keep, room, origin) {
+            Ok(Some((notice, term))) => {
+                if write(&notice) {
+                    if let Err(e) = clear_demoted_notice(keep, room, origin, term) {
+                        eprintln!("bridge: clearing delivered demotion notice: {e}");
+                    }
+                    true
+                } else {
                     eprintln!("bridge: demotion notice did not flush");
+                    false
                 }
-                true
             }
             Ok(None) => false,
             Err(e) => {
@@ -1368,37 +1414,64 @@ fn pending_updates(
     Ok(Some((db, ids)))
 }
 
-fn take_pending(keep: &Path, room: &str, origin: &Origin) -> Result<Option<(String, f64)>> {
-    let pending = |s: &RoomLead| {
+fn peek_pending(keep: &Path, room: &str, origin: &Origin) -> Result<Option<(String, f64, u64)>> {
+    let matches = |s: &RoomLead| {
         s.pending
             && !s.ended
             && s.lead.session == origin.session
             && s.lead.provider == origin.provider
     };
-    if !record(keep, room)?.as_ref().is_some_and(pending) {
-        return Ok(None);
-    }
-    let _guard = room_lock(keep, room, true)?;
-    let Some(mut state) = record(keep, room)?.filter(pending) else {
-        return Ok(None);
-    };
-    state.pending = false;
-    save(keep, room, &state)?;
-    Ok(Some((state.handoff, state.since)))
+    Ok(record(keep, room)?
+        .filter(matches)
+        .map(|s| (s.handoff, s.since, s.term)))
 }
 
-fn take_demoted_notice(keep: &Path, room: &str, origin: &Origin) -> Result<Option<String>> {
-    let has_notice = |s: &RoomLead| s.demoted_notices.contains_key(&origin.session);
-    if !record(keep, room)?.as_ref().is_some_and(has_notice) {
-        return Ok(None);
+fn clear_pending(keep: &Path, room: &str, origin: &Origin, term: u64) -> Result<()> {
+    let matches = |s: &RoomLead| {
+        s.pending
+            && s.term == term
+            && s.lead.session == origin.session
+            && s.lead.provider == origin.provider
+    };
+    if !record(keep, room)?.as_ref().is_some_and(matches) {
+        return Ok(());
     }
     let _guard = room_lock(keep, room, true)?;
-    let Some(mut state) = record(keep, room)?.filter(has_notice) else {
+    let Some(mut state) = record(keep, room)?.filter(matches) else {
+        return Ok(());
+    };
+    state.pending = false;
+    save(keep, room, &state)
+}
+
+fn peek_demoted_notice(keep: &Path, room: &str, origin: &Origin) -> Result<Option<(String, u64)>> {
+    let Some(state) = record(keep, room)? else {
         return Ok(None);
     };
-    let notice = state.demoted_notices.remove(&origin.session);
-    save(keep, room, &state)?;
-    Ok(notice)
+    Ok(state
+        .demoted_notices
+        .iter()
+        .find(|n| n.provider == origin.provider && n.session == origin.session)
+        .map(|n| (n.text.clone(), n.term)))
+}
+
+fn clear_demoted_notice(keep: &Path, room: &str, origin: &Origin, term: u64) -> Result<()> {
+    let has_entry = |s: &RoomLead| {
+        s.demoted_notices
+            .iter()
+            .any(|n| n.term == term && n.provider == origin.provider && n.session == origin.session)
+    };
+    if !record(keep, room)?.as_ref().is_some_and(has_entry) {
+        return Ok(());
+    }
+    let _guard = room_lock(keep, room, true)?;
+    let Some(mut state) = record(keep, room)?.filter(has_entry) else {
+        return Ok(());
+    };
+    state.demoted_notices.retain(|n| {
+        !(n.term == term && n.provider == origin.provider && n.session == origin.session)
+    });
+    save(keep, room, &state)
 }
 
 pub(crate) fn ended(keep: &Path, room: &str, sid: &str) -> Result<()> {

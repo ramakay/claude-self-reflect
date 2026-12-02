@@ -932,3 +932,154 @@ fn private_session_title_is_withheld_from_published_lead_move_and_kept_in_brief(
         );
     }
 }
+
+#[test]
+fn failed_flush_preserves_winner_and_loser_notices_for_next_prompt() {
+    let room = Room::new();
+    let sessions_dir = room._home.path().join(".claude/sessions");
+    fs::create_dir_all(&sessions_dir).unwrap();
+    let process = scope::proc_info(std::process::id()).unwrap();
+    store::explicit_join(
+        &room.db,
+        &room.key,
+        &room.lead,
+        Some((process.pid, process.started_at_us)),
+        room.now,
+    )
+    .unwrap();
+    let challenger = room.peer(Provider::Claude, true);
+    fs::write(
+        sessions_dir.join("1001.json"),
+        json!({"sessionId": room.lead.session, "name": "csr-engine-3b"}).to_string(),
+    )
+    .unwrap();
+    fs::write(
+        sessions_dir.join("1002.json"),
+        json!({"sessionId": challenger.session, "name": "csr-engine-7c"}).to_string(),
+    )
+    .unwrap();
+
+    let later = room.now + 510. * 60.;
+    room.db
+        .note_presence(&challenger.session, store::Mode::Interactive, true, later)
+        .unwrap();
+    let resets = later + 86400.;
+    fs::write(
+        room.keep.join("usage-history.jsonl"),
+        json!({"kind": "seven_day", "at": later, "used": 54.0, "resets": resets}).to_string(),
+    )
+    .unwrap();
+    fs::write(
+        room.keep.join("agy-usage.json"),
+        json!({"at": later, "groups": [
+            {"name": "Gemini Models", "buckets": [{"window": "weekly", "left": 0.10, "resets": resets}]},
+            {"name": "Codex", "buckets": [{"window": "weekly", "left": 0.10, "resets": resets}]}
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+
+    room.tick(510. * 60.);
+    assert_eq!(room.state().lead, challenger);
+    assert!(room.state().pending);
+
+    // Winner failed flush must not consume `pending` or mark briefed.
+    let mut attempted = Vec::new();
+    let winner_ok = crate::bridge::brief::deliver_once(
+        &room.keep,
+        &room.db,
+        &room.key,
+        &challenger,
+        store::Mode::Interactive,
+        later + 10.,
+        |block| {
+            attempted.push(block.to_owned());
+            false
+        },
+    );
+    assert!(!winner_ok);
+    assert_eq!(attempted.len(), 1);
+    assert!(
+        room.state().pending,
+        "failed winner flush must leave pending=true"
+    );
+    assert!(
+        !room.db.briefed(&challenger.session).unwrap(),
+        "failed winner flush must leave briefed=false"
+    );
+
+    // Next prompt with flush=true delivers winner handoff and clears `pending`.
+    let mut winner_out = Vec::new();
+    assert!(crate::bridge::brief::deliver_once(
+        &room.keep,
+        &room.db,
+        &room.key,
+        &challenger,
+        store::Mode::Interactive,
+        later + 20.,
+        |block| {
+            winner_out.push(block.to_owned());
+            true
+        },
+    ));
+    assert_eq!(winner_out.len(), 1);
+    assert!(winner_out[0].starts_with("You are now the lead of this room (term 1, since "));
+    assert!(!room.state().pending);
+    assert!(room.db.briefed(&challenger.session).unwrap());
+
+    // Loser failed flush must not consume its demotion notice or mark briefed.
+    let loser_ok = crate::bridge::brief::deliver_once(
+        &room.keep,
+        &room.db,
+        &room.key,
+        &room.lead,
+        store::Mode::Interactive,
+        later + 30.,
+        |_| false,
+    );
+    assert!(!loser_ok);
+    assert!(
+        !room.state().demoted_notices.is_empty(),
+        "failed loser flush must preserve demoted notice"
+    );
+    assert!(!room.db.briefed(&room.lead.session).unwrap());
+
+    // Next prompt with flush=true delivers loser notice and clears it.
+    let mut loser_out = Vec::new();
+    assert!(crate::bridge::brief::deliver_once(
+        &room.keep,
+        &room.db,
+        &room.key,
+        &room.lead,
+        store::Mode::Interactive,
+        later + 40.,
+        |block| {
+            loser_out.push(block.to_owned());
+            true
+        },
+    ));
+    assert_eq!(loser_out.len(), 1);
+    assert!(loser_out[0].contains("You no longer lead this room: csr-engine-7c "));
+    assert!(room.state().demoted_notices.is_empty());
+    assert!(room.db.briefed(&room.lead.session).unwrap());
+
+    // Clearing is keyed by (term, provider, session): a concurrent term change is preserved.
+    let mut state = room.state();
+    state.term = 5;
+    state.pending = true;
+    state.handoff = "Term 5 handoff\n[[CSR:BRIDGE]]".into();
+    save(&room.keep, &room.key, &state).unwrap();
+    assert!(inject(&room.keep, &room.key, &challenger, |_| {
+        let mut newer = room.state();
+        newer.term = 6;
+        newer.pending = true;
+        save(&room.keep, &room.key, &newer).unwrap();
+        true
+    }));
+    let after = room.state();
+    assert_eq!(after.term, 6);
+    assert!(
+        after.pending,
+        "clearing term 5 must not clear term 6's pending flag"
+    );
+}

@@ -448,7 +448,9 @@ pub(crate) fn take_with_projects(
     }
     state.observers.remove(sid);
     state.recovering.remove(origin.provider.as_str());
-    state.demoted_notices.remove(sid);
+    state
+        .demoted_notices
+        .retain(|n| !(n.provider == origin.provider && n.session == sid));
     let non_seat_runs: Vec<_> = runs.into_iter().filter(|r| !r.seat).collect();
     for r in non_seat_runs
         .iter()
@@ -471,14 +473,20 @@ pub(crate) fn take_with_projects(
         .unwrap_or("");
     let to_name = super::published_pane_name(keep, origin.provider, sid);
     if let Some(previous) = &prior {
-        if previous.lead.session != sid {
+        if previous.lead != origin {
             let new_sid = item::short_sid(sid);
             let lost = format!(
                 "You no longer lead this room: {to_name} ({new_sid}) leads since {at}\n[[CSR:BRIDGE]]"
             );
-            state
-                .demoted_notices
-                .insert(previous.lead.session.clone(), lost);
+            state.demoted_notices.retain(|n| {
+                !(n.provider == previous.lead.provider && n.session == previous.lead.session)
+            });
+            state.demoted_notices.push(super::DemotedNotice {
+                provider: previous.lead.provider,
+                session: previous.lead.session.clone(),
+                term,
+                text: lost,
+            });
         }
     }
     state.announcement = item::truncate_utf8(&notice, super::super::MAX_SUMMARY_BYTES).to_owned();
