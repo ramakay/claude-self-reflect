@@ -56,16 +56,18 @@ impl BridgeStore {
 }
 
 fn open_conn_read_only(path: &Path, busy: Duration) -> Result<OwnedConn> {
+    let resolved = resolve_no_symlink(path)?;
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
         | OpenFlags::SQLITE_OPEN_NO_MUTEX
-        | OpenFlags::SQLITE_OPEN_URI;
-    let conn = Connection::open_with_flags(path, flags)
+        | OpenFlags::SQLITE_OPEN_URI
+        | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+    let conn = Connection::open_with_flags(&resolved, flags)
         .with_context(|| format!("opening {} read-only", path.display()))?;
     conn.busy_timeout(busy)?;
     match probe_readable(&conn) {
         Ok(()) => Ok(OwnedConn::live(conn)),
         Err(err) if is_readonly_wal_open_error(&err) => {
-            if !wal_is_absent_or_empty(path) {
+            if !wal_is_absent_or_empty(&resolved) {
                 return Err(err).with_context(|| {
                     format!(
                         "opening {} read-only: uncheckpointed WAL requires a writable directory",
@@ -74,10 +76,45 @@ fn open_conn_read_only(path: &Path, busy: Duration) -> Result<OwnedConn> {
                 });
             }
             drop(conn);
-            open_private_temp_snapshot(path, flags, busy)
+            open_private_temp_snapshot(&resolved, flags, busy)
         }
         Err(err) => Err(err).with_context(|| format!("probing {} read-only", path.display())),
     }
+}
+
+fn resolve_no_symlink(path: &Path) -> Result<PathBuf> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .context("bridge.db path has no parent folder")?;
+    let name = path
+        .file_name()
+        .context("bridge.db path has no file name")?;
+    // Canonicalize the parent so macOS's /var alias does not trip SQLITE_OPEN_NOFOLLOW.
+    let canonical_parent = parent
+        .canonicalize()
+        .with_context(|| format!("opening {} read-only", path.display()))?;
+    let resolved = canonical_parent.join(name);
+    let meta = std::fs::symlink_metadata(&resolved)
+        .with_context(|| format!("opening {} read-only", path.display()))?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        bail!(
+            "refusing non-regular or symlinked bridge database {}",
+            path.display()
+        );
+    }
+    Ok(resolved)
+}
+
+fn open_file_nofollow(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    opts.open(path)
 }
 
 fn open_private_temp_snapshot(path: &Path, flags: OpenFlags, busy: Duration) -> Result<OwnedConn> {
@@ -91,7 +128,7 @@ fn open_private_temp_snapshot(path: &Path, flags: OpenFlags, busy: Duration) -> 
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o600))?;
     }
-    let mut src = std::fs::File::open(path)
+    let mut src = open_file_nofollow(path)
         .with_context(|| format!("opening {} for snapshot", path.display()))?;
     std::io::copy(&mut src, tmp.as_file_mut())
         .with_context(|| format!("copying {} to private temp snapshot", path.display()))?;
@@ -733,5 +770,28 @@ mod tests {
             crate::bridge::lead::election::seed(&room, next_term),
         );
         assert!(outcome.winner.is_none() || outcome.winner.is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_read_only_refuses_symlink_to_valid_db() {
+        let dir = tempfile::tempdir().unwrap();
+        let real_dir = dir.path().join("real");
+        let link_dir = dir.path().join("link");
+        std::fs::create_dir_all(&link_dir).unwrap();
+
+        let real_db = real_dir.join("bridge.db");
+        let room = room_id("/repo");
+        let writer = populate_sample_db(&real_db, &room, now_secs());
+        drop(writer);
+
+        let link_db = link_dir.join("bridge.db");
+        std::os::unix::fs::symlink(&real_db, &link_db).unwrap();
+
+        let err = BridgeStore::open_read_only(&link_db)
+            .err()
+            .expect("symlinked bridge.db must be refused");
+        let msg = format!("{err:#}");
+        assert!(!msg.is_empty());
     }
 }
