@@ -413,6 +413,18 @@ pub fn deliver_mid_turn_at(
     }
     let result = store::with_addressed_signal(keep, sid, || {
         let store = BridgeStore::open_for_hook(&store::default_path(keep))?;
+        if let Some(flushed) = super::lead::inject_mid_turn(keep, &store, sid, now, |block| {
+            let payload = json!({
+                "hookSpecificOutput": {
+                    "hookEventName": "PostToolUse",
+                    "additionalContext": block,
+                }
+            });
+            let line = format!("{payload}\n");
+            writer.write_all(line.as_bytes()).is_ok() && writer.flush().is_ok()
+        }) {
+            return Ok(flushed.then(|| "lead-handoff".to_owned()));
+        }
         let turn_key = read_turn_key(keep, sid, input, now);
         let Some((block, item_id)) = store.prepare_mid_turn_push(sid, &turn_key, now)? else {
             if !store.has_pending_addressed(sid, now).unwrap_or(true) {
@@ -460,6 +472,18 @@ pub fn deliver_stop_urgent_at(
     }
     let result = store::with_addressed_signal(keep, sid, || {
         let store = BridgeStore::open_for_hook(&store::default_path(keep))?;
+        if let Some(flushed) = super::lead::inject_mid_turn(keep, &store, sid, now, |block| {
+            let payload = json!({
+                "hookSpecificOutput": {
+                    "hookEventName": "PostToolUse",
+                    "additionalContext": block,
+                }
+            });
+            let line = format!("{payload}\n");
+            writer.write_all(line.as_bytes()).is_ok() && writer.flush().is_ok()
+        }) {
+            return Ok(flushed.then(|| "lead-handoff".to_owned()));
+        }
         let turn_key = read_turn_key(keep, sid, input, now);
         let Some((block, item_id)) =
             store.prepare_stop_urgent(sid, &turn_key, input.stop_hook_active == Some(true), now)?

@@ -229,10 +229,8 @@ async fn take_moves_three_live_runs_and_delivers_once_at_the_next_turn() {
     db.subscribe(&old.session, &new.session, "turn", 0).unwrap();
     let injected = inject();
     assert!(!injected.to_string().contains("Northstar"));
-    assert_eq!(
-        injected["injectSteps"][0]["systemMessage"]["systemMessage"],
-        block
-    );
+    // Manual take already delivered the handoff to the taker; the next turn does not re-inject it.
+    assert_eq!(injected, json!({}));
     println!("LH1-INJECTED {}", injected);
     let sql = rusqlite::Connection::open(store::default_path(&keep)).unwrap();
     let first_turn:bool=sql.query_row("SELECT EXISTS(SELECT 1 FROM bridge_items WHERE origin_session=? AND kind='turn' AND summary LIKE '%Continue the export%')",[&new.session],|row|row.get(0)).unwrap();

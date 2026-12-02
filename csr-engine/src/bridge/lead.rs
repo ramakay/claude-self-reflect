@@ -19,6 +19,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+#[cfg(test)]
+mod handoff_tests;
 pub(super) mod identity;
 pub(crate) mod report;
 #[cfg(test)]
@@ -973,7 +975,6 @@ impl Transfer<'_> {
                 .entry(r.id.clone())
                 .or_insert_with(|| r.lead.clone());
         }
-        state.pending = true;
         state.handoff = report;
         let (lead_mode, meta) = match mode {
             TakeMode::Manual {
@@ -982,6 +983,7 @@ impl Transfer<'_> {
                 driver,
                 meta,
             } => {
+                state.pending = false;
                 state.force_hold = force;
                 state.mode = Some(taker);
                 state.driver = driver;
@@ -990,6 +992,13 @@ impl Transfer<'_> {
                     .filter(|s| !force && s.lead.session != caller.origin.session)
                 {
                     check_idle_in(Some(keep), db, &caller.room, old, store::now_secs())?;
+                }
+                if super::standing::presence_mode(db, &caller.origin.session)
+                    .ok()
+                    .flatten()
+                    .is_some()
+                {
+                    let _ = db.mark_briefed(&caller.origin.session, now);
                 }
                 (taker, meta)
             }
@@ -1007,6 +1016,7 @@ impl Transfer<'_> {
                     .recovering
                     .insert(previous.lead.provider.as_str().into(), recovery_at);
                 state.automatic = true;
+                state.pending = true;
                 let taker_mode = super::standing::presence_mode(db, &caller.origin.session)?
                     .unwrap_or(store::Mode::Interactive);
                 state.mode = Some(taker_mode);
@@ -1019,6 +1029,9 @@ impl Transfer<'_> {
             runner_up: meta.runner_up,
         });
         save(keep, &caller.room, &state)?;
+        if state.pending {
+            store::touch_addressed_signal(keep, &caller.origin.session);
+        }
         let facts = eligible::facts(keep, db, &caller.origin, None);
         let term_row = super::store_lead::LeadTermRow {
             room: caller.room.clone(),
@@ -1183,9 +1196,23 @@ pub(crate) fn inject(
                     None
                 });
             if write(&block) {
+                let now = store::now_secs();
                 if let Some((db, ids)) = inbox {
-                    if let Err(e) = db.mark_pushed(&origin.session, &ids, store::now_secs()) {
+                    if let Err(e) = db.mark_pushed(&origin.session, &ids, now) {
                         eprintln!("bridge: recording delivered handoff updates: {e}");
+                    }
+                    if !db
+                        .has_pending_addressed(&origin.session, now)
+                        .unwrap_or(true)
+                    {
+                        store::clear_addressed_signal(keep, &origin.session);
+                    }
+                } else if let Ok(db) = BridgeStore::open_for_hook(&store::default_path(keep)) {
+                    if !db
+                        .has_pending_addressed(&origin.session, now)
+                        .unwrap_or(true)
+                    {
+                        store::clear_addressed_signal(keep, &origin.session);
                     }
                 }
             } else {
@@ -1199,6 +1226,45 @@ pub(crate) fn inject(
             false
         }
     }
+}
+
+/// Deliver a pending automatic lead handoff mid-turn (PostToolUse / PreInvocation > 0).
+/// Returns `None` when no pending handoff applied, `Some(true)` when flushed, `Some(false)` on flush failure.
+pub(crate) fn inject_mid_turn(
+    keep: &Path,
+    db: &BridgeStore,
+    sid: &str,
+    now: f64,
+    write: impl FnOnce(&str) -> bool,
+) -> Option<bool> {
+    let sess = db.session_by_id(sid).ok().flatten()?;
+    let origin = Origin {
+        provider: sess.provider,
+        session: sess.session,
+        worktree: sess.worktree,
+    };
+    let mut flushed = None;
+    let attempted = inject(keep, &sess.room, &origin, |block| {
+        let ok = write(block);
+        flushed = Some(ok);
+        ok
+    });
+    if !attempted {
+        return None;
+    }
+    if flushed == Some(true) {
+        if super::standing::presence_mode(db, sid)
+            .ok()
+            .flatten()
+            .is_some()
+        {
+            let _ = db.mark_briefed(sid, now);
+        }
+        if !db.has_pending_addressed(sid, now).unwrap_or(true) {
+            store::clear_addressed_signal(keep, sid);
+        }
+    }
+    Some(flushed == Some(true))
 }
 
 fn pending_updates(

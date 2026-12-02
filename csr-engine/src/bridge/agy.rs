@@ -495,6 +495,11 @@ fn handle_pre_invocation(
         }
         let delivered = store::with_addressed_signal(keep, sid, || {
             let store = BridgeStore::open_for_hook(&store::default_path(keep))?;
+            if let Some(flushed) = super::lead::inject_mid_turn(keep, &store, sid, now, |block| {
+                write_inject_steps(writer, block)
+            }) {
+                return Ok(flushed.then(|| "lead-handoff".to_owned()));
+            }
             let Some((block, item_id)) = store.prepare_mid_turn_push(sid, &turn_key, now)? else {
                 if !store.has_pending_addressed(sid, now).unwrap_or(true) {
                     store::clear_addressed_signal(keep, sid);
