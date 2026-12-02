@@ -7,7 +7,6 @@ use super::Kind;
 
 #[derive(Debug)]
 pub(super) struct Task {
-    pub latest_id: String,
     pub label: String,
     pub kind: Kind,
     pub target: Option<String>,
@@ -90,7 +89,6 @@ impl Queue {
             .copied();
         let index = existing.unwrap_or_else(|| {
             self.tasks.push(Task {
-                latest_id: id.to_owned(),
                 label: label.to_owned(),
                 kind: if label == "E2E1" {
                     Kind::Build
@@ -110,7 +108,6 @@ impl Queue {
             self.by_ref.insert(thread.to_owned(), index);
         }
         let task = &mut self.tasks[index];
-        task.latest_id = id.to_owned();
         task.status = status;
         if let Some(kind) = kind(&data) {
             task.kind = kind;
@@ -167,13 +164,13 @@ pub(super) fn oldest(
     Ok(queue.next())
 }
 
-/// The room's open tasks for the room brief and `csr_bridge_pull`: `(latest_item_id, label,
-/// status)` for each non-completed task, newest task first.
-pub(crate) fn open_task_ids(
+/// The room's open tasks for the room brief (NEWSESSION1): the newest status per task, newest
+/// task first, skipping every status `completed` matches. Label and status, as recorded.
+pub(crate) fn open_tasks(
     conn: &Connection,
     room: &str,
     now: f64,
-) -> anyhow::Result<Vec<(String, String, String)>> {
+) -> anyhow::Result<Vec<(String, String)>> {
     let mut stmt = conn.prepare(
         "SELECT id, data FROM bridge_items
          WHERE room = ?1 AND kind = 'task' AND expires_at > ?2
@@ -193,46 +190,53 @@ pub(crate) fn open_task_ids(
         .into_iter()
         .rev()
         .filter(|t| !completed(&t.status))
-        .map(|t| (t.latest_id, t.label, t.status))
+        .map(|t| (t.label, t.status))
         .collect())
 }
 
-/// The room's open tasks for the room brief (NEWSESSION1): the newest status per task, newest
-/// task first, skipping every status `completed` matches. Label and status, as recorded.
-pub(crate) fn open_tasks(
-    conn: &Connection,
-    room: &str,
-    now: f64,
-) -> anyhow::Result<Vec<(String, String)>> {
-    Ok(open_task_ids(conn, room, now)?
-        .into_iter()
-        .map(|(_, label, status)| (label, status))
-        .collect())
-}
-
-/// Open tasks visible to `viewer` (unaddressed, addressed to `viewer`, or authored by `viewer`),
-/// returning `(latest_item_id, label, status)` in newest-first order.
-pub(crate) fn visible_open_task_ids(
+/// Count open tasks visible to `viewer` (unaddressed, addressed to `viewer`, or authored by
+/// `viewer`), filtering row visibility before folding task history so private items cannot
+/// disclose labels or alter completion status. Returns 0 when `viewer` has left or is muted.
+pub(crate) fn visible_open_task_count(
     store: &crate::bridge::store::BridgeStore,
     room: &str,
     viewer: &str,
     now: f64,
-) -> anyhow::Result<Vec<(String, String, String)>> {
+) -> anyhow::Result<usize> {
     store.with_conn(|conn| {
-        let tasks = open_task_ids(conn, room, now)?;
-        let mut visible = Vec::with_capacity(tasks.len());
-        let mut stmt = conn.prepare(
-            "SELECT EXISTS(SELECT 1 FROM bridge_items
-             WHERE id = ?1 AND room = ?2 AND expires_at > ?3
-               AND (to_session IS NULL OR to_session = ?4 OR origin_session = ?4))",
+        let active: bool = conn.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM bridge_sessions
+                WHERE session = ?1 AND room = ?2
+                  AND left_at IS NULL
+                  AND (muted_until IS NULL OR muted_until <= ?3)
+            )",
+            params![viewer, room, now],
+            |r| r.get(0),
         )?;
-        for (id, label, status) in tasks {
-            let ok: bool = stmt.query_row(params![id, room, now, viewer], |r| r.get(0))?;
-            if ok {
-                visible.push((id, label, status));
+        if !active {
+            return Ok(0);
+        }
+        let mut stmt = conn.prepare(
+            "SELECT id, data FROM bridge_items
+             WHERE room = ?1 AND kind = 'task' AND expires_at > ?2
+               AND (to_session IS NULL OR to_session = ?3 OR origin_session = ?3)
+             ORDER BY seq",
+        )?;
+        let mut rows = stmt.query(params![room, now, viewer])?;
+        let mut queue = Queue::default();
+        while let Some(row) = rows.next()? {
+            let id: String = row.get(0)?;
+            let raw: String = row.get(1)?;
+            if let Ok(data) = serde_json::from_str(&raw) {
+                queue.record(&id, None, None, data);
             }
         }
-        Ok(visible)
+        Ok(queue
+            .tasks
+            .into_iter()
+            .filter(|t| !completed(&t.status))
+            .count())
     })
 }
 
