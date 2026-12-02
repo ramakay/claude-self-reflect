@@ -109,6 +109,50 @@ pub(super) struct RoomLead {
     /// S12 part 3: sessions recently refused a lead command (session -> unix seconds).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(super) wanted: BTreeMap<String, f64>,
+    /// S4: room-neutral announcement stored separately from the winner-directed handoff text.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub(super) announcement: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) announcement_data: Option<serde_json::Value>,
+}
+
+pub(super) fn pane_name(keep: &Path, provider: Provider, session: &str) -> String {
+    let home = super::team::home_of(keep);
+    let raw = super::team::name_of(&home, provider, session, super::team::Titles::default()).0;
+    report::clean(&raw)
+}
+
+pub(super) fn session_tag(
+    keep: &Path,
+    provider: Provider,
+    session: &str,
+    left_pct: Option<&str>,
+) -> String {
+    let name = pane_name(keep, provider, session);
+    let prov = provider.display_name();
+    let sid = item::short_sid(session);
+    match left_pct {
+        Some(left) => format!("{name} ({prov}, {sid}, {left}% left)"),
+        None => format!("{name} ({prov}, {sid})"),
+    }
+}
+
+pub(super) fn lead_move_data(
+    from_name: &str,
+    from_session: &str,
+    to_name: &str,
+    to_session: &str,
+    term: u64,
+) -> serde_json::Value {
+    serde_json::json!({
+        "lead_move": {
+            "from_name": from_name,
+            "from_session": from_session,
+            "to_name": to_name,
+            "to_session": to_session,
+            "term": term,
+        }
+    })
 }
 
 fn take_lock(keep: &Path, room: &str, force: bool) -> Result<File> {
@@ -459,6 +503,8 @@ fn new_record(lead: Origin, since: f64) -> RoomLead {
         lease_source: None,
         election: None,
         wanted: BTreeMap::new(),
+        announcement: String::new(),
+        announcement_data: None,
     }
 }
 
@@ -825,12 +871,10 @@ pub(crate) fn take(
         }
     }
     let old = latest.as_ref().map(|r| &r.lead);
-    let old_name = old
-        .map(|o| identity::load(db, o))
-        .transpose()?
-        .map(|i| i.label)
+    let old_tag = old
+        .map(|o| session_tag(keep, o.provider, &o.session, None))
         .unwrap_or_else(|| "unassigned".into());
-    let info = identity::load(db, &caller.origin)?;
+    let new_tag = session_tag(keep, caller.origin.provider, &caller.origin.session, None);
     let reason_text = if force {
         "forced manual take".to_owned()
     } else if latest.is_none() {
@@ -838,10 +882,9 @@ pub(crate) fn take(
     } else {
         "manual take (previous lead gone)".to_owned()
     };
+    let at_str = gates::short_clock_at(&cfg.defaults.timezone, now);
     let message = format!(
-        "Lead moved from {old_name} to {} at {}, term {next_term}: {reason_text}.",
-        info.label,
-        gates::time(&cfg.defaults.timezone)?
+        "Lead moved from {old_tag} to {new_tag} at {at_str}, term {next_term}: {reason_text}."
     );
     let gap_secs = match &latest {
         Some(old_rec) => {
@@ -975,6 +1018,22 @@ impl Transfer<'_> {
         }
         state.pending = true;
         state.handoff = report;
+        let to_name = pane_name(keep, caller.origin.provider, &caller.origin.session);
+        let (from_name, from_session) = match &prior {
+            Some(prev) => (
+                pane_name(keep, prev.lead.provider, &prev.lead.session),
+                prev.lead.session.as_str(),
+            ),
+            None => ("unassigned".to_owned(), ""),
+        };
+        state.announcement = item::truncate_utf8(message, super::MAX_SUMMARY_BYTES).to_owned();
+        state.announcement_data = Some(lead_move_data(
+            &from_name,
+            from_session,
+            &to_name,
+            &caller.origin.session,
+            term,
+        ));
         let (lead_mode, meta) = match mode {
             TakeMode::Manual {
                 force,
@@ -1118,18 +1177,26 @@ fn announce(
     if state.announced {
         return Ok(());
     }
-    let message = state
-        .handoff
-        .lines()
-        .next()
-        .context("missing handoff summary")?;
+    let raw_msg = if !state.announcement.is_empty() {
+        state.announcement.as_str()
+    } else {
+        state
+            .handoff
+            .lines()
+            .next()
+            .context("missing handoff summary")?
+    };
+    let message = item::truncate_utf8(raw_msg, super::MAX_SUMMARY_BYTES);
     let key = format!("lead-moved:{}", state.since.to_bits());
     let notice = PublishRequest {
         room: caller.room.clone(),
         origin: caller.origin.clone(),
         kind: ItemKind::Decision,
         summary: message.into(),
-        data: serde_json::json!({}),
+        data: state
+            .announcement_data
+            .clone()
+            .unwrap_or_else(|| serde_json::json!({})),
         to: None,
         body: None,
         enforce_body_cap: true,

@@ -63,6 +63,27 @@ pub fn time(zone: &str) -> Result<String> {
     )
 }
 
+pub(crate) fn short_clock_at(zone: &str, at: f64) -> String {
+    let Some(timestamp) = chrono::DateTime::from_timestamp(at as i64, 0) else {
+        return format!("{at:.0}");
+    };
+    let mut cmd = Command::new("date");
+    cmd.env("TZ", zone);
+    if cfg!(target_os = "macos") {
+        cmd.args(["-r", &timestamp.timestamp().to_string()]);
+    } else {
+        cmd.args(["-d", &format!("@{}", timestamp.timestamp())]);
+    }
+    match output(cmd.arg("+%H:%M %Z")) {
+        Ok(raw) => raw
+            .strip_suffix(" PST")
+            .or_else(|| raw.strip_suffix(" PDT"))
+            .map(|prefix| format!("{prefix} PT"))
+            .unwrap_or(raw),
+        Err(_) => format!("{at:.0}"),
+    }
+}
+
 pub(super) fn pacific_time_at(at: f64) -> Option<String> {
     let timestamp = chrono::DateTime::from_timestamp(at as i64, 0)?;
     let mut cmd = Command::new("date");

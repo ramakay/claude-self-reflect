@@ -361,10 +361,9 @@ pub(crate) fn take_with_projects(
             label(live.provider, Some(&live.model)),
         );
     }
-    let old_name = prior
+    let old_tag = prior
         .as_ref()
-        .and_then(|p| identity::load_with_keep(keep, &db, projects, &p.lead).ok())
-        .map(|i| i.label)
+        .map(|p| super::session_tag(keep, p.lead.provider, &p.lead.session, None))
         .unwrap_or_else(|| "unassigned".into());
     if let Some(old) = prior.as_ref().map(|p| &p.lead) {
         if let Ok(info) = identity::load_with_keep(keep, &db, projects, old) {
@@ -377,11 +376,10 @@ pub(crate) fn take_with_projects(
     let root = config::repo_root(&run.worktree).unwrap_or_else(|_| run.worktree.clone());
     let cfg = config::load(keep, &root)?.config;
     let tz = &cfg.defaults.timezone;
-    let at = gates::time(tz).unwrap_or_else(|_| format!("{now:.0}"));
-    let notice = format!(
-        "Lead moved from {old_name} to {} at {at}, term {term}: {effective_reason}.",
-        seat_info.label
-    );
+    let at = gates::short_clock_at(tz, now);
+    let new_tag = super::session_tag(keep, origin.provider, sid, None);
+    let notice =
+        format!("Lead moved from {old_tag} to {new_tag} at {at}, term {term}: {effective_reason}.");
     let quotas =
         report::quotas(&cfg, keep, Some(origin.provider), &labels, true).unwrap_or_else(|_| {
             report::Quotas {
@@ -458,6 +456,23 @@ pub(crate) fn take_with_projects(
     }
     state.pending = true;
     state.handoff = handoff;
+    let from_name = prior
+        .as_ref()
+        .map(|p| super::pane_name(keep, p.lead.provider, &p.lead.session))
+        .unwrap_or_else(|| "unassigned".into());
+    let from_session = prior
+        .as_ref()
+        .map(|p| p.lead.session.as_str())
+        .unwrap_or("");
+    let to_name = super::pane_name(keep, origin.provider, sid);
+    state.announcement = item::truncate_utf8(&notice, super::super::MAX_SUMMARY_BYTES).to_owned();
+    state.announcement_data = Some(super::lead_move_data(
+        &from_name,
+        from_session,
+        &to_name,
+        sid,
+        term,
+    ));
     state.mode = Some(Mode::Headless);
     state.driver = None;
     save(keep, &run.room, &state)?;

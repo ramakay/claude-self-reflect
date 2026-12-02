@@ -170,6 +170,65 @@ fn headline_who(item: &crate::bridge::item::BridgeItem) -> String {
     }
 }
 
+fn compact_pane_name(name: &str, max_chars: usize) -> String {
+    let chars: Vec<char> = name.chars().collect();
+    if chars.len() <= max_chars || max_chars < 3 {
+        return name.to_owned();
+    }
+    let keep = max_chars - 1;
+    let head = keep.div_ceil(2);
+    let tail = keep - head;
+    chars[..head]
+        .iter()
+        .chain(std::iter::once(&'…'))
+        .chain(chars[chars.len() - tail..].iter())
+        .collect()
+}
+
+fn parse_lead_move_names(summary: &str) -> Option<(String, String)> {
+    let rest = summary
+        .strip_prefix("lead moved from ")
+        .or_else(|| summary.strip_prefix("Lead moved from "))?;
+    let (from_part, after_from) = rest.split_once(" to ")?;
+    let to_part = after_from
+        .split_once(" at ")
+        .map(|(head, _)| head)
+        .unwrap_or(after_from);
+    let clean_side = |s: &str| s.split(" (").next().unwrap_or(s).trim().to_owned();
+    let from = clean_side(from_part);
+    let to = clean_side(to_part);
+    (!from.is_empty() && !to.is_empty()).then_some((from, to))
+}
+
+pub(super) fn lead_move_headline(item: &crate::bridge::item::BridgeItem) -> Option<String> {
+    if item.kind != ItemKind::Decision {
+        return None;
+    }
+    let (from_raw, to_raw) = if let Some(mv) = item.data.get("lead_move").filter(|v| v.is_object())
+    {
+        let to = mv["to_name"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        let from = mv["from_name"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("unassigned");
+        (from.to_owned(), to.to_owned())
+    } else {
+        parse_lead_move_names(&item.summary)?
+    };
+    if from_raw == "unassigned" {
+        return Some(format!("Lead → {}", compact_pane_name(&to_raw, 28)));
+    }
+    Some(format!(
+        "Lead {} → {}",
+        compact_pane_name(&from_raw, 13),
+        compact_pane_name(&to_raw, 13)
+    ))
+}
+
 fn format_headline(view: &ItemView, peer_map: &HashMap<&str, &SessionRecord>) -> String {
     let item = &view.item;
     let who = headline_who(item);
@@ -194,7 +253,9 @@ fn format_headline(view: &ItemView, peer_map: &HashMap<&str, &SessionRecord>) ->
         }
         ItemKind::Answer => format!("{who} answered: {summary}"),
         ItemKind::Blocker => format!("{who} hit a blocker: {summary}"),
-        ItemKind::Decision => format!("{who} decided: {summary}"),
+        ItemKind::Decision => {
+            lead_move_headline(item).unwrap_or_else(|| format!("{who} decided: {summary}"))
+        }
         ItemKind::Task => {
             if summary.starts_with("Hand off ") {
                 summary.to_string()
@@ -329,20 +390,29 @@ fn build_threaded_rows(
         list.sort_by_key(|v| v.item.seq);
     }
 
-    let make_row = |v: &ItemView, threaded_reply: bool| BridgeRow {
-        prompt_item: prompt_item(v, viewer, peer_map),
-        id: v.item.id.clone(),
-        room: v.item.room.clone(),
-        origin_session: v.item.origin.session.clone(),
-        origin_label: provider_display(v.item.origin.provider).to_string(),
-        kind: v.item.kind.as_str().to_string(),
-        headline: format_headline(v, peer_map),
-        caption: format_caption(v, peer_map, now),
-        threaded_reply,
-        has_body: v.item.body.is_some(),
-        body_kind: v.item.body.as_ref().map(|b| b.kind.as_str().to_string()),
-        body_bytes: v.item.body.as_ref().map_or(0, |b| b.bytes),
-        observed_at: v.item.observed_at,
+    let make_row = |v: &ItemView, threaded_reply: bool| {
+        let lead_move = lead_move_headline(&v.item);
+        let origin_label = if lead_move.is_some() {
+            "Lead".to_owned()
+        } else {
+            provider_display(v.item.origin.provider).to_string()
+        };
+        let headline = lead_move.unwrap_or_else(|| format_headline(v, peer_map));
+        BridgeRow {
+            prompt_item: prompt_item(v, viewer, peer_map),
+            id: v.item.id.clone(),
+            room: v.item.room.clone(),
+            origin_session: v.item.origin.session.clone(),
+            origin_label,
+            kind: v.item.kind.as_str().to_string(),
+            headline,
+            caption: format_caption(v, peer_map, now),
+            threaded_reply,
+            has_body: v.item.body.is_some(),
+            body_kind: v.item.body.as_ref().map(|b| b.kind.as_str().to_string()),
+            body_bytes: v.item.body.as_ref().map_or(0, |b| b.bytes),
+            observed_at: v.item.observed_at,
+        }
     };
 
     let mut rows = Vec::with_capacity(items.len());
@@ -890,5 +960,65 @@ mod tests {
         });
         let turn_view = popup_view(&turn_item);
         assert_eq!(turn_view.sections[1].look, Look::Plain);
+    }
+
+    #[test]
+    fn pane_lead_move_row_names_both_sessions_within_35_cols() {
+        let now = 1_800_000_000.0;
+        let item = crate::bridge::item::BridgeItem {
+            schema: crate::bridge::SCHEMA.into(),
+            id: "b1_0123456789abcdef".into(),
+            seq: 1,
+            room: "r_0123456789ab".into(),
+            origin: Origin {
+                provider: Provider::Claude,
+                session: "a07ff42f-0000-0000-0000-000000000001".into(),
+                worktree: "/repo".into(),
+            },
+            kind: ItemKind::Decision,
+            summary: "lead moved from csr-engine-3b (Claude, 0c829848, 46% left) to csr-engine-7c (Claude, a07ff42f, 46% left) at 07:13 PT, term 1: the owner is typing in csr-engine-7c and csr-engine-3b was unattended 510 min; csr-engine-3b now observes".into(),
+            data: json!({
+                "lead_move": {
+                    "from_name": "csr-engine-3b",
+                    "from_session": "0c829848-0000-0000-0000-000000000002",
+                    "to_name": "csr-engine-7c",
+                    "to_session": "a07ff42f-0000-0000-0000-000000000001",
+                    "term": 1
+                }
+            }),
+            to: None,
+            body: None,
+            trust: crate::bridge::item::Trust::Observed,
+            chain: vec![],
+            caused_by: None,
+            observed_at: now,
+            expires_at: None,
+        };
+        let view = ItemView {
+            item,
+            deliveries: vec![],
+        };
+        let rows = build_threaded_rows(&[view], "viewer", &HashMap::new(), now);
+        assert_eq!(rows.len(), 1);
+        let hl = &rows[0].headline;
+        assert!(
+            !hl.contains("decided:"),
+            "lead move must not render as '<provider> decided:': {hl}"
+        );
+        assert!(
+            hl.contains("csr-engine-3b") && hl.contains("csr-engine-7c"),
+            "lead move row must name both sessions: {hl}"
+        );
+        assert!(
+            hl.chars().count() <= 35,
+            "lead move row must fit 35 columns ({} chars): {hl}",
+            hl.chars().count()
+        );
+        assert!(
+            hl.starts_with(&rows[0].origin_label),
+            "headline must start with origin_label: {} / {}",
+            rows[0].origin_label,
+            hl
+        );
     }
 }

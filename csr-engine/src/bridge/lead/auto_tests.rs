@@ -192,9 +192,23 @@ fn room_moves_to_the_best_live_provider_and_only_announces_once() {
     assert_eq!(record(&room.keep, &room.key).unwrap().unwrap().lead, codex);
     let decisions = room.items(ItemKind::Decision);
     assert_eq!(decisions.len(), 1);
-    assert!(decisions[0].contains("lead moved from Claude (18% left) to Codex (61% left)"));
+    let old_name = super::super::pane_name(&room.keep, room.lead.provider, &room.lead.session);
+    let new_name = super::super::pane_name(&room.keep, codex.provider, &codex.session);
+    let old_sid8 = crate::bridge::item::short_sid(&room.lead.session);
+    let new_sid8 = crate::bridge::item::short_sid(&codex.session);
+    assert!(
+        decisions[0].contains(&format!(
+            "lead moved from {old_name} (Claude, {old_sid8}, 18% left) to {new_name} (Codex, {new_sid8}, 61% left)"
+        )),
+        "{}",
+        decisions[0]
+    );
     assert!(decisions[0].contains("term 1"));
-    assert!(decisions[0].contains("Claude now observes"));
+    assert!(
+        decisions[0].contains(&format!("{old_name} now observes")),
+        "{}",
+        decisions[0]
+    );
     let (lead, observers) = room_roles(&room.keep, &room.key);
     let lead = lead.unwrap();
     let observer = &observers[&room.lead.session];
@@ -590,4 +604,88 @@ max_live = 1
             .input_tokens,
         150_000
     );
+}
+
+#[test]
+fn two_claude_sessions_auto_handoff_names_both_by_pane_name_and_short_id() {
+    let room = Room::new();
+    let sessions_dir = room._home.path().join(".claude/sessions");
+    fs::create_dir_all(&sessions_dir).unwrap();
+    let process = scope::proc_info(std::process::id()).unwrap();
+    store::explicit_join(
+        &room.db,
+        &room.key,
+        &room.lead,
+        Some((process.pid, process.started_at_us)),
+        room.now,
+    )
+    .unwrap();
+    let challenger = room.peer(Provider::Claude, true);
+    fs::write(
+        sessions_dir.join("1001.json"),
+        json!({"sessionId": room.lead.session, "name": "csr-engine-3b"}).to_string(),
+    )
+    .unwrap();
+    fs::write(
+        sessions_dir.join("1002.json"),
+        json!({"sessionId": challenger.session, "name": "csr-engine-7c"}).to_string(),
+    )
+    .unwrap();
+
+    let later = room.now + 510. * 60.;
+    room.db
+        .note_presence(&challenger.session, store::Mode::Interactive, true, later)
+        .unwrap();
+    let resets = later + 86400.;
+    fs::write(
+        room.keep.join("usage-history.jsonl"),
+        json!({"kind": "seven_day", "at": later, "used": 54.0, "resets": resets}).to_string(),
+    )
+    .unwrap();
+    fs::write(
+        room.keep.join("agy-usage.json"),
+        json!({"at": later, "groups": [
+            {"name": "Gemini Models", "buckets": [{"window": "weekly", "left": 0.10, "resets": resets}]},
+            {"name": "Codex", "buckets": [{"window": "weekly", "left": 0.10, "resets": resets}]}
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+
+    room.tick(510. * 60.);
+    assert_eq!(room.state().lead, challenger);
+    let decisions: Vec<String> = room
+        .db
+        .room_snapshot(&room.key, None, 20, later + 60.)
+        .unwrap()
+        .items
+        .into_iter()
+        .filter(|r| r.item.kind == ItemKind::Decision)
+        .map(|r| r.item.summary)
+        .collect();
+    assert_eq!(decisions.len(), 1);
+    let msg = &decisions[0];
+    let old_sid8 = crate::bridge::item::short_sid(&room.lead.session);
+    let new_sid8 = crate::bridge::item::short_sid(&challenger.session);
+    assert!(
+        msg.contains(&format!("csr-engine-3b (Claude, {old_sid8}, 46% left)")),
+        "missing old session name/id/quota: {msg}"
+    );
+    assert!(
+        msg.contains(&format!("csr-engine-7c (Claude, {new_sid8}, 46% left)")),
+        "missing new session name/id/quota: {msg}"
+    );
+    assert!(
+        msg.contains("csr-engine-3b now observes"),
+        "missing observer pane name: {msg}"
+    );
+    assert!(
+        !msg.contains("from Claude (") && !msg.contains("to Claude ("),
+        "still uses bare provider name: {msg}"
+    );
+    assert!(
+        msg.contains("csr-engine-7c") && msg.contains("510 min"),
+        "missing plain-English reason naming sessions: {msg}"
+    );
+    assert!(msg.len() <= crate::bridge::MAX_SUMMARY_BYTES, "{msg}");
 }
