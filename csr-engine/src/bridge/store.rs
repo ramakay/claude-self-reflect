@@ -1548,8 +1548,8 @@ fn reap_dead_sessions_conn(
     now: f64,
 ) -> Result<(Vec<String>, bool)> {
     let dead = collect_dead_pid_sessions(conn, room)?;
-    if dead.is_empty() {
-        return Ok((dead, true));
+    if dead.is_empty() || conn.is_readonly("main").unwrap_or(false) {
+        return Ok((dead, false));
     }
     match conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) {
         Ok(tx) => {
@@ -1968,6 +1968,7 @@ mod presence;
 pub use presence::Mode;
 #[allow(unused_imports)] // For S2's "you are here" and the CLI; no engine reader yet.
 pub(crate) use presence::{read_presence, Presence};
+mod read_only;
 #[path = "store_retention.rs"]
 pub(super) mod retention;
 #[path = "store_room.rs"]
