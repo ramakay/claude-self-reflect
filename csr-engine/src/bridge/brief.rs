@@ -427,6 +427,22 @@ pub(crate) fn render(v: &BriefView) -> String {
     .fit()
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Test-only stand-in for `CSR_BRIDGE_RUN`: the variable is process-wide, and setting it in
+    /// one `cargo test` thread changed briefs, takes and runs in the threads beside it.
+    pub(super) static MANAGED_RUN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// True inside a managed worker run (`CSR_BRIDGE_RUN`), which gets no brief.
+fn managed_run() -> bool {
+    #[cfg(test)]
+    if MANAGED_RUN.with(std::cell::Cell::get) {
+        return true;
+    }
+    std::env::var_os("CSR_BRIDGE_RUN").is_some()
+}
+
 /// The room brief as data for `me`, or `None` when no brief is due. Reads only.
 pub(crate) fn view(
     keep: &Path,
@@ -436,10 +452,7 @@ pub(crate) fn view(
     mode: Mode,
     now: f64,
 ) -> Result<Option<BriefView>> {
-    if !scope::is_enabled(keep)
-        || !scope::is_provider_enabled(keep, me.provider)
-        || std::env::var_os("CSR_BRIDGE_RUN").is_some()
-    {
+    if !scope::is_enabled(keep) || !scope::is_provider_enabled(keep, me.provider) || managed_run() {
         return Ok(None);
     }
     let view = standing::standing(keep, db, room, now)?;
