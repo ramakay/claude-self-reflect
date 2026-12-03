@@ -653,7 +653,7 @@ fn h1_failed_flush_keeps_pending_and_ack_checks_term_provider_session() {
             save(&h.keep, &h.room, &next).unwrap();
             true
         }),
-        Some(true)
+        Some(false)
     );
     assert!(
         h.state().pending,
@@ -1178,4 +1178,163 @@ fn h1_review_manual_take_keeps_pending_on_announce_or_flush_failure_and_never_cr
     assert_eq!(delivered2.len(), 1);
     assert!(!h.state().pending);
     assert!(!inject(&h.keep, &h.room, &taker2, |_| true));
+}
+
+#[test]
+fn h1_review_ack_failure_and_term_change_keep_signal_and_retry_delivers() {
+    let h = Harness::new();
+    let taker = h.origin(Provider::Claude, "h1-r2-ack-fail");
+    h.join_live(&taker, store::Mode::Interactive, h.now);
+    h.save_lead(&taker, h.now, true, true);
+    let mut rec = h.state();
+    rec.term = 4;
+    save(&h.keep, &h.room, &rec).unwrap();
+    store::touch_addressed_signal(&h.keep, &taker.session);
+
+    // Term change during write causes ack_pending mismatch -> hook reports false,
+    // keeps addressed signal for retry, and next hook delivers once.
+    let ok = inject(&h.keep, &h.room, &taker, |_| {
+        let mut next = h.state();
+        next.term = 5;
+        next.pending = true;
+        save(&h.keep, &h.room, &next).unwrap();
+        true
+    });
+    assert!(
+        !ok,
+        "term change during write must return false so retry signal stays actionable"
+    );
+    assert!(
+        store::has_addressed_signal(&h.keep, &taker.session),
+        "ack mismatch must keep addressed signal for the next hook"
+    );
+    assert!(
+        !h.db.briefed(&taker.session).unwrap(),
+        "ack mismatch must not mark session briefed"
+    );
+    assert!(h.state().pending);
+
+    let mut retried = Vec::new();
+    assert_eq!(
+        inject_mid_turn(&h.keep, &h.db, &taker.session, h.now + 1., |block| {
+            retried.push(block.to_owned());
+            true
+        }),
+        Some(true)
+    );
+    assert_eq!(retried.len(), 1);
+    assert!(!h.state().pending);
+    assert!(!store::has_addressed_signal(&h.keep, &taker.session));
+    let raw: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(path(&h.keep, &h.room)).unwrap()).unwrap();
+    assert_eq!(
+        raw.get("pending_outcome").and_then(|v| v.as_str()),
+        Some("picked_up"),
+        "successful ack must record pending_outcome = picked_up"
+    );
+
+    // Interactive session end cancels pending distinctly from picked_up.
+    h.save_lead(&taker, h.now + 2., true, true);
+    ended(&h.keep, &h.room, &taker.session).unwrap();
+    let ended_rec = h.state();
+    assert!(!ended_rec.pending);
+    assert!(ended_rec.ended);
+    let raw_end: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(path(&h.keep, &h.room)).unwrap()).unwrap();
+    assert_eq!(
+        raw_end.get("pending_outcome").and_then(|v| v.as_str()),
+        Some("cancelled_on_end"),
+        "session-end cancellation must record pending_outcome = cancelled_on_end"
+    );
+}
+
+#[test]
+fn h1_review_concurrent_deliveries_emit_once_and_contended_lock_stays_in_budget() {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Barrier,
+    };
+
+    // Part 1: Two concurrent deliveries to the same recipient must emit at most once.
+    let h = Harness::new();
+    let taker = h.origin(Provider::Claude, "h1-r2-concurrent");
+    h.join_live(&taker, store::Mode::Interactive, h.now);
+    h.save_lead(&taker, h.now, true, true);
+    store::touch_addressed_signal(&h.keep, &taker.session);
+
+    let emits = Arc::new(AtomicUsize::new(0));
+    let barrier = Arc::new(Barrier::new(2));
+    std::thread::scope(|scope| {
+        let h_ref = &h;
+        let taker_ref = &taker;
+        let emits1 = Arc::clone(&emits);
+        let b1 = Arc::clone(&barrier);
+        scope.spawn(move || {
+            b1.wait();
+            let _ = inject(&h_ref.keep, &h_ref.room, taker_ref, |_| {
+                emits1.fetch_add(1, Ordering::SeqCst);
+                std::thread::sleep(std::time::Duration::from_millis(60));
+                true
+            });
+        });
+        let emits2 = Arc::clone(&emits);
+        let b2 = Arc::clone(&barrier);
+        scope.spawn(move || {
+            b2.wait();
+            let _ = inject_mid_turn(
+                &h_ref.keep,
+                &h_ref.db,
+                &taker_ref.session,
+                h_ref.now + 1.,
+                |_| {
+                    emits2.fetch_add(1, Ordering::SeqCst);
+                    std::thread::sleep(std::time::Duration::from_millis(60));
+                    true
+                },
+            );
+        });
+    });
+    assert_eq!(
+        emits.load(Ordering::SeqCst),
+        1,
+        "two concurrent delivery hooks for one recipient must emit only once"
+    );
+    assert!(!h.state().pending);
+
+    // Part 2: Contended room lock keeps hook inside budget (< 80 ms, not 24 x 10 ms),
+    // keeps signal + pending intact, and a later hook delivers cleanly once unlocked.
+    let taker2 = h.origin(Provider::Agy, "h1-r2-contended");
+    h.join_live(&taker2, store::Mode::Interactive, h.now + 2.);
+    h.save_lead(&taker2, h.now + 2., true, true);
+    store::touch_addressed_signal(&h.keep, &taker2.session);
+
+    let held_lock = room_lock(&h.keep, &h.room, false).unwrap();
+    let t_ack = std::time::Instant::now();
+    assert!(
+        ack_pending(&h.keep, &h.room, &taker2, h.state().term).is_err(),
+        "contended room lock must error quickly instead of waiting on a full lock"
+    );
+    let ack_elapsed = t_ack.elapsed();
+    assert!(
+        ack_elapsed < std::time::Duration::from_millis(100),
+        "contended ack_pending took {ack_elapsed:?}, exceeding bounded lock budget"
+    );
+    let ok = inject(&h.keep, &h.room, &taker2, |_| true);
+    assert!(
+        !ok,
+        "contended room lock on ack must return false for retry"
+    );
+    assert!(
+        store::has_addressed_signal(&h.keep, &taker2.session),
+        "contended ack failure must keep addressed signal set"
+    );
+    assert!(h.state().pending);
+
+    drop(held_lock);
+    assert!(
+        inject(&h.keep, &h.room, &taker2, |_| true),
+        "later hook after room lock release must deliver and clear pending"
+    );
+    assert!(!h.state().pending);
+    assert!(!store::has_addressed_signal(&h.keep, &taker2.session));
 }

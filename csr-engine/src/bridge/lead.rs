@@ -111,6 +111,9 @@ pub(super) struct RoomLead {
     /// S12 part 3: sessions recently refused a lead command (session -> unix seconds).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(super) wanted: BTreeMap<String, f64>,
+    /// Distinct outcome when `pending` clears ("picked_up" or "cancelled_on_end").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) pending_outcome: Option<String>,
 }
 
 fn take_lock(keep: &Path, room: &str, force: bool) -> Result<File> {
@@ -155,6 +158,31 @@ pub(super) fn room_lock(keep: &Path, room: &str, try_only: bool) -> Result<File>
         fs2::FileExt::lock_exclusive(&lock)?;
     }
     Ok(lock)
+}
+
+/// Bounded non-blocking lock for hot-path hook acks: one try plus at most one 2 ms retry.
+fn room_lock_fast(keep: &Path, room: &str) -> Result<File> {
+    let dir = keep.join("bridge-leads");
+    private::ensure_dir(&dir, keep)?;
+    let lock = run_state::lock(&path(keep, room).with_extension("lock"))?;
+    if let Err(first) = fs2::FileExt::try_lock_exclusive(&lock) {
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        fs2::FileExt::try_lock_exclusive(&lock).map_err(|_| {
+            anyhow::Error::from(first).context("Another lead operation is in progress.")
+        })?;
+    }
+    Ok(lock)
+}
+
+fn recipient_delivery_lock(keep: &Path, session: &str) -> Result<Option<File>> {
+    let dir = keep.join("bridge-leads").join("deliver");
+    private::ensure_dir(&dir, keep)?;
+    let hash = blake3::hash(session.as_bytes()).to_hex();
+    let lock = run_state::lock(&dir.join(format!("{hash}.lock")))?;
+    match fs2::FileExt::try_lock_exclusive(&lock) {
+        Ok(()) => Ok(Some(lock)),
+        Err(_) => Ok(None),
+    }
 }
 
 /// A child forked by another thread (gate commands, git, agy) holds a copy of a flock until it
@@ -530,6 +558,7 @@ fn new_record(lead: Origin, since: f64) -> RoomLead {
         lease_source: None,
         election: None,
         wanted: BTreeMap::new(),
+        pending_outcome: None,
     }
 }
 
@@ -1303,57 +1332,99 @@ fn announce(
     save(keep, &caller.room, state)
 }
 
+enum InjectOutcome {
+    NoPending,
+    Delivered,
+    Retry,
+}
+
+fn inject_inner(
+    keep: &Path,
+    room: &str,
+    origin: &Origin,
+    write: impl FnOnce(&str) -> bool,
+) -> InjectOutcome {
+    let peek = match peek_pending(keep, room, origin) {
+        Ok(Some(v)) => v,
+        Ok(None) => return InjectOutcome::NoPending,
+        Err(e) => {
+            eprintln!("bridge: skipping handoff injection: {e}");
+            return InjectOutcome::NoPending;
+        }
+    };
+    let _delivery_guard = match recipient_delivery_lock(keep, &origin.session) {
+        Ok(Some(guard)) => guard,
+        Ok(None) => return InjectOutcome::Retry,
+        Err(e) => {
+            eprintln!("bridge: locking handoff delivery: {e}");
+            return InjectOutcome::Retry;
+        }
+    };
+    let _ = peek;
+    let (mut block, since, term) = match peek_pending(keep, room, origin) {
+        Ok(Some(v)) => v,
+        Ok(None) => return InjectOutcome::NoPending,
+        Err(e) => {
+            eprintln!("bridge: skipping handoff injection: {e}");
+            return InjectOutcome::NoPending;
+        }
+    };
+    let inbox = pending_updates(keep, room, origin, since, &mut block).unwrap_or_else(|e| {
+        eprintln!("bridge: reading new handoff items: {e}");
+        None
+    });
+    if !write(&block) {
+        eprintln!("bridge: handoff delivery did not flush");
+        return InjectOutcome::Retry;
+    }
+    match ack_pending(keep, room, origin, term) {
+        Ok(true) => {}
+        Ok(false) => {
+            store::touch_addressed_signal(keep, &origin.session);
+            return InjectOutcome::Retry;
+        }
+        Err(e) => {
+            eprintln!("bridge: recording delivered handoff: {e}");
+            store::touch_addressed_signal(keep, &origin.session);
+            return InjectOutcome::Retry;
+        }
+    }
+    let now = store::now_secs();
+    if let Some((db, ids)) = inbox {
+        if let Err(e) = db.mark_pushed(&origin.session, &ids, now) {
+            eprintln!("bridge: recording delivered handoff updates: {e}");
+        }
+        if !db
+            .has_pending_addressed(&origin.session, now)
+            .unwrap_or(true)
+        {
+            store::clear_addressed_signal(keep, &origin.session);
+        }
+    } else if let Ok(db) = BridgeStore::open_for_hook(&store::default_path(keep)) {
+        if !db
+            .has_pending_addressed(&origin.session, now)
+            .unwrap_or(true)
+        {
+            store::clear_addressed_signal(keep, &origin.session);
+        }
+    }
+    InjectOutcome::Delivered
+}
+
 pub(crate) fn inject(
     keep: &Path,
     room: &str,
     origin: &Origin,
     write: impl FnOnce(&str) -> bool,
 ) -> bool {
-    match peek_pending(keep, room, origin) {
-        Ok(Some((mut block, since, term))) => {
-            let inbox =
-                pending_updates(keep, room, origin, since, &mut block).unwrap_or_else(|e| {
-                    eprintln!("bridge: reading new handoff items: {e}");
-                    None
-                });
-            if !write(&block) {
-                eprintln!("bridge: handoff delivery did not flush");
-                return false;
-            }
-            if let Err(e) = ack_pending(keep, room, origin, term) {
-                eprintln!("bridge: recording delivered handoff: {e}");
-            }
-            let now = store::now_secs();
-            if let Some((db, ids)) = inbox {
-                if let Err(e) = db.mark_pushed(&origin.session, &ids, now) {
-                    eprintln!("bridge: recording delivered handoff updates: {e}");
-                }
-                if !db
-                    .has_pending_addressed(&origin.session, now)
-                    .unwrap_or(true)
-                {
-                    store::clear_addressed_signal(keep, &origin.session);
-                }
-            } else if let Ok(db) = BridgeStore::open_for_hook(&store::default_path(keep)) {
-                if !db
-                    .has_pending_addressed(&origin.session, now)
-                    .unwrap_or(true)
-                {
-                    store::clear_addressed_signal(keep, &origin.session);
-                }
-            }
-            true
-        }
-        Ok(None) => false,
-        Err(e) => {
-            eprintln!("bridge: skipping handoff injection: {e}");
-            false
-        }
-    }
+    matches!(
+        inject_inner(keep, room, origin, write),
+        InjectOutcome::Delivered
+    )
 }
 
 /// Deliver a pending automatic lead handoff mid-turn (PostToolUse / PreInvocation > 0).
-/// Returns `None` when no pending handoff applied, `Some(true)` when flushed, `Some(false)` on flush failure.
+/// Returns `None` when no pending handoff applied, `Some(true)` when flushed and acked, `Some(false)` on retry needed.
 pub(crate) fn inject_mid_turn(
     keep: &Path,
     db: &BridgeStore,
@@ -1367,20 +1438,14 @@ pub(crate) fn inject_mid_turn(
         session: sess.session,
         worktree: sess.worktree,
     };
-    let mut flushed = None;
-    inject(keep, &sess.room, &origin, |block| {
-        let ok = write(block);
-        flushed = Some(ok);
-        ok
-    });
-    let ok = flushed?;
-    if ok {
-        mark_briefed_if_present(db, sid, now);
-        if !db.has_pending_addressed(sid, now).unwrap_or(true) {
-            store::clear_addressed_signal(keep, sid);
+    match inject_inner(keep, &sess.room, &origin, write) {
+        InjectOutcome::NoPending => None,
+        InjectOutcome::Retry => Some(false),
+        InjectOutcome::Delivered => {
+            mark_briefed_if_present(db, sid, now);
+            Some(true)
         }
     }
-    Some(ok)
 }
 
 fn pending_updates(
@@ -1428,15 +1493,17 @@ fn peek_pending(keep: &Path, room: &str, origin: &Origin) -> Result<Option<(Stri
         .map(|s| (s.handoff, s.since, s.term)))
 }
 
-fn ack_pending(keep: &Path, room: &str, origin: &Origin, term: u64) -> Result<()> {
-    let _guard = room_lock(keep, room, true)?;
+fn ack_pending(keep: &Path, room: &str, origin: &Origin, term: u64) -> Result<bool> {
+    let _guard = room_lock_fast(keep, room)?;
     let Some(mut state) =
         record(keep, room)?.filter(|s| is_pending_for(s, origin) && s.term == term)
     else {
-        return Ok(());
+        return Ok(false);
     };
     state.pending = false;
-    save(keep, room, &state)
+    state.pending_outcome = Some("picked_up".to_owned());
+    save(keep, room, &state)?;
+    Ok(true)
 }
 
 fn mark_briefed_if_present(db: &BridgeStore, sid: &str, now: f64) {
@@ -1464,6 +1531,7 @@ fn finalize_manual_pickup(
         return Ok(());
     };
     state.pending = false;
+    state.pending_outcome = Some("picked_up".to_owned());
     save(keep, room, &state)?;
     mark_briefed_if_present(db, &origin.session, now);
     if !db
@@ -1535,7 +1603,10 @@ pub(crate) fn ended(keep: &Path, room: &str, sid: &str) -> Result<()> {
     } else {
         state.lease_until = None;
         state.lease_source = None;
-        state.pending = false;
+        if state.pending {
+            state.pending = false;
+            state.pending_outcome = Some("cancelled_on_end".to_owned());
+        }
     }
     save(keep, room, &state)
 }
