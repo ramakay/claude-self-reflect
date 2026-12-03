@@ -791,6 +791,7 @@ fn t9_ps_readonly_sandbox_shows_recorded_and_scanned_children_without_persisting
         &["team"][..],
         &["brief"][..],
         &["lead", "elect"][..],
+        &["lead", "elect", "--stats"][..],
     ] {
         let out = run_probe(args);
         assert!(
