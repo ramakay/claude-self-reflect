@@ -17,6 +17,19 @@ use crate::bridge::MID_TURN_MAX_PER_TURN;
 
 const CONTEXT_STATE_STALE_SECS: f64 = 600.0;
 
+pub(super) const TARGETED_TO_SESSION_SQL: &str = "(i.to_session = ?1 OR (i.to_session IS NULL AND i.kind = 'decision' AND json_type(i.data, '$.notify_sessions') = 'array' AND EXISTS (SELECT 1 FROM json_each(i.data, '$.notify_sessions') WHERE value = ?1)))";
+
+pub(super) fn targets_session(item: &BridgeItem, recipient: &str) -> bool {
+    item.to.as_deref() == Some(recipient)
+        || (item.to.is_none()
+            && item.kind == ItemKind::Decision
+            && item
+                .data
+                .get("notify_sessions")
+                .and_then(Value::as_array)
+                .is_some_and(|list| list.iter().any(|entry| entry.as_str() == Some(recipient))))
+}
+
 /// SQL tail for a query over `bridge_inbox b` + `bridge_items i` whose `?3` is `now`: an item
 /// addressed to a live child of its recipient (`to = parent`, `data.to_agent = child`) waits
 /// for that child, so the parent's own tiers skip it. A finished, stale or unknown child hands
@@ -389,11 +402,12 @@ impl BridgeStore {
                  WHERE b.recipient = ?1
                    AND b.state = 'pending'
                    AND i.room = ?2
-                   AND i.to_session = ?1
+                   AND {}
                    AND i.kind != 'turn'
                    AND i.expires_at > ?3 AND i.observed_at > ?4
                    {}
                  ORDER BY i.seq ASC",
+                TARGETED_TO_SESSION_SQL,
                 not_held_for_live_child()
             ))?;
             let candidates = stmt
@@ -502,11 +516,12 @@ impl BridgeStore {
                  WHERE b.recipient = ?1
                    AND b.state = 'pending'
                    AND i.room = ?2
-                   AND i.to_session = ?1
+                   AND {}
                    AND i.kind != 'turn'
                    AND i.expires_at > ?3 AND i.observed_at > ?4
                    {}
                  ORDER BY i.seq ASC",
+                TARGETED_TO_SESSION_SQL,
                 not_held_for_live_child()
             ))?;
             let candidates = stmt

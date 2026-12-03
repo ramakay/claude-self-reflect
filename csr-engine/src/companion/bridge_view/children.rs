@@ -23,6 +23,8 @@ use super::{bg_tasks, BridgeLane, BridgeNode, BridgeSnapshot};
 
 /// Rows drawn under one lead; the rest read `+N more subagents`.
 pub(crate) const MAX_ROWS: usize = 3;
+/// Subagent branch rows drawn under one parent on the router map; the rest read `+N more`.
+pub(crate) const MAP_MAX_ROWS: usize = 2;
 
 /// One child as the pane keeps it: the vendor ids, the label split in two so only the
 /// description is ever cut, and the three times the state is derived from.
@@ -117,11 +119,29 @@ impl BridgeChild {
         format!("{} · {}", state.as_str(), age_words(now - since))
     }
 
+    fn model_word(&self) -> &str {
+        let head = self.prefix.split(" · ").next().unwrap_or(&self.prefix);
+        head.strip_suffix(')')
+            .and_then(|s| s.rsplit_once(" ("))
+            .map(|(_, m)| m.trim())
+            .filter(|m| !m.is_empty())
+            .unwrap_or_else(|| self.provider.display_name())
+    }
+
     fn row(&self, now: f64) -> ChildRow {
         ChildRow {
             prefix: self.prefix.clone(),
             desc: self.desc.clone(),
             status: self.status(now),
+        }
+    }
+
+    fn branch(&self, now: f64) -> MapBranch {
+        let (_, since) = self.state(now);
+        MapBranch::Child {
+            model: self.model_word().to_owned(),
+            desc: self.desc.clone(),
+            age: age_words(now - since),
         }
     }
 
@@ -276,6 +296,74 @@ pub(crate) fn rows(b: &BridgeSnapshot, node: &BridgeNode, now: f64) -> (Vec<Chil
     (rows, all.len().saturating_sub(MAX_ROWS))
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum MapBranch {
+    Child {
+        model: String,
+        desc: String,
+        age: String,
+    },
+    Summary(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BranchMode {
+    Full,
+    Folded,
+    Hidden,
+}
+
+/// Total live/recent children across the room (includes children whose parents were folded
+/// away by `arrange_nodes`).
+pub(crate) fn total_count(b: &BridgeSnapshot) -> usize {
+    b.card.children.len()
+}
+
+/// How many map branch lines draw directly under `node`. Folding collapses multi-child nodes
+/// to a single line; `Hidden` drops branch lines to protect page-1 turns.
+pub(crate) fn branch_line_count(b: &BridgeSnapshot, node: &BridgeNode, mode: BranchMode) -> usize {
+    let n = count(b, node);
+    if n == 0 {
+        return 0;
+    }
+    match mode {
+        BranchMode::Hidden => 0,
+        BranchMode::Folded => 1,
+        BranchMode::Full => n.min(MAP_MAX_ROWS) + usize::from(n > MAP_MAX_ROWS),
+    }
+}
+
+/// Map branch lines for `node` under `draw_router_map`.
+pub(crate) fn branch_rows(
+    b: &BridgeSnapshot,
+    node: &BridgeNode,
+    now: f64,
+    mode: BranchMode,
+) -> Vec<MapBranch> {
+    if mode == BranchMode::Hidden {
+        return Vec::new();
+    }
+    let mut iter = of_node(b, node);
+    let Some(first) = iter.next() else {
+        return Vec::new();
+    };
+    let second = iter.next();
+    let rest = iter.count();
+    let total = 1 + usize::from(second.is_some()) + rest;
+    if mode == BranchMode::Folded && total > 1 {
+        return vec![MapBranch::Summary(format!("└ {total} subs"))];
+    }
+    let mut out = Vec::with_capacity(MAP_MAX_ROWS + usize::from(rest > 0));
+    out.push(first.branch(now));
+    if let Some(child) = second {
+        out.push(child.branch(now));
+    }
+    if rest > 0 {
+        out.push(MapBranch::Summary(format!("└ +{rest} more")));
+    }
+    out
+}
+
 pub(crate) fn quantize(b: &mut BridgeSnapshot, now: f64) {
     for child in &mut b.card.children {
         child.quantize(now);
@@ -308,6 +396,12 @@ pub(crate) fn ps_row(rec: &AgentRecord, now: f64) -> Value {
             "worktree": "",
         },
         "lead_label": crate::bridge::lead::format_node_label(provider, None, Some("lead")),
+        "launcher": {
+            "provider": provider,
+            "session": rec.key.parent_session,
+            "worktree": "",
+        },
+        "launcher_label": crate::bridge::lead::format_node_label(provider, None, None),
         "worker": provider,
         "worker_label": agents::label(rec),
         "pid": Value::Null,
@@ -317,10 +411,13 @@ pub(crate) fn ps_row(rec: &AgentRecord, now: f64) -> Value {
         "reason": rec.last_note,
         "stopped_by": Value::Null,
         "sandbox_bypasses": 0,
+        // A subagent is never a lead seat; run rows carry `seat` since S12 WP3.
+        "seat": false,
         "age_secs": (now - since).max(0.) as u64,
         "last_item": "",
         "before": [],
         "after": [],
+        "gate_delta": [],
         "budget_points": Value::Null,
         "room": rec.room,
         "parent_session": rec.key.parent_session,
@@ -345,19 +442,21 @@ pub(crate) fn ps_line(row: &Value) -> String {
 }
 
 /// Every room's children for `bridge ps`, or none when there is no database. Never creates
-/// `bridge.db` and never fails the command.
-pub(crate) fn ps_rows(keep: &Path, now: f64) -> Vec<Value> {
+/// `bridge.db`.
+pub(crate) fn ps_rows(keep: &Path, now: f64) -> anyhow::Result<Vec<Value>> {
     let db = store::default_path(keep);
-    if !db.exists() {
-        return Vec::new();
+    if !db.try_exists()? {
+        return Ok(Vec::new());
     }
     // A CLI, not a hook: wait the normal 500 ms for a busy lock rather than print no children.
-    let Ok(store) = store::BridgeStore::open(&db) else {
-        return Vec::new();
-    };
-    agents::scan_claude(keep, &store, None, now);
-    store
-        .room_agents(None, now)
-        .map(|records| records.iter().map(|rec| ps_row(rec, now)).collect())
-        .unwrap_or_default()
+    if let Ok(store) = store::BridgeStore::open(&db) {
+        if !store.is_read_only() && agents::scan_claude_for_ps(keep, &store, now)? {
+            let records = store.room_agents(None, now)?;
+            return Ok(records.iter().map(|rec| ps_row(rec, now)).collect());
+        }
+    }
+    let store = store::BridgeStore::open_read_only(&db)?;
+    let scanned = agents::discover_claude(keep, &store, None, now)?;
+    let merged = store.merge_scanned_agents(scanned, now)?;
+    Ok(merged.iter().map(|rec| ps_row(rec, now)).collect())
 }

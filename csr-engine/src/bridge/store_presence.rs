@@ -146,6 +146,11 @@ pub(crate) fn read_presence(db: &Path, room: &str) -> Result<Vec<Presence>> {
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )?;
     conn.busy_timeout(HOOK_BUSY)?;
+    read_presence_conn(&conn, room)
+}
+
+/// Read every presence row of `room` using an existing connection without creating or migrating anything.
+pub(crate) fn read_presence_conn(conn: &Connection, room: &str) -> Result<Vec<Presence>> {
     let has_table: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'bridge_presence')",
         [],

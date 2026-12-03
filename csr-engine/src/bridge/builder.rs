@@ -41,7 +41,7 @@ pub enum Commands {
 fn post(keep: &Path, id: &str, slug: &str, file: &Path, ask: bool) -> Result<()> {
     state::valid_name(slug)?;
     let text = state::input(file)?;
-    let answer = state::update(keep, id, |r| {
+    let (answer, room) = state::update(keep, id, |r| {
         let out = r.directory.join("outbox");
         let n = fs::read_dir(out)?
             .filter_map(|e| {
@@ -76,8 +76,13 @@ fn post(keep: &Path, id: &str, slug: &str, file: &Path, ask: bool) -> Result<()>
         if ask && r.state != "stopped" {
             r.state = "waiting on lead".into();
         }
-        Ok(r.directory.join(format!("inbox/{n:03}-answer.md")))
+        Ok((
+            r.directory.join(format!("inbox/{n:03}-answer.md")),
+            r.room.clone(),
+        ))
     })?;
+    let projects = super::claude_agents::projects_dir().unwrap_or_default();
+    let _ = super::lead::drive::tick(keep, &projects, &room, super::store::now_secs());
     if ask {
         let deadline = Instant::now() + Duration::from_secs(240);
         while Instant::now() < deadline {

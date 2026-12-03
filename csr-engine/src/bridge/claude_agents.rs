@@ -273,14 +273,17 @@ pub(crate) fn projects_dir() -> Option<PathBuf> {
     }
 }
 
-/// Upsert a row for every recent `agent-<id>.meta.json` under each live Claude parent in
-/// `room` (`None`: all rooms). Files with no write in `SCAN_WINDOW_SECS` are only stat'ed.
-/// Returns the rows written; an unchanged child writes nothing.
-pub(crate) fn scan(projects: &Path, store: &BridgeStore, room: Option<&str>, now: f64) -> usize {
-    let Ok(parents) = store.live_parents(Provider::Claude, room) else {
-        return 0;
-    };
-    let mut wrote = 0;
+/// Discover recent `agent-<id>.meta.json` records under each live Claude parent in `room`
+/// (`None`: all rooms) without writing to `store`. Files with no write in `SCAN_WINDOW_SECS` are
+/// only stat'ed.
+pub(crate) fn discover(
+    projects: &Path,
+    store: &BridgeStore,
+    room: Option<&str>,
+    now: f64,
+) -> anyhow::Result<Vec<AgentRecord>> {
+    let parents = store.live_parents(Provider::Claude, room)?;
+    let mut records = Vec::new();
     for (parent, room) in parents {
         if !valid_id(&parent) {
             continue;
@@ -315,13 +318,22 @@ pub(crate) fn scan(projects: &Path, store: &BridgeStore, room: Option<&str>, now
                 agent_id: id.to_owned(),
             };
             if let Some(rec) = record_from_files(&key, &room, &dir) {
-                if store.upsert_agent(&rec).unwrap_or(false) {
-                    wrote += 1;
-                }
+                records.push(rec);
             }
         }
     }
-    wrote
+    Ok(records)
+}
+
+/// Upsert a row for every recent `agent-<id>.meta.json` under each live Claude parent in
+/// `room` (`None`: all rooms). Files with no write in `SCAN_WINDOW_SECS` are only stat'ed.
+/// Returns the rows written; an unchanged child writes nothing.
+pub(crate) fn scan(projects: &Path, store: &BridgeStore, room: Option<&str>, now: f64) -> usize {
+    discover(projects, store, room, now)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|rec| store.upsert_agent(rec).unwrap_or(false))
+        .count()
 }
 
 /// The project folder holding each parent's transcript, and misses with their time, per

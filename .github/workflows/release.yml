@@ -26,14 +26,14 @@
 name: Release
 
 # Two ways in:
-#   - push a v* tag: the real release (test, build, package, stage a draft, then
-#     publish the GitHub release and npm on the prod environment).
+#   - push a v* tag: the real release (test or reuse a green rehearsal, build,
+#     package, stage a draft, then publish on the prod environment).
 #   - workflow_dispatch with dry_run=true (the default): a rehearsal on any ref.
 #     It runs the same test job, every build leg and the npm pack, then stops.
 #     It never claims a tag, creates a release or publishes to npm:
 #       gh workflow run release.yml --ref release/10.1.0 -f dry_run=true
 #     dry_run=false is accepted only on a v* tag ref, where it behaves like the
-#     tag push (for re-running a release whose tag push run was lost).
+#     tag push with fresh tests (for re-running a release whose tag push run was lost).
 # A tag with a prerelease suffix (v10.1.0-rc.1) publishes a GitHub prerelease and
 # the npm dist-tag `next`; it never becomes `latest` on either side.
 on:
@@ -59,11 +59,15 @@ permissions:
 jobs:
   plan:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
     outputs:
       publish: ${{ steps.plan.outputs.publish }}
       version: ${{ steps.plan.outputs.version }}
       prerelease: ${{ steps.plan.outputs.prerelease }}
       npm_tag: ${{ steps.plan.outputs.npm_tag }}
+      rehearsal_run: ${{ steps.plan.outputs.rehearsal_run }}
     steps:
       - uses: actions/checkout@v7
       - name: Decide what this run may do
@@ -73,6 +77,7 @@ jobs:
           REF: ${{ github.ref }}
           REF_NAME: ${{ github.ref_name }}
           DRY_RUN: ${{ inputs.dry_run }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           pkg=$(node -p "require('./package.json').version")
@@ -98,29 +103,89 @@ jobs:
             *-*) prerelease=true; npm_tag=next ;;
             *) prerelease=false; npm_tag=latest ;;
           esac
+
+          tree=$(git rev-parse 'HEAD^{tree}')
+          find_rehearsal() {
+            local cutoff now candidates run_id attempt sha candidate_tree completed
+            cutoff=$(date -u -d '7 days ago' +%FT%TZ) || return 1
+            now=$(date -u +%FT%TZ) || return 1
+            candidates=$(gh api --method GET --paginate \
+              "repos/${GITHUB_REPOSITORY}/actions/workflows/release.yml/runs" \
+              -f event=workflow_dispatch -f status=success -F per_page=100 |
+              jq -r --arg repo "$GITHUB_REPOSITORY" --arg cutoff "$cutoff" '
+                .workflow_runs[]
+                | select(.event == "workflow_dispatch" and .conclusion == "success"
+                    and .head_repository.full_name == $repo and .updated_at >= $cutoff)
+                | [.id, .run_attempt, .head_sha] | @tsv
+              ') || return 1
+            while IFS=$'\t' read -r run_id attempt sha; do
+              [ -n "$run_id" ] || continue
+              candidate_tree=$(gh api "repos/${GITHUB_REPOSITORY}/git/commits/${sha}" \
+                --jq '.tree.sha') || return 1
+              [ "$tree" = "$candidate_tree" ] || continue
+              # The summary is the terminal rehearsal job. Use its actual finish
+              # time in this attempt, since a run's updated_at can change later.
+              completed=$(gh api --paginate \
+                "repos/${GITHUB_REPOSITORY}/actions/runs/${run_id}/attempts/${attempt}/jobs?per_page=100" |
+                jq -r --arg cutoff "$cutoff" --arg now "$now" '
+                  .jobs[]
+                  | select(.name == "rehearsal-summary" and .conclusion == "success"
+                      and .completed_at >= $cutoff and .completed_at <= $now)
+                  | .completed_at
+                ') || return 1
+              if [ -n "$completed" ]; then
+                printf '%s\n' "$run_id"
+                return 0
+              fi
+            done <<< "$candidates"
+            return 0
+          }
+
+          rehearsal_run=
+          if [[ "$EVENT" == push && "$REF" == refs/tags/v* ]]; then
+            if ! rehearsal_run=$(find_rehearsal); then
+              echo "::warning::Rehearsal lookup failed. Running the full tests."
+              rehearsal_run=
+            fi
+            test_plan="run (no qualifying rehearsal found)"
+            if [ -n "$rehearsal_run" ]; then
+              test_plan="reuse rehearsal #${rehearsal_run}"
+            fi
+          else
+            test_plan="run (reuse applies only to v* tag pushes)"
+          fi
           {
             echo "publish=${publish}"
             echo "version=${pkg}"
             echo "prerelease=${prerelease}"
             echo "npm_tag=${npm_tag}"
+            echo "rehearsal_run=${rehearsal_run}"
           } >> "$GITHUB_OUTPUT"
           {
             echo "### Release plan"
             echo "- event: ${EVENT}, ref: ${REF}"
             echo "- version: ${pkg} (prerelease: ${prerelease}, npm dist-tag: ${npm_tag})"
             echo "- publish: ${publish}"
-          } >> "$GITHUB_STEP_SUMMARY"
+            echo "- tree: ${tree}"
+            echo "- tests: ${test_plan}"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
 
   # The same job CI runs on every pull request (fetch-depth 0 for the goldens'
   # commit, the gate profile, the per-target timeouts and TZ, the installer tests
   # and npm pack, the plugin job), called rather than copied so the two cannot drift.
   test:
+    needs: plan
+    if: needs.plan.outputs.rehearsal_run == ''
     uses: ./.github/workflows/ci.yml
     permissions:
       contents: read
 
   build:
     needs: [plan, test]
+    if: >-
+      ${{ !cancelled() && needs.plan.result == 'success' &&
+          (needs.test.result == 'success' ||
+           (needs.test.result == 'skipped' && needs.plan.outputs.rehearsal_run != '')) }}
     name: Build ${{ matrix.target }}
     runs-on: ${{ matrix.os }}
     strategy:
@@ -189,6 +254,10 @@ jobs:
 
   package-npm:
     needs: [plan, test]
+    if: >-
+      ${{ !cancelled() && needs.plan.result == 'success' &&
+          (needs.test.result == 'success' ||
+           (needs.test.result == 'skipped' && needs.plan.outputs.rehearsal_run != '')) }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -214,7 +283,10 @@ jobs:
   # Rehearsal only: gather what a release would upload and stop.
   rehearsal-summary:
     needs: [plan, build, package-npm]
-    if: needs.plan.outputs.publish != 'true'
+    if: >-
+      ${{ !cancelled() && needs.plan.result == 'success' &&
+          needs.build.result == 'success' && needs.package-npm.result == 'success' &&
+          needs.plan.outputs.publish == 'false' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
@@ -244,7 +316,10 @@ jobs:
 
   stage-release:
     needs: [plan, build, package-npm]
-    if: needs.plan.outputs.publish == 'true'
+    if: >-
+      ${{ !cancelled() && needs.plan.result == 'success' &&
+          needs.build.result == 'success' && needs.package-npm.result == 'success' &&
+          needs.plan.outputs.publish == 'true' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -301,6 +376,7 @@ jobs:
 
   publish-release:
     needs: [plan, stage-release]
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.stage-release.result == 'success' }}
     runs-on: ubuntu-latest
     environment: prod
     permissions:
@@ -343,6 +419,7 @@ jobs:
 
   publish-npm:
     needs: [plan, publish-release]
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.publish-release.result == 'success' }}
     runs-on: ubuntu-latest
     environment: prod
     permissions:

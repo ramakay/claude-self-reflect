@@ -74,11 +74,21 @@ pub(crate) fn state_words(b: &BridgeSnapshot) -> String {
     }
 }
 
+fn sub_tag(b: &BridgeSnapshot) -> String {
+    let subs = children::total_count(b);
+    if subs > 0 {
+        format!(" · {subs} sub")
+    } else {
+        String::new()
+    }
+}
+
 pub(super) fn header(b: &BridgeSnapshot) -> String {
     let n = b.card.agent_count;
     format!(
-        "{n} agent{} · {} for {}",
+        "{n} agent{}{} · {} for {}",
         if n == 1 { "" } else { "s" },
+        sub_tag(b),
         b.card.waiting_rows.len(),
         b.card.addressed_heading().trim_start_matches("For ")
     )
@@ -89,8 +99,9 @@ pub(super) fn header(b: &BridgeSnapshot) -> String {
 pub(super) fn page_header(b: &BridgeSnapshot) -> String {
     let n = b.card.agent_count;
     format!(
-        "{n} agent{} · {} waiting for you",
+        "{n} agent{}{} · {} waiting for you",
         if n == 1 { "" } else { "s" },
+        sub_tag(b),
         b.card.waiting_rows.len(),
     )
 }
@@ -676,7 +687,7 @@ pub(super) fn draw(
         return;
     }
 
-    canvas.text(
+    let title_w = canvas.text(
         f,
         "Bridge",
         IX,
@@ -685,7 +696,15 @@ pub(super) fn draw(
         t.ink,
         A::L,
     );
-    canvas.text(f, &header(b), IX + IW, y + 30., cap_st, t.quiet, A::R);
+    canvas.text(
+        f,
+        &f.fit(&header(b), cap_st, (IW - title_w - 14.).max(40.)),
+        IX + IW,
+        y + 30.,
+        cap_st,
+        t.quiet,
+        A::R,
+    );
     draw_nodes(canvas, f, b, y, now, t, node_hits);
 
     let extra = (h - min_h).max(0.);

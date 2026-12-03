@@ -237,13 +237,38 @@ pub(super) fn publish_incident(keep: &Path, run: &mut state::Run) {
         Err(e) => eprintln!("bridge: publishing agy guard blocker: {e:#}"),
     }
 }
+pub(super) const SEAT_BRIDGE_SUBCOMMANDS: &[&str] = &[
+    "status", "ps", "pull", "read", "publish", "note", "answer", "steer", "grant", "stop", "run",
+    "lead",
+];
+
+pub(super) fn check_seat_sandbox_bypass(line: &str) -> Result<()> {
+    let cmds = commands(line)?;
+    ensure!(!cmds.is_empty(), "empty command line");
+    let exe = std::env::current_exe().ok();
+    for args in cmds {
+        ensure!(
+            args.len() >= 4
+                && (args[0] == "csr-engine"
+                    || args[0] == "/usr/local/bin/csr-engine"
+                    || exe.as_deref() == Some(Path::new(&args[0])))
+                && args[1] == "companion"
+                && args[2] == "bridge"
+                && SEAT_BRIDGE_SUBCOMMANDS.contains(&args[3].as_str()),
+            "sandbox bypass on lead seat is limited to csr-engine companion bridge ({})",
+            SEAT_BRIDGE_SUBCOMMANDS.join(", ")
+        );
+    }
+    Ok(())
+}
+
 pub fn hook(keep: &Path, provider: &str) {
-    if provider == "codex" && std::env::var_os("CSR_BRIDGE_RUN").is_none() {
+    if provider == "codex" && state::env_run_id().is_none() {
         return;
     }
     let check = (|| -> Result<()> {
         let e: Value = serde_json::from_reader(std::io::stdin())?;
-        let id = std::env::var("CSR_BRIDGE_RUN").context("missing run context")?;
+        let id = state::env_run_id().context("missing run context")?;
         let r = state::read(keep, &id)?;
         let c = config::load(keep, &config::repo_root(&r.worktree)?)?.config;
         let line = if matches!(provider, "claude" | "codex") {
@@ -253,7 +278,16 @@ pub fn hook(keep: &Path, provider: &str) {
         }
         .and_then(Value::as_str)
         .context("missing command line")?;
-        inspect(&c.safety, line, 0)
+        inspect(&c.safety, line, 0)?;
+        if r.seat
+            && provider == "agy"
+            && e.pointer("/toolCall/args/BypassSandbox")
+                .and_then(Value::as_bool)
+                == Some(true)
+        {
+            check_seat_sandbox_bypass(line)?;
+        }
+        Ok(())
     })();
     let (decision, reason) = match check {
         Ok(()) => ("ask", String::new()),

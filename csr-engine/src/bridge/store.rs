@@ -294,7 +294,7 @@ pub struct RoomSnapshot {
 /// Thread-safe handle to `<keep>/bridge.db`.
 pub struct BridgeStore {
     path: PathBuf,
-    conn: Mutex<Connection>,
+    conn: Mutex<read_only::OwnedConn>,
 }
 
 fn enable_wal(conn: &Connection, busy: Duration) -> Result<()> {
@@ -330,7 +330,8 @@ CREATE TABLE IF NOT EXISTS bridge_sessions (
     last_seen REAL NOT NULL,
     muted_until REAL,
     left_at REAL,
-    reaped INTEGER NOT NULL DEFAULT 0
+    reaped INTEGER NOT NULL DEFAULT 0,
+    parent_root TEXT
 );
 
 CREATE TABLE IF NOT EXISTS bridge_session_models (session TEXT PRIMARY KEY, model TEXT NOT NULL);
@@ -374,7 +375,8 @@ CREATE TABLE IF NOT EXISTS bridge_inbox (
 CREATE TABLE IF NOT EXISTS bridge_offsets (
     path TEXT PRIMARY KEY,
     inode INTEGER NOT NULL,
-    offset INTEGER NOT NULL
+    offset INTEGER NOT NULL,
+    cwd TEXT
 );
 
 CREATE TABLE IF NOT EXISTS bridge_session_files (
@@ -447,6 +449,7 @@ impl BridgeStore {
         conn.execute_batch(turn_tools::SCHEMA_SQL)?;
         conn.execute_batch(agents::SCHEMA_SQL)?;
         conn.execute_batch(presence::SCHEMA_SQL)?;
+        super::store_lead::ensure_table(&conn)?;
         super::runs::initialize(&conn)?;
         // A legacy left_at could be a reap or an explicit leave. Keep it sticky
         // until an explicit join. Only a reap recorded from now on is revivable.
@@ -472,11 +475,13 @@ impl BridgeStore {
                 [],
             );
         }
+        enrollment::migrate(&mut conn)?;
+        offsets::migrate(&mut conn)?;
         retention::migrate(&mut conn)?;
         tighten_db_files(path);
         Ok(Self {
             path: path.to_path_buf(),
-            conn: Mutex::new(conn),
+            conn: Mutex::new(read_only::OwnedConn::live(conn)),
         })
     }
 
@@ -486,48 +491,7 @@ impl BridgeStore {
 
     pub(super) fn with_conn<T>(&self, f: impl FnOnce(&mut Connection) -> Result<T>) -> Result<T> {
         let mut guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        f(&mut guard)
-    }
-
-    /// Return whether this join enrolled or refreshed the session.
-    pub fn upsert_session(&self, rec: &SessionRecord, explicit_join: bool) -> Result<bool> {
-        let live = rec
-            .agent_pid
-            .is_some_and(|pid| scope::is_agent_process_alive(pid, rec.agent_started_at));
-        let changed = self.with_conn(|conn| {
-            Ok(conn.execute(
-                "INSERT INTO bridge_sessions
-                    (session, provider, room, worktree, agent_pid, agent_started_at, last_seen, muted_until, left_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL)
-                 ON CONFLICT(session) DO UPDATE SET
-                    provider = excluded.provider,
-                    room = excluded.room,
-                    worktree = excluded.worktree,
-                    agent_pid = COALESCE(excluded.agent_pid, bridge_sessions.agent_pid),
-                    agent_started_at = COALESCE(excluded.agent_started_at, bridge_sessions.agent_started_at),
-                    last_seen = excluded.last_seen, left_at = NULL, reaped = 0
-                 WHERE ?9 OR bridge_sessions.left_at IS NULL OR
-                       (bridge_sessions.reaped AND ?10 AND excluded.agent_pid != bridge_sessions.agent_pid)",
-                params![
-                    rec.session,
-                    rec.provider.as_str(),
-                    rec.room,
-                    rec.worktree,
-                    rec.agent_pid.map(i64::from),
-                    rec.agent_started_at,
-                    rec.last_seen,
-                    rec.muted_until,
-                    explicit_join,
-                    live,
-                ],
-            )? != 0)
-        })?;
-        if changed {
-            if let Some(keep) = self.path.parent() {
-                touch_enrolled_marker(keep, &rec.session);
-            }
-        }
-        Ok(changed)
+        f(&mut guard.conn)
     }
 
     pub fn touch_session(
@@ -1343,36 +1307,6 @@ impl BridgeStore {
         Ok(fp)
     }
 
-    /// Read saved `(inode, offset)` for a tailed file (Codex rollouts).
-    pub fn get_offset(&self, path: &str) -> Result<Option<(u64, u64)>> {
-        self.with_conn(|conn| {
-            conn.query_row(
-                "SELECT inode, offset FROM bridge_offsets WHERE path = ?1",
-                params![path],
-                |r| {
-                    let ino: i64 = r.get(0)?;
-                    let off: i64 = r.get(1)?;
-                    Ok((ino as u64, off as u64))
-                },
-            )
-            .optional()
-            .map_err(Into::into)
-        })
-    }
-
-    /// Persist `(inode, offset)` after commit.
-    pub fn set_offset(&self, path: &str, inode: u64, offset: u64) -> Result<()> {
-        self.with_conn(|conn| {
-            conn.execute(
-                "INSERT INTO bridge_offsets (path, inode, offset)
-                 VALUES (?1, ?2, ?3)
-                 ON CONFLICT(path) DO UPDATE SET inode = excluded.inode, offset = excluded.offset",
-                params![path, inode as i64, offset as i64],
-            )?;
-            Ok(())
-        })
-    }
-
     /// Current highest `seq` in `room` (0 when empty), for anchoring a new
     /// subscription's `since_seq` after seeding.
     pub fn room_max_seq(&self, room: &str) -> Result<i64> {
@@ -1438,13 +1372,7 @@ impl BridgeStore {
                 params![now],
                 |r| r.get(0),
             )?;
-            let pending: i64 = conn.query_row(
-                "SELECT COUNT(*) FROM bridge_inbox b
-                 JOIN bridge_items i ON i.id = b.item_id
-                 WHERE i.expires_at > ?1 AND i.observed_at > ?2 AND b.state IN ('pending', 'pushed')",
-                params![now, now - PUSH_WINDOW_SECS],
-                |r| r.get(0),
-            )?;
+            let pending = read_only::count_pending(conn, now, &dead, persisted)?;
             Ok((
                 (sessions as usize, items as usize, pending as usize),
                 dead,
@@ -1532,8 +1460,8 @@ fn reap_dead_sessions_conn(
     now: f64,
 ) -> Result<(Vec<String>, bool)> {
     let dead = collect_dead_pid_sessions(conn, room)?;
-    if dead.is_empty() {
-        return Ok((dead, true));
+    if dead.is_empty() || conn.is_readonly("main").unwrap_or(false) {
+        return Ok((dead, false));
     }
     match conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) {
         Ok(tx) => {
@@ -1567,7 +1495,7 @@ fn push_priority(
     if item.kind.is_stream_only() {
         return None;
     }
-    if item.to.as_deref() == Some(recipient) {
+    if delivery::targets_session(item, recipient) {
         return Some(0);
     }
     match item.kind {
@@ -1686,16 +1614,19 @@ fn select_peer_recipients(conn: &Connection, item: &BridgeItem, now: f64) -> Res
 fn has_pending_addressed_conn(conn: &Connection, recipient: &str, now: f64) -> Result<bool> {
     let exists: Option<i64> = conn
         .query_row(
-            "SELECT 1
-             FROM bridge_inbox b
-             JOIN bridge_items i ON i.id = b.item_id
-             WHERE b.recipient = ?1
-               AND b.state = 'pending'
-               AND i.to_session = ?1
-               AND i.kind != 'turn'
-               AND i.expires_at > ?2
-               AND i.observed_at > ?3
-             LIMIT 1",
+            &format!(
+                "SELECT 1
+                 FROM bridge_inbox b
+                 JOIN bridge_items i ON i.id = b.item_id
+                 WHERE b.recipient = ?1
+                   AND b.state = 'pending'
+                   AND {}
+                   AND i.kind != 'turn'
+                   AND i.expires_at > ?2
+                   AND i.observed_at > ?3
+                 LIMIT 1",
+                delivery::TARGETED_TO_SESSION_SQL
+            ),
             params![recipient, now, now - PUSH_WINDOW_SECS],
             |r| r.get(0),
         )
@@ -1894,7 +1825,18 @@ pub fn ensure_enrolled(
     agent: Option<(u32, i64)>,
     now: f64,
 ) -> Result<bool> {
-    store.upsert_session(
+    ensure_enrolled_in(store, room, origin, agent, now, None)
+}
+
+pub(super) fn ensure_enrolled_in(
+    store: &BridgeStore,
+    room: &str,
+    origin: &Origin,
+    agent: Option<(u32, i64)>,
+    now: f64,
+    parent_root: Option<&str>,
+) -> Result<bool> {
+    store.upsert_session_with_binding(
         &SessionRecord {
             session: origin.session.clone(),
             provider: origin.provider,
@@ -1907,6 +1849,8 @@ pub fn ensure_enrolled(
             left_at: None,
         },
         false,
+        false,
+        parent_root,
     )
 }
 
@@ -1943,15 +1887,20 @@ mod agents;
 pub(crate) use agents::read_room_agents;
 #[path = "store_delivery.rs"]
 mod delivery;
+#[path = "store_enrollment.rs"]
+mod enrollment;
 #[path = "store_history.rs"]
 mod history;
 pub(crate) use history::PullOptions;
+#[path = "store_offsets.rs"]
+mod offsets;
 
 #[path = "store_presence.rs"]
 mod presence;
 pub use presence::Mode;
 #[allow(unused_imports)] // For S2's "you are here" and the CLI; no engine reader yet.
-pub(crate) use presence::{read_presence, Presence};
+pub(crate) use presence::{read_presence, read_presence_conn, Presence};
+mod read_only;
 #[path = "store_retention.rs"]
 pub(super) mod retention;
 #[path = "store_room.rs"]

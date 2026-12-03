@@ -9,6 +9,7 @@ use clap::{Args, Subcommand, ValueEnum};
 use serde_json::json;
 use std::{
     fs,
+    io::Write,
     path::{Path, PathBuf},
     process::Command,
     time::Duration,
@@ -65,8 +66,12 @@ pub enum Commands {
     /// Continue the same conversation by its captured id.
     Resume {
         run: String,
-        #[arg(long)]
+        /// File with the message. `-` reads stdin.
+        #[arg(long, conflicts_with = "text")]
         message: Option<PathBuf>,
+        /// Inline message text.
+        #[arg(long, conflicts_with = "message")]
+        text: Option<String>,
     },
     /// List runs, verified liveness, gates and the latest bridge item.
     Ps {
@@ -112,6 +117,23 @@ pub enum LeadCommand {
     Take {
         #[arg(long)]
         force: bool,
+    },
+    /// Send an ask to the room's lead (or lead seat) and wake it.
+    Say { text: String },
+    /// Clear a lead seat pause/cap/failure hold and wake the seat now.
+    Wake,
+    /// Show the current lead candidate ranking or room outcome metrics (read-only).
+    Elect {
+        #[arg(long)]
+        stats: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Run one lead monitor poll pass at `now` (hidden, for testing/diagnostics).
+    #[command(hide = true)]
+    Poll {
+        #[arg(long)]
+        now: Option<f64>,
     },
 }
 fn main_tree() -> Result<PathBuf> {
@@ -164,6 +186,11 @@ fn watch(keep: &Path, id: &str, until: &Until) -> Result<()> {
             } else {
                 println!("{status} {}", r.detail);
             }
+            // Printed as known now. A line that is still waiting for a fresh reading gets its
+            // final form in `bridge ps` and the run's supervisor log. Never wait for it here.
+            for line in super::gate_delta::lines(keep, &r) {
+                println!("{line}");
+            }
             return Ok(());
         }
         if matches!(until, Until::Ready) && out.join("ready-for-review.md").is_file() {
@@ -206,29 +233,78 @@ fn with_lead_input(
     keep: &Path,
     id: &str,
     read: impl FnOnce() -> Result<String>,
-    write: impl FnOnce(&mut Run, &str) -> Result<()>,
+    write: impl FnOnce(&mut Run, &str, u64) -> Result<()>,
 ) -> Result<()> {
     let expected = state::read(keep, id)?.lead;
     let text = read()?;
-    with_write_authority(keep, id, &expected, |r| write(r, &text))
+    with_write_authority(keep, id, &expected, |r, term| write(r, &text, term))
+}
+
+pub(super) fn apply_grant(
+    keep: &Path,
+    run: &str,
+    grant: &str,
+) -> Result<(bool, String, String, u64)> {
+    ensure!(
+        super::sanitize::scrub_bridge_text(grant)?.1 == 0,
+        "grant contains private text"
+    );
+    let (kind, v) = launch::parse_grant(grant)?;
+    state::update(keep, run, |r| {
+        let _guard = super::lead::room_lock(keep, &r.room, false)?;
+        let ctl = super::lead::require_run_control(keep, r)?;
+        if r.seat {
+            ensure!(
+                super::lead::seat::seat_enabled(),
+                "{}",
+                super::lead::seat::SEAT_DISABLED_MSG
+            );
+        }
+        ensure!(!state::alive(r), "worker is still live");
+        let c = config::load(keep, &config::repo_root(&r.worktree)?)?.config;
+        ensure!(
+            config::valid_grant(&c.safety, kind, v),
+            "forbidden grant {grant}"
+        );
+        if !r.grants.iter().any(|g| g == grant) {
+            r.grants.push(grant.to_owned())
+        }
+        Ok((r.seat, r.room.clone(), r.id.clone(), ctl.term))
+    })
 }
 
 pub(super) fn with_write_authority(
     keep: &Path,
     id: &str,
     expected: &super::item::Origin,
-    write: impl FnOnce(&mut Run) -> Result<()>,
+    write: impl FnOnce(&mut Run, u64) -> Result<()>,
 ) -> Result<()> {
     state::update(keep, id, |r| {
         let _guard = super::lead::room_lock(keep, &r.room, false)?;
-        super::lead::require_current(keep, &r.room)?;
-        let recorded = super::lead::record(keep, &r.room)?;
-        ensure!(
-            recorded.as_ref().is_none_or(|s| &s.lead == expected) && &r.lead == expected,
-            "The room lead changed while reading the message."
-        );
-        write(r)
+        let ctl = super::lead::require_run_control(keep, r)?;
+        if !ctl.is_launcher {
+            let recorded = super::lead::record(keep, &r.room)?;
+            ensure!(
+                recorded.as_ref().is_none_or(|s| &s.lead == expected) && &r.lead == expected,
+                "The room lead changed while reading the message."
+            );
+        }
+        write(r, ctl.term)
     })
+}
+
+fn log_lead_action(r: &Run, action: &str, term: u64) {
+    let line = json!({
+        "run": r.id,
+        "action": action,
+        "lead_term": term,
+        "at": super::store::now_secs(),
+    });
+    let _ = crate::companion::private::append(
+        &r.directory.join("log/supervisor.log"),
+        &format!("{line}\n"),
+        &r.directory,
+    );
 }
 
 pub fn run(keep: &Path, cmd: &Commands) -> Result<()> {
@@ -244,21 +320,27 @@ pub(super) fn run_with_message_io(
     if std::env::var_os("CSR_BRIDGE_RUN").is_some()
         && !matches!(
             cmd,
-            Commands::Evidence { .. } | Commands::Ps { .. } | Commands::Gate { .. }
+            Commands::Evidence { .. }
+                | Commands::Ps { .. }
+                | Commands::Gate { .. }
+                | Commands::Lead {
+                    command: LeadCommand::Elect { .. }
+                }
         )
     {
         bail!("this bridge command requires the lead")
     }
-    match cmd {
+    let initial_term = match cmd {
         Commands::Grant { run, .. }
         | Commands::Steer { run, .. }
         | Commands::Answer { run, .. }
         | Commands::Resume { run, .. } => {
-            super::lead::require_current(keep, &state::read(keep, run)?.room)?;
+            let r = state::read(keep, run)?;
+            super::lead::require_run_control(keep, &r)?.term
         }
-        Commands::Run(_) => super::lead::require_cwd(keep, &std::env::current_dir()?)?,
-        _ => {}
-    }
+        Commands::Run(_) => super::lead::require_cwd(keep, &std::env::current_dir()?)?.term,
+        _ => 0,
+    };
     match cmd {
         Commands::Lead {
             command: LeadCommand::Take { force },
@@ -270,10 +352,105 @@ pub(super) fn run_with_message_io(
             let projects = dirs::home_dir()
                 .context("home directory unavailable")?
                 .join(".claude/projects");
-            println!(
+            let mut write_err = None;
+            let delivered = super::lead::take_and_deliver(
+                keep,
+                &projects,
+                &db,
+                &caller,
+                &chain,
+                *force,
+                |text| {
+                    let mut out = std::io::stdout().lock();
+                    if let Err(e) = writeln!(out, "{text}").and_then(|()| out.flush()) {
+                        write_err = Some(e);
+                        return false;
+                    }
+                    true
+                },
+            )?;
+            if let Some(e) = write_err {
+                return Err(e.into());
+            }
+            ensure!(delivered, "failed to deliver lead handoff");
+            Ok(())
+        }
+        Commands::Lead {
+            command: LeadCommand::Say { text },
+        } => {
+            let (room, origin) = state::identity(&std::env::current_dir()?, keep, None)?;
+            let db = super::store::BridgeStore::open(&super::store::default_path(keep))?;
+            let target = super::lead::seat::resolve_lead_target(keep, &room)?;
+            let is_owner = db
+                .human_window(&room)?
+                .is_some_and(|(sid, _)| sid == origin.session);
+            let now = super::store::now_secs();
+            let (clean, _) = super::sanitize::scrub_bridge_text(text)?;
+            let summary_line = clean
+                .lines()
+                .find(|s| !s.trim().is_empty())
+                .unwrap_or("ask");
+            let summary = super::item::truncate_utf8(summary_line, super::MAX_SUMMARY_BYTES).into();
+            let outcome = super::lead::publish_from_session(
+                keep,
+                &db,
+                super::store::PublishRequest {
+                    room: room.clone(),
+                    origin,
+                    kind: ItemKind::Ask,
+                    summary,
+                    data: json!({ "owner": is_owner }),
+                    to: Some(target),
+                    body: Some((super::item::BodyKind::Transcript, clean)),
+                    enforce_body_cap: true,
+                    trust: super::item::Trust::AgentReported,
+                    event_key: format!("lead-say:{}", uuid::Uuid::new_v4()),
+                    caused_by: None,
+                    observed_at: now,
+                    ttl_secs: None,
+                },
+            )?;
+            let projects = super::claude_agents::projects_dir().unwrap_or_default();
+            let _ = super::lead::drive::tick(keep, &projects, &room, super::store::now_secs());
+            println!("{}", outcome.item.id);
+            Ok(())
+        }
+        Commands::Lead {
+            command: LeadCommand::Wake,
+        } => {
+            ensure!(
+                super::lead::seat::seat_enabled(),
                 "{}",
-                super::lead::take(keep, &projects, &db, &caller, &chain, *force)?
+                super::lead::seat::SEAT_DISABLED_MSG
             );
+            let (room, _) = super::scope::resolve_room(
+                &std::env::current_dir()?,
+                std::time::Instant::now() + crate::process::GIT_TIMEOUT,
+            )
+            .context("worktree has no bridge room")?;
+            let _ = super::lead::seat::unpause(keep, &room)?
+                .context("no lead seat recorded for this room")?;
+            let limits = super::lead::seat::limits(keep);
+            let projects = super::claude_agents::projects_dir().unwrap_or_default();
+            let outcome = super::lead::drive::tick_with_limits(
+                keep,
+                &projects,
+                &room,
+                super::store::now_secs(),
+                &limits,
+                true,
+            )?;
+            println!("{outcome:?}");
+            Ok(())
+        }
+        Commands::Lead {
+            command: LeadCommand::Elect { stats, json },
+        } => lead_elect_cmd(keep, *stats, *json),
+        Commands::Lead {
+            command: LeadCommand::Poll { now },
+        } => {
+            let projects = super::claude_agents::projects_dir().unwrap_or_default();
+            super::lead::poll_once(keep, &projects, now.unwrap_or_else(super::store::now_secs));
             Ok(())
         }
         Commands::Brief { json, session } => brief_cmd(keep, session.as_deref(), *json),
@@ -302,10 +479,30 @@ pub(super) fn run_with_message_io(
             )?;
             launch::detached(keep, &r, None)
         }
-        Commands::Resume { run, message } => {
-            let text = message.as_deref().map(state::input).transpose()?;
-            state::update(keep, run, |r| super::lead::adopt_resume(keep, r))?;
-            launch::detached(keep, &state::read(keep, run)?, text)
+        Commands::Resume { run, message, text } => {
+            let prompt = match (message.as_deref(), text.as_deref()) {
+                (Some(file), None) => Some(read(file)?),
+                (None, Some(inline)) => Some(inline.to_owned()),
+                (None, None) => None,
+                (Some(_), Some(_)) => bail!("pass either --message or --text"),
+            };
+            state::update(keep, run, |r| {
+                if r.seat {
+                    ensure!(
+                        super::lead::seat::seat_enabled(),
+                        "{}",
+                        super::lead::seat::SEAT_DISABLED_MSG
+                    );
+                    let _guard = super::lead::room_lock(keep, &r.room, false)?;
+                    super::lead::require_run_control(keep, r)?;
+                    Ok(())
+                } else {
+                    super::lead::adopt_resume(keep, r)
+                }
+            })?;
+            let updated = state::read(keep, run)?;
+            log_lead_action(&updated, "resume", initial_term);
+            launch::detached(keep, &updated, prompt)
         }
         Commands::Supervise { run } => {
             (|| launch::supervise(keep, run, serde_json::from_reader(std::io::stdin())?))()
@@ -315,8 +512,12 @@ pub(super) fn run_with_message_io(
             let mut rows = ps_rows(keep)?;
             // Subagents print after the runs. They are built here and never enter `ps_rows()`,
             // so nothing that counts live runs can see one.
-            let children =
+            let child_rows =
                 crate::companion::bridge_view::children::ps_rows(keep, super::store::now_secs());
+            let (children, child_error) = match child_rows {
+                Ok(children) => (children, None),
+                Err(err) => (Vec::new(), Some(err)),
+            };
             for row in &rows {
                 if !as_json {
                     println!(
@@ -326,11 +527,14 @@ pub(super) fn run_with_message_io(
                         row["pid"],
                         row["state"],
                         row["age_secs"],
-                        row["lead_label"].as_str().unwrap_or(""),
-                        row["lead"]["session"].as_str().unwrap_or(""),
+                        row["launcher_label"].as_str().unwrap_or(""),
+                        row["launcher"]["session"].as_str().unwrap_or(""),
                         row["sandbox_bypasses"],
                         row
                     );
+                    for delta in row["gate_delta"].as_array().into_iter().flatten() {
+                        println!("  {}", delta["line"].as_str().unwrap_or_default());
+                    }
                 }
             }
             if *as_json {
@@ -340,6 +544,12 @@ pub(super) fn run_with_message_io(
                 for row in &children {
                     println!("{}", crate::companion::bridge_view::children::ps_line(row));
                 }
+            }
+            if let Some(err) = child_error {
+                let diagnostic = super::sanitize::scrub_diagnostic(err)
+                    .to_string()
+                    .replace(['\r', '\n'], " ");
+                eprintln!("bridge ps: could not read child agents: {diagnostic}");
             }
             Ok(())
         }
@@ -357,30 +567,24 @@ pub(super) fn run_with_message_io(
             gates::passed(&readings)
         }
         Commands::Grant { run, grant } => {
-            ensure!(
-                super::sanitize::scrub_bridge_text(grant)?.1 == 0,
-                "grant contains private text"
-            );
-            let (kind, v) = launch::parse_grant(grant)?;
-            state::update(keep, run, |r| {
-                ensure!(!state::alive(r), "worker is still live");
-                let c = config::load(keep, &config::repo_root(&r.worktree)?)?.config;
-                ensure!(
-                    config::valid_grant(&c.safety, kind, v),
-                    "forbidden grant {grant}"
-                );
-                if !r.grants.contains(grant) {
-                    r.grants.push(grant.clone())
-                }
-                Ok(())
-            })?;
-            launch::detached(keep, &state::read(keep, run)?, None)
+            let (is_seat, room, run_id, term) = apply_grant(keep, run, grant)?;
+            let action_term = if term > 0 { term } else { initial_term };
+            if is_seat {
+                super::lead::seat::clear_pause_for_run(keep, &room, &run_id)?;
+            }
+            let updated = state::read(keep, run)?;
+            log_lead_action(&updated, "grant", action_term);
+            launch::detached(keep, &updated, None)
         }
         Commands::Steer { run, file } => with_lead_input(
             keep,
             run,
             || read(file),
-            |r, text| write(keep, r, text, None),
+            |r, text, term| {
+                write(keep, r, text, None)?;
+                log_lead_action(r, "steer", term);
+                Ok(())
+            },
         ),
         Commands::Answer { run, number, file } => {
             ensure!(
@@ -391,7 +595,11 @@ pub(super) fn run_with_message_io(
                 keep,
                 run,
                 || read(file),
-                |r, text| write(keep, r, text, Some(number)),
+                |r, text, term| {
+                    write(keep, r, text, Some(number))?;
+                    log_lead_action(r, "answer", term);
+                    Ok(())
+                },
             )
         }
         Commands::Evidence { run, name, command } => {
@@ -413,30 +621,128 @@ pub(super) fn run_with_message_io(
     }
 }
 
+fn lead_elect_cmd(keep: &Path, stats: bool, as_json: bool) -> Result<()> {
+    let cwd = std::env::current_dir()?;
+    let out = lead_elect_output(keep, &cwd, stats, as_json)?;
+    if as_json {
+        println!("{out}");
+    } else {
+        print!("{out}");
+    }
+    Ok(())
+}
+
+fn lead_elect_output(keep: &Path, cwd: &Path, stats: bool, as_json: bool) -> Result<String> {
+    ensure!(super::scope::is_enabled(keep), "The bridge is disabled.");
+    let (room, _) =
+        super::scope::resolve_room(cwd, std::time::Instant::now() + crate::process::GIT_TIMEOUT)
+            .context("worktree has no bridge room")?;
+    let db_path = super::store::default_path(keep);
+    let db = if db_path.exists() {
+        Some(super::store::BridgeStore::open_read_only(&db_path)?)
+    } else {
+        None
+    };
+    let policy = super::lead::policy::Policy::load(keep)?;
+    if stats {
+        let s = match db.as_ref() {
+            Some(db) => super::store_lead::room_stats(
+                db,
+                &room,
+                policy.election.min_term_secs as f64,
+                None,
+            )?,
+            None => super::store_lead::compute_stats(
+                &room,
+                &[],
+                policy.election.min_term_secs as f64,
+                None,
+            ),
+        };
+        return Ok(if as_json {
+            serde_json::to_string_pretty(&s)?
+        } else {
+            super::store_lead::format_stats(&s)
+        });
+    }
+    let cfg = config::repo_root(cwd)
+        .ok()
+        .and_then(|root| config::load(keep, &root).ok())
+        .map(|r| r.config);
+    let now = super::store::now_secs();
+    let (cands, next_term) = match db.as_ref() {
+        Some(db) => (
+            super::lead::candidates::gather(
+                keep,
+                db,
+                &room,
+                cfg.as_ref(),
+                &policy,
+                &super::lead::candidates::GatherOpts {
+                    now,
+                    automatic: true,
+                    include_incumbent: true,
+                    exclude_sessions: &[],
+                    exclude_seat_lanes: &[],
+                },
+            )?,
+            db.next_lead_term(&room).unwrap_or(1),
+        ),
+        None => (Vec::new(), 1),
+    };
+    let outcome = super::lead::election::elect(
+        &cands,
+        &policy,
+        super::lead::election::seed(&room, next_term),
+    );
+    Ok(if as_json {
+        serde_json::to_string_pretty(&outcome)?
+    } else {
+        super::lead::election::table(&outcome)
+    })
+}
+
 /// `bridge brief`: print what a session's first prompt carries. Writes nothing: it does not
 /// enroll, stamp `human_at` or mark the session briefed.
 fn brief_cmd(keep: &Path, session: Option<&str>, json: bool) -> Result<()> {
+    let cwd = std::env::current_dir()?;
+    println!("{}", brief_output(keep, &cwd, session, json)?);
+    Ok(())
+}
+
+fn brief_output(keep: &Path, cwd: &Path, session: Option<&str>, json: bool) -> Result<String> {
     use super::store::{self as st, Mode};
     ensure!(super::scope::is_enabled(keep), "The bridge is disabled.");
-    let (room, origin) = state::identity(&std::env::current_dir()?, keep, session)?;
     let db_path = st::default_path(keep);
-    let db = st::BridgeStore::open(&db_path)?;
-    let mode = st::read_presence(&db_path, &room)?
+    if !db_path.exists() {
+        super::scope::resolve_room(cwd, std::time::Instant::now() + crate::process::GIT_TIMEOUT)
+            .context("worktree has no bridge room")?;
+        return Ok(if json {
+            "null".to_owned()
+        } else {
+            "No room brief: this room has nothing to brief (solo, bridge off or no consent)."
+                .to_owned()
+        });
+    }
+    let db = st::BridgeStore::open_read_only(&db_path)?;
+    let (room, origin) = state::identity_read_only(cwd, &db, session)?;
+    let mode = db
+        .with_conn(|c| st::read_presence_conn(c, &room))?
         .into_iter()
         .find(|p| p.session == origin.session)
         .map_or(Mode::Interactive, |p| p.mode);
     // `view` is what the hook renders, so the CLI and the first prompt cannot disagree. It
     // never stamps presence or `briefed_at`.
     let view = super::brief::view(keep, &db, &room, &origin, mode, st::now_secs())?;
-    match (view, json) {
-        (Some(v), true) => println!("{}", serde_json::to_string(&v)?),
-        (Some(v), false) => println!("{}", super::brief::render(&v).trim_end()),
-        (None, true) => println!("null"),
-        (None, false) => println!(
+    Ok(match (view, json) {
+        (Some(v), true) => serde_json::to_string(&v)?,
+        (Some(v), false) => super::brief::render(&v).trim_end().to_owned(),
+        (None, true) => "null".to_owned(),
+        (None, false) => {
             "No room brief: this room has nothing to brief (solo, bridge off or no consent)."
-        ),
-    }
-    Ok(())
+                .to_owned()
+        }
+    })
 }
 
 fn write_lead_message(keep: &Path, r: &mut Run, text: &str, question: Option<&str>) -> Result<()> {
@@ -469,7 +775,9 @@ fn write_lead_message(keep: &Path, r: &mut Run, text: &str, question: Option<&st
 
 pub(crate) fn ps_rows(keep: &Path) -> Result<Vec<serde_json::Value>> {
     let mut rows = Vec::new();
-    for r in state::list(keep)? {
+    let runs = state::list(keep)?;
+    let now = super::store::now_secs();
+    for r in &runs {
         let reason = r
             .detail
             .strip_prefix("observed Codex command: ")
@@ -481,33 +789,55 @@ pub(crate) fn ps_rows(keep: &Path) -> Result<Vec<serde_json::Value>> {
             .map(|i| i.reason.as_str())
             .or(reason.as_deref())
             .unwrap_or(&r.detail);
-        let lead_info = super::lead::current(keep, &r.room)
-            .filter(|i| i.origin.session == r.lead.session)
-            .or_else(|| super::lead::recover_origin_info(keep, &r.lead));
-        let lead_model = lead_info.as_ref().and_then(|i| i.model.as_deref());
-        let lead_label = super::lead::format_node_label(r.lead.provider, lead_model, Some("lead"));
-        let worker_role = if r.lane == "orch" { "orch" } else { "worker" };
+        let model_of = |origin: &super::item::Origin| -> Option<String> {
+            super::lead::current(keep, &r.room)
+                .filter(|i| i.origin.session == origin.session)
+                .or_else(|| super::lead::recover_origin_info(keep, origin))
+                .and_then(|i| i.model)
+        };
+        let lead_model = model_of(&r.lead);
+        let lead_label =
+            super::lead::format_node_label(r.lead.provider, lead_model.as_deref(), Some("lead"));
+        let launcher = super::lead::launcher(keep, r);
+        let launcher_model = if launcher.session == r.lead.session {
+            lead_model.clone()
+        } else {
+            model_of(&launcher)
+        };
+        let launcher_label =
+            super::lead::format_node_label(launcher.provider, launcher_model.as_deref(), None);
+        let worker_role = if r.seat {
+            "lead seat"
+        } else if r.lane == "orch" {
+            "orch"
+        } else {
+            "worker"
+        };
         let worker_model = (!r.model.is_empty()).then_some(r.model.as_str());
         let worker_label =
             super::lead::format_node_label(r.provider, worker_model, Some(worker_role));
         rows.push(json!({
             "lane": r.lane,
             "run": r.id,
+            "seat": r.seat,
             "lead": r.lead,
             "lead_label": lead_label,
+            "launcher": launcher,
+            "launcher_label": launcher_label,
             "worker": r.provider,
             "worker_label": worker_label,
             "pid": r.pid,
-            "live": state::alive(&r),
-            "state": observed(&r),
+            "live": state::alive(r),
+            "state": observed(r),
             "unguarded": r.unguarded,
             "reason": reason,
             "stopped_by": r.stopped_by,
             "sandbox_bypasses": r.sandbox_bypasses.len(),
-            "age_secs": (super::store::now_secs() - r.created) as u64,
+            "age_secs": (now - r.created) as u64,
             "last_item": r.last_item,
             "before": r.before,
             "after": r.after,
+            "gate_delta": super::gate_delta::compute(r, &runs, now, &state::alive),
             "budget_points": r.budget.as_ref().map(|budget| budget.points),
         }));
     }
@@ -575,7 +905,10 @@ mod tests {
                 budget: None,
                 before: vec![],
                 after: vec![],
+                window: None,
                 attempt: 1,
+                seat: false,
+                lead_term: 0,
             };
             state::save(&keep, &run).unwrap();
         };
@@ -604,5 +937,41 @@ mod tests {
         let r2 = rows.iter().find(|r| r["run"] == id2).unwrap();
         assert_eq!(r2["lead_label"], "Claude Code (Opus) · lead");
         assert_eq!(r2["worker_label"], "AGY (Neon) · orch");
+    }
+
+    #[test]
+    fn lead_elect_and_brief_on_missing_db_return_empty_room_without_creating_db() {
+        let tmp = tempfile::tempdir().unwrap();
+        let keep = tmp.path().join(".claude-self-reflect/csr-companion");
+        let worktree = tmp.path().join("repo");
+        fs::create_dir_all(&worktree).unwrap();
+        let git = std::process::Command::new("git")
+            .arg("init")
+            .arg(&worktree)
+            .output()
+            .unwrap();
+        assert!(git.status.success(), "git init failed");
+        super::super::scope::set_enabled(&keep, true, "test", &[Provider::Claude]).unwrap();
+        assert!(!super::super::store::default_path(&keep).exists());
+
+        let elect_txt = lead_elect_output(&keep, &worktree, false, false).unwrap();
+        assert!(!elect_txt.is_empty());
+
+        let stats_json = lead_elect_output(&keep, &worktree, true, true).unwrap();
+        let stats: serde_json::Value = serde_json::from_str(&stats_json).unwrap();
+        assert_eq!(stats["terms"], 0);
+
+        let brief_txt = brief_output(&keep, &worktree, None, false).unwrap();
+        assert!(
+            brief_txt.contains("No room brief:"),
+            "unexpected brief text: {brief_txt}"
+        );
+        let brief_json = brief_output(&keep, &worktree, None, true).unwrap();
+        assert_eq!(brief_json, "null");
+
+        assert!(
+            !super::super::store::default_path(&keep).exists(),
+            "missing bridge.db must not be created"
+        );
     }
 }

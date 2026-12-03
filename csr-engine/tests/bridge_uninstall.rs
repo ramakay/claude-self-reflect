@@ -2,9 +2,11 @@
 //! (Codex bridge hooks, agy `csr-bridge` hooks, and agy `claude-self-reflect` MCP).
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+#[path = "support/exec_script.rs"]
+mod exec_script;
 
 use serde_json::{json, Value};
 
@@ -14,8 +16,7 @@ fn bin() -> &'static str {
 
 fn write_stub(dir: &Path, name: &str, script: &str) {
     let p = dir.join(name);
-    fs::write(&p, script).unwrap();
-    fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+    exec_script::write_executable(&p, script);
 }
 
 struct TestHome {

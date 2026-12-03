@@ -2,12 +2,17 @@
 use super::{read_rollout_meta, CodexHookInput};
 use crate::bridge::{
     item::{Origin, Provider},
-    run_state, scope,
+    scope,
     store::{self, BridgeStore, Mode, SessionRecord},
 };
 use anyhow::Result;
 use rmcp::model::RequestMetaObject;
-use std::{future::Future, path::Path};
+use rusqlite::{Connection, OpenFlags};
+use std::{
+    future::Future,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 pub(super) fn mode(input: &CodexHookInput) -> Mode {
     if let Some(path) = input.transcript_path.as_deref() {
@@ -24,13 +29,61 @@ pub(super) fn mode(input: &CodexHookInput) -> Mode {
 }
 
 pub(in crate::bridge) fn shared_host(pid: u32) -> bool {
-    run_state::argv(pid).is_ok_and(|argv| is_app_server(&argv))
+    crate::bridge::agy::process_argv(pid)
+        .and_then(|argv| is_app_server(argv.iter().map(String::as_str)))
+        .unwrap_or(true)
 }
 
-fn is_app_server(argv: &str) -> bool {
-    let mut words = argv.split_whitespace();
-    words.next().and_then(scope::provider_of_comm) == Some(Provider::Codex)
-        && words.next() == Some("app-server")
+pub(in crate::bridge) fn is_shared_host_proc(proc: &scope::ProcInfo) -> bool {
+    if scope::provider_of_comm(&proc.comm) == Some(Provider::Codex) {
+        return shared_host(proc.pid);
+    }
+    crate::bridge::agy::process_argv(proc.pid)
+        .and_then(|argv| is_app_server(argv.iter().map(String::as_str)))
+        .unwrap_or(false)
+}
+
+fn is_app_server<'a>(mut words: impl Iterator<Item = &'a str>) -> Option<bool> {
+    let first = words.next()?;
+    if scope::provider_of_comm(first) != Some(Provider::Codex) {
+        let wrapper = Path::new(first).file_name().and_then(|name| name.to_str());
+        if !matches!(wrapper, Some("node" | "nodejs" | "bun" | "env"))
+            || words.next().and_then(scope::provider_of_comm) != Some(Provider::Codex)
+        {
+            return Some(false);
+        }
+    }
+    while let Some(word) = words.next() {
+        match word {
+            "-c"
+            | "--config"
+            | "--enable"
+            | "--disable"
+            | "-m"
+            | "--model"
+            | "-p"
+            | "--profile"
+            | "-s"
+            | "--sandbox"
+            | "-a"
+            | "--ask-for-approval"
+            | "-C"
+            | "--cd"
+            | "--add-dir"
+            | "--local-provider"
+            | "-i"
+            | "--image"
+            | "--remote"
+            | "--remote-auth-token-env" => {
+                let _ = words.next();
+            }
+            "-" | "--" => return Some(false),
+            // Skip switch words, including newer global flags and inline values.
+            _ if word.starts_with('-') => {}
+            _ => return Some(word == "app-server"),
+        }
+    }
+    Some(false)
 }
 
 pub(crate) fn thread_from_env() -> Option<String> {
@@ -62,7 +115,6 @@ tokio::task_local! { static MCP_CALLER: Caller; }
 
 /// Wrap the tool router future in the scope of this *request*, including requests
 /// without Codex metadata. A stdio server's startup environment can outlive a thread.
-#[allow(dead_code)] // The MCP dispatcher is owned by the integration lead.
 pub(crate) fn with_request_meta<F: Future>(
     meta: &RequestMetaObject,
     call: F,
@@ -82,6 +134,82 @@ pub(crate) fn with_request_meta<F: Future>(
         None => Caller::Unknown,
     };
     MCP_CALLER.scope(caller, call)
+}
+
+/// Only request metadata may initiate enrollment on a shared Codex host.
+pub(in crate::bridge) fn request_thread() -> Option<String> {
+    MCP_CALLER
+        .try_with(|caller| match caller {
+            Caller::Root(thread) => Some(thread.clone()),
+            _ => None,
+        })
+        .ok()
+        .flatten()
+}
+
+fn codex_state_db(codex_home: &Path) -> Option<PathBuf> {
+    let entries = std::fs::read_dir(codex_home).ok()?;
+    let mut best: Option<(u32, PathBuf)> = None;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let Some(stem) = name
+            .strip_prefix("state_")
+            .and_then(|s| s.strip_suffix(".sqlite"))
+        else {
+            continue;
+        };
+        if stem.is_empty() || !stem.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(ver) = stem.parse::<u32>() else {
+            continue;
+        };
+        let path = entry.path();
+        if path.is_file() && best.as_ref().is_none_or(|(b, _)| ver > *b) {
+            best = Some((ver, path));
+        }
+    }
+    best.map(|(_, path)| path)
+}
+
+/// Look up this exact thread in Codex's local state. The rollout header verifies
+/// that it is the root thread, including when the request has no `sessionId`.
+pub(in crate::bridge) fn thread_cwd(codex_home: &Path, thread: &str) -> Option<PathBuf> {
+    if !super::super::agents::valid_id(thread) {
+        return None;
+    }
+    let db_path = codex_state_db(codex_home)?;
+    let db = Connection::open_with_flags(
+        &db_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .ok()?;
+    db.busy_timeout(Duration::from_millis(50)).ok()?;
+    let (cwd, rollout): (String, String) = db
+        .query_row(
+            "SELECT cwd, rollout_path FROM threads WHERE id = ?1 AND archived = 0",
+            [thread],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .ok()?;
+    let rollout = Path::new(&rollout);
+    if !rollout.is_absolute() {
+        return None;
+    }
+    let codex_home_canon = codex_home.canonicalize().ok()?;
+    let rollout_canon = rollout.canonicalize().ok()?;
+    if !rollout_canon.starts_with(&codex_home_canon) {
+        return None;
+    }
+    let header = read_rollout_meta(&rollout_canon);
+    if header.session_id.as_deref() != Some(thread) || header.subagent {
+        return None;
+    }
+    let cwd = PathBuf::from(cwd);
+    (cwd.is_absolute() && cwd.is_dir()).then_some(cwd)
 }
 
 pub(in crate::bridge) fn caller_rows(
@@ -122,8 +250,9 @@ pub(super) fn enroll_hook(
     me: &Origin,
     agent: Option<(u32, i64)>,
     now: f64,
+    parent_root: Option<&str>,
 ) -> Result<bool> {
-    if store::ensure_enrolled(db, room, me, agent, now)? {
+    if store::ensure_enrolled_in(db, room, me, agent, now, parent_root)? {
         return Ok(true);
     }
     let Some((pid, start)) =
@@ -134,10 +263,10 @@ pub(super) fn enroll_hook(
     let resumed = db.with_conn(|conn| {
         let count = conn.execute(
             "UPDATE bridge_sessions SET left_at = NULL, reaped = 0,
-                    last_seen = ?1, room = ?2, worktree = ?3
+                    last_seen = ?1, room = ?2, worktree = ?3, parent_root = ?7
              WHERE session = ?4 AND provider = 'codex' AND reaped = 1
                AND agent_pid = ?5 AND agent_started_at = ?6",
-            rusqlite::params![now, room, me.worktree, me.session, pid, start],
+            rusqlite::params![now, room, me.worktree, me.session, pid, start, parent_root],
         )?;
         Ok(count == 1)
     })?;
@@ -182,17 +311,137 @@ pub(super) fn end_session(db: &BridgeStore, keep: &Path, sid: &str, now: f64) ->
 }
 
 #[cfg(test)]
+#[path = "codex_host_r4_tests.rs"]
+mod review4_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
 
     #[test]
     fn shared_host_recognizes_the_daemon_subcommand() {
-        assert!(is_app_server(
-            "/bin/codex app-server --listen unix:// --managed-daemon"
-        ));
-        assert!(!is_app_server("codex --no-daemon"));
-        assert!(!is_app_server("codex exec explain app-server"));
+        let check = |args: &[&str]| is_app_server(args.iter().copied());
+        assert_eq!(
+            check(&[
+                "/bin/codex",
+                "app-server",
+                "--listen",
+                "unix://",
+                "--managed-daemon"
+            ]),
+            Some(true)
+        );
+        assert_eq!(
+            check(&[
+                "/Applications/Chat GPT.app/bin/codex",
+                "-c",
+                "features.code_mode_host=true",
+                "app-server",
+                "--analytics-default-enabled"
+            ]),
+            Some(true)
+        );
+        assert_eq!(
+            check(&["codex", "-c", "foo = 'bar baz'", "app-server"]),
+            Some(true)
+        );
+        assert_eq!(check(&["codex", "--no-daemon"]), Some(false));
+        assert_eq!(
+            check(&["codex", "-m", "o3", "--full-auto", "-C", "/repo"]),
+            Some(false)
+        );
+        assert_eq!(check(&["codex", "--", "app-server"]), Some(false));
+        assert_eq!(check(&["codex", "exec", "explain app-server"]), Some(false));
+        assert_eq!(
+            check(&["codex", "--unknown-future-flag", "app-server"]),
+            Some(true)
+        );
+        assert_eq!(check(&["node", "/path/codex", "app-server"]), Some(true));
+        assert_eq!(check(&["sleep", "60"]), Some(false));
+        assert_eq!(check(&[]), None);
+    }
+
+    #[test]
+    fn cwd_lookup_requires_the_exact_unarchived_root_rollout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let codex_home = tmp.path().join("codex-home");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&codex_home).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let db_path = codex_home.join("state_5.sqlite");
+        assert_eq!(thread_cwd(&codex_home, "root"), None);
+        assert!(!db_path.exists());
+        let db = Connection::open(db_path).unwrap();
+        db.execute_batch(
+            "CREATE TABLE threads (id TEXT, cwd TEXT, rollout_path TEXT, archived INTEGER);",
+        )
+        .unwrap();
+        let rollout = codex_home.join("rollout.jsonl");
+        let outside_rollout = outside.join("rollout.jsonl");
+        std::fs::write(
+            &outside_rollout,
+            "{\"type\":\"session_meta\",\"payload\":{\"id\":\"outside\",\"source\":\"vscode\"}}\n",
+        )
+        .unwrap();
+        for (id, rpath, archived) in [
+            ("root", rollout.to_str().unwrap(), 0),
+            ("wrong", rollout.to_str().unwrap(), 0),
+            ("archived", rollout.to_str().unwrap(), 1),
+            ("outside", outside_rollout.to_str().unwrap(), 0),
+        ] {
+            db.execute(
+                "INSERT INTO threads VALUES (?1, ?2, ?3, ?4)",
+                (id, tmp.path().to_str().unwrap(), rpath, archived),
+            )
+            .unwrap();
+        }
+        std::fs::write(
+            &rollout,
+            "{\"type\":\"session_meta\",\"payload\":{\"id\":\"root\",\"source\":\"vscode\"}}\n",
+        )
+        .unwrap();
+        assert_eq!(thread_cwd(&codex_home, "root").as_deref(), Some(tmp.path()));
+        assert_eq!(thread_cwd(&codex_home, "wrong"), None);
+        assert_eq!(thread_cwd(&codex_home, "missing"), None);
+        assert_eq!(thread_cwd(&codex_home, "outside"), None);
+        std::fs::write(
+            &rollout,
+            "{\"type\":\"session_meta\",\"payload\":{\"id\":\"archived\"}}\n",
+        )
+        .unwrap();
+        assert_eq!(thread_cwd(&codex_home, "archived"), None);
+        std::fs::write(&rollout, "{\"type\":\"session_meta\",\"payload\":{\"id\":\"root\",\"source\":{\"subagent\":\"review\"}}}\n").unwrap();
+        assert_eq!(thread_cwd(&codex_home, "root"), None);
+
+        let newer_db = codex_home.join("state_6.sqlite");
+        let db6 = Connection::open(&newer_db).unwrap();
+        db6.execute_batch(
+            "CREATE TABLE threads (id TEXT, cwd TEXT, rollout_path TEXT, archived INTEGER);",
+        )
+        .unwrap();
+        db6.execute(
+            "INSERT INTO threads VALUES (?1, ?2, ?3, 0)",
+            (
+                "v6-root",
+                tmp.path().to_str().unwrap(),
+                rollout.to_str().unwrap(),
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            &rollout,
+            "{\"type\":\"session_meta\",\"payload\":{\"id\":\"v6-root\",\"source\":\"vscode\"}}\n",
+        )
+        .unwrap();
+        assert_eq!(
+            codex_state_db(&codex_home).as_deref(),
+            Some(newer_db.as_path())
+        );
+        assert_eq!(
+            thread_cwd(&codex_home, "v6-root").as_deref(),
+            Some(tmp.path())
+        );
     }
 
     #[tokio::test]

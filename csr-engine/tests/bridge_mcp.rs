@@ -634,3 +634,263 @@ fn companion_bridge_cli_toggle_join_status_leave_and_csr_tool_suppression() {
     assert_eq!(s2["enabled"], false);
     assert_eq!(s2["room_peers"], 0);
 }
+
+#[tokio::test]
+async fn codex_app_server_first_call_enrolls_once_rebinds_and_rejects_non_agent_or_hijack() {
+    use std::os::unix::process::CommandExt;
+    use std::process::Stdio;
+    use std::sync::Mutex;
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+    struct CodexHomeGuard {
+        prev: Option<std::ffi::OsString>,
+        _guard: std::sync::MutexGuard<'static, ()>,
+    }
+    impl CodexHomeGuard {
+        fn set(path: &Path) -> Self {
+            let guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let prev = std::env::var_os("CODEX_HOME");
+            std::env::set_var("CODEX_HOME", path);
+            Self {
+                prev,
+                _guard: guard,
+            }
+        }
+    }
+    impl Drop for CodexHomeGuard {
+        fn drop(&mut self) {
+            match self.prev.take() {
+                Some(v) => std::env::set_var("CODEX_HOME", v),
+                None => std::env::remove_var("CODEX_HOME"),
+            }
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let data_dir = tmp.path().join("data");
+    let keep = data_dir.join("csr-companion");
+    let repo = tmp.path().join("repo");
+    let codex_home = tmp.path().join("codex-home");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::create_dir_all(&codex_home).unwrap();
+    init_git_repo(&repo);
+    scope::set_enabled(&keep, true, "test", &[Provider::Codex]).unwrap();
+    let (room, _) =
+        scope::resolve_room(&repo, Instant::now() + Duration::from_secs(5)).expect("test git room");
+
+    let _codex_home = CodexHomeGuard::set(&codex_home);
+    let state_db = rusqlite::Connection::open(codex_home.join("state_5.sqlite")).unwrap();
+    state_db
+        .execute_batch(
+            "CREATE TABLE threads (id TEXT, cwd TEXT, rollout_path TEXT, archived INTEGER);",
+        )
+        .unwrap();
+    for (id, source) in [
+        ("work-1", json!("vscode")),
+        ("work-2", json!("vscode")),
+        ("sub-1", json!({"subagent": "review"})),
+    ] {
+        let rollout = codex_home.join(format!("rollout-{id}.jsonl"));
+        std::fs::write(
+            &rollout,
+            format!(
+                "{}\n",
+                json!({"type": "session_meta", "payload": {"id": id, "source": source}})
+            ),
+        )
+        .unwrap();
+        state_db
+            .execute(
+                "INSERT INTO threads VALUES (?1, ?2, ?3, 0)",
+                (id, repo.to_str().unwrap(), rollout.to_str().unwrap()),
+            )
+            .unwrap();
+    }
+    drop(state_db);
+
+    let spawn_app_server = || {
+        ChildGuard(
+            Command::new("yes")
+                .arg0("codex")
+                .arg("app-server")
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        )
+    };
+    let app1_child = spawn_app_server();
+    let app2_child = spawn_app_server();
+    let zsh_child = ChildGuard(Command::new("sleep").arg("60").spawn().unwrap());
+
+    let app1_proc = scope::proc_info(app1_child.0.id()).expect("app1 proc");
+    let app2_proc = scope::proc_info(app2_child.0.id()).expect("app2 proc");
+    let zsh_proc = scope::proc_info(zsh_child.0.id()).expect("zsh proc");
+    let chain_app1 = vec![ProcInfo {
+        comm: "codex".into(),
+        ..app1_proc.clone()
+    }];
+    let chain_app2 = vec![ProcInfo {
+        comm: "codex".into(),
+        ..app2_proc.clone()
+    }];
+    let chain_zsh = vec![ProcInfo {
+        comm: "zsh".into(),
+        ..zsh_proc.clone()
+    }];
+
+    // 1. First call from app-server thread enrolls once and binds; second call rebinds same session.
+    let replies = run_rpc_session(
+        make_server(&data_dir, Some(chain_app1.clone())),
+        &[
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "csr_bridge_pull",
+                    "arguments": {},
+                    "_meta": {"threadId": "work-1"}
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "csr_bridge_publish",
+                    "arguments": {"kind": "decision", "summary": "First call enrolled"},
+                    "_meta": {"threadId": "work-1"}
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "csr_bridge_pull",
+                    "arguments": {},
+                    "_meta": {"threadId": "work-1"}
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "csr_bridge_pull",
+                    "arguments": {},
+                    "_meta": {"threadId": "sub-1", "sessionId": "work-1"}
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {
+                    "name": "csr_bridge_pull",
+                    "arguments": {},
+                    "_meta": {"threadId": "sub-1"}
+                }
+            }),
+        ],
+    )
+    .await;
+
+    assert_eq!(tool_text(&replies[0])["session"], "work-1");
+    assert_eq!(tool_text(&replies[1])["created"], true);
+    assert_eq!(tool_text(&replies[2])["session"], "work-1");
+    for idx in [3, 4] {
+        assert_eq!(replies[idx]["error"]["code"], -32602);
+        assert!(replies[idx]["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Session is not bound"));
+    }
+
+    let db = BridgeStore::open(&store::default_path(&keep)).unwrap();
+    let work1 = db.session_by_id("work-1").unwrap().unwrap();
+    assert_eq!(work1.room, room);
+    assert_eq!(work1.agent_pid, Some(app1_proc.pid));
+    assert_eq!(work1.agent_started_at, Some(app1_proc.started_at_us));
+    assert!(db.session_by_id("sub-1").unwrap().is_none());
+
+    // 2. Non-agent ancestry stays unbound and never enrolls.
+    let zsh_replies = run_rpc_session(
+        make_server(&data_dir, Some(chain_zsh)),
+        &[json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/call",
+            "params": {
+                "name": "csr_bridge_pull",
+                "arguments": {},
+                "_meta": {"threadId": "work-2"}
+            }
+        })],
+    )
+    .await;
+    assert_eq!(zsh_replies[0]["error"]["code"], -32602);
+    assert!(zsh_replies[0]["error"]["message"]
+        .as_str()
+        .unwrap_or("")
+        .contains("Session is not bound"));
+    assert!(db.session_by_id("work-2").unwrap().is_none());
+
+    // 3. Another live app-server cannot impersonate or hijack work-1.
+    let hijack_replies = run_rpc_session(
+        make_server(&data_dir, Some(chain_app2)),
+        &[json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": {
+                "name": "csr_bridge_pull",
+                "arguments": {},
+                "_meta": {"threadId": "work-1"}
+            }
+        })],
+    )
+    .await;
+    assert_eq!(hijack_replies[0]["error"]["code"], -32602);
+    assert!(hijack_replies[0]["error"]["message"]
+        .as_str()
+        .unwrap_or("")
+        .contains("Session is not bound"));
+    assert_eq!(
+        db.session_by_id("work-1").unwrap().unwrap().agent_pid,
+        Some(app1_proc.pid)
+    );
+
+    // 4. Existing hook-enrolled session on the same app-server binds cleanly without re-enrolling.
+    let hook_room = csr_engine::bridge::item::room_id("/hook-repo/.git");
+    let hook_origin = Origin {
+        provider: Provider::Codex,
+        session: "hook-1".into(),
+        worktree: "/hook-repo".into(),
+    };
+    assert!(store::ensure_enrolled(
+        &db,
+        &hook_room,
+        &hook_origin,
+        Some((app1_proc.pid, app1_proc.started_at_us)),
+        100.0,
+    )
+    .unwrap());
+    let hook_replies = run_rpc_session(
+        make_server(&data_dir, Some(chain_app1)),
+        &[json!({
+            "jsonrpc": "2.0",
+            "id": 8,
+            "method": "tools/call",
+            "params": {
+                "name": "csr_bridge_pull",
+                "arguments": {},
+                "_meta": {"threadId": "hook-1", "sessionId": "hook-1"}
+            }
+        })],
+    )
+    .await;
+    assert_eq!(tool_text(&hook_replies[0])["session"], "hook-1");
+    assert_eq!(db.session_by_id("hook-1").unwrap().unwrap().room, hook_room);
+}

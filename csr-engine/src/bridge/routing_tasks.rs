@@ -194,6 +194,52 @@ pub(crate) fn open_tasks(
         .collect())
 }
 
+/// Count open tasks visible to `viewer` (unaddressed, addressed to `viewer`, or authored by
+/// `viewer`), filtering row visibility before folding task history so private items cannot
+/// disclose labels or alter completion status. Returns 0 when `viewer` has left or is muted.
+pub(crate) fn visible_open_task_count(
+    store: &crate::bridge::store::BridgeStore,
+    room: &str,
+    viewer: &str,
+    now: f64,
+) -> anyhow::Result<usize> {
+    store.with_conn(|conn| {
+        let active: bool = conn.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM bridge_sessions
+                WHERE session = ?1 AND room = ?2
+                  AND left_at IS NULL
+                  AND (muted_until IS NULL OR muted_until <= ?3)
+            )",
+            params![viewer, room, now],
+            |r| r.get(0),
+        )?;
+        if !active {
+            return Ok(0);
+        }
+        let mut stmt = conn.prepare(
+            "SELECT id, data FROM bridge_items
+             WHERE room = ?1 AND kind = 'task' AND expires_at > ?2
+               AND (to_session IS NULL OR to_session = ?3 OR origin_session = ?3)
+             ORDER BY seq",
+        )?;
+        let mut rows = stmt.query(params![room, now, viewer])?;
+        let mut queue = Queue::default();
+        while let Some(row) = rows.next()? {
+            let id: String = row.get(0)?;
+            let raw: String = row.get(1)?;
+            if let Ok(data) = serde_json::from_str(&raw) {
+                queue.record(&id, None, None, data);
+            }
+        }
+        Ok(queue
+            .tasks
+            .into_iter()
+            .filter(|t| !completed(&t.status))
+            .count())
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;

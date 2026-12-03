@@ -198,11 +198,20 @@ fn check(case: &str, first: &str, second: Option<&str>) {
     } else if case == "working" {
         db.begin_turn(&room, &peer, "active", Some("Work"), now - 720.)
             .unwrap();
+    } else if matches!(case, "lost" | "ended") {
+        // A turn opened 10 hours ago that never closed: its run's process died or its end was
+        // recorded (`ended`), and the session never closed the turn.
+        db.begin_turn(&room, &peer, "active", Some("Work"), now - 36_000.)
+            .unwrap();
     }
     if matches!(case, "paused" | "muted") {
         db.mute_session(PEER, Some(now + 3600.), now).unwrap();
     }
-    if matches!(case, "running" | "working" | "command-quota") || case.starts_with("stopped") {
+    if matches!(
+        case,
+        "running" | "working" | "lost" | "ended" | "command-quota"
+    ) || case.starts_with("stopped")
+    {
         let dir = home.path().join("run");
         fs::create_dir(&dir).unwrap();
         fs::write(dir.join("brief.md"), "## Build\n1. Build the pane\n").unwrap();
@@ -224,8 +233,11 @@ fn check(case: &str, first: &str, second: Option<&str>) {
             "id": RUN, "lane": "sol", "worktree": repo, "directory": dir, "label": "BRX2",
             "room": room, "lead": viewer, "task_key": "fixture",
             "conversation": if stopped || case == "command-quota" { "previous-codex" } else { PEER },
-            "provider": "codex", "model": "", "created": now - 2400., "pid": proc.pid, "start": proc.started_at_us,
-            "argv": "", "state": if manual { "stopped" } else if stopped { "looping, stopped" } else if case == "command-quota" { "done" } else { "running" },
+            "provider": "codex", "model": "", "created": now - 2400.,
+            // The lost run's process is gone: no pid, no exit record, state still "running".
+            "pid": if case == "lost" { 0 } else { proc.pid },
+            "start": if case == "lost" { 0 } else { proc.started_at_us },
+            "argv": "", "state": if manual { "stopped" } else if stopped || case == "ended" { "looping, stopped" } else if case == "command-quota" { "done" } else { "running" },
             "detail": detail,
             "last_item": "", "grants": [], "before": [], "after": readings, "attempt": 1
         });
@@ -234,6 +246,13 @@ fn check(case: &str, first: &str, second: Option<&str>) {
         }
         let state_path = dir.join("state.json");
         write(&state_path, run.clone());
+        if matches!(case, "lost" | "ended") {
+            // Its last write was 10 hours ago.
+            fs::File::open(&state_path)
+                .unwrap()
+                .set_modified(UNIX_EPOCH + Duration::from_secs_f64(now - 36_000.))
+                .unwrap();
+        }
         if stopped {
             let age = match case {
                 "stopped-recent" | "stopped-loop" => 599.,
@@ -329,6 +348,14 @@ fn check(case: &str, first: &str, second: Option<&str>) {
                 shown.contains(&first),
                 "{case}/{page}/{color}: {first:?} missing: {shown:?}"
             );
+            if matches!(case, "lost" | "ended") {
+                assert!(
+                    // The node row's `working · 10h`. The Bridge page's turn feed keeps its own
+                    // bare `working` word for an open turn; that is not a run row.
+                    !shown.iter().any(|s| s.starts_with("working ·")),
+                    "{case}/{page}/{color}: a dead run reads working: {shown:?}"
+                );
+            }
             if case == "compacting" && page == "home" {
                 assert!(
                     shown.contains(&"Compacting · 40s"),
@@ -410,6 +437,14 @@ fn compacting() {
 #[test]
 fn working() {
     check("working", "working · 12m", None);
+}
+#[test]
+fn a_run_whose_process_is_gone_reads_lost_not_working() {
+    check("lost", "lost", Some("last seen 10h ago"));
+}
+#[test]
+fn a_run_with_a_recorded_end_and_an_unclosed_turn_reads_ended_not_working() {
+    check("ended", "looping, stopped", Some("ended 10h ago"));
 }
 #[test]
 fn running() {

@@ -18,6 +18,7 @@ pub mod cli;
 pub mod codex;
 pub mod config;
 pub mod fleet;
+mod gate_delta;
 pub(crate) mod gates;
 mod guard;
 pub(crate) mod handoff_config;
@@ -46,8 +47,13 @@ pub mod setup_agy;
 pub(crate) mod setup_vendors;
 pub(crate) mod standing;
 pub mod store;
+pub(crate) mod store_lead; // S12 WP2: bridge_lead_terms (declared here, not in store.rs, which is near 2,000 lines)
 pub mod team;
 mod verify;
+
+pub fn poll_lead_monitor(keep: &std::path::Path, projects: &std::path::Path, now: f64) {
+    lead::poll_once(keep, projects, now);
+}
 
 fn maintain_retention(keep: &std::path::Path, now: f64) {
     let Some(data_dir) = keep.parent() else {

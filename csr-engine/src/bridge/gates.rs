@@ -63,6 +63,27 @@ pub fn time(zone: &str) -> Result<String> {
     )
 }
 
+pub(crate) fn short_clock_at(zone: &str, at: f64) -> String {
+    let Some(timestamp) = chrono::DateTime::from_timestamp(at as i64, 0) else {
+        return format!("{at:.0}");
+    };
+    let mut cmd = Command::new("date");
+    cmd.env("TZ", zone);
+    if cfg!(target_os = "macos") {
+        cmd.args(["-r", &timestamp.timestamp().to_string()]);
+    } else {
+        cmd.args(["-d", &format!("@{}", timestamp.timestamp())]);
+    }
+    match output(cmd.arg("+%H:%M %Z")) {
+        Ok(raw) => raw
+            .strip_suffix(" PST")
+            .or_else(|| raw.strip_suffix(" PDT"))
+            .map(|prefix| format!("{prefix} PT"))
+            .unwrap_or(raw),
+        Err(_) => format!("{at:.0}"),
+    }
+}
+
 pub(super) fn pacific_time_at(at: f64) -> Option<String> {
     let timestamp = chrono::DateTime::from_timestamp(at as i64, 0)?;
     let mut cmd = Command::new("date");
@@ -83,6 +104,22 @@ pub struct Reading {
     pub at: String,
     pub message: String,
     pub blocked: bool,
+    /// The numbers behind `message`, for a `Gate::Reading` that found a usable meter reading.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed: Option<Observed>,
+}
+
+/// What a meter reading said and when the meter was read. `observed_at` (epoch seconds) is the
+/// time of the meter's own sample, not the time the gate ran, so freshness can be computed.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct Observed {
+    pub group: String,
+    pub left_pct: f64,
+    pub observed_at: f64,
+    /// Age of the sample when the gate read it.
+    pub age_s: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resets: Option<f64>,
 }
 
 pub(crate) struct LocalReading {
@@ -156,10 +193,19 @@ pub(crate) fn checked_reading(
     left: f64,
     resets: Option<f64>,
 ) -> Option<LocalReading> {
+    // Allow a reading stamped slightly ahead of `now`, as offer.rs does: a JSON
+    // round trip can move `at` up by one ulp, and a fresh file then read as
+    // negative age and was dropped.
     let age = now - at;
-    ((0.0..=100.0).contains(&left) && (0.0..=max_age_secs as f64).contains(&age))
-        .then_some(LocalReading { left, age, resets })
+    ((0.0..=100.0).contains(&left) && (-FUTURE_SKEW_SECS..=max_age_secs as f64).contains(&age))
+        .then_some(LocalReading {
+            left,
+            age: age.max(0.0),
+            resets,
+        })
 }
+
+const FUTURE_SKEW_SECS: f64 = 60.0;
 
 pub fn readings(
     c: &Config,
@@ -174,6 +220,7 @@ pub fn readings(
             .gates
             .get(name)
             .with_context(|| format!("unknown gate {name}"))?;
+        let mut observed = None;
         let (blocked, message) = match gate {
             Gate::Command {
                 argv,
@@ -232,12 +279,21 @@ pub fn readings(
                 max_age_secs,
                 min_left_pct,
             } => {
-                match provider_reading(keep, group, window, *max_age_secs, super::store::now_secs())
-                {
-                    Some(LocalReading { left, age, .. }) => (
-                        left < *min_left_pct,
-                        format!("{left:.1}% left, {age:.0}s old"),
-                    ),
+                let now = super::store::now_secs();
+                match provider_reading(keep, group, window, *max_age_secs, now) {
+                    Some(LocalReading { left, age, resets }) => {
+                        observed = Some(Observed {
+                            group: group.clone(),
+                            left_pct: left,
+                            observed_at: now - age,
+                            age_s: age,
+                            resets,
+                        });
+                        (
+                            left < *min_left_pct,
+                            format!("{left:.1}% left, {age:.0}s old"),
+                        )
+                    }
                     _ => (true, "gate unknown: missing or stale reading".into()),
                 }
             }
@@ -247,6 +303,7 @@ pub fn readings(
             at: time(&c.defaults.timezone)?,
             message,
             blocked,
+            observed,
         });
     }
     Ok(out)

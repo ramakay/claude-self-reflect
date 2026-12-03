@@ -6,15 +6,76 @@ use super::node_map::{self, DetailBlock};
 use super::observation::ObsCard;
 use super::text;
 use super::theme::{self, Tokens};
-use crate::companion::bridge_view::{BridgeSnapshot, BridgeTurnStatus, BridgeTurnView};
+use crate::companion::bridge_view::{
+    children::BranchMode, BridgeSnapshot, BridgeTurnStatus, BridgeTurnView,
+};
 use chrono::{Local, TimeZone};
 
 pub(super) const BRIDGE_TITLE: &str = "Bridge";
 pub(super) const MIN_HEIGHT: f32 = node_map::FULL_MAP_H + 170.;
 const SECTION: f32 = 24.;
 const STEP: f32 = 17.;
-/// The load-balancer lines sit tighter, so the turns below keep their room at 35 x 30.
-const BALANCE_STEP: f32 = 14.;
+/// The routing card's rows are 12 px at a 14 px step (the size the loose lines had), so the
+/// turns below keep their room at 35 x 24 and 35 x 30.
+const ROUTING_STEP: f32 = 14.;
+const ROUTING_TEXT: f32 = 12.;
+
+/// The routing card's lines, in reading order: who leads, the route per task, then the
+/// hand-off setting, each vendor's week and the runs. The words come from `balance` and
+/// `card.routing_lines`; only the order is chosen here.
+fn routing_card_lines(b: &BridgeSnapshot, now: f64) -> Vec<String> {
+    let mut lines: Vec<String> = b.card.balance.first().cloned().into_iter().collect();
+    lines.extend(b.card.routing_lines.iter().cloned());
+    lines.extend(b.card.balance.iter().skip(1).cloned());
+    // Context windows that belong to no node close the card, so no text sits outside it.
+    lines.extend(window_lines(b, now));
+    lines
+}
+
+/// Height of the routing card with its gap: 15 down to the first baseline, 8 under the last,
+/// 6 between cards, and a step per line after the first.
+fn routing_card_height(lines: usize) -> f32 {
+    29. + ROUTING_STEP * lines.saturating_sub(1) as f32
+}
+
+/// The routing card, drawn like a node card. Its first line (the load balancer) is the
+/// bold title, so there is no separate heading. Returns the height used.
+fn draw_routing_card(canvas: &mut Canvas, f: &Fonts, lines: &[String], at: f32, t: &Tokens) -> f32 {
+    if lines.is_empty() {
+        return 0.;
+    }
+    let h = routing_card_height(lines.len());
+    canvas.rrect(IX - 3., at, IW + 6., h - 6., 8., al(t.quiet, 0.08));
+    canvas.rrect(IX + 4., at + 6., 3., h - 18., 1.5, t.quiet);
+    for (i, line) in lines.iter().enumerate() {
+        let y = at + 15. + ROUTING_STEP * i as f32;
+        if i == 0 {
+            let style = sans(ROUTING_TEXT, t.bold);
+            canvas.text(
+                f,
+                &f.fit(line, style, IW - 24.),
+                IX + 14.,
+                y,
+                style,
+                t.ink,
+                A::L,
+            );
+        } else {
+            single(
+                canvas,
+                f,
+                line,
+                IX + 14.,
+                y,
+                IW - 24.,
+                ROUTING_TEXT,
+                t.quiet,
+                t,
+            );
+        }
+    }
+    h
+}
 
 enum PageEntry<'a> {
     Node(DetailBlock),
@@ -146,10 +207,110 @@ fn window_lines(b: &BridgeSnapshot, now: f64) -> Vec<String> {
         .collect()
 }
 
-fn strip_height(b: &BridgeSnapshot) -> f32 {
-    44. + node_map::map_height(b)
-        + STEP * (extra_windows(b).count() + b.card.routing_lines.len()) as f32
-        + BALANCE_STEP * b.card.balance.len() as f32
+fn strip_height_with(b: &BridgeSnapshot, mode: BranchMode) -> f32 {
+    // The number of lines does not depend on the clock.
+    let routing = routing_card_lines(b, 0.).len();
+    node_map::PAGE_INSET
+        + node_map::map_height_with(b, mode)
+        + if routing > 0 {
+            routing_card_height(routing)
+        } else {
+            0.
+        }
+}
+
+fn fit_page_entries(
+    b: &BridgeSnapshot,
+    entries: &[PageEntry<'_>],
+    from: usize,
+    space: f32,
+) -> (usize, usize) {
+    let mut used = 0.;
+    let mut last: Option<String> = None;
+    let mut count = 0;
+    let mut turn_keys = 0;
+    for entry in &entries[from..] {
+        match entry {
+            PageEntry::Node(block) => {
+                let head = "Nodes";
+                used += block.height()
+                    + if last.as_deref() == Some(head) || !b.card.teams.is_empty() {
+                        0.
+                    } else {
+                        SECTION
+                    };
+                if count > 0 && used > space {
+                    break;
+                }
+                count += 1;
+                last = Some(head.to_owned());
+            }
+            PageEntry::Turn(turn) => {
+                let group = section(turn, b);
+                used += block_height(turn)
+                    + if last.as_deref() == Some(group.as_str()) {
+                        0.
+                    } else {
+                        SECTION
+                    };
+                if count > 0 && (used > space || turn_keys == 9) {
+                    break;
+                }
+                count += 1;
+                turn_keys += 1;
+                last = Some(group);
+            }
+        }
+    }
+    (count, turn_keys)
+}
+
+fn page1_fit(
+    b: &BridgeSnapshot,
+    entries: &[PageEntry<'_>],
+    height: f32,
+    line: f32,
+    mode: BranchMode,
+) -> (usize, usize) {
+    let space = height - strip_height_with(b, mode) - P;
+    let all = fit_page_entries(b, entries, 0, space);
+    if all.0 == entries.len() {
+        all
+    } else {
+        fit_page_entries(b, entries, 0, space - line)
+    }
+}
+
+/// Budget router-map branch rows against the turns visible on page 1 without branches:
+/// `Full` -> `Folded` (`└ N subs`) -> `Hidden` (preserve page-1 turns above all else).
+fn branch_mode_for_entries(
+    b: &BridgeSnapshot,
+    entries: &[PageEntry<'_>],
+    height: f32,
+    line: f32,
+) -> BranchMode {
+    if b.turns.is_empty() || b.card.children.is_empty() || (!b.enabled && b.card.nodes.is_empty()) {
+        return BranchMode::Full;
+    }
+    let base_turns = page1_fit(b, entries, height, line, BranchMode::Hidden).1;
+    if base_turns == 0 {
+        return BranchMode::Full;
+    }
+    if page1_fit(b, entries, height, line, BranchMode::Full).1 >= base_turns {
+        BranchMode::Full
+    } else if page1_fit(b, entries, height, line, BranchMode::Folded).1 >= base_turns {
+        BranchMode::Folded
+    } else {
+        BranchMode::Hidden
+    }
+}
+
+pub(crate) fn branch_mode(b: &BridgeSnapshot, height: f32, line: f32) -> BranchMode {
+    if b.turns.is_empty() || b.card.children.is_empty() || (!b.enabled && b.card.nodes.is_empty()) {
+        return BranchMode::Full;
+    }
+    let entries = page_entries(b, 0.);
+    branch_mode_for_entries(b, &entries, height, line)
 }
 
 fn page_entries<'a>(b: &'a BridgeSnapshot, now: f64) -> Vec<PageEntry<'a>> {
@@ -174,47 +335,9 @@ pub(super) fn bridge_page_plan(
     if entries.is_empty() || (!b.enabled && b.card.nodes.is_empty()) {
         return (0, 0, 0, String::new());
     }
-    let space = height - strip_height(b) - P;
-    let fit = |from: usize, space: f32| {
-        let mut used = 0.;
-        let mut last: Option<String> = None;
-        let mut count = 0;
-        let mut turn_keys = 0;
-        for entry in &entries[from..] {
-            match entry {
-                PageEntry::Node(block) => {
-                    let head = "Nodes";
-                    used += block.height()
-                        + if last.as_deref() == Some(head) || !b.card.teams.is_empty() {
-                            0.
-                        } else {
-                            SECTION
-                        };
-                    if count > 0 && used > space {
-                        break;
-                    }
-                    count += 1;
-                    last = Some(head.to_owned());
-                }
-                PageEntry::Turn(turn) => {
-                    let group = section(turn, b);
-                    used += block_height(turn)
-                        + if last.as_deref() == Some(group.as_str()) {
-                            0.
-                        } else {
-                            SECTION
-                        };
-                    if count > 0 && (used > space || turn_keys == 9) {
-                        break;
-                    }
-                    count += 1;
-                    turn_keys += 1;
-                    last = Some(group);
-                }
-            }
-        }
-        count
-    };
+    let mode = branch_mode_for_entries(b, &entries, height, line);
+    let space = height - strip_height_with(b, mode) - P;
+    let fit = |from: usize, space: f32| fit_page_entries(b, &entries, from, space).0;
     if fit(0, space) == entries.len() {
         return (entries.len(), 0, 0, String::new());
     }
@@ -248,7 +371,7 @@ pub(super) fn draw_bridge_page(
     from: usize,
     count: usize,
     footer: &str,
-    _drill_line: f32,
+    drill_line: f32,
     t: &Tokens,
     hits: &mut Vec<(ObsCard, usize, f32)>,
 ) -> usize {
@@ -272,35 +395,10 @@ pub(super) fn draw_bridge_page(
         t.quiet,
         A::R,
     );
+    let mode = branch_mode(b, height, drill_line);
     let mut at = y + node_map::PAGE_INSET;
-    at += node_map::draw_router_map(canvas, f, b, at, now, t);
-    let route_style = sans(12., t.medium);
-    for line in &b.card.routing_lines {
-        canvas.text(
-            f,
-            &f.fit(line, route_style, IW),
-            IX,
-            at + 12.,
-            route_style,
-            t.quiet,
-            A::L,
-        );
-        at += STEP;
-    }
-    for (i, line) in b.card.balance.iter().enumerate() {
-        // The load balancer: a heading, then who leads, each vendor's meter and the runs.
-        let (style, ink) = if i == 0 {
-            (sans(12., t.bold), t.ink)
-        } else {
-            (route_style, t.quiet)
-        };
-        canvas.text(f, &f.fit(line, style, IW), IX, at + 12., style, ink, A::L);
-        at += BALANCE_STEP;
-    }
-    for window in window_lines(b, now) {
-        canvas.text(f, &window, IX, at + 12., sans(12., t.medium), t.quiet, A::L);
-        at += STEP;
-    }
+    at += node_map::draw_router_map(canvas, f, b, at, now, mode, t);
+    at += draw_routing_card(canvas, f, &routing_card_lines(b, now), at, t);
     let entries = page_entries(b, now);
     let mut last: Option<String> = None;
     let mut rows = 0;
@@ -450,9 +548,7 @@ pub(super) fn bridge_page_text_rows(
     }
     for node in bridge_card::node_lines(b, now, true)
         .into_iter()
-        .chain(b.card.routing_lines.iter().cloned())
-        .chain(b.card.balance.iter().cloned())
-        .chain(window_lines(b, now))
+        .chain(routing_card_lines(b, now))
     {
         out.extend(wrap(&node));
     }

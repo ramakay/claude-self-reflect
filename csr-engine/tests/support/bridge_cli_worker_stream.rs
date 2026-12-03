@@ -300,7 +300,7 @@ fn budget1_inherits_only_the_agy_leads_model_bucket() {
             &["gemini", "quota"][..],
         ),
         (
-            Some("claude-sonnet-5-5-medium"),
+            Some("claude-opus-5-5-high"),
             "astra",
             0.10,
             0.80,
@@ -312,7 +312,7 @@ fn budget1_inherits_only_the_agy_leads_model_bucket() {
         if let Some(model) = lead_model {
             let db = rusqlite::Connection::open(f.keep.join("bridge.db")).unwrap();
             db.execute(
-                "INSERT INTO bridge_session_models(session,model) VALUES ('test-lead',?1)",
+                "INSERT OR REPLACE INTO bridge_session_models(session,model) VALUES ('test-lead',?1)",
                 [model],
             )
             .unwrap();

@@ -62,9 +62,16 @@ pub(super) fn build(
     let mut out = Vec::new();
     for turn in turns {
         covered.extend(turn.items.iter().map(|v| v.item.id.as_str()));
+        let peer = peers.get(turn.session.as_str());
         let open = turn.ended_at.is_none()
             && turn.started_at.is_some()
-            && (turn.session == viewer || peers.contains_key(turn.session.as_str()));
+            && (turn.session == viewer || peer.is_some())
+            && crate::bridge::standing::open_turn_active(
+                turn.updated_at,
+                now,
+                peer.and_then(|p| p.agent_pid),
+                peer.and_then(|p| p.agent_started_at),
+            );
         let prompt = turn.prompt.clone().unwrap_or_default();
         let mut view = BridgeTurnView {
             id: format!("turn:{}", turn.id),
@@ -295,8 +302,18 @@ fn fill_steps(
         } else {
             all_steps.push(line.clone());
         }
-        turn.detail
-            .push(detail(item, file_path(item).unwrap_or("Update"), &line));
+        let full_detail_line;
+        let detail_line = if super::lead_move_headline(&item.item).is_some() {
+            full_detail_line = item.item.summary.clone();
+            full_detail_line.as_str()
+        } else {
+            line.as_str()
+        };
+        turn.detail.push(detail(
+            item,
+            file_path(item).unwrap_or("Update"),
+            detail_line,
+        ));
     }
     turn.overflow = all_steps.len().saturating_sub(3);
     turn.steps = all_steps.into_iter().take(3).collect();

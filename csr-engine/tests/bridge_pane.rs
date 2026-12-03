@@ -1,8 +1,11 @@
 use std::{
     fs::{self, File},
-    os::{fd::FromRawFd, unix::fs::PermissionsExt},
+    os::fd::FromRawFd,
     process::{Command, Stdio},
 };
+
+#[path = "support/exec_script.rs"]
+mod exec_script;
 
 // The provider owns the terminal. The hook itself always receives JSON on a pipe.
 #[test]
@@ -65,9 +68,13 @@ fn start(
     }
     fs::write(home.join("event"), event.to_string()).unwrap();
     let shell = home.join(provider);
-    fs::copy(std::env::current_exe().unwrap(), &shell).unwrap();
+    // Both programs are written by a child process: a parallel test's fork cannot hold a write
+    // handle on them (ETXTBSY on the Linux runners).
+    exec_script::copy_executable(&std::env::current_exe().unwrap(), &shell);
     let herdr = home.join("herdr");
-    fs::write(&herdr, r#"#!/bin/sh
+    exec_script::write_executable(
+        &herdr,
+        r#"#!/bin/sh
 case "$2" in
 get) echo '{"result":{"pane":{"tab_id":"tab","workspace_id":"space"}}}';;
 list) if test -f "$HOME/split"; then echo '{"result":{"panes":[{"tab_id":"tab","label":"CSR"}]}}'; else echo '{"result":{"panes":[]}}'; fi;;
@@ -75,8 +82,8 @@ layout) echo "{\"result\":{\"layout\":{\"area\":{\"width\":$COLS}}}}";;
 split) touch "$HOME/split"; echo split >> "$HOME/log"; echo '{"result":{"pane":{"pane_id":"new"}}}';;
 rename) exit 0;;
 run) printf '%s\n' "$@" >> "$HOME/log";;
-esac"#).unwrap();
-    fs::set_permissions(&herdr, fs::Permissions::from_mode(0o755)).unwrap();
+esac"#,
+    );
     let mut cmd = Command::new(shell);
     cmd.args([
         "--ignored",

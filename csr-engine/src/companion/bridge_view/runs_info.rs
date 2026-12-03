@@ -32,10 +32,23 @@ pub struct BridgeRunDetail {
     pub done_count: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub current_milestone: Option<String>,
+    /// Set when the run's process is gone and it left no end record: the last time its state
+    /// file was written. The row reads "lost", not "working".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lost_since: Option<f64>,
+    /// Set when the run recorded its end (`done`, `stopped`, `looping, stopped`, ...) but its
+    /// session still holds a turn that never closed: the last write of the run's state file.
+    /// The row reads the recorded state with its age, not "working".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_since: Option<f64>,
 }
 
 #[derive(Clone, Debug)]
 pub(super) struct WorkerRunInfo {
+    /// Whether the run is live now (`is_run_live`). A run that is not live is never "working".
+    pub live: bool,
+    /// When a run that is not live last wrote its state file.
+    pub ended_at: Option<f64>,
     pub provider: Provider,
     pub manual_stop_until: Option<f64>,
     pub loop_stop_until: Option<f64>,
@@ -94,10 +107,36 @@ fn is_run_live(r: &Run) -> bool {
     }
 }
 
+/// When the run last wrote its state file, unix seconds.
+fn state_written_at(r: &Run) -> Option<f64> {
+    fs::metadata(r.directory.join("state.json"))
+        .ok()?
+        .modified()
+        .ok()?
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .map(|t| t.as_secs_f64())
+}
+
+/// When a run ended: prefer the recorded `window.ended_at` over `state.json`'s mtime, which
+/// post-exit writes such as `gate_delta::settle` can bump after the run has already stopped.
+fn run_ended_at(r: &Run) -> Option<f64> {
+    r.window
+        .as_ref()
+        .and_then(|w| w.ended_at)
+        .or_else(|| state_written_at(r))
+}
+
+/// A run that claims to be going (`running`, `waiting on lead`) whose process is gone: no exit
+/// was recorded, so it is lost. Every other state is a recorded one.
+fn is_run_lost(r: &Run) -> bool {
+    matches!(r.state.as_str(), "running" | "waiting on lead") && !is_run_live(r)
+}
+
 fn observed_run_state(r: &Run) -> String {
     if let Some(actor) = r.stopped_by.as_ref().filter(|_| r.state == "stopped") {
         actor.description()
-    } else if matches!(r.state.as_str(), "running" | "waiting on lead") && !is_run_live(r) {
+    } else if is_run_lost(r) {
         "stopped".into()
     } else {
         r.state.clone()
@@ -107,8 +146,24 @@ fn observed_run_state(r: &Run) -> String {
 fn manual_stop_until(r: &Run, now: f64) -> Option<f64> {
     r.stopped_by
         .as_ref()
-        .filter(|actor| r.state == "stopped" && (0. ..600.).contains(&(now - actor.at)))
-        .map(|actor| actor.at + 600.)
+        .filter(|_| r.state == "stopped")
+        .map(|actor| actor.at.min(now) + 600.)
+        .filter(|until| *until > now)
+}
+
+fn loop_stop_window(r: &Run, now: f64) -> (Option<f64>, Option<f64>) {
+    let stopped_at = (r.state == "looping, stopped")
+        .then(|| run_ended_at(r))
+        .flatten()
+        .map(|at| at.min(now));
+    let loop_stop_until = stopped_at.map(|at| at + 600.).filter(|until| *until > now);
+    let ceiling_until = stopped_at
+        .filter(|_| {
+            r.detail.ends_with("input token ceiling") || r.detail.ends_with("output token ceiling")
+        })
+        .map(|at| at + CEILING_SECS)
+        .filter(|until| *until > now);
+    (loop_stop_until, ceiling_until)
 }
 
 pub(super) fn parse_build_milestones(brief: &str) -> Vec<String> {
@@ -293,27 +348,8 @@ pub(super) fn load_room_context(
     for r in room_runs.into_iter().rev() {
         let live = is_run_live(r);
         ctx.has_live_run |= live;
-        let stopped_at = (r.state == "looping, stopped")
-            .then(|| {
-                fs::metadata(r.directory.join("state.json"))
-                    .ok()?
-                    .modified()
-                    .ok()?
-                    .duration_since(UNIX_EPOCH)
-                    .ok()
-                    .map(|t| t.as_secs_f64())
-            })
-            .flatten()
-            .filter(|at| *at <= now);
-        let loop_stop_until = stopped_at.map(|at| at + 600.).filter(|until| *until > now);
+        let (loop_stop_until, ceiling_until) = loop_stop_window(r, now);
         let lane = ctx.lanes.entry((r.provider, r.lane.clone())).or_default();
-        let ceiling_until = stopped_at
-            .filter(|_| {
-                r.detail.ends_with("input token ceiling")
-                    || r.detail.ends_with("output token ceiling")
-            })
-            .map(|at| at + CEILING_SECS)
-            .filter(|until| *until > now);
         if let Some(until) = ceiling_until {
             lane.ceiling_until = Some(lane.ceiling_until.map_or(until, |old| old.max(until)));
         }
@@ -350,10 +386,13 @@ pub(super) fn load_room_context(
                     milestone: current_milestone.clone(),
                 });
             }
+            let ended_at = (!live).then(|| run_ended_at(r).unwrap_or(r.created).min(now));
             if let Some(sid) = sid {
                 ctx.workers.insert(
                     sid.clone(),
                     WorkerRunInfo {
+                        live,
+                        ended_at,
                         provider: r.provider,
                         manual_stop_until: manual_stop_until(r, now),
                         loop_stop_until,
@@ -369,6 +408,8 @@ pub(super) fn load_room_context(
                             milestones,
                             done_count,
                             current_milestone,
+                            lost_since: ended_at.filter(|_| is_run_lost(r)),
+                            ended_since: None,
                         },
                     },
                 );
@@ -407,4 +448,102 @@ pub(super) fn load_room_context(
     }
 
     ctx
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::time::Duration;
+
+    fn sample_run(dir: &Path, state: &str, detail: &str, ended_at: Option<f64>) -> Run {
+        let mut value = json!({
+            "id": "run-1",
+            "lane": "neon",
+            "worktree": dir,
+            "directory": dir,
+            "label": "test-run",
+            "room": "room-1",
+            "lead": { "provider": "agy", "session": "lead-1", "worktree": dir },
+            "task_key": "task-1",
+            "conversation": "worker-1",
+            "provider": "agy",
+            "model": "test-model",
+            "created": 1000.0,
+            "pid": 0,
+            "start": 0,
+            "argv": "",
+            "state": state,
+            "detail": detail,
+            "last_item": "",
+            "grants": [],
+            "before": [],
+            "after": [],
+            "attempt": 1
+        });
+        if let Some(ended) = ended_at {
+            value["window"] = json!({ "started_at": 1000.0, "ended_at": ended, "settled": true });
+        }
+        serde_json::from_value(value).unwrap()
+    }
+
+    fn write_state_with_mtime(dir: &Path, mtime: f64) {
+        let state_path = dir.join("state.json");
+        fs::write(&state_path, "{}").unwrap();
+        fs::File::open(&state_path)
+            .unwrap()
+            .set_modified(UNIX_EPOCH + Duration::from_secs_f64(mtime))
+            .unwrap();
+    }
+
+    #[test]
+    fn loop_stop_prefers_recorded_ended_at_over_later_state_mtime() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = 2000.0;
+        write_state_with_mtime(dir.path(), now + 5.0);
+        let run = sample_run(dir.path(), "looping, stopped", "loop", Some(now - 599.0));
+        let (loop_stop_until, ceiling_until) = loop_stop_window(&run, now);
+        assert_eq!(loop_stop_until, Some(now + 1.0));
+        assert!(ceiling_until.is_none());
+        let (expired_loop, _) = loop_stop_window(&run, now + 1.0);
+        assert!(expired_loop.is_none());
+    }
+
+    #[test]
+    fn loop_stop_clamps_mid_frame_end_and_fallback_mtime() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = 2000.0;
+        let recorded = sample_run(
+            dir.path(),
+            "looping, stopped",
+            "step 2 · 64000 input tokens · input token ceiling",
+            Some(now + 0.05),
+        );
+        let (loop_stop_until, ceiling_until) = loop_stop_window(&recorded, now);
+        assert_eq!(loop_stop_until, Some(now + 600.0));
+        assert_eq!(ceiling_until, Some(now + CEILING_SECS));
+
+        write_state_with_mtime(dir.path(), now + 0.05);
+        let fallback = sample_run(dir.path(), "looping, stopped", "repeated lines", None);
+        let (fallback_loop, fallback_ceiling) = loop_stop_window(&fallback, now);
+        assert_eq!(fallback_loop, Some(now + 600.0));
+        assert!(fallback_ceiling.is_none());
+    }
+
+    #[test]
+    fn manual_stop_clamps_mid_frame_stop_and_expires_at_ten_minutes() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = 2000.0;
+        let mut run = sample_run(dir.path(), "stopped", "", None);
+        run.stopped_by = Some(crate::bridge::run_state::StoppedBy {
+            at: now + 0.05,
+            session: Some("lead-1".into()),
+            provider: Some(Provider::Agy),
+        });
+        assert_eq!(manual_stop_until(&run, now), Some(now + 600.0));
+        run.stopped_by.as_mut().unwrap().at = now - 599.0;
+        assert_eq!(manual_stop_until(&run, now), Some(now + 1.0));
+        run.stopped_by.as_mut().unwrap().at = now - 600.0;
+        assert!(manual_stop_until(&run, now).is_none());
+    }
 }
