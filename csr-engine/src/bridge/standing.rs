@@ -70,10 +70,10 @@ pub(crate) fn open_turn_active(
     agent_pid: Option<u32>,
     agent_started_at: Option<i64>,
 ) -> bool {
-    updated_at > now - IDLE_SECS
-        || agent_pid
-            .zip(agent_started_at)
-            .is_some_and(|(pid, start)| scope::is_agent_process_alive(pid, Some(start)))
+    match agent_pid.zip(agent_started_at) {
+        Some((pid, start)) => scope::is_agent_process_alive(pid, Some(start)),
+        None => updated_at > now - IDLE_SECS,
+    }
 }
 
 /// Sessions with an active open turn, shared by team, take and election.

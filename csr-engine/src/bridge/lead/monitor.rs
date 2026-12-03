@@ -227,7 +227,10 @@ fn refresh(keep: &Path, projects: &Path, room: &str, now: f64) -> Result<()> {
     }
 
     let (waiting_work, waiting_count) = has_waiting_work(&db, room, &state, &runs, now)?;
-    let trigger = if view.standing == Standing::Gone && waiting_work {
+    let trigger = if view.standing == Standing::Gone
+        && waiting_work
+        && !super::super::standing::active_turns(&db, room, now)?.contains(&state.lead.session)
+    {
         Some(TriggerKind::T1GoneWaitingWork)
     } else if view.standing != Standing::Gone
         && state.pending
