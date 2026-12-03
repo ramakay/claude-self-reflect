@@ -530,7 +530,7 @@ fn owner_recipient(db: &BridgeStore, room: &str, fallback_lead: &str) -> Option<
 }
 
 #[allow(clippy::too_many_arguments)]
-fn publish_driver_item(
+pub(super) fn publish_driver_item(
     keep: &Path,
     db: &BridgeStore,
     room: &str,
@@ -548,7 +548,11 @@ fn publish_driver_item(
         origin,
         kind,
         summary,
-        data: json!({}),
+        data: if kind == ItemKind::Blocker {
+            json!({"monitor": true})
+        } else {
+            json!({})
+        },
         to,
         body: body.map(|b| (BodyKind::Transcript, b)),
         enforce_body_cap: true,

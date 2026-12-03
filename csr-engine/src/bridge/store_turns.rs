@@ -394,7 +394,13 @@ pub(super) fn room_turns(
         let mut latest_items = conn.prepare(
             "SELECT origin_session,
                     MAX(seq) FILTER (WHERE kind != 'context_state'
-                      AND (kind != 'turn' OR json_extract(data, '$.channel') = 'peer_reply')),
+                      AND (kind != 'turn' OR json_extract(data, '$.channel') = 'peer_reply')
+                      AND NOT (trust = 'observed' AND (
+                        COALESCE(json_extract(data, '$.monitor'), 0) = 1
+                        OR COALESCE(json_extract(data, '$.auto_handoff'), 0) = 1
+                        OR COALESCE(json_extract(data, '$.lead_election_notice'), 0) = 1
+                        OR COALESCE(json_extract(data, '$.local_weekly_gate'), 0) = 1
+                      ))),
                     MAX(observed_at) FILTER (WHERE observed_at <= ?2
                       AND NOT (trust = 'observed' AND (
                         COALESCE(json_extract(data, '$.monitor'), 0) = 1

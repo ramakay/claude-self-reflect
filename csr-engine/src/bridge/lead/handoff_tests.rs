@@ -1552,3 +1552,114 @@ fn h3_review_running_tool_past_900s_stays_active_and_eligible() {
         .contains(&lead.session));
     assert!(check_idle_in(Some(&h.keep), &h.db, &h.room, &h.state(), h.now).is_ok());
 }
+
+#[test]
+fn h2_review_monitor_decision_excluded_from_pane_event_id_and_driver_blocker_tagged() {
+    let h = Harness::new();
+    let lead = h.origin(Provider::Claude, "h2-r2-lead");
+    h.join_live(&lead, store::Mode::Interactive, h.now);
+
+    // Baseline normal item sets event_id = ";item:<baseline_seq>".
+    h.db.publish_at(
+        PublishRequest {
+            room: h.room.clone(),
+            origin: lead.clone(),
+            kind: ItemKind::Decision,
+            summary: "Human decision".into(),
+            data: json!({}),
+            to: None,
+            body: None,
+            enforce_body_cap: true,
+            trust: Trust::AgentReported,
+            event_key: "human-dec:1".into(),
+            caused_by: None,
+            observed_at: h.now,
+            ttl_secs: None,
+        },
+        Some(&h.keep),
+        None,
+        h.now,
+    )
+    .unwrap();
+    let (_, baseline_card) = h.db.pane_room_snapshot(&h.room, None, 20, h.now).unwrap();
+    let baseline_eid = baseline_card
+        .activity
+        .get(&lead.session)
+        .and_then(|a| a.event_id.clone())
+        .expect("baseline decision must produce event_id");
+
+    // Observed monitor decision must NOT advance pane MAX(seq) event_id.
+    h.db.publish_at(
+        PublishRequest {
+            room: h.room.clone(),
+            origin: lead.clone(),
+            kind: ItemKind::Decision,
+            summary: "Auto lead move".into(),
+            data: json!({"monitor": true}),
+            to: None,
+            body: None,
+            enforce_body_cap: true,
+            trust: Trust::Observed,
+            event_key: "lead-moved:test-mon".into(),
+            caused_by: None,
+            observed_at: h.now + 1.,
+            ttl_secs: None,
+        },
+        Some(&h.keep),
+        None,
+        h.now + 1.,
+    )
+    .unwrap();
+    let (_, after_mon_card) =
+        h.db.pane_room_snapshot(&h.room, None, 20, h.now + 1.)
+            .unwrap();
+    assert_eq!(
+        after_mon_card
+            .activity
+            .get(&lead.session)
+            .and_then(|a| a.event_id.as_deref()),
+        Some(baseline_eid.as_str()),
+        "observed monitor decision must not advance pane MAX(seq) event_id"
+    );
+
+    // Seat driver blocker carries {"monitor": true} and does not advance pane event_id.
+    drive::publish_driver_item(
+        &h.keep,
+        &h.db,
+        &h.room,
+        lead.clone(),
+        ItemKind::Blocker,
+        "Seat paused on gate".into(),
+        None,
+        None,
+        None,
+        "seat-blocker:h2".into(),
+        h.now + 2.,
+    )
+    .unwrap();
+    let sql = rusqlite::Connection::open(store::default_path(&h.keep)).unwrap();
+    let raw_data: String = sql
+        .query_row(
+            "SELECT data FROM bridge_items WHERE room = ?1 AND kind = 'blocker'",
+            [&h.room],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(&raw_data).unwrap();
+    assert_eq!(
+        parsed.get("monitor").and_then(|v| v.as_bool()),
+        Some(true),
+        "seat driver blocker must carry monitor: true marker (got {raw_data})"
+    );
+    let (_, after_blocker_card) =
+        h.db.pane_room_snapshot(&h.room, None, 20, h.now + 2.)
+            .unwrap();
+    assert_eq!(
+        after_blocker_card
+            .activity
+            .get(&lead.session)
+            .and_then(|a| a.event_id.as_deref()),
+        Some(baseline_eid.as_str()),
+        "seat driver monitor blocker must not advance pane MAX(seq) event_id"
+    );
+}
