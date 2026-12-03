@@ -160,7 +160,7 @@ pub(super) fn room_lock(keep: &Path, room: &str, try_only: bool) -> Result<File>
     Ok(lock)
 }
 
-/// Bounded non-blocking lock for hot-path hook acks: one try plus at most one 2 ms retry.
+/// Bounded room lock for a hook claiming a handoff: one try plus at most one 2 ms retry.
 fn room_lock_fast(keep: &Path, room: &str) -> Result<File> {
     let dir = keep.join("bridge-leads");
     private::ensure_dir(&dir, keep)?;
@@ -1364,7 +1364,7 @@ fn announce(
 enum InjectOutcome {
     NoPending,
     Delivered,
-    Retry,
+    NotDelivered,
 }
 
 fn inject_inner(
@@ -1373,7 +1373,7 @@ fn inject_inner(
     origin: &Origin,
     write: impl FnOnce(&str) -> bool,
 ) -> InjectOutcome {
-    let peek = match peek_pending(keep, room, origin) {
+    let (mut block, since, term) = match peek_pending(keep, room, origin) {
         Ok(Some(v)) => v,
         Ok(None) => return InjectOutcome::NoPending,
         Err(e) => {
@@ -1383,58 +1383,42 @@ fn inject_inner(
     };
     let _delivery_guard = match recipient_delivery_lock(keep, &origin.session) {
         Ok(Some(guard)) => guard,
-        Ok(None) => return InjectOutcome::Retry,
+        Ok(None) => return InjectOutcome::NotDelivered,
         Err(e) => {
             eprintln!("bridge: locking handoff delivery: {e}");
-            return InjectOutcome::Retry;
+            return InjectOutcome::NotDelivered;
         }
     };
-    let _ = peek;
-    let (mut block, since, term) = match peek_pending(keep, room, origin) {
-        Ok(Some(v)) => v,
-        Ok(None) => return InjectOutcome::NoPending,
+    match claim_pending(keep, room, origin, term) {
+        Ok(true) => {}
+        Ok(false) => return InjectOutcome::NotDelivered,
         Err(e) => {
-            eprintln!("bridge: skipping handoff injection: {e}");
-            return InjectOutcome::NoPending;
+            eprintln!("bridge: claiming pending handoff: {e}");
+            return InjectOutcome::NotDelivered;
         }
-    };
+    }
     let inbox = pending_updates(keep, room, origin, since, &mut block).unwrap_or_else(|e| {
         eprintln!("bridge: reading new handoff items: {e}");
         None
     });
     if !write(&block) {
         eprintln!("bridge: handoff delivery did not flush");
-        return InjectOutcome::Retry;
-    }
-    match ack_pending(keep, room, origin, term) {
-        Ok(true) => {}
-        Ok(false) => {
-            store::touch_addressed_signal(keep, &origin.session);
-            return InjectOutcome::Retry;
-        }
-        Err(e) => {
-            eprintln!("bridge: recording delivered handoff: {e}");
-            store::touch_addressed_signal(keep, &origin.session);
-            return InjectOutcome::Retry;
-        }
+        return InjectOutcome::NotDelivered;
     }
     let now = store::now_secs();
-    if let Some((db, ids)) = inbox {
+    let db = if let Some((db, ids)) = inbox {
         if let Err(e) = db.mark_pushed(&origin.session, &ids, now) {
             eprintln!("bridge: recording delivered handoff updates: {e}");
         }
-        if !db
-            .has_pending_addressed(&origin.session, now)
-            .unwrap_or(true)
-        {
-            store::clear_addressed_signal(keep, &origin.session);
-        }
-    } else if let Ok(db) = BridgeStore::open_for_hook(&store::default_path(keep)) {
-        if !db
-            .has_pending_addressed(&origin.session, now)
-            .unwrap_or(true)
-        {
-            store::clear_addressed_signal(keep, &origin.session);
+        Some(db)
+    } else {
+        BridgeStore::open_for_hook(&store::default_path(keep)).ok()
+    };
+    if db.is_some_and(|db| matches!(db.has_pending_addressed(&origin.session, now), Ok(false))) {
+        store::clear_addressed_signal(keep, &origin.session);
+        // A new term can arrive while the claimed response is being written.
+        if peek_pending(keep, room, origin).is_ok_and(|next| next.is_some()) {
+            store::touch_addressed_signal(keep, &origin.session);
         }
     }
     InjectOutcome::Delivered
@@ -1453,7 +1437,7 @@ pub(crate) fn inject(
 }
 
 /// Deliver a pending automatic lead handoff mid-turn (PostToolUse / PreInvocation > 0).
-/// Returns `None` when no pending handoff applied, `Some(true)` when flushed and acked, `Some(false)` on retry needed.
+/// Returns `None` without a pending handoff, or whether this hook flushed its response.
 pub(crate) fn inject_mid_turn(
     keep: &Path,
     db: &BridgeStore,
@@ -1469,7 +1453,7 @@ pub(crate) fn inject_mid_turn(
     };
     match inject_inner(keep, &sess.room, &origin, write) {
         InjectOutcome::NoPending => None,
-        InjectOutcome::Retry => Some(false),
+        InjectOutcome::NotDelivered => Some(false),
         InjectOutcome::Delivered => {
             mark_briefed_if_present(db, sid, now);
             Some(true)
@@ -1522,7 +1506,7 @@ fn peek_pending(keep: &Path, room: &str, origin: &Origin) -> Result<Option<(Stri
         .map(|s| (s.handoff, s.since, s.term)))
 }
 
-fn ack_pending(keep: &Path, room: &str, origin: &Origin, term: u64) -> Result<bool> {
+fn claim_pending(keep: &Path, room: &str, origin: &Origin, term: u64) -> Result<bool> {
     let _guard = room_lock_fast(keep, room)?;
     let Some(mut state) =
         record(keep, room)?.filter(|s| is_pending_for(s, origin) && s.term == term)

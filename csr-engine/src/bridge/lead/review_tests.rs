@@ -219,16 +219,17 @@ fn recent_heartbeat_keeps_an_old_turn_active() {
     assert!(r.idle().is_err(), "recent heartbeat must refuse takeover");
 }
 #[test]
-fn delivery_is_persisted_only_after_the_hook_flushes() {
+fn a_claim_is_persisted_before_the_hook_writes() {
     let r = Room::new();
-    let mut saw_pending = false;
+    let mut saw_pending = None;
     assert!(!inject(&r.keep, &r.key, &r.lead, |_| {
-        saw_pending = record(&r.keep, &r.key).unwrap().unwrap().pending;
+        saw_pending = Some(record(&r.keep, &r.key).unwrap().unwrap().pending);
         false
     }));
-    assert!(saw_pending);
-    assert!(record(&r.keep, &r.key).unwrap().unwrap().pending);
-    assert!(inject(&r.keep, &r.key, &r.lead, |_| true));
+    assert_eq!(saw_pending, Some(false));
+    assert!(!inject(&r.keep, &r.key, &r.lead, |_| panic!(
+        "claimed term replayed"
+    )));
     assert!(!record(&r.keep, &r.key).unwrap().unwrap().pending);
 }
 

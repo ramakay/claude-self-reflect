@@ -644,21 +644,20 @@ fn h3_finish_turn_closes_prior_open_turn_and_agy_stop_falls_back_to_enrolled_roo
 }
 
 #[test]
-fn h1_failed_flush_keeps_pending_without_marking_briefed() {
+fn h1_failed_hook_flush_consumes_the_claim_without_marking_briefed() {
     let h = Harness::new();
     let taker = h.origin(Provider::Claude, "flush-taker");
     h.join_live(&taker, store::Mode::Interactive, h.now);
     h.save_lead(&taker, h.now, true, true);
     store::touch_addressed_signal(&h.keep, &taker.session);
 
-    // Failed write+flush must leave pending = true, signal intact, and briefed = false.
     assert_eq!(
         inject_mid_turn(&h.keep, &h.db, &taker.session, h.now + 1., |_| false),
         Some(false)
     );
     assert!(
-        h.state().pending,
-        "failed flush must keep state.pending = true"
+        !h.state().pending,
+        "a failed output must not release a claimed term for replay"
     );
     assert!(
         store::has_addressed_signal(&h.keep, &taker.session),
@@ -684,7 +683,7 @@ fn h1_superseding_term_during_write_keeps_its_pending_handoff() {
             save(&h.keep, &h.room, &next).unwrap();
             true
         }),
-        Some(false)
+        Some(true)
     );
     assert!(
         h.state().pending,
@@ -1262,7 +1261,7 @@ fn h1_review_manual_take_keeps_pending_on_announce_or_flush_failure_and_never_cr
 }
 
 #[test]
-fn h1_review_ack_failure_and_term_change_keep_signal_and_retry_delivers() {
+fn h1_superseding_term_keeps_its_signal_and_delivers_its_own_copy() {
     let h = Harness::new();
     let taker = h.origin(Provider::Claude, "h1-r2-ack-fail");
     h.join_live(&taker, store::Mode::Interactive, h.now);
@@ -1272,8 +1271,7 @@ fn h1_review_ack_failure_and_term_change_keep_signal_and_retry_delivers() {
     save(&h.keep, &h.room, &rec).unwrap();
     store::touch_addressed_signal(&h.keep, &taker.session);
 
-    // Term change during write causes ack_pending mismatch -> hook reports false,
-    // keeps addressed signal for retry, and next hook delivers once.
+    // The old response flushes while the next term becomes pending.
     let ok = inject(&h.keep, &h.room, &taker, |_| {
         let mut next = h.state();
         next.term = 5;
@@ -1281,17 +1279,14 @@ fn h1_review_ack_failure_and_term_change_keep_signal_and_retry_delivers() {
         save(&h.keep, &h.room, &next).unwrap();
         true
     });
-    assert!(
-        !ok,
-        "term change during write must return false so retry signal stays actionable"
-    );
+    assert!(ok, "the old response flushed");
     assert!(
         store::has_addressed_signal(&h.keep, &taker.session),
-        "ack mismatch must keep addressed signal for the next hook"
+        "the next term must keep its addressed signal"
     );
     assert!(
         !h.db.briefed(&taker.session).unwrap(),
-        "ack mismatch must not mark session briefed"
+        "inject leaves the prompt adapter responsible for marking the session briefed"
     );
     assert!(h.state().pending);
 
@@ -1352,6 +1347,73 @@ fn held_recipient_lock_defers_to_the_next_hook_within_hook_busy() {
     fs2::FileExt::unlock(&lock).unwrap();
     assert!(inject(&h.keep, &h.room, &winner, |_| true));
     assert!(!h.state().pending);
+}
+
+#[test]
+fn r3_claim_contention_counts_both_hook_writers_and_the_retry() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let h = Harness::new();
+    let winner = h.origin(Provider::Claude, "claim-contended");
+    h.join_live(&winner, store::Mode::Interactive, h.now);
+    h.save_lead(&winner, h.now, true, true);
+    let lock = room_lock(&h.keep, &h.room, false).unwrap();
+    let writes = AtomicUsize::new(0);
+    let write = |_: &str| {
+        writes.fetch_add(1, Ordering::SeqCst);
+        true
+    };
+    std::thread::scope(|s| {
+        let prompt = s.spawn(|| inject(&h.keep, &h.room, &winner, write));
+        let mid = s.spawn(|| inject_mid_turn(&h.keep, &h.db, &winner.session, h.now, write));
+        assert!(!prompt.join().unwrap());
+        assert_eq!(mid.join().unwrap(), Some(false));
+    });
+    assert!(h.state().pending);
+    assert_eq!(
+        writes.load(Ordering::SeqCst),
+        0,
+        "a busy room cannot authorize a write"
+    );
+    fs2::FileExt::unlock(&lock).unwrap();
+    assert!(inject(&h.keep, &h.room, &winner, write));
+    assert_eq!(writes.load(Ordering::SeqCst), 1);
+    assert!(!h.state().pending);
+}
+
+#[test]
+fn r3_claim_agy_returns_one_json_response_per_hook() {
+    let h = Harness::new();
+    let winner = h.origin(Provider::Agy, "agy-one-response");
+    h.join_live(&winner, store::Mode::Interactive, h.now);
+    h.save_lead(&winner, h.now, true, true);
+    store::touch_addressed_signal(&h.keep, &winner.session);
+    store::touch_enrolled_marker(&h.keep, &winner.session);
+    let input = crate::bridge::agy::AgyHookInput {
+        conversation_id: Some(winner.session.clone()),
+        invocation_num: Some(1),
+        ..Default::default()
+    };
+    let invoke = || {
+        let mut out = Vec::new();
+        let sent =
+            crate::bridge::agy::handle_hook_at(&h.keep, "pre-invocation", &input, &mut out, h.now)
+                .unwrap();
+        (
+            sent,
+            serde_json::from_slice::<serde_json::Value>(&out).unwrap(),
+        )
+    };
+    let lock = room_lock(&h.keep, &h.room, false).unwrap();
+    assert_eq!(invoke(), (false, json!({})));
+    fs2::FileExt::unlock(&lock).unwrap();
+    let (sent, response) = invoke();
+    assert!(sent);
+    assert!(response["injectSteps"][0]["systemMessage"]["systemMessage"]
+        .as_str()
+        .unwrap()
+        .contains("Synthetic handoff"));
+    assert_eq!(invoke(), (false, json!({})));
 }
 
 #[test]
@@ -1417,27 +1479,23 @@ fn h1_review_concurrent_deliveries_emit_once_and_contended_lock_stays_in_budget(
     let held_lock = room_lock(&h.keep, &h.room, false).unwrap();
     let t_ack = std::time::Instant::now();
     assert!(
-        ack_pending(&h.keep, &h.room, &taker2, h.state().term).is_err(),
+        claim_pending(&h.keep, &h.room, &taker2, h.state().term).is_err(),
         "contended room lock must error quickly instead of waiting on a full lock"
     );
     let ack_elapsed = t_ack.elapsed();
     assert!(
         ack_elapsed < std::time::Duration::from_millis(100),
-        "contended ack_pending took {ack_elapsed:?}, exceeding bounded lock budget"
+        "contended claim took {ack_elapsed:?}, exceeding bounded lock budget"
     );
-    let ok = inject(&h.keep, &h.room, &taker2, |_| true);
-    assert!(
-        !ok,
-        "contended room lock on ack must return false for retry"
-    );
+    let ok = inject(&h.keep, &h.room, &taker2, |_| panic!("room locked"));
+    assert!(!ok, "a contended claim must return false for retry");
     assert!(
         store::has_addressed_signal(&h.keep, &taker2.session),
-        "contended ack failure must keep addressed signal set"
+        "a contended claim must keep the addressed signal set"
     );
     assert!(h.state().pending);
 
-    drop(held_lock);
-    std::thread::sleep(std::time::Duration::from_millis(25));
+    fs2::FileExt::unlock(&held_lock).unwrap();
     assert!(
         inject(&h.keep, &h.room, &taker2, |_| true),
         "later hook after room lock release must deliver and clear pending"
