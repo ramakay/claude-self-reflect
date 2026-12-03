@@ -249,8 +249,9 @@ fn parent_room_from_chain(
     None
 }
 
-/// Return the room already recorded on `sid`'s own active row when `cwd` is
-/// outside any git repository and `agent` matches the recorded process.
+/// Return the room already recorded on `sid`'s own active row ONLY when `cwd` is
+/// outside any git repository, both `(pid, started_at_us)` bindings are present
+/// and match, and the recorded row's worktree is the same canonical path.
 pub(crate) fn enrolled_room_for_session(
     store: &BridgeStore,
     sid: &str,
@@ -262,18 +263,38 @@ pub(crate) fn enrolled_room_for_session(
     if here.ancestors().any(is_git_dir) {
         return None;
     }
+    let (pid, started) = agent?;
     let row = store.session_by_id(sid).ok().flatten()?;
     if row.provider != provider || row.left_at.is_some() {
         return None;
     }
-    if let (Some((pid, started)), Some(row_pid), Some(row_started)) =
-        (agent, row.agent_pid, row.agent_started_at)
-    {
-        if row_pid != pid || row_started != started {
-            return None;
-        }
+    if row.agent_pid != Some(pid) || row.agent_started_at != Some(started) {
+        return None;
+    }
+    if row.worktree.trim().is_empty() {
+        return None;
+    }
+    let row_wt = Path::new(&row.worktree).canonicalize().ok()?;
+    if row_wt != here {
+        return None;
     }
     Some((row.room, here.to_string_lossy().into_owned()))
+}
+
+/// Tailer-side room reuse: requires a recorded live `(pid, started_at_us)` on the
+/// row itself, checks `is_agent_process_alive`, and enforces same canonical worktree.
+pub(crate) fn verified_tail_room_for_session(
+    store: &BridgeStore,
+    sid: &str,
+    provider: Provider,
+    cwd: &Path,
+) -> Option<(String, String)> {
+    let row = store.session_by_id(sid).ok().flatten()?;
+    let (pid, started) = (row.agent_pid?, row.agent_started_at?);
+    if !is_agent_process_alive(pid, Some(started)) {
+        return None;
+    }
+    enrolled_room_for_session(store, sid, provider, Some((pid, started)), cwd)
 }
 
 /// Fall back to an enrolled ancestor process's room when `cwd` is outside any
@@ -1758,6 +1779,137 @@ mod tests {
             ),
             None,
             "zero-row shared codex host must stop walk before enrolled grandparent"
+        );
+    }
+
+    #[test]
+    fn s4_review3_enrolled_room_requires_matching_pid_and_same_worktree() {
+        let tmp = tempfile::tempdir().unwrap();
+        let keep = tmp.path().join("keep");
+        let repo_a = tmp.path().join("repo-a");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&repo_a).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let mut init = Command::new("git");
+        for (k, _) in std::env::vars_os() {
+            if k.to_string_lossy().starts_with("GIT_") {
+                init.env_remove(&k);
+            }
+        }
+        assert!(init
+            .args(["init", "-q"])
+            .arg(&repo_a)
+            .status()
+            .unwrap()
+            .success());
+
+        let me = proc_info(std::process::id()).unwrap();
+        let store = BridgeStore::open(&keep.join("bridge.db")).unwrap();
+        let (room_a, worktree_a) =
+            resolve_room_in(&keep, &repo_a, Instant::now() + Duration::from_secs(5)).unwrap();
+        let outside_canon = outside
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+
+        // Live PID row bound to repo-a.
+        store
+            .upsert_session(
+                &SessionRecord {
+                    session: "codex-repo-a".into(),
+                    provider: Provider::Codex,
+                    room: room_a.clone(),
+                    worktree: worktree_a,
+                    agent_pid: Some(me.pid),
+                    agent_started_at: Some(me.started_at_us),
+                    last_seen: 100.0,
+                    muted_until: None,
+                    left_at: None,
+                },
+                true,
+            )
+            .unwrap();
+        // PID-less row bound to outside.
+        store
+            .upsert_session(
+                &SessionRecord {
+                    session: "codex-pidless".into(),
+                    provider: Provider::Codex,
+                    room: room_a.clone(),
+                    worktree: outside_canon.clone(),
+                    agent_pid: None,
+                    agent_started_at: None,
+                    last_seen: 100.0,
+                    muted_until: None,
+                    left_at: None,
+                },
+                true,
+            )
+            .unwrap();
+        // Live PID row bound to outside (inherited worker).
+        store
+            .upsert_session(
+                &SessionRecord {
+                    session: "codex-outside-live".into(),
+                    provider: Provider::Codex,
+                    room: room_a.clone(),
+                    worktree: outside_canon.clone(),
+                    agent_pid: Some(me.pid),
+                    agent_started_at: Some(me.started_at_us),
+                    last_seen: 100.0,
+                    muted_until: None,
+                    left_at: None,
+                },
+                true,
+            )
+            .unwrap();
+
+        // 1. PID-less row must not reuse room even for the same cwd.
+        assert_eq!(
+            enrolled_room_for_session(
+                &store,
+                "codex-pidless",
+                Provider::Codex,
+                Some((me.pid, me.started_at_us)),
+                &outside,
+            ),
+            None,
+            "pid-less row must not reuse enrolled room"
+        );
+        // 2. Caller without PID binding must not reuse room.
+        assert_eq!(
+            enrolled_room_for_session(&store, "codex-repo-a", Provider::Codex, None, &outside),
+            None,
+            "pid-less caller must not reuse enrolled room"
+        );
+        // 3. Matching live PID whose cwd moved to an unnamed folder must not reuse repo-a.
+        assert_eq!(
+            enrolled_room_for_session(
+                &store,
+                "codex-repo-a",
+                Provider::Codex,
+                Some((me.pid, me.started_at_us)),
+                &outside,
+            ),
+            None,
+            "cwd change away from enrolled worktree must not reuse enrolled room"
+        );
+        // 4. Tailer lookup: declines PID-less row and declined cwd change; accepts matching outside worktree.
+        assert_eq!(
+            verified_tail_room_for_session(&store, "codex-pidless", Provider::Codex, &outside),
+            None,
+            "tailer must decline PID-less row"
+        );
+        assert_eq!(
+            verified_tail_room_for_session(&store, "codex-repo-a", Provider::Codex, &outside),
+            None,
+            "tailer must decline cwd change away from enrolled worktree"
+        );
+        assert_eq!(
+            verified_tail_room_for_session(&store, "codex-outside-live", Provider::Codex, &outside),
+            Some((room_a, outside_canon)),
+            "tailer accepts live PID on matching canonical outside worktree"
         );
     }
 }

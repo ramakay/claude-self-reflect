@@ -1836,7 +1836,7 @@ fn s4_review_codex_shared_host_prompt_only_session_end_neon_work_and_tail() {
                 .to_string_lossy()
                 .into_owned(),
         },
-        None,
+        Some((me.pid, me.started_at_us)),
         now + 4.5,
     )
     .unwrap();
@@ -1912,3 +1912,6 @@ fn s4_review_codex_shared_host_prompt_only_session_end_neon_work_and_tail() {
         "session-end must mark lead ended via recorded session room even after parent left"
     );
 }
+
+#[path = "support/bridge_codex_r3.rs"]
+mod review3;

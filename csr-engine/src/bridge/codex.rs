@@ -463,19 +463,21 @@ pub fn tail_once(keep: &Path, codex_dir: &Path, now: f64) -> Result<usize> {
                     break;
                 }
             }
+            let cwd_path = Path::new(cwd_str);
+            if scope::is_neon_workspace(keep, cwd_path) {
+                cached_room = None;
+                continue;
+            }
             if cached_room.is_none() {
-                cached_room =
-                    scope::resolve_room_in(keep, Path::new(cwd_str), Instant::now() + ROOM_BUDGET)
-                        .or_else(|| {
-                            store
-                                .session_by_id(sid)
-                                .ok()
-                                .flatten()
-                                .filter(|row| {
-                                    row.provider == Provider::Codex && row.left_at.is_none()
-                                })
-                                .map(|row| (row.room, row.worktree))
-                        });
+                cached_room = scope::resolve_room_in(keep, cwd_path, Instant::now() + ROOM_BUDGET)
+                    .or_else(|| {
+                        scope::verified_tail_room_for_session(
+                            &store,
+                            sid,
+                            Provider::Codex,
+                            cwd_path,
+                        )
+                    });
             }
             let Some((ref room, ref worktree)) = cached_room else {
                 continue;
