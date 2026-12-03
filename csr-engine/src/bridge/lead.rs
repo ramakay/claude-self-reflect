@@ -184,7 +184,7 @@ pub(crate) fn current(keep: &Path, room: &str) -> Option<LeadInfo> {
         let now = store::now_secs();
         let db_path = store::default_path(keep);
         let holds = if db_path.exists() {
-            BridgeStore::open_read_only(&db_path)
+            BridgeStore::open_read_only_for_hook(&db_path)
                 .ok()
                 .and_then(|db| super::standing::of_record_in(keep, &db, room, &lead, now).ok())
                 .is_some_and(|v| v.standing == Standing::BetweenTurns)
@@ -232,11 +232,11 @@ pub(super) fn next_room_term(
     Ok(db_next.max(rec_next).max(seat_next))
 }
 
-pub(super) fn next_room_term_from_keep(keep: &Path, room: &str) -> u64 {
+pub(crate) fn next_room_term_from_keep(keep: &Path, room: &str) -> u64 {
     let prior = record(keep, room).ok().flatten();
     let db_path = store::default_path(keep);
     if db_path.exists() {
-        if let Ok(db) = BridgeStore::open_read_only(&db_path) {
+        if let Ok(db) = BridgeStore::open_read_only_for_hook(&db_path) {
             if let Ok(t) = next_room_term(keep, &db, room, prior.as_ref()) {
                 return t;
             }
@@ -306,7 +306,7 @@ pub(crate) fn recover_origin_info(keep: &Path, origin: &Origin) -> Option<LeadIn
             model,
         });
     }
-    let db = BridgeStore::open_read_only(&db_path).ok()?;
+    let db = BridgeStore::open_read_only_for_hook(&db_path).ok()?;
     identity::load_with_keep(keep, &db, None, origin).ok()
 }
 

@@ -6,7 +6,7 @@ use std::time::Duration;
 use anyhow::{bail, Context, Result};
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 
-use super::{BridgeStore, DEFAULT_BUSY};
+use super::{BridgeStore, DEFAULT_BUSY, HOOK_BUSY};
 
 pub(super) struct OwnedConn {
     pub(super) conn: Connection,
@@ -37,6 +37,11 @@ impl BridgeStore {
     /// Performs no directory creation, no chmod, no WAL pragma, no DDL, and no migrations.
     pub fn open_read_only(path: &Path) -> Result<Self> {
         Self::open_read_only_with_busy(path, DEFAULT_BUSY)
+    }
+
+    /// Open an existing `bridge.db` strictly read-only with the 10 ms hook busy wait.
+    pub fn open_read_only_for_hook(path: &Path) -> Result<Self> {
+        Self::open_read_only_with_busy(path, HOOK_BUSY)
     }
 
     /// Open an existing `bridge.db` strictly read-only with an explicit busy timeout.
@@ -1290,5 +1295,81 @@ mod tests {
             msg.contains("changed during private snapshot"),
             "unexpected error: {msg}"
         );
+    }
+
+    #[test]
+    fn lead_hook_read_only_helpers_respect_hook_busy_under_held_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let keep = dir.path().join("keep");
+        let db_path = default_path(&keep);
+        let room = room_id("/repo");
+        let now = now_secs();
+
+        crate::bridge::scope::set_enabled(&keep, true, "test", &[Provider::Claude]).unwrap();
+        drop(populate_sample_db(&db_path, &room, now));
+
+        let origin = Origin {
+            provider: Provider::Claude,
+            session: "active-session".into(),
+            worktree: "/repo".into(),
+        };
+        let leads_dir = keep.join("bridge-leads");
+        std::fs::create_dir_all(&leads_dir).unwrap();
+        std::fs::write(
+            leads_dir.join(blake3::hash(room.as_bytes()).to_hex().as_str()),
+            json!({
+                "lead": origin,
+                "info": null,
+                "launchers": {},
+                "since": now,
+                "ended": true,
+                "closing_note": "",
+                "handoff": "",
+                "pending": false,
+                "room": room,
+                "mode": "headless",
+                "lease_until": now + 600.0,
+                "term": 1
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let locker = Connection::open(&db_path).unwrap();
+        locker
+            .execute_batch(
+                "PRAGMA locking_mode = EXCLUSIVE;
+                 BEGIN EXCLUSIVE;
+                 INSERT INTO bridge_maintenance(name) VALUES ('held-lock');",
+            )
+            .unwrap();
+
+        let limit = Duration::from_millis(150);
+
+        let t1 = std::time::Instant::now();
+        let _ = crate::bridge::lead::current(&keep, &room);
+        let d1 = t1.elapsed();
+        assert!(
+            d1 < limit,
+            "lead::current blocked too long under held lock: {d1:?}"
+        );
+
+        let t2 = std::time::Instant::now();
+        let _ = crate::bridge::lead::next_room_term_from_keep(&keep, &room);
+        let d2 = t2.elapsed();
+        assert!(
+            d2 < limit,
+            "lead::next_room_term_from_keep blocked too long under held lock: {d2:?}"
+        );
+
+        let t3 = std::time::Instant::now();
+        let _ = crate::bridge::lead::recover_origin_info(&keep, &origin);
+        let d3 = t3.elapsed();
+        assert!(
+            d3 < limit,
+            "lead::recover_origin_info blocked too long under held lock: {d3:?}"
+        );
+
+        let _ = locker.execute_batch("ROLLBACK;");
     }
 }
