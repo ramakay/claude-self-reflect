@@ -877,3 +877,72 @@ fn claude_transcript_titles_cache_hits_and_tail_reads_appends() {
     assert_eq!(w5, 0);
     assert_eq!(r5, 1);
 }
+
+#[test]
+fn claude_transcript_tail_keeps_rename_at_exact_256kib_boundary_and_resets_on_replace() {
+    let (_dir, keep) = home();
+    let proj = _dir.path().join(".claude/projects/repo");
+    std::fs::create_dir_all(&proj).unwrap();
+
+    // (a) Rename placed immediately after '\n' at the exact start of the last 256 KiB.
+    let sid_a = "c1c20000-1111-4000-8000-0000000000a1";
+    let path_a = proj.join(format!("{sid_a}.jsonl"));
+    let prefix_line = format!("{}\n", json!({"type": "user", "text": "p".repeat(100)}));
+    let prefix = prefix_line.repeat(32);
+    let rename_line = format!(
+        "{}\n",
+        json!({"type": "custom-title", "customTitle": "exact-boundary"})
+    );
+    let empty_pad_len = format!("{}\n", json!({"type": "user", "text": ""})).len();
+    let pad_chunk = format!("{}\n", json!({"type": "user", "text": "z".repeat(100)}));
+    let tail_rem = 256 * 1024 - rename_line.len();
+    let full_chunks = (tail_rem - empty_pad_len) / pad_chunk.len();
+    let last_z = tail_rem - full_chunks * pad_chunk.len() - empty_pad_len;
+    let last_pad = format!("{}\n", json!({"type": "user", "text": "z".repeat(last_z)}));
+    let mut content_a = String::with_capacity(prefix.len() + 256 * 1024);
+    content_a.push_str(&prefix);
+    content_a.push_str(&rename_line);
+    for _ in 0..full_chunks {
+        content_a.push_str(&pad_chunk);
+    }
+    content_a.push_str(&last_pad);
+    assert_eq!(content_a.len(), prefix.len() + 256 * 1024);
+    assert_eq!(content_a.as_bytes()[prefix.len() - 1], b'\n');
+    std::fs::write(&path_a, &content_a).unwrap();
+
+    assert_eq!(
+        claude_transcript_titles(&keep, sid_a),
+        (Some("exact-boundary".into()), None)
+    );
+
+    // (b) Longer replacement file (new inode) must drop previously cached titles.
+    let sid_b = "c1c20000-1111-4000-8000-0000000000b2";
+    let path_b = proj.join(format!("{sid_b}.jsonl"));
+    let initial_b = format!(
+        "{}\n",
+        json!({"type": "custom-title", "customTitle": "old-inode-title"})
+    );
+    std::fs::write(&path_b, &initial_b).unwrap();
+    assert_eq!(
+        claude_transcript_titles(&keep, sid_b),
+        (Some("old-inode-title".into()), None)
+    );
+
+    let replacement_b = format!(
+        "{}{}",
+        format_args!(
+            "{}\n",
+            json!({"type": "user", "text": "fresh-1".repeat(20)})
+        ),
+        format_args!(
+            "{}\n",
+            json!({"type": "user", "text": "fresh-2".repeat(20)})
+        ),
+    );
+    assert!(replacement_b.len() > initial_b.len());
+    let tmp_b = proj.join(format!("{sid_b}.jsonl.tmp"));
+    std::fs::write(&tmp_b, &replacement_b).unwrap();
+    std::fs::rename(&tmp_b, &path_b).unwrap();
+
+    assert_eq!(claude_transcript_titles(&keep, sid_b), (None, None));
+}

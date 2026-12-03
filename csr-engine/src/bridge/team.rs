@@ -335,11 +335,39 @@ const TRANSCRIPT_TAIL_CAP_BYTES: u64 = 256 * 1024;
 
 type TitlePair = (Option<String>, Option<String>);
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileStamp {
+    mtime: SystemTime,
+    len: u64,
+    file_id: Option<(u64, u64)>,
+}
+
+fn file_id(meta: &std::fs::Metadata) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some((meta.dev(), meta.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        None
+    }
+}
+
+fn transcript_stamp(path: &Path) -> Option<FileStamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some(FileStamp {
+        mtime: meta.modified().ok()?,
+        len: meta.len(),
+        file_id: file_id(&meta),
+    })
+}
+
 #[derive(Clone)]
 struct TranscriptTitleEntry {
     path: PathBuf,
-    mtime: SystemTime,
-    len: u64,
+    stamp: FileStamp,
     offset: u64,
     titles: TitlePair,
 }
@@ -434,7 +462,15 @@ fn read_transcript_tail(
     let capped_start = len.saturating_sub(TRANSCRIPT_TAIL_CAP_BYTES);
     let actual_start = start_offset.max(capped_start);
     let mut file = std::fs::File::open(path).ok()?;
-    file.seek(SeekFrom::Start(actual_start)).ok()?;
+    let drop_partial_first = if actual_start > start_offset {
+        file.seek(SeekFrom::Start(actual_start - 1)).ok()?;
+        let mut prev = [0u8; 1];
+        file.read_exact(&mut prev).ok()?;
+        prev[0] != b'\n'
+    } else {
+        file.seek(SeekFrom::Start(actual_start)).ok()?;
+        false
+    };
     let mut buf = Vec::new();
     file.take(TRANSCRIPT_TAIL_CAP_BYTES)
         .read_to_end(&mut buf)
@@ -445,7 +481,7 @@ fn read_transcript_tail(
         TRANSCRIPT_BYTES_READ.with(|c| c.set(c.get() + buf.len()));
     }
     let raw = String::from_utf8_lossy(&buf);
-    let text = if actual_start > start_offset {
+    let text = if drop_partial_first {
         raw.split_once('\n').map_or("", |(_, rest)| rest)
     } else {
         &raw
@@ -478,22 +514,23 @@ fn claude_transcript_titles_inner(
         cache.get(&key).cloned()
     };
     if let Some(entry) = cached {
-        if let Some((mtime, len)) = stamp(&entry.path) {
-            if mtime == entry.mtime && len == entry.len {
+        if let Some(now) = transcript_stamp(&entry.path) {
+            if now == entry.stamp {
                 return entry.titles;
             }
-            let (start, base_titles) = if len > entry.len && entry.offset <= len {
-                (entry.offset, entry.titles.clone())
-            } else {
-                (0, (None, None))
-            };
+            let same_file = now.file_id == entry.stamp.file_id;
+            let (start, base_titles) =
+                if same_file && now.len > entry.stamp.len && entry.offset <= now.len {
+                    (entry.offset, entry.titles.clone())
+                } else {
+                    (0, (None, None))
+                };
             if let Some((offset, titles)) =
-                read_transcript_tail(&entry.path, start, len, base_titles)
+                read_transcript_tail(&entry.path, start, now.len, base_titles)
             {
                 let updated = TranscriptTitleEntry {
                     path: entry.path,
-                    mtime,
-                    len,
+                    stamp: now,
                     offset,
                     titles: titles.clone(),
                 };
@@ -515,16 +552,15 @@ fn claude_transcript_titles_inner(
     let Some(path) = find_claude_transcript(keep, session) else {
         return (None, None);
     };
-    let Some((mtime, len)) = stamp(&path) else {
+    let Some(now) = transcript_stamp(&path) else {
         return (None, None);
     };
-    let Some((offset, titles)) = read_transcript_tail(&path, 0, len, (None, None)) else {
+    let Some((offset, titles)) = read_transcript_tail(&path, 0, now.len, (None, None)) else {
         return (None, None);
     };
     let entry = TranscriptTitleEntry {
         path,
-        mtime,
-        len,
+        stamp: now,
         offset,
         titles: titles.clone(),
     };
