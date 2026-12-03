@@ -810,6 +810,29 @@ pub(crate) fn take_and_deliver(
         bail!("{who} cannot lead: {}", taker_judgment.reason);
     }
     let now = store::now_secs();
+    let deliver_manual = |guard: File, runs: &[Run], mut state: RoomLead, note: &str| {
+        let claimed = state.pending;
+        if claimed {
+            claim_locked(keep, &caller.room, &mut state)?;
+        }
+        drop(guard);
+        let flushed =
+            sync_states(keep, runs, &state).map(|()| deliver(&format!("{}{note}", state.handoff)));
+        if claimed {
+            finish_manual_pickup(
+                keep,
+                db,
+                &caller.room,
+                &state,
+                now,
+                matches!(flushed, Ok(true)),
+            )?;
+        } else if matches!(flushed, Ok(true)) {
+            // An explicit repeat take returns the report for an already claimed term.
+            mark_briefed_if_present(db, &caller.origin.session, now);
+        }
+        flushed
+    };
     let prior = match record(keep, &caller.room)? {
         Some(state) => Some(state),
         None => legacy(&runs, &caller.room)?,
@@ -837,23 +860,8 @@ pub(crate) fn take_and_deliver(
                 state.checked_at = now;
                 save(keep, &caller.room, &state)?;
             }
-            if state.pending {
-                store::touch_addressed_signal(keep, &caller.origin.session);
-            }
             announce(keep, db, caller, &mut state, &runs)?;
-            let output = state.handoff.clone();
-            let term = state.term;
-            drop(guard);
-            sync_states(keep, &runs, &state)?;
-            if !deliver(&output) {
-                return Ok(false);
-            }
-            if state.pending {
-                finalize_manual_pickup(keep, db, &caller.room, &caller.origin, term, now)?;
-            } else {
-                mark_briefed_if_present(db, &caller.origin.session, now);
-            }
-            return Ok(true);
+            return deliver_manual(guard, &runs, state, "");
         }
         if !force && old.lead.session != caller.origin.session {
             check_idle_in(Some(keep), db, &caller.room, old, now)?;
@@ -1016,15 +1024,7 @@ pub(crate) fn take_and_deliver(
         },
     };
     let state = transfer.record(now, labels, quotas, &message, mode)?;
-    let output = format!("{}{note_line}", state.handoff);
-    let term = state.term;
-    drop(guard);
-    sync_states(keep, &runs, &state)?;
-    if !deliver(&output) {
-        return Ok(false);
-    }
-    finalize_manual_pickup(keep, db, &caller.room, &caller.origin, term, now)?;
-    Ok(true)
+    deliver_manual(guard, &runs, state, &note_line)
 }
 
 struct ElectionMeta {
@@ -1174,7 +1174,7 @@ impl Transfer<'_> {
             let _ = announce(keep, db, &prev_caller, prev, runs);
         }
         save(keep, &caller.room, &state)?;
-        if state.pending {
+        if state.automatic {
             store::touch_addressed_signal(keep, &caller.origin.session);
         }
         let facts = eligible::facts(keep, db, &caller.origin, None);
@@ -1200,7 +1200,9 @@ impl Transfer<'_> {
         if let Err(err) = super::store_lead::log(db, &term_row) {
             tracing::debug!(error = %store::safe_err(&err), "bridge_lead_terms log skipped");
         }
-        announce(keep, db, caller, &mut state, runs)?;
+        announce(keep, db, caller, &mut state, runs).inspect_err(|_| {
+            store::touch_addressed_signal(keep, &caller.origin.session);
+        })?;
         Ok(state)
     }
 }
@@ -1513,10 +1515,14 @@ fn claim_pending(keep: &Path, room: &str, origin: &Origin, term: u64) -> Result<
     else {
         return Ok(false);
     };
+    claim_locked(keep, room, &mut state)?;
+    Ok(true)
+}
+
+fn claim_locked(keep: &Path, room: &str, state: &mut RoomLead) -> Result<()> {
     state.pending = false;
     state.pending_outcome = Some("picked_up".to_owned());
-    save(keep, room, &state)?;
-    Ok(true)
+    save(keep, room, state)
 }
 
 fn mark_briefed_if_present(db: &BridgeStore, sid: &str, now: f64) {
@@ -1529,29 +1535,31 @@ fn mark_briefed_if_present(db: &BridgeStore, sid: &str, now: f64) {
     }
 }
 
-fn finalize_manual_pickup(
+fn finish_manual_pickup(
     keep: &Path,
     db: &BridgeStore,
     room: &str,
-    origin: &Origin,
-    term: u64,
+    claimed: &RoomLead,
     now: f64,
+    flushed: bool,
 ) -> Result<()> {
     let _guard = room_lock(keep, room, false)?;
-    let Some(mut state) =
-        record(keep, room)?.filter(|s| is_pending_for(s, origin) && s.term == term)
+    let Some(mut state) = record(keep, room)?
+        .filter(|s| !s.ended && s.term == claimed.term && s.lead == claimed.lead)
     else {
         return Ok(());
     };
-    state.pending = false;
-    state.pending_outcome = Some("picked_up".to_owned());
-    save(keep, room, &state)?;
-    mark_briefed_if_present(db, &origin.session, now);
-    if !db
-        .has_pending_addressed(&origin.session, now)
-        .unwrap_or(true)
-    {
-        store::clear_addressed_signal(keep, &origin.session);
+    let sid = &claimed.lead.session;
+    if flushed {
+        mark_briefed_if_present(db, sid, now);
+        if !db.has_pending_addressed(sid, now).unwrap_or(true) {
+            store::clear_addressed_signal(keep, sid);
+        }
+    } else {
+        state.pending = true;
+        state.pending_outcome = None;
+        save(keep, room, &state)?;
+        store::touch_addressed_signal(keep, sid);
     }
     Ok(())
 }

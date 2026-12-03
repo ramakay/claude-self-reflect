@@ -1097,6 +1097,67 @@ fn h3_review_late_finish_turn_preserves_newer_open_turn_and_agy_closes_single_op
 }
 
 #[test]
+fn manual_take_and_post_tool_use_print_one_handoff() {
+    for pending_self in [false, true] {
+        let h = Harness::new();
+        let taker = h.origin(Provider::Claude, "manual-taker");
+        let chain = h.join_live(&taker, store::Mode::Interactive, h.now);
+        if pending_self {
+            h.save_lead(&taker, h.now, true, true);
+        }
+        store::touch_addressed_signal(&h.keep, &taker.session);
+        let caller = BoundCaller {
+            room: h.room.clone(),
+            origin: taker.clone(),
+        };
+        let input = crate::hooks::HookInput {
+            session_id: Some(taker.session.clone()),
+            tool_name: Some("Read".into()),
+            ..Default::default()
+        };
+        let mut copies = 0;
+        assert!(
+            take_and_deliver(&h.keep, &h.projects, &h.db, &caller, &chain, true, |text| {
+                // The room lock is released. Fire PostToolUse before the manual writer prints.
+                let handoff = h.state().handoff;
+                let mut bytes = Vec::new();
+                if crate::bridge::claude::deliver_mid_turn_at(&h.keep, &input, &mut bytes, h.now) {
+                    let hook: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                    let block = hook["hookSpecificOutput"]["additionalContext"]
+                        .as_str()
+                        .unwrap();
+                    copies += usize::from(block.starts_with(&handoff));
+                }
+                assert!(text.starts_with(&handoff));
+                copies += 1;
+                true
+            })
+            .unwrap()
+        );
+        assert_eq!(copies, 1, "pending_self={pending_self}");
+        assert!(!h.state().pending);
+    }
+}
+
+#[test]
+fn repeat_manual_take_after_hook_pickup_returns_report_without_rearming() {
+    let h = Harness::new();
+    let taker = h.origin(Provider::Claude, "repeat-taker");
+    let chain = h.join_live(&taker, store::Mode::Interactive, h.now);
+    h.save_lead(&taker, h.now, true, true);
+    let original = h.state();
+    assert!(inject(&h.keep, &h.room, &taker, |_| true));
+    let caller = BoundCaller {
+        room: h.room.clone(),
+        origin: taker.clone(),
+    };
+    let repeat = take(&h.keep, &h.projects, &h.db, &caller, &chain, false).unwrap();
+    assert_eq!(repeat, original.handoff);
+    assert_eq!(h.state().term, original.term);
+    assert!(!inject(&h.keep, &h.room, &taker, |_| true));
+}
+
+#[test]
 fn h1_review_same_recipient_manual_take_clears_pending_and_survives_pickup_timeout() {
     let h = Harness::new();
     let x = h.origin(Provider::Claude, "h1-r2-self-x");
