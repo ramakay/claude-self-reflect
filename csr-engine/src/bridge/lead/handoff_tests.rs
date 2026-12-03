@@ -337,6 +337,8 @@ fn h2_gone_lead_with_fresh_monitor_items_allows_no_force_take() {
     )
     .unwrap();
     h.save_lead(&idle_lead, h.now - 2700., false, false);
+    h.db.finish_turn(&h.room, &idle_lead, "stale-turn", None, h.now - 2699.)
+        .unwrap();
 
     h.db.publish_at(
         PublishRequest {
@@ -344,7 +346,7 @@ fn h2_gone_lead_with_fresh_monitor_items_allows_no_force_take() {
             origin: idle_lead.clone(),
             kind: ItemKind::Blocker,
             summary: "No live lead candidate.".into(),
-            data: json!({"auto_handoff": true, "monitor": true}),
+            data: json!({"auto_handoff": true, "monitor": true, "turn_id": "stale-turn"}),
             to: None,
             body: None,
             enforce_body_cap: true,
@@ -391,6 +393,9 @@ fn h2_gone_lead_with_fresh_monitor_items_allows_no_force_take() {
         )
         .unwrap();
     let mut auto_state = new_record(idle_agy.clone(), h2.now - 180.);
+    h2.db
+        .finish_turn(&h2.room, &idle_agy, "stale-agy-turn", None, h2.now - 2699.)
+        .unwrap();
     auto_state.room.clone_from(&h2.room);
     auto_state.automatic = true;
     auto_state.announced = false;
@@ -430,7 +435,7 @@ fn h2_gone_lead_with_fresh_monitor_items_allows_no_force_take() {
 }
 
 #[test]
-fn h3_stale_open_turn_is_idle_in_team_and_rejected_by_election() {
+fn h3_quiet_session_after_turn_end_is_idle_in_team_and_rejected_by_election() {
     let h = Harness::new();
     let stale_at = h.now - 4200.;
     let agy_idle = h.origin(Provider::Agy, "agy-9030f49f");
@@ -438,8 +443,10 @@ fn h3_stale_open_turn_is_idle_in_team_and_rejected_by_election() {
     h.db.begin_turn(&h.room, &agy_idle, "open-0733", Some("07:33 ask"), stale_at)
         .unwrap();
     h.save_lead(&agy_idle, stale_at, false, false);
+    h.db.finish_turn(&h.room, &agy_idle, "open-0733", None, stale_at + 1.)
+        .unwrap();
 
-    // 1. `bridge team` must read the stale open turn as idle, not busy.
+    // All three readers agree about a quiet live window after its turn ends.
     let roster = crate::bridge::team::roster(
         &h.keep,
         &h.db,
@@ -454,7 +461,7 @@ fn h3_stale_open_turn_is_idle_in_team_and_rejected_by_election() {
         .expect("agy member in team");
     assert_eq!(
         agy_member.state, "idle",
-        "stale open turn from 70 min ago must not read busy"
+        "completed turn from 70 min ago must read idle"
     );
 
     // 2. Election must reject the stale-turn idle session.
@@ -485,7 +492,7 @@ fn h3_stale_open_turn_is_idle_in_team_and_rejected_by_election() {
         .expect("agy candidate gathered");
     assert!(
         agy_cand.filters.can_turn.is_err(),
-        "stale open turn must not bypass election idle check: {:?}",
+        "completed turn must not bypass election idle check: {:?}",
         agy_cand.filters
     );
     let outcome = election::elect(&cands, &policy, election::seed(&h.room, 5));
@@ -1525,6 +1532,69 @@ fn h5_review_displaced_non_launcher_cannot_persist_grant() {
         run_state::read(&h.keep, &run.id).unwrap().grants,
         vec!["command(echo ok)".to_owned()]
     );
+}
+
+#[test]
+fn quiet_claude_turn_uses_process_identity_for_pane_team_take_and_election() {
+    use crate::companion::bridge_view::{load_snapshot, BridgeTurnStatus};
+
+    let h = Harness::new();
+    let at = h.now - 1200.;
+    let lead = h.origin(Provider::Claude, "quiet-claude");
+    h.join_live(&lead, store::Mode::Interactive, at);
+    h.save_lead(&lead, at, false, false);
+    h.db.begin_turn(&h.room, &lead, "quiet", Some("long tool"), at)
+        .unwrap();
+
+    let check_pane = |expected| {
+        let (_, card) =
+            h.db.pane_room_snapshot(&h.room, Some(&lead.session), 20, h.now)
+                .unwrap();
+        let working_since = card.activity[&lead.session].working_since;
+        assert_eq!(
+            working_since,
+            (expected == BridgeTurnStatus::Working).then_some(at)
+        );
+        let pane = load_snapshot(&h.keep, &h.repo, &lead.session, h.now);
+        let turn = pane.turns.iter().find(|t| t.prompt == "long tool").unwrap();
+        assert_eq!(turn.status, expected);
+        let busy = pane
+            .team
+            .iter()
+            .any(|m| m.session == lead.session && m.state == "busy");
+        assert_eq!(busy, expected == BridgeTurnStatus::Working);
+    };
+    check_pane(BridgeTurnStatus::Working);
+    assert!(check_idle_in(Some(&h.keep), &h.db, &h.room, &h.state(), h.now).is_err());
+    let policy = policy::Policy::load(&h.keep).unwrap();
+    let candidates = candidates::gather(
+        &h.keep,
+        &h.db,
+        &h.room,
+        None,
+        &policy,
+        &candidates::GatherOpts {
+            now: h.now,
+            automatic: true,
+            include_incumbent: true,
+            exclude_sessions: &[],
+            exclude_seat_lanes: &[],
+        },
+    )
+    .unwrap();
+    let candidate = candidates
+        .iter()
+        .find(|c| c.origin.as_ref() == Some(&lead))
+        .unwrap();
+    assert!(candidate.filters.can_turn.is_ok());
+
+    // A reused PID has the wrong start time and cannot keep the old turn active.
+    h.join_dead(&lead, store::Mode::Interactive, at);
+    assert!(!super::super::standing::active_turns(&h.db, &h.room, h.now)
+        .unwrap()
+        .contains(&lead.session));
+    check_pane(BridgeTurnStatus::Done);
+    assert!(check_idle_in(Some(&h.keep), &h.db, &h.room, &h.state(), h.now).is_ok());
 }
 
 #[test]

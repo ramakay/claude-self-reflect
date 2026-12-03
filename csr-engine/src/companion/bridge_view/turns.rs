@@ -62,11 +62,16 @@ pub(super) fn build(
     let mut out = Vec::new();
     for turn in turns {
         covered.extend(turn.items.iter().map(|v| v.item.id.as_str()));
+        let peer = peers.get(turn.session.as_str());
         let open = turn.ended_at.is_none()
             && turn.started_at.is_some()
-            && (turn.updated_at > now - crate::bridge::standing::IDLE_SECS
-                || turn.running_tool.is_some())
-            && (turn.session == viewer || peers.contains_key(turn.session.as_str()));
+            && (turn.session == viewer || peer.is_some())
+            && crate::bridge::standing::open_turn_active(
+                turn.updated_at,
+                now,
+                peer.and_then(|p| p.agent_pid),
+                peer.and_then(|p| p.agent_started_at),
+            );
         let prompt = turn.prompt.clone().unwrap_or_default();
         let mut view = BridgeTurnView {
             id: format!("turn:{}", turn.id),

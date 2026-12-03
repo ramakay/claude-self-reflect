@@ -63,41 +63,52 @@ pub(crate) fn session_idle_gone(last_active: f64, now: f64) -> bool {
     (now - last_active).max(0.0) >= IDLE_SECS
 }
 
-/// Sessions in `room` with a fresh open turn (`updated_at > now - IDLE_SECS`) whose enrolled
-/// process is still alive (used by both `team` and `election`).
+/// A verified process can spend a whole turn in a tool without another hook update.
+pub(crate) fn open_turn_active(
+    updated_at: f64,
+    now: f64,
+    agent_pid: Option<u32>,
+    agent_started_at: Option<i64>,
+) -> bool {
+    updated_at > now - IDLE_SECS
+        || agent_pid
+            .zip(agent_started_at)
+            .is_some_and(|(pid, start)| scope::is_agent_process_alive(pid, Some(start)))
+}
+
+/// Sessions with an active open turn, shared by team, take and election.
 pub(crate) fn active_turns(
     db: &BridgeStore,
     room: &str,
     now: f64,
 ) -> Result<std::collections::HashSet<String>> {
-    let cutoff = now - IDLE_SECS;
     db.with_conn(|c| {
         let mut stmt = c.prepare(
-            "SELECT DISTINCT t.session, s.agent_pid, s.agent_started_at
+            "SELECT t.session, s.agent_pid, s.agent_started_at, MAX(t.updated_at)
              FROM bridge_turns t
              JOIN bridge_sessions s ON s.session = t.session
              WHERE t.room = ?1
                AND t.started_at IS NOT NULL
                AND t.ended_at IS NULL
-               AND (t.updated_at > ?2 OR t.running_tool IS NOT NULL)
-               AND s.left_at IS NULL",
+               AND s.room = t.room AND s.left_at IS NULL
+             GROUP BY t.session, s.agent_pid, s.agent_started_at",
         )?;
         let rows = stmt
-            .query_map(rusqlite::params![room, cutoff], |r| {
+            .query_map([room], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, Option<i64>>(1)?,
                     r.get::<_, Option<i64>>(2)?,
+                    r.get::<_, f64>(3)?,
                 ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows
             .into_iter()
-            .filter(|(_, pid, start)| {
-                pid.and_then(|p| u32::try_from(p).ok())
-                    .is_none_or(|p| scope::is_agent_process_alive(p, *start))
+            .filter(|(_, pid, start, updated)| {
+                open_turn_active(*updated, now, pid.and_then(|p| p.try_into().ok()), *start)
             })
-            .map(|(session, _, _)| session)
+            .map(|(session, _, _, _)| session)
             .collect())
     })
 }

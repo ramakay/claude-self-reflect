@@ -355,9 +355,9 @@ pub(super) fn room_turns(
     let mut activity = HashMap::<String, TurnActivity>::new();
     {
         let mut recent = conn.prepare(
-            "SELECT id, session, started_at, ended_at, revision, updated_at, running_tool
+            "SELECT id, session, started_at, ended_at, revision, updated_at
              FROM bridge_turns
-             WHERE room = ?1 AND (updated_at > ?2 OR (ended_at IS NULL AND running_tool IS NOT NULL))
+             WHERE room = ?1 AND (updated_at > ?2 OR (started_at IS NOT NULL AND ended_at IS NULL))
              ORDER BY updated_at DESC, id DESC",
         )?;
         for row in recent.query_map(params![room, now - PUSH_WINDOW_SECS], |r| {
@@ -368,16 +368,20 @@ pub(super) fn room_turns(
                 r.get::<_, Option<f64>>(3)?,
                 r.get::<_, i64>(4)?,
                 r.get::<_, f64>(5)?,
-                r.get::<_, Option<String>>(6)?,
             ))
         })? {
-            let (id, session, start, end, revision, updated_at, running_tool) = row?;
-            if viewer == Some(session.as_str()) || peers.iter().any(|p| p.session == session) {
+            let (id, session, start, end, revision, updated_at) = row?;
+            let peer = peers.iter().find(|p| p.session == session);
+            if viewer == Some(session.as_str()) || peer.is_some() {
                 let has_open_turn = start.is_some() && end.is_none();
                 let open_since = start.filter(|_| {
                     end.is_none()
-                        && (updated_at > now - crate::bridge::standing::IDLE_SECS
-                            || running_tool.is_some())
+                        && crate::bridge::standing::open_turn_active(
+                            updated_at,
+                            now,
+                            peer.and_then(|p| p.agent_pid),
+                            peer.and_then(|p| p.agent_started_at),
+                        )
                 });
                 let activity = activity.entry(session).or_insert_with(|| TurnActivity {
                     working_since: None,
@@ -435,7 +439,8 @@ pub(super) fn room_turns(
 
     let mut stmt = conn.prepare(
         "SELECT id, session, provider, prompt, started_at, ended_at, running_tool, updated_at
-         FROM bridge_turns t WHERE t.room = ?1 AND t.updated_at > ?2
+         FROM bridge_turns t WHERE t.room = ?1
+           AND (t.updated_at > ?2 OR (t.started_at IS NOT NULL AND t.ended_at IS NULL))
          ORDER BY EXISTS (
              SELECT 1 FROM bridge_turn_items l
              JOIN bridge_items i ON i.id = l.item_id
