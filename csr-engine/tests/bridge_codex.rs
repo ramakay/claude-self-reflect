@@ -1005,6 +1005,100 @@ fn stale_codex_rollout_never_enrolls_and_pidless_session_expires_after_idle_wind
 }
 
 #[test]
+fn s4_review5_codex_context_advisory_drops_after_room_move() {
+    use rusqlite::OptionalExtension;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let keep = tmp.path().join("keep");
+    let repo_a = tmp.path().join("repo-a");
+    let repo_b = tmp.path().join("repo-b");
+    let scratch = tmp.path().join("scratch");
+    let codex_home = tmp.path().join("codex-home");
+    let sessions = codex_home.join("sessions");
+    fs::create_dir_all(&sessions).unwrap();
+    fs::create_dir_all(&scratch).unwrap();
+    init_git_repo(&repo_a);
+    init_git_repo(&repo_b);
+    scope::set_enabled(&keep, true, "test", &[Provider::Claude, Provider::Codex]).unwrap();
+    let store = BridgeStore::open(&store::default_path(&keep)).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let (room_a, worktree_a) = scope::resolve_room_in(&keep, &repo_a, deadline).unwrap();
+    let (room_b, worktree_b) = scope::resolve_room_in(&keep, &repo_b, deadline).unwrap();
+    assert_ne!(room_a, room_b);
+    let now = store::now_secs();
+    let mut worker = scope::proc_info(std::process::id()).unwrap();
+    worker.comm = "codex".into();
+    let launcher = ProcInfo {
+        pid: u32::MAX,
+        ppid: 0,
+        started_at_us: 1,
+        comm: "claude".into(),
+    };
+    for (sid, room, worktree, agent) in [
+        ("peer-a", &room_a, worktree_a.clone(), None),
+        ("peer-b", &room_b, worktree_b, None),
+        (
+            "launcher",
+            &room_a,
+            worktree_a,
+            Some((launcher.pid, launcher.started_at_us)),
+        ),
+    ] {
+        store::explicit_join(
+            &store,
+            room,
+            &Origin {
+                provider: Provider::Claude,
+                session: sid.into(),
+                worktree,
+            },
+            agent,
+            now,
+        )
+        .unwrap();
+    }
+
+    let sid = "advisory-move";
+    handle_hook_with_chain(
+        &keep,
+        "session-start",
+        &codex_root_hook(&scratch, sid, "codex_exec"),
+        &[worker, launcher],
+        &mut Vec::new(),
+        now,
+    )
+    .unwrap();
+    assert_eq!(store.session_by_id(sid).unwrap().unwrap().room, room_a);
+    fs::write(
+        sessions.join("rollout-context-move.jsonl"),
+        jsonl(&[
+            json!({"type":"session_meta", "payload":{"id":sid, "cwd":scratch}}),
+            json!({"type":"event_msg", "payload":{"type":"token_count", "info":{
+                "last_token_usage":{"total_tokens":92000}, "model_context_window":100000
+            }}}),
+            json!({"type":"turn_context", "payload":{"cwd":repo_b}}),
+        ]),
+    )
+    .unwrap();
+
+    tail_once(&keep, &codex_home, now + 1.).unwrap();
+    assert_eq!(store.session_by_id(sid).unwrap().unwrap().room, room_b);
+    let conn = rusqlite::Connection::open(store.path()).unwrap();
+    let advisory_room = conn
+        .query_row(
+            "SELECT room FROM bridge_items WHERE origin_session = ?1 AND kind = 'context_state'",
+            [sid],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+        .unwrap();
+    assert_eq!(
+        advisory_room, None,
+        "advisory must be dropped after the move"
+    );
+}
+
+#[test]
 fn dead_codex_run_and_multi_token_rollout_never_drip_stale_context_state() {
     use std::time::SystemTime;
 

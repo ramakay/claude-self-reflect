@@ -408,7 +408,7 @@ pub fn tail_once(keep: &Path, codex_dir: &Path, now: f64) -> Result<usize> {
         let mut had_error = false;
         let mut cached_room: Option<RoomBinding> = None;
         let mut turn_hint: Option<String> = None;
-        let mut latest_ctx: Option<(&'static str, i64)> = None;
+        let mut latest_ctx: Option<(String, &'static str, i64)> = None;
         let mut dead_worker_checked = false;
         let mut dead_worker = false;
 
@@ -680,7 +680,7 @@ pub fn tail_once(keep: &Path, codex_dir: &Path, now: f64) -> Result<usize> {
                             None
                         };
                         if let Some(sev) = sev {
-                            latest_ctx = Some((sev, pct.round() as i64));
+                            latest_ctx = Some((room.clone(), sev, pct.round() as i64));
                         }
                     }
                 }
@@ -742,19 +742,28 @@ pub fn tail_once(keep: &Path, codex_dir: &Path, now: f64) -> Result<usize> {
         }
 
         if !dead_worker {
-            if let (Some((sev, rounded)), Some(sid), Some(RoomBinding { room, worktree, .. })) = (
+            if let (
+                Some((capture_room, sev, rounded)),
+                Some(sid),
+                Some(RoomBinding { room, worktree, .. }),
+            ) = (
                 latest_ctx.filter(|_| (now - file_mtime) <= 120.0),
                 header.session_id.as_deref(),
                 cached_room.as_ref(),
             ) {
-                let origin = Origin {
-                    provider: Provider::Codex,
-                    session: sid.to_string(),
-                    worktree: worktree.clone(),
-                };
-                if store.has_other_active_peer(room, sid, now).unwrap_or(false) {
+                if &capture_room == room
+                    && store.session_by_id(sid).is_ok_and(|row| {
+                        row.is_some_and(|row| row.left_at.is_none() && row.room == capture_room)
+                    })
+                    && store.has_other_active_peer(room, sid, now).unwrap_or(false)
+                {
+                    let origin = Origin {
+                        provider: Provider::Codex,
+                        session: sid.to_string(),
+                        worktree: worktree.clone(),
+                    };
                     let req = PublishRequest {
-                        room: room.clone(),
+                        room: capture_room,
                         origin,
                         kind: ItemKind::ContextState,
                         summary: format!("Codex is at {rounded}% of its window"),
