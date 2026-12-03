@@ -969,3 +969,46 @@ fn deliver_once_renews_headless_lead_inside_lease_before_injecting_handoff() {
     assert!(!after.ended);
     assert_eq!(after.term, 4);
 }
+
+#[test]
+fn s4_review3_brief_room_name_falls_back_to_room_id_when_no_worktree_resolves() {
+    let r = Room::new();
+    let outside_a = r._tmp.path().join("outside-a");
+    let outside_b = r._tmp.path().join("outside-b");
+    fs::create_dir_all(&outside_a).unwrap();
+    fs::create_dir_all(&outside_b).unwrap();
+
+    // Parent enrolled and then left; two workers sit in non-git scratch folders.
+    let parent = Origin {
+        provider: Provider::Claude,
+        session: "parent".into(),
+        worktree: "/nonexistent/repo-a".into(),
+    };
+    r.join(&parent, Mode::Interactive, Some(r.now - 10.));
+    r.db.mark_session_left("parent", r.now - 2.).unwrap();
+
+    let w1 = Origin {
+        provider: Provider::Codex,
+        session: "w1".into(),
+        worktree: outside_a.to_string_lossy().into_owned(),
+    };
+    let w2 = Origin {
+        provider: Provider::Agy,
+        session: "w2".into(),
+        worktree: outside_b.to_string_lossy().into_owned(),
+    };
+    r.join(&w1, Mode::Headless, None);
+    r.join(&w2, Mode::Headless, None);
+
+    let block = build(&r.keep, &r.db, ROOM, &w1, Mode::Headless, r.now)
+        .unwrap()
+        .expect("room with two live workers gets a brief");
+    assert!(
+        block.contains(&format!("Room: {ROOM}.")),
+        "unresolvable room must fall back to room id {ROOM}, got:\n{block}"
+    );
+    assert!(
+        !block.contains("Room: outside-a."),
+        "must not print scratch folder basename, got:\n{block}"
+    );
+}

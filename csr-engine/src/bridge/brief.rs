@@ -464,26 +464,22 @@ fn room_display_name(
             view.filter(|v| matches_room(&v.origin.worktree))
                 .map(|v| v.origin.worktree.as_str())
         });
-    let owned;
-    let chosen = match direct {
-        Some(wt) => wt,
-        None => {
-            owned = db
-                .with_conn(|c| store::room_peers(c, room, now))
-                .unwrap_or_default()
-                .into_iter()
-                .find(|p| matches_room(&p.worktree))
-                .map(|p| p.worktree)
-                .unwrap_or_else(|| me.worktree.clone());
-            owned.as_str()
-        }
-    };
-    clean(
-        Path::new(chosen)
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or(chosen),
-    )
+    let chosen = direct.map(str::to_owned).or_else(|| {
+        db.with_conn(|c| store::room_peers(c, room, now))
+            .unwrap_or_default()
+            .into_iter()
+            .find(|p| matches_room(&p.worktree))
+            .map(|p| p.worktree)
+    });
+    match chosen {
+        Some(wt) => clean(
+            Path::new(&wt)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(&wt),
+        ),
+        None => clean(room),
+    }
 }
 
 /// The room brief as data for `me`, or `None` when no brief is due. Reads only.
