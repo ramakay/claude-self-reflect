@@ -84,7 +84,7 @@ pub(super) fn of_record_in(
         .ok()
         .flatten()
         .is_some_and(|s| s.conversation.as_deref() == Some(rec.lead.session.as_str()));
-    of_record_with_seat(db, room, rec, now, is_seated)
+    of_record_with_seat(Some(keep), db, room, rec, now, is_seated)
 }
 
 /// `standing()` for a record already read (the take path holds it under the room lock).
@@ -94,7 +94,7 @@ pub(super) fn of_record(
     rec: &RoomLead,
     now: f64,
 ) -> Result<LeadView> {
-    of_record_with_seat(db, room, rec, now, false)
+    of_record_with_seat(None, db, room, rec, now, false)
 }
 
 pub(super) fn last_active_of(db: &BridgeStore, room: &str, rec: &RoomLead) -> Result<f64> {
@@ -113,6 +113,7 @@ pub(super) fn last_active_of(db: &BridgeStore, room: &str, rec: &RoomLead) -> Re
 }
 
 fn of_record_with_seat(
+    keep: Option<&Path>,
     db: &BridgeStore,
     room: &str,
     rec: &RoomLead,
@@ -199,11 +200,19 @@ fn of_record_with_seat(
             None => Standing::Gone,
         }
     };
-    let label = rec
-        .info
-        .as_ref()
-        .map(|i| i.label.clone())
-        .filter(|l| !l.is_empty())
+    let fresh_claude_model = if origin.provider == Provider::Claude {
+        keep.and_then(|k| lead::current_claude_model(k, &origin.session))
+    } else {
+        None
+    };
+    let label = fresh_claude_model
+        .map(|model| lead::label(origin.provider, Some(&model)))
+        .or_else(|| {
+            rec.info
+                .as_ref()
+                .map(|i| i.label.clone())
+                .filter(|l| !l.is_empty())
+        })
         .unwrap_or_else(|| lead::label(origin.provider, None));
     Ok(LeadView {
         origin,

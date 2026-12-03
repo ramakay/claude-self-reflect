@@ -109,18 +109,7 @@ fn claude_facts(keep: &Path, session: &str) -> ModelFacts {
             source: "none",
         };
     }
-    let tail = identity::transcript_facts_now(keep, session);
-    let from_usage = identity::recover_claude_from_usage(keep, session);
-    let (model, source) = match from_usage {
-        Some(m) if identity::has_family(&m) => (Some(m), "usage file"),
-        other => match tail.model {
-            Some(m) => (Some(m), "transcript tail"),
-            None => match other.filter(|m| m.starts_with("claude-")) {
-                Some(m) => (Some(m), "usage file"),
-                None => (None, "none"),
-            },
-        },
-    };
+    let (model, source, tail) = identity::current_claude_model_with_source(keep, session);
     ModelFacts {
         model,
         effort: tail.effort,
