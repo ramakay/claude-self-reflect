@@ -1129,3 +1129,66 @@ fn room_brief_uses_claude_transcript_rename_when_no_registry_file() {
         "warm brief must use cached transcript /rename when registry file is absent: {block}"
     );
 }
+
+#[test]
+fn brief_take_verdict_with_cold_claude_peer_does_zero_transcript_walks() {
+    let tmp = tempfile::tempdir().unwrap();
+    let keep = tmp.path().join(".claude-self-reflect/csr-companion");
+    scope::set_enabled(
+        &keep,
+        true,
+        "test",
+        &[Provider::Claude, Provider::Codex, Provider::Agy],
+    )
+    .unwrap();
+    let db = BridgeStore::open(&store::default_path(&keep)).unwrap();
+    let now = store::now_secs();
+    let (pid, start) = me_pid();
+
+    // Eligible Codex viewer in a room with no lead -> Verdict::Take, which runs candidates::gather.
+    let me = Origin {
+        provider: Provider::Codex,
+        session: "codex-take-0001".into(),
+        worktree: "/repo".into(),
+    };
+    store::explicit_join(&db, ROOM, &me, Some((pid, start)), now - 5.).unwrap();
+    db.note_presence(&me.session, Mode::Interactive, true, now - 5.)
+        .unwrap();
+    lead::observe_model(&db, &me, Some("gpt-6.2-astra")).unwrap();
+
+    // Cold Claude peer with an uncached transcript rename and no registry file.
+    let peer_sid = "c01d0000-0000-0000-0000-000000000099";
+    let peer = Origin {
+        provider: Provider::Claude,
+        session: peer_sid.into(),
+        worktree: "/repo".into(),
+    };
+    store::explicit_join(&db, ROOM, &peer, Some((pid, start)), now - 5.).unwrap();
+    db.note_presence(&peer.session, Mode::Interactive, true, now - 5.)
+        .unwrap();
+    let proj = tmp.path().join(".claude/projects/repo");
+    fs::create_dir_all(&proj).unwrap();
+    fs::write(
+        proj.join(format!("{peer_sid}.jsonl")),
+        format!(
+            "{}\n",
+            json!({"type": "custom-title", "customTitle": "cold-peer-rename"})
+        ),
+    )
+    .unwrap();
+
+    super::super::team::reset_transcript_counters();
+    let data = view(&keep, &db, ROOM, &me, Mode::Interactive, now)
+        .unwrap()
+        .expect("brief view");
+    assert_eq!(data.verdict, Verdict::Take);
+    let (walks, reads, _) = super::super::team::transcript_counters();
+    assert_eq!(
+        walks, 0,
+        "Verdict::Take brief must never walk transcript dirs"
+    );
+    assert_eq!(
+        reads, 0,
+        "cold Verdict::Take brief must not read transcripts"
+    );
+}

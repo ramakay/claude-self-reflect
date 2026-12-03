@@ -185,7 +185,7 @@ pub(crate) fn gather(
         .as_ref()
         .and_then(|rec| standing::of_record_in(keep, db, room, rec, opts.now).ok());
     let roster_ctx: HashMap<String, Option<u32>> =
-        team::roster(keep, db, room, team::Viewer::default(), opts.now)
+        team::roster_cached(keep, db, room, team::Viewer::default(), opts.now)
             .unwrap_or_default()
             .into_iter()
             .map(|m| (m.session, m.ctx_percent))
