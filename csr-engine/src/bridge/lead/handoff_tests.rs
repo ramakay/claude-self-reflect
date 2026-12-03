@@ -1015,3 +1015,167 @@ fn h3_review_late_finish_turn_preserves_newer_open_turn_and_agy_closes_single_op
         "agy mismatched-key Stop must close at most one open turn, leaving older t1 open"
     );
 }
+
+#[test]
+fn h1_review_same_recipient_manual_take_clears_pending_and_survives_pickup_timeout() {
+    let h = Harness::new();
+    let x = h.origin(Provider::Claude, "h1-r2-self-x");
+    let x_chain = h.join_live(&x, store::Mode::Interactive, h.now);
+    let y = h.origin(Provider::Agy, "h1-r2-other-y");
+    h.join_live(&y, store::Mode::Interactive, h.now);
+
+    // Pending automatic handoff already targeting X, with waiting work and pickup window elapsed.
+    h.save_lead(&x, h.now - 10., true, true);
+    store::touch_addressed_signal(&h.keep, &x.session);
+    let _run = h.register_waiting_run(&x, "00000000-0000-0000-0000-000000000801", "worker-801");
+
+    take(
+        &h.keep,
+        &h.projects,
+        &h.db,
+        &BoundCaller {
+            room: h.room.clone(),
+            origin: x.clone(),
+        },
+        &x_chain,
+        false,
+    )
+    .unwrap();
+
+    assert!(
+        !h.state().pending,
+        "same-recipient manual take must clear pending"
+    );
+    assert!(
+        !store::has_addressed_signal(&h.keep, &x.session),
+        "same-recipient manual take must clear addressed signal when no addressed item waits"
+    );
+
+    // Advance past the 10-min pickup timeout (even without a prompt hook); X must stay lead.
+    poll_once(&h.keep, &h.projects, h.now + 660.);
+    poll_once(&h.keep, &h.projects, h.now + 720.);
+    assert_eq!(
+        h.state().lead,
+        x,
+        "lead must stay with X past pickup timeout after X ran manual take"
+    );
+}
+
+#[test]
+fn h1_review_manual_take_keeps_pending_on_announce_or_flush_failure_and_never_creates_presence() {
+    let h = Harness::new();
+    let old = h.origin(Provider::Claude, "h1-r2-old");
+    h.join_live(&old, store::Mode::Interactive, h.now - 1000.);
+    h.save_lead(&old, h.now - 1000., false, false);
+
+    // Caller has no bridge_presence row at all.
+    let taker = h.origin(Provider::Claude, "h1-r2-taker-no-presence");
+    let proc_info = scope::proc_info(std::process::id()).unwrap();
+    store::explicit_join(
+        &h.db,
+        &h.room,
+        &taker,
+        Some((proc_info.pid, proc_info.started_at_us)),
+        h.now,
+    )
+    .unwrap();
+    fs::create_dir_all(h.keep.join("usage")).unwrap();
+    fs::write(
+        h.keep.join("usage").join(format!("{}.json", taker.session)),
+        json!({"at": h.now, "model": {"id": "claude-opus-5-5"}}).to_string(),
+    )
+    .unwrap();
+    observe_model(&h.db, &taker, Some("claude-opus-5-5")).unwrap();
+    let taker_chain = vec![scope::ProcInfo {
+        comm: "claude".into(),
+        ..proc_info
+    }];
+
+    // 1. Announce failure on manual take keeps pending = true, briefed = false, signal intact,
+    //    and never inserts a synthetic headless presence row.
+    {
+        let _fail = fail_announce_once_guard();
+        let err = take(
+            &h.keep,
+            &h.projects,
+            &h.db,
+            &BoundCaller {
+                room: h.room.clone(),
+                origin: taker.clone(),
+            },
+            &taker_chain,
+            true,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("injected announce failure"),
+            "unexpected error: {err:#}"
+        );
+    }
+    assert!(
+        h.state().pending,
+        "announce failure on manual take must keep state.pending = true"
+    );
+    assert!(
+        store::has_addressed_signal(&h.keep, &taker.session),
+        "announce failure on manual take must keep addressed signal set"
+    );
+    assert!(
+        !h.db.briefed(&taker.session).unwrap(),
+        "announce failure on manual take must not mark briefed"
+    );
+    assert_eq!(
+        super::super::standing::presence_mode(&h.db, &taker.session).unwrap(),
+        None,
+        "manual take must never insert a headless presence row when caller has none"
+    );
+
+    // Next hook prompt (inject) delivers the handoff once and clears pending.
+    let mut delivered = Vec::new();
+    assert!(inject(&h.keep, &h.room, &taker, |block| {
+        delivered.push(block.to_owned());
+        true
+    }));
+    assert_eq!(delivered.len(), 1);
+    assert!(!h.state().pending);
+    assert!(!inject(&h.keep, &h.room, &taker, |_| true));
+
+    // 2. Output flush failure (deliver returns false) on manual take keeps pending = true,
+    //    signal set, briefed = false, and next inject delivers once.
+    let taker2 = h.origin(Provider::Agy, "h1-r2-taker2");
+    let taker2_chain = h.join_live(&taker2, store::Mode::Interactive, h.now);
+    let flushed = take_and_deliver(
+        &h.keep,
+        &h.projects,
+        &h.db,
+        &BoundCaller {
+            room: h.room.clone(),
+            origin: taker2.clone(),
+        },
+        &taker2_chain,
+        true,
+        |_| false,
+    )
+    .unwrap();
+    assert!(!flushed);
+    assert!(
+        h.state().pending,
+        "flush failure on manual take must keep state.pending = true"
+    );
+    assert!(
+        store::has_addressed_signal(&h.keep, &taker2.session),
+        "flush failure on manual take must keep addressed signal set"
+    );
+    assert!(
+        !h.db.briefed(&taker2.session).unwrap(),
+        "flush failure on manual take must not mark briefed"
+    );
+    let mut delivered2 = Vec::new();
+    assert!(inject(&h.keep, &h.room, &taker2, |block| {
+        delivered2.push(block.to_owned());
+        true
+    }));
+    assert_eq!(delivered2.len(), 1);
+    assert!(!h.state().pending);
+    assert!(!inject(&h.keep, &h.room, &taker2, |_| true));
+}

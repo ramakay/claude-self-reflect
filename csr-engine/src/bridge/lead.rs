@@ -720,6 +720,23 @@ pub(crate) fn take(
     chain: &[scope::ProcInfo],
     force: bool,
 ) -> Result<String> {
+    let mut out = String::new();
+    let _ = take_and_deliver(keep, projects, db, caller, chain, force, |text| {
+        out = text.to_owned();
+        true
+    })?;
+    Ok(out)
+}
+
+pub(crate) fn take_and_deliver(
+    keep: &Path,
+    projects: &Path,
+    db: &BridgeStore,
+    caller: &BoundCaller,
+    chain: &[scope::ProcInfo],
+    force: bool,
+    deliver: impl FnOnce(&str) -> bool,
+) -> Result<bool> {
     ensure!(scope::is_enabled(keep), "The bridge is disabled.");
     ensure!(
         std::env::var_os("CSR_BRIDGE_RUN").is_none(),
@@ -777,7 +794,11 @@ pub(crate) fn take(
     );
     if let Some(old) = &prior {
         let _ = identity::recover_claude_with_keep(db, Some(keep), Some(projects), &old.lead);
-        if old.lead.session == caller.origin.session && !old.ended && !old.handoff.is_empty() {
+        if old.lead.session == caller.origin.session
+            && old.lead.provider == caller.origin.provider
+            && !old.ended
+            && !old.handoff.is_empty()
+        {
             let mut state = prior.expect("room just matched");
             if force {
                 state.force_hold = true;
@@ -785,10 +806,23 @@ pub(crate) fn take(
                 state.checked_at = now;
                 save(keep, &caller.room, &state)?;
             }
+            if state.pending {
+                store::touch_addressed_signal(keep, &caller.origin.session);
+            }
             announce(keep, db, caller, &mut state, &runs)?;
+            let output = state.handoff.clone();
+            let term = state.term;
             drop(guard);
             sync_states(keep, &runs, &state)?;
-            return Ok(state.handoff);
+            if !deliver(&output) {
+                return Ok(false);
+            }
+            if state.pending {
+                finalize_manual_pickup(keep, db, &caller.room, &caller.origin, term, now)?;
+            } else {
+                mark_briefed_if_present(db, &caller.origin.session, now);
+            }
+            return Ok(true);
         }
         if !force && old.lead.session != caller.origin.session {
             check_idle_in(Some(keep), db, &caller.room, old, now)?;
@@ -951,9 +985,15 @@ pub(crate) fn take(
         },
     };
     let state = transfer.record(now, labels, quotas, &message, mode)?;
+    let output = format!("{}{note_line}", state.handoff);
+    let term = state.term;
     drop(guard);
     sync_states(keep, &runs, &state)?;
-    Ok(format!("{}{note_line}", state.handoff))
+    if !deliver(&output) {
+        return Ok(false);
+    }
+    finalize_manual_pickup(keep, db, &caller.room, &caller.origin, term, now)?;
+    Ok(true)
 }
 
 struct ElectionMeta {
@@ -1054,7 +1094,7 @@ impl Transfer<'_> {
                 driver,
                 meta,
             } => {
-                state.pending = false;
+                state.pending = true;
                 state.force_hold = force;
                 state.mode = Some(taker);
                 state.driver = driver;
@@ -1063,13 +1103,6 @@ impl Transfer<'_> {
                     .filter(|s| !force && s.lead.session != caller.origin.session)
                 {
                     check_idle_in(Some(keep), db, &caller.room, old, store::now_secs())?;
-                }
-                if super::standing::presence_mode(db, &caller.origin.session)
-                    .ok()
-                    .flatten()
-                    .is_some()
-                {
-                    let _ = db.mark_briefed(&caller.origin.session, now);
                 }
                 (taker, meta)
             }
@@ -1192,6 +1225,27 @@ pub(crate) fn publish_from_session(
     db.publish(req, Some(keep))
 }
 
+#[cfg(test)]
+thread_local! {
+    static FAIL_ANNOUNCE_ONCE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+struct FailAnnounceGuard;
+
+#[cfg(test)]
+impl Drop for FailAnnounceGuard {
+    fn drop(&mut self) {
+        FAIL_ANNOUNCE_ONCE.with(|f| f.set(false));
+    }
+}
+
+#[cfg(test)]
+fn fail_announce_once_guard() -> FailAnnounceGuard {
+    FAIL_ANNOUNCE_ONCE.with(|f| f.set(true));
+    FailAnnounceGuard
+}
+
 fn announce(
     keep: &Path,
     db: &BridgeStore,
@@ -1201,6 +1255,10 @@ fn announce(
 ) -> Result<()> {
     if state.announced {
         return Ok(());
+    }
+    #[cfg(test)]
+    if FAIL_ANNOUNCE_ONCE.with(|f| f.replace(false)) {
+        bail!("injected announce failure");
     }
     let message = state
         .handoff
@@ -1317,13 +1375,7 @@ pub(crate) fn inject_mid_turn(
     });
     let ok = flushed?;
     if ok {
-        if super::standing::presence_mode(db, sid)
-            .ok()
-            .flatten()
-            .is_some()
-        {
-            let _ = db.mark_briefed(sid, now);
-        }
+        mark_briefed_if_present(db, sid, now);
         if !db.has_pending_addressed(sid, now).unwrap_or(true) {
             store::clear_addressed_signal(keep, sid);
         }
@@ -1385,6 +1437,42 @@ fn ack_pending(keep: &Path, room: &str, origin: &Origin, term: u64) -> Result<()
     };
     state.pending = false;
     save(keep, room, &state)
+}
+
+fn mark_briefed_if_present(db: &BridgeStore, sid: &str, now: f64) {
+    if super::standing::presence_mode(db, sid)
+        .ok()
+        .flatten()
+        .is_some()
+    {
+        let _ = db.mark_briefed(sid, now);
+    }
+}
+
+fn finalize_manual_pickup(
+    keep: &Path,
+    db: &BridgeStore,
+    room: &str,
+    origin: &Origin,
+    term: u64,
+    now: f64,
+) -> Result<()> {
+    let _guard = room_lock(keep, room, false)?;
+    let Some(mut state) =
+        record(keep, room)?.filter(|s| is_pending_for(s, origin) && s.term == term)
+    else {
+        return Ok(());
+    };
+    state.pending = false;
+    save(keep, room, &state)?;
+    mark_briefed_if_present(db, &origin.session, now);
+    if !db
+        .has_pending_addressed(&origin.session, now)
+        .unwrap_or(true)
+    {
+        store::clear_addressed_signal(keep, &origin.session);
+    }
+    Ok(())
 }
 
 pub(crate) fn ended(keep: &Path, room: &str, sid: &str) -> Result<()> {

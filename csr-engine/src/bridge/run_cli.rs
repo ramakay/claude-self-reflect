@@ -9,6 +9,7 @@ use clap::{Args, Subcommand, ValueEnum};
 use serde_json::json;
 use std::{
     fs,
+    io::Write,
     path::{Path, PathBuf},
     process::Command,
     time::Duration,
@@ -318,10 +319,27 @@ pub(super) fn run_with_message_io(
             let projects = dirs::home_dir()
                 .context("home directory unavailable")?
                 .join(".claude/projects");
-            println!(
-                "{}",
-                super::lead::take(keep, &projects, &db, &caller, &chain, *force)?
-            );
+            let mut write_err = None;
+            let delivered = super::lead::take_and_deliver(
+                keep,
+                &projects,
+                &db,
+                &caller,
+                &chain,
+                *force,
+                |text| {
+                    let mut out = std::io::stdout().lock();
+                    if let Err(e) = writeln!(out, "{text}").and_then(|()| out.flush()) {
+                        write_err = Some(e);
+                        return false;
+                    }
+                    true
+                },
+            )?;
+            if let Some(e) = write_err {
+                return Err(e.into());
+            }
+            ensure!(delivered, "failed to deliver lead handoff");
             Ok(())
         }
         Commands::Lead {
