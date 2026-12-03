@@ -828,7 +828,9 @@ pub fn build(
         } else {
             ctx_percent
         };
-        let model = model.map(str::to_owned).or(own_model);
+        let model = own_model
+            .filter(|m| !m.trim().is_empty())
+            .or_else(|| model.map(str::to_owned));
         TeamMember {
             send_name: (source == "registry").then(|| name.clone()),
             name,
