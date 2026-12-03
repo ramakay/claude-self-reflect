@@ -100,11 +100,13 @@ impl AgentState {
 }
 
 /// The child's state and the time it started: `Working` since `started_at`, `Quiet` since
-/// `last_seen`, `Done` since `finished_at`. Age is `now - since`. Pure: rows from
-/// `room_agents` already carry a derived `finished_at` when the parent left or was reaped.
+/// `last_seen`, `Done` since `finished_at` (or `last_seen + STALE_SECS` when unfinished and
+/// idle for `STALE_SECS`). Age is `now - since`. Pure: rows from `room_agents` already carry
+/// a derived `finished_at` when the parent left or was reaped.
 pub fn state(rec: &AgentRecord, now: f64) -> (AgentState, f64) {
     match rec.finished_at {
         Some(at) => (AgentState::Done, at),
+        None if now - rec.last_seen >= STALE_SECS => (AgentState::Done, rec.last_seen + STALE_SECS),
         None if now - rec.last_seen <= WORKING_SECS => (AgentState::Working, rec.started_at),
         None => (AgentState::Quiet, rec.last_seen),
     }

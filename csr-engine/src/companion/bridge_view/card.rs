@@ -792,7 +792,6 @@ impl BridgeSnapshot {
         self.card.bg = Default::default();
         self.card.teams = Vec::new();
         if self.enabled {
-            self.card.bg = super::children::bg(paths, &self.card.nodes, bare, now);
             if let Some(room) = self.room.as_deref() {
                 self.card.teams = super::teams::load(&store::default_path(&paths.keep), room, now);
             }
@@ -910,6 +909,10 @@ impl BridgeSnapshot {
                     vec![sid.to_owned()],
                 ));
             }
+        }
+
+        if self.enabled {
+            self.card.bg = super::children::bg(paths, &self.card.nodes, bare, now);
         }
 
         let mut session_activity = std::mem::take(&mut self.card.session_activity);

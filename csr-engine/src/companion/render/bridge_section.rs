@@ -6,7 +6,9 @@ use super::node_map::{self, DetailBlock};
 use super::observation::ObsCard;
 use super::text;
 use super::theme::{self, Tokens};
-use crate::companion::bridge_view::{BridgeSnapshot, BridgeTurnStatus, BridgeTurnView};
+use crate::companion::bridge_view::{
+    children::BranchMode, BridgeSnapshot, BridgeTurnStatus, BridgeTurnView,
+};
 use chrono::{Local, TimeZone};
 
 pub(super) const BRIDGE_TITLE: &str = "Bridge";
@@ -205,15 +207,110 @@ fn window_lines(b: &BridgeSnapshot, now: f64) -> Vec<String> {
         .collect()
 }
 
-fn strip_height(b: &BridgeSnapshot) -> f32 {
+fn strip_height_with(b: &BridgeSnapshot, mode: BranchMode) -> f32 {
     // The number of lines does not depend on the clock.
     let routing = routing_card_lines(b, 0.).len();
-    44. + node_map::map_height(b)
+    node_map::PAGE_INSET
+        + node_map::map_height_with(b, mode)
         + if routing > 0 {
             routing_card_height(routing)
         } else {
             0.
         }
+}
+
+fn fit_page_entries(
+    b: &BridgeSnapshot,
+    entries: &[PageEntry<'_>],
+    from: usize,
+    space: f32,
+) -> (usize, usize) {
+    let mut used = 0.;
+    let mut last: Option<String> = None;
+    let mut count = 0;
+    let mut turn_keys = 0;
+    for entry in &entries[from..] {
+        match entry {
+            PageEntry::Node(block) => {
+                let head = "Nodes";
+                used += block.height()
+                    + if last.as_deref() == Some(head) || !b.card.teams.is_empty() {
+                        0.
+                    } else {
+                        SECTION
+                    };
+                if count > 0 && used > space {
+                    break;
+                }
+                count += 1;
+                last = Some(head.to_owned());
+            }
+            PageEntry::Turn(turn) => {
+                let group = section(turn, b);
+                used += block_height(turn)
+                    + if last.as_deref() == Some(group.as_str()) {
+                        0.
+                    } else {
+                        SECTION
+                    };
+                if count > 0 && (used > space || turn_keys == 9) {
+                    break;
+                }
+                count += 1;
+                turn_keys += 1;
+                last = Some(group);
+            }
+        }
+    }
+    (count, turn_keys)
+}
+
+fn page1_fit(
+    b: &BridgeSnapshot,
+    entries: &[PageEntry<'_>],
+    height: f32,
+    line: f32,
+    mode: BranchMode,
+) -> (usize, usize) {
+    let space = height - strip_height_with(b, mode) - P;
+    let all = fit_page_entries(b, entries, 0, space);
+    if all.0 == entries.len() {
+        all
+    } else {
+        fit_page_entries(b, entries, 0, space - line)
+    }
+}
+
+/// Budget router-map branch rows against the turns visible on page 1 without branches:
+/// `Full` -> `Folded` (`└ N subs`) -> `Hidden` (preserve page-1 turns above all else).
+fn branch_mode_for_entries(
+    b: &BridgeSnapshot,
+    entries: &[PageEntry<'_>],
+    height: f32,
+    line: f32,
+) -> BranchMode {
+    if b.turns.is_empty() || b.card.children.is_empty() || (!b.enabled && b.card.nodes.is_empty()) {
+        return BranchMode::Full;
+    }
+    let base_turns = page1_fit(b, entries, height, line, BranchMode::Hidden).1;
+    if base_turns == 0 {
+        return BranchMode::Full;
+    }
+    if page1_fit(b, entries, height, line, BranchMode::Full).1 >= base_turns {
+        BranchMode::Full
+    } else if page1_fit(b, entries, height, line, BranchMode::Folded).1 >= base_turns {
+        BranchMode::Folded
+    } else {
+        BranchMode::Hidden
+    }
+}
+
+pub(crate) fn branch_mode(b: &BridgeSnapshot, height: f32, line: f32) -> BranchMode {
+    if b.turns.is_empty() || b.card.children.is_empty() || (!b.enabled && b.card.nodes.is_empty()) {
+        return BranchMode::Full;
+    }
+    let entries = page_entries(b, 0.);
+    branch_mode_for_entries(b, &entries, height, line)
 }
 
 fn page_entries<'a>(b: &'a BridgeSnapshot, now: f64) -> Vec<PageEntry<'a>> {
@@ -238,47 +335,9 @@ pub(super) fn bridge_page_plan(
     if entries.is_empty() || (!b.enabled && b.card.nodes.is_empty()) {
         return (0, 0, 0, String::new());
     }
-    let space = height - strip_height(b) - P;
-    let fit = |from: usize, space: f32| {
-        let mut used = 0.;
-        let mut last: Option<String> = None;
-        let mut count = 0;
-        let mut turn_keys = 0;
-        for entry in &entries[from..] {
-            match entry {
-                PageEntry::Node(block) => {
-                    let head = "Nodes";
-                    used += block.height()
-                        + if last.as_deref() == Some(head) || !b.card.teams.is_empty() {
-                            0.
-                        } else {
-                            SECTION
-                        };
-                    if count > 0 && used > space {
-                        break;
-                    }
-                    count += 1;
-                    last = Some(head.to_owned());
-                }
-                PageEntry::Turn(turn) => {
-                    let group = section(turn, b);
-                    used += block_height(turn)
-                        + if last.as_deref() == Some(group.as_str()) {
-                            0.
-                        } else {
-                            SECTION
-                        };
-                    if count > 0 && (used > space || turn_keys == 9) {
-                        break;
-                    }
-                    count += 1;
-                    turn_keys += 1;
-                    last = Some(group);
-                }
-            }
-        }
-        count
-    };
+    let mode = branch_mode_for_entries(b, &entries, height, line);
+    let space = height - strip_height_with(b, mode) - P;
+    let fit = |from: usize, space: f32| fit_page_entries(b, &entries, from, space).0;
     if fit(0, space) == entries.len() {
         return (entries.len(), 0, 0, String::new());
     }
@@ -312,7 +371,7 @@ pub(super) fn draw_bridge_page(
     from: usize,
     count: usize,
     footer: &str,
-    _drill_line: f32,
+    drill_line: f32,
     t: &Tokens,
     hits: &mut Vec<(ObsCard, usize, f32)>,
 ) -> usize {
@@ -336,8 +395,9 @@ pub(super) fn draw_bridge_page(
         t.quiet,
         A::R,
     );
+    let mode = branch_mode(b, height, drill_line);
     let mut at = y + node_map::PAGE_INSET;
-    at += node_map::draw_router_map(canvas, f, b, at, now, t);
+    at += node_map::draw_router_map(canvas, f, b, at, now, mode, t);
     at += draw_routing_card(canvas, f, &routing_card_lines(b, now), at, t);
     let entries = page_entries(b, now);
     let mut last: Option<String> = None;

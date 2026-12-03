@@ -194,8 +194,8 @@ impl Fx {
     }
 }
 
-fn runs(pane: &mut Pane, at: f64) -> Vec<String> {
-    pane.frame(35, 30, at);
+fn runs_at(pane: &mut Pane, rows: usize, at: f64) -> Vec<String> {
+    pane.frame(35, rows, at);
     pane.instrument_metrics
         .as_ref()
         .expect("instrument metrics")
@@ -203,6 +203,10 @@ fn runs(pane: &mut Pane, at: f64) -> Vec<String> {
         .iter()
         .map(|run| run.4.clone())
         .collect()
+}
+
+fn runs(pane: &mut Pane, at: f64) -> Vec<String> {
+    runs_at(pane, 30, at)
 }
 
 /// Draw Home then the Bridge page, optionally saving the pictures.
@@ -345,11 +349,22 @@ fn t8_children_never_change_the_drawn_nodes() {
     let strip = |shown: Vec<String>| -> BTreeSet<String> {
         shown
             .into_iter()
-            .map(|s| match s.rsplit_once(" · ") {
-                Some((head, tail)) if tail.ends_with(" sub") => head.to_owned(),
-                _ => s,
+            .map(|s| {
+                if !s.contains(" · ") {
+                    return s;
+                }
+                s.split(" · ")
+                    .filter(|part| {
+                        !part
+                            .strip_suffix(" sub")
+                            .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" · ")
             })
-            .filter(|s| !s.starts_with(SUB) && !s.contains("more subagents"))
+            .filter(|s| {
+                !s.starts_with(SUB) && !s.contains("more subagents") && !s.starts_with("└ ")
+            })
             .filter(|s| {
                 !["working · ", "quiet · ", "done · "]
                     .iter()
@@ -1053,4 +1068,829 @@ fn s2b_a_claude_peer_row_says_whose_it_is() {
         !bridge.iter().any(|s| s.contains("viewer-c")),
         "this session is not tagged: {bridge:?}"
     );
+}
+
+#[test]
+fn s4_stale_unfinished_subagent_never_reads_running_or_working() {
+    use csr_engine::bridge::agents::{state, AgentState, PANE_DONE_SECS, STALE_SECS};
+
+    let now = 1_800_000_000.0;
+    let mut rec = AgentRecord::new(
+        AgentKey {
+            parent_session: VIEWER.into(),
+            agent_id: "a97a0e0931c87903a".into(),
+        },
+        Provider::Claude,
+        "r_test",
+        now - STALE_SECS - 60.0,
+    );
+    rec.started_at = now - STALE_SECS - 120.0;
+    rec.finished_at = None;
+    let (st, since) = state(&rec, now);
+    eprintln!("=== s4 stale direct state ===\nstate={st:?} since={since}");
+    assert_eq!(
+        st,
+        AgentState::Done,
+        "stale unfinished record must read Done"
+    );
+    assert_eq!(since, rec.last_seen + STALE_SECS);
+
+    let fx = Fx::new(&[]);
+    fx.viewer_leads();
+    // Stale past PANE_DONE_SECS: must not show at all.
+    fx.child(
+        "a97a0e0931c87903a",
+        "Very stale worker",
+        Age(STALE_SECS + 400., STALE_SECS + PANE_DONE_SECS + 60., None),
+    );
+    // Just turned stale (30s past STALE_SECS, within PANE_DONE_SECS): must read done, not working/quiet.
+    fx.child(
+        "a97a0e0931c87903b",
+        "Recently staled worker",
+        Age(STALE_SECS + 120., STALE_SECS + 30., None),
+    );
+    let (home, bridge) = pages(&fx, Theme::Dark, "s4-stale");
+    eprintln!("=== s4 stale pane ===\nhome={home:#?}\nbridge={bridge:#?}");
+    assert!(
+        !bridge.iter().any(|s| s.contains("Very stale worker")),
+        "very stale child must not be shown: {bridge:?}"
+    );
+    assert!(
+        !bridge
+            .iter()
+            .any(|s| s.starts_with("working ·") || s.starts_with("quiet ·")),
+        "stale unfinished children must never read working or quiet: {bridge:?}"
+    );
+    assert!(
+        bridge.iter().any(|s| s == "done · 30s"),
+        "recently staled child must read done · 30s: {bridge:?}"
+    );
+}
+
+#[test]
+fn s4_peer_subline_keeps_sub_count_when_truncated() {
+    let peer_claude = "e06aaf1b-1111-2222-3333-444455556666";
+    let fx = Fx::new(&[
+        (peer_claude, Provider::Claude),
+        ("peer-codex", Provider::Codex),
+        ("peer-agy", Provider::Agy),
+    ]);
+    fx.viewer_leads();
+    model_transcript(&fx, peer_claude, "claude-opus-5-5");
+    fs::create_dir_all(fx.keep().join("usage")).unwrap();
+    fs::write(
+        fx.keep().join("usage").join(format!("{peer_claude}.json")),
+        json!({"at": fx.now, "model": {"id": "claude-opus-5-5"}}).to_string(),
+    )
+    .unwrap();
+    transcript(&fx, peer_claude, 3, &[], 30.);
+
+    let mut child = AgentRecord::new(
+        AgentKey {
+            parent_session: peer_claude.into(),
+            agent_id: "aa65e075d7ae4fdf8".into(),
+        },
+        Provider::Claude,
+        fx.room.clone(),
+        fx.now,
+    );
+    child.description = Some("diagnose maayakaar-77 bridge".into());
+    child.agent_type = Some("general-purpose".into());
+    child.model = Some("opus".into());
+    child.shape = Some("background".into());
+    child.started_at = fx.now - 60.;
+    child.last_seen = fx.now - 10.;
+    assert!(fx.db.upsert_agent(&child).unwrap());
+
+    for theme in [Theme::Dark, Theme::Light] {
+        let mut pane = fx.pane(theme);
+        pane.key("g");
+        let bridge = runs(&mut pane, fx.now);
+        let m = pane.instrument_metrics.as_ref().unwrap();
+        let lb_y = m
+            .text_runs
+            .iter()
+            .find(|r| r.4.starts_with("Load balancer"))
+            .map(|r| r.1)
+            .expect("Load balancer card");
+        let peer_cap = m
+            .text_runs
+            .iter()
+            .find(|r| r.4 == "claude-e06a")
+            .expect("claude-e06a peer caption");
+        let peer_x = (peer_cap.0 + peer_cap.2) * 0.5;
+        let peer_bottom = peer_cap.3;
+        let peer_sublines: Vec<&str> = m
+            .text_runs
+            .iter()
+            .filter(|r| {
+                r.1 >= peer_bottom - 2.0
+                    && r.1 < lb_y
+                    && (((r.0 + r.2) * 0.5) - peer_x).abs() < 20.0
+                    && !r.4.starts_with("└ ")
+            })
+            .map(|r| r.4.as_str())
+            .collect();
+        eprintln!("=== s4 peer subline ({theme:?}) ===\n{peer_sublines:#?}");
+        assert!(
+            peer_sublines
+                .iter()
+                .any(|s| s.contains("1 sub") && !s.contains('…')),
+            "{theme:?}: peer subline beneath claude-e06a dropped or mangled `1 sub`: {peer_sublines:?} (all={bridge:?})"
+        );
+        kitty::set_cell_override(None);
+    }
+}
+
+#[test]
+fn s4_unenrolled_lead_counts_bg_tasks() {
+    let fx = Fx::new(&[]);
+    let lead_id = "lead-unenrolled";
+    let lead = fx.origin(lead_id);
+    let records = fx.keep().join("bridge-leads");
+    fs::create_dir_all(&records).unwrap();
+    fs::write(
+        records.join(blake3::hash(fx.room.as_bytes()).to_hex().as_str()),
+        json!({
+            "lead": lead,
+            "info": {"origin": lead, "harness": "Claude Code", "model": "Opus", "role": "lead",
+                     "label": "Claude Code (Opus)"},
+            "observers": {}, "since": fx.now, "ended": false, "handoff": "Fixture",
+            "pending": false, "closing_note": "", "launchers": {}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    transcript(&fx, lead_id, 2, &[], 30.);
+
+    let (home, bridge) = pages(&fx, Theme::Dark, "s4-unenrolled-bg");
+    eprintln!("=== s4 unenrolled lead bg ===\nhome={home:#?}\nbridge={bridge:#?}");
+    assert!(
+        home.iter().any(|s| s == "lead · 2 bg"),
+        "Home missed `2 bg` for unenrolled lead: {home:?}"
+    );
+    assert!(
+        bridge.iter().any(|s| s.ends_with("lead · 2 bg")),
+        "Bridge missed `2 bg` for unenrolled lead: {bridge:?}"
+    );
+}
+
+fn assert_no_overlaps(pane: &Pane, label: &str) {
+    let runs = &pane.instrument_metrics.as_ref().unwrap().text_runs;
+    for i in 0..runs.len() {
+        for j in i + 1..runs.len() {
+            let (a, b) = (&runs[i], &runs[j]);
+            let w = a.2.min(b.2) - a.0.max(b.0);
+            let h = a.3.min(b.3) - a.1.max(b.1);
+            assert!(
+                !(w > 0.5 && h > 0.5),
+                "{label}: {:?} at ({:.1},{:.1}) overlaps {:?} at ({:.1},{:.1})",
+                a.4,
+                a.0,
+                a.1,
+                b.4,
+                b.0,
+                b.1
+            );
+        }
+    }
+}
+
+fn pane_at(fx: &Fx, sid: &str, rows: usize, theme: Theme) -> Pane {
+    use clap::Parser;
+    #[derive(Parser)]
+    struct Args {
+        #[command(flatten)]
+        pane: PaneArgs,
+    }
+    let args = Args::parse_from([
+        "test",
+        "--repo",
+        fx.repo.to_str().unwrap(),
+        "--sid",
+        sid,
+        "--frame",
+        "--cols",
+        "35",
+        "--rows",
+        &rows.to_string(),
+    ])
+    .pane;
+    kitty::set_cell_override(Some(CELL));
+    let mut pane = Pane::new(fx.paths.clone(), &args);
+    pane.theme = theme;
+    pane.pixels = true;
+    pane.enable_cards();
+    pane
+}
+
+fn map_runs_above_lb(pane: &Pane) -> Vec<(f32, f32, f32, f32, String)> {
+    let m = pane.instrument_metrics.as_ref().unwrap();
+    let stop_y = m
+        .text_runs
+        .iter()
+        .filter(|r| r.4.starts_with("Load balancer") || r.4 == "Nodes")
+        .map(|r| r.1)
+        .reduce(f32::min)
+        .expect("Load balancer or Nodes heading");
+    m.text_runs
+        .iter()
+        .filter(|r| r.1 < stop_y)
+        .cloned()
+        .collect()
+}
+
+fn add_child(
+    fx: &Fx,
+    parent: &str,
+    id: &str,
+    desc: &str,
+    started_ago: f64,
+    seen_ago: f64,
+    finished_ago: Option<f64>,
+) {
+    let mut rec = AgentRecord::new(
+        AgentKey {
+            parent_session: parent.into(),
+            agent_id: id.into(),
+        },
+        Provider::Claude,
+        fx.room.clone(),
+        fx.now,
+    );
+    rec.description = Some(desc.into());
+    rec.agent_type = Some("general-purpose".into());
+    rec.model = Some("opus".into());
+    rec.shape = Some("background".into());
+    rec.started_at = fx.now - started_ago;
+    rec.last_seen = fx.now - seen_ago;
+    rec.finished_at = finished_ago.map(|d| fx.now - d);
+    assert!(fx.db.upsert_agent(&rec).unwrap(), "child {id} not written");
+}
+
+#[test]
+fn s4_router_map_shows_branch_rows_from_viewer_and_parent_views() {
+    let parent = "0c829848-lead-parent";
+    let fx = Fx::new(&[(parent, Provider::Claude)]);
+    let lead = fx.origin(parent);
+    let records = fx.keep().join("bridge-leads");
+    fs::create_dir_all(&records).unwrap();
+    fs::write(
+        records.join(blake3::hash(fx.room.as_bytes()).to_hex().as_str()),
+        json!({
+            "lead": lead,
+            "info": {"origin": lead, "harness": "Claude Code", "model": "Opus", "role": "lead",
+                     "label": "Claude Code (Opus)"},
+            "observers": {}, "since": fx.now, "ended": false, "handoff": "Fixture",
+            "pending": false, "closing_note": "", "launchers": {}
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    add_child(
+        &fx,
+        parent,
+        "aa65e075d7ae4fdf8",
+        "diagnose maayakaar-77 bridge",
+        60.,
+        10.,
+        None,
+    );
+    // A child done more than PANE_DONE_SECS ago must not show in map branches or header count.
+    add_child(
+        &fx,
+        parent,
+        "old_done_1",
+        "Expired child",
+        400.,
+        300.,
+        Some(200.),
+    );
+
+    for (who, sid) in [("viewer", VIEWER), ("parent", parent)] {
+        let mut home_limit_30 = None;
+        for rows_n in [30, 20] {
+            for theme in [Theme::Dark, Theme::Light] {
+                let mut pane = pane_at(&fx, sid, rows_n, theme);
+                let home = runs_at(&mut pane, rows_n, fx.now);
+                let limit = pane.instrument_metrics.as_ref().unwrap().limit;
+                if theme == Theme::Dark {
+                    if rows_n == 30 {
+                        home_limit_30 = Some(limit);
+                    } else {
+                        let limit_30 = home_limit_30.unwrap();
+                        assert!(
+                            limit < limit_30,
+                            "{who} 35x{rows_n} must render shorter than 35x30: {limit} vs {limit_30}"
+                        );
+                    }
+                }
+                assert_no_overlaps(&pane, &format!("{who}-home-35x{rows_n}-{theme:?}"));
+                let expected_home = if who == "parent" {
+                    "3 agents · 1 sub · 0 for Claude Code (Opus) · lead"
+                } else {
+                    "3 agents · 1 sub · 0 for Claude"
+                };
+                assert!(
+                    home.iter().any(|s| s == expected_home),
+                    "{who} 35x{rows_n} {theme:?}: Home header missing `{expected_home}`: {home:?}"
+                );
+
+                pane.key("g");
+                let bridge = runs_at(&mut pane, rows_n, fx.now);
+                assert_no_overlaps(&pane, &format!("{who}-bridge-35x{rows_n}-{theme:?}"));
+                assert!(
+                    bridge
+                        .iter()
+                        .any(|s| s == "3 agents · 1 sub · 0 waiting for you"),
+                    "{who} 35x{rows_n} {theme:?}: Bridge header missing `1 sub`: {bridge:?}"
+                );
+                let map = map_runs_above_lb(&pane);
+                let map_words: Vec<&str> = map.iter().map(|r| r.4.as_str()).collect();
+                assert!(
+                    map_words.iter().any(|s| {
+                        s.starts_with("└ Opus · ")
+                            && s.contains("diagnose maayakaar-77")
+                            && s.ends_with(" · 1m")
+                    }),
+                    "{who} 35x{rows_n} {theme:?}: branch row missing in router map: {map_words:?}"
+                );
+                assert!(
+                    !map_words.iter().any(|s| s.contains("Expired child")),
+                    "{who} 35x{rows_n} {theme:?}: expired child in map: {map_words:?}"
+                );
+                if rows_n == 30 {
+                    assert!(
+                        bridge
+                            .iter()
+                            .any(|s| s.starts_with(SUB) && s.contains("diagnose maayakaar-77")),
+                        "{who} 35x{rows_n} {theme:?}: Nodes detail row missing: {bridge:?}"
+                    );
+                }
+                kitty::set_cell_override(None);
+            }
+        }
+    }
+
+    // 3 live children under P: at most 2 branch rows + `└ +1 more`, header says `3 sub`.
+    add_child(&fx, parent, "b2", "Second worker", 120., 15., None);
+    add_child(&fx, parent, "b3", "Third worker", 180., 20., None);
+    let mut pane = pane_at(&fx, VIEWER, 30, Theme::Dark);
+    let home = runs(&mut pane, fx.now);
+    assert!(
+        home.iter().any(|s| s == "3 agents · 3 sub · 0 for Claude"),
+        "{home:?}"
+    );
+    pane.key("g");
+    let bridge = runs(&mut pane, fx.now);
+    assert_no_overlaps(&pane, "three-children-35x30");
+    assert!(
+        bridge
+            .iter()
+            .any(|s| s == "3 agents · 3 sub · 0 waiting for you"),
+        "{bridge:?}"
+    );
+    let map = map_runs_above_lb(&pane);
+    let branches: Vec<&str> = map
+        .iter()
+        .map(|r| r.4.as_str())
+        .filter(|s| s.starts_with("└ "))
+        .collect();
+    assert_eq!(branches.len(), 3, "2 rows + +1 more: {branches:?}");
+    assert_eq!(
+        branches
+            .iter()
+            .filter(|s| s.starts_with("└ Opus · "))
+            .count(),
+        2,
+        "{branches:?}"
+    );
+    assert!(branches.contains(&"└ +1 more"), "{branches:?}");
+    kitty::set_cell_override(None);
+}
+
+#[test]
+fn s4_four_peer_map_shows_branch_row_under_non_lead_peer() {
+    let peer_claude = "e06aaf1b-1111-2222-3333-444455556666";
+    let fx = Fx::new(&[
+        (peer_claude, Provider::Claude),
+        ("peer-codex", Provider::Codex),
+        ("peer-agy", Provider::Agy),
+    ]);
+    fx.viewer_leads();
+    add_child(
+        &fx,
+        peer_claude,
+        "aa65e075d7ae4fdf8",
+        "diagnose maayakaar-77 bridge very long description text",
+        60.,
+        10.,
+        None,
+    );
+
+    for rows_n in [30, 20] {
+        for theme in [Theme::Dark, Theme::Light] {
+            let mut pane = pane_at(&fx, VIEWER, rows_n, theme);
+            pane.key("g");
+            let _bridge = runs_at(&mut pane, rows_n, fx.now);
+            assert_no_overlaps(&pane, &format!("four-peer-35x{rows_n}-{theme:?}"));
+            let map = map_runs_above_lb(&pane);
+            let peer_x = map
+                .iter()
+                .find(|r| r.4 == "claude-e06a")
+                .map(|r| (r.0 + r.2) * 0.5)
+                .expect("claude-e06a peer caption");
+            let branch = map
+                .iter()
+                .find(|r| r.4.starts_with("└ Opus"))
+                .expect("branch row under non-lead peer");
+            let branch_x = (branch.0 + branch.2) * 0.5;
+            assert!(
+                branch.4.ends_with(" · 1m"),
+                "35x{rows_n} {theme:?}: age must never be elided: {:?}",
+                branch.4
+            );
+            assert!(
+                (branch_x - peer_x).abs() < 40.,
+                "35x{rows_n} {theme:?}: branch row ({branch_x:.1}) not under peer ({peer_x:.1}): {map:?}"
+            );
+            kitty::set_cell_override(None);
+        }
+    }
+}
+
+fn visible_turn_ids(runs: &[String]) -> BTreeSet<String> {
+    runs.iter()
+        .filter_map(|s| s.split_once("Keep turn "))
+        .filter_map(|(_, rest)| rest.split(|c: char| !c.is_ascii_digit()).next())
+        .filter(|n| !n.is_empty())
+        .map(|n| format!("t-keep-{n}"))
+        .collect()
+}
+
+fn add_decision_step(fx: &Fx, origin: &Origin, tid: &str, key: &str, at: f64) {
+    fx.db
+        .publish_in_turn(
+            PublishRequest {
+                room: fx.room.clone(),
+                origin: origin.clone(),
+                kind: ItemKind::Decision,
+                summary: format!("Decision {key}"),
+                data: json!({}),
+                to: None,
+                body: None,
+                enforce_body_cap: false,
+                trust: Trust::Observed,
+                event_key: key.to_owned(),
+                caused_by: None,
+                observed_at: at,
+                ttl_secs: None,
+            },
+            None,
+            tid,
+        )
+        .unwrap();
+}
+
+fn seed_keep_turn(fx: &Fx, origin: &Origin, k: usize, steps: usize, base_at: f64) -> String {
+    let tid = format!("t-keep-{k}");
+    let label = format!("Keep turn {k}");
+    fx.db
+        .begin_turn(&fx.room, origin, &tid, Some(&label), base_at)
+        .unwrap();
+    fx.db
+        .finish_turn(&fx.room, origin, &tid, None, base_at + 1.)
+        .unwrap();
+    for s in 1..=steps {
+        add_decision_step(
+            fx,
+            origin,
+            &tid,
+            &format!("{tid}-d{s}"),
+            base_at + 0.1 * s as f64,
+        );
+    }
+    tid
+}
+
+fn make_lead_fx() -> (Fx, &'static str, Origin) {
+    let parent = "0c829848-lead-parent";
+    let fx = Fx::new(&[(parent, Provider::Claude)]);
+    let lead = fx.origin(parent);
+    let records = fx.keep().join("bridge-leads");
+    fs::create_dir_all(&records).unwrap();
+    fs::write(
+        records.join(blake3::hash(fx.room.as_bytes()).to_hex().as_str()),
+        json!({
+            "lead": lead,
+            "info": {"origin": lead, "harness": "Claude Code", "model": "Opus", "role": "lead",
+                     "label": "Claude Code (Opus)"},
+            "observers": {}, "since": fx.now, "ended": false, "handoff": "Fixture",
+            "pending": false, "closing_note": "", "launchers": {}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    (fx, parent, lead)
+}
+
+fn assert_branch_budget(
+    rows_n: usize,
+    turns: &[(usize, usize)],
+    children: &[(&str, &str, f64, f64, Option<f64>)],
+    expect_summary: Option<&str>,
+    expect_branches: bool,
+) {
+    let (fx, parent, lead) = make_lead_fx();
+    for (idx, &(_, steps)) in turns.iter().enumerate() {
+        let k = idx + 1;
+        seed_keep_turn(&fx, &lead, k, steps, fx.now - 100. - (k as f64) * 10.);
+    }
+
+    let mut baselines = Vec::new();
+    for theme in [Theme::Dark, Theme::Light] {
+        let mut pane = pane_at(&fx, VIEWER, rows_n, theme);
+        pane.key("g");
+        let bridge = runs_at(&mut pane, rows_n, fx.now);
+        baselines.push(visible_turn_ids(&bridge));
+        kitty::set_cell_override(None);
+    }
+
+    for &(id, desc, started_ago, seen_ago, finished_ago) in children {
+        add_child(&fx, parent, id, desc, started_ago, seen_ago, finished_ago);
+    }
+
+    let expected_hdr = format!("3 agents · {} sub · 0 waiting for you", children.len());
+    for (t_idx, theme) in [Theme::Dark, Theme::Light].into_iter().enumerate() {
+        let mut pane = pane_at(&fx, VIEWER, rows_n, theme);
+        pane.key("g");
+        let bridge = runs_at(&mut pane, rows_n, fx.now);
+        assert_no_overlaps(&pane, &format!("budget-35x{rows_n}-{theme:?}"));
+        assert!(
+            bridge.iter().any(|s| s == &expected_hdr),
+            "35x{rows_n} {theme:?}: header missing `{expected_hdr}`: {bridge:?}"
+        );
+        let map_words: Vec<String> = map_runs_above_lb(&pane).into_iter().map(|r| r.4).collect();
+        if expect_branches {
+            if let Some(summary) = expect_summary {
+                assert!(
+                    map_words.iter().any(|s| s == summary),
+                    "35x{rows_n} {theme:?}: expected `{summary}` in map: {map_words:?}"
+                );
+                assert!(
+                    !map_words.iter().any(|s| s == "└ +1 more"),
+                    "35x{rows_n} {theme:?}: should be folded instead of +1 more: {map_words:?}"
+                );
+            }
+        } else {
+            assert!(
+                !map_words.iter().any(|s| s.starts_with("└ ")),
+                "35x{rows_n} {theme:?}: expected hidden branches to protect page 1 turns: {map_words:?}"
+            );
+        }
+        assert_eq!(
+            visible_turn_ids(&bridge),
+            baselines[t_idx],
+            "35x{rows_n} {theme:?}: visible turn IDs changed from pre-branch baseline"
+        );
+        kitty::set_cell_override(None);
+    }
+}
+
+#[test]
+fn s4_router_map_folds_branch_rows_to_keep_turns_on_first_screen() {
+    let three = [
+        ("c1", "First sub", 60., 10., None),
+        ("c2", "Second sub", 60., 10., None),
+        ("c3", "Third sub", 60., 10., None),
+    ];
+    assert_branch_budget(
+        30,
+        &[(1, 3), (2, 3), (3, 3), (4, 3), (5, 0)],
+        &three,
+        Some("└ 3 subs"),
+        true,
+    );
+    assert_branch_budget(20, &[(1, 1), (2, 3)], &three, Some("└ 3 subs"), true);
+}
+
+#[test]
+fn s4_single_child_drops_branch_row_instead_of_pushing_turn_off_page_1() {
+    let one = [("c1", "Single worker", 60., 10., None)];
+    assert_branch_budget(
+        30,
+        &[(1, 3), (2, 3), (3, 3), (4, 1), (5, 3)],
+        &one,
+        None,
+        false,
+    );
+    assert_branch_budget(20, &[(1, 1), (2, 0), (3, 3)], &one, None, false);
+}
+
+#[test]
+fn s4_multi_child_drops_to_hidden_when_folded_still_pushes_turn() {
+    let three = [
+        ("c1", "First sub", 60., 10., None),
+        ("c2", "Second sub", 60., 10., None),
+        ("c3", "Third sub", 60., 10., None),
+    ];
+    assert_branch_budget(
+        30,
+        &[(1, 3), (2, 3), (3, 2), (4, 0), (5, 3)],
+        &three,
+        None,
+        false,
+    );
+    assert_branch_budget(20, &[(1, 2), (2, 3)], &three, None, false);
+}
+
+#[test]
+fn s4_zero_turns_on_page_1_never_folds_branches_for_nodes() {
+    let fx = Fx::new(&[
+        ("peer-1", Provider::Claude),
+        ("peer-2", Provider::Codex),
+        ("peer-3", Provider::Agy),
+    ]);
+    fx.viewer_leads();
+    let origin = fx.origin(VIEWER);
+    seed_keep_turn(&fx, &origin, 1, 3, fx.now - 100.);
+    for (id, desc) in [("c1", "First"), ("c2", "Second"), ("c3", "Third")] {
+        add_child(&fx, VIEWER, id, desc, 60., 10., None);
+    }
+
+    for theme in [Theme::Dark, Theme::Light] {
+        let mut pane = pane_at(&fx, VIEWER, 20, theme);
+        pane.key("g");
+        let bridge = runs_at(&mut pane, 20, fx.now);
+        assert_no_overlaps(&pane, &format!("zero-turns-35x20-{theme:?}"));
+        assert!(
+            visible_turn_ids(&bridge).is_empty(),
+            "35x20 {theme:?}: fixture expects 0 turns on page 1: {bridge:?}"
+        );
+        let map_words: Vec<String> = map_runs_above_lb(&pane).into_iter().map(|r| r.4).collect();
+        assert!(
+            map_words.iter().any(|s| s == "└ +1 more")
+                && map_words.iter().any(|s| s.starts_with("└ Opus · ")),
+            "35x20 {theme:?}: 0 turns on page 1 must stay Full instead of folding for Nodes: {map_words:?}"
+        );
+        kitty::set_cell_override(None);
+    }
+}
+
+#[test]
+fn s4_crowded_room_header_counts_folded_parent_subagents() {
+    let fx = Fx::new(&[
+        ("peer-1", Provider::Claude),
+        ("peer-2", Provider::Claude),
+        ("peer-3", Provider::Claude),
+        ("peer-agy", Provider::Agy),
+    ]);
+    fx.viewer_leads();
+    model_transcript(&fx, "peer-1", "claude-opus-4-5");
+    model_transcript(&fx, "peer-2", "claude-sonnet-4-5");
+    model_transcript(&fx, "peer-3", "claude-haiku-4-5");
+    add_child(
+        &fx,
+        "peer-agy",
+        "folded-c1",
+        "Folded parent worker",
+        60.,
+        10.,
+        None,
+    );
+
+    for theme in [Theme::Dark, Theme::Light] {
+        let mut pane = pane_at(&fx, VIEWER, 30, theme);
+        let home = runs_at(&mut pane, 30, fx.now);
+        assert!(
+            home.iter().any(|s| s.contains("+1 more")),
+            "{theme:?}: expected 6th peer folded into +1 more: {home:?}"
+        );
+        assert!(
+            home.iter().any(|s| s.contains("agents · 1 sub · ")),
+            "{theme:?}: Home header dropped folded parent's sub count: {home:?}"
+        );
+        pane.key("g");
+        let bridge = runs_at(&mut pane, 30, fx.now);
+        assert!(
+            bridge
+                .iter()
+                .any(|s| s.ends_with("agents · 1 sub · 0 waiting for you")),
+            "{theme:?}: Bridge header dropped folded parent's sub count: {bridge:?}"
+        );
+        kitty::set_cell_override(None);
+    }
+}
+
+#[test]
+fn s4_folded_caption_is_state_neutral_for_done_children() {
+    let done_two = [
+        ("d1", "Finished first", 90., 30., Some(30.)),
+        ("d2", "Finished second", 90., 30., Some(30.)),
+    ];
+    assert_branch_budget(
+        30,
+        &[(1, 3), (2, 3), (3, 2), (4, 0), (5, 3)],
+        &done_two,
+        Some("└ 2 subs"),
+        true,
+    );
+}
+
+#[test]
+fn s4_four_peer_branch_fits_long_custom_model_cjk_and_zwj_within_column() {
+    let peer_claude = "e06aaf1b-1111-2222-3333-444455556666";
+    let fx = Fx::new(&[
+        (peer_claude, Provider::Claude),
+        ("peer-codex", Provider::Codex),
+        ("peer-agy", Provider::Agy),
+    ]);
+    fx.viewer_leads();
+
+    let mut custom = AgentRecord::new(
+        AgentKey {
+            parent_session: peer_claude.into(),
+            agent_id: "long_model_1".into(),
+        },
+        Provider::Claude,
+        fx.room.clone(),
+        fx.now,
+    );
+    custom.model = Some("SuperLongCustomEnterpriseModelName2026".into());
+    custom.started_at = fx.now - 60.;
+    custom.last_seen = fx.now - 10.;
+    assert!(fx.db.upsert_agent(&custom).unwrap());
+
+    let zwj_desc = "診断👩‍💻👨‍👩‍👧長い説明テキスト";
+    add_child(&fx, peer_claude, "zwj_cjk_2", zwj_desc, 60., 10., None);
+
+    for rows_n in [30, 20] {
+        for theme in [Theme::Dark, Theme::Light] {
+            let mut pane = pane_at(&fx, VIEWER, rows_n, theme);
+            pane.key("g");
+            let _ = runs_at(&mut pane, rows_n, fx.now);
+            assert_no_overlaps(&pane, &format!("four-peer-bounds-35x{rows_n}-{theme:?}"));
+            let map = map_runs_above_lb(&pane);
+            let peer_x = map
+                .iter()
+                .find(|r| r.4 == "claude-e06a")
+                .map(|r| (r.0 + r.2) * 0.5)
+                .expect("claude-e06a peer caption");
+            let col_w = map
+                .iter()
+                .filter(|r| r.4 == "Codex" || r.4 == "AGY")
+                .map(|r| ((r.0 + r.2) * 0.5 - peer_x).abs())
+                .reduce(f32::min)
+                .expect("adjacent peer center");
+            let col_left = peer_x - col_w * 0.5;
+            let col_right = peer_x + col_w * 0.5;
+
+            let peer_branches: Vec<_> = map
+                .iter()
+                .filter(|r| {
+                    r.4.starts_with("└ ") && (((r.0 + r.2) * 0.5) - peer_x).abs() < col_w * 0.5
+                })
+                .collect();
+            assert_eq!(peer_branches.len(), 2, "{peer_branches:?}");
+            for run in &peer_branches {
+                assert!(
+                    run.0 >= col_left - 0.5 && run.2 <= col_right + 0.5,
+                    "35x{rows_n} {theme:?}: `{}` ({:.1}..{:.1}) > [{col_left:.1}..{col_right:.1}]",
+                    run.4,
+                    run.0,
+                    run.2
+                );
+                assert!(
+                    run.4.ends_with(" · 1m"),
+                    "35x{rows_n} {theme:?}: age elided in {:?}",
+                    run.4
+                );
+            }
+            assert!(
+                peer_branches
+                    .iter()
+                    .any(|r| r.4.starts_with("└ SuperLong") && r.4.contains('…')),
+                "35x{rows_n} {theme:?}: expected elided custom model row: {peer_branches:?}"
+            );
+            let cjk_row = peer_branches
+                .iter()
+                .find(|r| r.4.starts_with("└ Opus · "))
+                .expect("CJK/ZWJ branch row");
+            if let Some(prefix) = cjk_row
+                .4
+                .strip_prefix("└ Opus · ")
+                .and_then(|s| s.strip_suffix("… · 1m"))
+            {
+                assert!(zwj_desc.starts_with(prefix), "unexpected cut: {prefix:?}");
+                let next = zwj_desc[prefix.len()..].chars().next();
+                assert!(
+                    !prefix.ends_with('\u{200D}') && next != Some('\u{200D}'),
+                    "35x{rows_n} {theme:?}: split inside ZWJ cluster at {prefix:?} ({:?})",
+                    cjk_row.4
+                );
+            }
+            kitty::set_cell_override(None);
+        }
+    }
 }

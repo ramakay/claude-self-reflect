@@ -1,7 +1,11 @@
 //! Four cached flash frames and a one-second cooldown shared by the whole pane.
-use super::super::bridge_view::{BridgeLane, BridgeRow, BridgeSnapshot};
+use super::super::bridge_view::{children, BridgeLane, BridgeRow, BridgeSnapshot};
 use super::super::render::{
-    bridge_card, instrument::Composition, kitty::Placement, node_map, raster, theme::Theme,
+    bridge_card, bridge_section,
+    instrument::{Composition, DRILL_LINE},
+    kitty::Placement,
+    node_map, raster,
+    theme::Theme,
 };
 use super::Pane;
 use std::time::Duration;
@@ -23,6 +27,7 @@ struct Scene {
     cell: (u32, u32),
     theme: Theme,
     page: bool,
+    branch_mode: children::BranchMode,
     left: f32,
     width: f32,
 }
@@ -34,7 +39,12 @@ impl Scene {
 
     fn node_center(&self, index: usize) -> Point {
         if self.page {
-            node_map::node_center(&self.bridge, self.top + node_map::PAGE_INSET, index)
+            node_map::node_center_with(
+                &self.bridge,
+                self.top + node_map::PAGE_INSET,
+                index,
+                self.branch_mode,
+            )
         } else {
             bridge_card::node_center(&self.bridge, self.top, index)
         }
@@ -53,7 +63,11 @@ impl Scene {
         let start = self.node_center(from);
         let end = self.node_center(to);
         let bus = if self.page {
-            node_map::bus_y(self.top + node_map::PAGE_INSET)
+            node_map::bus_y_with(
+                &self.bridge,
+                self.top + node_map::PAGE_INSET,
+                self.branch_mode,
+            )
         } else {
             start.1
         };
@@ -354,6 +368,11 @@ impl Pane {
         let m = self.instrument_metrics.as_ref()?;
         let title = if page { "Bridge" } else { bridge_card::TITLE };
         let card = m.cards.iter().find(|r| r.title == title)?;
+        let branch_mode = if page {
+            bridge_section::branch_mode(&bridge, card.height, DRILL_LINE)
+        } else {
+            children::BranchMode::Full
+        };
         Some(Scene {
             bridge,
             top: card.top,
@@ -362,6 +381,7 @@ impl Pane {
             cell: super::super::render::kitty::cell_size(),
             theme: self.theme,
             page,
+            branch_mode,
             left: m.content_left,
             width: m.content_width,
         })
