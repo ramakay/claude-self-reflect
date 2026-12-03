@@ -266,9 +266,34 @@ pub fn git(w: &Path, args: &[&str]) -> Result<String> {
     gates::output(&mut cmd)
 }
 pub fn identity(w: &Path, keep: &Path, explicit: Option<&str>) -> Result<(String, Origin)> {
+    let db = BridgeStore::open(&store::default_path(keep))?;
+    identity_with_store(w, &db, explicit)
+}
+
+pub fn identity_with_store(
+    w: &Path,
+    db: &BridgeStore,
+    explicit: Option<&str>,
+) -> Result<(String, Origin)> {
+    identity_inner(w, db, explicit, false)
+}
+
+pub fn identity_read_only(
+    w: &Path,
+    db: &BridgeStore,
+    explicit: Option<&str>,
+) -> Result<(String, Origin)> {
+    identity_inner(w, db, explicit, true)
+}
+
+fn identity_inner(
+    w: &Path,
+    db: &BridgeStore,
+    explicit: Option<&str>,
+    read_only: bool,
+) -> Result<(String, Origin)> {
     let (room, worktree) = scope::resolve_room(w, Instant::now() + crate::process::GIT_TIMEOUT)
         .context("worktree has no bridge room")?;
-    let db = BridgeStore::open(&store::default_path(keep))?;
     let origin = if let Some(spec) = explicit {
         let (provider, session) = spec.split_once(':').context("expected provider:session")?;
         valid_name(session)?;
@@ -300,7 +325,12 @@ pub fn identity(w: &Path, keep: &Path, explicit: Option<&str>) -> Result<(String
         }
         origin
     } else {
-        match scope::bind_mcp(&db) {
+        let bind = if read_only {
+            scope::lookup_mcp(db)
+        } else {
+            scope::bind_mcp(db)
+        };
+        match bind {
             scope::BindResult::Bound(b) if b.room == room => b.origin,
             _ => anyhow::bail!(
                 "no enrolled provider ancestor in this room; specify --lead provider:session"

@@ -294,7 +294,7 @@ pub struct RoomSnapshot {
 /// Thread-safe handle to `<keep>/bridge.db`.
 pub struct BridgeStore {
     path: PathBuf,
-    conn: Mutex<Connection>,
+    conn: Mutex<read_only::OwnedConn>,
 }
 
 fn enable_wal(conn: &Connection, busy: Duration) -> Result<()> {
@@ -477,7 +477,7 @@ impl BridgeStore {
         tighten_db_files(path);
         Ok(Self {
             path: path.to_path_buf(),
-            conn: Mutex::new(conn),
+            conn: Mutex::new(read_only::OwnedConn::live(conn)),
         })
     }
 
@@ -487,7 +487,7 @@ impl BridgeStore {
 
     pub(super) fn with_conn<T>(&self, f: impl FnOnce(&mut Connection) -> Result<T>) -> Result<T> {
         let mut guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        f(&mut guard)
+        f(&mut guard.conn)
     }
 
     /// Return whether this join enrolled or refreshed the session.
@@ -1454,13 +1454,7 @@ impl BridgeStore {
                 params![now],
                 |r| r.get(0),
             )?;
-            let pending: i64 = conn.query_row(
-                "SELECT COUNT(*) FROM bridge_inbox b
-                 JOIN bridge_items i ON i.id = b.item_id
-                 WHERE i.expires_at > ?1 AND i.observed_at > ?2 AND b.state IN ('pending', 'pushed')",
-                params![now, now - PUSH_WINDOW_SECS],
-                |r| r.get(0),
-            )?;
+            let pending = read_only::count_pending(conn, now, &dead, persisted)?;
             Ok((
                 (sessions as usize, items as usize, pending as usize),
                 dead,
@@ -1548,8 +1542,8 @@ fn reap_dead_sessions_conn(
     now: f64,
 ) -> Result<(Vec<String>, bool)> {
     let dead = collect_dead_pid_sessions(conn, room)?;
-    if dead.is_empty() {
-        return Ok((dead, true));
+    if dead.is_empty() || conn.is_readonly("main").unwrap_or(false) {
+        return Ok((dead, false));
     }
     match conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) {
         Ok(tx) => {
@@ -1967,7 +1961,8 @@ pub(crate) use history::PullOptions;
 mod presence;
 pub use presence::Mode;
 #[allow(unused_imports)] // For S2's "you are here" and the CLI; no engine reader yet.
-pub(crate) use presence::{read_presence, Presence};
+pub(crate) use presence::{read_presence, read_presence_conn, Presence};
+mod read_only;
 #[path = "store_retention.rs"]
 pub(super) mod retention;
 #[path = "store_room.rs"]

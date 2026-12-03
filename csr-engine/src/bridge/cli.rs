@@ -299,8 +299,12 @@ fn run_status(keep: &std::path::Path, cwd: Option<&std::path::Path>, as_json: bo
         serde_json::Value::Null
     };
 
-    let (sessions, items, pending, stop_blocks, room_peers) = if db_path.exists() {
-        let store = BridgeStore::open(&db_path)?;
+    let store = if db_path.exists() {
+        Some(BridgeStore::open_read_only(&db_path)?)
+    } else {
+        None
+    };
+    let (sessions, items, pending, stop_blocks, room_peers) = if let Some(store) = &store {
         let (s, i, p) = store.summary_stats(now)?;
         let sb = store.total_stop_blocks(None)?;
         let peers = match &room {
@@ -321,11 +325,9 @@ fn run_status(keep: &std::path::Path, cwd: Option<&std::path::Path>, as_json: bo
         let rec = super::lead::record(keep, r).ok().flatten();
         let seat = super::lead::seat::read(keep, r).ok().flatten();
         let view = rec.as_ref().and_then(|rec| {
-            db_path
-                .exists()
-                .then(|| BridgeStore::open_for_hook(&db_path).ok())
-                .flatten()
-                .and_then(|db| super::standing::of_record_in(keep, &db, r, rec, now).ok())
+            store
+                .as_ref()
+                .and_then(|db| super::standing::of_record_in(keep, db, r, rec, now).ok())
         });
         (view, rec, seat)
     } else {

@@ -436,19 +436,21 @@ pub(crate) fn ps_line(row: &Value) -> String {
 }
 
 /// Every room's children for `bridge ps`, or none when there is no database. Never creates
-/// `bridge.db` and never fails the command.
-pub(crate) fn ps_rows(keep: &Path, now: f64) -> Vec<Value> {
+/// `bridge.db`.
+pub(crate) fn ps_rows(keep: &Path, now: f64) -> anyhow::Result<Vec<Value>> {
     let db = store::default_path(keep);
-    if !db.exists() {
-        return Vec::new();
+    if !db.try_exists()? {
+        return Ok(Vec::new());
     }
     // A CLI, not a hook: wait the normal 500 ms for a busy lock rather than print no children.
-    let Ok(store) = store::BridgeStore::open(&db) else {
-        return Vec::new();
-    };
-    agents::scan_claude(keep, &store, None, now);
-    store
-        .room_agents(None, now)
-        .map(|records| records.iter().map(|rec| ps_row(rec, now)).collect())
-        .unwrap_or_default()
+    if let Ok(store) = store::BridgeStore::open(&db) {
+        if !store.is_read_only() && agents::scan_claude_for_ps(keep, &store, now)? {
+            let records = store.room_agents(None, now)?;
+            return Ok(records.iter().map(|rec| ps_row(rec, now)).collect());
+        }
+    }
+    let store = store::BridgeStore::open_read_only(&db)?;
+    let scanned = agents::discover_claude(keep, &store, None, now)?;
+    let merged = store.merge_scanned_agents(scanned, now)?;
+    Ok(merged.iter().map(|rec| ps_row(rec, now)).collect())
 }

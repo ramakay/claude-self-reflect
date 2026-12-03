@@ -1004,7 +1004,7 @@ pub fn run_cli(keep: &Path, cwd: Option<&Path>, session: Option<&str>, json: boo
     let db_path = store::default_path(keep);
     let members = match &room {
         Some(room) if db_path.exists() => {
-            let db = BridgeStore::open_for_hook(&db_path)?;
+            let db = BridgeStore::open_read_only(&db_path)?;
             roster(keep, &db, room, viewer, now)?
         }
         _ if !viewer.session.is_empty() => vec![solo(&home_of(keep), viewer)],

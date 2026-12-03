@@ -163,12 +163,12 @@ pub(crate) fn gather(
     opts: &GatherOpts<'_>,
 ) -> Result<Vec<Candidate>> {
     let sessions = load_room_sessions(db, room)?;
-    let presence_map: HashMap<String, store::Presence> =
-        store::read_presence(&store::default_path(keep), room)
-            .unwrap_or_default()
-            .into_iter()
-            .map(|p| (p.session.clone(), p))
-            .collect();
+    let presence_map: HashMap<String, store::Presence> = db
+        .with_conn(|c| store::read_presence_conn(c, room))
+        .unwrap_or_default()
+        .into_iter()
+        .map(|p| (p.session.clone(), p))
+        .collect();
     let lead_rec = super::record(keep, room)?;
     let seat_enabled = seat::seat_enabled();
     let seat_rec = if seat_enabled {
