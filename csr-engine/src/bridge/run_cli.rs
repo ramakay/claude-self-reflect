@@ -500,14 +500,12 @@ pub(super) fn run_with_message_io(
             for row in &rows {
                 if !as_json {
                     println!(
-                        "{} {} pid={} {} ({}s) room_lead={} {} launched_by={} {} sandbox_bypasses={} {}",
+                        "{} {} pid={} {} ({}s) lead={} {} sandbox_bypasses={} {}",
                         row["lane"].as_str().unwrap_or(""),
                         row["run"].as_str().unwrap_or(""),
                         row["pid"],
                         row["state"],
                         row["age_secs"],
-                        row["lead_label"].as_str().unwrap_or(""),
-                        row["lead"]["session"].as_str().unwrap_or(""),
                         row["launcher_label"].as_str().unwrap_or(""),
                         row["launcher"]["session"].as_str().unwrap_or(""),
                         row["sandbox_bypasses"],
