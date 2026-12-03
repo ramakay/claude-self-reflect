@@ -1093,11 +1093,39 @@ fn room_brief_uses_claude_transcript_rename_when_no_registry_file() {
         db.note_presence(&o.session, Mode::Interactive, true, now - 5.)
             .unwrap();
     }
-    let block = build(&keep, &db, ROOM, &viewer, Mode::Interactive, now)
+    super::super::team::reset_transcript_counters();
+    let cold_block = build(&keep, &db, ROOM, &viewer, Mode::Interactive, now)
         .unwrap()
         .expect("a brief is due");
+    let (cold_walks, cold_reads, _) = super::super::team::transcript_counters();
+    assert_eq!(cold_walks, 0, "brief must never walk transcript dirs");
+    assert_eq!(cold_reads, 0, "cold brief must not read transcripts");
+    assert!(
+        cold_block.contains("You: claude-a07f (Claude Code, a07ff42f)"),
+        "cold brief without registry must fall back without walking: {cold_block}"
+    );
+
+    // Non-hook path populates the process cache once.
+    super::super::team::reset_transcript_counters();
+    assert_eq!(
+        super::super::team::claude_transcript_titles(&keep, viewer_sid),
+        (Some("rename-from-transcript".into()), None)
+    );
+    let (warm_walks, warm_reads, _) = super::super::team::transcript_counters();
+    assert_eq!(warm_walks, 1);
+    assert_eq!(warm_reads, 1);
+
+    // Warm hook brief uses the cached transcript rename without walking or reading.
+    super::super::team::reset_transcript_counters();
+    let data = view(&keep, &db, ROOM, &viewer, Mode::Interactive, now)
+        .unwrap()
+        .expect("brief view");
+    let block = render(&data);
+    let (hit_walks, hit_reads, _) = super::super::team::transcript_counters();
+    assert_eq!(hit_walks, 0, "warm brief must do zero directory walks");
+    assert_eq!(hit_reads, 0, "warm brief hit must do zero file reads");
     assert!(
         block.contains("You: rename-from-transcript (Claude Code, a07ff42f)"),
-        "brief must read transcript /rename when registry file is absent: {block}"
+        "warm brief must use cached transcript /rename when registry file is absent: {block}"
     );
 }

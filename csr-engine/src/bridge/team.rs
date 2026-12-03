@@ -331,8 +331,43 @@ pub fn fallback_name(provider: Provider, session: &str) -> String {
     format!("{word}-{id}")
 }
 
-type TranscriptTitlesCache =
-    HashMap<PathBuf, ((SystemTime, u64), (Option<String>, Option<String>))>;
+const TRANSCRIPT_TAIL_CAP_BYTES: u64 = 256 * 1024;
+
+type TitlePair = (Option<String>, Option<String>);
+
+#[derive(Clone)]
+struct TranscriptTitleEntry {
+    path: PathBuf,
+    mtime: SystemTime,
+    len: u64,
+    offset: u64,
+    titles: TitlePair,
+}
+
+type TranscriptTitlesCache = HashMap<(PathBuf, String), TranscriptTitleEntry>;
+
+#[cfg(test)]
+std::thread_local! {
+    static TRANSCRIPT_DIR_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static TRANSCRIPT_FILE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static TRANSCRIPT_BYTES_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_transcript_counters() {
+    TRANSCRIPT_DIR_WALKS.with(|c| c.set(0));
+    TRANSCRIPT_FILE_READS.with(|c| c.set(0));
+    TRANSCRIPT_BYTES_READ.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn transcript_counters() -> (usize, usize, usize) {
+    (
+        TRANSCRIPT_DIR_WALKS.with(|c| c.get()),
+        TRANSCRIPT_FILE_READS.with(|c| c.get()),
+        TRANSCRIPT_BYTES_READ.with(|c| c.get()),
+    )
+}
 
 fn transcript_titles_cache() -> &'static Mutex<TranscriptTitlesCache> {
     static CACHE: OnceLock<Mutex<TranscriptTitlesCache>> = OnceLock::new();
@@ -343,6 +378,8 @@ fn find_claude_transcript(keep: &Path, session: &str) -> Option<PathBuf> {
     if !crate::companion::paths::valid_id(session) {
         return None;
     }
+    #[cfg(test)]
+    TRANSCRIPT_DIR_WALKS.with(|c| c.set(c.get() + 1));
     let home = home_of(keep);
     let mut dirs = Vec::new();
     if !home.as_os_str().is_empty() {
@@ -362,12 +399,7 @@ fn find_claude_transcript(keep: &Path, session: &str) -> Option<PathBuf> {
     })
 }
 
-fn parse_claude_transcript_titles(path: &Path) -> (Option<String>, Option<String>) {
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return (None, None);
-    };
-    let mut rename: Option<String> = None;
-    let mut ai_title: Option<String> = None;
+fn parse_transcript_lines(text: &str, titles: &mut TitlePair) {
     for line in text.lines() {
         if !line.contains("custom-title") && !line.contains("ai-title") {
             continue;
@@ -378,50 +410,145 @@ fn parse_claude_transcript_titles(path: &Path) -> (Option<String>, Option<String
         match v["type"].as_str() {
             Some("custom-title") => {
                 if let Some(t) = v["customTitle"].as_str().and_then(clean_name) {
-                    rename = Some(t);
+                    titles.0 = Some(t);
                 }
             }
             Some("ai-title") => {
                 if let Some(t) = v["aiTitle"].as_str().and_then(clean_name) {
-                    ai_title = Some(t);
+                    titles.1 = Some(t);
                 }
             }
             _ => {}
         }
     }
-    (rename, ai_title)
 }
 
+fn read_transcript_tail(
+    path: &Path,
+    start_offset: u64,
+    len: u64,
+    initial: TitlePair,
+) -> Option<(u64, TitlePair)> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let capped_start = len.saturating_sub(TRANSCRIPT_TAIL_CAP_BYTES);
+    let actual_start = start_offset.max(capped_start);
+    let mut file = std::fs::File::open(path).ok()?;
+    file.seek(SeekFrom::Start(actual_start)).ok()?;
+    let mut buf = Vec::new();
+    file.take(TRANSCRIPT_TAIL_CAP_BYTES)
+        .read_to_end(&mut buf)
+        .ok()?;
+    #[cfg(test)]
+    {
+        TRANSCRIPT_FILE_READS.with(|c| c.set(c.get() + 1));
+        TRANSCRIPT_BYTES_READ.with(|c| c.set(c.get() + buf.len()));
+    }
+    let raw = String::from_utf8_lossy(&buf);
+    let text = if actual_start > start_offset {
+        raw.split_once('\n').map_or("", |(_, rest)| rest)
+    } else {
+        &raw
+    };
+    let mut titles = initial;
+    parse_transcript_lines(text, &mut titles);
+    let next_offset = if let Some(pos) = buf.iter().rposition(|&b| b == b'\n') {
+        actual_start + (pos as u64) + 1
+    } else if (buf.len() as u64) >= TRANSCRIPT_TAIL_CAP_BYTES {
+        actual_start + buf.len() as u64
+    } else {
+        actual_start
+    };
+    Some((next_offset, titles))
+}
+
+fn claude_transcript_titles_inner(
+    keep: &Path,
+    session: &str,
+    allow_walk: bool,
+) -> (Option<String>, Option<String>) {
+    if !crate::companion::paths::valid_id(session) {
+        return (None, None);
+    }
+    let key = (keep.to_path_buf(), session.to_owned());
+    let cached = {
+        let cache = transcript_titles_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        cache.get(&key).cloned()
+    };
+    if let Some(entry) = cached {
+        if let Some((mtime, len)) = stamp(&entry.path) {
+            if mtime == entry.mtime && len == entry.len {
+                return entry.titles;
+            }
+            let (start, base_titles) = if len > entry.len && entry.offset <= len {
+                (entry.offset, entry.titles.clone())
+            } else {
+                (0, (None, None))
+            };
+            if let Some((offset, titles)) =
+                read_transcript_tail(&entry.path, start, len, base_titles)
+            {
+                let updated = TranscriptTitleEntry {
+                    path: entry.path,
+                    mtime,
+                    len,
+                    offset,
+                    titles: titles.clone(),
+                };
+                transcript_titles_cache()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(key, updated);
+                return titles;
+            }
+        }
+        transcript_titles_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&key);
+    }
+    if !allow_walk {
+        return (None, None);
+    }
+    let Some(path) = find_claude_transcript(keep, session) else {
+        return (None, None);
+    };
+    let Some((mtime, len)) = stamp(&path) else {
+        return (None, None);
+    };
+    let Some((offset, titles)) = read_transcript_tail(&path, 0, len, (None, None)) else {
+        return (None, None);
+    };
+    let entry = TranscriptTitleEntry {
+        path,
+        mtime,
+        len,
+        offset,
+        titles: titles.clone(),
+    };
+    transcript_titles_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(key, entry);
+    titles
+}
+
+#[cfg(test)]
 pub(crate) fn claude_transcript_titles(
     keep: &Path,
     session: &str,
 ) -> (Option<String>, Option<String>) {
-    let Some(path) = find_claude_transcript(keep, session) else {
-        return (None, None);
-    };
-    let Some(now) = stamp(&path) else {
-        return (None, None);
-    };
-    let mut cache = transcript_titles_cache()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    if let Some((at, titles)) = cache.get(&path) {
-        if *at == now {
-            return titles.clone();
-        }
-    }
-    let titles = parse_claude_transcript_titles(&path);
-    cache.insert(path, (now, titles.clone()));
-    titles
+    claude_transcript_titles_inner(keep, session, true)
 }
 
-/// Like [`name_of`], falling back to the session's Claude transcript `/rename` / `ai-title`
-/// when `titles` is empty and no session registry file exists. Never fails.
-pub(crate) fn name_of_in_keep(
+fn name_of_in_keep_inner(
     keep: &Path,
     provider: Provider,
     session: &str,
     titles: Titles<'_>,
+    allow_walk: bool,
 ) -> (String, &'static str) {
     let home = home_of(keep);
     if provider == Provider::Claude
@@ -429,7 +556,7 @@ pub(crate) fn name_of_in_keep(
         && titles.ai_title.is_none()
         && claude_registry_name(&home, session).is_none()
     {
-        let (rename, ai_title) = claude_transcript_titles(keep, session);
+        let (rename, ai_title) = claude_transcript_titles_inner(keep, session, allow_walk);
         return name_of(
             &home,
             provider,
@@ -441,6 +568,27 @@ pub(crate) fn name_of_in_keep(
         );
     }
     name_of(&home, provider, session, titles)
+}
+
+/// Like [`name_of`], falling back to the session's Claude transcript `/rename` / `ai-title`
+/// when `titles` is empty and no session registry file exists. Never fails.
+pub(crate) fn name_of_in_keep(
+    keep: &Path,
+    provider: Provider,
+    session: &str,
+    titles: Titles<'_>,
+) -> (String, &'static str) {
+    name_of_in_keep_inner(keep, provider, session, titles, true)
+}
+
+/// Cache-only variant of [`name_of_in_keep`] for hot hook paths: never walks transcript dirs.
+pub(crate) fn name_of_in_keep_cached(
+    keep: &Path,
+    provider: Provider,
+    session: &str,
+    titles: Titles<'_>,
+) -> (String, &'static str) {
+    name_of_in_keep_inner(keep, provider, session, titles, false)
 }
 
 /// A session's name and where it came from. Never fails.
@@ -827,6 +975,28 @@ pub fn roster(
     viewer: Viewer<'_>,
     now: f64,
 ) -> Result<Vec<TeamMember>> {
+    roster_with_walk(keep, db, room, viewer, now, true)
+}
+
+/// Cache-only variant of [`roster`] for hot hook paths: never walks transcript dirs.
+pub(crate) fn roster_cached(
+    keep: &Path,
+    db: &BridgeStore,
+    room: &str,
+    viewer: Viewer<'_>,
+    now: f64,
+) -> Result<Vec<TeamMember>> {
+    roster_with_walk(keep, db, room, viewer, now, false)
+}
+
+fn roster_with_walk(
+    keep: &Path,
+    db: &BridgeStore,
+    room: &str,
+    viewer: Viewer<'_>,
+    now: f64,
+    allow_walk: bool,
+) -> Result<Vec<TeamMember>> {
     let me = bare(viewer.session);
     let peers = db
         .with_conn(|c| store::room_peers(c, room, now))?
@@ -880,7 +1050,7 @@ pub fn roster(
         busy: busy_sessions(db, room),
     };
     let facts = |provider: Provider, session: &str, titles: Titles<'_>| {
-        let (name, source) = name_of_in_keep(keep, provider, session, titles);
+        let (name, source) = name_of_in_keep_inner(keep, provider, session, titles, allow_walk);
         let (ctx_percent, model) = match provider {
             Provider::Claude => (
                 claude_ctx(keep, session, now),

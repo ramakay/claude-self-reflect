@@ -219,8 +219,13 @@ impl Party {
     }
 
     fn named(keep: &Path, provider: Provider, session: &str, label: String) -> Self {
-        let raw =
-            super::team::name_of_in_keep(keep, provider, session, super::team::Titles::default()).0;
+        let raw = super::team::name_of_in_keep_cached(
+            keep,
+            provider,
+            session,
+            super::team::Titles::default(),
+        )
+        .0;
         Self {
             provider,
             session: session.to_owned(),
@@ -635,7 +640,7 @@ pub(crate) fn view(
             })
             .collect(),
         asks: owner_asks(db, room, &workers, MAX_ASKS)?,
-        team: super::team::roster(
+        team: super::team::roster_cached(
             keep,
             db,
             room,
