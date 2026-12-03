@@ -1824,19 +1824,32 @@ fn s4_review_codex_shared_host_prompt_only_session_end_neon_work_and_tail() {
 
     // 3. Rollout tailer captures activity for an active inherited session (outside git repo).
     fs::write(outside.join("notes.md"), "fn a() {}\n").unwrap();
+    let launcher = ProcInfo {
+        pid: u32::MAX,
+        ppid: 0,
+        started_at_us: 1,
+        comm: "claude".into(),
+    };
     store::explicit_join(
         &store,
         &room_a,
         &Origin {
-            provider: Provider::Codex,
-            session: "codex-tail-outside".into(),
-            worktree: outside
-                .canonicalize()
-                .unwrap()
-                .to_string_lossy()
-                .into_owned(),
+            provider: Provider::Claude,
+            session: "tail-launcher".into(),
+            worktree: wt_a.clone(),
         },
-        Some((me.pid, me.started_at_us)),
+        Some((launcher.pid, launcher.started_at_us)),
+        now + 4.5,
+    )
+    .unwrap();
+    let mut worker = me.clone();
+    worker.comm = "codex".into();
+    handle_hook_with_chain(
+        &keep,
+        "session-start",
+        &codex_root_hook(&outside, "codex-tail-outside", "codex_exec"),
+        &[worker, launcher],
+        &mut Vec::new(),
         now + 4.5,
     )
     .unwrap();
@@ -1918,3 +1931,6 @@ mod review3;
 
 #[path = "support/bridge_codex_r4.rs"]
 mod review4;
+
+#[path = "support/bridge_codex_r4_remove.rs"]
+mod review4_remove;

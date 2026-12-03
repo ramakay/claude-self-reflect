@@ -216,11 +216,39 @@ fn is_git_dir(dir: &Path) -> bool {
         || (dir.join("HEAD").is_file() && dir.join("objects").is_dir() && dir.join("refs").is_dir())
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct RoomBinding {
+    pub room: String,
+    pub worktree: String,
+    pub parent_root: Option<String>,
+}
+
+impl RoomBinding {
+    pub(crate) fn direct((room, worktree): (String, String)) -> Self {
+        Self {
+            room,
+            worktree,
+            parent_root: None,
+        }
+    }
+
+    pub(crate) fn into_location(self) -> (String, String) {
+        (self.room, self.worktree)
+    }
+}
+
+fn room_still_resolves(keep: &Path, root: &str, room: &str, deadline: Instant) -> bool {
+    Instant::now() < deadline
+        && Path::new(root).is_dir()
+        && resolve_room_in(keep, Path::new(root), deadline).is_some_and(|(id, _)| id == room)
+}
+
 fn parent_room_from_chain(
+    keep: &Path,
     store: &BridgeStore,
     ancestors: &[ProcInfo],
     deadline: Instant,
-) -> Option<String> {
+) -> Option<(String, String)> {
     for proc in ancestors {
         if Instant::now() >= deadline {
             return None;
@@ -244,69 +272,86 @@ fn parent_room_from_chain(
         if first.provider == Provider::Codex && super::codex::host::shared_host(proc.pid) {
             return None;
         }
-        return Some(first.room);
+        let root = store
+            .inherited_room_root(&first)
+            .ok()?
+            .unwrap_or(first.worktree);
+        return room_still_resolves(keep, &root, &first.room, deadline)
+            .then_some((first.room, root));
     }
     None
 }
 
-/// Return the room already recorded on `sid`'s own active row ONLY when `cwd` is
-/// outside any git repository, both `(pid, started_at_us)` bindings are present
-/// and match, and the recorded row's worktree is the same canonical path.
+/// Reuse an active inherited enrollment only for the same process and worktree.
 pub(crate) fn enrolled_room_for_session(
+    keep: &Path,
     store: &BridgeStore,
     sid: &str,
     provider: Provider,
     agent: Option<(u32, i64)>,
     cwd: &Path,
-) -> Option<(String, String)> {
-    let here = cwd.canonicalize().ok()?;
-    if here.ancestors().any(is_git_dir) {
-        return None;
-    }
+    deadline: Instant,
+) -> Option<RoomBinding> {
     let (pid, started) = agent?;
     let row = store.session_by_id(sid).ok().flatten()?;
-    if row.provider != provider || row.left_at.is_some() {
+    if row.provider != provider
+        || row.agent_pid != Some(pid)
+        || row.agent_started_at != Some(started)
+    {
         return None;
     }
-    if row.agent_pid != Some(pid) || row.agent_started_at != Some(started) {
-        return None;
-    }
-    if row.worktree.trim().is_empty() {
-        return None;
-    }
-    let row_wt = Path::new(&row.worktree).canonicalize().ok()?;
-    if row_wt != here {
-        return None;
-    }
-    Some((row.room, here.to_string_lossy().into_owned()))
+    reuse_inherited_room(keep, store, row, cwd, deadline)
 }
 
-/// Tailer-side room reuse: requires a recorded live `(pid, started_at_us)` on the
-/// row itself, checks `is_agent_process_alive`, and enforces same canonical worktree.
-pub(crate) fn verified_tail_room_for_session(
+fn reuse_inherited_room(
+    keep: &Path,
     store: &BridgeStore,
-    sid: &str,
-    provider: Provider,
+    row: SessionRecord,
     cwd: &Path,
-) -> Option<(String, String)> {
-    let row = store.session_by_id(sid).ok().flatten()?;
-    let (pid, started) = (row.agent_pid?, row.agent_started_at?);
-    if !is_agent_process_alive(pid, Some(started)) {
+    deadline: Instant,
+) -> Option<RoomBinding> {
+    if row.left_at.is_some() || row.worktree.is_empty() {
         return None;
     }
-    enrolled_room_for_session(store, sid, provider, Some((pid, started)), cwd)
+    let here = cwd.canonicalize().ok()?;
+    if here.ancestors().any(is_git_dir) || Path::new(&row.worktree).canonicalize().ok()? != here {
+        return None;
+    }
+    let root = store.inherited_room_root(&row).ok().flatten()?;
+    room_still_resolves(keep, &root, &row.room, deadline).then(|| RoomBinding {
+        room: row.room,
+        worktree: here.to_string_lossy().into_owned(),
+        parent_root: Some(root),
+    })
+}
+
+/// Tailer-side reuse also verifies the recorded process is still alive.
+pub(crate) fn verified_tail_room_for_session(
+    keep: &Path,
+    store: &BridgeStore,
+    sid: &str,
+    cwd: &Path,
+    deadline: Instant,
+) -> Option<RoomBinding> {
+    let row = store.session_by_id(sid).ok().flatten()?;
+    let (pid, started) = (row.agent_pid?, row.agent_started_at?);
+    if row.provider != Provider::Codex || !is_agent_process_alive(pid, Some(started)) {
+        return None;
+    }
+    reuse_inherited_room(keep, store, row, cwd, deadline)
 }
 
 /// Fall back to an enrolled ancestor process's room when `cwd` is outside any
 /// git repository and named folder, keeping the worker's own canonical `cwd`
 /// as worktree. Fails closed on expired deadline, broken canonicalize, git
 /// checkout/bare repo, ambiguous shared host, or lookup error.
-pub fn parent_room_for_cwd(
+pub(crate) fn parent_room_for_cwd(
+    keep: &Path,
     store: &BridgeStore,
     cwd: &Path,
     ancestors: &[ProcInfo],
     deadline: Instant,
-) -> Option<(String, String)> {
+) -> Option<RoomBinding> {
     if Instant::now() >= deadline {
         return None;
     }
@@ -314,8 +359,12 @@ pub fn parent_room_for_cwd(
     if here.ancestors().any(is_git_dir) {
         return None;
     }
-    let room = parent_room_from_chain(store, ancestors, deadline)?;
-    Some((room, here.to_string_lossy().into_owned()))
+    let (room, root) = parent_room_from_chain(keep, store, ancestors, deadline)?;
+    Some(RoomBinding {
+        room,
+        worktree: here.to_string_lossy().into_owned(),
+        parent_root: Some(root),
+    })
 }
 
 /// Like [`resolve_room_or_parent`] against an explicit `<keep>` and pre-collected `ancestors`.
@@ -326,8 +375,9 @@ pub fn resolve_room_or_parent_with_chain(
     ancestors: &[ProcInfo],
     deadline: Instant,
 ) -> Option<(String, String)> {
-    resolve_room_in(keep, cwd, deadline)
-        .or_else(|| parent_room_for_cwd(store, cwd, ancestors, deadline))
+    resolve_room_in(keep, cwd, deadline).or_else(|| {
+        parent_room_for_cwd(keep, store, cwd, ancestors, deadline).map(RoomBinding::into_location)
+    })
 }
 
 /// Resolve `(room_id, canonical_worktree_toplevel)` for `cwd`, falling back
@@ -350,7 +400,7 @@ pub fn resolve_room_or_parent(
     let ancestors = agent_pid
         .map(|pid| ancestors_above_pid(&chain, pid))
         .unwrap_or(&[]);
-    parent_room_for_cwd(store, cwd, ancestors, deadline)
+    parent_room_for_cwd(&keep, store, cwd, ancestors, deadline).map(RoomBinding::into_location)
 }
 
 /// Verified OS process metadata for ancestor correlation and PID-reuse defense.

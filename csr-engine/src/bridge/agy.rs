@@ -44,7 +44,7 @@ use super::item::{
     format_turn_body, truncate_utf8, turn_summary_from_prompt, BodyKind, ItemKind, Origin,
     Provider, Trust,
 };
-use super::scope;
+use super::scope::{self, RoomBinding};
 use super::store::{self, BridgeStore, Mode, PublishRequest};
 use super::MAX_BODY_BYTES;
 use crate::hooks::bash_writes::bash_writes;
@@ -313,19 +313,19 @@ fn build_single_edit_diff(rel_path: &str, target: &str, replacement: &str) -> Op
     Some(truncate_utf8(&out, MAX_BODY_BYTES).to_string())
 }
 
-fn resolve_stdin_room(
+fn resolve_stdin_room<'a>(
     keep: &Path,
     sid: &str,
-    input: &AgyHookInput,
+    input: &'a AgyHookInput,
     agent: Option<(u32, i64)>,
     parent_chain: &[scope::ProcInfo],
     store: &mut Option<BridgeStore>,
-) -> Option<(String, String, String)> {
+) -> Option<(RoomBinding, &'a str)> {
     let cwd = input.workspace()?;
     let deadline = Instant::now() + ROOM_BUDGET;
     let path = Path::new(cwd);
-    if let Some((room, worktree)) = scope::resolve_room_in(keep, path, deadline) {
-        return Some((room, worktree, cwd.to_string()));
+    if let Some(found) = scope::resolve_room_in(keep, path, deadline) {
+        return Some((RoomBinding::direct(found), cwd));
     }
     if Instant::now() >= deadline {
         return None;
@@ -337,16 +337,15 @@ fn resolve_stdin_room(
         }
     }
     let db = store.as_ref()?;
-    if let Some((room, worktree)) =
-        scope::enrolled_room_for_session(db, sid, Provider::Agy, agent, path)
+    if let Some(found) =
+        scope::enrolled_room_for_session(keep, db, sid, Provider::Agy, agent, path, deadline)
     {
-        return Some((room, worktree, cwd.to_string()));
+        return Some((found, cwd));
     }
     if parent_chain.is_empty() {
         return None;
     }
-    let (room, worktree) = scope::parent_room_for_cwd(db, path, parent_chain, deadline)?;
-    Some((room, worktree, cwd.to_string()))
+    scope::parent_room_for_cwd(keep, db, path, parent_chain, deadline).map(|found| (found, cwd))
 }
 
 /// Entrypoint for `csr-engine companion bridge hook agy <event>` reading stdin.
@@ -453,8 +452,14 @@ pub fn handle_hook_with_chain(
     match event {
         "session-start" => {
             let mut store: Option<BridgeStore> = None;
-            if let Some((room, worktree, _)) =
-                resolve_stdin_room(keep, sid, input, agent, parent_chain, &mut store)
+            if let Some((
+                RoomBinding {
+                    room,
+                    worktree,
+                    parent_root,
+                },
+                _,
+            )) = resolve_stdin_room(keep, sid, input, agent, parent_chain, &mut store)
             {
                 let store =
                     store.or_else(|| BridgeStore::open_for_hook(&store::default_path(keep)).ok());
@@ -464,7 +469,16 @@ pub fn handle_hook_with_chain(
                         session: sid.to_string(),
                         worktree,
                     };
-                    if store::ensure_enrolled(&store, &room, &origin, agent, now).unwrap_or(false) {
+                    if store::ensure_enrolled_in(
+                        &store,
+                        &room,
+                        &origin,
+                        agent,
+                        now,
+                        parent_root.as_deref(),
+                    )
+                    .unwrap_or(false)
+                    {
                         let _ = super::lead::observe_model(
                             &store,
                             &origin,
@@ -514,8 +528,14 @@ fn handle_pre_invocation(
     if inv > 0 {
         let mut store_opt: Option<BridgeStore> = None;
         if !store::has_enrolled_marker(keep, sid) {
-            if let Some((room, worktree, _)) =
-                resolve_stdin_room(keep, sid, input, agent, parent_chain, &mut store_opt)
+            if let Some((
+                RoomBinding {
+                    room,
+                    worktree,
+                    parent_root,
+                },
+                _,
+            )) = resolve_stdin_room(keep, sid, input, agent, parent_chain, &mut store_opt)
             {
                 if store_opt.is_none() {
                     store_opt = BridgeStore::open_for_hook(&store::default_path(keep)).ok();
@@ -527,7 +547,14 @@ fn handle_pre_invocation(
                         worktree,
                     };
                     if matches!(
-                        store::ensure_enrolled(store, &room, &origin, agent, now),
+                        store::ensure_enrolled_in(
+                            store,
+                            &room,
+                            &origin,
+                            agent,
+                            now,
+                            parent_root.as_deref(),
+                        ),
                         Ok(true)
                     ) {
                         let _ = store.note_presence(sid, mode(input, agent), false, now);
@@ -542,7 +569,7 @@ fn handle_pre_invocation(
             .as_ref()
             .and_then(|call| call.name.as_deref())
         {
-            if let Some((room, worktree, _)) =
+            if let Some((RoomBinding { room, worktree, .. }, _)) =
                 resolve_stdin_room(keep, sid, input, agent, parent_chain, &mut store_opt)
             {
                 if store_opt.is_none() {
@@ -605,14 +632,22 @@ fn handle_pre_invocation(
     let resolved = resolve_stdin_room(keep, sid, input, agent, parent_chain, &mut store_opt);
     let store = store_opt.expect("pre-invocation store preserved");
 
-    if let Some((room, worktree, _)) = resolved {
+    if let Some((
+        RoomBinding {
+            room,
+            worktree,
+            parent_root,
+        },
+        _,
+    )) = resolved
+    {
         let origin = Origin {
             provider: Provider::Agy,
             session: sid.to_string(),
             worktree: worktree.clone(),
         };
         let enrolled = matches!(
-            store::ensure_enrolled(&store, &room, &origin, agent, now),
+            store::ensure_enrolled_in(&store, &room, &origin, agent, now, parent_root.as_deref()),
             Ok(true)
         );
         let session_mode = mode(input, agent);
@@ -697,8 +732,14 @@ fn handle_post_tool_use(
         return;
     };
     let mut store: Option<BridgeStore> = None;
-    let Some((room, worktree, cwd_str)) =
-        resolve_stdin_room(keep, sid, input, agent, parent_chain, &mut store)
+    let Some((
+        RoomBinding {
+            room,
+            worktree,
+            parent_root,
+        },
+        cwd_str,
+    )) = resolve_stdin_room(keep, sid, input, agent, parent_chain, &mut store)
     else {
         return;
     };
@@ -712,7 +753,7 @@ fn handle_post_tool_use(
         worktree: worktree.clone(),
     };
     if !matches!(
-        store::ensure_enrolled(&store, &room, &origin, agent, now),
+        store::ensure_enrolled_in(&store, &room, &origin, agent, now, parent_root.as_deref()),
         Ok(true)
     ) {
         return;
@@ -822,7 +863,7 @@ fn handle_post_tool_use(
             let Some(cmd) = tc.command().map(str::trim).filter(|s| !s.is_empty()) else {
                 return;
             };
-            let written = bash_writes(cmd, Path::new(&cwd_str));
+            let written = bash_writes(cmd, Path::new(cwd_str));
             for (idx, path) in written.into_iter().enumerate() {
                 let raw = path.to_string_lossy();
                 let Some(rel) = relative_to_worktree(&raw, &worktree) else {
@@ -861,8 +902,14 @@ fn handle_stop(
     now: f64,
 ) {
     let mut store: Option<BridgeStore> = None;
-    let Some((room, worktree, _)) =
-        resolve_stdin_room(keep, sid, input, agent, parent_chain, &mut store)
+    let Some((
+        RoomBinding {
+            room,
+            worktree,
+            parent_root,
+        },
+        _,
+    )) = resolve_stdin_room(keep, sid, input, agent, parent_chain, &mut store)
     else {
         return;
     };
@@ -876,7 +923,7 @@ fn handle_stop(
         worktree,
     };
     if !matches!(
-        store::ensure_enrolled(&store, &room, &origin, agent, now),
+        store::ensure_enrolled_in(&store, &room, &origin, agent, now, parent_root.as_deref()),
         Ok(true)
     ) {
         return;

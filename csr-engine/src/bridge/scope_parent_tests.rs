@@ -75,9 +75,12 @@ fn parent_room_fallback_returns_none_without_enrolled_ancestor_or_on_pid_reuse_o
     let tmp = tempfile::tempdir().unwrap();
     let keep = tmp.path().join("keep");
     let outside = tmp.path().join("outside");
+    let repo = tmp.path().join("repo");
     std::fs::create_dir_all(&outside).unwrap();
+    init_git_repo(&repo);
     let store = BridgeStore::open(&keep.join("bridge.db")).unwrap();
-    let room = room_id("/repo/.git");
+    let (room, worktree) =
+        resolve_room_in(&keep, &repo, Instant::now() + Duration::from_secs(5)).unwrap();
 
     let no_ancestor_chain = vec![
         ProcInfo {
@@ -110,7 +113,7 @@ fn parent_room_fallback_returns_none_without_enrolled_ancestor_or_on_pid_reuse_o
                 session: "claude-parent".into(),
                 provider: Provider::Claude,
                 room: room.clone(),
-                worktree: "/repo".into(),
+                worktree,
                 agent_pid: Some(24793),
                 agent_started_at: Some(1_000_000),
                 last_seen: 100.0,
@@ -226,6 +229,10 @@ fn s4_review_parent_room_declines_ambiguous_shared_host_and_expired_deadline_and
     let keep = tmp.path().join("keep");
     let outside = tmp.path().join("outside");
     let bare = tmp.path().join("bare.git");
+    let parent_repo = tmp.path().join("parent");
+    let codex_repo = tmp.path().join("codex");
+    init_git_repo(&parent_repo);
+    init_git_repo(&codex_repo);
     std::fs::create_dir_all(&outside).unwrap();
     std::fs::create_dir_all(&bare).unwrap();
     let mut bare_cmd = Command::new("git");
@@ -242,15 +249,16 @@ fn s4_review_parent_room_declines_ambiguous_shared_host_and_expired_deadline_and
         .success());
 
     let store = BridgeStore::open(&keep.join("bridge.db")).unwrap();
-    let room_parent = room_id("/parent/.git");
-    let room_codex = room_id("/codex/.git");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let (room_parent, parent_worktree) = resolve_room_in(&keep, &parent_repo, deadline).unwrap();
+    let (room_codex, codex_worktree) = resolve_room_in(&keep, &codex_repo, deadline).unwrap();
     store
         .upsert_session(
             &SessionRecord {
                 session: "claude-grandparent".into(),
                 provider: Provider::Claude,
                 room: room_parent.clone(),
-                worktree: "/parent".into(),
+                worktree: parent_worktree,
                 agent_pid: Some(24793),
                 agent_started_at: Some(1_000_000),
                 last_seen: 100.0,
@@ -267,7 +275,7 @@ fn s4_review_parent_room_declines_ambiguous_shared_host_and_expired_deadline_and
                 session: "codex-single".into(),
                 provider: Provider::Codex,
                 room: room_codex.clone(),
-                worktree: "/codex".into(),
+                worktree: codex_worktree.clone(),
                 agent_pid: Some(90002),
                 agent_started_at: Some(2_000_000),
                 last_seen: 101.0,
@@ -285,7 +293,7 @@ fn s4_review_parent_room_declines_ambiguous_shared_host_and_expired_deadline_and
                     session: sid.into(),
                     provider: Provider::Codex,
                     room: room_codex.clone(),
-                    worktree: "/codex".into(),
+                    worktree: codex_worktree.clone(),
                     agent_pid: Some(90001),
                     agent_started_at: Some(3_000_000),
                     last_seen: seen,
@@ -389,17 +397,20 @@ fn s4_review3_zero_row_shared_codex_host_blocks_enrolled_grandparent() {
     let tmp = tempfile::tempdir().unwrap();
     let keep = tmp.path().join("keep");
     let outside = tmp.path().join("outside");
+    let repo = tmp.path().join("grandparent");
     std::fs::create_dir_all(&outside).unwrap();
+    init_git_repo(&repo);
 
     let store = BridgeStore::open(&keep.join("bridge.db")).unwrap();
-    let room_a = room_id("/grandparent/.git");
+    let (room_a, worktree) =
+        resolve_room_in(&keep, &repo, Instant::now() + Duration::from_secs(5)).unwrap();
     store
         .upsert_session(
             &SessionRecord {
                 session: "claude-grandparent".into(),
                 provider: Provider::Claude,
                 room: room_a,
-                worktree: "/grandparent".into(),
+                worktree,
                 agent_pid: Some(24793),
                 agent_started_at: Some(1_000_000),
                 last_seen: 100.0,
@@ -475,6 +486,7 @@ fn s4_review3_enrolled_room_requires_matching_pid_and_same_worktree() {
         .unwrap()
         .to_string_lossy()
         .into_owned();
+    let deadline = Instant::now() + Duration::from_secs(5);
 
     // Live PID row bound to repo-a.
     store
@@ -483,7 +495,7 @@ fn s4_review3_enrolled_room_requires_matching_pid_and_same_worktree() {
                 session: "codex-repo-a".into(),
                 provider: Provider::Codex,
                 room: room_a.clone(),
-                worktree: worktree_a,
+                worktree: worktree_a.clone(),
                 agent_pid: Some(me.pid),
                 agent_started_at: Some(me.started_at_us),
                 last_seen: 100.0,
@@ -494,83 +506,92 @@ fn s4_review3_enrolled_room_requires_matching_pid_and_same_worktree() {
         )
         .unwrap();
     // PID-less row bound to outside.
-    store
-        .upsert_session(
-            &SessionRecord {
-                session: "codex-pidless".into(),
-                provider: Provider::Codex,
-                room: room_a.clone(),
-                worktree: outside_canon.clone(),
-                agent_pid: None,
-                agent_started_at: None,
-                last_seen: 100.0,
-                muted_until: None,
-                left_at: None,
-            },
-            true,
-        )
-        .unwrap();
+    let pidless = Origin {
+        session: "codex-pidless".into(),
+        provider: Provider::Codex,
+        worktree: outside_canon.clone(),
+    };
+    assert!(super::super::store::ensure_enrolled_in(
+        &store,
+        &room_a,
+        &pidless,
+        None,
+        100.0,
+        Some(&worktree_a),
+    )
+    .unwrap());
     // Live PID row bound to outside (inherited worker).
-    store
-        .upsert_session(
-            &SessionRecord {
-                session: "codex-outside-live".into(),
-                provider: Provider::Codex,
-                room: room_a.clone(),
-                worktree: outside_canon.clone(),
-                agent_pid: Some(me.pid),
-                agent_started_at: Some(me.started_at_us),
-                last_seen: 100.0,
-                muted_until: None,
-                left_at: None,
-            },
-            true,
-        )
-        .unwrap();
+    let inherited = Origin {
+        session: "codex-outside-live".into(),
+        provider: Provider::Codex,
+        worktree: outside_canon.clone(),
+    };
+    assert!(super::super::store::ensure_enrolled_in(
+        &store,
+        &room_a,
+        &inherited,
+        Some((me.pid, me.started_at_us)),
+        100.0,
+        Some(&worktree_a),
+    )
+    .unwrap());
 
     // 1. PID-less row must not reuse room even for the same cwd.
     assert_eq!(
         enrolled_room_for_session(
+            &keep,
             &store,
             "codex-pidless",
             Provider::Codex,
             Some((me.pid, me.started_at_us)),
             &outside,
+            deadline,
         ),
         None,
         "pid-less row must not reuse enrolled room"
     );
     // 2. Caller without PID binding must not reuse room.
     assert_eq!(
-        enrolled_room_for_session(&store, "codex-repo-a", Provider::Codex, None, &outside),
+        enrolled_room_for_session(
+            &keep,
+            &store,
+            "codex-outside-live",
+            Provider::Codex,
+            None,
+            &outside,
+            deadline,
+        ),
         None,
         "pid-less caller must not reuse enrolled room"
     );
     // 3. Matching live PID whose cwd moved to an unnamed folder must not reuse repo-a.
     assert_eq!(
         enrolled_room_for_session(
+            &keep,
             &store,
             "codex-repo-a",
             Provider::Codex,
             Some((me.pid, me.started_at_us)),
             &outside,
+            deadline,
         ),
         None,
         "cwd change away from enrolled worktree must not reuse enrolled room"
     );
     // 4. Tailer lookup: declines PID-less row and declined cwd change; accepts matching outside worktree.
     assert_eq!(
-        verified_tail_room_for_session(&store, "codex-pidless", Provider::Codex, &outside),
+        verified_tail_room_for_session(&keep, &store, "codex-pidless", &outside, deadline),
         None,
         "tailer must decline PID-less row"
     );
     assert_eq!(
-        verified_tail_room_for_session(&store, "codex-repo-a", Provider::Codex, &outside),
+        verified_tail_room_for_session(&keep, &store, "codex-repo-a", &outside, deadline),
         None,
         "tailer must decline cwd change away from enrolled worktree"
     );
     assert_eq!(
-        verified_tail_room_for_session(&store, "codex-outside-live", Provider::Codex, &outside),
+        verified_tail_room_for_session(&keep, &store, "codex-outside-live", &outside, deadline)
+            .map(RoomBinding::into_location),
         Some((room_a, outside_canon)),
         "tailer accepts live PID on matching canonical outside worktree"
     );

@@ -31,7 +31,7 @@ use super::item::{
     format_turn_body, truncate_utf8, turn_summary_from_prompt, BodyKind, ItemKind, Origin,
     Provider, Trust, TurnToolBrief,
 };
-use super::scope;
+use super::scope::{self, RoomBinding};
 use super::store::{self, BridgeStore, PublishRequest};
 use super::MAX_BODY_BYTES;
 use crate::companion::private;
@@ -350,7 +350,7 @@ pub fn tail_once(keep: &Path, codex_dir: &Path, now: f64) -> Result<usize> {
         let mut recent_files: Vec<String> = Vec::new();
         let mut recent_tools: Vec<TurnToolBrief> = Vec::new();
         let mut had_error = false;
-        let mut cached_room: Option<(String, String)> = None;
+        let mut cached_room: Option<RoomBinding> = None;
         let mut turn_hint: Option<String> = None;
         let mut latest_ctx: Option<(&'static str, i64)> = None;
         let mut dead_worker_checked = false;
@@ -469,17 +469,19 @@ pub fn tail_once(keep: &Path, codex_dir: &Path, now: f64) -> Result<usize> {
                 continue;
             }
             if cached_room.is_none() {
-                cached_room = scope::resolve_room_in(keep, cwd_path, Instant::now() + ROOM_BUDGET)
+                let deadline = Instant::now() + ROOM_BUDGET;
+                cached_room = scope::resolve_room_in(keep, cwd_path, deadline)
+                    .map(RoomBinding::direct)
                     .or_else(|| {
-                        scope::verified_tail_room_for_session(
-                            &store,
-                            sid,
-                            Provider::Codex,
-                            cwd_path,
-                        )
+                        scope::verified_tail_room_for_session(keep, &store, sid, cwd_path, deadline)
                     });
             }
-            let Some((ref room, ref worktree)) = cached_room else {
+            let Some(RoomBinding {
+                room,
+                worktree,
+                parent_root,
+            }) = cached_room.as_ref()
+            else {
                 continue;
             };
             let origin = Origin {
@@ -488,7 +490,14 @@ pub fn tail_once(keep: &Path, codex_dir: &Path, now: f64) -> Result<usize> {
                 worktree: worktree.clone(),
             };
             if !matches!(
-                store::ensure_enrolled(&store, room, &origin, None, file_mtime.min(now)),
+                store::ensure_enrolled_in(
+                    &store,
+                    room,
+                    &origin,
+                    None,
+                    file_mtime.min(now),
+                    parent_root.as_deref(),
+                ),
                 Ok(true)
             ) {
                 continue;
@@ -685,7 +694,7 @@ pub fn tail_once(keep: &Path, codex_dir: &Path, now: f64) -> Result<usize> {
         }
 
         if !dead_worker {
-            if let (Some((sev, rounded)), Some(sid), Some((ref room, ref worktree))) = (
+            if let (Some((sev, rounded)), Some(sid), Some(RoomBinding { room, worktree, .. })) = (
                 latest_ctx.filter(|_| (now - file_mtime) <= 120.0),
                 header.session_id.as_deref(),
                 cached_room.as_ref(),
@@ -777,11 +786,11 @@ fn resolve_codex_room(
     agent: Option<(u32, i64)>,
     parent_chain: &[scope::ProcInfo],
     store: &mut Option<BridgeStore>,
-) -> Option<(String, String)> {
+) -> Option<RoomBinding> {
     let deadline = Instant::now() + ROOM_BUDGET;
     let path = Path::new(cwd);
     if let Some(found) = scope::resolve_room_in(keep, path, deadline) {
-        return Some(found);
+        return Some(RoomBinding::direct(found));
     }
     if Instant::now() >= deadline {
         return None;
@@ -793,13 +802,15 @@ fn resolve_codex_room(
         }
     }
     let db = store.as_ref()?;
-    if let Some(found) = scope::enrolled_room_for_session(db, sid, Provider::Codex, agent, path) {
+    if let Some(found) =
+        scope::enrolled_room_for_session(keep, db, sid, Provider::Codex, agent, path, deadline)
+    {
         return Some(found);
     }
     if parent_chain.is_empty() {
         return None;
     }
-    scope::parent_room_for_cwd(db, path, parent_chain, deadline)
+    scope::parent_room_for_cwd(keep, db, path, parent_chain, deadline)
 }
 
 /// Injectable core of [`handle_hook_stdio`] for deterministic tests.
@@ -882,8 +893,11 @@ pub fn handle_hook_with_chain(
         "session-start" => {
             if let Some(cwd) = cwd {
                 let mut store: Option<BridgeStore> = None;
-                if let Some((room, worktree)) =
-                    resolve_codex_room(keep, sid, cwd, agent, parent_chain, &mut store)
+                if let Some(RoomBinding {
+                    room,
+                    worktree,
+                    parent_root,
+                }) = resolve_codex_room(keep, sid, cwd, agent, parent_chain, &mut store)
                 {
                     let store = match store {
                         Some(db) => db,
@@ -894,7 +908,14 @@ pub fn handle_hook_with_chain(
                         session: sid.to_string(),
                         worktree,
                     };
-                    if host::enroll_hook(&store, &room, &origin, agent, now)? {
+                    if host::enroll_hook(
+                        &store,
+                        &room,
+                        &origin,
+                        agent,
+                        now,
+                        parent_root.as_deref(),
+                    )? {
                         store.note_presence(sid, host::mode(input), false, now)?;
                     }
                 }
@@ -908,13 +929,18 @@ pub fn handle_hook_with_chain(
                 resolve_codex_room(keep, sid, c, agent, parent_chain, &mut store_opt)
             });
             let store = store_opt.expect("prompt-submit store preserved");
-            if let Some((room, worktree)) = resolved {
+            if let Some(RoomBinding {
+                room,
+                worktree,
+                parent_root,
+            }) = resolved
+            {
                 let origin = Origin {
                     provider: Provider::Codex,
                     session: sid.to_string(),
                     worktree,
                 };
-                if host::enroll_hook(&store, &room, &origin, agent, now)? {
+                if host::enroll_hook(&store, &room, &origin, agent, now, parent_root.as_deref())? {
                     let mut flushed = None;
                     let delivered = super::brief::deliver_once(
                         keep,

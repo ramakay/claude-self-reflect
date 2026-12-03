@@ -275,8 +275,9 @@ pub(super) fn enroll_hook(
     me: &Origin,
     agent: Option<(u32, i64)>,
     now: f64,
+    parent_root: Option<&str>,
 ) -> Result<bool> {
-    if store::ensure_enrolled(db, room, me, agent, now)? {
+    if store::ensure_enrolled_in(db, room, me, agent, now, parent_root)? {
         return Ok(true);
     }
     let Some((pid, start)) =
@@ -287,10 +288,10 @@ pub(super) fn enroll_hook(
     let resumed = db.with_conn(|conn| {
         let count = conn.execute(
             "UPDATE bridge_sessions SET left_at = NULL, reaped = 0,
-                    last_seen = ?1, room = ?2, worktree = ?3
+                    last_seen = ?1, room = ?2, worktree = ?3, parent_root = ?7
              WHERE session = ?4 AND provider = 'codex' AND reaped = 1
                AND agent_pid = ?5 AND agent_started_at = ?6",
-            rusqlite::params![now, room, me.worktree, me.session, pid, start],
+            rusqlite::params![now, room, me.worktree, me.session, pid, start, parent_root],
         )?;
         Ok(count == 1)
     })?;

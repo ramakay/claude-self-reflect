@@ -1,6 +1,6 @@
 use super::*;
 
-fn update_plan(ordinal: u64, step: &str) -> Value {
+pub(super) fn update_plan(ordinal: u64, step: &str) -> Value {
     json!({
         "ordinal": ordinal,
         "type": "response_item",
