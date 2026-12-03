@@ -644,14 +644,11 @@ fn h3_finish_turn_closes_prior_open_turn_and_agy_stop_falls_back_to_enrolled_roo
 }
 
 #[test]
-fn h1_failed_flush_keeps_pending_and_ack_checks_term_provider_session() {
+fn h1_failed_flush_keeps_pending_without_marking_briefed() {
     let h = Harness::new();
     let taker = h.origin(Provider::Claude, "flush-taker");
     h.join_live(&taker, store::Mode::Interactive, h.now);
     h.save_lead(&taker, h.now, true, true);
-    let mut rec = h.state();
-    rec.term = 4;
-    save(&h.keep, &h.room, &rec).unwrap();
     store::touch_addressed_signal(&h.keep, &taker.session);
 
     // Failed write+flush must leave pending = true, signal intact, and briefed = false.
@@ -671,12 +668,18 @@ fn h1_failed_flush_keeps_pending_and_ack_checks_term_provider_session() {
         !h.db.briefed(&taker.session).unwrap(),
         "failed flush must not mark session briefed"
     );
+}
 
-    // Advancing the room term during write prevents ack_pending from clearing the newer term.
+#[test]
+fn h1_superseding_term_during_write_keeps_its_pending_handoff() {
+    let h = Harness::new();
+    let taker = h.origin(Provider::Claude, "superseded-taker");
+    h.join_live(&taker, store::Mode::Interactive, h.now);
+    h.save_lead(&taker, h.now, true, true);
     assert_eq!(
         inject_mid_turn(&h.keep, &h.db, &taker.session, h.now + 2., |_| {
             let mut next = h.state();
-            next.term = 5;
+            next.term += 1;
             next.pending = true;
             save(&h.keep, &h.room, &next).unwrap();
             true
@@ -685,10 +688,16 @@ fn h1_failed_flush_keeps_pending_and_ack_checks_term_provider_session() {
     );
     assert!(
         h.state().pending,
-        "ack_pending must not clear pending after term changed from 4 to 5"
+        "finishing the old hook must preserve the superseding term"
     );
+}
 
-    // Reset briefed so the final delivery tests the clean term 5 ack.
+#[test]
+fn h1_successful_mid_turn_pickup_marks_the_recipient_briefed() {
+    let h = Harness::new();
+    let taker = h.origin(Provider::Claude, "successful-taker");
+    h.join_live(&taker, store::Mode::Interactive, h.now);
+    h.save_lead(&taker, h.now, true, true);
     assert_eq!(
         inject_mid_turn(&h.keep, &h.db, &taker.session, h.now + 3., |_| true),
         Some(true)
@@ -1318,6 +1327,31 @@ fn h1_review_ack_failure_and_term_change_keep_signal_and_retry_delivers() {
         Some("cancelled_on_end"),
         "session-end cancellation must record pending_outcome = cancelled_on_end"
     );
+}
+
+#[test]
+fn held_recipient_lock_defers_to_the_next_hook_within_hook_busy() {
+    let h = Harness::new();
+    let winner = h.origin(Provider::Claude, "locked-winner");
+    h.join_live(&winner, store::Mode::Interactive, h.now);
+    h.save_lead(&winner, h.now, true, true);
+    let lock = recipient_delivery_lock(&h.keep, &winner.session)
+        .unwrap()
+        .unwrap();
+    let start = std::time::Instant::now();
+    assert!(!inject(&h.keep, &h.room, &winner, |_| panic!(
+        "recipient locked"
+    )));
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed < store::HOOK_BUSY,
+        "contended hook took {elapsed:?}"
+    );
+    assert!(h.state().pending);
+    // Unlock the file description itself, including any descriptor inherited by a fork.
+    fs2::FileExt::unlock(&lock).unwrap();
+    assert!(inject(&h.keep, &h.room, &winner, |_| true));
+    assert!(!h.state().pending);
 }
 
 #[test]
