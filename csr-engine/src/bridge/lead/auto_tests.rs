@@ -472,7 +472,13 @@ fn seat_off_ignores_a_persisted_seat_in_election_and_monitor() {
         .blocked_since
         .is_some_and(|at| (at - tick_at).abs() < 1e-3));
     assert_eq!(blockers.len(), 1);
-    assert_eq!(seat::read(&room.keep, &room.key).unwrap(), Some(seat));
+    // The seat is JSON too: compare its float within the same tolerance, the rest exactly.
+    let mut kept = seat::read(&room.keep, &room.key)
+        .unwrap()
+        .expect("seat kept");
+    assert!((kept.last_wake - seat.last_wake).abs() < 1e-3);
+    kept.last_wake = seat.last_wake;
+    assert_eq!(kept, seat);
 }
 
 #[test]
