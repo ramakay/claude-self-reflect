@@ -1583,7 +1583,7 @@ fn push_priority(
     if item.kind.is_stream_only() {
         return None;
     }
-    if item.to.as_deref() == Some(recipient) {
+    if delivery::targets_session(item, recipient) {
         return Some(0);
     }
     match item.kind {
@@ -1702,16 +1702,19 @@ fn select_peer_recipients(conn: &Connection, item: &BridgeItem, now: f64) -> Res
 fn has_pending_addressed_conn(conn: &Connection, recipient: &str, now: f64) -> Result<bool> {
     let exists: Option<i64> = conn
         .query_row(
-            "SELECT 1
-             FROM bridge_inbox b
-             JOIN bridge_items i ON i.id = b.item_id
-             WHERE b.recipient = ?1
-               AND b.state = 'pending'
-               AND i.to_session = ?1
-               AND i.kind != 'turn'
-               AND i.expires_at > ?2
-               AND i.observed_at > ?3
-             LIMIT 1",
+            &format!(
+                "SELECT 1
+                 FROM bridge_inbox b
+                 JOIN bridge_items i ON i.id = b.item_id
+                 WHERE b.recipient = ?1
+                   AND b.state = 'pending'
+                   AND {}
+                   AND i.kind != 'turn'
+                   AND i.expires_at > ?2
+                   AND i.observed_at > ?3
+                 LIMIT 1",
+                delivery::TARGETED_TO_SESSION_SQL
+            ),
             params![recipient, now, now - PUSH_WINDOW_SECS],
             |r| r.get(0),
         )

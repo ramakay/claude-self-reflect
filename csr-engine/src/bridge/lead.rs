@@ -1070,7 +1070,7 @@ impl Transfer<'_> {
             db,
             caller,
             runs,
-            prior,
+            mut prior,
         } = self;
         let report = report::render(
             report::Trigger::TakeLead {
@@ -1161,6 +1161,16 @@ impl Transfer<'_> {
             reason: meta.reason.clone(),
             runner_up: meta.runner_up,
         });
+        if let Some(prev) = prior
+            .as_mut()
+            .filter(|p| !p.announced && !p.handoff.is_empty())
+        {
+            let prev_caller = BoundCaller {
+                room: caller.room.clone(),
+                origin: prev.lead.clone(),
+            };
+            let _ = announce(keep, db, &prev_caller, prev, runs);
+        }
         save(keep, &caller.room, &state)?;
         if state.pending {
             store::touch_addressed_signal(keep, &caller.origin.session);
@@ -1294,16 +1304,30 @@ fn announce(
         .lines()
         .next()
         .context("missing handoff summary")?;
+    let mut notify_sessions: Vec<String> = Vec::new();
+    for run in runs
+        .iter()
+        .filter(|r| in_progress(r) && state.launchers.contains_key(&r.id))
+    {
+        if let Some(sid) = &run.conversation {
+            if sid != &caller.origin.session && !notify_sessions.contains(sid) {
+                notify_sessions.push(sid.clone());
+            }
+        }
+    }
+    let mut data = serde_json::Map::new();
+    if state.automatic {
+        data.insert("monitor".into(), serde_json::Value::Bool(true));
+    }
+    if !notify_sessions.is_empty() {
+        data.insert("notify_sessions".into(), serde_json::json!(notify_sessions));
+    }
     let notice = PublishRequest {
         room: caller.room.clone(),
         origin: caller.origin.clone(),
         kind: ItemKind::Decision,
         summary: message.into(),
-        data: if state.automatic {
-            serde_json::json!({"monitor": true})
-        } else {
-            serde_json::json!({})
-        },
+        data: serde_json::Value::Object(data),
         to: None,
         body: None,
         enforce_body_cap: true,
@@ -1315,6 +1339,9 @@ fn announce(
     };
     let now = store::now_secs();
     db.publish_at(notice, Some(keep), None, now)?;
+    for sid in &notify_sessions {
+        store::touch_addressed_signal(keep, sid);
+    }
     for run in runs
         .iter()
         .filter(|r| in_progress(r) && state.launchers.contains_key(&r.id))

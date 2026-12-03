@@ -58,7 +58,7 @@ pub(super) fn poll(keep: &Path, projects: &Path, now: f64) {
 }
 
 fn due(state: &RoomLead, now: f64) -> bool {
-    now - state.checked_at >= POLL_SECS as f64 || (state.automatic && !state.announced)
+    now - state.checked_at >= POLL_SECS as f64 || (!state.announced && !state.handoff.is_empty())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -184,7 +184,7 @@ fn refresh(keep: &Path, projects: &Path, room: &str, now: f64) -> Result<()> {
     };
     state.labels = labels;
     state.info = Some(info.clone());
-    if state.automatic && !state.announced {
+    if !state.announced && !state.handoff.is_empty() {
         let caller = BoundCaller {
             room: room.into(),
             origin: state.lead.clone(),

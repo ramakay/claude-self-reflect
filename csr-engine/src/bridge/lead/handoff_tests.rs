@@ -1331,10 +1331,98 @@ fn h1_review_concurrent_deliveries_emit_once_and_contended_lock_stays_in_budget(
     assert!(h.state().pending);
 
     drop(held_lock);
+    std::thread::sleep(std::time::Duration::from_millis(25));
     assert!(
         inject(&h.keep, &h.room, &taker2, |_| true),
         "later hook after room lock release must deliver and clear pending"
     );
     assert!(!h.state().pending);
     assert!(!store::has_addressed_signal(&h.keep, &taker2.session));
+}
+
+#[test]
+fn h4_review_unannounced_manual_move_retried_by_monitor_and_reaches_worker() {
+    let h = Harness::new();
+    let old = h.origin(Provider::Claude, "h4-r2-old");
+    h.join_dead(&old, store::Mode::Interactive, h.now - 1800.);
+    h.save_lead(&old, h.now - 1800., false, false);
+
+    let worker = h.origin(Provider::Agy, "h4-r2-worker");
+    h.join_live(&worker, store::Mode::Headless, h.now);
+    let r = h.register_waiting_run(
+        &old,
+        "00000000-0000-0000-0000-000000000499",
+        &worker.session,
+    );
+    run_state::save(&h.keep, &r).unwrap();
+
+    let taker = h.origin(Provider::Claude, "h4-r2-taker");
+    let taker_chain = h.join_live(&taker, store::Mode::Interactive, h.now);
+    {
+        let _fail = fail_announce_once_guard();
+        let err = take(
+            &h.keep,
+            &h.projects,
+            &h.db,
+            &BoundCaller {
+                room: h.room.clone(),
+                origin: taker.clone(),
+            },
+            &taker_chain,
+            true,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("injected announce failure"),
+            "unexpected err: {err:#}"
+        );
+    }
+    assert!(!h.state().announced);
+
+    let sql = rusqlite::Connection::open(store::default_path(&h.keep)).unwrap();
+    let decision_count = || -> i64 {
+        sql.query_row(
+            "SELECT COUNT(*) FROM bridge_items WHERE room = ?1 AND kind = 'decision'",
+            [&h.room],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(decision_count(), 0);
+
+    // Monitor retries unannounced manual transfers and posts exactly one item.
+    poll_once(&h.keep, &h.projects, h.now + 5.);
+    poll_once(&h.keep, &h.projects, h.now + 10.);
+    assert!(
+        h.state().announced,
+        "monitor must retry and announce unannounced manual take"
+    );
+    assert_eq!(
+        decision_count(),
+        1,
+        "monitor must publish exactly one lead-moved item per term"
+    );
+
+    // Worker gets signal + move notice in both prompt push and mid-turn push.
+    assert!(
+        store::has_addressed_signal(&h.keep, &worker.session),
+        "live worker session must receive addressed signal for lead move"
+    );
+    let pushed = h.db.select_for_push(&worker.session, h.now + 10.).unwrap();
+    assert!(
+        pushed
+            .iter()
+            .any(|i| i.kind == ItemKind::Decision && i.summary.contains("Lead moved from")),
+        "worker prompt push must include lead-moved decision item: {pushed:?}"
+    );
+    h.db.begin_turn(&h.room, &worker, "w-turn-1", Some("work"), h.now + 10.)
+        .unwrap();
+    let mid =
+        h.db.prepare_mid_turn_push(&worker.session, "w-turn-1", h.now + 10.)
+            .unwrap();
+    assert!(
+        mid.as_ref()
+            .is_some_and(|(text, _)| text.contains("Lead moved from")),
+        "worker mid-turn push must include lead-moved decision item: {mid:?}"
+    );
 }
