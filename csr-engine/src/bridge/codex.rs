@@ -828,7 +828,7 @@ fn resolve_codex_room(
     sid: &str,
     cwd: &str,
     agent: Option<(u32, i64)>,
-    parent_chain: &[scope::ProcInfo],
+    chain: &[scope::ProcInfo],
     store: &mut Option<BridgeStore>,
 ) -> Option<RoomBinding> {
     let deadline = Instant::now() + ROOM_BUDGET;
@@ -839,6 +839,19 @@ fn resolve_codex_room(
     if Instant::now() >= deadline {
         return None;
     }
+    let parent_chain = if let Some((pid, _)) = agent {
+        // A root thread on the app-server must not borrow its launcher's room.
+        if chain
+            .iter()
+            .find(|process| process.pid == pid)
+            .is_some_and(host::is_shared_host_proc)
+        {
+            return None;
+        }
+        scope::ancestors_above_pid(chain, pid)
+    } else {
+        &[]
+    };
     if store.is_none() {
         let db_path = store::default_path(keep);
         if db_path.is_file() {
@@ -896,9 +909,6 @@ pub fn handle_hook_with_chain(
         return Ok(false);
     };
     let agent = scope::agent_process_from_chain(chain, Provider::Codex);
-    let parent_chain = agent
-        .map(|(pid, _)| scope::ancestors_above_pid(chain, pid))
-        .unwrap_or(&[]);
     let turn_key = input
         .turn_id
         .as_deref()
@@ -941,7 +951,7 @@ pub fn handle_hook_with_chain(
                     room,
                     worktree,
                     parent_root,
-                }) = resolve_codex_room(keep, sid, cwd, agent, parent_chain, &mut store)
+                }) = resolve_codex_room(keep, sid, cwd, agent, chain, &mut store)
                 {
                     let store = match store {
                         Some(db) => db,
@@ -969,9 +979,8 @@ pub fn handle_hook_with_chain(
         "prompt-submit" => {
             write_turn_key(keep, sid, &turn_key);
             let mut store_opt = Some(BridgeStore::open_for_hook(&store::default_path(keep))?);
-            let resolved = cwd.and_then(|c| {
-                resolve_codex_room(keep, sid, c, agent, parent_chain, &mut store_opt)
-            });
+            let resolved =
+                cwd.and_then(|c| resolve_codex_room(keep, sid, c, agent, chain, &mut store_opt));
             let store = store_opt.expect("prompt-submit store preserved");
             if let Some(RoomBinding {
                 room,

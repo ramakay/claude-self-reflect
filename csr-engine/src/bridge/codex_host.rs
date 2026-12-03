@@ -46,7 +46,12 @@ pub(in crate::bridge) fn is_shared_host_proc(proc: &scope::ProcInfo) -> bool {
 fn is_app_server<'a>(mut words: impl Iterator<Item = &'a str>) -> Option<bool> {
     let first = words.next()?;
     if scope::provider_of_comm(first) != Some(Provider::Codex) {
-        return Some(words.any(|word| word == "app-server"));
+        let wrapper = Path::new(first).file_name().and_then(|name| name.to_str());
+        if !matches!(wrapper, Some("node" | "nodejs" | "bun" | "env"))
+            || words.next().and_then(scope::provider_of_comm) != Some(Provider::Codex)
+        {
+            return Some(false);
+        }
     }
     while let Some(word) = words.next() {
         match word {
@@ -334,6 +339,10 @@ pub(super) fn end_session(db: &BridgeStore, keep: &Path, sid: &str, now: f64) ->
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "codex_host_r4_tests.rs"]
+mod review4_tests;
 
 #[cfg(test)]
 mod tests {

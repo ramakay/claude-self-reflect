@@ -1447,6 +1447,14 @@ fn codex_helper_waits_for_an_enrolled_parent_then_publishes_without_loss() {
     assert_eq!(count(&store, "SELECT COUNT(*) FROM bridge_sessions"), 2);
 }
 
+fn codex_hook_process_chain() -> [ProcInfo; 2] {
+    let mut worker = scope::proc_info(std::process::id()).unwrap();
+    let mut launcher = scope::proc_info(worker.ppid).unwrap();
+    worker.comm = "codex".into();
+    launcher.comm = "claude".into();
+    [worker, launcher]
+}
+
 #[test]
 fn codex_worker_outside_repo_joins_parent_room_and_gets_brief() {
     let tmp = tempfile::tempdir().unwrap();
@@ -1469,7 +1477,8 @@ fn codex_worker_outside_repo_joins_parent_room_and_gets_brief() {
 
     let store = BridgeStore::open(&store::default_path(&keep)).unwrap();
     let now = store::now_secs();
-    let me = scope::proc_info(std::process::id()).unwrap();
+    let matching_chain = codex_hook_process_chain();
+    let [worker, launcher] = &matching_chain;
     store::explicit_join(
         &store,
         &room_a,
@@ -1478,31 +1487,10 @@ fn codex_worker_outside_repo_joins_parent_room_and_gets_brief() {
             session: "claude-parent".into(),
             worktree: wt_a,
         },
-        Some((me.pid, me.started_at_us)),
+        Some((launcher.pid, launcher.started_at_us)),
         now,
     )
     .unwrap();
-
-    let matching_chain = vec![
-        ProcInfo {
-            pid: 72734,
-            ppid: 72668,
-            started_at_us: 2_000_000,
-            comm: "codex".into(),
-        },
-        ProcInfo {
-            pid: 72668,
-            ppid: me.pid,
-            started_at_us: 1_500_000,
-            comm: "zsh".into(),
-        },
-        ProcInfo {
-            pid: me.pid,
-            ppid: 1,
-            started_at_us: me.started_at_us,
-            comm: "claude".into(),
-        },
-    ];
 
     // (a) Enrolled Claude parent + non-git worker cwd -> joins R_a with worker's own cwd and gets brief.
     let mut input = codex_root_hook(&outside, "codex-outside", "codex_exec");
@@ -1523,7 +1511,7 @@ fn codex_worker_outside_repo_joins_parent_room_and_gets_brief() {
         .expect("session-start must enroll codex worker in parent room");
     assert_eq!(row.room, room_a);
     assert_eq!(Path::new(&row.worktree), outside.canonicalize().unwrap());
-    assert_eq!(row.agent_pid, Some(72734));
+    assert_eq!(row.agent_pid, Some(worker.pid));
 
     input.prompt = Some("diagnose".into());
     input.turn_id = Some("turn-1".into());
@@ -1547,26 +1535,13 @@ fn codex_worker_outside_repo_joins_parent_room_and_gets_brief() {
     assert!(store.briefed("codex-outside").unwrap());
 
     // (c) No enrolled ancestor -> no room, not enrolled.
-    let orphan_chain = vec![
-        ProcInfo {
-            pid: 72735,
-            ppid: 72669,
-            started_at_us: 2_000_001,
-            comm: "codex".into(),
-        },
-        ProcInfo {
-            pid: 72669,
-            ppid: 1,
-            started_at_us: 1_500_001,
-            comm: "zsh".into(),
-        },
-    ];
+    let orphan_chain = std::slice::from_ref(worker);
     let orphan_in = codex_root_hook(&outside, "codex-orphan", "codex_exec");
     handle_hook_with_chain(
         &keep,
         "session-start",
         &orphan_in,
-        &orphan_chain,
+        orphan_chain,
         &mut Vec::new(),
         now + 2.,
     )
@@ -1574,20 +1549,9 @@ fn codex_worker_outside_repo_joins_parent_room_and_gets_brief() {
     assert!(store.session_by_id("codex-orphan").unwrap().is_none());
 
     // (d) Ancestor PID reused with different start time -> no room.
-    let reused_chain = vec![
-        ProcInfo {
-            pid: 72736,
-            ppid: me.pid,
-            started_at_us: 2_000_002,
-            comm: "codex".into(),
-        },
-        ProcInfo {
-            pid: me.pid,
-            ppid: 1,
-            started_at_us: me.started_at_us + 99,
-            comm: "claude".into(),
-        },
-    ];
+    let mut reused_launcher = launcher.clone();
+    reused_launcher.started_at_us += 99;
+    let reused_chain = [worker.clone(), reused_launcher];
     let reused_in = codex_root_hook(&outside, "codex-reused", "codex_exec");
     handle_hook_with_chain(
         &keep,
@@ -1652,7 +1616,8 @@ fn s4_review_codex_shared_host_prompt_only_session_end_neon_work_and_tail() {
         scope::resolve_room(&repo_a, Instant::now() + Duration::from_secs(5)).unwrap();
     let store = BridgeStore::open(&store::default_path(&keep)).unwrap();
     let now = store::now_secs();
-    let me = scope::proc_info(std::process::id()).unwrap();
+    let parent_chain = codex_hook_process_chain();
+    let launcher = &parent_chain[1];
     store::explicit_join(
         &store,
         &room_a,
@@ -1661,7 +1626,7 @@ fn s4_review_codex_shared_host_prompt_only_session_end_neon_work_and_tail() {
             session: "claude-parent".into(),
             worktree: wt_a.clone(),
         },
-        Some((me.pid, me.started_at_us)),
+        Some((launcher.pid, launcher.started_at_us)),
         now,
     )
     .unwrap();
@@ -1748,14 +1713,14 @@ fn s4_review_codex_shared_host_prompt_only_session_end_neon_work_and_tail() {
         },
         ProcInfo {
             pid: 72750,
-            ppid: me.pid,
+            ppid: launcher.pid,
             started_at_us: 2_500_000,
             comm: "codex".into(),
         },
         ProcInfo {
-            pid: me.pid,
+            pid: launcher.pid,
             ppid: 1,
-            started_at_us: me.started_at_us,
+            started_at_us: launcher.started_at_us,
             comm: "claude".into(),
         },
     ];
@@ -1776,26 +1741,6 @@ fn s4_review_codex_shared_host_prompt_only_session_end_neon_work_and_tail() {
 
     // 2. Prompt-only recovery (no prior session-start) with single live Claude parent ->
     // enrolls in R_a and brief prints inherited room name ("repo-a"), not "outside".
-    let parent_chain = vec![
-        ProcInfo {
-            pid: 72760,
-            ppid: 72669,
-            started_at_us: 3_100_000,
-            comm: "codex".into(),
-        },
-        ProcInfo {
-            pid: 72669,
-            ppid: me.pid,
-            started_at_us: 1_600_000,
-            comm: "zsh".into(),
-        },
-        ProcInfo {
-            pid: me.pid,
-            ppid: 1,
-            started_at_us: me.started_at_us,
-            comm: "claude".into(),
-        },
-    ];
     let mut prompt_only_in = codex_root_hook(&outside, "codex-prompt-only", "codex_exec");
     prompt_only_in.prompt = Some("diagnose".into());
     prompt_only_in.turn_id = Some("t-po".into());
@@ -1824,31 +1769,11 @@ fn s4_review_codex_shared_host_prompt_only_session_end_neon_work_and_tail() {
 
     // 3. Rollout tailer captures activity for an active inherited session (outside git repo).
     fs::write(outside.join("notes.md"), "fn a() {}\n").unwrap();
-    let launcher = ProcInfo {
-        pid: u32::MAX,
-        ppid: 0,
-        started_at_us: 1,
-        comm: "claude".into(),
-    };
-    store::explicit_join(
-        &store,
-        &room_a,
-        &Origin {
-            provider: Provider::Claude,
-            session: "tail-launcher".into(),
-            worktree: wt_a.clone(),
-        },
-        Some((launcher.pid, launcher.started_at_us)),
-        now + 4.5,
-    )
-    .unwrap();
-    let mut worker = me.clone();
-    worker.comm = "codex".into();
     handle_hook_with_chain(
         &keep,
         "session-start",
         &codex_root_hook(&outside, "codex-tail-outside", "codex_exec"),
-        &[worker, launcher],
+        &parent_chain,
         &mut Vec::new(),
         now + 4.5,
     )
