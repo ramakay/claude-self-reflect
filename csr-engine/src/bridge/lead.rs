@@ -675,56 +675,53 @@ fn check_idle_in(
     previous: &RoomLead,
     now: f64,
 ) -> Result<()> {
-    // NEWSESSION1: a gone lead is taken; a headless lead between turns is followed.
     let view = match keep {
         Some(k) => super::standing::of_record_in(k, db, room, previous, now)?,
         None => super::standing::of_record(db, room, previous, now)?,
     };
-    match view.standing {
-        Standing::Gone => return Ok(()),
-        Standing::BetweenTurns => {
-            if let Some(until) = previous.lease_until {
-                let wait = ((until - now).max(0.) / 60.).ceil().max(1.) as u64;
-                let mins = ((until - view.last_active).max(0.) / 60.).round().max(1.) as u64;
-                let until_clock = crate::companion::recall::date(until, "%H:%M %Z");
-                let source_part = previous
-                    .lease_source
-                    .as_deref()
-                    .map(|s| format!("; {s}"))
-                    .unwrap_or_default();
-                let term_part = if view.term > 0 {
-                    format!(", term {}", view.term)
-                } else {
-                    String::new()
-                };
-                let driver_part = view
-                    .driver
-                    .map(|d| format!(" (driven by {})", identity::harness(d.provider)))
-                    .unwrap_or_default();
-                bail!(
+    if view.standing == Standing::BetweenTurns {
+        if let Some(until) = previous.lease_until {
+            let wait = ((until - now).max(0.) / 60.).ceil().max(1.) as u64;
+            let mins = ((until - view.last_active).max(0.) / 60.).round().max(1.) as u64;
+            let until_clock = crate::companion::recall::date(until, "%H:%M %Z");
+            let source_part = previous
+                .lease_source
+                .as_deref()
+                .map(|s| format!("; {s}"))
+                .unwrap_or_default();
+            let term_part = if view.term > 0 {
+                format!(", term {}", view.term)
+            } else {
+                String::new()
+            };
+            let driver_part = view
+                .driver
+                .map(|d| format!(" (driven by {})", identity::harness(d.provider)))
+                .unwrap_or_default();
+            bail!(
                     "{} is leading and is between turns{driver_part}, lease until {until_clock} ({mins} min after its last request{source_part}){term_part}. \
                      Follow it, or take the lead with --force. A plain take works once the lease ends (about {wait} min more).",
                     view.label,
                 )
-            }
-            let wait = ((900. - (now - view.last_active).max(0.)) / 60.)
-                .ceil()
-                .max(1.) as u64;
-            bail!(
-                "{} is leading and is between turns{}. Follow it, or take the lead with --force. \
-                 A plain take works once it has been quiet for 15 minutes (about {wait} min more).",
-                view.label,
-                view.driver
-                    .map(|d| format!(" (driven by {})", identity::harness(d.provider)))
-                    .unwrap_or_default()
-            )
         }
-        Standing::Live => {}
+        let wait = ((900. - (now - view.last_active).max(0.)) / 60.)
+            .ceil()
+            .max(1.) as u64;
+        bail!(
+            "{} is leading and is between turns{}. Follow it, or take the lead with --force. \
+                 A plain take works once it has been quiet for 15 minutes (about {wait} min more).",
+            view.label,
+            view.driver
+                .map(|d| format!(" (driven by {})", identity::harness(d.provider)))
+                .unwrap_or_default()
+        )
     }
     let age = (now - view.last_active).max(0.);
+    // A quiet shared host can read as gone while its session still has an active turn.
+    let idle = view.standing == Standing::Gone
+        || super::standing::session_idle_gone(view.last_active, now);
     ensure!(
-        super::standing::session_idle_gone(view.last_active, now)
-            && !super::standing::active_turns(db, room, now)?.contains(&previous.lead.session),
+        idle && !super::standing::active_turns(db, room, now)?.contains(&previous.lead.session),
         "{} is leading and was active {} min ago.",
         identity::load(db, &previous.lead)?.label,
         (age / 60.) as u64
