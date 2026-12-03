@@ -1269,6 +1269,42 @@ mod tests {
                     Ok(())
                 })
                 .unwrap();
+            explicit_join(
+                &writer,
+                &room,
+                &Origin {
+                    provider: Provider::Codex,
+                    session: "live-peer".into(),
+                    worktree: "/repo".into(),
+                },
+                None,
+                now,
+            )
+            .unwrap();
+            writer
+                .publish(
+                    PublishRequest {
+                        room: room.clone(),
+                        origin: Origin {
+                            provider: Provider::Codex,
+                            session: "live-peer".into(),
+                            worktree: "/repo".into(),
+                        },
+                        kind: ItemKind::Decision,
+                        summary: "Addressed to live active session".into(),
+                        data: json!({}),
+                        to: Some("active-session".into()),
+                        body: None,
+                        enforce_body_cap: true,
+                        trust: Trust::AgentReported,
+                        event_key: "evt-live-recipient".into(),
+                        caused_by: None,
+                        observed_at: now,
+                        ttl_secs: None,
+                    },
+                    None,
+                )
+                .unwrap();
         }
         std::fs::copy(&ro_db, &rw_db).unwrap();
 
@@ -1279,7 +1315,7 @@ mod tests {
         let (rw_s, rw_i, rw_p) = rw.summary_stats(now).unwrap();
 
         assert_eq!((ro_s, ro_i, ro_p), (rw_s, rw_i, rw_p));
-        assert_eq!(ro_p, 0);
+        assert_eq!(ro_p, 1);
     }
 
     #[cfg(unix)]
