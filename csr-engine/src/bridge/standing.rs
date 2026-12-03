@@ -200,25 +200,23 @@ fn of_record_with_seat(
             None => Standing::Gone,
         }
     };
-    let claude_model = if origin.provider == Provider::Claude {
-        keep.and_then(|k| {
-            if standing == Standing::Gone {
-                lead::identity::claude_model_from_usage_cache(k, &origin.session)
-            } else {
-                lead::current_claude_model(k, &origin.session)
-            }
-        })
-    } else {
-        None
+    let saved_label = rec
+        .info
+        .as_ref()
+        .map(|info| info.label.as_str())
+        .filter(|label| !label.is_empty());
+    let claude_model = match (origin.provider, standing, saved_label) {
+        (Provider::Claude, Standing::Gone, None) => {
+            keep.and_then(|k| lead::identity::claude_model_from_usage_cache(k, &origin.session))
+        }
+        (Provider::Claude, Standing::Live | Standing::BetweenTurns, _) => {
+            keep.and_then(|k| lead::current_claude_model(k, &origin.session))
+        }
+        _ => None,
     };
     let label = claude_model
         .map(|model| lead::label(origin.provider, Some(&model)))
-        .or_else(|| {
-            rec.info
-                .as_ref()
-                .map(|i| i.label.clone())
-                .filter(|l| !l.is_empty())
-        })
+        .or_else(|| saved_label.map(str::to_owned))
         .unwrap_or_else(|| lead::label(origin.provider, None));
     Ok(LeadView {
         origin,

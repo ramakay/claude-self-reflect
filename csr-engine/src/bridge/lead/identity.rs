@@ -7,6 +7,7 @@ pub(crate) struct LeadInfo {
     pub harness: String,
     pub model: Option<String>,
     pub role: String,
+    #[serde(default)]
     pub label: String,
 }
 
