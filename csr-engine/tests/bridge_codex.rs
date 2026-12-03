@@ -1934,3 +1934,6 @@ mod review4;
 
 #[path = "support/bridge_codex_r4_remove.rs"]
 mod review4_remove;
+
+#[path = "support/bridge_codex_r4_cursor.rs"]
+mod review4_cursor;

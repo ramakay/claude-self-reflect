@@ -105,6 +105,45 @@ struct RolloutMeta {
     helper: Option<helper::Spawn>,
 }
 
+fn rollout_cwd(payload: &Value) -> Option<&str> {
+    payload["cwd"].as_str().filter(|cwd| !cwd.trim().is_empty())
+}
+
+/// Recover the working directory for offsets written by older engines. Only
+/// inspect complete records before the saved offset and do not replay them.
+fn recover_effective_cwd(file: &mut File, offset: u64) -> std::io::Result<Option<String>> {
+    let mut reader = BufReader::new(file.take(offset));
+    let mut line = Vec::new();
+    let mut cwd = None;
+    loop {
+        line.clear();
+        let read = reader
+            .by_ref()
+            .take(MAX_ROLLOUT_LINE_BYTES as u64 + 1)
+            .read_until(b'\n', &mut line)?;
+        if read == 0 {
+            break;
+        }
+        if !line.ends_with(b"\n") {
+            reader.skip_until(b'\n')?;
+            continue;
+        }
+        if line.len() > MAX_ROLLOUT_LINE_BYTES {
+            continue;
+        }
+        let Ok(val) = serde_json::from_slice::<Value>(&line) else {
+            continue;
+        };
+        if let Some(path) = rollout_cwd(&val["payload"]).filter(|_| {
+            matches!(val["type"].as_str(), Some("session_meta" | "turn_context"))
+                && !is_injected_bridge_record(&val)
+        }) {
+            cwd = Some(path.to_owned());
+        }
+    }
+    Ok(cwd)
+}
+
 /// Read the leading `session_meta` header from a rollout file so incremental
 /// tailing from `offset > 0` still knows `(session_id, cwd, subagent)`.
 fn read_rollout_meta(path: &Path) -> RolloutMeta {
@@ -146,11 +185,7 @@ fn read_rollout_meta(path: &Path) -> RolloutMeta {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
-            meta.cwd = p["cwd"]
-                .as_str()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string);
+            meta.cwd = rollout_cwd(p).map(str::to_owned);
             meta.completed_edits = events::has_completed_edits(&p["cli_version"]);
             if p["source"]
                 .as_str()
@@ -296,12 +331,11 @@ pub fn tail_once(keep: &Path, codex_dir: &Path, now: f64) -> Result<usize> {
         let inode = file_meta.ino();
         let file_len = file_meta.len();
         let file_mtime = file_meta.mtime() as f64 + file_meta.mtime_nsec() as f64 / 1e9;
-        let saved = store.get_offset(&path_key)?;
-        let start_offset = match saved {
-            Some((old_ino, old_off)) if old_ino == inode && file_len >= old_off => old_off,
-            // New file, rotated inode, or truncated file -> start at 0.
-            _ => 0,
-        };
+        // New file, rotated inode, or truncated file: restart at byte zero.
+        let saved = store
+            .rollout_cursor(&path_key)?
+            .filter(|saved| saved.inode == inode && file_len >= saved.offset);
+        let start_offset = saved.as_ref().map_or(0, |saved| saved.offset);
         if start_offset == file_len {
             continue;
         }
@@ -339,6 +373,23 @@ pub fn tail_once(keep: &Path, codex_dir: &Path, now: f64) -> Result<usize> {
         let Ok(mut file) = File::open(&path) else {
             continue;
         };
+        if !file
+            .metadata()
+            .is_ok_and(|meta| meta.ino() == inode && meta.len() >= start_offset)
+        {
+            continue;
+        }
+        if start_offset > 0 {
+            header.cwd = match saved.and_then(|saved| saved.cwd) {
+                Some(cwd) => Some(cwd).filter(|cwd| !cwd.is_empty()),
+                None => {
+                    let Ok(cwd) = recover_effective_cwd(&mut file, start_offset) else {
+                        continue;
+                    };
+                    cwd
+                }
+            };
+        }
         if file.seek(SeekFrom::Start(start_offset)).is_err() {
             continue;
         }
@@ -405,11 +456,7 @@ pub fn tail_once(keep: &Path, codex_dir: &Path, now: f64) -> Result<usize> {
                     {
                         header.session_id = Some(id.to_string());
                     }
-                    if let Some(c) = payload["cwd"]
-                        .as_str()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                    {
+                    if let Some(c) = rollout_cwd(payload) {
                         header.cwd = Some(c.to_string());
                         cached_room = None;
                     }
@@ -426,11 +473,7 @@ pub fn tail_once(keep: &Path, codex_dir: &Path, now: f64) -> Result<usize> {
                     }
                 }
                 "turn_context" => {
-                    if let Some(c) = payload["cwd"]
-                        .as_str()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                    {
+                    if let Some(c) = rollout_cwd(payload) {
                         if header.cwd.as_deref() != Some(c) {
                             header.cwd = Some(c.to_string());
                             cached_room = None;
@@ -728,7 +771,8 @@ pub fn tail_once(keep: &Path, codex_dir: &Path, now: f64) -> Result<usize> {
         }
 
         // Advance saved offset ONLY after all items from complete lines committed.
-        store.set_offset(&path_key, inode, cursor)?;
+        let cwd = (!dead_worker).then_some(header.cwd.as_deref().unwrap_or(""));
+        store.set_rollout_cursor(&path_key, inode, cursor, cwd)?;
     }
 
     Ok(total_published)

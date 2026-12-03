@@ -375,7 +375,8 @@ CREATE TABLE IF NOT EXISTS bridge_inbox (
 CREATE TABLE IF NOT EXISTS bridge_offsets (
     path TEXT PRIMARY KEY,
     inode INTEGER NOT NULL,
-    offset INTEGER NOT NULL
+    offset INTEGER NOT NULL,
+    cwd TEXT
 );
 
 CREATE TABLE IF NOT EXISTS bridge_session_files (
@@ -475,6 +476,7 @@ impl BridgeStore {
             );
         }
         enrollment::migrate(&mut conn)?;
+        offsets::migrate(&mut conn)?;
         retention::migrate(&mut conn)?;
         tighten_db_files(path);
         Ok(Self {
@@ -1305,36 +1307,6 @@ impl BridgeStore {
         Ok(fp)
     }
 
-    /// Read saved `(inode, offset)` for a tailed file (Codex rollouts).
-    pub fn get_offset(&self, path: &str) -> Result<Option<(u64, u64)>> {
-        self.with_conn(|conn| {
-            conn.query_row(
-                "SELECT inode, offset FROM bridge_offsets WHERE path = ?1",
-                params![path],
-                |r| {
-                    let ino: i64 = r.get(0)?;
-                    let off: i64 = r.get(1)?;
-                    Ok((ino as u64, off as u64))
-                },
-            )
-            .optional()
-            .map_err(Into::into)
-        })
-    }
-
-    /// Persist `(inode, offset)` after commit.
-    pub fn set_offset(&self, path: &str, inode: u64, offset: u64) -> Result<()> {
-        self.with_conn(|conn| {
-            conn.execute(
-                "INSERT INTO bridge_offsets (path, inode, offset)
-                 VALUES (?1, ?2, ?3)
-                 ON CONFLICT(path) DO UPDATE SET inode = excluded.inode, offset = excluded.offset",
-                params![path, inode as i64, offset as i64],
-            )?;
-            Ok(())
-        })
-    }
-
     /// Current highest `seq` in `room` (0 when empty), for anchoring a new
     /// subscription's `since_seq` after seeding.
     pub fn room_max_seq(&self, room: &str) -> Result<i64> {
@@ -1923,6 +1895,8 @@ mod enrollment;
 #[path = "store_history.rs"]
 mod history;
 pub(crate) use history::PullOptions;
+#[path = "store_offsets.rs"]
+mod offsets;
 
 #[path = "store_presence.rs"]
 mod presence;
