@@ -1574,81 +1574,172 @@ fn seed_keep_turn(fx: &Fx, origin: &Origin, k: usize, steps: usize, base_at: f64
     tid
 }
 
+fn make_lead_fx() -> (Fx, &'static str, Origin) {
+    let parent = "0c829848-lead-parent";
+    let fx = Fx::new(&[(parent, Provider::Claude)]);
+    let lead = fx.origin(parent);
+    let records = fx.keep().join("bridge-leads");
+    fs::create_dir_all(&records).unwrap();
+    fs::write(
+        records.join(blake3::hash(fx.room.as_bytes()).to_hex().as_str()),
+        json!({
+            "lead": lead,
+            "info": {"origin": lead, "harness": "Claude Code", "model": "Opus", "role": "lead",
+                     "label": "Claude Code (Opus)"},
+            "observers": {}, "since": fx.now, "ended": false, "handoff": "Fixture",
+            "pending": false, "closing_note": "", "launchers": {}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    (fx, parent, lead)
+}
+
+fn assert_branch_budget(
+    rows_n: usize,
+    turns: &[(usize, usize)],
+    children: &[(&str, &str, f64, f64, Option<f64>)],
+    expect_summary: Option<&str>,
+    expect_branches: bool,
+) {
+    let (fx, parent, lead) = make_lead_fx();
+    for (idx, &(_, steps)) in turns.iter().enumerate() {
+        let k = idx + 1;
+        seed_keep_turn(&fx, &lead, k, steps, fx.now - 100. - (k as f64) * 10.);
+    }
+
+    let mut baselines = Vec::new();
+    for theme in [Theme::Dark, Theme::Light] {
+        let mut pane = pane_at(&fx, VIEWER, rows_n, theme);
+        pane.key("g");
+        let bridge = runs_at(&mut pane, rows_n, fx.now);
+        baselines.push(visible_turn_ids(&bridge));
+        kitty::set_cell_override(None);
+    }
+
+    for &(id, desc, started_ago, seen_ago, finished_ago) in children {
+        add_child(&fx, parent, id, desc, started_ago, seen_ago, finished_ago);
+    }
+
+    let expected_hdr = format!("3 agents · {} sub · 0 waiting for you", children.len());
+    for (t_idx, theme) in [Theme::Dark, Theme::Light].into_iter().enumerate() {
+        let mut pane = pane_at(&fx, VIEWER, rows_n, theme);
+        pane.key("g");
+        let bridge = runs_at(&mut pane, rows_n, fx.now);
+        assert_no_overlaps(&pane, &format!("budget-35x{rows_n}-{theme:?}"));
+        assert!(
+            bridge.iter().any(|s| s == &expected_hdr),
+            "35x{rows_n} {theme:?}: header missing `{expected_hdr}`: {bridge:?}"
+        );
+        let map_words: Vec<String> = map_runs_above_lb(&pane).into_iter().map(|r| r.4).collect();
+        if expect_branches {
+            if let Some(summary) = expect_summary {
+                assert!(
+                    map_words.iter().any(|s| s == summary),
+                    "35x{rows_n} {theme:?}: expected `{summary}` in map: {map_words:?}"
+                );
+                assert!(
+                    !map_words.iter().any(|s| s == "└ +1 more"),
+                    "35x{rows_n} {theme:?}: should be folded instead of +1 more: {map_words:?}"
+                );
+            }
+        } else {
+            assert!(
+                !map_words.iter().any(|s| s.starts_with("└ ")),
+                "35x{rows_n} {theme:?}: expected hidden branches to protect page 1 turns: {map_words:?}"
+            );
+        }
+        assert_eq!(
+            visible_turn_ids(&bridge),
+            baselines[t_idx],
+            "35x{rows_n} {theme:?}: visible turn IDs changed from pre-branch baseline"
+        );
+        kitty::set_cell_override(None);
+    }
+}
+
 #[test]
 fn s4_router_map_folds_branch_rows_to_keep_turns_on_first_screen() {
-    let make_fx = || {
-        let parent = "0c829848-lead-parent";
-        let fx = Fx::new(&[(parent, Provider::Claude)]);
-        let lead = fx.origin(parent);
-        let records = fx.keep().join("bridge-leads");
-        fs::create_dir_all(&records).unwrap();
-        fs::write(
-            records.join(blake3::hash(fx.room.as_bytes()).to_hex().as_str()),
-            json!({
-                "lead": lead,
-                "info": {"origin": lead, "harness": "Claude Code", "model": "Opus", "role": "lead",
-                         "label": "Claude Code (Opus)"},
-                "observers": {}, "since": fx.now, "ended": false, "handoff": "Fixture",
-                "pending": false, "closing_note": "", "launchers": {}
-            })
-            .to_string(),
-        )
-        .unwrap();
-        (fx, parent, lead)
-    };
+    let three = [
+        ("c1", "First sub", 60., 10., None),
+        ("c2", "Second sub", 60., 10., None),
+        ("c3", "Third sub", 60., 10., None),
+    ];
+    assert_branch_budget(
+        30,
+        &[(1, 3), (2, 3), (3, 3), (4, 3), (5, 0)],
+        &three,
+        Some("└ 3 subs running"),
+        true,
+    );
+    assert_branch_budget(
+        20,
+        &[(1, 1), (2, 3)],
+        &three,
+        Some("└ 3 subs running"),
+        true,
+    );
+}
 
-    // With NO children, fit `103 pt` turns until a `103 pt` turn would overflow, then add `52 pt`
-    // turns or decisions so pre-branch baseline sits in the fold window before adding 3 children.
-    let assert_folds_at = |rows_n: usize, turns: &[(usize, usize)]| {
-        let (fx, parent, lead) = make_fx();
-        for (idx, &(_, steps)) in turns.iter().enumerate() {
-            let k = idx + 1;
-            seed_keep_turn(&fx, &lead, k, steps, fx.now - 100. - (k as f64) * 10.);
-        }
+#[test]
+fn s4_single_child_drops_branch_row_instead_of_pushing_turn_off_page_1() {
+    let one = [("c1", "Single worker", 60., 10., None)];
+    assert_branch_budget(
+        30,
+        &[(1, 3), (2, 3), (3, 3), (4, 1), (5, 3)],
+        &one,
+        None,
+        false,
+    );
+    assert_branch_budget(20, &[(1, 1), (2, 0), (3, 3)], &one, None, false);
+}
 
-        // Record baseline visible turn IDs per theme WITH NO CHILDREN.
-        let mut baselines = Vec::new();
-        for theme in [Theme::Dark, Theme::Light] {
-            let mut pane = pane_at(&fx, VIEWER, rows_n, theme);
-            pane.key("g");
-            let bridge = runs_at(&mut pane, rows_n, fx.now);
-            let ids = visible_turn_ids(&bridge);
-            baselines.push(ids);
-            kitty::set_cell_override(None);
-        }
+#[test]
+fn s4_multi_child_drops_to_hidden_when_folded_still_pushes_turn() {
+    let three = [
+        ("c1", "First sub", 60., 10., None),
+        ("c2", "Second sub", 60., 10., None),
+        ("c3", "Third sub", 60., 10., None),
+    ];
+    assert_branch_budget(
+        30,
+        &[(1, 3), (2, 3), (3, 2), (4, 0), (5, 3)],
+        &three,
+        None,
+        false,
+    );
+    assert_branch_budget(20, &[(1, 2), (2, 3)], &three, None, false);
+}
 
-        for (id, desc) in [
-            ("c1", "First sub"),
-            ("c2", "Second sub"),
-            ("c3", "Third sub"),
-        ] {
-            add_child(&fx, parent, id, desc, 60., 10., None);
-        }
+#[test]
+fn s4_zero_turns_on_page_1_never_folds_branches_for_nodes() {
+    let fx = Fx::new(&[
+        ("peer-1", Provider::Claude),
+        ("peer-2", Provider::Codex),
+        ("peer-3", Provider::Agy),
+    ]);
+    fx.viewer_leads();
+    let origin = fx.origin(VIEWER);
+    seed_keep_turn(&fx, &origin, 1, 3, fx.now - 100.);
+    for (id, desc) in [("c1", "First"), ("c2", "Second"), ("c3", "Third")] {
+        add_child(&fx, VIEWER, id, desc, 60., 10., None);
+    }
 
-        for (t_idx, theme) in [Theme::Dark, Theme::Light].into_iter().enumerate() {
-            let mut pane = pane_at(&fx, VIEWER, rows_n, theme);
-            pane.key("g");
-            let bridge = runs_at(&mut pane, rows_n, fx.now);
-            assert_no_overlaps(&pane, &format!("fold-35x{rows_n}-{theme:?}"));
-            let map_words: Vec<String> =
-                map_runs_above_lb(&pane).into_iter().map(|r| r.4).collect();
-            assert!(
-                map_words.iter().any(|s| s == "└ 3 subs running"),
-                "35x{rows_n} {theme:?}: expected folded `└ 3 subs running`: {map_words:?}"
-            );
-            assert!(
-                !map_words.iter().any(|s| s == "└ +1 more"),
-                "35x{rows_n} {theme:?}: should be folded instead of +1 more: {map_words:?}"
-            );
-            let shown = visible_turn_ids(&bridge);
-            assert_eq!(
-                shown, baselines[t_idx],
-                "35x{rows_n} {theme:?}: visible turn IDs changed from pre-branch baseline"
-            );
-            kitty::set_cell_override(None);
-        }
-    };
-
-    assert_folds_at(30, &[(1, 3), (2, 3), (3, 3), (4, 3), (5, 0)]);
-    assert_folds_at(20, &[(1, 1), (2, 3)]);
+    for theme in [Theme::Dark, Theme::Light] {
+        let mut pane = pane_at(&fx, VIEWER, 20, theme);
+        pane.key("g");
+        let bridge = runs_at(&mut pane, 20, fx.now);
+        assert_no_overlaps(&pane, &format!("zero-turns-35x20-{theme:?}"));
+        assert!(
+            visible_turn_ids(&bridge).is_empty(),
+            "35x20 {theme:?}: fixture expects 0 turns on page 1: {bridge:?}"
+        );
+        let map_words: Vec<String> = map_runs_above_lb(&pane).into_iter().map(|r| r.4).collect();
+        assert!(
+            map_words.iter().any(|s| s == "└ +1 more")
+                && map_words.iter().any(|s| s.starts_with("└ Opus · ")),
+            "35x20 {theme:?}: 0 turns on page 1 must stay Full instead of folding for Nodes: {map_words:?}"
+        );
+        kitty::set_cell_override(None);
+    }
 }

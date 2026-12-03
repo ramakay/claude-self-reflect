@@ -306,21 +306,29 @@ pub(crate) enum MapBranch {
     Summary(String),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BranchMode {
+    Full,
+    Folded,
+    Hidden,
+}
+
 /// Total live/recent children across the room's drawn nodes (matches each node's `N sub`).
 pub(crate) fn total_count(b: &BridgeSnapshot) -> usize {
     b.card.nodes.iter().map(|n| count(b, n)).sum()
 }
 
 /// How many map branch lines draw directly under `node`. Folding collapses multi-child nodes
-/// to a single `└ N subs running` line.
-pub(crate) fn branch_line_count(b: &BridgeSnapshot, node: &BridgeNode, folded: bool) -> usize {
+/// to a single line; `Hidden` drops branch lines to protect page-1 turns.
+pub(crate) fn branch_line_count(b: &BridgeSnapshot, node: &BridgeNode, mode: BranchMode) -> usize {
     let n = count(b, node);
     if n == 0 {
-        0
-    } else if folded || n == 1 {
-        1
-    } else {
-        n.min(MAP_MAX_ROWS) + usize::from(n > MAP_MAX_ROWS)
+        return 0;
+    }
+    match mode {
+        BranchMode::Hidden => 0,
+        BranchMode::Folded => 1,
+        BranchMode::Full => n.min(MAP_MAX_ROWS) + usize::from(n > MAP_MAX_ROWS),
     }
 }
 
@@ -329,22 +337,28 @@ pub(crate) fn branch_rows(
     b: &BridgeSnapshot,
     node: &BridgeNode,
     now: f64,
-    folded: bool,
+    mode: BranchMode,
 ) -> Vec<MapBranch> {
-    let all: Vec<&BridgeChild> = of_node(b, node).collect();
-    if all.is_empty() {
+    if mode == BranchMode::Hidden {
         return Vec::new();
     }
-    if folded && all.len() > 1 {
-        return vec![MapBranch::Summary(format!("└ {} subs running", all.len()))];
+    let mut iter = of_node(b, node);
+    let Some(first) = iter.next() else {
+        return Vec::new();
+    };
+    let second = iter.next();
+    let rest = iter.count();
+    let total = 1 + usize::from(second.is_some()) + rest;
+    if mode == BranchMode::Folded && total > 1 {
+        return vec![MapBranch::Summary(format!("└ {total} subs running"))];
     }
-    let mut out: Vec<MapBranch> = all
-        .iter()
-        .take(MAP_MAX_ROWS)
-        .map(|c| c.branch(now))
-        .collect();
-    if let Some(extra) = all.len().checked_sub(MAP_MAX_ROWS).filter(|&n| n > 0) {
-        out.push(MapBranch::Summary(format!("└ +{extra} more")));
+    let mut out = Vec::with_capacity(MAP_MAX_ROWS + usize::from(rest > 0));
+    out.push(first.branch(now));
+    if let Some(child) = second {
+        out.push(child.branch(now));
+    }
+    if rest > 0 {
+        out.push(MapBranch::Summary(format!("└ +{rest} more")));
     }
     out
 }

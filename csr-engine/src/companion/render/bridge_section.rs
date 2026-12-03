@@ -6,7 +6,9 @@ use super::node_map::{self, DetailBlock};
 use super::observation::ObsCard;
 use super::text;
 use super::theme::{self, Tokens};
-use crate::companion::bridge_view::{BridgeSnapshot, BridgeTurnStatus, BridgeTurnView};
+use crate::companion::bridge_view::{
+    children::BranchMode, BridgeSnapshot, BridgeTurnStatus, BridgeTurnView,
+};
 use chrono::{Local, TimeZone};
 
 pub(super) const BRIDGE_TITLE: &str = "Bridge";
@@ -205,11 +207,11 @@ fn window_lines(b: &BridgeSnapshot, now: f64) -> Vec<String> {
         .collect()
 }
 
-fn strip_height_with(b: &BridgeSnapshot, folded: bool) -> f32 {
+fn strip_height_with(b: &BridgeSnapshot, mode: BranchMode) -> f32 {
     // The number of lines does not depend on the clock.
     let routing = routing_card_lines(b, 0.).len();
     node_map::PAGE_INSET
-        + node_map::map_height_with(b, folded)
+        + node_map::map_height_with(b, mode)
         + if routing > 0 {
             routing_card_height(routing)
         } else {
@@ -268,9 +270,9 @@ fn page1_fit(
     entries: &[PageEntry<'_>],
     height: f32,
     line: f32,
-    folded: bool,
+    mode: BranchMode,
 ) -> (usize, usize) {
-    let space = height - strip_height_with(b, folded) - P;
+    let space = height - strip_height_with(b, mode) - P;
     let all = fit_page_entries(b, entries, 0, space);
     if all.0 == entries.len() {
         all
@@ -279,19 +281,36 @@ fn page1_fit(
     }
 }
 
-/// Fold router-map subagent branch rows to `└ N subs running` when unfolded rows would push a
-/// turn off the first screen.
-pub(crate) fn fold_map_branches(b: &BridgeSnapshot, height: f32, line: f32) -> bool {
-    if b.turns.is_empty()
-        || (!b.enabled && b.card.nodes.is_empty())
-        || node_map::map_height_with(b, false) <= node_map::map_height_with(b, true)
-    {
-        return false;
+/// Budget router-map branch rows against the turns visible on page 1 without branches:
+/// `Full` -> `Folded` (`└ N subs`) -> `Hidden` (preserve page-1 turns above all else).
+fn branch_mode_for_entries(
+    b: &BridgeSnapshot,
+    entries: &[PageEntry<'_>],
+    height: f32,
+    line: f32,
+) -> BranchMode {
+    if b.turns.is_empty() || b.card.children.is_empty() || (!b.enabled && b.card.nodes.is_empty()) {
+        return BranchMode::Full;
+    }
+    let base_turns = page1_fit(b, entries, height, line, BranchMode::Hidden).1;
+    if base_turns == 0 {
+        return BranchMode::Full;
+    }
+    if page1_fit(b, entries, height, line, BranchMode::Full).1 >= base_turns {
+        BranchMode::Full
+    } else if page1_fit(b, entries, height, line, BranchMode::Folded).1 >= base_turns {
+        BranchMode::Folded
+    } else {
+        BranchMode::Hidden
+    }
+}
+
+pub(crate) fn branch_mode(b: &BridgeSnapshot, height: f32, line: f32) -> BranchMode {
+    if b.turns.is_empty() || b.card.children.is_empty() || (!b.enabled && b.card.nodes.is_empty()) {
+        return BranchMode::Full;
     }
     let entries = page_entries(b, 0.);
-    let (uc, ut) = page1_fit(b, &entries, height, line, false);
-    let (fc, ft) = page1_fit(b, &entries, height, line, true);
-    ut < ft || (uc < fc && !b.turns.is_empty())
+    branch_mode_for_entries(b, &entries, height, line)
 }
 
 fn page_entries<'a>(b: &'a BridgeSnapshot, now: f64) -> Vec<PageEntry<'a>> {
@@ -316,8 +335,8 @@ pub(super) fn bridge_page_plan(
     if entries.is_empty() || (!b.enabled && b.card.nodes.is_empty()) {
         return (0, 0, 0, String::new());
     }
-    let folded = fold_map_branches(b, height, line);
-    let space = height - strip_height_with(b, folded) - P;
+    let mode = branch_mode_for_entries(b, &entries, height, line);
+    let space = height - strip_height_with(b, mode) - P;
     let fit = |from: usize, space: f32| fit_page_entries(b, &entries, from, space).0;
     if fit(0, space) == entries.len() {
         return (entries.len(), 0, 0, String::new());
@@ -376,9 +395,9 @@ pub(super) fn draw_bridge_page(
         t.quiet,
         A::R,
     );
-    let folded = fold_map_branches(b, height, drill_line);
+    let mode = branch_mode(b, height, drill_line);
     let mut at = y + node_map::PAGE_INSET;
-    at += node_map::draw_router_map(canvas, f, b, at, now, folded, t);
+    at += node_map::draw_router_map(canvas, f, b, at, now, mode, t);
     at += draw_routing_card(canvas, f, &routing_card_lines(b, now), at, t);
     let entries = page_entries(b, now);
     let mut last: Option<String> = None;

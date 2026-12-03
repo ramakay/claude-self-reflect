@@ -31,13 +31,13 @@ fn viewer_peer(b: &BridgeSnapshot) -> Option<usize> {
     b.card.room_viewer_index().filter(|i| *i != hub_index(b))
 }
 
-fn hub_branch_extra(b: &BridgeSnapshot, folded: bool) -> f32 {
+fn hub_branch_extra(b: &BridgeSnapshot, mode: children::BranchMode) -> f32 {
     b.card.nodes.get(hub_index(b)).map_or(0., |hub| {
-        ROUTING_ROW * children::branch_line_count(b, hub, folded) as f32
+        ROUTING_ROW * children::branch_line_count(b, hub, mode) as f32
     })
 }
 
-fn peer_branch_extra(b: &BridgeSnapshot, folded: bool) -> f32 {
+fn peer_branch_extra(b: &BridgeSnapshot, mode: children::BranchMode) -> f32 {
     let hub = hub_index(b);
     let max_rows = b
         .card
@@ -45,7 +45,7 @@ fn peer_branch_extra(b: &BridgeSnapshot, folded: bool) -> f32 {
         .iter()
         .enumerate()
         .filter(|(i, _)| *i != hub)
-        .map(|(_, node)| children::branch_line_count(b, node, folded))
+        .map(|(_, node)| children::branch_line_count(b, node, mode))
         .max()
         .unwrap_or(0);
     ROUTING_ROW * max_rows as f32
@@ -55,7 +55,7 @@ pub(crate) fn node_center_with(
     b: &BridgeSnapshot,
     top: f32,
     index: usize,
-    folded: bool,
+    mode: children::BranchMode,
 ) -> (f32, f32) {
     let hub = hub_index(b);
     if index == hub {
@@ -65,13 +65,13 @@ pub(crate) fn node_center_with(
         let width = IW / (b.card.nodes.len() - 1) as f32;
         (
             IX + width * (column as f32 + 0.5),
-            top + PEER_Y + hub_branch_extra(b, folded),
+            top + PEER_Y + hub_branch_extra(b, mode),
         )
     }
 }
 
-pub(crate) fn bus_y_with(b: &BridgeSnapshot, top: f32, folded: bool) -> f32 {
-    top + BUS_Y + hub_branch_extra(b, folded)
+pub(crate) fn bus_y_with(b: &BridgeSnapshot, top: f32, mode: children::BranchMode) -> f32 {
+    top + BUS_Y + hub_branch_extra(b, mode)
 }
 
 /// A `Harness (Model)` label that does not fit its column draws the model word alone (`Fable`,
@@ -377,9 +377,9 @@ fn fit_branch_line(f: &Fonts, branch: &children::MapBranch, style: St, max_w: f3
     }
 }
 
-pub(super) fn map_height_with(b: &BridgeSnapshot, folded: bool) -> f32 {
+pub(super) fn map_height_with(b: &BridgeSnapshot, mode: children::BranchMode) -> f32 {
     if b.card.nodes.len() <= 1 {
-        SINGLE_MAP_H + hub_branch_extra(b, folded)
+        SINGLE_MAP_H + hub_branch_extra(b, mode)
     } else {
         let has_peer_routing = b.card.nodes.iter().enumerate().any(|(index, node)| {
             index != hub_index(b) && (node.routing_rank.is_some() || node.routing_reason.is_some())
@@ -392,8 +392,8 @@ pub(super) fn map_height_with(b: &BridgeSnapshot, folded: bool) -> f32 {
             } else {
                 0.
             }
-            + hub_branch_extra(b, folded)
-            + peer_branch_extra(b, folded)
+            + hub_branch_extra(b, mode)
+            + peer_branch_extra(b, mode)
     }
 }
 
@@ -403,7 +403,7 @@ pub(super) fn draw_router_map(
     b: &BridgeSnapshot,
     y: f32,
     now: f64,
-    folded: bool,
+    mode: children::BranchMode,
     t: &Tokens,
 ) -> f32 {
     if b.card.nodes.is_empty() {
@@ -420,7 +420,7 @@ pub(super) fn draw_router_map(
         .filter(|(i, _)| *i != hub_idx)
         .collect();
 
-    let (hub_x, hub_y) = node_center_with(b, y, hub_idx, folded);
+    let (hub_x, hub_y) = node_center_with(b, y, hub_idx, mode);
     let hub_ink = bridge_card::color(hub.lane, t);
     let cap_bold = sans(theme::row_caption_size(), t.bold);
     let cap_med = sans(theme::row_caption_size(), t.medium);
@@ -500,7 +500,7 @@ pub(super) fn draw_router_map(
         );
     }
     let mut hub_branch_y = hub_y + if two_lines { 62. } else { 49. };
-    for branch in children::branch_rows(b, hub, now, folded) {
+    for branch in children::branch_rows(b, hub, now, mode) {
         canvas.text(
             f,
             &fit_branch_line(f, &branch, cap_reg, IW - 24.),
@@ -513,25 +513,25 @@ pub(super) fn draw_router_map(
         hub_branch_y += ROUTING_ROW;
     }
     if peers.is_empty() {
-        return map_height_with(b, folded);
+        return map_height_with(b, mode);
     }
 
-    let bus_y = bus_y_with(b, y, folded);
+    let bus_y = bus_y_with(b, y, mode);
     let count = peers.len();
     let col_w = IW / count as f32;
     let max_w = (col_w - 6.).max(24.);
 
-    let stem_y = hub_y + if two_lines { 51. } else { 38. } + hub_branch_extra(b, folded);
+    let stem_y = hub_y + if two_lines { 51. } else { 38. } + hub_branch_extra(b, mode);
     canvas.line(hub_x, stem_y, hub_x, bus_y, 1.5, t.track);
-    let first_px = node_center_with(b, y, peers[0].0, folded).0;
-    let last_px = node_center_with(b, y, peers[count - 1].0, folded).0;
+    let first_px = node_center_with(b, y, peers[0].0, mode).0;
+    let last_px = node_center_with(b, y, peers[count - 1].0, mode).0;
     if count > 1 {
         canvas.line(first_px, bus_y, last_px, bus_y, 1.5, t.track);
     }
 
     let total_nodes = b.card.nodes.len();
     for (orig_idx, peer) in peers {
-        let (px, peer_y) = node_center_with(b, y, orig_idx, folded);
+        let (px, peer_y) = node_center_with(b, y, orig_idx, mode);
         let ink = bridge_card::color(peer.lane, t);
         canvas.line(px, bus_y, px, peer_y - 18., 1.5, t.track);
         canvas.rrect(
@@ -621,7 +621,7 @@ pub(super) fn draw_router_map(
             );
             next_y += ROUTING_ROW;
         }
-        for branch in children::branch_rows(b, peer, now, folded) {
+        for branch in children::branch_rows(b, peer, now, mode) {
             canvas.text(
                 f,
                 &fit_branch_line(f, &branch, cap_reg, max_w),
@@ -634,7 +634,7 @@ pub(super) fn draw_router_map(
             next_y += ROUTING_ROW;
         }
     }
-    map_height_with(b, folded)
+    map_height_with(b, mode)
 }
 
 /// `Claude Code (Opus) · subagent · <description>` on the left, `working · 12m` on the right.
