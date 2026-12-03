@@ -1028,6 +1028,20 @@ impl Room {
 }
 
 #[test]
+fn plain_take_succeeds_when_the_bound_lead_dies_during_a_recent_turn() {
+    let r = Room::new(true);
+    let lead = r.origin(Provider::Claude, "dead-interactive");
+    let started = r.now - MIN;
+    r.enroll(&lead, false, started);
+    r.write(&lead, started, false, &[], json!({"mode": "interactive"}));
+    r.db.begin_turn(ROOM, &lead, "open", None, started).unwrap();
+    let taker = r.taker("interactive-taker", Mode::Interactive);
+
+    r.take(&taker, false).expect("the bound lead process died");
+    assert_eq!(r.json()["lead"]["session"], taker.0.origin.session);
+}
+
+#[test]
 fn quiet_open_turn_on_a_shared_codex_host_blocks_plain_take() {
     use crate::bridge::{lead::candidates, team};
 
