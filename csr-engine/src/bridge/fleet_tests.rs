@@ -28,8 +28,7 @@ fn init_git_repo(dir: &Path) {
 }
 
 fn make_exec(path: &Path) {
-    fs::write(path, "#!/bin/sh\nexit 0\n").unwrap();
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    crate::exec_script::write_executable(path, "#!/bin/sh\nexit 0\n");
 }
 
 fn write_fixture_bridge_toml(keep: &Path, bin_dir: &Path, max_live_runs: usize) {

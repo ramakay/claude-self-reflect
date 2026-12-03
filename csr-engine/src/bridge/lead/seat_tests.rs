@@ -9,7 +9,7 @@ use crate::bridge::{
 use crate::mcp::bridge as mcp_bridge;
 use rusqlite::params;
 use serde_json::json;
-use std::{os::unix::fs::PermissionsExt, process::Command};
+use std::process::Command;
 use tempfile::TempDir;
 
 struct TestEnv {
@@ -56,8 +56,7 @@ impl TestEnv {
         fs::write(keep.join("bridge.json"), r#"{"on":true}"#).unwrap();
         fs::write(root.join("kit"), "Brief for {lead_provider}").unwrap();
         let agy_stub = root.join("agy-stub");
-        fs::write(&agy_stub, "#!/bin/sh\nexit 0\n").unwrap();
-        fs::set_permissions(&agy_stub, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::exec_script::write_executable(&agy_stub, "#!/bin/sh\nexit 0\n");
         let cfg = format!(
             r#"schema=1
 [defaults]

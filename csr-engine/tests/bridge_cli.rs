@@ -8,6 +8,8 @@ use std::{
 };
 use tempfile::TempDir;
 
+#[path = "support/exec_script.rs"]
+mod exec_script;
 #[path = "support/bridge_cli_worker_stream.rs"]
 mod worker_stream;
 
@@ -202,8 +204,7 @@ fn ok(o: Output) -> String {
     String::from_utf8(o.stdout).unwrap()
 }
 fn script(path: &Path, body: &str) {
-    fs::write(path, format!("#!/bin/sh\nset -eu\n{body}\n")).unwrap();
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    exec_script::write_executable(path, format!("#!/bin/sh\nset -eu\n{body}\n"));
 }
 struct Fixture {
     _tmp: TempDir,

@@ -1,11 +1,13 @@
 use serde_json::Value;
 use std::{
     fs,
-    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::{Command, Output},
 };
 use tempfile::TempDir;
+
+#[path = "support/exec_script.rs"]
+mod exec_script;
 
 fn ok(o: Output) -> String {
     if !o.status.success() {
@@ -16,8 +18,7 @@ fn ok(o: Output) -> String {
 }
 
 fn script(path: &Path, body: &str) {
-    fs::write(path, format!("#!/bin/sh\nset -eu\n{body}\n")).unwrap();
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    exec_script::write_executable(path, format!("#!/bin/sh\nset -eu\n{body}\n"));
 }
 
 struct SeatFixture {

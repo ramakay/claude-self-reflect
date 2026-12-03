@@ -12,10 +12,12 @@
 
 use std::fs;
 use std::io::{self, Write};
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
+
+#[path = "support/exec_script.rs"]
+mod exec_script;
 
 use serde_json::{json, Value};
 
@@ -558,8 +560,7 @@ fn setup_agy_merges_idempotently_and_uninstall_restores_cleanly() {
     // Stub external CLIs so uninstall never touches the host machine.
     let write_stub = |name: &str, script: &str| {
         let p = fakebin.join(name);
-        fs::write(&p, script).unwrap();
-        fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+        exec_script::write_executable(&p, script);
     };
     write_stub(
         "claude",
