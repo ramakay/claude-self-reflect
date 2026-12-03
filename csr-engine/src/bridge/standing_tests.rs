@@ -1042,6 +1042,45 @@ fn plain_take_succeeds_when_the_bound_lead_dies_during_a_recent_turn() {
 }
 
 #[test]
+fn monitor_keeps_a_quiet_shared_host_turn_until_the_bound_process_exits() {
+    let r = Room::new(false);
+    let host = Daemon::start();
+    let lead = r.origin(Provider::Codex, "working-codex");
+    let age = 30. * MIN;
+    r.daemon_lead(&host, &lead, age);
+    r.write(
+        &lead,
+        r.now - age,
+        false,
+        &[],
+        json!({"mode": "interactive", "wanted": {"waiting-peer": r.now}}),
+    );
+    r.db.begin_turn(ROOM, &lead, "quiet", None, r.now - age)
+        .unwrap();
+    lead::observe_model(&r.db, &lead, Some("gpt-6.2-astra")).unwrap();
+    let peer = r.taker("waiting-peer", Mode::Interactive).0.origin;
+    let config = include_str!("../../tests/fixtures/bridge/lead.toml")
+        .replace("[defaults]", "[defaults]\nauto_handoff = true");
+    fs::write(r.keep.join("bridge.toml"), config).unwrap();
+    let quotas = json!({"at": r.now, "groups": [
+        {"name": "Codex", "buckets": [{"window": "weekly", "left": 0.60}]},
+        {"name": "Gemini Models", "buckets": [{"window": "weekly", "left": 0.96}]}
+    ]});
+    fs::write(r.keep.join("agy-usage.json"), quotas.to_string()).unwrap();
+
+    lead::poll_once(&r.keep, &r.projects, r.now);
+    assert_eq!(r.json()["lead"]["session"], lead.session);
+    assert!(r.json()["checked_at"].as_f64().unwrap() > r.now - age);
+    assert!(r.db.latest_lead_term(ROOM).unwrap().is_none());
+
+    drop(host);
+    lead::poll_once(&r.keep, &r.projects, r.now + 61.);
+    let transfer = r.db.latest_lead_term(ROOM).unwrap().unwrap();
+    assert_eq!(transfer.session, peer.session);
+    assert_eq!(transfer.how, "succession");
+}
+
+#[test]
 fn quiet_open_turn_on_a_shared_codex_host_blocks_plain_take() {
     use crate::bridge::{lead::candidates, team};
 
