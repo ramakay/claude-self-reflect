@@ -461,9 +461,16 @@ fn seat_off_ignores_a_persisted_seat_in_election_and_monitor() {
     assert_eq!(candidate.seat_lane, None);
     assert!(candidate.filters.can_turn.is_err());
     assert_eq!(state.lead, room.lead);
-    // A refused seat launch used to save checked_at without recording a blocker.
-    assert_eq!(state.checked_at, tick_at);
-    assert_eq!(state.blocked_since, Some(tick_at));
+    // A refused seat launch used to save checked_at without recording a blocker. The record is
+    // JSON, and serde_json's default float parse can differ from the written f64 by an ulp or two.
+    assert!(
+        (state.checked_at - tick_at).abs() < 1e-3,
+        "{}",
+        state.checked_at
+    );
+    assert!(state
+        .blocked_since
+        .is_some_and(|at| (at - tick_at).abs() < 1e-3));
     assert_eq!(blockers.len(), 1);
     assert_eq!(seat::read(&room.keep, &room.key).unwrap(), Some(seat));
 }
@@ -1132,22 +1139,28 @@ fn failed_flush_consumes_winner_claim_and_retries_loser_notice_on_next_prompt() 
     );
     assert!(!room.db.briefed(&room.lead.session).unwrap());
 
-    // Next prompt with flush=true delivers loser notice and clears it.
-    let mut loser_out = Vec::new();
-    assert!(crate::bridge::brief::deliver_once(
-        &room.keep,
-        &room.db,
-        &room.key,
-        &room.lead,
-        store::Mode::Interactive,
-        later + 40.,
-        |block| {
-            loser_out.push(block.to_owned());
-            true
-        },
-    ));
-    assert_eq!(loser_out.len(), 1);
-    assert!(loser_out[0].contains("You no longer lead this room: csr-engine-7c "));
+    // Next prompt with flush=true delivers loser notice and clears it. A prompt that reads the
+    // claim busy (a lock copy in a forked child, see `next_hook`) prints the room brief alone and
+    // leaves the notice for the next prompt.
+    let notice = "You no longer lead this room: csr-engine-7c ";
+    let mut loser_out: Vec<String> = Vec::new();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
+    while !loser_out.iter().any(|b| b.contains(notice)) && std::time::Instant::now() < deadline {
+        assert!(crate::bridge::brief::deliver_once(
+            &room.keep,
+            &room.db,
+            &room.key,
+            &room.lead,
+            store::Mode::Interactive,
+            later + 40.,
+            |block| {
+                loser_out.push(block.to_owned());
+                true
+            },
+        ));
+    }
+    assert_eq!(loser_out.iter().filter(|b| b.contains(notice)).count(), 1);
+    assert!(loser_out.last().unwrap().contains(notice));
     assert!(room.state().demoted_notices.is_empty());
     assert!(room.db.briefed(&room.lead.session).unwrap());
 

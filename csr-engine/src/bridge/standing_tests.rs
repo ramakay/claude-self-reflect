@@ -1109,7 +1109,9 @@ fn monitor_keeps_a_quiet_shared_host_turn_until_the_bound_process_exits() {
     let r = Room::new(false);
     let host = Daemon::start();
     let lead = r.origin(Provider::Codex, "working-codex");
-    let age = 30. * MIN;
+    // Past the 30-minute shared-host quiet window. Exactly 30 minutes sat on the boundary, and
+    // float rounding made the lead live (then challenged) in about 1 run in 10.
+    let age = 31. * MIN;
     r.daemon_lead(&host, &lead, age);
     r.write(
         &lead,

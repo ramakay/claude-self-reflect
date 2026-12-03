@@ -70,9 +70,13 @@ fn assert_codex_root_rooms(args: &[&str], is_host: bool) {
             let a: Vec<_> = a.iter().map(String::as_str).collect();
             a.starts_with(&["codex", "-c", "read line"]) && a.ends_with(args)
         });
-        if done || Instant::now() >= exec_deadline {
+        if done {
             break argv.expect("Codex argv readable");
         }
+        assert!(
+            Instant::now() < exec_deadline,
+            "Codex argv not ready: {argv:?}"
+        );
         std::thread::sleep(Duration::from_millis(5));
     };
     let argv: Vec<_> = argv.iter().map(String::as_str).collect();
