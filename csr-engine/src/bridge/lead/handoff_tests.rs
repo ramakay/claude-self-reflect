@@ -218,7 +218,8 @@ fn deliver_mid(
             write(b)
         })
     };
-    super::review_tests::next_hook(hook, |sent| *sent == Some(true))
+    // `None` means no pending handoff, not a busy lock: never retried.
+    super::review_tests::next_hook(hook, |sent| *sent != Some(false))
 }
 
 #[test]
@@ -984,7 +985,7 @@ fn h5_launcher_keeps_control_after_lead_moves_and_ps_labels_launcher() {
         .unwrap();
     let pid = sleeper.id();
     let proc_info = scope::proc_info(pid).unwrap();
-    let argv = run_state::argv_after_exec(pid, "sleep 30");
+    let argv = run_state::argv_after_exec(pid, |a| a == "sleep 30");
     run_state::update(&h.keep, &r_live.id, |r| {
         r.pid = pid;
         r.start = proc_info.started_at_us;
@@ -1499,7 +1500,9 @@ fn r3_claim_agy_returns_one_json_response_per_hook() {
     let lock = room_lock(&h.keep, &h.room, false).unwrap();
     assert_eq!(invoke(), (false, json!({})));
     fs2::FileExt::unlock(&lock).unwrap();
-    let (sent, response) = super::review_tests::next_hook(|_| invoke(), |(sent, _)| *sent);
+    // Retry only the busy answer: not sent and an empty response.
+    let busy = |out: &(bool, serde_json::Value)| *out == (false, json!({}));
+    let (sent, response) = super::review_tests::next_hook(|_| invoke(), |out| !busy(out));
     assert!(sent);
     assert!(response["injectSteps"][0]["systemMessage"]["systemMessage"]
         .as_str()

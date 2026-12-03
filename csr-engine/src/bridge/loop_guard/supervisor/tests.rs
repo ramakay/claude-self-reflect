@@ -75,7 +75,7 @@ max_live = 1"#,
         "room": room, "lead": {"provider": "codex", "session": "budget-lead", "worktree": keep},
         "task_key": "budget-test", "conversation": "worker", "provider": "agy",
         "model": "claude-sonnet-5-5-medium", "created": now, "pid": pid,
-        "start": scope::proc_info(pid).unwrap().started_at_us, "argv": run_state::argv_after_exec(pid, "/bin/sleep 30"),
+        "start": scope::proc_info(pid).unwrap().started_at_us, "argv": run_state::argv_after_exec(pid, |a| a == "/bin/sleep 30"),
         "state": "running", "detail": "", "last_item": "", "grants": [],
         "before": [], "after": [], "attempt": 1, "budget": budget
     })).unwrap();

@@ -67,10 +67,8 @@ fn assert_codex_root_rooms(args: &[&str], is_host: bool) {
     let argv = loop {
         let argv = crate::bridge::agy::process_argv(child.0.id());
         let done = argv.as_ref().is_some_and(|a| {
-            a.iter()
-                .map(String::as_str)
-                .collect::<Vec<_>>()
-                .ends_with(args)
+            let a: Vec<_> = a.iter().map(String::as_str).collect();
+            a.starts_with(&["codex", "-c", "read line"]) && a.ends_with(args)
         });
         if done || Instant::now() >= exec_deadline {
             break argv.expect("Codex argv readable");

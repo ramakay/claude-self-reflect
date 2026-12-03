@@ -1051,7 +1051,10 @@ impl Daemon {
             .unwrap();
         let d = Self(child);
         // Fixture check that passes today: ps shows the daemon's command line.
-        let argv = crate::bridge::run_state::argv_after_exec(d.0.id(), "codex app-server");
+        // macOS `yes` rewrites its own argv, so match the start only.
+        let argv = crate::bridge::run_state::argv_after_exec(d.0.id(), |a| {
+            a.starts_with("codex app-server")
+        });
         assert!(argv.starts_with("codex app-server"), "{argv}");
         d
     }
