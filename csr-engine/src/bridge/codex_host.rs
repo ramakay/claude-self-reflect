@@ -75,41 +75,11 @@ fn is_app_server<'a>(mut words: impl Iterator<Item = &'a str>) -> Option<bool> {
             | "--image"
             | "--remote"
             | "--remote-auth-token-env" => {
-                words.next()?;
+                let _ = words.next();
             }
-            "--no-daemon"
-            | "--strict-config"
-            | "--oss"
-            | "--full-auto"
-            | "--dangerously-bypass-approvals-and-sandbox"
-            | "--yolo"
-            | "--search"
-            | "--no-alt-screen"
-            | "--skip-git-repo-check"
-            | "--enable-web-search"
-            | "-V"
-            | "--version"
-            | "-h"
-            | "--help" => {}
-            "--" => return Some(false),
-            _ if [
-                "--config=",
-                "--enable=",
-                "--disable=",
-                "--model=",
-                "--profile=",
-                "--sandbox=",
-                "--ask-for-approval=",
-                "--cd=",
-                "--add-dir=",
-                "--local-provider=",
-                "--image=",
-                "--remote=",
-                "--remote-auth-token-env=",
-            ]
-            .iter()
-            .any(|p| word.starts_with(p)) => {}
-            _ if word.starts_with('-') => return None,
+            "-" | "--" => return Some(false),
+            // Skip switch words, including newer global flags and inline values.
+            _ if word.starts_with('-') => {}
             _ => return Some(word == "app-server"),
         }
     }
@@ -385,7 +355,7 @@ mod tests {
         assert_eq!(check(&["codex", "exec", "explain app-server"]), Some(false));
         assert_eq!(
             check(&["codex", "--unknown-future-flag", "app-server"]),
-            None
+            Some(true)
         );
         assert_eq!(check(&["node", "/path/codex", "app-server"]), Some(true));
         assert_eq!(check(&["sleep", "60"]), Some(false));

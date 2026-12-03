@@ -11,8 +11,36 @@ fn s4_review4_non_codex_prompt_is_not_an_app_server() {
 }
 
 #[test]
+fn s4_review5_unknown_inline_global_flag_keeps_subcommand_position() {
+    let check = |args: &[&str]| is_app_server(args.iter().copied());
+    assert_eq!(
+        check(&["codex", "--future-flag=value", "exec", "app-server"]),
+        Some(false)
+    );
+    assert_eq!(
+        check(&["codex", "--future-flag=value", "app-server"]),
+        Some(true)
+    );
+}
+
+#[test]
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn s4_review4_shared_app_server_root_does_not_inherit_launcher_room() {
+    assert_codex_root_rooms(&["app-server"], true);
+}
+
+#[test]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn s4_review5_unknown_global_flag_allows_exec_worker_inheritance() {
+    assert_codex_root_rooms(
+        &["--approve-for-me", "exec", "--skip-git-repo-check"],
+        false,
+    );
+    assert_codex_root_rooms(&["--approve-for-me", "app-server"], true);
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn assert_codex_root_rooms(args: &[&str], is_host: bool) {
     use std::os::unix::process::CommandExt;
     use std::process::{Child, Command, Stdio};
     use std::time::Instant;
@@ -28,13 +56,15 @@ fn s4_review4_shared_app_server_root_does_not_inherit_launcher_room() {
     let child = HostProcess(
         Command::new("/bin/sh")
             .arg0("codex")
-            .args(["-c", "read line", "app-server"])
+            .args(["-c", "read line"])
+            .args(args)
             .stdin(Stdio::piped())
             .spawn()
             .unwrap(),
     );
-    let argv = crate::bridge::agy::process_argv(child.0.id()).expect("app-server argv readable");
-    assert_eq!(is_app_server(argv.iter().map(String::as_str)), Some(true));
+    let argv = crate::bridge::agy::process_argv(child.0.id()).expect("Codex argv readable");
+    let argv: Vec<_> = argv.iter().map(String::as_str).collect();
+    assert!(argv.ends_with(args), "unexpected Codex argv: {argv:?}");
     let mut host_process = scope::proc_info(child.0.id()).unwrap();
     host_process.comm = "codex".into();
     let mut launcher = scope::proc_info(std::process::id()).unwrap();
@@ -91,5 +121,10 @@ fn s4_review4_shared_app_server_root_does_not_inherit_launcher_room() {
             .room,
         room
     );
-    assert!(store.session_by_id("host-scratch-root").unwrap().is_none());
+    let scratch_room = store
+        .session_by_id("host-scratch-root")
+        .unwrap()
+        .map(|row| row.room);
+    assert_eq!(scratch_room.as_deref(), (!is_host).then_some(room.as_str()));
+    assert_eq!(is_app_server(argv.into_iter()), Some(is_host));
 }
