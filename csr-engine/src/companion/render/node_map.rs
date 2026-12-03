@@ -355,23 +355,112 @@ pub(super) fn detail_blocks(b: &BridgeSnapshot, now: f64) -> Vec<DetailBlock> {
     blocks.into_iter().map(|(_, block)| block).collect()
 }
 
+fn is_cluster_continuation(chars: &[char], idx: usize) -> bool {
+    if idx == 0 || idx >= chars.len() {
+        return false;
+    }
+    let prev = chars[idx - 1];
+    let c = chars[idx];
+    if prev == '\u{200D}' || c == '\u{200D}' {
+        return true;
+    }
+    if ('\u{1F1E6}'..='\u{1F1FF}').contains(&c) {
+        let ri_before = chars[..idx]
+            .iter()
+            .rev()
+            .take_while(|&&ch| ('\u{1F1E6}'..='\u{1F1FF}').contains(&ch))
+            .count();
+        return ri_before % 2 == 1;
+    }
+    ('\u{0300}'..='\u{036F}').contains(&c)
+        || ('\u{1AB0}'..='\u{1AFF}').contains(&c)
+        || ('\u{1DC0}'..='\u{1DFF}').contains(&c)
+        || ('\u{20D0}'..='\u{20FF}').contains(&c)
+        || ('\u{FE00}'..='\u{FE0F}').contains(&c)
+        || ('\u{FE20}'..='\u{FE2F}').contains(&c)
+        || ('\u{3099}'..='\u{309A}').contains(&c)
+        || ('\u{1F3FB}'..='\u{1F3FF}').contains(&c)
+        || ('\u{E0020}'..='\u{E007F}').contains(&c)
+        || ('\u{E0100}'..='\u{E01EF}').contains(&c)
+}
+
+fn fit_grapheme_safe(f: &Fonts, s: &str, st: St, maxw: f32) -> String {
+    if f.width(s, st) <= maxw {
+        return s.to_owned();
+    }
+    let words: Vec<&str> = s.split(' ').collect();
+    for k in (1..words.len()).rev() {
+        let mut t = words[..k].join(" ");
+        t = t
+            .trim_end_matches([' ', ',', '.', '(', ':', ';', '\u{b7}'])
+            .to_string();
+        t.push('\u{2026}');
+        if f.width(&t, st) <= maxw {
+            return t;
+        }
+    }
+    let chars: Vec<char> = s.chars().collect();
+    for cut in (1..chars.len()).rev() {
+        if is_cluster_continuation(&chars, cut) {
+            continue;
+        }
+        let mut t: String = chars[..cut].iter().collect();
+        t = t
+            .trim_end_matches([' ', ',', '.', '(', '\u{b7}'])
+            .to_string();
+        t.push('\u{2026}');
+        if f.width(&t, st) <= maxw {
+            return t;
+        }
+    }
+    "\u{2026}".to_owned()
+}
+
 fn fit_branch_line(f: &Fonts, branch: &children::MapBranch, style: St, max_w: f32) -> String {
     match branch {
-        children::MapBranch::Summary(text) => f.fit(text, style, max_w),
+        children::MapBranch::Summary(text) => fit_grapheme_safe(f, text, style, max_w),
         children::MapBranch::Child { model, desc, age } => {
+            let fit_model_only = || {
+                let base = format!("└ {model} · {age}");
+                if f.width(&base, style) <= max_w {
+                    return base;
+                }
+                let prefix = "└ ";
+                let suffix = format!(" · {age}");
+                let avail_m = max_w - f.width(prefix, style) - f.width(&suffix, style);
+                if avail_m >= f.width("\u{2026}", style) {
+                    let cut = fit_grapheme_safe(f, model, style, avail_m);
+                    let cand = format!("{prefix}{cut}{suffix}");
+                    if f.width(&cand, style) <= max_w {
+                        return cand;
+                    }
+                }
+                let no_prefix = format!("└ {age}");
+                if f.width(&no_prefix, style) <= max_w {
+                    no_prefix
+                } else {
+                    age.clone()
+                }
+            };
             if desc.is_empty() {
-                return format!("└ {model} · {age}");
+                return fit_model_only();
             }
             let head = format!("└ {model} · ");
             let tail = format!(" · {age}");
             let fixed = f.width(&head, style) + f.width(&tail, style);
             let avail = max_w - fixed;
             if avail < f.width("\u{2026}", style) {
-                format!("└ {model} · {age}")
+                fit_model_only()
             } else if fixed + f.width(desc, style) <= max_w {
                 format!("{head}{desc}{tail}")
             } else {
-                format!("{head}{}{tail}", f.fit(desc, style, avail))
+                let cut_desc = fit_grapheme_safe(f, desc, style, avail);
+                let cand = format!("{head}{cut_desc}{tail}");
+                if f.width(&cand, style) <= max_w {
+                    cand
+                } else {
+                    fit_model_only()
+                }
             }
         }
     }

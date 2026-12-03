@@ -1797,3 +1797,100 @@ fn s4_folded_caption_is_state_neutral_for_done_children() {
         true,
     );
 }
+
+#[test]
+fn s4_four_peer_branch_fits_long_custom_model_cjk_and_zwj_within_column() {
+    let peer_claude = "e06aaf1b-1111-2222-3333-444455556666";
+    let fx = Fx::new(&[
+        (peer_claude, Provider::Claude),
+        ("peer-codex", Provider::Codex),
+        ("peer-agy", Provider::Agy),
+    ]);
+    fx.viewer_leads();
+
+    let mut custom = AgentRecord::new(
+        AgentKey {
+            parent_session: peer_claude.into(),
+            agent_id: "long_model_1".into(),
+        },
+        Provider::Claude,
+        fx.room.clone(),
+        fx.now,
+    );
+    custom.model = Some("SuperLongCustomEnterpriseModelName2026".into());
+    custom.started_at = fx.now - 60.;
+    custom.last_seen = fx.now - 10.;
+    assert!(fx.db.upsert_agent(&custom).unwrap());
+
+    let zwj_desc = "診断👩‍💻👨‍👩‍👧長い説明テキスト";
+    add_child(&fx, peer_claude, "zwj_cjk_2", zwj_desc, 60., 10., None);
+
+    for rows_n in [30, 20] {
+        for theme in [Theme::Dark, Theme::Light] {
+            let mut pane = pane_at(&fx, VIEWER, rows_n, theme);
+            pane.key("g");
+            let _ = runs_at(&mut pane, rows_n, fx.now);
+            assert_no_overlaps(&pane, &format!("four-peer-bounds-35x{rows_n}-{theme:?}"));
+            let map = map_runs_above_lb(&pane);
+            let peer_x = map
+                .iter()
+                .find(|r| r.4 == "claude-e06a")
+                .map(|r| (r.0 + r.2) * 0.5)
+                .expect("claude-e06a peer caption");
+            let col_w = map
+                .iter()
+                .filter(|r| r.4 == "Codex" || r.4 == "AGY")
+                .map(|r| ((r.0 + r.2) * 0.5 - peer_x).abs())
+                .reduce(f32::min)
+                .expect("adjacent peer center");
+            let col_left = peer_x - col_w * 0.5;
+            let col_right = peer_x + col_w * 0.5;
+
+            let peer_branches: Vec<_> = map
+                .iter()
+                .filter(|r| {
+                    r.4.starts_with("└ ") && (((r.0 + r.2) * 0.5) - peer_x).abs() < col_w * 0.5
+                })
+                .collect();
+            assert_eq!(peer_branches.len(), 2, "{peer_branches:?}");
+            for run in &peer_branches {
+                assert!(
+                    run.0 >= col_left - 0.5 && run.2 <= col_right + 0.5,
+                    "35x{rows_n} {theme:?}: `{}` ({:.1}..{:.1}) > [{col_left:.1}..{col_right:.1}]",
+                    run.4,
+                    run.0,
+                    run.2
+                );
+                assert!(
+                    run.4.ends_with(" · 1m"),
+                    "35x{rows_n} {theme:?}: age elided in {:?}",
+                    run.4
+                );
+            }
+            assert!(
+                peer_branches
+                    .iter()
+                    .any(|r| r.4.starts_with("└ SuperLong") && r.4.contains('…')),
+                "35x{rows_n} {theme:?}: expected elided custom model row: {peer_branches:?}"
+            );
+            let cjk_row = peer_branches
+                .iter()
+                .find(|r| r.4.starts_with("└ Opus · "))
+                .expect("CJK/ZWJ branch row");
+            if let Some(prefix) = cjk_row
+                .4
+                .strip_prefix("└ Opus · ")
+                .and_then(|s| s.strip_suffix("… · 1m"))
+            {
+                assert!(zwj_desc.starts_with(prefix), "unexpected cut: {prefix:?}");
+                let next = zwj_desc[prefix.len()..].chars().next();
+                assert!(
+                    !prefix.ends_with('\u{200D}') && next != Some('\u{200D}'),
+                    "35x{rows_n} {theme:?}: split inside ZWJ cluster at {prefix:?} ({:?})",
+                    cjk_row.4
+                );
+            }
+            kitty::set_cell_override(None);
+        }
+    }
+}
