@@ -455,8 +455,9 @@ fn t8_a_child_item_names_the_child_in_its_headline() {
 
 // T9: `bridge ps`.
 
-fn cli(fx: &Fx, args: &[&str]) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_csr-engine"))
+fn cli_command(fx: &Fx, args: &[&str]) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_csr-engine"));
+    command
         .env("HOME", fx.home.path())
         .env("CODEX_HOME", fx.home.path().join(".codex"))
         .env_remove("CLAUDE_CONFIG_DIR")
@@ -465,9 +466,12 @@ fn cli(fx: &Fx, args: &[&str]) -> std::process::Output {
         .env_remove("CLAUDE_CODE_SESSION_ID")
         .current_dir(&fx.repo)
         .args(["companion", "bridge"])
-        .args(args)
-        .output()
-        .unwrap()
+        .args(args);
+    command
+}
+
+fn cli(fx: &Fx, args: &[&str]) -> std::process::Output {
+    cli_command(fx, args).output().unwrap()
 }
 
 fn ps_json(fx: &Fx) -> Vec<Value> {
@@ -585,6 +589,50 @@ fn t9_ps_with_no_database_prints_the_runs_and_creates_nothing() {
     let rows = ps_json(&fx);
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert!(!db.exists(), "ps must not create bridge.db");
+}
+
+#[test]
+fn t9_ps_keeps_run_output_when_the_child_database_is_locked() {
+    let fx = Fx::new(&[]);
+    live_run(&fx);
+    fx.child("locked-child", "Child behind the lock", WORKING);
+    let mut text_cmd = cli_command(&fx, &["ps"]);
+    let mut json_cmd = cli_command(&fx, &["ps", "--json"]);
+    let db = store::default_path(fx.keep());
+    drop(fx.db);
+    let locker = rusqlite::Connection::open(db).unwrap();
+    locker
+        .execute_batch(
+            "PRAGMA locking_mode = EXCLUSIVE;
+             BEGIN EXCLUSIVE;
+             INSERT INTO bridge_maintenance(name) VALUES ('held-lock');",
+        )
+        .unwrap();
+
+    // Hold the lock until both subprocesses exit, beyond their SQLite busy timeout.
+    for (command, as_json) in [(&mut text_cmd, false), (&mut json_cmd, true)] {
+        let out = command.output().unwrap();
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert!(out.status.success(), "{stderr}");
+        assert_eq!(stderr.lines().count(), 1, "{stderr}");
+        assert!(
+            stderr.starts_with("bridge ps: could not read child agents"),
+            "{stderr}"
+        );
+        assert!(stderr.contains("database is locked"), "{stderr}");
+        if as_json {
+            let rows: Vec<Value> = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(rows.len(), 1, "{rows:?}");
+            assert_eq!(rows[0]["run"], RUN);
+        } else {
+            let stdout = String::from_utf8(out.stdout).unwrap();
+            assert!(
+                stdout.starts_with("sol ") && stdout.contains(RUN),
+                "{stdout}"
+            );
+            assert!(!stdout.lines().any(|line| line.starts_with("sub ")));
+        }
+    }
 }
 
 fn scan_metadata(fx: &Fx, id: &str) -> PathBuf {

@@ -351,7 +351,7 @@ pub(crate) fn ps_line(row: &Value) -> String {
 /// `bridge.db`.
 pub(crate) fn ps_rows(keep: &Path, now: f64) -> anyhow::Result<Vec<Value>> {
     let db = store::default_path(keep);
-    if !db.exists() {
+    if !db.try_exists()? {
         return Ok(Vec::new());
     }
     // A CLI, not a hook: wait the normal 500 ms for a busy lock rather than print no children.

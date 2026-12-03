@@ -446,8 +446,12 @@ pub(super) fn run_with_message_io(
             let mut rows = ps_rows(keep)?;
             // Subagents print after the runs. They are built here and never enter `ps_rows()`,
             // so nothing that counts live runs can see one.
-            let children =
-                crate::companion::bridge_view::children::ps_rows(keep, super::store::now_secs())?;
+            let child_rows =
+                crate::companion::bridge_view::children::ps_rows(keep, super::store::now_secs());
+            let (children, child_error) = match child_rows {
+                Ok(children) => (children, None),
+                Err(err) => (Vec::new(), Some(err)),
+            };
             for row in &rows {
                 if !as_json {
                     println!(
@@ -474,6 +478,12 @@ pub(super) fn run_with_message_io(
                 for row in &children {
                     println!("{}", crate::companion::bridge_view::children::ps_line(row));
                 }
+            }
+            if let Some(err) = child_error {
+                let diagnostic = super::sanitize::scrub_diagnostic(err)
+                    .to_string()
+                    .replace(['\r', '\n'], " ");
+                eprintln!("bridge ps: could not read child agents: {diagnostic}");
             }
             Ok(())
         }
