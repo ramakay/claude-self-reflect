@@ -179,10 +179,15 @@ fn recipient_delivery_lock(keep: &Path, session: &str) -> Result<Option<File>> {
     private::ensure_dir(&dir, keep)?;
     let hash = blake3::hash(session.as_bytes()).to_hex();
     let lock = run_state::lock(&dir.join(format!("{hash}.lock")))?;
-    match fs2::FileExt::try_lock_exclusive(&lock) {
-        Ok(()) => Ok(Some(lock)),
-        Err(_) => Ok(None),
+    for attempt in 0..5 {
+        if fs2::FileExt::try_lock_exclusive(&lock).is_ok() {
+            return Ok(Some(lock));
+        }
+        if attempt < 4 {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
     }
+    Ok(None)
 }
 
 /// A child forked by another thread (gate commands, git, agy) holds a copy of a flock until it
