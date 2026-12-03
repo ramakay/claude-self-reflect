@@ -3,6 +3,15 @@ use std::os::unix::fs::MetadataExt;
 
 #[test]
 fn s4_review5_legacy_cursor_uses_header_cwd_with_bridge_marker() {
+    assert_marked_header_cursor(true);
+}
+
+#[test]
+fn s4_review6_fresh_cursor_uses_header_cwd_with_bridge_marker() {
+    assert_marked_header_cursor(false);
+}
+
+fn assert_marked_header_cursor(legacy_cursor: bool) {
     let tmp = tempfile::tempdir().unwrap();
     let keep = tmp.path().join("keep");
     let repo = tmp.path().join("repo");
@@ -28,31 +37,40 @@ fn s4_review5_legacy_cursor_uses_header_cwd_with_bridge_marker() {
     )
     .unwrap();
 
-    let path = sessions.join("rollout-legacy.jsonl");
+    let path = sessions.join("rollout-marked-header.jsonl");
     fs::write(
         &path,
         jsonl(&[json!({"type":"session_meta", "payload":{
-            "id":"legacy", "cwd":repo, "cli_version":"0.172.0",
+            "id":"marked-header", "cwd":repo, "cli_version":"0.172.0",
             "instructions":"Instructions quote the room marker [[CSR:BRIDGE]]."
         }})]),
     )
     .unwrap();
     let meta = fs::metadata(&path).unwrap();
-    store
-        .set_offset(path.to_str().unwrap(), meta.ino(), meta.len())
-        .unwrap();
+    if legacy_cursor {
+        store
+            .set_offset(path.to_str().unwrap(), meta.ino(), meta.len())
+            .unwrap();
+    } else {
+        assert_eq!(store.get_offset(path.to_str().unwrap()).unwrap(), None);
+        assert_eq!(tail_once(&keep, &codex_home, now).unwrap(), 0);
+        assert_eq!(
+            store.get_offset(path.to_str().unwrap()).unwrap(),
+            Some((meta.ino(), meta.len()))
+        );
+    }
     OpenOptions::new()
         .append(true)
         .open(&path)
         .unwrap()
-        .write_all(jsonl(&[review3::update_plan(2, "Legacy cursor plan")]).as_bytes())
+        .write_all(jsonl(&[review3::update_plan(2, "Plan after marked header")]).as_bytes())
         .unwrap();
 
     assert_eq!(tail_once(&keep, &codex_home, now + 1.).unwrap(), 1);
     let conn = rusqlite::Connection::open(store.path()).unwrap();
     let captured_room: String = conn
         .query_row(
-            "SELECT room FROM bridge_items WHERE origin_session = 'legacy'",
+            "SELECT room FROM bridge_items WHERE origin_session = 'marked-header' AND kind = 'task'",
             [],
             |row| row.get(0),
         )

@@ -386,7 +386,7 @@ pub fn tail_once(keep: &Path, codex_dir: &Path, now: f64) -> Result<usize> {
         }
         if start_offset > 0 {
             header.cwd = match saved.and_then(|saved| saved.cwd) {
-                Some(cwd) => Some(cwd).filter(|cwd| !cwd.is_empty()),
+                Some(cwd) => Some(cwd).filter(|cwd| !cwd.is_empty()).or(header.cwd),
                 None => {
                     let Ok(cwd) = recover_turn_cwd(&mut file, start_offset) else {
                         continue;
