@@ -1505,3 +1505,50 @@ fn h5_review_displaced_non_launcher_cannot_persist_grant() {
         vec!["command(echo ok)".to_owned()]
     );
 }
+
+#[test]
+fn h3_review_running_tool_past_900s_stays_active_and_eligible() {
+    let h = Harness::new();
+    let lead = h.origin(Provider::Claude, "h3-r2-long-tool");
+    h.join_live(&lead, store::Mode::Interactive, h.now - 901.);
+    h.save_lead(&lead, h.now - 901., false, false);
+
+    // Begin a turn 1000 s ago with a tool still running 901 s after its last update.
+    h.db.begin_turn(
+        &h.room,
+        &lead,
+        "long-tool",
+        Some("running cargo"),
+        h.now - 1000.,
+    )
+    .unwrap();
+    h.db.record_turn_tool(&h.room, &lead, "long-tool", Some("Bash"), h.now - 901.)
+        .unwrap();
+
+    assert!(
+        super::super::standing::active_turns(&h.db, &h.room, h.now)
+            .unwrap()
+            .contains(&lead.session),
+        "turn with non-null running_tool past 900 s must stay active"
+    );
+    assert!(
+        check_idle_in(Some(&h.keep), &h.db, &h.room, &h.state(), h.now).is_err(),
+        "live lead running a 901 s tool call must keep take eligibility protection"
+    );
+    let (_, card) = h.db.pane_room_snapshot(&h.room, None, 20, h.now).unwrap();
+    assert!(
+        card.activity
+            .get(&lead.session)
+            .and_then(|a| a.working_since)
+            .is_some(),
+        "pane room_turns must report working_since for a 901 s running tool"
+    );
+
+    // Once finished (running_tool cleared and ended_at set), it becomes idle again.
+    h.db.finish_turn(&h.room, &lead, "long-tool", Some("done"), h.now - 901.)
+        .unwrap();
+    assert!(!super::super::standing::active_turns(&h.db, &h.room, h.now)
+        .unwrap()
+        .contains(&lead.session));
+    assert!(check_idle_in(Some(&h.keep), &h.db, &h.room, &h.state(), h.now).is_ok());
+}

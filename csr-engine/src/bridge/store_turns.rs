@@ -355,8 +355,9 @@ pub(super) fn room_turns(
     let mut activity = HashMap::<String, TurnActivity>::new();
     {
         let mut recent = conn.prepare(
-            "SELECT id, session, started_at, ended_at, revision, updated_at FROM bridge_turns
-             WHERE room = ?1 AND updated_at > ?2
+            "SELECT id, session, started_at, ended_at, revision, updated_at, running_tool
+             FROM bridge_turns
+             WHERE room = ?1 AND (updated_at > ?2 OR (ended_at IS NULL AND running_tool IS NOT NULL))
              ORDER BY updated_at DESC, id DESC",
         )?;
         for row in recent.query_map(params![room, now - PUSH_WINDOW_SECS], |r| {
@@ -367,13 +368,16 @@ pub(super) fn room_turns(
                 r.get::<_, Option<f64>>(3)?,
                 r.get::<_, i64>(4)?,
                 r.get::<_, f64>(5)?,
+                r.get::<_, Option<String>>(6)?,
             ))
         })? {
-            let (id, session, start, end, revision, updated_at) = row?;
+            let (id, session, start, end, revision, updated_at, running_tool) = row?;
             if viewer == Some(session.as_str()) || peers.iter().any(|p| p.session == session) {
                 let has_open_turn = start.is_some() && end.is_none();
                 let open_since = start.filter(|_| {
-                    end.is_none() && updated_at > now - crate::bridge::standing::IDLE_SECS
+                    end.is_none()
+                        && (updated_at > now - crate::bridge::standing::IDLE_SECS
+                            || running_tool.is_some())
                 });
                 let activity = activity.entry(session).or_insert_with(|| TurnActivity {
                     working_since: None,

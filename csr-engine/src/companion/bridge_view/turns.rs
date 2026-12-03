@@ -64,6 +64,8 @@ pub(super) fn build(
         covered.extend(turn.items.iter().map(|v| v.item.id.as_str()));
         let open = turn.ended_at.is_none()
             && turn.started_at.is_some()
+            && (turn.updated_at > now - crate::bridge::standing::IDLE_SECS
+                || turn.running_tool.is_some())
             && (turn.session == viewer || peers.contains_key(turn.session.as_str()));
         let prompt = turn.prompt.clone().unwrap_or_default();
         let mut view = BridgeTurnView {

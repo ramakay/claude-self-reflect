@@ -79,7 +79,7 @@ pub(crate) fn active_turns(
              WHERE t.room = ?1
                AND t.started_at IS NOT NULL
                AND t.ended_at IS NULL
-               AND t.updated_at > ?2
+               AND (t.updated_at > ?2 OR t.running_tool IS NOT NULL)
                AND s.left_at IS NULL",
         )?;
         let rows = stmt
