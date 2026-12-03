@@ -445,10 +445,7 @@ pub fn warnings(c: &Config) -> Vec<String> {
         .iter()
         .filter(|(_, l)| l.job == Some(super::routing::Job::Lead))
         .map(|(name, _)| {
-            format!(
-                "warning: lanes.{name}.job: {}",
-                super::lead::seat::SEAT_DISABLED_MSG
-            )
+            format!("warning: lanes.{name}.job: this lane runs as an ordinary worker in 10.1.4")
         })
         .collect()
 }

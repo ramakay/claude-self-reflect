@@ -96,14 +96,7 @@ pub fn create(
     let root = config::repo_root(source)?;
     let c = config::load(keep, &root)?.config;
     let l = c.lanes.get(&options.lane).context("unknown lane")?;
-    let is_seat = l.job == Some(super::routing::Job::Lead);
-    if is_seat {
-        ensure!(
-            super::lead::seat::seat_enabled(),
-            "{}",
-            super::lead::seat::SEAT_DISABLED_MSG
-        );
-    }
+    let is_seat = super::lead::seat::seat_enabled() && l.job == Some(super::routing::Job::Lead);
     let unguarded = unguarded(l)?;
     let text = super::sanitize::scrub_bridge_text(&fs::read_to_string(&options.brief)?)?.0;
     let kit = &c.kits[&l.kit];

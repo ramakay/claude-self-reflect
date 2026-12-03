@@ -167,6 +167,43 @@ grants.command=["git -C {{worktree}} status"]
 }
 
 #[test]
+fn seat_off_lead_lane_launches_an_ordinary_worker_through_the_cli() {
+    let f = SeatFixture::new();
+    let config = f.keep.join("bridge.toml");
+    let builder = fs::read_to_string(&config).unwrap();
+    let lead_lane = builder.split_once("[lanes.neon]\n").unwrap().1;
+    fs::write(
+        &config,
+        format!("{builder}\n[lanes.neon-lead]\njob=\"lead\"\n{lead_lane}"),
+    )
+    .unwrap();
+    script(
+        &f.root.join("agy"),
+        r#"printf '%s\n' "$CSR_BRIDGE_RUN" "${CSR_BRIDGE_SEAT-}" "${CSR_LEAD_TERM-}" > "$HOME/agy.env"
+printf '%s\n' "$@" > "$HOME/agy.argv"
+printf '%s\n' '{"event":"init","conversation_id":"agy-worker-conv"}'
+printf '%s\n' '{"event":"step_update","step_update":{"step_index":1,"state":"DONE","step_type":"agent_response","text_delta":"stub reply"}}'
+sleep 0.1"#,
+    );
+
+    let run = f.start("neon-lead", &f.repo);
+    assert!(f.call(&["watch", &run]).contains("done"));
+    assert_eq!(
+        fs::read_to_string(f.root.join("agy.env")).unwrap(),
+        format!("{run}\n\n\n")
+    );
+    let dir = f.repo.join(".csr/bridge-runs").join(&run);
+    assert_eq!(
+        fs::read_to_string(dir.join("brief.md")).unwrap(),
+        "Test the bridge"
+    );
+    let argv = fs::read_to_string(f.root.join("agy.argv")).unwrap();
+    assert!(argv.contains(&format!("Read {}/brief.md for claude", dir.display())));
+    assert!(!argv.contains("Lead seat instructions"));
+    assert!(!f.keep.join("bridge-seats").exists());
+}
+
+#[test]
 fn resume_message_with_spaces_names_file_and_suggests_text() {
     let f = SeatFixture::new();
     let run = f.start("neon", &f.repo);

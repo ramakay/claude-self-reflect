@@ -177,7 +177,7 @@ impl A1Env {
 }
 
 #[test]
-fn seat_off_accepts_v10_1_3_lead_lane_in_config_warns_on_check_and_refuses_only_at_launch() {
+fn seat_off_accepts_v10_1_3_lead_lane_as_an_ordinary_worker() {
     let env = A1Env::new(true);
     let kit = env.root.join("kit");
     let cfg = format!(
@@ -240,12 +240,6 @@ max_live = 1
         "expected one warning line in config check output, got: {check_text}"
     );
     assert!(
-        warning_lines[0].contains("lanes.neon-lead.job")
-            && warning_lines[0].contains(seat::SEAT_DISABLED_MSG),
-        "unexpected warning line: {}",
-        warning_lines[0]
-    );
-    assert!(
         !warning_lines[0].contains("worker-builder"),
         "warning must not name builder lane: {}",
         warning_lines[0]
@@ -290,7 +284,7 @@ max_live = 1
     assert!(!builder_run.seat);
     assert_eq!(builder_run.lane, "worker-builder");
 
-    let lead_err = create(
+    let lead_run = create(
         &env.keep,
         &env.repo,
         &run_cli::Start {
@@ -299,21 +293,48 @@ max_live = 1
             worktree: Some(env.repo.clone()),
             new_worktree: None,
             from: None,
-            label: Some("lead-denied".into()),
+            label: Some("lead-as-worker".into()),
             budget: None,
             lead: Some("agy:agy-live-lead".into()),
         },
         None,
     )
-    .unwrap_err();
-    assert!(
-        format!("{lead_err:#}").contains(seat::SEAT_DISABLED_MSG),
-        "expected lead lane launch refusal with SEAT_DISABLED_MSG, got: {lead_err:#}"
-    );
+    .expect("legacy lead lane must launch as an ordinary worker");
+    assert!(!lead_run.seat);
+    assert_eq!(lead_run.lane, "neon-lead");
+    assert_eq!(lead_run.lead_term, builder_run.lead_term);
+    assert!(seat::read(&env.keep, &env.room).unwrap().is_none());
     let runs = run_state::list(&env.keep).unwrap();
-    assert_eq!(runs.len(), 1, "refused lead launch must create no run");
-    assert_eq!(runs[0].id, builder_run.id);
+    assert_eq!(runs.len(), 2);
+    for run in [&builder_run, &lead_run] {
+        assert!(runs.iter().any(|r| r.id == run.id && !r.seat));
+        assert_eq!(
+            fs::read_to_string(run.directory.join("brief.md")).unwrap(),
+            "Run ordinary builder task"
+        );
+    }
+    assert_eq!(
+        warning_lines[0],
+        "warning: lanes.neon-lead.job: this lane runs as an ordinary worker in 10.1.4"
+    );
 
+    let worker = Origin {
+        session: "agy-legacy-worker".into(),
+        ..lead_origin
+    };
+    store::explicit_join(
+        &db,
+        &env.room,
+        &worker,
+        Some((me.pid, me.started_at_us)),
+        env.now,
+    )
+    .unwrap();
+    run_state::update(&env.keep, &lead_run.id, |run| {
+        run.conversation = Some(worker.session.clone());
+        Ok(())
+    })
+    .unwrap();
     let cands = lead::candidates::gather(
         &env.keep,
         &db,
@@ -332,6 +353,14 @@ max_live = 1
     assert!(
         cands.iter().all(|c| c.seat_lane.is_none()),
         "election candidates must never include a seat lane when seat is off"
+    );
+    let legacy_worker = cands
+        .iter()
+        .find(|c| c.origin.as_ref() == Some(&worker))
+        .unwrap();
+    assert_eq!(
+        legacy_worker.filters.can_command.as_ref().unwrap_err(),
+        "session is a managed worker run"
     );
 }
 
