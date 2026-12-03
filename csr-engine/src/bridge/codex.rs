@@ -835,7 +835,8 @@ pub fn handle_hook_with_chain(
     if !scope::is_provider_enabled(keep, Provider::Codex)
         || input.agent_id.is_some()
         || is_subagent_source(input.source.as_deref())
-        || cwd_trimmed.is_some_and(|c| scope::is_neon_workspace(keep, Path::new(c)))
+        || (event != "session-end"
+            && cwd_trimmed.is_some_and(|c| scope::is_neon_workspace(keep, Path::new(c))))
     {
         return Ok(false);
     }
@@ -875,10 +876,12 @@ pub fn handle_hook_with_chain(
                 host::end_session(db, keep, sid, now)?;
             }
             let room = recorded_room.or_else(|| {
-                cwd_trimmed.and_then(|cwd| {
-                    scope::resolve_room_in(keep, Path::new(cwd), Instant::now() + ROOM_BUDGET)
-                        .map(|(r, _)| r)
-                })
+                cwd_trimmed
+                    .filter(|cwd| !scope::is_neon_workspace(keep, Path::new(cwd)))
+                    .and_then(|cwd| {
+                        scope::resolve_room_in(keep, Path::new(cwd), Instant::now() + ROOM_BUDGET)
+                            .map(|(r, _)| r)
+                    })
             });
             if let Some(room) = room {
                 super::lead::ended(keep, &room, sid)?;

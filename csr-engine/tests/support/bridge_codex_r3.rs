@@ -178,3 +178,70 @@ fn s4_review3_codex_tailer_skips_unresolved_cwd_neon_work_and_pidless_reuse() {
         "prompt-submit must not reuse room_a for PID-less row after cwd change"
     );
 }
+
+#[test]
+fn s4_review3_codex_session_end_in_neon_work_cleans_row_and_lead() {
+    let tmp = tempfile::tempdir().unwrap();
+    let keep = tmp.path().join("keep");
+    let repo_a = tmp.path().join("repo-a");
+    let neon_work = keep.join("neon/work/task-1");
+    fs::create_dir_all(&repo_a).unwrap();
+    fs::create_dir_all(&neon_work).unwrap();
+    init_git_repo(&repo_a);
+    scope::set_enabled(&keep, true, "test", &[Provider::Claude, Provider::Codex]).unwrap();
+
+    let (room_a, worktree_a) =
+        scope::resolve_room(&repo_a, Instant::now() + Duration::from_secs(5)).unwrap();
+    let store = BridgeStore::open(&store::default_path(&keep)).unwrap();
+    let now = store::now_secs();
+    let me = scope::proc_info(std::process::id()).unwrap();
+    let sid = "codex-neon-end";
+    store::explicit_join(
+        &store,
+        &room_a,
+        &Origin {
+            provider: Provider::Codex,
+            session: sid.into(),
+            worktree: worktree_a.clone(),
+        },
+        Some((me.pid, me.started_at_us)),
+        now,
+    )
+    .unwrap();
+
+    fs::create_dir_all(keep.join("bridge-leads")).unwrap();
+    let lead_path = keep
+        .join("bridge-leads")
+        .join(blake3::hash(room_a.as_bytes()).to_hex().as_str());
+    let lead_rec = json!({
+        "lead": { "provider": "codex", "session": sid, "worktree": worktree_a },
+        "info": null, "launchers": {}, "since": now, "ended": false,
+        "closing_note": "", "handoff": "", "pending": false, "announced": true,
+        "room": room_a, "available": {}, "checked_at": now,
+        "duties": {}, "labels": {}, "previous": [], "observers": {},
+        "automatic": false, "force_hold": false, "blocked_since": null,
+        "recovering": {}, "mode": "headless"
+    });
+    fs::write(&lead_path, lead_rec.to_string()).unwrap();
+
+    let end_in = codex_root_hook(&neon_work, sid, "codex_exec");
+    handle_hook_with_chain(
+        &keep,
+        "session-end",
+        &end_in,
+        &[],
+        &mut Vec::new(),
+        now + 5.,
+    )
+    .unwrap();
+    let row = store.session_by_id(sid).unwrap().unwrap();
+    assert!(
+        row.left_at.is_some(),
+        "session-end in neon/work must still mark the enrolled row left"
+    );
+    let after_lead: Value = serde_json::from_str(&fs::read_to_string(&lead_path).unwrap()).unwrap();
+    assert_eq!(
+        after_lead["ended"], true,
+        "session-end in neon/work must still mark lead ended"
+    );
+}
