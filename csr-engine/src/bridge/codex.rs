@@ -109,10 +109,16 @@ fn rollout_cwd(payload: &Value) -> Option<&str> {
     payload["cwd"].as_str().filter(|cwd| !cwd.trim().is_empty())
 }
 
-/// Recover the working directory for offsets written by older engines. Only
-/// inspect complete records before the saved offset and do not replay them.
-fn recover_effective_cwd(file: &mut File, offset: u64) -> std::io::Result<Option<String>> {
-    let mut reader = BufReader::new(file.take(offset));
+/// Find the latest turn cwd in a bounded window before an older engine's cursor.
+/// The caller already has the header cwd to use when this window has no turn cwd.
+fn recover_turn_cwd(file: &mut File, offset: u64) -> std::io::Result<Option<String>> {
+    let start = offset.saturating_sub(TAIL_READ_BUDGET_BYTES);
+    file.seek(SeekFrom::Start(start))?;
+    let mut reader = BufReader::new(file.take(offset - start));
+    if start > 0 {
+        // The window may begin inside a record.
+        reader.skip_until(b'\n')?;
+    }
     let mut line = Vec::new();
     let mut cwd = None;
     loop {
@@ -134,10 +140,9 @@ fn recover_effective_cwd(file: &mut File, offset: u64) -> std::io::Result<Option
         let Ok(val) = serde_json::from_slice::<Value>(&line) else {
             continue;
         };
-        if let Some(path) = rollout_cwd(&val["payload"]).filter(|_| {
-            matches!(val["type"].as_str(), Some("session_meta" | "turn_context"))
-                && !is_injected_bridge_record(&val)
-        }) {
+        if let Some(path) = rollout_cwd(&val["payload"])
+            .filter(|_| val["type"] == "turn_context" && !is_injected_bridge_record(&val))
+        {
             cwd = Some(path.to_owned());
         }
     }
@@ -383,10 +388,10 @@ pub fn tail_once(keep: &Path, codex_dir: &Path, now: f64) -> Result<usize> {
             header.cwd = match saved.and_then(|saved| saved.cwd) {
                 Some(cwd) => Some(cwd).filter(|cwd| !cwd.is_empty()),
                 None => {
-                    let Ok(cwd) = recover_effective_cwd(&mut file, start_offset) else {
+                    let Ok(cwd) = recover_turn_cwd(&mut file, start_offset) else {
                         continue;
                     };
-                    cwd
+                    cwd.or(header.cwd)
                 }
             };
         }

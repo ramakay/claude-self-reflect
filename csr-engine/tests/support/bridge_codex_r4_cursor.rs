@@ -2,6 +2,65 @@ use super::*;
 use std::os::unix::fs::MetadataExt;
 
 #[test]
+fn s4_review5_legacy_cursor_uses_header_cwd_with_bridge_marker() {
+    let tmp = tempfile::tempdir().unwrap();
+    let keep = tmp.path().join("keep");
+    let repo = tmp.path().join("repo");
+    let codex_home = tmp.path().join("codex-home");
+    let sessions = codex_home.join("sessions");
+    fs::create_dir_all(&sessions).unwrap();
+    init_git_repo(&repo);
+    scope::set_enabled(&keep, true, "test", &[Provider::Claude, Provider::Codex]).unwrap();
+    let store = BridgeStore::open(&store::default_path(&keep)).unwrap();
+    let (room, worktree) =
+        scope::resolve_room_in(&keep, &repo, Instant::now() + Duration::from_secs(5)).unwrap();
+    let now = store::now_secs();
+    store::explicit_join(
+        &store,
+        &room,
+        &Origin {
+            provider: Provider::Claude,
+            session: "peer".into(),
+            worktree,
+        },
+        None,
+        now,
+    )
+    .unwrap();
+
+    let path = sessions.join("rollout-legacy.jsonl");
+    fs::write(
+        &path,
+        jsonl(&[json!({"type":"session_meta", "payload":{
+            "id":"legacy", "cwd":repo, "cli_version":"0.172.0",
+            "instructions":"Instructions quote the room marker [[CSR:BRIDGE]]."
+        }})]),
+    )
+    .unwrap();
+    let meta = fs::metadata(&path).unwrap();
+    store
+        .set_offset(path.to_str().unwrap(), meta.ino(), meta.len())
+        .unwrap();
+    OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .unwrap()
+        .write_all(jsonl(&[review3::update_plan(2, "Legacy cursor plan")]).as_bytes())
+        .unwrap();
+
+    assert_eq!(tail_once(&keep, &codex_home, now + 1.).unwrap(), 1);
+    let conn = rusqlite::Connection::open(store.path()).unwrap();
+    let captured_room: String = conn
+        .query_row(
+            "SELECT room FROM bridge_items WHERE origin_session = 'legacy'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(captured_room, room);
+}
+
+#[test]
 fn s4_review4_codex_tail_keeps_effective_cwd_across_passes() {
     assert_tail_after_move(false);
 }
