@@ -1669,16 +1669,10 @@ fn s4_router_map_folds_branch_rows_to_keep_turns_on_first_screen() {
         30,
         &[(1, 3), (2, 3), (3, 3), (4, 3), (5, 0)],
         &three,
-        Some("└ 3 subs running"),
+        Some("└ 3 subs"),
         true,
     );
-    assert_branch_budget(
-        20,
-        &[(1, 1), (2, 3)],
-        &three,
-        Some("└ 3 subs running"),
-        true,
-    );
+    assert_branch_budget(20, &[(1, 1), (2, 3)], &three, Some("└ 3 subs"), true);
 }
 
 #[test]
@@ -1742,4 +1736,64 @@ fn s4_zero_turns_on_page_1_never_folds_branches_for_nodes() {
         );
         kitty::set_cell_override(None);
     }
+}
+
+#[test]
+fn s4_crowded_room_header_counts_folded_parent_subagents() {
+    let fx = Fx::new(&[
+        ("peer-1", Provider::Claude),
+        ("peer-2", Provider::Claude),
+        ("peer-3", Provider::Claude),
+        ("peer-agy", Provider::Agy),
+    ]);
+    fx.viewer_leads();
+    model_transcript(&fx, "peer-1", "claude-opus-4-5");
+    model_transcript(&fx, "peer-2", "claude-sonnet-4-5");
+    model_transcript(&fx, "peer-3", "claude-haiku-4-5");
+    add_child(
+        &fx,
+        "peer-agy",
+        "folded-c1",
+        "Folded parent worker",
+        60.,
+        10.,
+        None,
+    );
+
+    for theme in [Theme::Dark, Theme::Light] {
+        let mut pane = pane_at(&fx, VIEWER, 30, theme);
+        let home = runs_at(&mut pane, 30, fx.now);
+        assert!(
+            home.iter().any(|s| s.contains("+1 more")),
+            "{theme:?}: expected 6th peer folded into +1 more: {home:?}"
+        );
+        assert!(
+            home.iter().any(|s| s.contains("agents · 1 sub · ")),
+            "{theme:?}: Home header dropped folded parent's sub count: {home:?}"
+        );
+        pane.key("g");
+        let bridge = runs_at(&mut pane, 30, fx.now);
+        assert!(
+            bridge
+                .iter()
+                .any(|s| s.ends_with("agents · 1 sub · 0 waiting for you")),
+            "{theme:?}: Bridge header dropped folded parent's sub count: {bridge:?}"
+        );
+        kitty::set_cell_override(None);
+    }
+}
+
+#[test]
+fn s4_folded_caption_is_state_neutral_for_done_children() {
+    let done_two = [
+        ("d1", "Finished first", 90., 30., Some(30.)),
+        ("d2", "Finished second", 90., 30., Some(30.)),
+    ];
+    assert_branch_budget(
+        30,
+        &[(1, 3), (2, 3), (3, 2), (4, 0), (5, 3)],
+        &done_two,
+        Some("└ 2 subs"),
+        true,
+    );
 }

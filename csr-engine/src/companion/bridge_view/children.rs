@@ -313,9 +313,10 @@ pub(crate) enum BranchMode {
     Hidden,
 }
 
-/// Total live/recent children across the room's drawn nodes (matches each node's `N sub`).
+/// Total live/recent children across the room (includes children whose parents were folded
+/// away by `arrange_nodes`).
 pub(crate) fn total_count(b: &BridgeSnapshot) -> usize {
-    b.card.nodes.iter().map(|n| count(b, n)).sum()
+    b.card.children.len()
 }
 
 /// How many map branch lines draw directly under `node`. Folding collapses multi-child nodes
@@ -350,7 +351,7 @@ pub(crate) fn branch_rows(
     let rest = iter.count();
     let total = 1 + usize::from(second.is_some()) + rest;
     if mode == BranchMode::Folded && total > 1 {
-        return vec![MapBranch::Summary(format!("└ {total} subs running"))];
+        return vec![MapBranch::Summary(format!("└ {total} subs"))];
     }
     let mut out = Vec::with_capacity(MAP_MAX_ROWS + usize::from(rest > 0));
     out.push(first.branch(now));
