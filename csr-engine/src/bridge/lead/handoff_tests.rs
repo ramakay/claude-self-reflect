@@ -195,6 +195,27 @@ impl Harness {
 }
 
 #[test]
+fn headless_winner_ending_before_pickup_cancels_pending() {
+    let h = Harness::new();
+    let winner = h.origin(Provider::Agy, "headless-winner");
+    h.join_live(&winner, store::Mode::Headless, h.now);
+    h.save_lead(&winner, h.now, true, true);
+    let mut state = h.state();
+    state.mode = Some(store::Mode::Headless);
+    save(&h.keep, &h.room, &state).unwrap();
+
+    ended(&h.keep, &h.room, &winner.session).unwrap();
+    let ended = h.state();
+    assert!(
+        !ended.pending,
+        "headless end must cancel the pending handoff"
+    );
+    assert_eq!(ended.pending_outcome.as_deref(), Some("cancelled_on_end"));
+    monitor::poll(&h.keep, &h.projects, ended.lease_until.unwrap() + 1.);
+    assert!(!h.state().pending);
+}
+
+#[test]
 fn h1_manual_take_clears_pending_and_survives_11_min_without_prompt() {
     let h = Harness::new();
     let old_lead = h.origin(Provider::Claude, "old-lead");

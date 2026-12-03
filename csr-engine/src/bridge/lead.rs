@@ -1621,6 +1621,10 @@ pub(crate) fn ended(keep: &Path, room: &str, sid: &str) -> Result<()> {
             }
         });
     state.ended = true;
+    if state.pending {
+        state.pending = false;
+        state.pending_outcome = Some("cancelled_on_end".to_owned());
+    }
     if mode == store::Mode::Headless {
         let policy = policy::Policy::load(keep).unwrap_or_default();
         let class = if state.lead.provider == Provider::Claude {
@@ -1636,10 +1640,6 @@ pub(crate) fn ended(keep: &Path, room: &str, sid: &str) -> Result<()> {
     } else {
         state.lease_until = None;
         state.lease_source = None;
-        if state.pending {
-            state.pending = false;
-            state.pending_outcome = Some("cancelled_on_end".to_owned());
-        }
     }
     save(keep, room, &state)
 }
