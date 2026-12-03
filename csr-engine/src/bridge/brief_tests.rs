@@ -969,3 +969,258 @@ fn deliver_once_renews_headless_lead_inside_lease_before_injecting_handoff() {
     assert!(!after.ended);
     assert_eq!(after.term, 4);
 }
+
+#[test]
+fn room_brief_names_you_and_lead_from_team_name_of() {
+    let tmp = tempfile::tempdir().unwrap();
+    let keep = tmp.path().join(".claude-self-reflect/csr-companion");
+    scope::set_enabled(
+        &keep,
+        true,
+        "test",
+        &[Provider::Claude, Provider::Codex, Provider::Agy],
+    )
+    .unwrap();
+    let db = BridgeStore::open(&store::default_path(&keep)).unwrap();
+    let now = store::now_secs();
+    let sessions_dir = tmp.path().join(".claude/sessions");
+    fs::create_dir_all(&sessions_dir).unwrap();
+    let viewer_sid = "a07ff42f-0000-0000-0000-000000000001";
+    let lead_sid = "0c829848-0000-0000-0000-000000000002";
+    fs::write(
+        sessions_dir.join("1001.json"),
+        json!({"sessionId": viewer_sid, "name": "csr-engine-7c"}).to_string(),
+    )
+    .unwrap();
+    fs::write(
+        sessions_dir.join("1002.json"),
+        json!({"sessionId": lead_sid, "name": "csr-engine-3b"}).to_string(),
+    )
+    .unwrap();
+
+    let origin = |sid: &str| Origin {
+        provider: Provider::Claude,
+        session: sid.into(),
+        worktree: "/repo".into(),
+    };
+    let viewer = origin(viewer_sid);
+    let lead_origin = origin(lead_sid);
+    let (pid, start) = me_pid();
+    for o in [&lead_origin, &viewer] {
+        store::explicit_join(&db, ROOM, o, Some((pid, start)), now - 5.).unwrap();
+        db.note_presence(&o.session, Mode::Interactive, true, now - 5.)
+            .unwrap();
+    }
+    fs::create_dir_all(keep.join("usage")).unwrap();
+    fs::write(
+        keep.join("usage").join(format!("{lead_sid}.json")),
+        json!({"at": now, "model": {"id": "claude-opus-5-5"}}).to_string(),
+    )
+    .unwrap();
+
+    let rec = json!({
+        "lead": lead_origin, "info": null, "launchers": {}, "since": now - HOUR,
+        "ended": false, "closing_note": "", "handoff": "", "pending": false,
+        "announced": true, "room": ROOM, "available": {}, "checked_at": now - HOUR,
+        "duties": {}, "labels": {}, "previous": [], "observers": {}, "automatic": false,
+        "force_hold": false, "blocked_since": null, "recovering": {}, "mode": "interactive"
+    });
+    private::ensure_dir(&keep.join("bridge-leads"), &keep).unwrap();
+    let path = keep
+        .join("bridge-leads")
+        .join(blake3::hash(ROOM.as_bytes()).to_hex().as_str());
+    private::write_atomic(&path, &rec.to_string(), &keep).unwrap();
+
+    let block = build(&keep, &db, ROOM, &viewer, Mode::Interactive, now)
+        .unwrap()
+        .expect("a brief is due");
+    assert!(
+        block.contains("You: csr-engine-7c (Claude Code, a07ff42f), peer"),
+        "{block}"
+    );
+    assert!(
+        block.contains("Lead: csr-engine-3b (Claude Code Opus, 0c829848)"),
+        "{block}"
+    );
+    assert!(block.len() <= BRIEF_MAX_BYTES, "{} bytes", block.len());
+
+    let data = view(&keep, &db, ROOM, &viewer, Mode::Interactive, now)
+        .unwrap()
+        .unwrap();
+    let json = serde_json::to_value(&data).unwrap();
+    assert_eq!(json["you"]["name"], "csr-engine-7c");
+    assert_eq!(json["lead"]["name"], "csr-engine-3b");
+}
+
+#[test]
+fn room_brief_uses_claude_transcript_rename_when_no_registry_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let keep = tmp.path().join(".claude-self-reflect/csr-companion");
+    scope::set_enabled(
+        &keep,
+        true,
+        "test",
+        &[Provider::Claude, Provider::Codex, Provider::Agy],
+    )
+    .unwrap();
+    let db = BridgeStore::open(&store::default_path(&keep)).unwrap();
+    let now = store::now_secs();
+    let viewer_sid = "a07ff42f-0000-0000-0000-000000000001";
+    let peer_sid = "0c829848-0000-0000-0000-000000000002";
+
+    // No ~/.claude/sessions registry file; only the Claude transcript `/rename` entry exists.
+    let proj = tmp.path().join(".claude/projects/repo");
+    fs::create_dir_all(&proj).unwrap();
+    fs::write(
+        proj.join(format!("{viewer_sid}.jsonl")),
+        format!(
+            "{}\n",
+            json!({"type": "custom-title", "customTitle": "rename-from-transcript"})
+        ),
+    )
+    .unwrap();
+
+    let origin = |sid: &str| Origin {
+        provider: Provider::Claude,
+        session: sid.into(),
+        worktree: "/repo".into(),
+    };
+    let viewer = origin(viewer_sid);
+    let peer = origin(peer_sid);
+    let (pid, start) = me_pid();
+    for o in [&viewer, &peer] {
+        store::explicit_join(&db, ROOM, o, Some((pid, start)), now - 5.).unwrap();
+        db.note_presence(&o.session, Mode::Interactive, true, now - 5.)
+            .unwrap();
+    }
+    super::super::team::reset_transcript_counters();
+    let cold_block = build(&keep, &db, ROOM, &viewer, Mode::Interactive, now)
+        .unwrap()
+        .expect("a brief is due");
+    let (cold_walks, cold_reads, _) = super::super::team::transcript_counters();
+    assert_eq!(cold_walks, 0, "brief must never walk transcript dirs");
+    assert_eq!(cold_reads, 0, "cold brief must not read transcripts");
+    assert!(
+        cold_block.contains("You: claude-a07f (Claude Code, a07ff42f)"),
+        "cold brief without registry must fall back without walking: {cold_block}"
+    );
+
+    // Non-hook path populates the process cache once.
+    super::super::team::reset_transcript_counters();
+    assert_eq!(
+        super::super::team::claude_transcript_titles(&keep, viewer_sid),
+        (Some("rename-from-transcript".into()), None)
+    );
+    let (warm_walks, warm_reads, _) = super::super::team::transcript_counters();
+    assert_eq!(warm_walks, 1);
+    assert_eq!(warm_reads, 1);
+
+    // Warm hook brief uses the cached transcript rename without walking or reading.
+    super::super::team::reset_transcript_counters();
+    let data = view(&keep, &db, ROOM, &viewer, Mode::Interactive, now)
+        .unwrap()
+        .expect("brief view");
+    let block = render(&data);
+    let (hit_walks, hit_reads, _) = super::super::team::transcript_counters();
+    assert_eq!(hit_walks, 0, "warm brief must do zero directory walks");
+    assert_eq!(hit_reads, 0, "warm brief hit must do zero file reads");
+    assert!(
+        block.contains("You: rename-from-transcript (Claude Code, a07ff42f)"),
+        "warm brief must use cached transcript /rename when registry file is absent: {block}"
+    );
+}
+
+#[test]
+fn brief_take_verdict_with_cold_claude_peer_does_zero_transcript_walks() {
+    let tmp = tempfile::tempdir().unwrap();
+    let keep = tmp.path().join(".claude-self-reflect/csr-companion");
+    scope::set_enabled(
+        &keep,
+        true,
+        "test",
+        &[Provider::Claude, Provider::Codex, Provider::Agy],
+    )
+    .unwrap();
+    let db = BridgeStore::open(&store::default_path(&keep)).unwrap();
+    let now = store::now_secs();
+    let (pid, start) = me_pid();
+
+    // Eligible Codex viewer in a room with no lead -> Verdict::Take, which runs candidates::gather.
+    let me = Origin {
+        provider: Provider::Codex,
+        session: "codex-take-0001".into(),
+        worktree: "/repo".into(),
+    };
+    store::explicit_join(&db, ROOM, &me, Some((pid, start)), now - 5.).unwrap();
+    db.note_presence(&me.session, Mode::Interactive, true, now - 5.)
+        .unwrap();
+    lead::observe_model(&db, &me, Some("gpt-6.2-astra")).unwrap();
+
+    // Cold Claude peer with an uncached transcript rename and no registry file.
+    let peer_sid = "c01d0000-0000-0000-0000-000000000099";
+    let peer = Origin {
+        provider: Provider::Claude,
+        session: peer_sid.into(),
+        worktree: "/repo".into(),
+    };
+    store::explicit_join(&db, ROOM, &peer, Some((pid, start)), now - 5.).unwrap();
+    db.note_presence(&peer.session, Mode::Interactive, true, now - 5.)
+        .unwrap();
+    let proj = tmp.path().join(".claude/projects/repo");
+    fs::create_dir_all(&proj).unwrap();
+    fs::write(
+        proj.join(format!("{peer_sid}.jsonl")),
+        format!(
+            "{}\n",
+            json!({"type": "custom-title", "customTitle": "cold-peer-rename"})
+        ),
+    )
+    .unwrap();
+
+    super::super::team::reset_transcript_counters();
+    let data = view(&keep, &db, ROOM, &me, Mode::Interactive, now)
+        .unwrap()
+        .expect("brief view");
+    assert_eq!(data.verdict, Verdict::Take);
+    let (walks, reads, _) = super::super::team::transcript_counters();
+    assert_eq!(
+        walks, 0,
+        "Verdict::Take brief must never walk transcript dirs"
+    );
+    assert_eq!(
+        reads, 0,
+        "cold Verdict::Take brief must not read transcripts"
+    );
+}
+
+#[test]
+fn brief_take_verdict_with_gone_claude_lead_does_zero_transcript_walks() {
+    let r = Room::new();
+    let me = r.origin(Provider::Codex, "codex-take-0001");
+    r.join(&me, Mode::Interactive, Some(r.now));
+    let gone = r.origin(Provider::Claude, "c01d1000-0000-0000-0000-000000000099");
+    // Older records can lack a model and have no usage file.
+    r.record(&gone, true, false, "", "interactive");
+
+    super::super::team::reset_transcript_counters();
+    lead::identity::MODEL_TRANSCRIPT_WALKS.set(0);
+    let data = view(&r.keep, &r.db, ROOM, &me, Mode::Interactive, r.now)
+        .unwrap()
+        .expect("brief view");
+    assert_eq!(data.verdict, Verdict::Take);
+    let lead = data.lead.as_ref().expect("the gone lead is still shown");
+    assert_eq!(lead.standing, Standing::Gone);
+    assert_eq!(lead.who.label, "Claude Code");
+    assert!(render(&data).contains("Lead: claude-c01d (Claude Code, c01d1000), gone"));
+    assert_eq!(
+        lead::identity::MODEL_TRANSCRIPT_WALKS.get(),
+        0,
+        "rendering the gone lead must not discover a model transcript"
+    );
+    let (walks, reads, _) = super::super::team::transcript_counters();
+    assert_eq!(
+        walks, 0,
+        "rendering the gone lead must not find title transcripts"
+    );
+    assert_eq!(reads, 0, "rendering the gone lead must not read titles");
+}

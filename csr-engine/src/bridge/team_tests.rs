@@ -768,3 +768,186 @@ fn team_sheet_draws_claude_address_under_dream_name() {
     );
     assert_eq!(view.sections[4].rows[1].text, format!("id {AGY}"));
 }
+
+#[test]
+fn claude_transcript_titles_cache_hits_and_tail_reads_appends() {
+    use std::io::Write;
+
+    let (_dir, keep) = home();
+    let sid = "b1b20000-1111-4000-8000-000000000042";
+    let proj = _dir.path().join(".claude/projects/repo");
+    std::fs::create_dir_all(&proj).unwrap();
+    let path = proj.join(format!("{sid}.jsonl"));
+
+    let filler = format!("{}\n", json!({"type": "user", "text": "x".repeat(120)}));
+    let mut initial = format!("{}\n", json!({"type": "custom-title", "customTitle": "v1"}));
+    for _ in 0..64 {
+        initial.push_str(&filler);
+    }
+    std::fs::write(&path, &initial).unwrap();
+
+    // Cold read walks once and reads initial contents.
+    reset_transcript_counters();
+    assert_eq!(
+        claude_transcript_titles(&keep, sid),
+        (Some("v1".into()), None)
+    );
+    let (w1, r1, _) = transcript_counters();
+    assert_eq!(w1, 1);
+    assert_eq!(r1, 1);
+
+    // Unchanged cache hit does zero directory walks and zero file reads.
+    reset_transcript_counters();
+    assert_eq!(
+        claude_transcript_titles(&keep, sid),
+        (Some("v1".into()), None)
+    );
+    let (w2, r2, b2) = transcript_counters();
+    assert_eq!((w2, r2, b2), (0, 0, 0));
+
+    // Appending a small custom-title reads only the new tail (no dir walk, <512 B).
+    let mut f = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .unwrap();
+    writeln!(
+        f,
+        "{}",
+        json!({"type": "custom-title", "customTitle": "v2"})
+    )
+    .unwrap();
+    f.flush().unwrap();
+    drop(f);
+
+    reset_transcript_counters();
+    assert_eq!(
+        claude_transcript_titles(&keep, sid),
+        (Some("v2".into()), None)
+    );
+    let (w3, r3, b3) = transcript_counters();
+    assert_eq!(w3, 0, "append hit must check cache before walking dir");
+    assert_eq!(r3, 1);
+    assert!(
+        b3 > 0 && b3 < 512,
+        "expected small tail read on append, got {b3} bytes"
+    );
+
+    // Appending >256 KiB caps the read to the trailing 256 KiB window.
+    let mut f = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .unwrap();
+    for _ in 0..2300 {
+        f.write_all(filler.as_bytes()).unwrap();
+    }
+    writeln!(
+        f,
+        "{}",
+        json!({"type": "custom-title", "customTitle": "v3"})
+    )
+    .unwrap();
+    f.flush().unwrap();
+    drop(f);
+
+    reset_transcript_counters();
+    assert_eq!(
+        claude_transcript_titles(&keep, sid),
+        (Some("v3".into()), None)
+    );
+    let (w4, r4, b4) = transcript_counters();
+    assert_eq!(w4, 0);
+    assert_eq!(r4, 1);
+    assert!(
+        b4 <= 256 * 1024,
+        "large append read must stay capped at 256 KiB, read {b4} bytes"
+    );
+
+    // Truncate/rewrite invalidates the offset cleanly.
+    std::fs::write(
+        &path,
+        format!("{}\n", json!({"type": "custom-title", "customTitle": "v4"})),
+    )
+    .unwrap();
+    reset_transcript_counters();
+    assert_eq!(
+        claude_transcript_titles(&keep, sid),
+        (Some("v4".into()), None)
+    );
+    let (w5, r5, _) = transcript_counters();
+    assert_eq!(w5, 0);
+    assert_eq!(r5, 1);
+}
+
+#[test]
+fn claude_transcript_tail_keeps_rename_at_exact_256kib_boundary() {
+    let (dir, keep) = home();
+    let proj = dir.path().join(".claude/projects/repo");
+    std::fs::create_dir_all(&proj).unwrap();
+
+    // The rename starts immediately after a newline at the start of the last 256 KiB.
+    let sid = "c1c20000-1111-4000-8000-0000000000a1";
+    let path = proj.join(format!("{sid}.jsonl"));
+    let prefix_line = format!("{}\n", json!({"type": "user", "text": "p".repeat(100)}));
+    let prefix = prefix_line.repeat(32);
+    let rename_line = format!(
+        "{}\n",
+        json!({"type": "custom-title", "customTitle": "exact-boundary"})
+    );
+    let empty_pad_len = format!("{}\n", json!({"type": "user", "text": ""})).len();
+    let pad_chunk = format!("{}\n", json!({"type": "user", "text": "z".repeat(100)}));
+    let tail_rem = 256 * 1024 - rename_line.len();
+    let full_chunks = (tail_rem - empty_pad_len) / pad_chunk.len();
+    let last_z = tail_rem - full_chunks * pad_chunk.len() - empty_pad_len;
+    let last_pad = format!("{}\n", json!({"type": "user", "text": "z".repeat(last_z)}));
+    let mut content = String::with_capacity(prefix.len() + 256 * 1024);
+    content.push_str(&prefix);
+    content.push_str(&rename_line);
+    for _ in 0..full_chunks {
+        content.push_str(&pad_chunk);
+    }
+    content.push_str(&last_pad);
+    assert_eq!(content.len(), prefix.len() + 256 * 1024);
+    assert_eq!(content.as_bytes()[prefix.len() - 1], b'\n');
+    std::fs::write(&path, &content).unwrap();
+
+    assert_eq!(
+        claude_transcript_titles(&keep, sid),
+        (Some("exact-boundary".into()), None)
+    );
+}
+
+#[test]
+fn claude_transcript_tail_drops_cached_titles_on_file_replacement() {
+    let (dir, keep) = home();
+    let proj = dir.path().join(".claude/projects/repo");
+    std::fs::create_dir_all(&proj).unwrap();
+    let sid = "c1c20000-1111-4000-8000-0000000000b2";
+    let path = proj.join(format!("{sid}.jsonl"));
+    let initial = format!(
+        "{}\n",
+        json!({"type": "custom-title", "customTitle": "old-inode-title"})
+    );
+    std::fs::write(&path, &initial).unwrap();
+    assert_eq!(
+        claude_transcript_titles(&keep, sid),
+        (Some("old-inode-title".into()), None)
+    );
+
+    let replacement = format!(
+        "{}{}",
+        format_args!(
+            "{}\n",
+            json!({"type": "user", "text": "fresh-1".repeat(20)})
+        ),
+        format_args!(
+            "{}\n",
+            json!({"type": "user", "text": "fresh-2".repeat(20)})
+        ),
+    );
+    assert!(replacement.len() > initial.len());
+    let tmp = proj.join(format!("{sid}.jsonl.tmp"));
+    std::fs::write(&tmp, &replacement).unwrap();
+    std::fs::rename(&tmp, &path).unwrap();
+
+    assert_eq!(claude_transcript_titles(&keep, sid), (None, None));
+}

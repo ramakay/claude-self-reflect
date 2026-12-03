@@ -109,6 +109,131 @@ pub(super) struct RoomLead {
     /// S12 part 3: sessions recently refused a lead command (session -> unix seconds).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(super) wanted: BTreeMap<String, f64>,
+    /// S4: room-neutral announcement stored separately from the winner-directed handoff text.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub(super) announcement: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) announcement_data: Option<serde_json::Value>,
+    /// S4: per-session demotion notices delivered once on the former lead's next prompt.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "deserialize_demoted_notices"
+    )]
+    pub(super) demoted_notices: Vec<DemotedNotice>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct DemotedNotice {
+    pub provider: Provider,
+    pub session: String,
+    pub term: u64,
+}
+
+fn deserialize_demoted_notices<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Vec<DemotedNotice>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = Option::<serde_json::Value>::deserialize(deserializer)?;
+    match raw {
+        Some(serde_json::Value::Array(items)) => {
+            serde_json::from_value(serde_json::Value::Array(items))
+                .map_err(serde::de::Error::custom)
+        }
+        _ => Ok(Vec::new()),
+    }
+}
+
+fn has_secret_run(s: &str) -> bool {
+    let mut hex_run = 0usize;
+    let mut dec_run = 0usize;
+    for b in s.bytes() {
+        if b.is_ascii_hexdigit() {
+            hex_run += 1;
+            if hex_run >= 16 {
+                return true;
+            }
+        } else {
+            hex_run = 0;
+        }
+        if b.is_ascii_digit() {
+            dec_run += 1;
+            if dec_run >= 12 {
+                return true;
+            }
+        } else {
+            dec_run = 0;
+        }
+    }
+    false
+}
+
+pub(super) fn sanitize_published_name(raw: &str, provider: Provider, session: &str) -> String {
+    let fallback = || format!("{} {}", provider.display_name(), item::short_sid(session));
+    let trimmed = raw.trim();
+    let bytes = trimmed.as_bytes();
+    let allowed = !bytes.is_empty()
+        && bytes.len() <= 40
+        && bytes[0].is_ascii_alphanumeric()
+        && bytes[1..]
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b' ' | b'.' | b'_' | b'-'));
+    if !allowed || has_secret_run(trimmed) {
+        return fallback();
+    }
+    match super::sanitize::sanitize_summary(trimmed) {
+        Ok((sanitized, hits)) if hits == 0 && sanitized == trimmed => sanitized,
+        _ => fallback(),
+    }
+}
+
+pub(super) fn published_pane_name(keep: &Path, provider: Provider, session: &str) -> String {
+    let raw =
+        super::team::name_of_in_keep(keep, provider, session, super::team::Titles::default()).0;
+    sanitize_published_name(&raw, provider, session)
+}
+
+pub(super) fn session_tag(
+    keep: &Path,
+    provider: Provider,
+    session: &str,
+    left_pct: Option<&str>,
+) -> String {
+    let name = published_pane_name(keep, provider, session);
+    let prov = provider.display_name();
+    let sid = item::short_sid(session);
+    let fallback = format!("{prov} {sid}");
+    if name == fallback {
+        match left_pct {
+            Some(left) => format!("{fallback} ({left}% left)"),
+            None => fallback,
+        }
+    } else {
+        match left_pct {
+            Some(left) => format!("{name} ({prov}, {sid}, {left}% left)"),
+            None => format!("{name} ({prov}, {sid})"),
+        }
+    }
+}
+
+pub(super) fn lead_move_data(
+    from_name: &str,
+    from_session: &str,
+    to_name: &str,
+    to_session: &str,
+    term: u64,
+) -> serde_json::Value {
+    serde_json::json!({
+        "lead_move": {
+            "from_name": from_name,
+            "from_session": from_session,
+            "to_name": to_name,
+            "to_session": to_session,
+            "term": term,
+        }
+    })
 }
 
 fn take_lock(keep: &Path, room: &str, force: bool) -> Result<File> {
@@ -462,6 +587,9 @@ fn new_record(lead: Origin, since: f64) -> RoomLead {
         lease_source: None,
         election: None,
         wanted: BTreeMap::new(),
+        announcement: String::new(),
+        announcement_data: None,
+        demoted_notices: Vec::new(),
     }
 }
 
@@ -720,12 +848,21 @@ pub(crate) fn take(
         let _ = identity::recover_claude_with_keep(db, Some(keep), Some(projects), &old.lead);
         if old.lead.session == caller.origin.session && !old.ended && !old.handoff.is_empty() {
             let mut state = prior.expect("room just matched");
+            let mut changed = false;
             if force {
                 state.force_hold = true;
                 state.blocked_since = None;
                 state.checked_at = now;
+                changed = true;
+            }
+            if state.pending {
+                state.pending = false;
+                changed = true;
+            }
+            if changed {
                 save(keep, &caller.room, &state)?;
             }
+            let _ = db.mark_briefed(&caller.origin.session, now);
             announce(keep, db, caller, &mut state, &runs)?;
             drop(guard);
             sync_states(keep, &runs, &state)?;
@@ -739,6 +876,7 @@ pub(crate) fn take(
     let root = config::repo_root(Path::new(&caller.origin.worktree))?;
     let _ = identity::recover_claude_with_keep(db, Some(keep), Some(projects), &caller.origin);
     let cfg = config::load(keep, &root)?.config;
+    let at_str = gates::short_clock_at(&cfg.defaults.timezone, now);
     let live: Vec<_> = runs
         .iter()
         .filter(|r| r.room == caller.room && in_progress(r))
@@ -852,12 +990,10 @@ pub(crate) fn take(
         }
     }
     let old = latest.as_ref().map(|r| &r.lead);
-    let old_name = old
-        .map(|o| identity::load(db, o))
-        .transpose()?
-        .map(|i| i.label)
+    let old_tag = old
+        .map(|o| session_tag(keep, o.provider, &o.session, None))
         .unwrap_or_else(|| "unassigned".into());
-    let info = identity::load(db, &caller.origin)?;
+    let new_tag = session_tag(keep, caller.origin.provider, &caller.origin.session, None);
     let reason_text = if force {
         "forced manual take".to_owned()
     } else if latest.is_none() {
@@ -866,9 +1002,7 @@ pub(crate) fn take(
         "manual take (previous lead gone)".to_owned()
     };
     let message = format!(
-        "Lead moved from {old_name} to {} at {}, term {next_term}: {reason_text}.",
-        info.label,
-        gates::time(&cfg.defaults.timezone)?
+        "Lead moved from {old_tag} to {new_tag} at {at_str}, term {next_term}: {reason_text}."
     );
     let gap_secs = match &latest {
         Some(old_rec) => {
@@ -905,7 +1039,7 @@ pub(crate) fn take(
             gap_secs,
         },
     };
-    let state = transfer.record(now, labels, quotas, &message, mode)?;
+    let state = transfer.record(now, &at_str, labels, quotas, &message, mode)?;
     drop(guard);
     sync_states(keep, &runs, &state)?;
     Ok(format!("{}{note_line}", state.handoff))
@@ -945,6 +1079,7 @@ impl Transfer<'_> {
     fn record(
         self,
         now: f64,
+        at_str: &str,
         labels: BTreeMap<String, String>,
         quotas: report::Quotas,
         message: &str,
@@ -958,9 +1093,18 @@ impl Transfer<'_> {
             runs,
             prior,
         } = self;
+        let term = next_room_term(keep, db, &caller.room, prior.as_ref())?;
+        let meta_reason = match &mode {
+            TakeMode::Manual { meta, .. } | TakeMode::Automatic { meta, .. } => {
+                meta.reason.as_str()
+            }
+        };
+        let winner_notice = format!(
+            "You are now the lead of this room (term {term}, since {at_str}): {meta_reason}\n{message}"
+        );
         let report = report::render(
             report::Trigger::TakeLead {
-                notice: message,
+                notice: &winner_notice,
                 weekly: &quotas.summary,
                 provider: caller.origin.provider,
             },
@@ -968,7 +1112,6 @@ impl Transfer<'_> {
             keep,
             projects,
         )?;
-        let term = next_room_term(keep, db, &caller.room, prior.as_ref())?;
         let mut state = new_record(caller.origin.clone(), now);
         state.room.clone_from(&caller.room);
         state.term = term;
@@ -986,12 +1129,16 @@ impl Transfer<'_> {
             state.previous.clone_from(&previous.previous);
             state.observers.clone_from(&previous.observers);
             state.recovering.clone_from(&previous.recovering);
+            state.demoted_notices.clone_from(&previous.demoted_notices);
             if !state.previous.contains(&previous.lead.session) {
                 state.previous.push(previous.lead.session.clone());
             }
         }
         state.observers.remove(&caller.origin.session);
         state.recovering.remove(caller.origin.provider.as_str());
+        state.demoted_notices.retain(|n| {
+            !(n.provider == caller.origin.provider && n.session == caller.origin.session)
+        });
         for r in runs
             .iter()
             .filter(|r| r.room == caller.room && in_progress(r))
@@ -1001,8 +1148,37 @@ impl Transfer<'_> {
                 .entry(r.id.clone())
                 .or_insert_with(|| r.lead.clone());
         }
-        state.pending = true;
+        let is_manual = matches!(mode, TakeMode::Manual { .. });
+        state.pending = !is_manual;
         state.handoff = report;
+        let to_name = published_pane_name(keep, caller.origin.provider, &caller.origin.session);
+        let (from_name, from_session) = match &prior {
+            Some(prev) => (
+                published_pane_name(keep, prev.lead.provider, &prev.lead.session),
+                prev.lead.session.as_str(),
+            ),
+            None => ("unassigned".to_owned(), ""),
+        };
+        if let Some(previous) = &prior {
+            if previous.lead != caller.origin {
+                state.demoted_notices.retain(|n| {
+                    !(n.provider == previous.lead.provider && n.session == previous.lead.session)
+                });
+                state.demoted_notices.push(DemotedNotice {
+                    provider: previous.lead.provider,
+                    session: previous.lead.session.clone(),
+                    term,
+                });
+            }
+        }
+        state.announcement = item::truncate_utf8(message, super::MAX_SUMMARY_BYTES).to_owned();
+        state.announcement_data = Some(lead_move_data(
+            &from_name,
+            from_session,
+            &to_name,
+            &caller.origin.session,
+            term,
+        ));
         let (lead_mode, meta) = match mode {
             TakeMode::Manual {
                 force,
@@ -1047,6 +1223,9 @@ impl Transfer<'_> {
             runner_up: meta.runner_up,
         });
         save(keep, &caller.room, &state)?;
+        if is_manual {
+            let _ = db.mark_briefed(&caller.origin.session, now);
+        }
         let facts = eligible::facts(keep, db, &caller.origin, None);
         let term_row = super::store_lead::LeadTermRow {
             room: caller.room.clone(),
@@ -1146,18 +1325,26 @@ fn announce(
     if state.announced {
         return Ok(());
     }
-    let message = state
-        .handoff
-        .lines()
-        .next()
-        .context("missing handoff summary")?;
+    let raw_msg = if !state.announcement.is_empty() {
+        state.announcement.as_str()
+    } else {
+        state
+            .handoff
+            .lines()
+            .next()
+            .context("missing handoff summary")?
+    };
+    let message = item::truncate_utf8(raw_msg, super::MAX_SUMMARY_BYTES);
     let key = format!("lead-moved:{}", state.since.to_bits());
     let notice = PublishRequest {
         room: caller.room.clone(),
         origin: caller.origin.clone(),
         kind: ItemKind::Decision,
         summary: message.into(),
-        data: serde_json::json!({}),
+        data: state
+            .announcement_data
+            .clone()
+            .unwrap_or_else(|| serde_json::json!({})),
         to: None,
         body: None,
         enforce_body_cap: true,
@@ -1203,25 +1390,46 @@ pub(crate) fn inject(
     origin: &Origin,
     write: impl FnOnce(&str) -> bool,
 ) -> bool {
-    match take_pending(keep, room, origin) {
-        Ok(Some((mut block, since))) => {
+    match peek_pending(keep, room, origin) {
+        Ok(Some((mut block, since, term))) => {
             let inbox =
                 pending_updates(keep, room, origin, since, &mut block).unwrap_or_else(|e| {
                     eprintln!("bridge: reading new handoff items: {e}");
                     None
                 });
             if write(&block) {
+                if let Err(e) = clear_pending(keep, room, origin, term) {
+                    eprintln!("bridge: clearing delivered handoff: {e}");
+                }
                 if let Some((db, ids)) = inbox {
                     if let Err(e) = db.mark_pushed(&origin.session, &ids, store::now_secs()) {
                         eprintln!("bridge: recording delivered handoff updates: {e}");
                     }
                 }
+                true
             } else {
                 eprintln!("bridge: handoff delivery did not flush");
+                false
             }
-            true // The hook has attempted its one response.
         }
-        Ok(None) => false,
+        Ok(None) => match peek_demoted_notice(keep, room, origin) {
+            Ok(Some((notice, term))) => {
+                if write(&notice) {
+                    if let Err(e) = clear_demoted_notice(keep, room, origin, term) {
+                        eprintln!("bridge: clearing delivered demotion notice: {e}");
+                    }
+                    true
+                } else {
+                    eprintln!("bridge: demotion notice did not flush");
+                    false
+                }
+            }
+            Ok(None) => false,
+            Err(e) => {
+                eprintln!("bridge: skipping demotion notice: {e}");
+                false
+            }
+        },
         Err(e) => {
             eprintln!("bridge: skipping handoff injection: {e}");
             false
@@ -1264,23 +1472,86 @@ fn pending_updates(
     Ok(Some((db, ids)))
 }
 
-fn take_pending(keep: &Path, room: &str, origin: &Origin) -> Result<Option<(String, f64)>> {
-    let pending = |s: &RoomLead| {
+fn peek_pending(keep: &Path, room: &str, origin: &Origin) -> Result<Option<(String, f64, u64)>> {
+    let matches = |s: &RoomLead| {
         s.pending
             && !s.ended
             && s.lead.session == origin.session
             && s.lead.provider == origin.provider
     };
-    if !record(keep, room)?.as_ref().is_some_and(pending) {
-        return Ok(None);
+    Ok(record(keep, room)?
+        .filter(matches)
+        .map(|s| (s.handoff, s.since, s.term)))
+}
+
+fn clear_pending(keep: &Path, room: &str, origin: &Origin, term: u64) -> Result<()> {
+    let matches = |s: &RoomLead| {
+        s.pending
+            && s.term == term
+            && s.lead.session == origin.session
+            && s.lead.provider == origin.provider
+    };
+    if !record(keep, room)?.as_ref().is_some_and(matches) {
+        return Ok(());
     }
     let _guard = room_lock(keep, room, true)?;
-    let Some(mut state) = record(keep, room)?.filter(pending) else {
-        return Ok(None);
+    let Some(mut state) = record(keep, room)?.filter(matches) else {
+        return Ok(());
     };
     state.pending = false;
-    save(keep, room, &state)?;
-    Ok(Some((state.handoff, state.since)))
+    save(keep, room, &state)
+}
+
+fn peek_demoted_notice(keep: &Path, room: &str, origin: &Origin) -> Result<Option<(String, u64)>> {
+    let Some(state) = record(keep, room)? else {
+        return Ok(None);
+    };
+    let Some(entry) = state
+        .demoted_notices
+        .iter()
+        .find(|n| n.provider == origin.provider && n.session == origin.session)
+    else {
+        return Ok(None);
+    };
+    if state.lead == *origin {
+        return Ok(None);
+    }
+    let tz = config::repo_root(Path::new(&state.lead.worktree))
+        .ok()
+        .and_then(|root| config::load(keep, &root).ok())
+        .map(|loaded| loaded.config.defaults.timezone)
+        .unwrap_or_else(|| "America/Los_Angeles".to_owned());
+    let since_str = gates::short_clock_at(&tz, state.since);
+    let current_name = published_pane_name(keep, state.lead.provider, &state.lead.session);
+    let current_sid = item::short_sid(&state.lead.session);
+    let fallback = format!("{} {current_sid}", state.lead.provider.display_name());
+    let who = if current_name == fallback {
+        current_name
+    } else {
+        format!("{current_name} ({current_sid})")
+    };
+    let notice =
+        format!("You no longer lead this room: {who} leads since {since_str}\n[[CSR:BRIDGE]]");
+    Ok(Some((notice, entry.term)))
+}
+
+fn clear_demoted_notice(keep: &Path, room: &str, origin: &Origin, term: u64) -> Result<()> {
+    let has_entry = |s: &RoomLead| {
+        s.demoted_notices
+            .iter()
+            .any(|n| n.term == term && n.provider == origin.provider && n.session == origin.session)
+    };
+    if !record(keep, room)?.as_ref().is_some_and(has_entry) {
+        return Ok(());
+    }
+    let _guard = room_lock(keep, room, true)?;
+    let Some(mut state) = record(keep, room)?.filter(has_entry) else {
+        return Ok(());
+    };
+    state.demoted_notices.retain(|n| {
+        !(n.term == term && n.provider == origin.provider && n.session == origin.session)
+    });
+    save(keep, room, &state)
 }
 
 pub(crate) fn ended(keep: &Path, room: &str, sid: &str) -> Result<()> {

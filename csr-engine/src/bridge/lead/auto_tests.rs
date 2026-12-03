@@ -192,9 +192,24 @@ fn room_moves_to_the_best_live_provider_and_only_announces_once() {
     assert_eq!(record(&room.keep, &room.key).unwrap().unwrap().lead, codex);
     let decisions = room.items(ItemKind::Decision);
     assert_eq!(decisions.len(), 1);
-    assert!(decisions[0].contains("lead moved from Claude (18% left) to Codex (61% left)"));
+    let old_name =
+        super::super::published_pane_name(&room.keep, room.lead.provider, &room.lead.session);
+    let new_name = super::super::published_pane_name(&room.keep, codex.provider, &codex.session);
+    let old_sid8 = crate::bridge::item::short_sid(&room.lead.session);
+    let new_sid8 = crate::bridge::item::short_sid(&codex.session);
+    assert!(
+        decisions[0].contains(&format!(
+            "lead moved from {old_name} (Claude, {old_sid8}, 18% left) to {new_name} (Codex, {new_sid8}, 61% left)"
+        )),
+        "{}",
+        decisions[0]
+    );
     assert!(decisions[0].contains("term 1"));
-    assert!(decisions[0].contains("Claude now observes"));
+    assert!(
+        decisions[0].contains(&format!("{old_name} now observes")),
+        "{}",
+        decisions[0]
+    );
     let (lead, observers) = room_roles(&room.keep, &room.key);
     let lead = lead.unwrap();
     let observer = &observers[&room.lead.session];
@@ -658,4 +673,633 @@ max_live = 1
             .input_tokens,
         150_000
     );
+}
+
+#[test]
+fn two_claude_sessions_auto_handoff_names_both_by_pane_name_and_short_id() {
+    let room = Room::new();
+    let sessions_dir = room._home.path().join(".claude/sessions");
+    fs::create_dir_all(&sessions_dir).unwrap();
+    let process = scope::proc_info(std::process::id()).unwrap();
+    store::explicit_join(
+        &room.db,
+        &room.key,
+        &room.lead,
+        Some((process.pid, process.started_at_us)),
+        room.now,
+    )
+    .unwrap();
+    let challenger = room.peer(Provider::Claude, true);
+    fs::write(
+        sessions_dir.join("1001.json"),
+        json!({"sessionId": room.lead.session, "name": "csr-engine-3b"}).to_string(),
+    )
+    .unwrap();
+    fs::write(
+        sessions_dir.join("1002.json"),
+        json!({"sessionId": challenger.session, "name": "csr-engine-7c"}).to_string(),
+    )
+    .unwrap();
+
+    let later = room.now + 510. * 60.;
+    room.db
+        .note_presence(&challenger.session, store::Mode::Interactive, true, later)
+        .unwrap();
+    let resets = later + 86400.;
+    fs::write(
+        room.keep.join("usage-history.jsonl"),
+        json!({"kind": "seven_day", "at": later, "used": 54.0, "resets": resets}).to_string(),
+    )
+    .unwrap();
+    fs::write(
+        room.keep.join("agy-usage.json"),
+        json!({"at": later, "groups": [
+            {"name": "Gemini Models", "buckets": [{"window": "weekly", "left": 0.10, "resets": resets}]},
+            {"name": "Codex", "buckets": [{"window": "weekly", "left": 0.10, "resets": resets}]}
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+
+    room.tick(510. * 60.);
+    assert_eq!(room.state().lead, challenger);
+    let decisions: Vec<String> = room
+        .db
+        .room_snapshot(&room.key, None, 20, later + 60.)
+        .unwrap()
+        .items
+        .into_iter()
+        .filter(|r| r.item.kind == ItemKind::Decision)
+        .map(|r| r.item.summary)
+        .collect();
+    assert_eq!(decisions.len(), 1);
+    let msg = &decisions[0];
+    let old_sid8 = crate::bridge::item::short_sid(&room.lead.session);
+    let new_sid8 = crate::bridge::item::short_sid(&challenger.session);
+    assert!(
+        msg.contains(&format!("csr-engine-3b (Claude, {old_sid8}, 46% left)")),
+        "missing old session name/id/quota: {msg}"
+    );
+    assert!(
+        msg.contains(&format!("csr-engine-7c (Claude, {new_sid8}, 46% left)")),
+        "missing new session name/id/quota: {msg}"
+    );
+    assert!(
+        msg.contains("csr-engine-3b now observes"),
+        "missing observer pane name: {msg}"
+    );
+    assert!(
+        !msg.contains("from Claude (") && !msg.contains("to Claude ("),
+        "still uses bare provider name: {msg}"
+    );
+    assert!(
+        msg.contains("csr-engine-7c") && msg.contains("510 min"),
+        "missing plain-English reason naming sessions: {msg}"
+    );
+    assert!(msg.len() <= crate::bridge::MAX_SUMMARY_BYTES, "{msg}");
+}
+
+#[test]
+fn prompt_submit_handoff_tells_winner_and_loser_in_you_words() {
+    let room = Room::new();
+    let sessions_dir = room._home.path().join(".claude/sessions");
+    fs::create_dir_all(&sessions_dir).unwrap();
+    let process = scope::proc_info(std::process::id()).unwrap();
+    store::explicit_join(
+        &room.db,
+        &room.key,
+        &room.lead,
+        Some((process.pid, process.started_at_us)),
+        room.now,
+    )
+    .unwrap();
+    let challenger = room.peer(Provider::Claude, true);
+    fs::write(
+        sessions_dir.join("1001.json"),
+        json!({"sessionId": room.lead.session, "name": "csr-engine-3b"}).to_string(),
+    )
+    .unwrap();
+    fs::write(
+        sessions_dir.join("1002.json"),
+        json!({"sessionId": challenger.session, "name": "csr-engine-7c"}).to_string(),
+    )
+    .unwrap();
+
+    // Both sessions have already received their initial room brief.
+    room.db.mark_briefed(&room.lead.session, room.now).unwrap();
+    room.db.mark_briefed(&challenger.session, room.now).unwrap();
+
+    let later = room.now + 510. * 60.;
+    room.db
+        .note_presence(&challenger.session, store::Mode::Interactive, true, later)
+        .unwrap();
+    let resets = later + 86400.;
+    fs::write(
+        room.keep.join("usage-history.jsonl"),
+        json!({"kind": "seven_day", "at": later, "used": 54.0, "resets": resets}).to_string(),
+    )
+    .unwrap();
+    fs::write(
+        room.keep.join("agy-usage.json"),
+        json!({"at": later, "groups": [
+            {"name": "Gemini Models", "buckets": [{"window": "weekly", "left": 0.10, "resets": resets}]},
+            {"name": "Codex", "buckets": [{"window": "weekly", "left": 0.10, "resets": resets}]}
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+
+    room.tick(510. * 60.);
+    assert_eq!(room.state().lead, challenger);
+
+    let mut winner_out = Vec::new();
+    assert!(crate::bridge::brief::deliver_once(
+        &room.keep,
+        &room.db,
+        &room.key,
+        &challenger,
+        store::Mode::Interactive,
+        later + 10.,
+        |block| {
+            winner_out.push(block.to_owned());
+            true
+        }
+    ));
+    assert_eq!(winner_out.len(), 1);
+    let win_first = winner_out[0].lines().next().unwrap_or("");
+    assert!(
+        win_first.starts_with("You are now the lead of this room (term 1, since ")
+            && win_first.contains("): ")
+            && win_first.contains("csr-engine-7c"),
+        "winner handoff must address the winner in 'you' words: {winner_out:?}"
+    );
+    assert!(winner_out[0].trim_end().ends_with("[[CSR:BRIDGE]]"));
+    // Second prompt does not repeat the hand-off.
+    assert!(!crate::bridge::brief::deliver_once(
+        &room.keep,
+        &room.db,
+        &room.key,
+        &challenger,
+        store::Mode::Interactive,
+        later + 20.,
+        |_| true
+    ));
+
+    let mut loser_out = Vec::new();
+    let delivered_loser = crate::bridge::brief::deliver_once(
+        &room.keep,
+        &room.db,
+        &room.key,
+        &room.lead,
+        store::Mode::Interactive,
+        later + 15.,
+        |block| {
+            loser_out.push(block.to_owned());
+            true
+        },
+    );
+    assert!(
+        delivered_loser && loser_out.len() == 1,
+        "loser must receive a UserPromptSubmit notice: {loser_out:?}"
+    );
+    let new_sid8 = crate::bridge::item::short_sid(&challenger.session);
+    assert!(
+        loser_out[0].contains(&format!(
+            "You no longer lead this room: csr-engine-7c ({new_sid8}) leads since "
+        )),
+        "loser notice must say 'You no longer lead this room': {loser_out:?}"
+    );
+    assert!(loser_out[0].trim_end().ends_with("[[CSR:BRIDGE]]"));
+    // Second prompt does not repeat the demotion notice.
+    assert!(!crate::bridge::brief::deliver_once(
+        &room.keep,
+        &room.db,
+        &room.key,
+        &room.lead,
+        store::Mode::Interactive,
+        later + 25.,
+        |_| true
+    ));
+
+    // Broadcast item stays room-neutral.
+    let decisions: Vec<String> = room
+        .db
+        .room_snapshot(&room.key, None, 20, later + 60.)
+        .unwrap()
+        .items
+        .into_iter()
+        .filter(|r| r.item.kind == ItemKind::Decision)
+        .map(|r| r.item.summary)
+        .collect();
+    assert_eq!(decisions.len(), 1);
+    assert!(
+        decisions[0].starts_with("lead moved from "),
+        "{}",
+        decisions[0]
+    );
+}
+
+#[test]
+fn private_session_title_is_withheld_from_published_lead_move_and_kept_in_brief() {
+    let room = Room::new();
+    room.peer(Provider::Agy, true);
+    let codex = room.peer(Provider::Codex, true);
+    let private_title = r#"fix /Users/alice/secret-client/app token = "abc""#;
+    let codex_dir = room._home.path().join(".codex");
+    fs::create_dir_all(&codex_dir).unwrap();
+    fs::write(
+        codex_dir.join("session_index.jsonl"),
+        format!(
+            "{}\n",
+            json!({"id": codex.session, "thread_name": private_title})
+        ),
+    )
+    .unwrap();
+
+    room.tick(0.);
+    room.tick(61.);
+    assert_eq!(room.state().lead, codex);
+
+    let codex_sid8 = crate::bridge::item::short_sid(&codex.session);
+    let expected_fallback = format!("Codex {codex_sid8}");
+
+    let decisions: Vec<_> = room
+        .db
+        .room_snapshot(&room.key, None, 20, room.now + 300.)
+        .unwrap()
+        .items
+        .into_iter()
+        .filter(|r| r.item.kind == ItemKind::Decision)
+        .collect();
+    assert_eq!(decisions.len(), 1);
+    let summary = &decisions[0].item.summary;
+    assert!(
+        !summary.contains("/Users/alice")
+            && !summary.contains("token")
+            && !summary.contains("secret-client")
+            && !summary.contains('='),
+        "published summary must not disclose private title: {summary}"
+    );
+    assert!(
+        summary.contains(&expected_fallback),
+        "published summary must fall back to '{expected_fallback}': {summary}"
+    );
+    assert_eq!(
+        decisions[0].item.data["lead_move"]["to_name"].as_str(),
+        Some(expected_fallback.as_str()),
+        "lead_move.to_name must fall back to '{expected_fallback}': {:?}",
+        decisions[0].item.data
+    );
+
+    // Local brief shown only to the session itself still keeps the session's full name.
+    let brief_data = crate::bridge::brief::view(
+        &room.keep,
+        &room.db,
+        &room.key,
+        &codex,
+        store::Mode::Interactive,
+        room.now + 62.,
+    )
+    .unwrap()
+    .expect("codex brief");
+    let brief_text = crate::bridge::brief::render(&brief_data);
+    assert!(
+        brief_text.contains(private_title),
+        "local session brief may keep the full name: {brief_text}"
+    );
+
+    // Unit checks for allow-list + secret-run rejection rules.
+    let long_41 = "a".repeat(41);
+    for unsafe_name in [
+        "/Users/alice/repo",
+        r"C:\keys\foo",
+        "env=prod",
+        "alice@example.com",
+        "~alice",
+        "foo\u{FF0F}bar",
+        "mailto:alice",
+        "deadbeef01234567deadbeef01234567deadbeef",
+        "0123456789abcdef",
+        "1234567890123456789012345678901234567890",
+        "acct-123456789012",
+        "-leading-dash",
+        ".leading-dot",
+        long_41.as_str(),
+        "<private>hidden</private>",
+        "[[CSR:BRIDGE]]",
+    ] {
+        assert_eq!(
+            super::super::sanitize_published_name(unsafe_name, Provider::Codex, &codex.session),
+            expected_fallback,
+            "expected unsafe title {unsafe_name:?} to fall back"
+        );
+    }
+    for safe_name in [
+        "Monkey",
+        "csr-engine-3b",
+        "claude-0c82",
+        "csr-engine-7c",
+        "release-10.1.4",
+        "a.example.com",
+    ] {
+        assert_eq!(
+            super::super::sanitize_published_name(safe_name, Provider::Codex, &codex.session),
+            safe_name,
+            "expected safe title {safe_name:?} to pass through"
+        );
+    }
+}
+
+#[test]
+fn failed_flush_preserves_winner_and_loser_notices_for_next_prompt() {
+    let room = Room::new();
+    let sessions_dir = room._home.path().join(".claude/sessions");
+    fs::create_dir_all(&sessions_dir).unwrap();
+    let process = scope::proc_info(std::process::id()).unwrap();
+    store::explicit_join(
+        &room.db,
+        &room.key,
+        &room.lead,
+        Some((process.pid, process.started_at_us)),
+        room.now,
+    )
+    .unwrap();
+    let challenger = room.peer(Provider::Claude, true);
+    fs::write(
+        sessions_dir.join("1001.json"),
+        json!({"sessionId": room.lead.session, "name": "csr-engine-3b"}).to_string(),
+    )
+    .unwrap();
+    fs::write(
+        sessions_dir.join("1002.json"),
+        json!({"sessionId": challenger.session, "name": "csr-engine-7c"}).to_string(),
+    )
+    .unwrap();
+
+    let later = room.now + 510. * 60.;
+    room.db
+        .note_presence(&challenger.session, store::Mode::Interactive, true, later)
+        .unwrap();
+    let resets = later + 86400.;
+    fs::write(
+        room.keep.join("usage-history.jsonl"),
+        json!({"kind": "seven_day", "at": later, "used": 54.0, "resets": resets}).to_string(),
+    )
+    .unwrap();
+    fs::write(
+        room.keep.join("agy-usage.json"),
+        json!({"at": later, "groups": [
+            {"name": "Gemini Models", "buckets": [{"window": "weekly", "left": 0.10, "resets": resets}]},
+            {"name": "Codex", "buckets": [{"window": "weekly", "left": 0.10, "resets": resets}]}
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+
+    room.tick(510. * 60.);
+    assert_eq!(room.state().lead, challenger);
+    assert!(room.state().pending);
+
+    // Winner failed flush must not consume `pending` or mark briefed.
+    let mut attempted = Vec::new();
+    let winner_ok = crate::bridge::brief::deliver_once(
+        &room.keep,
+        &room.db,
+        &room.key,
+        &challenger,
+        store::Mode::Interactive,
+        later + 10.,
+        |block| {
+            attempted.push(block.to_owned());
+            false
+        },
+    );
+    assert!(!winner_ok);
+    assert_eq!(attempted.len(), 1);
+    assert!(
+        room.state().pending,
+        "failed winner flush must leave pending=true"
+    );
+    assert!(
+        !room.db.briefed(&challenger.session).unwrap(),
+        "failed winner flush must leave briefed=false"
+    );
+
+    // Next prompt with flush=true delivers winner handoff and clears `pending`.
+    let mut winner_out = Vec::new();
+    assert!(crate::bridge::brief::deliver_once(
+        &room.keep,
+        &room.db,
+        &room.key,
+        &challenger,
+        store::Mode::Interactive,
+        later + 20.,
+        |block| {
+            winner_out.push(block.to_owned());
+            true
+        },
+    ));
+    assert_eq!(winner_out.len(), 1);
+    assert!(winner_out[0].starts_with("You are now the lead of this room (term 1, since "));
+    assert!(!room.state().pending);
+    assert!(room.db.briefed(&challenger.session).unwrap());
+
+    // Loser failed flush must not consume its demotion notice or mark briefed.
+    let loser_ok = crate::bridge::brief::deliver_once(
+        &room.keep,
+        &room.db,
+        &room.key,
+        &room.lead,
+        store::Mode::Interactive,
+        later + 30.,
+        |_| false,
+    );
+    assert!(!loser_ok);
+    assert!(
+        !room.state().demoted_notices.is_empty(),
+        "failed loser flush must preserve demoted notice"
+    );
+    assert!(!room.db.briefed(&room.lead.session).unwrap());
+
+    // Next prompt with flush=true delivers loser notice and clears it.
+    let mut loser_out = Vec::new();
+    assert!(crate::bridge::brief::deliver_once(
+        &room.keep,
+        &room.db,
+        &room.key,
+        &room.lead,
+        store::Mode::Interactive,
+        later + 40.,
+        |block| {
+            loser_out.push(block.to_owned());
+            true
+        },
+    ));
+    assert_eq!(loser_out.len(), 1);
+    assert!(loser_out[0].contains("You no longer lead this room: csr-engine-7c "));
+    assert!(room.state().demoted_notices.is_empty());
+    assert!(room.db.briefed(&room.lead.session).unwrap());
+
+    // Clearing is keyed by (term, provider, session): a concurrent term change is preserved.
+    let mut state = room.state();
+    state.term = 5;
+    state.pending = true;
+    state.handoff = "Term 5 handoff\n[[CSR:BRIDGE]]".into();
+    save(&room.keep, &room.key, &state).unwrap();
+    assert!(inject(&room.keep, &room.key, &challenger, |_| {
+        let mut newer = room.state();
+        newer.term = 6;
+        newer.pending = true;
+        save(&room.keep, &room.key, &newer).unwrap();
+        true
+    }));
+    let after = room.state();
+    assert_eq!(after.term, 6);
+    assert!(
+        after.pending,
+        "clearing term 5 must not clear term 6's pending flag"
+    );
+}
+
+#[test]
+fn delayed_loser_is_told_current_lead_after_chain_transfer_and_scoped_by_provider() {
+    let room = Room::new();
+    let b_codex = room.peer(Provider::Codex, true);
+    let c_agy = room.peer(Provider::Agy, true);
+    room.db.mark_briefed(&room.lead.session, room.now).unwrap();
+
+    // Term 1: A (Claude) -> B (Codex).
+    room.tick(0.);
+    assert_eq!(room.state().lead, b_codex);
+
+    // Term 2: B (Codex) -> C (Agy) before A ever gets a prompt.
+    let mut agy_state = room.state();
+    agy_state.checked_at = room.now;
+    save(&room.keep, &room.key, &agy_state).unwrap();
+    room.db
+        .note_presence(
+            &c_agy.session,
+            store::Mode::Interactive,
+            true,
+            room.now + 120.,
+        )
+        .unwrap();
+    let resets = room.now + 86_400.;
+    fs::write(
+        room.keep.join("agy-usage.json"),
+        json!({
+            "at": room.now + 120.,
+            "groups": [
+                {"name": "Gemini Models", "buckets": [{"window": "weekly", "left": 0.85, "resets": resets}]},
+                {"name": "Codex", "buckets": [{"window": "weekly", "left": 0.12, "resets": resets}]}
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    room.tick(120.);
+    assert_eq!(room.state().lead, c_agy);
+
+    // Another provider reusing A's session id must not consume or receive Claude's demotion notice.
+    let wrong_provider = Origin {
+        provider: Provider::Codex,
+        session: room.lead.session.clone(),
+        worktree: room.lead.worktree.clone(),
+    };
+    assert!(!inject(&room.keep, &room.key, &wrong_provider, |_| true));
+
+    // When A finally runs a prompt, A must be told the CURRENT lead C (not B).
+    let mut a_out = Vec::new();
+    assert!(crate::bridge::brief::deliver_once(
+        &room.keep,
+        &room.db,
+        &room.key,
+        &room.lead,
+        store::Mode::Interactive,
+        room.now + 130.,
+        |block| {
+            a_out.push(block.to_owned());
+            true
+        },
+    ));
+    assert_eq!(a_out.len(), 1);
+    let c_name = published_pane_name(&room.keep, c_agy.provider, &c_agy.session);
+    let c_sid8 = item::short_sid(&c_agy.session);
+    let b_sid8 = item::short_sid(&b_codex.session);
+    assert!(
+        a_out[0].contains(&format!(
+            "You no longer lead this room: {c_name} ({c_sid8}) leads since "
+        )),
+        "delayed loser must be told current lead {c_name} ({c_sid8}), got: {:?}",
+        a_out[0]
+    );
+    assert!(
+        !a_out[0].contains(&b_sid8),
+        "delayed loser must not name superseded lead {b_sid8}: {:?}",
+        a_out[0]
+    );
+}
+
+#[test]
+fn manual_take_marks_picked_up_and_does_not_re_deliver_at_next_prompt() {
+    let room = Room::new();
+    room.budgets(60., 61., 80.);
+    let taker = room.peer(Provider::Codex, true);
+    let process = scope::proc_info(std::process::id()).unwrap();
+    let chain = vec![scope::ProcInfo {
+        comm: "codex".into(),
+        ..process
+    }];
+    let projects = room._home.path().join("projects");
+    let handoff = take(
+        &room.keep,
+        &projects,
+        &room.db,
+        &BoundCaller {
+            room: room.key.clone(),
+            origin: taker.clone(),
+        },
+        &chain,
+        true,
+    )
+    .unwrap();
+    assert!(handoff.starts_with("You are now the lead of this room (term 1, since "));
+    assert!(
+        !room.state().pending,
+        "manual take must be picked up at take time (pending=false)"
+    );
+
+    let mut next_out = Vec::new();
+    assert!(!crate::bridge::brief::deliver_once(
+        &room.keep,
+        &room.db,
+        &room.key,
+        &taker,
+        store::Mode::Interactive,
+        room.now + 10.,
+        |block| {
+            next_out.push(block.to_owned());
+            true
+        },
+    ));
+    assert!(
+        next_out.is_empty(),
+        "manual take must not re-deliver handoff or brief on next prompt: {next_out:?}"
+    );
+
+    // Displaced previous lead still receives its demotion notice on its next prompt.
+    let mut loser_out = Vec::new();
+    assert!(crate::bridge::brief::deliver_once(
+        &room.keep,
+        &room.db,
+        &room.key,
+        &room.lead,
+        store::Mode::Interactive,
+        room.now + 10.,
+        |block| {
+            loser_out.push(block.to_owned());
+            true
+        },
+    ));
+    assert!(loser_out[0].contains("You no longer lead this room: "));
 }

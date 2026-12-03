@@ -219,14 +219,26 @@ fn recent_heartbeat_keeps_an_old_turn_active() {
     assert!(r.idle().is_err(), "recent heartbeat must refuse takeover");
 }
 #[test]
-fn delivery_is_persisted_before_the_hook_emits_bytes() {
+fn delivery_clears_pending_only_after_the_hook_flushes() {
     let r = Room::new();
     let mut saw_pending = false;
+    assert!(!inject(&r.keep, &r.key, &r.lead, |_| {
+        saw_pending = record(&r.keep, &r.key).unwrap().unwrap().pending;
+        false
+    }));
+    assert!(saw_pending, "pending must stay set before flush");
+    assert!(
+        record(&r.keep, &r.key).unwrap().unwrap().pending,
+        "failed flush must keep pending=true"
+    );
+
+    saw_pending = false;
     assert!(inject(&r.keep, &r.key, &r.lead, |_| {
         saw_pending = record(&r.keep, &r.key).unwrap().unwrap().pending;
         true
     }));
-    assert!(!saw_pending);
+    assert!(saw_pending, "pending is cleared after flush, not before");
+    assert!(!record(&r.keep, &r.key).unwrap().unwrap().pending);
 }
 
 #[test]

@@ -170,6 +170,7 @@ fn refresh(keep: &Path, projects: &Path, room: &str, now: f64) -> Result<()> {
     let policy = policy::Policy::load(keep)?;
     let quota = report::quotas_at(&cfg, keep, None, &labels, now)?;
     let runs = run_state::list(keep)?;
+    let at_str = gates::short_clock_at(&cfg.defaults.timezone, now);
 
     let take_guard = take_lock(keep, room, false)?;
     let guard = room_lock(keep, room, true)?;
@@ -309,15 +310,22 @@ fn refresh(keep: &Path, projects: &Path, room: &str, now: f64) -> Result<()> {
                         .as_ref()
                         .is_some_and(|o| o.session == state.lead.session));
             if !winner_is_incumbent {
-                let reason = match kind {
-                    TriggerKind::PickupTimeout => {
-                        format!(
-                            "did not pick up the hand-off in 10 min ({})",
-                            outcome.reason
-                        )
-                    }
-                    _ => outcome.reason.clone(),
-                };
+                let from_name = super::published_pane_name(keep, provider, &state.lead.session);
+                let to_name = winner
+                    .origin
+                    .as_ref()
+                    .map(|o| super::published_pane_name(keep, o.provider, &o.session))
+                    .unwrap_or_else(|| winner.label.clone());
+                let reason = explain_transfer_reason(
+                    kind,
+                    &from_name,
+                    &to_name,
+                    waiting_count,
+                    seat_gate_refused || seat_failed,
+                    &state.lead.session,
+                    winner,
+                    &outcome,
+                );
                 if !cfg.defaults.auto_handoff {
                     let recipient = winner
                         .origin
@@ -330,9 +338,14 @@ fn refresh(keep: &Path, projects: &Path, room: &str, now: f64) -> Result<()> {
                         } else {
                             "due for hand-off"
                         };
+                        let from_tag =
+                            super::session_tag(keep, provider, &state.lead.session, None);
+                        let winner_tag = match &winner.origin {
+                            Some(o) => super::session_tag(keep, o.provider, &o.session, None),
+                            None => winner.label.clone(),
+                        };
                         let summary = format!(
-                            "Lead {} is {status_word} and {waiting_count} items wait. Take the lead: {} ranks first ({reason}).",
-                            info.label, winner.label
+                            "Lead {from_tag} is {status_word} and {waiting_count} items wait. Take the lead: {winner_tag} ranks first ({reason})."
                         );
                         let key = format!(
                             "auto-handoff-notice:{room}:{next_term}:{}",
@@ -387,15 +400,27 @@ fn refresh(keep: &Path, projects: &Path, room: &str, now: f64) -> Result<()> {
                         .quota_left_pct
                         .map(display_percent)
                         .unwrap_or_else(|| "unknown".into());
-                    let at_str =
-                        gates::time(&cfg.defaults.timezone).unwrap_or_else(|_| format!("{now:.0}"));
+                    let from_tag = super::session_tag(
+                        keep,
+                        provider,
+                        &state.lead.session,
+                        Some(&current_left),
+                    );
+                    let to_tag = match &winner.origin {
+                        Some(o) => {
+                            super::session_tag(keep, o.provider, &o.session, Some(&next_left))
+                        }
+                        None => format!("{} ({next_left}% left)", winner.label),
+                    };
                     let notice = format!(
-                        "Lead moved from {} ({current_left}% left) to {} ({next_left}% left) at {at_str}, term {next_term}: {reason}.",
-                        info.label, winner.label
+                        "Lead moved from {from_tag} to {to_tag} at {at_str}, term {next_term}: {reason}."
+                    );
+                    let winner_notice = format!(
+                        "You are now the lead of this room (term {next_term}, since {at_str}): {reason}\n{notice}"
                     );
                     let handoff_brief = report::render(
                         report::Trigger::TakeLead {
-                            notice: &notice,
+                            notice: &winner_notice,
                             weekly: &quota.summary,
                             provider: winner.provider,
                         },
@@ -445,12 +470,20 @@ fn refresh(keep: &Path, projects: &Path, room: &str, now: f64) -> Result<()> {
                         .or_else(|| quota.left.get(candidate.provider.as_str()).copied())
                         .map(display_percent)
                         .unwrap_or_else(|| "unknown".into());
-                    let current_name = provider.display_name();
-                    let next_name = candidate.provider.display_name();
-                    let at_str =
-                        gates::time(&cfg.defaults.timezone).unwrap_or_else(|_| format!("{now:.0}"));
-                    let message = format!(
-                        "lead moved from {current_name} ({current_left}% left) to {next_name} ({next_left}% left) at {at_str}, term {next_term}: {reason}; {current_name} now observes"
+                    let from_tag = super::session_tag(
+                        keep,
+                        provider,
+                        &state.lead.session,
+                        Some(&current_left),
+                    );
+                    let to_tag = super::session_tag(
+                        keep,
+                        candidate.provider,
+                        &candidate.session,
+                        Some(&next_left),
+                    );
+                    let message = format_auto_move(
+                        &from_tag, &to_tag, &at_str, next_term, &reason, &from_name,
                     );
                     let caller = BoundCaller {
                         room: room.into(),
@@ -471,6 +504,7 @@ fn refresh(keep: &Path, projects: &Path, room: &str, now: f64) -> Result<()> {
                     }
                     .record(
                         now,
+                        &at_str,
                         labels,
                         quota,
                         &message,
@@ -555,6 +589,88 @@ fn post_blocker(
 
 fn display_percent(value: f64) -> String {
     format!("{value:.1}").trim_end_matches(".0").to_owned()
+}
+
+fn unattended_phrase(rejected: &[String]) -> Option<String> {
+    rejected.iter().find_map(|r| {
+        let rest = r.strip_prefix("unattended for ")?;
+        let mins = rest.split(" (").next()?.trim();
+        (!mins.is_empty()).then(|| format!("unattended {mins}"))
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn explain_transfer_reason(
+    kind: TriggerKind,
+    from_name: &str,
+    to_name: &str,
+    waiting_count: usize,
+    seat_failed: bool,
+    incumbent_session: &str,
+    winner: &election::Candidate,
+    outcome: &election::Outcome,
+) -> String {
+    match kind {
+        TriggerKind::PickupTimeout => {
+            format!(
+                "{from_name} did not pick up the hand-off in 10 min ({})",
+                outcome.reason
+            )
+        }
+        TriggerKind::T1GoneWaitingWork => {
+            format!(
+                "{from_name} is gone and {waiting_count} items wait ({})",
+                outcome.reason
+            )
+        }
+        TriggerKind::T3NotEligible => {
+            format!("{from_name} is not eligible to lead ({})", outcome.reason)
+        }
+        TriggerKind::T2QuotaOrSeatFailed => {
+            if seat_failed {
+                format!("{from_name} seat failed ({})", outcome.reason)
+            } else {
+                format!("{from_name} low on weekly quota ({})", outcome.reason)
+            }
+        }
+        TriggerKind::T4Challenge => {
+            let unattended = outcome
+                .ranked
+                .iter()
+                .find(|r| r.session.as_deref() == Some(incumbent_session))
+                .and_then(|r| unattended_phrase(&r.rejected));
+            match (winner.inputs.owner_window, unattended) {
+                (true, Some(u)) => {
+                    format!("the owner is typing in {to_name} and {from_name} was {u}")
+                }
+                (false, Some(u)) => format!("{from_name} was {u}"),
+                (true, None) => {
+                    format!("the owner is typing in {to_name} ({})", outcome.reason)
+                }
+                (false, None) => outcome.reason.clone(),
+            }
+        }
+    }
+}
+
+fn format_auto_move(
+    from_tag: &str,
+    to_tag: &str,
+    at_str: &str,
+    term: u64,
+    reason: &str,
+    from_name: &str,
+) -> String {
+    let prefix = format!("lead moved from {from_tag} to {to_tag} at {at_str}, term {term}: ");
+    let suffix = format!("; {from_name} now observes");
+    let budget = super::super::MAX_SUMMARY_BYTES.saturating_sub(prefix.len() + suffix.len());
+    let capped_reason = if budget > 0 {
+        item::truncate_utf8(reason, budget)
+    } else {
+        ""
+    };
+    let out = format!("{prefix}{capped_reason}{suffix}");
+    item::truncate_utf8(&out, super::super::MAX_SUMMARY_BYTES).to_owned()
 }
 
 fn notify_recovery(
