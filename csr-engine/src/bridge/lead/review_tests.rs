@@ -775,9 +775,12 @@ fn a_usage_alias_never_stands_over_the_transcript_or_alone() {
     );
     let p = r.projects.join("fixture");
     fs::create_dir_all(&p).unwrap();
+    let ts_older = chrono::DateTime::from_timestamp((r.now - 60.) as i64, 0)
+        .unwrap()
+        .to_rfc3339();
     fs::write(
         p.join(format!("{}.jsonl", r.lead.session)),
-        assistant_line("claude-fable-5-2"),
+        json!({"type":"assistant","timestamp":ts_older,"message":{"role":"assistant","model":"claude-fable-5-2","content":[]}}).to_string() + "\n",
     )
     .unwrap();
     assert_eq!(

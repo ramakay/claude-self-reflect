@@ -1091,7 +1091,15 @@ fn roster_with_walk(
         let (ctx_percent, model) = match provider {
             Provider::Claude => (
                 claude_ctx(keep, session, now),
-                lead::identity::recover_claude_from_usage(keep, session),
+                if allow_walk {
+                    lead::identity::current_claude_model(keep, session)
+                } else {
+                    lead::identity::claude_model(
+                        keep,
+                        session,
+                        lead::identity::TranscriptLookup::Cached,
+                    )
+                },
             ),
             Provider::Codex => (
                 codex
@@ -1146,7 +1154,9 @@ pub fn build(
         } else {
             ctx_percent
         };
-        let model = model.map(str::to_owned).or(own_model);
+        let model = own_model
+            .filter(|m| !m.trim().is_empty())
+            .or_else(|| model.map(str::to_owned));
         TeamMember {
             send_name: (source == "registry").then(|| name.clone()),
             name,

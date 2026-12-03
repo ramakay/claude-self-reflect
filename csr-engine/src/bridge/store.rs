@@ -330,7 +330,8 @@ CREATE TABLE IF NOT EXISTS bridge_sessions (
     last_seen REAL NOT NULL,
     muted_until REAL,
     left_at REAL,
-    reaped INTEGER NOT NULL DEFAULT 0
+    reaped INTEGER NOT NULL DEFAULT 0,
+    parent_root TEXT
 );
 
 CREATE TABLE IF NOT EXISTS bridge_session_models (session TEXT PRIMARY KEY, model TEXT NOT NULL);
@@ -374,7 +375,8 @@ CREATE TABLE IF NOT EXISTS bridge_inbox (
 CREATE TABLE IF NOT EXISTS bridge_offsets (
     path TEXT PRIMARY KEY,
     inode INTEGER NOT NULL,
-    offset INTEGER NOT NULL
+    offset INTEGER NOT NULL,
+    cwd TEXT
 );
 
 CREATE TABLE IF NOT EXISTS bridge_session_files (
@@ -473,6 +475,8 @@ impl BridgeStore {
                 [],
             );
         }
+        enrollment::migrate(&mut conn)?;
+        offsets::migrate(&mut conn)?;
         retention::migrate(&mut conn)?;
         tighten_db_files(path);
         Ok(Self {
@@ -488,62 +492,6 @@ impl BridgeStore {
     pub(super) fn with_conn<T>(&self, f: impl FnOnce(&mut Connection) -> Result<T>) -> Result<T> {
         let mut guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         f(&mut guard.conn)
-    }
-
-    /// Return whether this join enrolled or refreshed the session.
-    pub fn upsert_session(&self, rec: &SessionRecord, explicit_join: bool) -> Result<bool> {
-        self.upsert_session_with_binding(rec, explicit_join, false)
-    }
-
-    /// An MCP first call may claim a fresh, PID-less, or reaped-by-other-PID row.
-    pub(super) fn claim_mcp_session(&self, rec: &SessionRecord) -> Result<bool> {
-        self.upsert_session_with_binding(rec, false, true)
-    }
-
-    fn upsert_session_with_binding(
-        &self,
-        rec: &SessionRecord,
-        explicit_join: bool,
-        mcp_claim: bool,
-    ) -> Result<bool> {
-        let live = rec
-            .agent_pid
-            .is_some_and(|pid| scope::is_agent_process_alive(pid, rec.agent_started_at));
-        if mcp_claim && !live {
-            return Ok(false);
-        }
-        let changed = self.with_conn(|conn| {
-            Ok(conn.execute(
-                "INSERT INTO bridge_sessions
-                    (session, provider, room, worktree, agent_pid, agent_started_at, last_seen, muted_until, left_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL)
-                 ON CONFLICT(session) DO UPDATE SET
-                    provider = excluded.provider,
-                    room = excluded.room,
-                    worktree = excluded.worktree,
-                    agent_pid = COALESCE(excluded.agent_pid, bridge_sessions.agent_pid),
-                    agent_started_at = COALESCE(excluded.agent_started_at, bridge_sessions.agent_started_at),
-                    last_seen = excluded.last_seen, left_at = NULL, reaped = 0
-                 WHERE CASE WHEN ?11 THEN
-                     bridge_sessions.provider = excluded.provider AND (
-                         (bridge_sessions.left_at IS NULL AND (bridge_sessions.agent_pid IS NULL OR (bridge_sessions.agent_pid = excluded.agent_pid AND bridge_sessions.agent_started_at = excluded.agent_started_at)))
-                         OR (bridge_sessions.reaped = 1 AND (bridge_sessions.agent_pid IS NOT excluded.agent_pid OR bridge_sessions.agent_started_at IS NOT excluded.agent_started_at))
-                     )
-                 ELSE ?9 OR bridge_sessions.left_at IS NULL OR (bridge_sessions.reaped AND ?10 AND (excluded.agent_pid IS NOT bridge_sessions.agent_pid OR excluded.agent_started_at IS NOT bridge_sessions.agent_started_at))
-                 END",
-                params![
-                    rec.session, rec.provider.as_str(), rec.room, rec.worktree,
-                    rec.agent_pid.map(i64::from), rec.agent_started_at, rec.last_seen,
-                    rec.muted_until, explicit_join, live, mcp_claim,
-                ],
-            )? != 0)
-        })?;
-        if changed {
-            if let Some(keep) = self.path.parent() {
-                touch_enrolled_marker(keep, &rec.session);
-            }
-        }
-        Ok(changed)
     }
 
     pub fn touch_session(
@@ -1359,36 +1307,6 @@ impl BridgeStore {
         Ok(fp)
     }
 
-    /// Read saved `(inode, offset)` for a tailed file (Codex rollouts).
-    pub fn get_offset(&self, path: &str) -> Result<Option<(u64, u64)>> {
-        self.with_conn(|conn| {
-            conn.query_row(
-                "SELECT inode, offset FROM bridge_offsets WHERE path = ?1",
-                params![path],
-                |r| {
-                    let ino: i64 = r.get(0)?;
-                    let off: i64 = r.get(1)?;
-                    Ok((ino as u64, off as u64))
-                },
-            )
-            .optional()
-            .map_err(Into::into)
-        })
-    }
-
-    /// Persist `(inode, offset)` after commit.
-    pub fn set_offset(&self, path: &str, inode: u64, offset: u64) -> Result<()> {
-        self.with_conn(|conn| {
-            conn.execute(
-                "INSERT INTO bridge_offsets (path, inode, offset)
-                 VALUES (?1, ?2, ?3)
-                 ON CONFLICT(path) DO UPDATE SET inode = excluded.inode, offset = excluded.offset",
-                params![path, inode as i64, offset as i64],
-            )?;
-            Ok(())
-        })
-    }
-
     /// Current highest `seq` in `room` (0 when empty), for anchoring a new
     /// subscription's `since_seq` after seeding.
     pub fn room_max_seq(&self, room: &str) -> Result<i64> {
@@ -1907,7 +1825,18 @@ pub fn ensure_enrolled(
     agent: Option<(u32, i64)>,
     now: f64,
 ) -> Result<bool> {
-    store.upsert_session(
+    ensure_enrolled_in(store, room, origin, agent, now, None)
+}
+
+pub(super) fn ensure_enrolled_in(
+    store: &BridgeStore,
+    room: &str,
+    origin: &Origin,
+    agent: Option<(u32, i64)>,
+    now: f64,
+    parent_root: Option<&str>,
+) -> Result<bool> {
+    store.upsert_session_with_binding(
         &SessionRecord {
             session: origin.session.clone(),
             provider: origin.provider,
@@ -1920,6 +1849,8 @@ pub fn ensure_enrolled(
             left_at: None,
         },
         false,
+        false,
+        parent_root,
     )
 }
 
@@ -1956,9 +1887,13 @@ mod agents;
 pub(crate) use agents::read_room_agents;
 #[path = "store_delivery.rs"]
 mod delivery;
+#[path = "store_enrollment.rs"]
+mod enrollment;
 #[path = "store_history.rs"]
 mod history;
 pub(crate) use history::PullOptions;
+#[path = "store_offsets.rs"]
+mod offsets;
 
 #[path = "store_presence.rs"]
 mod presence;

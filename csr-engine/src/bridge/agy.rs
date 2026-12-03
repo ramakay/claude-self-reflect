@@ -44,7 +44,7 @@ use super::item::{
     format_turn_body, truncate_utf8, turn_summary_from_prompt, BodyKind, ItemKind, Origin,
     Provider, Trust,
 };
-use super::scope;
+use super::scope::{self, RoomBinding};
 use super::store::{self, BridgeStore, Mode, PublishRequest};
 use super::MAX_BODY_BYTES;
 use crate::hooks::bash_writes::bash_writes;
@@ -256,13 +256,12 @@ impl AgyHookInput {
     fn workspace(&self) -> Option<&str> {
         self.cwd
             .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .filter(|s| !s.trim().is_empty())
             .or_else(|| {
                 let [only] = self.workspace_paths.as_slice() else {
                     return None;
                 };
-                Some(only.trim()).filter(|s| !s.is_empty())
+                (!only.trim().is_empty()).then_some(only.as_str())
             })
     }
 }
@@ -313,10 +312,39 @@ fn build_single_edit_diff(rel_path: &str, target: &str, replacement: &str) -> Op
     Some(truncate_utf8(&out, MAX_BODY_BYTES).to_string())
 }
 
-fn resolve_stdin_room(input: &AgyHookInput) -> Option<(String, String, String)> {
+fn resolve_stdin_room<'a>(
+    keep: &Path,
+    sid: &str,
+    input: &'a AgyHookInput,
+    agent: Option<(u32, i64)>,
+    parent_chain: &[scope::ProcInfo],
+    store: &mut Option<BridgeStore>,
+) -> Option<(RoomBinding, &'a str)> {
     let cwd = input.workspace()?;
-    let (room, worktree) = scope::resolve_room(Path::new(cwd), Instant::now() + ROOM_BUDGET)?;
-    Some((room, worktree, cwd.to_string()))
+    let deadline = Instant::now() + ROOM_BUDGET;
+    let path = Path::new(cwd);
+    if let Some(found) = scope::resolve_room_in(keep, path, deadline) {
+        return Some((RoomBinding::direct(found), cwd));
+    }
+    if Instant::now() >= deadline {
+        return None;
+    }
+    if store.is_none() {
+        let db_path = store::default_path(keep);
+        if db_path.is_file() {
+            *store = BridgeStore::open_for_hook(&db_path).ok();
+        }
+    }
+    let db = store.as_ref()?;
+    if let Some(found) =
+        scope::enrolled_room_for_session(keep, db, sid, Provider::Agy, agent, path, deadline)
+    {
+        return Some((found, cwd));
+    }
+    if parent_chain.is_empty() {
+        return None;
+    }
+    scope::parent_room_for_cwd(keep, db, path, parent_chain, deadline).map(|found| (found, cwd))
 }
 
 /// Entrypoint for `csr-engine companion bridge hook agy <event>` reading stdin.
@@ -355,6 +383,19 @@ pub fn handle_hook_at(
     writer: &mut impl Write,
     now: f64,
 ) -> Result<bool> {
+    let chain = scope::ancestor_chain(scope::current_ppid());
+    handle_hook_with_chain(keep, event, input, &chain, writer, now)
+}
+
+/// Like [`handle_hook_at`] with an injected process ancestor chain for tests.
+pub fn handle_hook_with_chain(
+    keep: &Path,
+    event: &str,
+    input: &AgyHookInput,
+    chain: &[scope::ProcInfo],
+    writer: &mut impl Write,
+    now: f64,
+) -> Result<bool> {
     // The managed-run guard observes local commands independently of room consent.
     if event == "post-tool-use" && scope::is_enabled(keep) {
         let command = input
@@ -372,7 +413,7 @@ pub fn handle_hook_at(
         || is_subagent(input)
         || input
             .workspace()
-            .is_some_and(|cwd| Path::new(cwd).starts_with(keep.join("neon/work")))
+            .is_some_and(|cwd| scope::is_neon_workspace(keep, Path::new(cwd)))
     {
         write_empty(writer);
         return Ok(false);
@@ -386,7 +427,10 @@ pub fn handle_hook_at(
         write_empty(writer);
         return Ok(false);
     };
-    let agent = scope::agent_process_for_hook(Provider::Agy);
+    let agent = scope::agent_process_from_chain(chain, Provider::Agy);
+    let parent_chain = agent
+        .map(|(pid, _)| scope::ancestors_above_pid(chain, pid))
+        .unwrap_or(&[]);
     if matches!(event, "session-start" | "pre-invocation")
         && input.invocation_num.unwrap_or(0) == 0
         && super::run_state::env_run_id().is_none()
@@ -406,14 +450,34 @@ pub fn handle_hook_at(
 
     match event {
         "session-start" => {
-            if let Some((room, worktree, _)) = resolve_stdin_room(input) {
-                if let Ok(store) = BridgeStore::open_for_hook(&store::default_path(keep)) {
+            let mut store: Option<BridgeStore> = None;
+            if let Some((
+                RoomBinding {
+                    room,
+                    worktree,
+                    parent_root,
+                },
+                _,
+            )) = resolve_stdin_room(keep, sid, input, agent, parent_chain, &mut store)
+            {
+                let store =
+                    store.or_else(|| BridgeStore::open_for_hook(&store::default_path(keep)).ok());
+                if let Some(store) = store {
                     let origin = Origin {
                         provider: Provider::Agy,
                         session: sid.to_string(),
                         worktree,
                     };
-                    if store::ensure_enrolled(&store, &room, &origin, agent, now).unwrap_or(false) {
+                    if store::ensure_enrolled_in(
+                        &store,
+                        &room,
+                        &origin,
+                        agent,
+                        now,
+                        parent_root.as_deref(),
+                    )
+                    .unwrap_or(false)
+                    {
                         let _ = super::lead::observe_model(
                             &store,
                             &origin,
@@ -426,14 +490,16 @@ pub fn handle_hook_at(
             write_empty(writer);
             Ok(false)
         }
-        "pre-invocation" => handle_pre_invocation(keep, sid, input, agent, writer, now),
+        "pre-invocation" => {
+            handle_pre_invocation(keep, sid, input, agent, parent_chain, writer, now)
+        }
         "post-tool-use" => {
-            handle_post_tool_use(keep, sid, input, agent, now);
+            handle_post_tool_use(keep, sid, input, agent, parent_chain, now);
             write_empty(writer);
             Ok(false)
         }
         "stop" => {
-            handle_stop(keep, sid, input, agent, now);
+            handle_stop(keep, sid, input, agent, parent_chain, now);
             write_empty(writer);
             Ok(false)
         }
@@ -449,6 +515,7 @@ fn handle_pre_invocation(
     sid: &str,
     input: &AgyHookInput,
     agent: Option<(u32, i64)>,
+    parent_chain: &[scope::ProcInfo],
     writer: &mut impl Write,
     now: f64,
 ) -> Result<bool> {
@@ -458,16 +525,35 @@ fn handle_pre_invocation(
     // started before bridge was turned on (or on a long single turn), guarded by
     // a per-session marker file so steady-state misses stay 1-stat SQLite-free.
     if inv > 0 {
+        let mut store_opt: Option<BridgeStore> = None;
         if !store::has_enrolled_marker(keep, sid) {
-            if let Some((room, worktree, _)) = resolve_stdin_room(input) {
-                if let Ok(store) = BridgeStore::open_for_hook(&store::default_path(keep)) {
+            if let Some((
+                RoomBinding {
+                    room,
+                    worktree,
+                    parent_root,
+                },
+                _,
+            )) = resolve_stdin_room(keep, sid, input, agent, parent_chain, &mut store_opt)
+            {
+                if store_opt.is_none() {
+                    store_opt = BridgeStore::open_for_hook(&store::default_path(keep)).ok();
+                }
+                if let Some(ref store) = store_opt {
                     let origin = Origin {
                         provider: Provider::Agy,
                         session: sid.to_string(),
                         worktree,
                     };
                     if matches!(
-                        store::ensure_enrolled(&store, &room, &origin, agent, now),
+                        store::ensure_enrolled_in(
+                            store,
+                            &room,
+                            &origin,
+                            agent,
+                            now,
+                            parent_root.as_deref(),
+                        ),
                         Ok(true)
                     ) {
                         let _ = store.note_presence(sid, mode(input, agent), false, now);
@@ -482,8 +568,13 @@ fn handle_pre_invocation(
             .as_ref()
             .and_then(|call| call.name.as_deref())
         {
-            if let Some((room, worktree, _)) = resolve_stdin_room(input) {
-                if let Ok(store) = BridgeStore::open_for_hook(&store::default_path(keep)) {
+            if let Some((RoomBinding { room, worktree, .. }, _)) =
+                resolve_stdin_room(keep, sid, input, agent, parent_chain, &mut store_opt)
+            {
+                if store_opt.is_none() {
+                    store_opt = BridgeStore::open_for_hook(&store::default_path(keep)).ok();
+                }
+                if let Some(ref store) = store_opt {
                     let origin = Origin {
                         provider: Provider::Agy,
                         session: sid.into(),
@@ -499,8 +590,15 @@ fn handle_pre_invocation(
             write_inject_steps(writer, block)
         };
         let delivered = store::with_addressed_signal(keep, sid, || {
-            let store = BridgeStore::open_for_hook(&store::default_path(keep))?;
-            if let Some(flushed) = super::lead::inject_mid_turn(keep, &store, sid, now, &mut emit) {
+            let opened;
+            let store = match store_opt.as_ref() {
+                Some(s) => s,
+                None => {
+                    opened = BridgeStore::open_for_hook(&store::default_path(keep))?;
+                    &opened
+                }
+            };
+            if let Some(flushed) = super::lead::inject_mid_turn(keep, store, sid, now, &mut emit) {
                 return Ok(flushed.then(|| "lead-handoff".to_owned()));
             }
             let Some((block, item_id)) = store.prepare_mid_turn_push(sid, &turn_key, now)? else {
@@ -536,15 +634,26 @@ fn handle_pre_invocation(
         write_empty(writer);
         return Ok(false);
     };
+    let mut store_opt = Some(store);
+    let resolved = resolve_stdin_room(keep, sid, input, agent, parent_chain, &mut store_opt);
+    let store = store_opt.expect("pre-invocation store preserved");
 
-    if let Some((room, worktree, _)) = resolve_stdin_room(input) {
+    if let Some((
+        RoomBinding {
+            room,
+            worktree,
+            parent_root,
+        },
+        _,
+    )) = resolved
+    {
         let origin = Origin {
             provider: Provider::Agy,
             session: sid.to_string(),
             worktree: worktree.clone(),
         };
         let enrolled = matches!(
-            store::ensure_enrolled(&store, &room, &origin, agent, now),
+            store::ensure_enrolled_in(&store, &room, &origin, agent, now, parent_root.as_deref()),
             Ok(true)
         );
         let session_mode = mode(input, agent);
@@ -619,6 +728,7 @@ fn handle_post_tool_use(
     sid: &str,
     input: &AgyHookInput,
     agent: Option<(u32, i64)>,
+    parent_chain: &[scope::ProcInfo],
     now: f64,
 ) {
     let Some(tc) = input.tool_call.as_ref() else {
@@ -627,10 +737,20 @@ fn handle_post_tool_use(
     let Some(tool_name) = tc.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
         return;
     };
-    let Some((room, worktree, cwd_str)) = resolve_stdin_room(input) else {
+    let mut store: Option<BridgeStore> = None;
+    let Some((
+        RoomBinding {
+            room,
+            worktree,
+            parent_root,
+        },
+        cwd_str,
+    )) = resolve_stdin_room(keep, sid, input, agent, parent_chain, &mut store)
+    else {
         return;
     };
-    let Ok(store) = BridgeStore::open_for_hook(&store::default_path(keep)) else {
+    let Some(store) = store.or_else(|| BridgeStore::open_for_hook(&store::default_path(keep)).ok())
+    else {
         return;
     };
     let origin = Origin {
@@ -639,7 +759,7 @@ fn handle_post_tool_use(
         worktree: worktree.clone(),
     };
     if !matches!(
-        store::ensure_enrolled(&store, &room, &origin, agent, now),
+        store::ensure_enrolled_in(&store, &room, &origin, agent, now, parent_root.as_deref()),
         Ok(true)
     ) {
         return;
@@ -749,7 +869,7 @@ fn handle_post_tool_use(
             let Some(cmd) = tc.command().map(str::trim).filter(|s| !s.is_empty()) else {
                 return;
             };
-            let written = bash_writes(cmd, Path::new(&cwd_str));
+            let written = bash_writes(cmd, Path::new(cwd_str));
             for (idx, path) in written.into_iter().enumerate() {
                 let raw = path.to_string_lossy();
                 let Some(rel) = relative_to_worktree(&raw, &worktree) else {
@@ -779,37 +899,55 @@ fn handle_post_tool_use(
     }
 }
 
-fn handle_stop(keep: &Path, sid: &str, input: &AgyHookInput, agent: Option<(u32, i64)>, now: f64) {
-    let Ok(store) = BridgeStore::open_for_hook(&store::default_path(keep)) else {
+fn handle_stop(
+    keep: &Path,
+    sid: &str,
+    input: &AgyHookInput,
+    agent: Option<(u32, i64)>,
+    parent_chain: &[scope::ProcInfo],
+    now: f64,
+) {
+    let mut store = None;
+    let resolved = resolve_stdin_room(keep, sid, input, agent, parent_chain, &mut store);
+    let path = store::default_path(keep);
+    if resolved.is_none() && !path.is_file() {
+        return;
+    }
+    let Some(store) = store.or_else(|| BridgeStore::open_for_hook(&path).ok()) else {
         return;
     };
-    let (room, worktree, already_enrolled) =
-        if let Some((room, worktree, _)) = resolve_stdin_room(input) {
-            (room, worktree, false)
-        } else if let Some(sess) = store
+
+    let (binding, already_enrolled) = if let Some((binding, _)) = resolved {
+        (binding, false)
+    } else {
+        // Stop can lack a resolvable cwd. Use the existing row to finish the turn
+        // without changing its enrollment or its inherited parent root.
+        let Some(row) = store
             .session_by_id(sid)
             .ok()
             .flatten()
-            .filter(|s| s.left_at.is_none())
-        {
-            (sess.room, sess.worktree, true)
-        } else {
+            .filter(|row| row.provider == Provider::Agy && row.left_at.is_none())
+        else {
             return;
         };
+        (RoomBinding::direct((row.room, row.worktree)), true)
+    };
+    let RoomBinding {
+        room,
+        worktree,
+        parent_root,
+    } = binding;
     let origin = Origin {
         provider: Provider::Agy,
-        session: sid.to_string(),
+        session: sid.to_owned(),
         worktree,
     };
     if !already_enrolled
-        && !matches!(
-            store::ensure_enrolled(&store, &room, &origin, agent, now),
-            Ok(true)
-        )
+        && !store::ensure_enrolled_in(&store, &room, &origin, agent, now, parent_root.as_deref())
+            .unwrap_or(false)
     {
         return;
     }
-
     let turn_key = read_turn_key(keep, sid, &Default::default(), now);
     let reply = input
         .response

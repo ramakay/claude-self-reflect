@@ -4,6 +4,7 @@
 use super::{
     election::{Candidate, Filters, Inputs},
     eligible::{self, ModelFacts},
+    identity::{self, TranscriptLookup},
     lease::{self, CacheClass},
     policy::Policy,
     report, seat,
@@ -149,6 +150,26 @@ pub(crate) fn gather(
     policy: &Policy,
     opts: &GatherOpts<'_>,
 ) -> Result<Vec<Candidate>> {
+    gather_with_lookup(
+        keep,
+        db,
+        room,
+        cfg,
+        policy,
+        opts,
+        TranscriptLookup::Discover,
+    )
+}
+
+pub(in crate::bridge) fn gather_with_lookup(
+    keep: &Path,
+    db: &BridgeStore,
+    room: &str,
+    cfg: Option<&crate::bridge::schema::Config>,
+    policy: &Policy,
+    opts: &GatherOpts<'_>,
+    lookup: TranscriptLookup,
+) -> Result<Vec<Candidate>> {
     let sessions = load_room_sessions(db, room)?;
     let presence_map: HashMap<String, store::Presence> = db
         .with_conn(|c| store::read_presence_conn(c, room))
@@ -173,9 +194,9 @@ pub(crate) fn gather(
     let human_window_sid = db.human_window(room).ok().flatten().map(|(sid, _)| sid);
     let active = standing::active_turns(db, room, opts.now).unwrap_or_default();
     let turn_times = last_turn_times(db, room).unwrap_or_default();
-    let standing_view = lead_rec
-        .as_ref()
-        .and_then(|rec| standing::of_record_in(keep, db, room, rec, opts.now).ok());
+    let standing_view = lead_rec.as_ref().and_then(|rec| {
+        standing::of_record_with_lookup(keep, db, room, rec, opts.now, lookup).ok()
+    });
     let roster_ctx: HashMap<String, Option<u32>> =
         team::roster_cached(keep, db, room, team::Viewer::default(), opts.now)
             .unwrap_or_default()
@@ -309,7 +330,7 @@ pub(crate) fn gather(
             Ok(())
         };
 
-        let facts = eligible::facts(keep, db, &origin, None);
+        let facts = eligible::facts_with_lookup(keep, db, &origin, None, lookup);
         let judgment = eligible::judge(policy, &facts);
         let model_filter = judgment.as_result().map(|_| ()).map_err(str::to_owned);
 
@@ -318,7 +339,7 @@ pub(crate) fn gather(
         let quota_filter = Ok(());
 
         let cache_class = if row.provider == Provider::Claude {
-            lease::claude_cache_class(keep, &row.session)
+            identity::transcript_facts(keep, &row.session, lookup).cache_class
         } else {
             CacheClass::Unknown
         };

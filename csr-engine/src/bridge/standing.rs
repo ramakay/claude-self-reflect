@@ -7,7 +7,7 @@
 
 use super::{
     item::{Origin, Provider},
-    lead::{self, RoomLead},
+    lead::{self, identity::TranscriptLookup, RoomLead},
     scope,
     store::{BridgeStore, Mode, SessionRecord},
 };
@@ -161,7 +161,18 @@ pub(super) fn of_record_in(
     rec: &RoomLead,
     now: f64,
 ) -> Result<LeadView> {
-    of_record_with_seat_lookup(db, room, rec, now, || {
+    of_record_with_lookup(keep, db, room, rec, now, TranscriptLookup::Discover)
+}
+
+pub(super) fn of_record_with_lookup(
+    keep: &Path,
+    db: &BridgeStore,
+    room: &str,
+    rec: &RoomLead,
+    now: f64,
+    lookup: TranscriptLookup,
+) -> Result<LeadView> {
+    of_record_with_seat_lookup(Some((keep, lookup)), db, room, rec, now, || {
         seat_kind(lead::seat::seat_conversation_match(
             keep,
             room,
@@ -179,14 +190,21 @@ pub(super) fn of_record_in_runs(
     now: f64,
     runs: &[super::run_state::Run],
 ) -> Result<LeadView> {
-    of_record_with_seat_lookup(db, room, rec, now, || {
-        seat_kind(lead::seat::seat_conversation_match_in_runs(
-            keep,
-            room,
-            &rec.lead.session,
-            runs,
-        ))
-    })
+    of_record_with_seat_lookup(
+        Some((keep, TranscriptLookup::Discover)),
+        db,
+        room,
+        rec,
+        now,
+        || {
+            seat_kind(lead::seat::seat_conversation_match_in_runs(
+                keep,
+                room,
+                &rec.lead.session,
+                runs,
+            ))
+        },
+    )
 }
 
 /// `standing()` reusing a `SeatMatch` already computed under the lock.
@@ -197,7 +215,7 @@ pub(super) fn of_record_with_seat_match(
     now: f64,
     seat_match: lead::seat::SeatMatch,
 ) -> Result<LeadView> {
-    of_record_with_seat_lookup(db, room, rec, now, || seat_kind(seat_match))
+    of_record_with_seat_lookup(None, db, room, rec, now, || seat_kind(seat_match))
 }
 
 /// `standing()` for a record already read (the take path holds it under the room lock).
@@ -207,7 +225,7 @@ pub(super) fn of_record(
     rec: &RoomLead,
     now: f64,
 ) -> Result<LeadView> {
-    of_record_with_seat_lookup(db, room, rec, now, || SeatKind::None)
+    of_record_with_seat_lookup(None, db, room, rec, now, || SeatKind::None)
 }
 
 pub(super) fn session_last_active(
@@ -253,6 +271,7 @@ pub(super) fn last_active_of(db: &BridgeStore, room: &str, rec: &RoomLead) -> Re
 }
 
 fn of_record_with_seat_lookup(
+    model_lookup: Option<(&Path, TranscriptLookup)>,
     db: &BridgeStore,
     room: &str,
     rec: &RoomLead,
@@ -342,11 +361,22 @@ fn of_record_with_seat_lookup(
             }
         }
     };
-    let label = rec
+    let saved_label = rec
         .info
         .as_ref()
-        .map(|i| i.label.clone())
-        .filter(|l| !l.is_empty())
+        .map(|info| info.label.as_str())
+        .filter(|label| !label.is_empty());
+    let claude_model = match (origin.provider, standing, saved_label) {
+        (Provider::Claude, Standing::Gone, None) => model_lookup.and_then(|(keep, _)| {
+            lead::identity::claude_model_from_usage_cache(keep, &origin.session)
+        }),
+        (Provider::Claude, Standing::Live | Standing::BetweenTurns, _) => model_lookup
+            .and_then(|(keep, lookup)| lead::identity::claude_model(keep, &origin.session, lookup)),
+        _ => None,
+    };
+    let label = claude_model
+        .map(|model| lead::label(origin.provider, Some(&model)))
+        .or_else(|| saved_label.map(str::to_owned))
         .unwrap_or_else(|| lead::label(origin.provider, None));
     Ok(LeadView {
         origin,

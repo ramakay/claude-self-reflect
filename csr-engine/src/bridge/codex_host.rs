@@ -34,10 +34,24 @@ pub(in crate::bridge) fn shared_host(pid: u32) -> bool {
         .unwrap_or(true)
 }
 
+pub(in crate::bridge) fn is_shared_host_proc(proc: &scope::ProcInfo) -> bool {
+    if scope::provider_of_comm(&proc.comm) == Some(Provider::Codex) {
+        return shared_host(proc.pid);
+    }
+    crate::bridge::agy::process_argv(proc.pid)
+        .and_then(|argv| is_app_server(argv.iter().map(String::as_str)))
+        .unwrap_or(false)
+}
+
 fn is_app_server<'a>(mut words: impl Iterator<Item = &'a str>) -> Option<bool> {
     let first = words.next()?;
     if scope::provider_of_comm(first) != Some(Provider::Codex) {
-        return Some(words.any(|word| word == "app-server"));
+        let wrapper = Path::new(first).file_name().and_then(|name| name.to_str());
+        if !matches!(wrapper, Some("node" | "nodejs" | "bun" | "env"))
+            || words.next().and_then(scope::provider_of_comm) != Some(Provider::Codex)
+        {
+            return Some(false);
+        }
     }
     while let Some(word) = words.next() {
         match word {
@@ -61,41 +75,11 @@ fn is_app_server<'a>(mut words: impl Iterator<Item = &'a str>) -> Option<bool> {
             | "--image"
             | "--remote"
             | "--remote-auth-token-env" => {
-                words.next()?;
+                let _ = words.next();
             }
-            "--no-daemon"
-            | "--strict-config"
-            | "--oss"
-            | "--full-auto"
-            | "--dangerously-bypass-approvals-and-sandbox"
-            | "--yolo"
-            | "--search"
-            | "--no-alt-screen"
-            | "--skip-git-repo-check"
-            | "--enable-web-search"
-            | "-V"
-            | "--version"
-            | "-h"
-            | "--help" => {}
-            "--" => return Some(false),
-            _ if [
-                "--config=",
-                "--enable=",
-                "--disable=",
-                "--model=",
-                "--profile=",
-                "--sandbox=",
-                "--ask-for-approval=",
-                "--cd=",
-                "--add-dir=",
-                "--local-provider=",
-                "--image=",
-                "--remote=",
-                "--remote-auth-token-env=",
-            ]
-            .iter()
-            .any(|p| word.starts_with(p)) => {}
-            _ if word.starts_with('-') => return None,
+            "-" | "--" => return Some(false),
+            // Skip switch words, including newer global flags and inline values.
+            _ if word.starts_with('-') => {}
             _ => return Some(word == "app-server"),
         }
     }
@@ -266,8 +250,9 @@ pub(super) fn enroll_hook(
     me: &Origin,
     agent: Option<(u32, i64)>,
     now: f64,
+    parent_root: Option<&str>,
 ) -> Result<bool> {
-    if store::ensure_enrolled(db, room, me, agent, now)? {
+    if store::ensure_enrolled_in(db, room, me, agent, now, parent_root)? {
         return Ok(true);
     }
     let Some((pid, start)) =
@@ -278,10 +263,10 @@ pub(super) fn enroll_hook(
     let resumed = db.with_conn(|conn| {
         let count = conn.execute(
             "UPDATE bridge_sessions SET left_at = NULL, reaped = 0,
-                    last_seen = ?1, room = ?2, worktree = ?3
+                    last_seen = ?1, room = ?2, worktree = ?3, parent_root = ?7
              WHERE session = ?4 AND provider = 'codex' AND reaped = 1
                AND agent_pid = ?5 AND agent_started_at = ?6",
-            rusqlite::params![now, room, me.worktree, me.session, pid, start],
+            rusqlite::params![now, room, me.worktree, me.session, pid, start, parent_root],
         )?;
         Ok(count == 1)
     })?;
@@ -326,6 +311,10 @@ pub(super) fn end_session(db: &BridgeStore, keep: &Path, sid: &str, now: f64) ->
 }
 
 #[cfg(test)]
+#[path = "codex_host_r4_tests.rs"]
+mod review4_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
@@ -366,7 +355,7 @@ mod tests {
         assert_eq!(check(&["codex", "exec", "explain app-server"]), Some(false));
         assert_eq!(
             check(&["codex", "--unknown-future-flag", "app-server"]),
-            None
+            Some(true)
         );
         assert_eq!(check(&["node", "/path/codex", "app-server"]), Some(true));
         assert_eq!(check(&["sleep", "60"]), Some(false));

@@ -290,6 +290,65 @@ fn own_process_lead_is_gone_when_pid_dead_row_left_or_ended() {
 }
 
 #[test]
+fn s4_review5_departed_claude_standing_skips_model_discovery() {
+    let r = Room::new(false);
+    let gone = r.origin(Provider::Claude, "c01d5000-0000-0000-0000-000000000099");
+    r.write(
+        &gone,
+        r.now - HOUR,
+        true,
+        &[],
+        json!({"mode":"interactive"}),
+    );
+
+    lead::identity::MODEL_TRANSCRIPT_WALKS.set(0);
+    let view = r.view().expect("departed lead in standing");
+    assert_eq!(view.standing, Standing::Gone);
+    assert_eq!(view.label, "Claude Code");
+    assert_eq!(lead::identity::MODEL_TRANSCRIPT_WALKS.get(), 0);
+}
+
+#[test]
+fn s4_review6_departed_claude_standing_prefers_saved_label() {
+    let r = Room::new(false);
+    let gone = r.origin(Provider::Claude, "c01d5000-0000-0000-0000-000000000098");
+    let usage = r.keep.join(crate::companion::usage::FOLDER);
+    fs::create_dir_all(&usage).unwrap();
+    fs::write(
+        usage.join(format!("{}.json", gone.session)),
+        json!({"at": r.now - 2. * HOUR, "model": {"id": "claude-opus-4-6"}}).to_string(),
+    )
+    .unwrap();
+
+    for (saved, expected) in [
+        (Some("Claude Code (Sonnet)"), "Claude Code (Sonnet)"),
+        (Some(""), "Claude Code (Opus)"),
+        (None, "Claude Code (Opus)"),
+    ] {
+        let mut info = json!({
+            "origin": gone, "harness": "Claude Code", "model": "claude-sonnet-4-6",
+            "role": "lead"
+        });
+        if let Some(label) = saved {
+            info["label"] = json!(label);
+        }
+        r.write(
+            &gone,
+            r.now - HOUR,
+            true,
+            &[],
+            json!({"mode": "interactive", "info": info}),
+        );
+
+        lead::identity::MODEL_TRANSCRIPT_WALKS.set(0);
+        let view = r.view().expect("departed lead in standing");
+        assert_eq!(view.standing, Standing::Gone);
+        assert_eq!(view.label, expected, "saved label: {saved:?}");
+        assert_eq!(lead::identity::MODEL_TRANSCRIPT_WALKS.get(), 0);
+    }
+}
+
+#[test]
 fn headless_lead_with_a_running_turn_is_live() {
     let r = Room::new(false);
     let lead = r.origin(Provider::Codex, "exec-lead");

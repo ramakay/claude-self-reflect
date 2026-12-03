@@ -1224,3 +1224,87 @@ fn brief_take_verdict_with_gone_claude_lead_does_zero_transcript_walks() {
     );
     assert_eq!(reads, 0, "rendering the gone lead must not read titles");
 }
+
+#[test]
+fn s4_review3_brief_room_name_falls_back_to_room_id_when_no_worktree_resolves() {
+    let r = Room::new();
+    let outside_a = r._tmp.path().join("outside-a");
+    let outside_b = r._tmp.path().join("outside-b");
+    fs::create_dir_all(&outside_a).unwrap();
+    fs::create_dir_all(&outside_b).unwrap();
+
+    // Parent enrolled and then left; two workers sit in non-git scratch folders.
+    let parent = Origin {
+        provider: Provider::Claude,
+        session: "parent".into(),
+        worktree: "/nonexistent/repo-a".into(),
+    };
+    r.join(&parent, Mode::Interactive, Some(r.now - 10.));
+    r.db.mark_session_left("parent", r.now - 2.).unwrap();
+
+    let w1 = Origin {
+        provider: Provider::Codex,
+        session: "w1".into(),
+        worktree: outside_a.to_string_lossy().into_owned(),
+    };
+    let w2 = Origin {
+        provider: Provider::Agy,
+        session: "w2".into(),
+        worktree: outside_b.to_string_lossy().into_owned(),
+    };
+    r.join(&w1, Mode::Headless, None);
+    r.join(&w2, Mode::Headless, None);
+
+    let block = build(&r.keep, &r.db, ROOM, &w1, Mode::Headless, r.now)
+        .unwrap()
+        .expect("room with two live workers gets a brief");
+    assert!(
+        block.contains(&format!("Room: {ROOM}.")),
+        "unresolvable room must fall back to room id {ROOM}, got:\n{block}"
+    );
+    assert!(
+        !block.contains("Room: outside-a."),
+        "must not print scratch folder basename, got:\n{block}"
+    );
+}
+
+#[test]
+fn brief_uses_cached_model_facts_for_candidates_and_the_live_lead() {
+    let r = Room::new();
+    let me = r.origin(Provider::Claude, "c01d2000-0000-0000-0000-000000000099");
+    r.join(&me, Mode::Interactive, Some(r.now));
+    r.join(
+        &r.origin(Provider::Codex, "codex-peer"),
+        Mode::Interactive,
+        None,
+    );
+    let project = r._tmp.path().join("projects/fixture");
+    fs::create_dir_all(&project).unwrap();
+    fs::write(
+        project.join(format!("{}.jsonl", me.session)),
+        json!({"type":"assistant","timestamp": r.now + 1., "message":{"model":"claude-haiku-5-5"}})
+            .to_string(),
+    )
+    .unwrap();
+    let brief = || {
+        view(&r.keep, &r.db, ROOM, &me, Mode::Interactive, r.now)
+            .unwrap()
+            .unwrap()
+    };
+    let walks = &lead::identity::MODEL_TRANSCRIPT_WALKS;
+    walks.set(0);
+    assert_eq!(brief().verdict, Verdict::Take);
+    assert_eq!(walks.get(), 0);
+
+    r.record(&me, false, false, "", "interactive");
+    assert_eq!(brief().lead.unwrap().who.label, "Claude Code (Opus)");
+    assert_eq!(walks.get(), 0);
+
+    assert_eq!(
+        lead::current_claude_model(&r.keep, &me.session).as_deref(),
+        Some("claude-haiku-5-5")
+    );
+    walks.set(0);
+    assert_eq!(brief().lead.unwrap().who.label, "Claude Code (Haiku)");
+    assert_eq!(walks.get(), 0);
+}

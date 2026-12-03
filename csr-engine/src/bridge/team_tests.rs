@@ -951,3 +951,85 @@ fn claude_transcript_tail_drops_cached_titles_on_file_replacement() {
 
     assert_eq!(claude_transcript_titles(&keep, sid), (None, None));
 }
+
+#[test]
+fn s4_model_label_claude_peer_follows_newer_transcript() {
+    let (dir, keep) = home();
+    let home = dir.path();
+    let db = BridgeStore::open(&store::default_path(&keep)).unwrap();
+    let t0 = 1_792_000_000.0; // 2026-10-14T17:46:40Z
+    let now = t0 + 90.0;
+    store::explicit_join(&db, "room", &origin(Provider::Claude, CLAUDE), None, now).unwrap();
+    write(
+        &keep.join("usage").join(format!("{CLAUDE}.json")),
+        &json!({"at": t0, "model": {"id": "claude-opus-5-5"}}).to_string(),
+    );
+    write(
+        &home.join(format!(".claude/projects/fixture/{CLAUDE}.jsonl")),
+        &(json!({
+            "type": "assistant",
+            "timestamp": "2026-10-14T17:47:40Z",
+            "message": { "role": "assistant", "model": "claude-fable-5-2", "content": [] }
+        })
+        .to_string()
+            + "\n"),
+    );
+    let viewer = Viewer {
+        session: CLAUDE,
+        ..Viewer::default()
+    };
+    let team = roster(&keep, &db, "room", viewer, now).unwrap();
+    assert_eq!(team.len(), 1);
+    assert_eq!(team[0].model, "Fable");
+}
+
+#[test]
+fn s4_review3_run_only_team_row_prefers_fresh_transcript_model() {
+    let input = RosterInput {
+        peers: vec![],
+        lead: None,
+        runs: vec![
+            RunRow {
+                run: RunRef {
+                    id: "run-1".into(),
+                    label: "worker one".into(),
+                    lane: "fable".into(),
+                    task_item: None,
+                },
+                provider: Provider::Claude,
+                session: CLAUDE.into(),
+                worktree: "/repo".into(),
+                model: "claude-opus-5-5".into(),
+                live: true,
+            },
+            RunRow {
+                run: RunRef {
+                    id: "run-2".into(),
+                    label: "worker two".into(),
+                    lane: "opus".into(),
+                    task_item: None,
+                },
+                provider: Provider::Claude,
+                session: "run-2".into(),
+                worktree: "/repo".into(),
+                model: "claude-opus-5-5".into(),
+                live: false,
+            },
+        ],
+        busy: HashSet::new(),
+    };
+    let facts = |p: Provider, s: &str, _: Titles<'_>| Facts {
+        name: fallback_name(p, s),
+        name_source: "fallback",
+        model: (s == CLAUDE).then(|| "claude-fable-5-2".to_owned()),
+        ..Facts::default()
+    };
+    let team = build(&input, Viewer::default(), &facts);
+    let fresh = team.iter().find(|m| m.session == CLAUDE).unwrap();
+    assert_eq!(
+        fresh.model, "Fable",
+        "run-only team row must prefer fresh transcript model over stale row.model"
+    );
+    let fallback = team.iter().find(|m| m.session == "run-2").unwrap();
+    assert_eq!(fallback.model, "Opus");
+}

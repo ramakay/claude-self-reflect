@@ -7,7 +7,7 @@ use std::{
 };
 
 use super::{
-    identity,
+    identity::{self, TranscriptLookup},
     policy::{Effort, Policy, FILE_NAME},
     BridgeStore, Origin, Provider,
 };
@@ -94,14 +94,24 @@ pub(crate) fn facts(
     origin: &Origin,
     run_model: Option<&str>,
 ) -> ModelFacts {
+    facts_with_lookup(keep, db, origin, run_model, TranscriptLookup::Discover)
+}
+
+pub(in crate::bridge) fn facts_with_lookup(
+    keep: &Path,
+    db: &BridgeStore,
+    origin: &Origin,
+    run_model: Option<&str>,
+    lookup: TranscriptLookup,
+) -> ModelFacts {
     match origin.provider {
-        Provider::Claude => claude_facts(keep, &origin.session),
-        Provider::Codex => codex_facts(keep, db, origin),
+        Provider::Claude => claude_facts(keep, &origin.session, lookup),
+        Provider::Codex => codex_facts(keep, db, origin, lookup),
         Provider::Agy => agy_facts(db, origin, run_model),
     }
 }
 
-fn claude_facts(keep: &Path, session: &str) -> ModelFacts {
+fn claude_facts(keep: &Path, session: &str, lookup: TranscriptLookup) -> ModelFacts {
     if !crate::companion::paths::valid_id(session) {
         return ModelFacts {
             model: None,
@@ -109,18 +119,7 @@ fn claude_facts(keep: &Path, session: &str) -> ModelFacts {
             source: "none",
         };
     }
-    let tail = identity::transcript_facts_now(keep, session);
-    let from_usage = identity::recover_claude_from_usage(keep, session);
-    let (model, source) = match from_usage {
-        Some(m) if identity::has_family(&m) => (Some(m), "usage file"),
-        other => match tail.model {
-            Some(m) => (Some(m), "transcript tail"),
-            None => match other.filter(|m| m.starts_with("claude-")) {
-                Some(m) => (Some(m), "usage file"),
-                None => (None, "none"),
-            },
-        },
-    };
+    let (model, source, tail) = identity::current_claude_model_with_source(keep, session, lookup);
     ModelFacts {
         model,
         effort: tail.effort,
@@ -128,9 +127,17 @@ fn claude_facts(keep: &Path, session: &str) -> ModelFacts {
     }
 }
 
-fn codex_facts(keep: &Path, db: &BridgeStore, origin: &Origin) -> ModelFacts {
+fn codex_facts(
+    keep: &Path,
+    db: &BridgeStore,
+    origin: &Origin,
+    lookup: TranscriptLookup,
+) -> ModelFacts {
     let db_model = identity::load(db, origin).ok().and_then(|info| info.model);
-    let (rollout_model, rollout_effort) = codex_rollout_facts(keep, &origin.session);
+    let (rollout_model, rollout_effort) = match lookup {
+        TranscriptLookup::Cached => (None, None),
+        TranscriptLookup::Discover => codex_rollout_facts(keep, &origin.session),
+    };
     if let Some(model) = db_model {
         return ModelFacts {
             model: Some(model),

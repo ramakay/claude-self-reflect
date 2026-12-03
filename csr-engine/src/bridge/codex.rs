@@ -31,7 +31,7 @@ use super::item::{
     format_turn_body, truncate_utf8, turn_summary_from_prompt, BodyKind, ItemKind, Origin,
     Provider, Trust, TurnToolBrief,
 };
-use super::scope;
+use super::scope::{self, RoomBinding};
 use super::store::{self, BridgeStore, PublishRequest};
 use super::MAX_BODY_BYTES;
 use crate::companion::private;
@@ -105,6 +105,48 @@ struct RolloutMeta {
     helper: Option<helper::Spawn>,
 }
 
+fn rollout_cwd(payload: &Value) -> Option<&str> {
+    payload["cwd"].as_str().filter(|cwd| !cwd.trim().is_empty())
+}
+
+/// Find the latest turn cwd in a bounded window before an older engine's cursor.
+/// The caller already has the header cwd to use when this window has no turn cwd.
+fn recover_turn_cwd(file: &mut File, offset: u64) -> std::io::Result<Option<String>> {
+    let start = offset.saturating_sub(TAIL_READ_BUDGET_BYTES);
+    file.seek(SeekFrom::Start(start))?;
+    let mut reader = BufReader::new(file.take(offset - start));
+    if start > 0 {
+        // The window may begin inside a record.
+        reader.skip_until(b'\n')?;
+    }
+    let mut line = Vec::new();
+    let mut cwd = None;
+    loop {
+        line.clear();
+        let read = reader
+            .by_ref()
+            .take(MAX_ROLLOUT_LINE_BYTES as u64 + 1)
+            .read_until(b'\n', &mut line)?;
+        if read == 0 {
+            break;
+        }
+        if !line.ends_with(b"\n") {
+            reader.skip_until(b'\n')?;
+            continue;
+        }
+        if line.len() > MAX_ROLLOUT_LINE_BYTES {
+            continue;
+        }
+        let Ok(val) = serde_json::from_slice::<Value>(&line) else {
+            continue;
+        };
+        if let Some(path) = rollout_cwd(&val["payload"]).filter(|_| val["type"] == "turn_context") {
+            cwd = Some(path.to_owned());
+        }
+    }
+    Ok(cwd)
+}
+
 /// Read the leading `session_meta` header from a rollout file so incremental
 /// tailing from `offset > 0` still knows `(session_id, cwd, subagent)`.
 fn read_rollout_meta(path: &Path) -> RolloutMeta {
@@ -146,11 +188,7 @@ fn read_rollout_meta(path: &Path) -> RolloutMeta {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
-            meta.cwd = p["cwd"]
-                .as_str()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string);
+            meta.cwd = rollout_cwd(p).map(str::to_owned);
             meta.completed_edits = events::has_completed_edits(&p["cli_version"]);
             if p["source"]
                 .as_str()
@@ -296,12 +334,11 @@ pub fn tail_once(keep: &Path, codex_dir: &Path, now: f64) -> Result<usize> {
         let inode = file_meta.ino();
         let file_len = file_meta.len();
         let file_mtime = file_meta.mtime() as f64 + file_meta.mtime_nsec() as f64 / 1e9;
-        let saved = store.get_offset(&path_key)?;
-        let start_offset = match saved {
-            Some((old_ino, old_off)) if old_ino == inode && file_len >= old_off => old_off,
-            // New file, rotated inode, or truncated file -> start at 0.
-            _ => 0,
-        };
+        // New file, rotated inode, or truncated file: restart at byte zero.
+        let saved = store
+            .rollout_cursor(&path_key)?
+            .filter(|saved| saved.inode == inode && file_len >= saved.offset);
+        let start_offset = saved.as_ref().map_or(0, |saved| saved.offset);
         if start_offset == file_len {
             continue;
         }
@@ -339,6 +376,23 @@ pub fn tail_once(keep: &Path, codex_dir: &Path, now: f64) -> Result<usize> {
         let Ok(mut file) = File::open(&path) else {
             continue;
         };
+        if !file
+            .metadata()
+            .is_ok_and(|meta| meta.ino() == inode && meta.len() >= start_offset)
+        {
+            continue;
+        }
+        if start_offset > 0 {
+            header.cwd = match saved.and_then(|saved| saved.cwd) {
+                Some(cwd) => Some(cwd).filter(|cwd| !cwd.is_empty()).or(header.cwd),
+                None => {
+                    let Ok(cwd) = recover_turn_cwd(&mut file, start_offset) else {
+                        continue;
+                    };
+                    cwd.or(header.cwd)
+                }
+            };
+        }
         if file.seek(SeekFrom::Start(start_offset)).is_err() {
             continue;
         }
@@ -350,9 +404,9 @@ pub fn tail_once(keep: &Path, codex_dir: &Path, now: f64) -> Result<usize> {
         let mut recent_files: Vec<String> = Vec::new();
         let mut recent_tools: Vec<TurnToolBrief> = Vec::new();
         let mut had_error = false;
-        let mut cached_room: Option<(String, String)> = None;
+        let mut cached_room: Option<RoomBinding> = None;
         let mut turn_hint: Option<String> = None;
-        let mut latest_ctx: Option<(&'static str, i64)> = None;
+        let mut latest_ctx: Option<(String, &'static str, i64)> = None;
         let mut dead_worker_checked = false;
         let mut dead_worker = false;
 
@@ -382,18 +436,21 @@ pub fn tail_once(keep: &Path, codex_dir: &Path, now: f64) -> Result<usize> {
             let Ok(val) = serde_json::from_str::<Value>(line_str) else {
                 continue;
             };
-            if is_injected_bridge_record(&val) {
-                continue;
-            }
-
             let rec_type = val["type"].as_str().unwrap_or("");
             let payload = &val["payload"];
-            if rec_type == "turn_context"
-                || (rec_type == "event_msg" && payload["type"] == "task_started")
+            let injected = is_injected_bridge_record(&val);
+            // A marked routing record still carries the current cwd.
+            if injected && !matches!(rec_type, "session_meta" | "turn_context") {
+                continue;
+            }
+            if !injected
+                && (rec_type == "turn_context"
+                    || (rec_type == "event_msg" && payload["type"] == "task_started"))
             {
                 turn_hint = payload["turn_id"].as_str().map(str::to_owned).or(turn_hint);
             }
 
+            let mut previous_binding = None;
             match rec_type {
                 "session_meta" => {
                     header.completed_edits = events::has_completed_edits(&payload["cli_version"]);
@@ -405,13 +462,9 @@ pub fn tail_once(keep: &Path, codex_dir: &Path, now: f64) -> Result<usize> {
                     {
                         header.session_id = Some(id.to_string());
                     }
-                    if let Some(c) = payload["cwd"]
-                        .as_str()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                    {
+                    if let Some(c) = rollout_cwd(payload) {
                         header.cwd = Some(c.to_string());
-                        cached_room = None;
+                        previous_binding = cached_room.take();
                     }
                     if payload["source"]
                         .as_str()
@@ -426,14 +479,10 @@ pub fn tail_once(keep: &Path, codex_dir: &Path, now: f64) -> Result<usize> {
                     }
                 }
                 "turn_context" => {
-                    if let Some(c) = payload["cwd"]
-                        .as_str()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                    {
+                    if let Some(c) = rollout_cwd(payload) {
                         if header.cwd.as_deref() != Some(c) {
                             header.cwd = Some(c.to_string());
-                            cached_room = None;
+                            previous_binding = cached_room.take();
                         }
                     }
                 }
@@ -463,10 +512,34 @@ pub fn tail_once(keep: &Path, codex_dir: &Path, now: f64) -> Result<usize> {
                     break;
                 }
             }
-            if cached_room.is_none() {
-                cached_room = scope::resolve_room(Path::new(cwd_str), Instant::now() + ROOM_BUDGET);
+            let cwd_path = Path::new(cwd_str);
+            if scope::is_neon_workspace(keep, cwd_path) {
+                previous_binding = cached_room.take().or(previous_binding);
+            } else if cached_room.is_none() {
+                let deadline = Instant::now() + ROOM_BUDGET;
+                cached_room = scope::resolve_room_in(keep, cwd_path, deadline)
+                    .map(RoomBinding::direct)
+                    .or_else(|| {
+                        scope::verified_tail_room_for_session(keep, &store, sid, cwd_path, deadline)
+                    });
             }
-            let Some((ref room, ref worktree)) = cached_room else {
+            // Turn text and activity belong to the room that captured them.
+            if previous_binding.is_some_and(|previous| {
+                cached_room
+                    .as_ref()
+                    .is_none_or(|current| previous.room != current.room)
+            }) {
+                last_user_prompt = None;
+                recent_files.clear();
+                recent_tools.clear();
+                had_error = false;
+            }
+            let Some(RoomBinding {
+                room,
+                worktree,
+                parent_root,
+            }) = cached_room.as_ref()
+            else {
                 continue;
             };
             let origin = Origin {
@@ -475,9 +548,19 @@ pub fn tail_once(keep: &Path, codex_dir: &Path, now: f64) -> Result<usize> {
                 worktree: worktree.clone(),
             };
             if !matches!(
-                store::ensure_enrolled(&store, room, &origin, None, file_mtime.min(now)),
+                store::ensure_enrolled_in(
+                    &store,
+                    room,
+                    &origin,
+                    None,
+                    file_mtime.min(now),
+                    parent_root.as_deref(),
+                ),
                 Ok(true)
             ) {
+                continue;
+            }
+            if injected {
                 continue;
             }
             let has_peer = store.has_other_active_peer(room, sid, now).unwrap_or(false);
@@ -610,7 +693,7 @@ pub fn tail_once(keep: &Path, codex_dir: &Path, now: f64) -> Result<usize> {
                             None
                         };
                         if let Some(sev) = sev {
-                            latest_ctx = Some((sev, pct.round() as i64));
+                            latest_ctx = Some((room.clone(), sev, pct.round() as i64));
                         }
                     }
                 }
@@ -672,19 +755,28 @@ pub fn tail_once(keep: &Path, codex_dir: &Path, now: f64) -> Result<usize> {
         }
 
         if !dead_worker {
-            if let (Some((sev, rounded)), Some(sid), Some((ref room, ref worktree))) = (
+            if let (
+                Some((capture_room, sev, rounded)),
+                Some(sid),
+                Some(RoomBinding { room, worktree, .. }),
+            ) = (
                 latest_ctx.filter(|_| (now - file_mtime) <= 120.0),
                 header.session_id.as_deref(),
                 cached_room.as_ref(),
             ) {
-                let origin = Origin {
-                    provider: Provider::Codex,
-                    session: sid.to_string(),
-                    worktree: worktree.clone(),
-                };
-                if store.has_other_active_peer(room, sid, now).unwrap_or(false) {
+                if &capture_room == room
+                    && store.session_by_id(sid).is_ok_and(|row| {
+                        row.is_some_and(|row| row.left_at.is_none() && row.room == capture_room)
+                    })
+                    && store.has_other_active_peer(room, sid, now).unwrap_or(false)
+                {
+                    let origin = Origin {
+                        provider: Provider::Codex,
+                        session: sid.to_string(),
+                        worktree: worktree.clone(),
+                    };
                     let req = PublishRequest {
-                        room: room.clone(),
+                        room: capture_room,
                         origin,
                         kind: ItemKind::ContextState,
                         summary: format!("Codex is at {rounded}% of its window"),
@@ -706,7 +798,8 @@ pub fn tail_once(keep: &Path, codex_dir: &Path, now: f64) -> Result<usize> {
         }
 
         // Advance saved offset ONLY after all items from complete lines committed.
-        store.set_offset(&path_key, inode, cursor)?;
+        let cwd = (!dead_worker).then_some(header.cwd.as_deref().unwrap_or(""));
+        store.set_rollout_cursor(&path_key, inode, cursor, cwd)?;
     }
 
     Ok(total_published)
@@ -757,6 +850,53 @@ pub fn handle_hook_stdio(keep: &Path, event: &str) -> Result<()> {
     Ok(())
 }
 
+fn resolve_codex_room(
+    keep: &Path,
+    sid: &str,
+    cwd: &str,
+    agent: Option<(u32, i64)>,
+    chain: &[scope::ProcInfo],
+    store: &mut Option<BridgeStore>,
+) -> Option<RoomBinding> {
+    let deadline = Instant::now() + ROOM_BUDGET;
+    let path = Path::new(cwd);
+    if let Some(found) = scope::resolve_room_in(keep, path, deadline) {
+        return Some(RoomBinding::direct(found));
+    }
+    if Instant::now() >= deadline {
+        return None;
+    }
+    let parent_chain = if let Some((pid, _)) = agent {
+        // A root thread on the app-server must not borrow its launcher's room.
+        if chain
+            .iter()
+            .find(|process| process.pid == pid)
+            .is_some_and(host::is_shared_host_proc)
+        {
+            return None;
+        }
+        scope::ancestors_above_pid(chain, pid)
+    } else {
+        &[]
+    };
+    if store.is_none() {
+        let db_path = store::default_path(keep);
+        if db_path.is_file() {
+            *store = BridgeStore::open_for_hook(&db_path).ok();
+        }
+    }
+    let db = store.as_ref()?;
+    if let Some(found) =
+        scope::enrolled_room_for_session(keep, db, sid, Provider::Codex, agent, path, deadline)
+    {
+        return Some(found);
+    }
+    if parent_chain.is_empty() {
+        return None;
+    }
+    scope::parent_room_for_cwd(keep, db, path, parent_chain, deadline)
+}
+
 /// Injectable core of [`handle_hook_stdio`] for deterministic tests.
 pub fn handle_hook_at(
     keep: &Path,
@@ -765,9 +905,25 @@ pub fn handle_hook_at(
     writer: &mut impl Write,
     now: f64,
 ) -> Result<bool> {
+    let chain = scope::ancestor_chain(scope::current_ppid());
+    handle_hook_with_chain(keep, event, input, &chain, writer, now)
+}
+
+/// Like [`handle_hook_at`] with an injected process ancestor chain for tests.
+pub fn handle_hook_with_chain(
+    keep: &Path,
+    event: &str,
+    input: &CodexHookInput,
+    chain: &[scope::ProcInfo],
+    writer: &mut impl Write,
+    now: f64,
+) -> Result<bool> {
+    let cwd = input.cwd.as_deref().filter(|c| !c.trim().is_empty());
     if !scope::is_provider_enabled(keep, Provider::Codex)
         || input.agent_id.is_some()
         || is_subagent_source(input.source.as_deref())
+        || (event != "session-end"
+            && cwd.is_some_and(|c| scope::is_neon_workspace(keep, Path::new(c))))
     {
         return Ok(false);
     }
@@ -779,7 +935,7 @@ pub fn handle_hook_at(
     else {
         return Ok(false);
     };
-    let agent = scope::agent_process_for_hook(Provider::Codex);
+    let agent = scope::agent_process_from_chain(chain, Provider::Codex);
     let turn_key = input
         .turn_id
         .as_deref()
@@ -791,52 +947,80 @@ pub fn handle_hook_at(
     match event {
         "session-end" => {
             let path = store::default_path(keep);
-            if path.is_file() {
-                host::end_session(&BridgeStore::open_for_hook(&path)?, keep, sid, now)?;
+            let store = path
+                .is_file()
+                .then(|| BridgeStore::open_for_hook(&path))
+                .transpose()?;
+            let recorded_room = store
+                .as_ref()
+                .and_then(|db| db.session_by_id(sid).ok().flatten())
+                .filter(|row| row.provider == Provider::Codex)
+                .map(|row| row.room);
+            if let Some(ref db) = store {
+                host::end_session(db, keep, sid, now)?;
             }
-            if let Some((room, _)) = input
-                .cwd
-                .as_deref()
-                .and_then(|cwd| scope::resolve_room(Path::new(cwd), Instant::now() + ROOM_BUDGET))
-            {
+            let room = recorded_room.or_else(|| {
+                cwd.filter(|cwd| !scope::is_neon_workspace(keep, Path::new(cwd)))
+                    .and_then(|cwd| {
+                        scope::resolve_room_in(keep, Path::new(cwd), Instant::now() + ROOM_BUDGET)
+                            .map(|(r, _)| r)
+                    })
+            });
+            if let Some(room) = room {
                 super::lead::ended(keep, &room, sid)?;
             }
             Ok(false)
         }
         "session-start" => {
-            if let Some((room, worktree)) = input
-                .cwd
-                .as_deref()
-                .filter(|c| !c.trim().is_empty())
-                .and_then(|c| scope::resolve_room(Path::new(c), Instant::now() + ROOM_BUDGET))
-            {
-                let store = BridgeStore::open_for_hook(&store::default_path(keep))?;
-                let origin = Origin {
-                    provider: Provider::Codex,
-                    session: sid.to_string(),
+            if let Some(cwd) = cwd {
+                let mut store: Option<BridgeStore> = None;
+                if let Some(RoomBinding {
+                    room,
                     worktree,
-                };
-                if host::enroll_hook(&store, &room, &origin, agent, now)? {
-                    store.note_presence(sid, host::mode(input), false, now)?;
+                    parent_root,
+                }) = resolve_codex_room(keep, sid, cwd, agent, chain, &mut store)
+                {
+                    let store = match store {
+                        Some(db) => db,
+                        None => BridgeStore::open_for_hook(&store::default_path(keep))?,
+                    };
+                    let origin = Origin {
+                        provider: Provider::Codex,
+                        session: sid.to_string(),
+                        worktree,
+                    };
+                    if host::enroll_hook(
+                        &store,
+                        &room,
+                        &origin,
+                        agent,
+                        now,
+                        parent_root.as_deref(),
+                    )? {
+                        store.note_presence(sid, host::mode(input), false, now)?;
+                    }
                 }
             }
             Ok(false)
         }
         "prompt-submit" => {
             write_turn_key(keep, sid, &turn_key);
-            let store = BridgeStore::open_for_hook(&store::default_path(keep))?;
-            if let Some((room, worktree)) = input
-                .cwd
-                .as_deref()
-                .filter(|c| !c.trim().is_empty())
-                .and_then(|c| scope::resolve_room(Path::new(c), Instant::now() + ROOM_BUDGET))
+            let mut store_opt = Some(BridgeStore::open_for_hook(&store::default_path(keep))?);
+            let resolved =
+                cwd.and_then(|c| resolve_codex_room(keep, sid, c, agent, chain, &mut store_opt));
+            let store = store_opt.expect("prompt-submit store preserved");
+            if let Some(RoomBinding {
+                room,
+                worktree,
+                parent_root,
+            }) = resolved
             {
                 let origin = Origin {
                     provider: Provider::Codex,
                     session: sid.to_string(),
                     worktree,
                 };
-                if host::enroll_hook(&store, &room, &origin, agent, now)? {
+                if host::enroll_hook(&store, &room, &origin, agent, now, parent_root.as_deref())? {
                     let mut flushed = None;
                     let delivered = super::brief::deliver_once(
                         keep,

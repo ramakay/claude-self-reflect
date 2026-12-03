@@ -16,7 +16,7 @@
 //! answers true, the hook skips the 512 B push on that prompt; its items stay pending.
 use super::{
     item::{short_sid, truncate_utf8, Origin, Provider},
-    lead::{self, report::clean},
+    lead::{self, identity::TranscriptLookup, report::clean},
     routing, run_state, scope,
     standing::{self, Standing, Verdict},
     store::{self, BridgeStore, Mode},
@@ -486,6 +486,45 @@ fn managed_run() -> bool {
     std::env::var_os("CSR_BRIDGE_RUN").is_some()
 }
 
+/// Resolve the room's human-readable name from a worktree that actually
+/// belongs to `room` (handling inherited workers running in a scratch folder).
+fn room_display_name(
+    keep: &Path,
+    db: &BridgeStore,
+    room: &str,
+    me: &Origin,
+    view: Option<&standing::LeadView>,
+    now: f64,
+) -> String {
+    let budget = std::time::Instant::now() + std::time::Duration::from_millis(50);
+    let matches_room = |wt: &str| {
+        !wt.is_empty()
+            && scope::resolve_room_in(keep, Path::new(wt), budget).is_some_and(|(r, _)| r == room)
+    };
+    let direct = matches_room(&me.worktree)
+        .then_some(me.worktree.as_str())
+        .or_else(|| {
+            view.filter(|v| matches_room(&v.origin.worktree))
+                .map(|v| v.origin.worktree.as_str())
+        });
+    let chosen = direct.map(str::to_owned).or_else(|| {
+        db.with_conn(|c| store::room_peers(c, room, now))
+            .unwrap_or_default()
+            .into_iter()
+            .find(|p| matches_room(&p.worktree))
+            .map(|p| p.worktree)
+    });
+    match chosen {
+        Some(wt) => clean(
+            Path::new(&wt)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(&wt),
+        ),
+        None => clean(room),
+    }
+}
+
 /// The room brief as data for `me`, or `None` when no brief is due. Reads only.
 pub(crate) fn view(
     keep: &Path,
@@ -498,7 +537,12 @@ pub(crate) fn view(
     if !scope::is_enabled(keep) || !scope::is_provider_enabled(keep, me.provider) || managed_run() {
         return Ok(None);
     }
-    let view = standing::standing(keep, db, room, now)?;
+    let view = lead::record(keep, room)?
+        .as_ref()
+        .map(|rec| {
+            standing::of_record_with_lookup(keep, db, room, rec, now, TranscriptLookup::Cached)
+        })
+        .transpose()?;
     let tasks = db.with_conn(|c| routing::open_tasks(c, room, now))?;
     let peers = live_peers(db, room, &me.session, now)?;
     let all_runs = run_state::list(keep).unwrap_or_default();
@@ -531,30 +575,21 @@ pub(crate) fn view(
         }
         None => None,
     };
-    let lead = view.as_ref().map(|v| {
-        let label = if v.origin.provider == Provider::Claude && !v.label.contains('(') {
-            lead::identity::claude_model_from_usage_cache(keep, &v.origin.session)
-                .map(|m| lead::label(Provider::Claude, Some(&m)))
-                .unwrap_or_else(|| clean(&v.label))
-        } else {
-            clean(&v.label)
-        };
-        LeadPart {
-            who: Party::named(keep, v.origin.provider, &v.origin.session, label),
-            standing: v.standing,
-            mode: v.mode,
-            last_active: v.last_active,
-            driver: v
-                .driver
-                .as_ref()
-                .map(|d| Party::named(keep, d.provider, &d.session, lead::label(d.provider, None))),
-            term: (v.term > 0).then_some(v.term),
-            lease_until: v.lease_until,
-            lease_source: v.lease_source.clone(),
-        }
+    let lead = view.as_ref().map(|v| LeadPart {
+        who: Party::named(keep, v.origin.provider, &v.origin.session, clean(&v.label)),
+        standing: v.standing,
+        mode: v.mode,
+        last_active: v.last_active,
+        driver: v
+            .driver
+            .as_ref()
+            .map(|d| Party::named(keep, d.provider, &d.session, lead::label(d.provider, None))),
+        term: (v.term > 0).then_some(v.term),
+        lease_until: v.lease_until,
+        lease_source: v.lease_source.clone(),
     });
     let policy = lead::policy::Policy::load(keep).unwrap_or_default();
-    let me_facts = lead::eligible::facts(keep, db, me, None);
+    let me_facts = lead::eligible::facts_with_lookup(keep, db, me, None, TranscriptLookup::Cached);
     let me_judgment = lead::eligible::judge(&policy, &me_facts);
     let me_eligible =
         me_judgment.eligible && me_judgment.class == Some(lead::eligible::Class::Lead);
@@ -565,7 +600,7 @@ pub(crate) fn view(
             .and_then(|root| super::config::load(keep, &root).ok())
             .map(|r| r.config);
         let next_term = db.next_lead_term(room).unwrap_or(1);
-        lead::candidates::gather(
+        lead::candidates::gather_with_lookup(
             keep,
             db,
             room,
@@ -578,6 +613,7 @@ pub(crate) fn view(
                 exclude_sessions: &[],
                 exclude_seat_lanes: &[],
             },
+            TranscriptLookup::Cached,
         )
         .ok()
         .and_then(|cands| {
@@ -603,12 +639,7 @@ pub(crate) fn view(
     let lead_who = lead.as_ref().map(|l| &l.who);
     Ok(Some(BriefView {
         read_at: now,
-        room: clean(
-            Path::new(&me.worktree)
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or(&me.worktree),
-        ),
+        room: room_display_name(keep, db, room, me, view.as_ref(), now),
         you: Party::named(
             keep,
             me.provider,
