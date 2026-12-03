@@ -1,4 +1,4 @@
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
@@ -76,7 +76,7 @@ fn open_conn_read_only(path: &Path, busy: Duration) -> Result<OwnedConn> {
                 });
             }
             drop(conn);
-            open_private_temp_snapshot(&resolved, flags, busy)
+            open_private_temp_snapshot(&resolved, flags, busy, err)
         }
         Err(err) => Err(err).with_context(|| format!("probing {} read-only", path.display())),
     }
@@ -117,47 +117,253 @@ fn open_file_nofollow(path: &Path) -> std::io::Result<std::fs::File> {
     opts.open(path)
 }
 
-fn open_private_temp_snapshot(path: &Path, flags: OpenFlags, busy: Duration) -> Result<OwnedConn> {
-    let mut tmp = tempfile::Builder::new()
-        .prefix("csr-bridge-ro-")
-        .suffix(".db")
-        .tempfile()
-        .context("creating private temp snapshot")?;
+const COPY_CHUNK_BYTES: usize = 8192;
+const SNAPSHOT_MAX_TRIES: usize = 3;
+const SQLITE_CHANGE_COUNTER_OFFSET: u64 = 24;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SourceStamp {
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    len: u64,
+    #[cfg(unix)]
+    mtime_secs: i64,
+    #[cfg(unix)]
+    mtime_nsec: i64,
+    #[cfg(not(unix))]
+    modified: Option<std::time::SystemTime>,
+    change_counter: Option<[u8; 4]>,
+}
+
+fn read_change_counter(file: &std::fs::File, len: u64) -> std::io::Result<Option<[u8; 4]>> {
+    if len < SQLITE_CHANGE_COUNTER_OFFSET + 4 {
+        return Ok(None);
+    }
+    let mut buf = [0u8; 4];
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o600))?;
+        use std::os::unix::fs::FileExt;
+        file.read_exact_at(&mut buf, SQLITE_CHANGE_COUNTER_OFFSET)?;
     }
-    let mut src = open_file_nofollow(path)
-        .with_context(|| format!("opening {} for snapshot", path.display()))?;
-    std::io::copy(&mut src, tmp.as_file_mut())
-        .with_context(|| format!("copying {} to private temp snapshot", path.display()))?;
-    tmp.as_file_mut().flush()?;
-    drop(src);
-
-    if !wal_is_absent_or_empty(path) {
-        drop(tmp);
-        let retry_conn = Connection::open_with_flags(path, flags)
-            .with_context(|| format!("retrying {} read-only", path.display()))?;
-        retry_conn.busy_timeout(busy)?;
-        probe_readable(&retry_conn)
-            .with_context(|| format!("probing {} read-only after WAL appeared", path.display()))?;
-        return Ok(OwnedConn::live(retry_conn));
+    #[cfg(not(unix))]
+    {
+        use std::io::Seek;
+        let mut handle = file;
+        let saved = handle.stream_position()?;
+        handle.seek(std::io::SeekFrom::Start(SQLITE_CHANGE_COUNTER_OFFSET))?;
+        let res = handle.read_exact(&mut buf);
+        let _ = handle.seek(std::io::SeekFrom::Start(saved));
+        res?;
     }
+    Ok(Some(buf))
+}
 
-    let uri = sqlite_immutable_uri(tmp.path())?;
-    let ro_conn = Connection::open_with_flags(&uri, flags).with_context(|| {
-        format!(
-            "opening private snapshot {} read-only (immutable)",
-            tmp.path().display()
+fn capture_source_stamp(path: &Path, file: &std::fs::File) -> std::io::Result<SourceStamp> {
+    let path_meta = std::fs::symlink_metadata(path)?;
+    if path_meta.file_type().is_symlink() || !path_meta.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "bridge.db is not a regular file",
+        ));
+    }
+    let file_meta = file.metadata()?;
+    let len = file_meta.len();
+    #[cfg(unix)]
+    let (dev, ino, mtime_secs, mtime_nsec) = {
+        use std::os::unix::fs::MetadataExt;
+        if path_meta.dev() != file_meta.dev() || path_meta.ino() != file_meta.ino() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "bridge.db replaced during snapshot",
+            ));
+        }
+        (
+            file_meta.dev(),
+            file_meta.ino(),
+            file_meta.mtime(),
+            file_meta.mtime_nsec(),
         )
-    })?;
-    ro_conn.busy_timeout(busy)?;
-    probe_readable(&ro_conn)
-        .with_context(|| format!("probing private snapshot {}", tmp.path().display()))?;
-    Ok(OwnedConn {
-        conn: ro_conn,
-        _snapshot: Some(tmp),
+    };
+    let change_counter = read_change_counter(file, len)?;
+    Ok(SourceStamp {
+        #[cfg(unix)]
+        dev,
+        #[cfg(unix)]
+        ino,
+        len,
+        #[cfg(unix)]
+        mtime_secs,
+        #[cfg(unix)]
+        mtime_nsec,
+        #[cfg(not(unix))]
+        modified: file_meta.modified().ok(),
+        change_counter,
+    })
+}
+
+fn try_open_live_ro(
+    path: &Path,
+    flags: OpenFlags,
+    busy: Duration,
+) -> std::result::Result<OwnedConn, rusqlite::Error> {
+    let retry_conn = Connection::open_with_flags(path, flags)?;
+    retry_conn.busy_timeout(busy)?;
+    probe_readable(&retry_conn)?;
+    Ok(OwnedConn::live(retry_conn))
+}
+
+#[cfg(test)]
+type SnapshotCopyHook = std::cell::RefCell<Option<Box<dyn FnMut(usize)>>>;
+
+#[cfg(test)]
+thread_local! {
+    static SNAPSHOT_COPY_HOOK: SnapshotCopyHook = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+struct SnapshotHookGuard;
+
+#[cfg(test)]
+impl SnapshotHookGuard {
+    fn install<F: FnMut(usize) + 'static>(hook: F) -> Self {
+        SNAPSHOT_COPY_HOOK.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(hook));
+        });
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for SnapshotHookGuard {
+    fn drop(&mut self) {
+        SNAPSHOT_COPY_HOOK.with(|slot| {
+            *slot.borrow_mut() = None;
+        });
+    }
+}
+
+fn fire_snapshot_hook(chunk_index: usize) {
+    #[cfg(test)]
+    SNAPSHOT_COPY_HOOK.with(|slot| {
+        if let Some(hook) = slot.borrow_mut().as_mut() {
+            hook(chunk_index);
+        }
+    });
+    #[cfg(not(test))]
+    let _ = chunk_index;
+}
+
+fn copy_chunked(src: &mut std::fs::File, dst: &mut std::fs::File) -> std::io::Result<u64> {
+    let mut buf = [0u8; COPY_CHUNK_BYTES];
+    let mut total = 0u64;
+    let mut chunk_index = 0usize;
+    loop {
+        let n = src.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        dst.write_all(&buf[..n])?;
+        total += n as u64;
+        fire_snapshot_hook(chunk_index);
+        chunk_index += 1;
+    }
+    Ok(total)
+}
+
+fn open_private_temp_snapshot(
+    path: &Path,
+    flags: OpenFlags,
+    busy: Duration,
+    initial_err: rusqlite::Error,
+) -> Result<OwnedConn> {
+    for _attempt in 0..SNAPSHOT_MAX_TRIES {
+        if !wal_is_absent_or_empty(path) {
+            if sidecar_path(path, "-shm").exists() {
+                match try_open_live_ro(path, flags, busy) {
+                    Ok(conn) => return Ok(conn),
+                    Err(err)
+                        if is_readonly_wal_open_error(&err) && wal_is_absent_or_empty(path) => {}
+                    Err(err) => {
+                        return Err(err).with_context(|| {
+                            format!("retrying {} read-only after WAL appeared", path.display())
+                        });
+                    }
+                }
+            } else {
+                return Err(initial_err).with_context(|| {
+                    format!(
+                        "opening {} read-only: uncheckpointed WAL requires a writable directory",
+                        path.display()
+                    )
+                });
+            }
+        }
+
+        let mut tmp = tempfile::Builder::new()
+            .prefix("csr-bridge-ro-")
+            .suffix(".db")
+            .tempfile()
+            .context("creating private temp snapshot")?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o600))?;
+        }
+        let mut src = open_file_nofollow(path)
+            .with_context(|| format!("opening {} for snapshot", path.display()))?;
+        let before = capture_source_stamp(path, &src)
+            .with_context(|| format!("reading source stamp for {}", path.display()))?;
+        let copied = copy_chunked(&mut src, tmp.as_file_mut())
+            .with_context(|| format!("copying {} to private temp snapshot", path.display()))?;
+        tmp.as_file_mut().flush()?;
+
+        if !wal_is_absent_or_empty(path) {
+            drop(tmp);
+            drop(src);
+            if sidecar_path(path, "-shm").exists() {
+                if let Ok(conn) = try_open_live_ro(path, flags, busy) {
+                    return Ok(conn);
+                }
+            }
+            continue;
+        }
+
+        let consistent = capture_source_stamp(path, &src)
+            .ok()
+            .zip(read_change_counter(tmp.as_file(), copied).ok())
+            .is_some_and(|(after, tmp_counter)| {
+                copied == before.len && after == before && tmp_counter == before.change_counter
+            });
+        drop(src);
+
+        if !consistent {
+            drop(tmp);
+            continue;
+        }
+
+        let uri = sqlite_immutable_uri(tmp.path())?;
+        let ro_conn = Connection::open_with_flags(&uri, flags).with_context(|| {
+            format!(
+                "opening private snapshot {} read-only (immutable)",
+                tmp.path().display()
+            )
+        })?;
+        ro_conn.busy_timeout(busy)?;
+        probe_readable(&ro_conn)
+            .with_context(|| format!("probing private snapshot {}", tmp.path().display()))?;
+        return Ok(OwnedConn {
+            conn: ro_conn,
+            _snapshot: Some(tmp),
+        });
+    }
+
+    Err(initial_err).with_context(|| {
+        format!(
+            "opening {} read-only: database changed during private snapshot after {SNAPSHOT_MAX_TRIES} attempts",
+            path.display()
+        )
     })
 }
 
@@ -943,5 +1149,146 @@ mod tests {
 
         assert_eq!((ro_s, ro_i, ro_p), (rw_s, rw_i, rw_p));
         assert_eq!(ro_p, 0);
+    }
+
+    #[cfg(unix)]
+    fn mutate_and_checkpoint_bundle(
+        keep: &Path,
+        db_path: &Path,
+        room: &str,
+        event_key: &str,
+        now: f64,
+    ) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(keep, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(db_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        {
+            let writer = BridgeStore::open(db_path).unwrap();
+            explicit_join(
+                &writer,
+                room,
+                &Origin {
+                    provider: Provider::Claude,
+                    session: "s-concurrent".into(),
+                    worktree: "/repo".into(),
+                },
+                None,
+                now,
+            )
+            .unwrap();
+            writer
+                .publish(
+                    PublishRequest {
+                        room: room.to_string(),
+                        origin: Origin {
+                            provider: Provider::Claude,
+                            session: "s-concurrent".into(),
+                            worktree: "/repo".into(),
+                        },
+                        kind: ItemKind::Decision,
+                        summary: format!("Commit {event_key}"),
+                        data: json!({}),
+                        to: None,
+                        body: None,
+                        enforce_body_cap: true,
+                        trust: Trust::AgentReported,
+                        event_key: event_key.into(),
+                        caused_by: None,
+                        observed_at: now,
+                        ttl_secs: None,
+                    },
+                    None,
+                )
+                .unwrap();
+            writer
+                .with_conn(|c| {
+                    c.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+                    Ok(())
+                })
+                .unwrap();
+        }
+        std::fs::set_permissions(db_path, std::fs::Permissions::from_mode(0o400)).unwrap();
+        std::fs::set_permissions(keep, std::fs::Permissions::from_mode(0o500)).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_read_only_snapshot_retries_on_concurrent_commit_and_checkpoint_never_torn() {
+        if is_root() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let keep = dir.path().join("keep");
+        let db_path = default_path(&keep);
+        let room = room_id("/repo");
+        let now = now_secs();
+
+        // Start with clean-closed (0 sessions, 0 items).
+        drop(BridgeStore::open(&db_path).unwrap());
+        let _restore = chmod_readonly_bundle(&keep, &db_path);
+
+        let calls = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let calls_hook = calls.clone();
+        let keep_hook = keep.clone();
+        let db_hook = db_path.clone();
+        let room_hook = room.clone();
+        let _guard = SnapshotHookGuard::install(move |chunk| {
+            if chunk == 0 {
+                let n = calls_hook.get();
+                calls_hook.set(n + 1);
+                if n == 0 {
+                    mutate_and_checkpoint_bundle(&keep_hook, &db_hook, &room_hook, "evt-c1", now);
+                }
+            }
+        });
+
+        let ro = BridgeStore::open_read_only(&db_path).unwrap();
+        assert_eq!(calls.get(), 2, "must discard torn copy and retry cleanly");
+        assert_eq!(ro.summary_stats(now).unwrap(), (1, 1, 0));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_read_only_snapshot_errors_after_three_concurrent_mutations() {
+        if is_root() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let keep = dir.path().join("keep");
+        let db_path = default_path(&keep);
+        let room = room_id("/repo");
+        let now = now_secs();
+
+        drop(BridgeStore::open(&db_path).unwrap());
+        let _restore = chmod_readonly_bundle(&keep, &db_path);
+
+        let calls = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let calls_hook = calls.clone();
+        let keep_hook = keep.clone();
+        let db_hook = db_path.clone();
+        let room_hook = room.clone();
+        let _guard = SnapshotHookGuard::install(move |chunk| {
+            if chunk == 0 {
+                let n = calls_hook.get();
+                calls_hook.set(n + 1);
+                mutate_and_checkpoint_bundle(
+                    &keep_hook,
+                    &db_hook,
+                    &room_hook,
+                    &format!("evt-m-{n}"),
+                    now + n as f64,
+                );
+            }
+        });
+
+        let err = BridgeStore::open_read_only(&db_path)
+            .err()
+            .expect("must fail after 3 inconsistent snapshot tries");
+        assert_eq!(calls.get(), 3, "must try at most 3 times");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("changed during private snapshot"),
+            "unexpected error: {msg}"
+        );
     }
 }
