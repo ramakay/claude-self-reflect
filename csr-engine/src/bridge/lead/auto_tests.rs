@@ -900,16 +900,22 @@ fn private_session_title_is_withheld_from_published_lead_move_and_kept_in_brief(
         "local session brief may keep the full name: {brief_text}"
     );
 
-    // Unit checks for all rejection rules.
+    // Unit checks for allow-list + secret-run rejection rules.
     let long_41 = "a".repeat(41);
     for unsafe_name in [
         "/Users/alice/repo",
         r"C:\keys\foo",
         "env=prod",
-        "Rotate API Key",
-        "debug Token",
-        "client_SECRET",
-        "reset Password",
+        "alice@example.com",
+        "~alice",
+        "foo\u{FF0F}bar",
+        "mailto:alice",
+        "deadbeef01234567deadbeef01234567deadbeef",
+        "0123456789abcdef",
+        "1234567890123456789012345678901234567890",
+        "acct-123456789012",
+        "-leading-dash",
+        ".leading-dot",
         long_41.as_str(),
         "<private>hidden</private>",
         "[[CSR:BRIDGE]]",
@@ -921,9 +927,12 @@ fn private_session_title_is_withheld_from_published_lead_move_and_kept_in_brief(
         );
     }
     for safe_name in [
+        "Monkey",
+        "csr-engine-3b",
+        "claude-0c82",
         "csr-engine-7c",
         "release-10.1.4",
-        "1234567890123456789012345678901234567890",
+        "a.example.com",
     ] {
         assert_eq!(
             super::super::sanitize_published_name(safe_name, Provider::Codex, &codex.session),

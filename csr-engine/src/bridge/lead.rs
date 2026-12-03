@@ -146,17 +146,41 @@ where
     }
 }
 
+fn has_secret_run(s: &str) -> bool {
+    let mut hex_run = 0usize;
+    let mut dec_run = 0usize;
+    for b in s.bytes() {
+        if b.is_ascii_hexdigit() {
+            hex_run += 1;
+            if hex_run >= 16 {
+                return true;
+            }
+        } else {
+            hex_run = 0;
+        }
+        if b.is_ascii_digit() {
+            dec_run += 1;
+            if dec_run >= 12 {
+                return true;
+            }
+        } else {
+            dec_run = 0;
+        }
+    }
+    false
+}
+
 pub(super) fn sanitize_published_name(raw: &str, provider: Provider, session: &str) -> String {
     let fallback = || format!("{} {}", provider.display_name(), item::short_sid(session));
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.chars().count() > 40 || trimmed.contains(['/', '\\', '=']) {
-        return fallback();
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    if ["token", "key", "secret", "password"]
-        .iter()
-        .any(|word| lower.contains(word))
-    {
+    let bytes = trimmed.as_bytes();
+    let allowed = !bytes.is_empty()
+        && bytes.len() <= 40
+        && bytes[0].is_ascii_alphanumeric()
+        && bytes[1..]
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b' ' | b'.' | b'_' | b'-'));
+    if !allowed || has_secret_run(trimmed) {
         return fallback();
     }
     match super::sanitize::sanitize_summary(trimmed) {
