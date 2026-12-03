@@ -38,6 +38,10 @@ fn family(model: &str) -> Option<&'static str> {
     })
 }
 
+pub(super) fn has_family(model: &str) -> bool {
+    family(model).is_some()
+}
+
 pub(crate) fn format_node_label(
     provider: Provider,
     model: Option<&str>,
@@ -134,6 +138,15 @@ pub(crate) fn usage_claude_model(keep: &Path, session: &str) -> Option<(String, 
 
 pub(crate) fn recover_claude_from_usage(keep: &Path, session: &str) -> Option<String> {
     usage_claude_model(keep, session).map(|(model, _)| model)
+}
+
+/// Model recorded in the usage cache, without discovering a transcript.
+pub(in crate::bridge) fn claude_model_from_usage_cache(
+    keep: &Path,
+    session: &str,
+) -> Option<String> {
+    recover_claude_from_usage(keep, session)
+        .filter(|model| has_family(model) || model.starts_with("claude-"))
 }
 
 /// How much of a transcript's end is read for its newest assistant facts.
@@ -249,8 +262,16 @@ type TailKey = (PathBuf, String);
 static TAIL_READS: std::sync::Mutex<BTreeMap<TailKey, TailRead>> =
     std::sync::Mutex::new(BTreeMap::new());
 
+#[cfg(test)]
+std::thread_local! {
+    pub(in crate::bridge) static MODEL_TRANSCRIPT_WALKS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
 /// The session's transcript file: the first project folder that holds `<session>.jsonl`.
 fn find_transcript(keep: &Path, session: &str) -> Option<PathBuf> {
+    #[cfg(test)]
+    MODEL_TRANSCRIPT_WALKS.with(|c| c.set(c.get() + 1));
     projects_dirs(keep)
         .into_iter()
         .filter(|d| d.is_dir())

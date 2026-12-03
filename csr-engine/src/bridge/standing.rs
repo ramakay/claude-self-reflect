@@ -200,12 +200,18 @@ fn of_record_with_seat(
             None => Standing::Gone,
         }
     };
-    let fresh_claude_model = if origin.provider == Provider::Claude {
-        keep.and_then(|k| lead::current_claude_model(k, &origin.session))
+    let claude_model = if origin.provider == Provider::Claude {
+        keep.and_then(|k| {
+            if standing == Standing::Gone {
+                lead::identity::claude_model_from_usage_cache(k, &origin.session)
+            } else {
+                lead::current_claude_model(k, &origin.session)
+            }
+        })
     } else {
         None
     };
-    let label = fresh_claude_model
+    let label = claude_model
         .map(|model| lead::label(origin.provider, Some(&model)))
         .or_else(|| {
             rec.info
