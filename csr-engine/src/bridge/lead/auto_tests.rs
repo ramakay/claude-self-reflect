@@ -386,6 +386,74 @@ fn t3_ineligible_lead_moves_to_eligible_peer_or_posts_blocker() {
 }
 
 #[test]
+fn seat_off_ignores_a_persisted_seat_in_election_and_monitor() {
+    let room = Room::new();
+    let peer = room.peer(Provider::Agy, true);
+    room.db
+        .note_presence(&peer.session, store::Mode::Headless, false, room.now)
+        .unwrap();
+    let seat = seat::Seat {
+        run: "missing-old-run".into(),
+        lane: "neon-lead".into(),
+        conversation: Some(peer.session.clone()),
+        term: 1,
+        last_wake: room.now,
+        wakes: vec![],
+        failures: 0,
+        paused: false,
+        pause_reason: None,
+        wake_attempt: 0,
+        pending_asks: vec![],
+        reported_runs: Default::default(),
+        denied_notified_attempt: 0,
+        needs_election: false,
+        pending_election: None,
+    };
+    seat::write(&room.keep, &room.key, &seat).unwrap();
+
+    let tick_at = room.now + 60.;
+    observe_model(&room.db, &room.lead, Some("claude-sonnet-5-5")).unwrap();
+    fs::write(
+        room.keep
+            .join("usage")
+            .join(format!("{}.json", room.lead.session)),
+        json!({"at": tick_at, "model": {"id": "claude-sonnet-5-5"}}).to_string(),
+    )
+    .unwrap();
+    room.tick(60.);
+    let state = room.state();
+    let blockers = room.items(ItemKind::Blocker);
+
+    let gathered = candidates::gather(
+        &room.keep,
+        &room.db,
+        &room.key,
+        None,
+        &policy::Policy::default(),
+        &candidates::GatherOpts {
+            now: tick_at,
+            automatic: true,
+            include_incumbent: false,
+            exclude_sessions: &[],
+            exclude_seat_lanes: &[],
+        },
+    )
+    .unwrap();
+    let candidate = gathered
+        .iter()
+        .find(|c| c.origin.as_ref() == Some(&peer))
+        .unwrap();
+    assert_eq!(candidate.seat_lane, None);
+    assert!(candidate.filters.can_turn.is_err());
+    assert_eq!(state.lead, room.lead);
+    // A refused seat launch used to save checked_at without recording a blocker.
+    assert_eq!(state.checked_at, tick_at);
+    assert_eq!(state.blocked_since, Some(tick_at));
+    assert_eq!(blockers.len(), 1);
+    assert_eq!(seat::read(&room.keep, &room.key).unwrap(), Some(seat));
+}
+
+#[test]
 fn pickup_rule_re_elects_after_ten_minutes_when_pending_and_work_waits() {
     let room = Room::new();
     room.budgets(85., 85., 49.);
