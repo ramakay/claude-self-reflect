@@ -462,11 +462,11 @@ pub(crate) fn pull(
             None,
         ));
     }
-    let wants_tasks = kinds
+    let task_only = kinds
         .as_ref()
-        .is_some_and(|ks| ks.contains(&ItemKind::Task));
+        .is_some_and(|ks| !ks.is_empty() && ks.iter().all(|k| *k == ItemKind::Task));
     let open_task_window =
-        wants_tasks && p.since.is_none() && p.before.is_none() && p.thread.is_none();
+        task_only && p.since.is_none() && p.before.is_none() && p.thread.is_none();
     let limit = p.limit.unwrap_or(20).clamp(1, 50);
     let options = PullOptions {
         since_seq: if open_task_window {
@@ -526,10 +526,11 @@ pub(crate) fn pull(
         probe["next_since_seq"] = json!(i64::MAX);
         probe.to_string().len()
     };
-    let mut kept: Vec<Value> = Vec::with_capacity(items.len());
+    let total_items = items.len();
+    let mut kept: Vec<Value> = Vec::with_capacity(total_items);
     let mut last_seq: Option<i64> = None;
     let mut budget_trimmed = false;
-    for view in items {
+    for (idx, view) in items.into_iter().enumerate() {
         let item_seq = view.item.seq;
         let deliveries: Vec<Value> = view
             .deliveries
@@ -546,11 +547,23 @@ pub(crate) fn pull(
             })
             .collect();
         let entry = json!({
-            "item": view.item,
-            "deliveries": deliveries,
+            "item": &view.item,
+            "deliveries": &deliveries,
         });
         let entry_bytes = entry.to_string().len() + usize::from(!kept.is_empty());
         if used_bytes + entry_bytes > super::tool_guards::TEXT_CAP_BYTES {
+            if kept.is_empty() {
+                let row_budget = super::tool_guards::TEXT_CAP_BYTES.saturating_sub(used_bytes);
+                let truncated = truncate_pull_entry(view.item, deliveries, row_budget);
+                used_bytes += truncated.to_string().len();
+                last_seq = Some(item_seq);
+                kept.push(truncated);
+                if idx + 1 < total_items {
+                    budget_trimmed = true;
+                    break;
+                }
+                continue;
+            }
             budget_trimmed = true;
             break;
         }
@@ -568,6 +581,68 @@ pub(crate) fn pull(
         }
     }
     Ok(base.to_string())
+}
+
+fn truncate_pull_entry(
+    mut item: crate::bridge::item::BridgeItem,
+    mut deliveries: Vec<Value>,
+    budget: usize,
+) -> Value {
+    let data_str = item.data.to_string();
+    item.data = json!({});
+    let make = |item: &crate::bridge::item::BridgeItem, deliveries: &[Value]| {
+        json!({
+            "item": item,
+            "deliveries": deliveries,
+            "truncated": true,
+        })
+    };
+    if make(&item, &deliveries).to_string().len() > budget {
+        deliveries.clear();
+    }
+    if make(&item, &deliveries).to_string().len() > budget {
+        item.chain.clear();
+    }
+    if make(&item, &deliveries).to_string().len() > budget {
+        let orig = item.summary.clone();
+        item.summary.clear();
+        if make(&item, &deliveries).to_string().len() <= budget {
+            let mut lo = 0usize;
+            let mut hi = orig.len();
+            while lo < hi {
+                let mid = lo + (hi - lo).div_ceil(2);
+                item.summary = crate::bridge::item::truncate_utf8(&orig, mid).to_owned();
+                if make(&item, &deliveries).to_string().len() <= budget {
+                    lo = mid;
+                } else {
+                    hi = mid - 1;
+                }
+            }
+            item.summary = crate::bridge::item::truncate_utf8(&orig, lo).to_owned();
+        }
+        return make(&item, &deliveries);
+    }
+
+    item.data = json!({"_truncated": true, "preview": ""});
+    if make(&item, &deliveries).to_string().len() <= budget {
+        let mut lo = 0usize;
+        let mut hi = data_str.len();
+        while lo < hi {
+            let mid = lo + (hi - lo).div_ceil(2);
+            let slice = crate::bridge::item::truncate_utf8(&data_str, mid);
+            item.data = json!({"_truncated": true, "preview": slice});
+            if make(&item, &deliveries).to_string().len() <= budget {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        let slice = crate::bridge::item::truncate_utf8(&data_str, lo);
+        item.data = json!({"_truncated": true, "preview": slice});
+    } else {
+        item.data = json!({});
+    }
+    make(&item, &deliveries)
 }
 
 pub(crate) fn ack(
@@ -747,7 +822,7 @@ mod tests {
             &db,
             &caller,
             super::BridgePullParams {
-                kinds: Some(vec!["task".into(), "blocker".into(), "waiting_on".into()]),
+                kinds: Some(vec!["task".into()]),
                 ..Default::default()
             },
         )
@@ -1056,5 +1131,268 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
         // Both PUBLIC-UPDATE and PUB-1 remain open for viewer B.
         assert_eq!(parsed["open_tasks"].as_u64(), Some(2), "{parsed}");
+    }
+
+    #[test]
+    fn pull_oversized_first_row_truncates_and_advances_cursor() {
+        use crate::bridge::{
+            item::{room_id, ItemKind, Origin, Provider, Trust},
+            scope::{self, BoundCaller},
+            store::{self, BridgeStore, PublishRequest},
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let keep = tmp.path().join(".claude-self-reflect/csr-companion");
+        scope::set_enabled(
+            &keep,
+            true,
+            "test",
+            &[Provider::Claude, Provider::Codex, Provider::Agy],
+        )
+        .unwrap();
+        let db = BridgeStore::open(&store::default_path(&keep)).unwrap();
+        let room = room_id("/repo/.git");
+        let now = store::now_secs();
+        let lead = Origin {
+            provider: Provider::Claude,
+            session: "lead-0001".into(),
+            worktree: "/repo".into(),
+        };
+        let codex = Origin {
+            provider: Provider::Codex,
+            session: "codex-0002".into(),
+            worktree: "/repo".into(),
+        };
+        store::explicit_join(&db, &room, &lead, None, now - 60.).unwrap();
+        store::explicit_join(&db, &room, &codex, None, now).unwrap();
+
+        let big = db
+            .publish(
+                PublishRequest {
+                    room: room.clone(),
+                    origin: lead.clone(),
+                    kind: ItemKind::Task,
+                    summary: "oversized first row".into(),
+                    data: json!({
+                        "task": "BIG-1",
+                        "status": "queued",
+                        "payload": "x".repeat(30 * 1024),
+                    }),
+                    to: None,
+                    body: None,
+                    enforce_body_cap: true,
+                    trust: Trust::Observed,
+                    event_key: "task:big-1".into(),
+                    caused_by: None,
+                    observed_at: now - 10.,
+                    ttl_secs: None,
+                },
+                Some(&keep),
+            )
+            .unwrap();
+        let small = db
+            .publish(
+                PublishRequest {
+                    room: room.clone(),
+                    origin: lead,
+                    kind: ItemKind::Task,
+                    summary: "row 2 after oversized".into(),
+                    data: json!({"task": "SMALL-2", "status": "queued"}),
+                    to: None,
+                    body: None,
+                    enforce_body_cap: true,
+                    trust: Trust::Observed,
+                    event_key: "task:small-2".into(),
+                    caused_by: None,
+                    observed_at: now - 5.,
+                    ttl_secs: None,
+                },
+                Some(&keep),
+            )
+            .unwrap();
+
+        let caller = BoundCaller {
+            room,
+            origin: codex,
+        };
+        let raw1 = super::pull(
+            &db,
+            &caller,
+            super::BridgePullParams {
+                kinds: Some(vec!["task".into()]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            raw1.len() <= crate::mcp::tool_guards::TEXT_CAP_BYTES,
+            "oversized pull exceeded cap: {} bytes",
+            raw1.len()
+        );
+        assert_eq!(crate::mcp::tool_guards::cap_output(raw1.clone()), raw1);
+        let p1: serde_json::Value = serde_json::from_str(&raw1).unwrap();
+        let items1 = p1["items"].as_array().unwrap();
+        assert_eq!(items1.len(), 1, "must return at least one row: {p1}");
+        assert_eq!(items1[0]["truncated"].as_bool(), Some(true), "{p1}");
+        assert_eq!(
+            items1[0]["item"]["seq"].as_i64(),
+            Some(big.item.seq),
+            "{p1}"
+        );
+        assert_eq!(p1["more"].as_bool(), Some(true), "{p1}");
+        assert_eq!(p1["next_since_seq"].as_i64(), Some(big.item.seq), "{p1}");
+
+        let raw2 = super::pull(
+            &db,
+            &caller,
+            super::BridgePullParams {
+                kinds: Some(vec!["task".into()]),
+                since_seq: Some(big.item.seq),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let p2: serde_json::Value = serde_json::from_str(&raw2).unwrap();
+        let items2 = p2["items"].as_array().unwrap();
+        assert_eq!(items2.len(), 1, "{p2}");
+        assert_eq!(
+            items2[0]["item"]["seq"].as_i64(),
+            Some(small.item.seq),
+            "{p2}"
+        );
+        assert!(items2[0].get("truncated").is_none(), "{p2}");
+        assert!(p2.get("more").is_none(), "{p2}");
+    }
+
+    #[test]
+    fn pull_multi_kinds_with_task_keeps_normal_24h_window_for_blockers() {
+        use crate::bridge::{
+            item::{room_id, ItemKind, Origin, Provider, Trust},
+            scope::{self, BoundCaller},
+            store::{self, BridgeStore, PublishRequest},
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let keep = tmp.path().join(".claude-self-reflect/csr-companion");
+        scope::set_enabled(
+            &keep,
+            true,
+            "test",
+            &[Provider::Claude, Provider::Codex, Provider::Agy],
+        )
+        .unwrap();
+        let db = BridgeStore::open(&store::default_path(&keep)).unwrap();
+        let room = room_id("/repo/.git");
+        let now = store::now_secs();
+        let lead = Origin {
+            provider: Provider::Claude,
+            session: "lead-0001".into(),
+            worktree: "/repo".into(),
+        };
+        let codex = Origin {
+            provider: Provider::Codex,
+            session: "codex-0002".into(),
+            worktree: "/repo".into(),
+        };
+        store::explicit_join(&db, &room, &lead, None, now - 4. * 86_400.).unwrap();
+        store::explicit_join(&db, &room, &codex, None, now).unwrap();
+
+        db.publish(
+            PublishRequest {
+                room: room.clone(),
+                origin: lead.clone(),
+                kind: ItemKind::Task,
+                summary: "old task 3d".into(),
+                data: json!({"task": "OLD-TASK", "status": "queued"}),
+                to: None,
+                body: None,
+                enforce_body_cap: true,
+                trust: Trust::Observed,
+                event_key: "task:old".into(),
+                caused_by: None,
+                observed_at: now - 3. * 86_400.,
+                ttl_secs: None,
+            },
+            Some(&keep),
+        )
+        .unwrap();
+        db.publish(
+            PublishRequest {
+                room: room.clone(),
+                origin: lead.clone(),
+                kind: ItemKind::Blocker,
+                summary: "old blocker 3d".into(),
+                data: json!({"blocker": "OLD-BLK"}),
+                to: None,
+                body: None,
+                enforce_body_cap: true,
+                trust: Trust::Observed,
+                event_key: "blocker:old".into(),
+                caused_by: None,
+                observed_at: now - 3. * 86_400.,
+                ttl_secs: None,
+            },
+            Some(&keep),
+        )
+        .unwrap();
+        db.publish(
+            PublishRequest {
+                room: room.clone(),
+                origin: lead,
+                kind: ItemKind::Blocker,
+                summary: "recent blocker 1h".into(),
+                data: json!({"blocker": "NEW-BLK"}),
+                to: None,
+                body: None,
+                enforce_body_cap: true,
+                trust: Trust::Observed,
+                event_key: "blocker:new".into(),
+                caused_by: None,
+                observed_at: now - 3_600.,
+                ttl_secs: None,
+            },
+            Some(&keep),
+        )
+        .unwrap();
+
+        let caller = BoundCaller {
+            room,
+            origin: codex,
+        };
+        let multi_raw = super::pull(
+            &db,
+            &caller,
+            super::BridgePullParams {
+                kinds: Some(vec!["task".into(), "blocker".into()]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let multi: serde_json::Value = serde_json::from_str(&multi_raw).unwrap();
+        let summaries: Vec<&str> = multi["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|row| row["item"]["summary"].as_str())
+            .collect();
+        assert_eq!(summaries, vec!["recent blocker 1h"], "{multi}");
+
+        let task_raw = super::pull(
+            &db,
+            &caller,
+            super::BridgePullParams {
+                kinds: Some(vec!["task".into()]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let task_only: serde_json::Value = serde_json::from_str(&task_raw).unwrap();
+        let task_summaries: Vec<&str> = task_only["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|row| row["item"]["summary"].as_str())
+            .collect();
+        assert_eq!(task_summaries, vec!["old task 3d"], "{task_only}");
     }
 }
