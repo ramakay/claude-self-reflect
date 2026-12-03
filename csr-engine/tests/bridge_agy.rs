@@ -937,13 +937,8 @@ fn agy_worker_outside_repo_joins_parent_room_and_gets_brief() {
     init_git_repo(&repo_b);
 
     scope::set_enabled(&keep, true, "test", &[Provider::Claude, Provider::Agy]).unwrap();
-    // Parent revalidation looks up the canonical worktree stored in its enrollment.
-    let (room_a, wt_a) = scope::resolve_room_in(
-        &keep,
-        &repo_a.canonicalize().unwrap(),
-        Instant::now() + Duration::from_secs(5),
-    )
-    .unwrap();
+    let (room_a, wt_a) =
+        scope::resolve_room(&repo_a, Instant::now() + Duration::from_secs(5)).unwrap();
     let (room_b, wt_b) =
         scope::resolve_room(&repo_b, Instant::now() + Duration::from_secs(5)).unwrap();
     assert_ne!(room_a, room_b);
@@ -986,10 +981,6 @@ fn agy_worker_outside_repo_joins_parent_room_and_gets_brief() {
     ];
 
     // (b) Enrolled Claude parent + non-git worker cwd -> joins R_a with worker's own cwd and gets brief.
-    // Resolve the fixture's Git miss before the hook's 150 ms room deadline starts.
-    assert!(
-        scope::resolve_room_in(&keep, &outside, Instant::now() + Duration::from_secs(5)).is_none()
-    );
     let outside_str = outside.to_string_lossy().into_owned();
     let start_in = AgyHookInput {
         conversation_id: Some("agy-outside".into()),
@@ -1145,6 +1136,87 @@ fn agy_worker_outside_repo_joins_parent_room_and_gets_brief() {
     )
     .unwrap();
     assert!(store.session_by_id("agy-disabled").unwrap().is_none());
+}
+
+#[test]
+fn agy_stop_with_scratch_cwd_does_not_write_to_removed_inherited_room() {
+    let tmp = tempfile::tempdir().unwrap();
+    let keep = tmp.path().join("keep");
+    let folder = tmp.path().join("named");
+    let scratch = tmp.path().join("scratch");
+    fs::create_dir_all(&folder).unwrap();
+    fs::create_dir_all(&scratch).unwrap();
+    scope::set_enabled(&keep, true, "test", &[Provider::Claude, Provider::Agy]).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    scope::folder_rooms::add(&keep, tmp.path(), &folder, deadline).unwrap();
+    let (room, worktree) = scope::resolve_room_in(&keep, &folder, deadline).unwrap();
+    let store = BridgeStore::open(&store::default_path(&keep)).unwrap();
+    let now = store::now_secs();
+
+    // Use live process identities so the enrolled parent can also subscribe to the worker.
+    let mut worker = scope::proc_info(std::process::id()).unwrap();
+    let mut parent = scope::proc_info(worker.ppid).unwrap();
+    worker.comm = "agy".into();
+    parent.comm = "claude".into();
+    let reader = Origin {
+        provider: Provider::Claude,
+        session: "claude-parent".into(),
+        worktree,
+    };
+    store::explicit_join(
+        &store,
+        &room,
+        &reader,
+        Some((parent.pid, parent.started_at_us)),
+        now,
+    )
+    .unwrap();
+    let chain = [worker, parent];
+    let sid = "agy-scratch";
+    let input = AgyHookInput {
+        conversation_id: Some(sid.into()),
+        cwd: Some(scratch.to_string_lossy().into_owned()),
+        ..Default::default()
+    };
+    let hook = |event, input: &AgyHookInput, at| {
+        handle_hook_with_chain(&keep, event, input, &chain, &mut Vec::new(), at).unwrap();
+    };
+    hook("session-start", &input, now);
+    assert_eq!(store.session_by_id(sid).unwrap().unwrap().room, room);
+    store.subscribe(&reader.session, sid, "turn", 0).unwrap();
+    hook(
+        "pre-invocation",
+        &AgyHookInput {
+            last_user_input: Some("Check the build".into()),
+            ..input.clone()
+        },
+        now + 1.,
+    );
+    let open_turn = store
+        .open_turn_key(&room, sid)
+        .unwrap()
+        .expect("open agy turn");
+    let last_item = store.room_max_seq(&room).unwrap();
+    assert!(
+        last_item > 0,
+        "the subscribed prompt must publish before removal"
+    );
+    assert!(scope::folder_rooms::remove(&keep, &folder)
+        .unwrap()
+        .is_some());
+    assert!(store.has_subscriber(sid, ItemKind::Turn, now + 2.).unwrap());
+
+    hook(
+        "stop",
+        &AgyHookInput {
+            termination_reason: Some("MODEL_ERROR".into()),
+            response: Some("The build failed".into()),
+            ..input
+        },
+        now + 2.,
+    );
+    assert_eq!(store.room_max_seq(&room).unwrap(), last_item);
+    assert_eq!(store.open_turn_key(&room, sid).unwrap(), Some(open_turn));
 }
 
 #[test]

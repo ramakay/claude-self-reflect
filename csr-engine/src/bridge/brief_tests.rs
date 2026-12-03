@@ -849,6 +849,38 @@ fn worker_model_and_unknown_model_get_not_eligible_next_line() {
 }
 
 #[test]
+fn brief_advises_taking_lead_for_codex_model_found_only_in_rollout() {
+    let r = Room::new();
+    let sid = "019b1234-5678-7000-8000-000000000002";
+    let me = r.origin(Provider::Codex, sid);
+    // Room::join would also record a model in bridge_session_models.
+    store::explicit_join(&r.db, ROOM, &me, Some(me_pid()), r.now - 5.).unwrap();
+    r.db.note_presence(sid, Mode::Interactive, true, r.now)
+        .unwrap();
+    r.task(&me, "CHECK1", "queued", "Check the build", 1.);
+    assert!(lead::identity::load(&r.db, &me).unwrap().model.is_none());
+
+    let sessions = r._tmp.path().join(".codex/sessions/2026/12/01");
+    fs::create_dir_all(&sessions).unwrap();
+    let meta = json!({"type": "session_meta", "payload": {"id": sid}});
+    let context =
+        json!({"type": "turn_context", "payload": {"model": "gpt-6.2-astra", "effort": "high"}});
+    fs::write(
+        sessions.join(format!("rollout-2026-12-01T16-00-00-{sid}.jsonl")),
+        format!("{meta}\n{context}\n"),
+    )
+    .unwrap();
+
+    let block = r
+        .build(&me, Mode::Interactive)
+        .expect("brief for open work");
+    assert!(
+        block.contains("Next: take. The lead is unassigned."),
+        "{block}"
+    );
+}
+
+#[test]
 fn between_turns_lead_renders_lease_end_and_term() {
     crate::companion::recall::with_utc_dates(|| {
         let mut v = sample_view();

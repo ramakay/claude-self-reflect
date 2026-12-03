@@ -1399,8 +1399,12 @@ fn held_recipient_lock_defers_to_the_next_hook_within_hook_busy() {
         "recipient locked"
     )));
     let elapsed = start.elapsed();
+    // The lock stays held for the whole call, so a hook that blocked on it would not
+    // return. HOOK_BUSY bounds the lock wait only; the call also reads the room record
+    // and the store, which took 16-28 ms under a parallel `cargo test --lib` on the
+    // Studio.
     assert!(
-        elapsed < store::HOOK_BUSY,
+        elapsed < store::HOOK_BUSY * 5,
         "contended hook took {elapsed:?}"
     );
     assert!(h.state().pending);

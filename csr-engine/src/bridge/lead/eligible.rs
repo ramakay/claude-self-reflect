@@ -131,13 +131,13 @@ fn codex_facts(
     keep: &Path,
     db: &BridgeStore,
     origin: &Origin,
-    lookup: TranscriptLookup,
+    _lookup: TranscriptLookup,
 ) -> ModelFacts {
+    // The Codex rollout read is not a Claude transcript walk: both fix/s4-names and
+    // fix/s4-parent-room read it on every path, and the brief needs it to judge a
+    // Codex session whose model is not yet recorded.
     let db_model = identity::load(db, origin).ok().and_then(|info| info.model);
-    let (rollout_model, rollout_effort) = match lookup {
-        TranscriptLookup::Cached => (None, None),
-        TranscriptLookup::Discover => codex_rollout_facts(keep, &origin.session),
-    };
+    let (rollout_model, rollout_effort) = codex_rollout_facts(keep, &origin.session);
     if let Some(model) = db_model {
         return ModelFacts {
             model: Some(model),

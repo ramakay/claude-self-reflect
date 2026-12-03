@@ -920,8 +920,12 @@ fn handle_stop(
     let (binding, already_enrolled) = if let Some((binding, _)) = resolved {
         (binding, false)
     } else {
-        // Stop can lack a resolvable cwd. Use the existing row to finish the turn
-        // without changing its enrollment or its inherited parent root.
+        // Stop can lack a single cwd. Only then use the existing row to finish the turn
+        // without changing its enrollment or its inherited parent root. A cwd that no
+        // longer resolves (e.g. its named room was removed) publishes nothing.
+        if input.workspace().is_some() {
+            return;
+        }
         let Some(row) = store
             .session_by_id(sid)
             .ok()
