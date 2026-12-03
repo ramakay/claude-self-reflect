@@ -194,8 +194,8 @@ impl Fx {
     }
 }
 
-fn runs(pane: &mut Pane, at: f64) -> Vec<String> {
-    pane.frame(35, 30, at);
+fn runs_at(pane: &mut Pane, rows: usize, at: f64) -> Vec<String> {
+    pane.frame(35, rows, at);
     pane.instrument_metrics
         .as_ref()
         .expect("instrument metrics")
@@ -203,6 +203,10 @@ fn runs(pane: &mut Pane, at: f64) -> Vec<String> {
         .iter()
         .map(|run| run.4.clone())
         .collect()
+}
+
+fn runs(pane: &mut Pane, at: f64) -> Vec<String> {
+    runs_at(pane, 30, at)
 }
 
 /// Draw Home then the Bridge page, optionally saving the pictures.
@@ -1365,10 +1369,23 @@ fn s4_router_map_shows_branch_rows_from_viewer_and_parent_views() {
     );
 
     for (who, sid) in [("viewer", VIEWER), ("parent", parent)] {
+        let mut home_limit_30 = None;
         for rows_n in [30, 20] {
             for theme in [Theme::Dark, Theme::Light] {
                 let mut pane = pane_at(&fx, sid, rows_n, theme);
-                let home = runs(&mut pane, fx.now);
+                let home = runs_at(&mut pane, rows_n, fx.now);
+                let limit = pane.instrument_metrics.as_ref().unwrap().limit;
+                if theme == Theme::Dark {
+                    if rows_n == 30 {
+                        home_limit_30 = Some(limit);
+                    } else {
+                        let limit_30 = home_limit_30.unwrap();
+                        assert!(
+                            limit < limit_30,
+                            "{who} 35x{rows_n} must render shorter than 35x30: {limit} vs {limit_30}"
+                        );
+                    }
+                }
                 assert_no_overlaps(&pane, &format!("{who}-home-35x{rows_n}-{theme:?}"));
                 let expected_home = if who == "parent" {
                     "3 agents · 1 sub · 0 for Claude Code (Opus) · lead"
@@ -1381,7 +1398,7 @@ fn s4_router_map_shows_branch_rows_from_viewer_and_parent_views() {
                 );
 
                 pane.key("g");
-                let bridge = runs(&mut pane, fx.now);
+                let bridge = runs_at(&mut pane, rows_n, fx.now);
                 assert_no_overlaps(&pane, &format!("{who}-bridge-35x{rows_n}-{theme:?}"));
                 assert!(
                     bridge
@@ -1476,7 +1493,7 @@ fn s4_four_peer_map_shows_branch_row_under_non_lead_peer() {
         for theme in [Theme::Dark, Theme::Light] {
             let mut pane = pane_at(&fx, VIEWER, rows_n, theme);
             pane.key("g");
-            let _bridge = runs(&mut pane, fx.now);
+            let _bridge = runs_at(&mut pane, rows_n, fx.now);
             assert_no_overlaps(&pane, &format!("four-peer-35x{rows_n}-{theme:?}"));
             let map = map_runs_above_lb(&pane);
             let peer_x = map
@@ -1503,9 +1520,63 @@ fn s4_four_peer_map_shows_branch_row_under_non_lead_peer() {
     }
 }
 
+fn visible_turn_ids(runs: &[String]) -> BTreeSet<String> {
+    runs.iter()
+        .filter_map(|s| s.split_once("Keep turn "))
+        .filter_map(|(_, rest)| rest.split(|c: char| !c.is_ascii_digit()).next())
+        .filter(|n| !n.is_empty())
+        .map(|n| format!("t-keep-{n}"))
+        .collect()
+}
+
+fn add_decision_step(fx: &Fx, origin: &Origin, tid: &str, key: &str, at: f64) {
+    fx.db
+        .publish_in_turn(
+            PublishRequest {
+                room: fx.room.clone(),
+                origin: origin.clone(),
+                kind: ItemKind::Decision,
+                summary: format!("Decision {key}"),
+                data: json!({}),
+                to: None,
+                body: None,
+                enforce_body_cap: false,
+                trust: Trust::Observed,
+                event_key: key.to_owned(),
+                caused_by: None,
+                observed_at: at,
+                ttl_secs: None,
+            },
+            None,
+            tid,
+        )
+        .unwrap();
+}
+
+fn seed_keep_turn(fx: &Fx, origin: &Origin, k: usize, steps: usize, base_at: f64) -> String {
+    let tid = format!("t-keep-{k}");
+    let label = format!("Keep turn {k}");
+    fx.db
+        .begin_turn(&fx.room, origin, &tid, Some(&label), base_at)
+        .unwrap();
+    fx.db
+        .finish_turn(&fx.room, origin, &tid, None, base_at + 1.)
+        .unwrap();
+    for s in 1..=steps {
+        add_decision_step(
+            fx,
+            origin,
+            &tid,
+            &format!("{tid}-d{s}"),
+            base_at + 0.1 * s as f64,
+        );
+    }
+    tid
+}
+
 #[test]
 fn s4_router_map_folds_branch_rows_to_keep_turns_on_first_screen() {
-    let assert_folds_at = |rows_n: usize| {
+    let make_fx = || {
         let parent = "0c829848-lead-parent";
         let fx = Fx::new(&[(parent, Provider::Claude)]);
         let lead = fx.origin(parent);
@@ -1523,6 +1594,28 @@ fn s4_router_map_folds_branch_rows_to_keep_turns_on_first_screen() {
             .to_string(),
         )
         .unwrap();
+        (fx, parent, lead)
+    };
+
+    // With NO children, fit `103 pt` turns until a `103 pt` turn would overflow, then add `52 pt`
+    // turns or decisions so pre-branch baseline sits in the fold window before adding 3 children.
+    let assert_folds_at = |rows_n: usize, turns: &[(usize, usize)]| {
+        let (fx, parent, lead) = make_fx();
+        for (idx, &(_, steps)) in turns.iter().enumerate() {
+            let k = idx + 1;
+            seed_keep_turn(&fx, &lead, k, steps, fx.now - 100. - (k as f64) * 10.);
+        }
+
+        // Record baseline visible turn IDs per theme WITH NO CHILDREN.
+        let mut baselines = Vec::new();
+        for theme in [Theme::Dark, Theme::Light] {
+            let mut pane = pane_at(&fx, VIEWER, rows_n, theme);
+            pane.key("g");
+            let bridge = runs_at(&mut pane, rows_n, fx.now);
+            let ids = visible_turn_ids(&bridge);
+            baselines.push(ids);
+            kitty::set_cell_override(None);
+        }
 
         for (id, desc) in [
             ("c1", "First sub"),
@@ -1532,98 +1625,10 @@ fn s4_router_map_folds_branch_rows_to_keep_turns_on_first_screen() {
             add_child(&fx, parent, id, desc, 60., 10., None);
         }
 
-        let mut folded = false;
-        let mut kept = 0usize;
-        let mut overflow_k = 0usize;
-
-        // Phase A: add 52-pt turns until page 1 either folds or overflows `< 52 pt`.
-        for k in 1..=10 {
-            let tid = format!("t-keep-{k}");
-            let label = format!("Keep turn {k}");
-            fx.db
-                .begin_turn(
-                    &fx.room,
-                    &lead,
-                    &tid,
-                    Some(&label),
-                    fx.now - 200. + k as f64 * 10.,
-                )
-                .unwrap();
-            fx.db
-                .finish_turn(&fx.room, &lead, &tid, None, fx.now - 195. + k as f64 * 10.)
-                .unwrap();
-
-            let mut pane = pane_at(&fx, VIEWER, rows_n, Theme::Dark);
-            pane.key("g");
-            let bridge = runs(&mut pane, fx.now);
-            let words: Vec<String> = map_runs_above_lb(&pane).into_iter().map(|r| r.4).collect();
-            kitty::set_cell_override(None);
-
-            if words.iter().any(|s| s == "└ 3 subs running") {
-                folded = true;
-                kept = k;
-                break;
-            }
-            if !bridge.iter().any(|s| s.contains(&label)) {
-                overflow_k = k;
-                break;
-            }
-        }
-
-        // Phase B: add +17-pt Decision steps round-robin (no `turn.files` bump) across visible
-        // turns until the 30-pt fold window triggers while keeping `overflow_k - 1`.
-        if !folded && overflow_k > 1 {
-            let visible = overflow_k - 1;
-            for step in 1..=visible * 3 {
-                let target = ((step - 1) % visible) + 1;
-                let tid = format!("t-keep-{target}");
-                fx.db
-                    .publish_in_turn(
-                        PublishRequest {
-                            room: fx.room.clone(),
-                            origin: lead.clone(),
-                            kind: ItemKind::Decision,
-                            summary: format!("Decision {step}"),
-                            data: json!({}),
-                            to: None,
-                            body: None,
-                            enforce_body_cap: false,
-                            trust: Trust::Observed,
-                            event_key: format!("dec-{step}"),
-                            caused_by: None,
-                            observed_at: fx.now - 50. + step as f64,
-                            ttl_secs: None,
-                        },
-                        None,
-                        &tid,
-                    )
-                    .unwrap();
-
-                let mut pane = pane_at(&fx, VIEWER, rows_n, Theme::Dark);
-                pane.key("g");
-                let _ = runs(&mut pane, fx.now);
-                let words: Vec<String> =
-                    map_runs_above_lb(&pane).into_iter().map(|r| r.4).collect();
-                kitty::set_cell_override(None);
-
-                if words.iter().any(|s| s == "└ 3 subs running") {
-                    folded = true;
-                    kept = visible;
-                    break;
-                }
-            }
-        }
-
-        assert!(
-            folded && kept >= 1,
-            "35x{rows_n}: never reached folded state (overflow_k={overflow_k}, kept={kept})"
-        );
-
-        let pinned = format!("Keep turn {kept}");
-        for theme in [Theme::Dark, Theme::Light] {
+        for (t_idx, theme) in [Theme::Dark, Theme::Light].into_iter().enumerate() {
             let mut pane = pane_at(&fx, VIEWER, rows_n, theme);
             pane.key("g");
-            let bridge = runs(&mut pane, fx.now);
+            let bridge = runs_at(&mut pane, rows_n, fx.now);
             assert_no_overlaps(&pane, &format!("fold-35x{rows_n}-{theme:?}"));
             let map_words: Vec<String> =
                 map_runs_above_lb(&pane).into_iter().map(|r| r.4).collect();
@@ -1635,14 +1640,15 @@ fn s4_router_map_folds_branch_rows_to_keep_turns_on_first_screen() {
                 !map_words.iter().any(|s| s == "└ +1 more"),
                 "35x{rows_n} {theme:?}: should be folded instead of +1 more: {map_words:?}"
             );
-            assert!(
-                bridge.iter().any(|s| s.contains(&pinned)),
-                "35x{rows_n} {theme:?}: `{pinned}` was pushed off first screen: {bridge:?}"
+            let shown = visible_turn_ids(&bridge);
+            assert_eq!(
+                shown, baselines[t_idx],
+                "35x{rows_n} {theme:?}: visible turn IDs changed from pre-branch baseline"
             );
             kitty::set_cell_override(None);
         }
     };
 
-    assert_folds_at(30);
-    assert_folds_at(20);
+    assert_folds_at(30, &[(1, 3), (2, 3), (3, 3), (4, 3), (5, 0)]);
+    assert_folds_at(20, &[(1, 1), (2, 3)]);
 }
