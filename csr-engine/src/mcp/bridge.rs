@@ -591,7 +591,10 @@ fn truncate_pull_entry(
     mut deliveries: Vec<Value>,
     budget: usize,
 ) -> Value {
-    let data_str = item.data.to_string();
+    // Scrub complete spans before slicing. A cut inside a private key block
+    // would make the final scrub consume the rest of the JSON response.
+    let data_str = super::redact_out(item.data.to_string());
+    item.summary = super::redact_out(item.summary);
     item.data = json!({});
     let make = |item: &crate::bridge::item::BridgeItem, deliveries: &[Value]| {
         json!({
@@ -610,8 +613,7 @@ fn truncate_pull_entry(
         item.chain.clear();
     }
     if measure(&item, &deliveries) > budget {
-        let orig = item.summary.clone();
-        item.summary.clear();
+        let orig = std::mem::take(&mut item.summary);
         if measure(&item, &deliveries) <= budget {
             let mut lo = 0usize;
             let mut hi = orig.len();
@@ -1536,6 +1538,97 @@ mod tests {
         let items_big = parsed_big["items"].as_array().unwrap();
         assert_eq!(items_big.len(), 1, "{parsed_big}");
         assert_eq!(items_big[0]["truncated"].as_bool(), Some(true));
+    }
+
+    #[test]
+    fn pull_near_full_page_with_pem_field_keeps_json_and_cursor() {
+        use crate::bridge::{
+            item::{room_id, ItemKind, Origin, Provider, Trust},
+            scope::BoundCaller,
+            store::{self, BridgeStore, PublishRequest},
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let keep = tmp.path().join(".claude-self-reflect/csr-companion");
+        let db = BridgeStore::open(&store::default_path(&keep)).unwrap();
+        let room = room_id("/repo/.git");
+        let now = store::now_secs();
+        let lead = Origin {
+            provider: Provider::Claude,
+            session: "lead-0001".into(),
+            worktree: "/repo".into(),
+        };
+        let codex = Origin {
+            provider: Provider::Codex,
+            session: "codex-0002".into(),
+            worktree: "/repo".into(),
+        };
+        store::explicit_join(&db, &room, &lead, None, now - 60.).unwrap();
+        store::explicit_join(&db, &room, &codex, None, now).unwrap();
+        let caller = BoundCaller {
+            room: room.clone(),
+            origin: codex,
+        };
+
+        let pem_field = format!(
+            "z-----BEGIN PRIVATE KEY-----{}-----END PRIVATE KEY-----",
+            "x".repeat(128)
+        );
+        let publish = |event_key: &str, pad: usize| {
+            db.publish(
+                PublishRequest {
+                    room: room.clone(),
+                    origin: lead.clone(),
+                    kind: ItemKind::Task,
+                    summary: "task with PEM-shaped field".into(),
+                    data: json!({"pad": "p".repeat(pad), "task": "PEM-FIELD", (&pem_field): 1}),
+                    to: None,
+                    body: None,
+                    enforce_body_cap: true,
+                    trust: Trust::Observed,
+                    event_key: event_key.into(),
+                    caused_by: None,
+                    observed_at: now,
+                    ttl_secs: None,
+                },
+                Some(&keep),
+            )
+            .unwrap()
+            .item
+        };
+        let pull_page = |since_seq| {
+            let raw = super::pull(
+                &db,
+                &caller,
+                super::BridgePullParams {
+                    kinds: Some(vec!["task".into()]),
+                    since_seq: Some(since_seq),
+                    limit: Some(1),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let result = super::super::tool_result(Ok(raw)).unwrap();
+            result.content[0].as_text().unwrap().text.clone()
+        };
+
+        let sample = publish("task:pem-sample", 0);
+        let cap = crate::mcp::tool_guards::TEXT_CAP_BYTES;
+        // A full row would fit with its actual cursor, but the page budget reserves
+        // space for the longest possible cursor. That makes the first row a preview.
+        let pad = cap - pull_page(sample.seq - 1).len() - 8;
+        let item = publish("task:pem-padded", pad);
+        assert_eq!(item.data[&pem_field], 1);
+        let text = pull_page(sample.seq);
+        assert!(text.len() <= cap);
+        let page: serde_json::Value =
+            serde_json::from_str(&text).expect("PEM field must not corrupt the pull page");
+        let rows = page["items"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["item"]["id"], item.id);
+        assert_eq!(page["more"], true);
+        assert_eq!(page["next_since_seq"], item.seq);
+        assert!(!text.contains("-----BEGIN PRIVATE KEY-----"));
     }
 
     #[test]
