@@ -778,10 +778,6 @@ fn resolve_codex_room(
     parent_chain: &[scope::ProcInfo],
     store: &mut Option<BridgeStore>,
 ) -> Option<(String, String)> {
-    let cwd = cwd.trim();
-    if cwd.is_empty() {
-        return None;
-    }
     let deadline = Instant::now() + ROOM_BUDGET;
     let path = Path::new(cwd);
     if let Some(found) = scope::resolve_room_in(keep, path, deadline) {
@@ -827,16 +823,12 @@ pub fn handle_hook_with_chain(
     writer: &mut impl Write,
     now: f64,
 ) -> Result<bool> {
-    let cwd_trimmed = input
-        .cwd
-        .as_deref()
-        .map(str::trim)
-        .filter(|c| !c.is_empty());
+    let cwd = input.cwd.as_deref().filter(|c| !c.trim().is_empty());
     if !scope::is_provider_enabled(keep, Provider::Codex)
         || input.agent_id.is_some()
         || is_subagent_source(input.source.as_deref())
         || (event != "session-end"
-            && cwd_trimmed.is_some_and(|c| scope::is_neon_workspace(keep, Path::new(c))))
+            && cwd.is_some_and(|c| scope::is_neon_workspace(keep, Path::new(c))))
     {
         return Ok(false);
     }
@@ -876,8 +868,7 @@ pub fn handle_hook_with_chain(
                 host::end_session(db, keep, sid, now)?;
             }
             let room = recorded_room.or_else(|| {
-                cwd_trimmed
-                    .filter(|cwd| !scope::is_neon_workspace(keep, Path::new(cwd)))
+                cwd.filter(|cwd| !scope::is_neon_workspace(keep, Path::new(cwd)))
                     .and_then(|cwd| {
                         scope::resolve_room_in(keep, Path::new(cwd), Instant::now() + ROOM_BUDGET)
                             .map(|(r, _)| r)
@@ -889,7 +880,7 @@ pub fn handle_hook_with_chain(
             Ok(false)
         }
         "session-start" => {
-            if let Some(cwd) = cwd_trimmed {
+            if let Some(cwd) = cwd {
                 let mut store: Option<BridgeStore> = None;
                 if let Some((room, worktree)) =
                     resolve_codex_room(keep, sid, cwd, agent, parent_chain, &mut store)
@@ -913,7 +904,7 @@ pub fn handle_hook_with_chain(
         "prompt-submit" => {
             write_turn_key(keep, sid, &turn_key);
             let mut store_opt = Some(BridgeStore::open_for_hook(&store::default_path(keep))?);
-            let resolved = cwd_trimmed.and_then(|c| {
+            let resolved = cwd.and_then(|c| {
                 resolve_codex_room(keep, sid, c, agent, parent_chain, &mut store_opt)
             });
             let store = store_opt.expect("prompt-submit store preserved");

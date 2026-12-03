@@ -1915,3 +1915,6 @@ fn s4_review_codex_shared_host_prompt_only_session_end_neon_work_and_tail() {
 
 #[path = "support/bridge_codex_r3.rs"]
 mod review3;
+
+#[path = "support/bridge_codex_r4.rs"]
+mod review4;
