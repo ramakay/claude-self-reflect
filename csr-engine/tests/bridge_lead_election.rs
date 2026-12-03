@@ -8,13 +8,15 @@ use serde_json::{json, Value};
 use std::{
     fs,
     io::Read,
-    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
     sync::atomic::{AtomicU64, Ordering},
     time::{Duration, Instant},
 };
 use tempfile::TempDir;
+
+#[path = "support/exec_script.rs"]
+mod exec_script;
 
 fn ok(o: Output) -> String {
     if !o.status.success() {
@@ -25,8 +27,7 @@ fn ok(o: Output) -> String {
 }
 
 fn script(path: &Path, body: &str) {
-    fs::write(path, format!("#!/bin/sh\nset -eu\n{body}\n")).unwrap();
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    exec_script::write_executable(path, format!("#!/bin/sh\nset -eu\n{body}\n"));
 }
 
 struct ElectionFixture {
@@ -240,7 +241,8 @@ struct LiveProvider {
 impl LiveProvider {
     fn spawn(dir: &Path, provider: &str) -> Self {
         let exe = dir.join(provider);
-        fs::copy(std::env::current_exe().unwrap(), &exe).unwrap();
+        // Copied by a child process: a parallel test's fork cannot hold a write handle (ETXTBSY).
+        exec_script::copy_executable(&std::env::current_exe().unwrap(), &exe);
         let seq = READY_SEQ.fetch_add(1, Ordering::Relaxed);
         let ready_file = dir.join(format!("live-ready-{provider}-{seq}.flag"));
         let _ = fs::remove_file(&ready_file);
