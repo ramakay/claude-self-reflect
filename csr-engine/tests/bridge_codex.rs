@@ -1956,3 +1956,6 @@ mod review4_remove;
 
 #[path = "support/bridge_codex_r4_cursor.rs"]
 mod review4_cursor;
+
+#[path = "support/bridge_codex_r6_turn.rs"]
+mod review6_turn;

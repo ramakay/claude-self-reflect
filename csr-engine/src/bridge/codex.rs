@@ -450,6 +450,7 @@ pub fn tail_once(keep: &Path, codex_dir: &Path, now: f64) -> Result<usize> {
                 turn_hint = payload["turn_id"].as_str().map(str::to_owned).or(turn_hint);
             }
 
+            let mut previous_binding = None;
             match rec_type {
                 "session_meta" => {
                     header.completed_edits = events::has_completed_edits(&payload["cli_version"]);
@@ -463,7 +464,7 @@ pub fn tail_once(keep: &Path, codex_dir: &Path, now: f64) -> Result<usize> {
                     }
                     if let Some(c) = rollout_cwd(payload) {
                         header.cwd = Some(c.to_string());
-                        cached_room = None;
+                        previous_binding = cached_room.take();
                     }
                     if payload["source"]
                         .as_str()
@@ -481,7 +482,7 @@ pub fn tail_once(keep: &Path, codex_dir: &Path, now: f64) -> Result<usize> {
                     if let Some(c) = rollout_cwd(payload) {
                         if header.cwd.as_deref() != Some(c) {
                             header.cwd = Some(c.to_string());
-                            cached_room = None;
+                            previous_binding = cached_room.take();
                         }
                     }
                 }
@@ -513,16 +514,25 @@ pub fn tail_once(keep: &Path, codex_dir: &Path, now: f64) -> Result<usize> {
             }
             let cwd_path = Path::new(cwd_str);
             if scope::is_neon_workspace(keep, cwd_path) {
-                cached_room = None;
-                continue;
-            }
-            if cached_room.is_none() {
+                previous_binding = cached_room.take().or(previous_binding);
+            } else if cached_room.is_none() {
                 let deadline = Instant::now() + ROOM_BUDGET;
                 cached_room = scope::resolve_room_in(keep, cwd_path, deadline)
                     .map(RoomBinding::direct)
                     .or_else(|| {
                         scope::verified_tail_room_for_session(keep, &store, sid, cwd_path, deadline)
                     });
+            }
+            // Turn text and activity belong to the room that captured them.
+            if previous_binding.is_some_and(|previous| {
+                cached_room
+                    .as_ref()
+                    .is_none_or(|current| previous.room != current.room)
+            }) {
+                last_user_prompt = None;
+                recent_files.clear();
+                recent_tools.clear();
+                had_error = false;
             }
             let Some(RoomBinding {
                 room,
