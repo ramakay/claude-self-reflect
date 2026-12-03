@@ -658,7 +658,13 @@ fn t9_ps_readonly_sandbox_shows_recorded_and_scanned_children_without_persisting
     let fx = Fx::new(&[]);
     fx.viewer_leads();
     fx.child("recorded-1", "Recorded one", WORKING);
-    fx.child("recorded-2", "Recorded two", QUIET);
+    fx.child("recorded-2", "Recorded two", Age(2400., 31. * 60., None));
+    let refreshed = scan_metadata(&fx, "recorded-2");
+    let modified = std::time::UNIX_EPOCH + Duration::from_secs_f64(fx.now - 3. * 60.);
+    fs::File::open(refreshed)
+        .unwrap()
+        .set_modified(modified)
+        .unwrap();
 
     // Also stage a third scan-discovered Claude subagent on disk without calling scan_claude.
     let proj = fx.home.path().join(".claude/projects/proj");
@@ -778,6 +784,22 @@ fn t9_ps_readonly_sandbox_shows_recorded_and_scanned_children_without_persisting
         persisted, 2,
         "scan-discovered child must be merged in memory without persisting"
     );
+
+    let refreshed_row = |rows: &[Value]| {
+        let mut row = rows
+            .iter()
+            .find(|row| row["agent_id"] == "recorded-2")
+            .unwrap()
+            .clone();
+        // The subprocesses sample the clock independently.
+        row.as_object_mut().unwrap().remove("age_secs");
+        row
+    };
+    let readonly = refreshed_row(&rows);
+    let writable = refreshed_row(&ps_json(&fx));
+    assert_eq!(readonly["state"], "quiet");
+    assert_eq!(readonly["live"], true);
+    assert_eq!(readonly, writable);
 }
 
 // S2b: background tasks, who leads, header words, whose peer it is.

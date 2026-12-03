@@ -362,8 +362,7 @@ pub(crate) fn ps_rows(keep: &Path, now: f64) -> anyhow::Result<Vec<Value>> {
         }
     }
     let store = store::BridgeStore::open_read_only(&db)?;
-    let stored = store.room_agents(None, now)?;
     let scanned = agents::discover_claude(keep, &store, None, now)?;
-    let merged = store.merge_scanned_agents(stored, scanned, now)?;
+    let merged = store.merge_scanned_agents(scanned, now)?;
     Ok(merged.iter().map(|rec| ps_row(rec, now)).collect())
 }
