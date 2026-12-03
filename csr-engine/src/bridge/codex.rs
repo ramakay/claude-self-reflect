@@ -140,9 +140,7 @@ fn recover_turn_cwd(file: &mut File, offset: u64) -> std::io::Result<Option<Stri
         let Ok(val) = serde_json::from_slice::<Value>(&line) else {
             continue;
         };
-        if let Some(path) = rollout_cwd(&val["payload"])
-            .filter(|_| val["type"] == "turn_context" && !is_injected_bridge_record(&val))
-        {
+        if let Some(path) = rollout_cwd(&val["payload"]).filter(|_| val["type"] == "turn_context") {
             cwd = Some(path.to_owned());
         }
     }
@@ -438,14 +436,16 @@ pub fn tail_once(keep: &Path, codex_dir: &Path, now: f64) -> Result<usize> {
             let Ok(val) = serde_json::from_str::<Value>(line_str) else {
                 continue;
             };
-            if is_injected_bridge_record(&val) {
-                continue;
-            }
-
             let rec_type = val["type"].as_str().unwrap_or("");
             let payload = &val["payload"];
-            if rec_type == "turn_context"
-                || (rec_type == "event_msg" && payload["type"] == "task_started")
+            let injected = is_injected_bridge_record(&val);
+            // A marked routing record still carries the current cwd.
+            if injected && !matches!(rec_type, "session_meta" | "turn_context") {
+                continue;
+            }
+            if !injected
+                && (rec_type == "turn_context"
+                    || (rec_type == "event_msg" && payload["type"] == "task_started"))
             {
                 turn_hint = payload["turn_id"].as_str().map(str::to_owned).or(turn_hint);
             }
@@ -558,6 +558,9 @@ pub fn tail_once(keep: &Path, codex_dir: &Path, now: f64) -> Result<usize> {
                 ),
                 Ok(true)
             ) {
+                continue;
+            }
+            if injected {
                 continue;
             }
             let has_peer = store.has_other_active_peer(room, sid, now).unwrap_or(false);
