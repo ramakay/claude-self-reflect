@@ -177,21 +177,161 @@ impl A1Env {
 }
 
 #[test]
-fn seat_off_refuses_lead_lane_config() {
+fn seat_off_accepts_v10_1_3_lead_lane_in_config_warns_on_check_and_refuses_only_at_launch() {
     let env = A1Env::new(true);
-    let err = config::load(&env.keep, &env.repo)
-        .err()
-        .expect("job = \"lead\" must be refused when lead seat is off");
-    let msg = format!("{err:#}");
+    let kit = env.root.join("kit");
+    let cfg = format!(
+        r#"schema = 1
+[defaults]
+timezone = "America/Los_Angeles"
+watch_poll_secs = 1
+[safety]
+forbid_args = []
+forbid_grants = []
+deny = []
+agy_workdir_without_env = false
+one_implementer_per_worktree = true
+stop_only_own_pid = true
+max_live_runs = 4
+[kits.test]
+rules = "{kit}"
+studio = "none"
+kickoff = "{kit}"
+[lanes.neon-lead]
+provider = "agy"
+job = "lead"
+allow_unguarded = true
+binary = "/usr/bin/true"
+model = "gemini-4-neon-high"
+args = []
+env_unset = []
+gates = []
+kit = "test"
+max_live = 1
+[lanes.worker-builder]
+provider = "agy"
+job = "builder"
+allow_unguarded = true
+binary = "/usr/bin/true"
+model = "gemini-4-neon-high"
+args = []
+env_unset = []
+gates = []
+kit = "test"
+max_live = 1
+"#,
+        kit = kit.display()
+    );
+    fs::write(env.keep.join("bridge.toml"), cfg).unwrap();
+
+    let resolved = config::load(&env.keep, &env.repo)
+        .expect("v10.1.3 config with job = \"lead\" must still load in 10.1.4");
+    let mut check_out = Vec::new();
+    config::check_to(&env.keep, &env.repo, &mut check_out)
+        .expect("bridge config check must succeed with job = \"lead\"");
+    let check_text = String::from_utf8(check_out).unwrap();
+    let warning_lines: Vec<_> = check_text
+        .lines()
+        .filter(|line| line.starts_with("warning:"))
+        .collect();
+    assert_eq!(
+        warning_lines.len(),
+        1,
+        "expected one warning line in config check output, got: {check_text}"
+    );
     assert!(
-        msg.contains("the headless lead seat is not available in 10.1.4; remove the job line"),
-        "unexpected config error: {msg}"
+        warning_lines[0].contains("lanes.neon-lead.job")
+            && warning_lines[0].contains(seat::SEAT_DISABLED_MSG),
+        "unexpected warning line: {}",
+        warning_lines[0]
+    );
+    assert!(
+        !warning_lines[0].contains("worker-builder"),
+        "warning must not name builder lane: {}",
+        warning_lines[0]
     );
 
-    write_config(&env.keep, &env.root, false);
+    let me = scope::proc_info(std::process::id()).unwrap();
+    let db = BridgeStore::open(&store::default_path(&env.keep)).unwrap();
+    let lead_origin = Origin {
+        provider: Provider::Agy,
+        session: "agy-live-lead".into(),
+        worktree: env.repo.to_string_lossy().into_owned(),
+    };
+    store::explicit_join(
+        &db,
+        &env.room,
+        &lead_origin,
+        Some((me.pid, me.started_at_us)),
+        env.now - 30.0,
+    )
+    .unwrap();
+    lead::observe_model(&db, &lead_origin, Some("gemini-4-neon-high")).unwrap();
+
+    let brief_path = env.root.join("builder-brief.md");
+    fs::write(&brief_path, "Run ordinary builder task").unwrap();
+
+    let builder_run = create(
+        &env.keep,
+        &env.repo,
+        &run_cli::Start {
+            lane: "worker-builder".into(),
+            brief: brief_path.clone(),
+            worktree: Some(env.repo.clone()),
+            new_worktree: None,
+            from: None,
+            label: Some("builder-ok".into()),
+            budget: None,
+            lead: Some("agy:agy-live-lead".into()),
+        },
+        None,
+    )
+    .expect("builder lane must launch normally when a lead lane is also configured");
+    assert!(!builder_run.seat);
+    assert_eq!(builder_run.lane, "worker-builder");
+
+    let lead_err = create(
+        &env.keep,
+        &env.repo,
+        &run_cli::Start {
+            lane: "neon-lead".into(),
+            brief: brief_path,
+            worktree: Some(env.repo.clone()),
+            new_worktree: None,
+            from: None,
+            label: Some("lead-denied".into()),
+            budget: None,
+            lead: Some("agy:agy-live-lead".into()),
+        },
+        None,
+    )
+    .unwrap_err();
     assert!(
-        config::load(&env.keep, &env.repo).is_ok(),
-        "removing job = \"lead\" must allow config::load to succeed"
+        format!("{lead_err:#}").contains(seat::SEAT_DISABLED_MSG),
+        "expected lead lane launch refusal with SEAT_DISABLED_MSG, got: {lead_err:#}"
+    );
+    let runs = run_state::list(&env.keep).unwrap();
+    assert_eq!(runs.len(), 1, "refused lead launch must create no run");
+    assert_eq!(runs[0].id, builder_run.id);
+
+    let cands = lead::candidates::gather(
+        &env.keep,
+        &db,
+        &env.room,
+        Some(&resolved.config),
+        &lead::policy::Policy::default(),
+        &lead::candidates::GatherOpts {
+            now: env.now,
+            automatic: true,
+            include_incumbent: false,
+            exclude_sessions: &[],
+            exclude_seat_lanes: &[],
+        },
+    )
+    .unwrap();
+    assert!(
+        cands.iter().all(|c| c.seat_lane.is_none()),
+        "election candidates must never include a seat lane when seat is off"
     );
 }
 
