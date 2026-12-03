@@ -518,6 +518,19 @@ pub fn alive(r: &Run) -> bool {
 pub fn argv(pid: u32) -> Result<String> {
     gates::output(Command::new("ps").args(["-ww", "-p", &pid.to_string(), "-o", "command="]))
 }
+/// A test child's command line once its exec is done. On Linux `spawn` can return before the
+/// kernel publishes the new argv, so `ps` reads `[comm]` or the parent's argv for a moment.
+#[cfg(test)]
+pub(crate) fn argv_after_exec(pid: u32, expected: &str) -> String {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let seen = argv(pid).unwrap_or_default();
+        if seen == expected || std::time::Instant::now() >= deadline {
+            return seen;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
 fn argv_digest(argv: &str) -> String {
     format!("blake3:{}", blake3::hash(argv.as_bytes()))
 }

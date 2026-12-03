@@ -62,7 +62,21 @@ fn assert_codex_root_rooms(args: &[&str], is_host: bool) {
             .spawn()
             .unwrap(),
     );
-    let argv = crate::bridge::agy::process_argv(child.0.id()).expect("Codex argv readable");
+    // On Linux `spawn` can return before the kernel publishes the child's new argv.
+    let exec_deadline = Instant::now() + Duration::from_secs(5);
+    let argv = loop {
+        let argv = crate::bridge::agy::process_argv(child.0.id());
+        let done = argv.as_ref().is_some_and(|a| {
+            a.iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .ends_with(args)
+        });
+        if done || Instant::now() >= exec_deadline {
+            break argv.expect("Codex argv readable");
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
     let argv: Vec<_> = argv.iter().map(String::as_str).collect();
     assert!(argv.ends_with(args), "unexpected Codex argv: {argv:?}");
     let mut host_process = scope::proc_info(child.0.id()).unwrap();

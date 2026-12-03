@@ -2,6 +2,25 @@ use super::*;
 use serde_json::json;
 use std::time::{Duration, Instant};
 
+/// A delivery check right after an earlier hook released its locks. A child forked by another
+/// test thread holds a copy of a flock until it execs (see `try_lock_briefly`), so a free lock
+/// can read busy for a moment on Linux; the handoff stays pending for the next hook. Retry an
+/// attempt that wrote nothing, for up to 250 ms. `hook` sets the flag when it writes.
+pub(super) fn next_hook<T>(
+    mut hook: impl FnMut(&std::cell::Cell<bool>) -> T,
+    sent: impl Fn(&T) -> bool,
+) -> T {
+    let deadline = Instant::now() + Duration::from_millis(250);
+    loop {
+        let wrote = std::cell::Cell::new(false);
+        let out = hook(&wrote);
+        if sent(&out) || wrote.get() || Instant::now() >= deadline {
+            return out;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 struct Room {
     _tmp: tempfile::TempDir,
     repo: PathBuf,
@@ -286,10 +305,14 @@ fn a_later_worker_question_arrives_once_in_the_pending_handoff() {
     let original = record(&r.keep, &r.key).unwrap().unwrap().handoff;
     assert!(!original.contains("Which locale?"));
     let mut delivered = String::new();
-    assert!(inject(&r.keep, &r.key, &r.lead, |s| {
-        delivered = s.into();
-        true
-    }));
+    let hook = |w: &std::cell::Cell<bool>| {
+        inject(&r.keep, &r.key, &r.lead, |s| {
+            w.set(true);
+            delivered = s.into();
+            true
+        })
+    };
+    assert!(next_hook(hook, |sent| *sent));
     assert!(delivered.contains(&original));
     assert_eq!(delivered.matches("Which locale?").count(), 1);
     assert!(!inject(&r.keep, &r.key, &r.lead, |_| panic!(

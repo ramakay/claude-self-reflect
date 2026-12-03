@@ -194,6 +194,33 @@ impl Harness {
     }
 }
 
+/// `inject` as the next hook: retried while busy with nothing written (`next_hook`).
+fn deliver(h: &Harness, o: &Origin, mut write: impl FnMut(&str) -> bool) -> bool {
+    let hook = |w: &std::cell::Cell<bool>| {
+        inject(&h.keep, &h.room, o, |b| {
+            w.set(true);
+            write(b)
+        })
+    };
+    super::review_tests::next_hook(hook, |sent| *sent)
+}
+
+/// `inject_mid_turn` as the next hook, retried the same way.
+fn deliver_mid(
+    h: &Harness,
+    sid: &str,
+    now: f64,
+    mut write: impl FnMut(&str) -> bool,
+) -> Option<bool> {
+    let hook = |w: &std::cell::Cell<bool>| {
+        inject_mid_turn(&h.keep, &h.db, sid, now, |b| {
+            w.set(true);
+            write(b)
+        })
+    };
+    super::review_tests::next_hook(hook, |sent| *sent == Some(true))
+}
+
 #[test]
 fn headless_winner_ending_before_pickup_cancels_pending() {
     let h = Harness::new();
@@ -652,7 +679,7 @@ fn h1_failed_hook_flush_consumes_the_claim_without_marking_briefed() {
     store::touch_addressed_signal(&h.keep, &taker.session);
 
     assert_eq!(
-        inject_mid_turn(&h.keep, &h.db, &taker.session, h.now + 1., |_| false),
+        deliver_mid(&h, &taker.session, h.now + 1., |_| false),
         Some(false)
     );
     assert!(
@@ -676,7 +703,7 @@ fn h1_superseding_term_during_write_keeps_its_pending_handoff() {
     h.join_live(&taker, store::Mode::Interactive, h.now);
     h.save_lead(&taker, h.now, true, true);
     assert_eq!(
-        inject_mid_turn(&h.keep, &h.db, &taker.session, h.now + 2., |_| {
+        deliver_mid(&h, &taker.session, h.now + 2., |_| {
             let mut next = h.state();
             next.term += 1;
             next.pending = true;
@@ -698,7 +725,7 @@ fn h1_successful_mid_turn_pickup_marks_the_recipient_briefed() {
     h.join_live(&taker, store::Mode::Interactive, h.now);
     h.save_lead(&taker, h.now, true, true);
     assert_eq!(
-        inject_mid_turn(&h.keep, &h.db, &taker.session, h.now + 3., |_| true),
+        deliver_mid(&h, &taker.session, h.now + 3., |_| true),
         Some(true)
     );
     assert!(
@@ -957,7 +984,7 @@ fn h5_launcher_keeps_control_after_lead_moves_and_ps_labels_launcher() {
         .unwrap();
     let pid = sleeper.id();
     let proc_info = scope::proc_info(pid).unwrap();
-    let argv = run_state::argv(pid).unwrap();
+    let argv = run_state::argv_after_exec(pid, "sleep 30");
     run_state::update(&h.keep, &r_live.id, |r| {
         r.pid = pid;
         r.start = proc_info.started_at_us;
@@ -1146,7 +1173,7 @@ fn repeat_manual_take_after_hook_pickup_returns_report_without_rearming() {
     let chain = h.join_live(&taker, store::Mode::Interactive, h.now);
     h.save_lead(&taker, h.now, true, true);
     let original = h.state();
-    assert!(inject(&h.keep, &h.room, &taker, |_| true));
+    assert!(deliver(&h, &taker, |_| true));
     let caller = BoundCaller {
         room: h.room.clone(),
         origin: taker.clone(),
@@ -1273,7 +1300,7 @@ fn h1_review_manual_take_keeps_pending_on_announce_or_flush_failure_and_never_cr
 
     // Next hook prompt (inject) delivers the handoff once and clears pending.
     let mut delivered = Vec::new();
-    assert!(inject(&h.keep, &h.room, &taker, |block| {
+    assert!(deliver(&h, &taker, |block| {
         delivered.push(block.to_owned());
         true
     }));
@@ -1312,7 +1339,7 @@ fn h1_review_manual_take_keeps_pending_on_announce_or_flush_failure_and_never_cr
         "flush failure on manual take must not mark briefed"
     );
     let mut delivered2 = Vec::new();
-    assert!(inject(&h.keep, &h.room, &taker2, |block| {
+    assert!(deliver(&h, &taker2, |block| {
         delivered2.push(block.to_owned());
         true
     }));
@@ -1333,7 +1360,7 @@ fn h1_superseding_term_keeps_its_signal_and_delivers_its_own_copy() {
     store::touch_addressed_signal(&h.keep, &taker.session);
 
     // The old response flushes while the next term becomes pending.
-    let ok = inject(&h.keep, &h.room, &taker, |_| {
+    let ok = deliver(&h, &taker, |_| {
         let mut next = h.state();
         next.term = 5;
         next.pending = true;
@@ -1353,7 +1380,7 @@ fn h1_superseding_term_keeps_its_signal_and_delivers_its_own_copy() {
 
     let mut retried = Vec::new();
     assert_eq!(
-        inject_mid_turn(&h.keep, &h.db, &taker.session, h.now + 1., |block| {
+        deliver_mid(&h, &taker.session, h.now + 1., |block| {
             retried.push(block.to_owned());
             true
         }),
@@ -1410,7 +1437,7 @@ fn held_recipient_lock_defers_to_the_next_hook_within_hook_busy() {
     assert!(h.state().pending);
     // Unlock the file description itself, including any descriptor inherited by a fork.
     fs2::FileExt::unlock(&lock).unwrap();
-    assert!(inject(&h.keep, &h.room, &winner, |_| true));
+    assert!(deliver(&h, &winner, |_| true));
     assert!(!h.state().pending);
 }
 
@@ -1441,7 +1468,7 @@ fn r3_claim_contention_counts_both_hook_writers_and_the_retry() {
         "a busy room cannot authorize a write"
     );
     fs2::FileExt::unlock(&lock).unwrap();
-    assert!(inject(&h.keep, &h.room, &winner, write));
+    assert!(deliver(&h, &winner, write));
     assert_eq!(writes.load(Ordering::SeqCst), 1);
     assert!(!h.state().pending);
 }
@@ -1472,7 +1499,7 @@ fn r3_claim_agy_returns_one_json_response_per_hook() {
     let lock = room_lock(&h.keep, &h.room, false).unwrap();
     assert_eq!(invoke(), (false, json!({})));
     fs2::FileExt::unlock(&lock).unwrap();
-    let (sent, response) = invoke();
+    let (sent, response) = super::review_tests::next_hook(|_| invoke(), |(sent, _)| *sent);
     assert!(sent);
     assert!(response["injectSteps"][0]["systemMessage"]["systemMessage"]
         .as_str()
@@ -1563,7 +1590,7 @@ fn h1_review_concurrent_deliveries_emit_once_and_contended_lock_stays_in_budget(
 
     fs2::FileExt::unlock(&held_lock).unwrap();
     assert!(
-        inject(&h.keep, &h.room, &taker2, |_| true),
+        deliver(&h, &taker2, |_| true),
         "later hook after room lock release must deliver and clear pending"
     );
     assert!(!h.state().pending);

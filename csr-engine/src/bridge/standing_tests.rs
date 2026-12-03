@@ -1039,7 +1039,8 @@ struct Daemon(std::process::Child);
 
 impl Daemon {
     fn start() -> Self {
-        // `yes` run as argv0 `codex`: no shell exec race, the command line is right at spawn.
+        // `yes` run as argv0 `codex`: no shell in between. Linux can still show the command
+        // line a moment after spawn returns, so wait for it before the monitor reads it.
         use std::os::unix::process::CommandExt;
         let child = std::process::Command::new("yes")
             .arg0("codex")
@@ -1050,7 +1051,7 @@ impl Daemon {
             .unwrap();
         let d = Self(child);
         // Fixture check that passes today: ps shows the daemon's command line.
-        let argv = crate::bridge::run_state::argv(d.0.id()).unwrap();
+        let argv = crate::bridge::run_state::argv_after_exec(d.0.id(), "codex app-server");
         assert!(argv.starts_with("codex app-server"), "{argv}");
         d
     }

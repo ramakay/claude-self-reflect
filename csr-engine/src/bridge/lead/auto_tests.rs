@@ -1157,13 +1157,17 @@ fn failed_flush_consumes_winner_claim_and_retries_loser_notice_on_next_prompt() 
     state.pending = true;
     state.handoff = "Term 5 handoff\n[[CSR:BRIDGE]]".into();
     save(&room.keep, &room.key, &state).unwrap();
-    assert!(inject(&room.keep, &room.key, &challenger, |_| {
-        let mut newer = room.state();
-        newer.term = 6;
-        newer.pending = true;
-        save(&room.keep, &room.key, &newer).unwrap();
-        true
-    }));
+    let hook = |w: &std::cell::Cell<bool>| {
+        inject(&room.keep, &room.key, &challenger, |_| {
+            w.set(true);
+            let mut newer = room.state();
+            newer.term = 6;
+            newer.pending = true;
+            save(&room.keep, &room.key, &newer).unwrap();
+            true
+        })
+    };
+    assert!(super::review_tests::next_hook(hook, |sent| *sent));
     let after = room.state();
     assert_eq!(after.term, 6);
     assert!(
