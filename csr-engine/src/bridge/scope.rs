@@ -225,6 +225,9 @@ fn parent_room_from_chain(
         if Instant::now() >= deadline {
             return None;
         }
+        if super::codex::host::is_shared_host_proc(proc) {
+            return None;
+        }
         let Ok(rows) = store.sessions_for_pid(proc.pid) else {
             return None;
         };
@@ -1365,7 +1368,7 @@ mod tests {
             &keep,
             &store,
             &outside,
-            &chain,
+            ancestors_above_pid(&chain, 72734),
             Instant::now() + Duration::from_secs(5),
         );
         assert_eq!(
@@ -1694,6 +1697,67 @@ mod tests {
             ),
             None,
             "bare git repo must not inherit parent room"
+        );
+    }
+
+    #[test]
+    fn s4_review3_zero_row_shared_codex_host_blocks_enrolled_grandparent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let keep = tmp.path().join("keep");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let store = BridgeStore::open(&keep.join("bridge.db")).unwrap();
+        let room_a = room_id("/grandparent/.git");
+        store
+            .upsert_session(
+                &SessionRecord {
+                    session: "claude-grandparent".into(),
+                    provider: Provider::Claude,
+                    room: room_a,
+                    worktree: "/grandparent".into(),
+                    agent_pid: Some(24793),
+                    agent_started_at: Some(1_000_000),
+                    last_seen: 100.0,
+                    muted_until: None,
+                    left_at: None,
+                },
+                true,
+            )
+            .unwrap();
+
+        // Worker -> unenrolled shared Codex host (pid 90003, zero DB rows) -> enrolled grandparent.
+        let chain = vec![
+            ProcInfo {
+                pid: 90010,
+                ppid: 90003,
+                started_at_us: 5_000_000,
+                comm: "codex".into(),
+            },
+            ProcInfo {
+                pid: 90003,
+                ppid: 24793,
+                started_at_us: 4_000_000,
+                comm: "codex".into(),
+            },
+            ProcInfo {
+                pid: 24793,
+                ppid: 1,
+                started_at_us: 1_000_000,
+                comm: "claude".into(),
+            },
+        ];
+        let ancestors = ancestors_above_pid(&chain, 90010);
+        assert_eq!(
+            resolve_room_or_parent_with_chain(
+                &keep,
+                &store,
+                &outside,
+                ancestors,
+                Instant::now() + Duration::from_secs(5),
+            ),
+            None,
+            "zero-row shared codex host must stop walk before enrolled grandparent"
         );
     }
 }

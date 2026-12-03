@@ -34,6 +34,15 @@ pub(in crate::bridge) fn shared_host(pid: u32) -> bool {
         .unwrap_or(true)
 }
 
+pub(in crate::bridge) fn is_shared_host_proc(proc: &scope::ProcInfo) -> bool {
+    if scope::provider_of_comm(&proc.comm) == Some(Provider::Codex) {
+        return shared_host(proc.pid);
+    }
+    crate::bridge::agy::process_argv(proc.pid)
+        .and_then(|argv| is_app_server(argv.iter().map(String::as_str)))
+        .unwrap_or(false)
+}
+
 fn is_app_server<'a>(mut words: impl Iterator<Item = &'a str>) -> Option<bool> {
     let first = words.next()?;
     if scope::provider_of_comm(first) != Some(Provider::Codex) {
