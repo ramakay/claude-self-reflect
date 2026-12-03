@@ -1147,12 +1147,12 @@ fn failed_flush_consumes_winner_claim_and_retries_loser_notice_on_next_prompt() 
 
     // Next prompt with flush=true delivers loser notice and clears it. A prompt that reads the
     // claim busy (a lock copy in a forked child, see `next_hook`) prints the room brief alone and
-    // leaves the notice for the next prompt.
+    // leaves the notice for the next prompt; a second busy prompt then writes nothing.
     let notice = "You no longer lead this room: csr-engine-7c ";
     let mut loser_out: Vec<String> = Vec::new();
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
     while !loser_out.iter().any(|b| b.contains(notice)) && std::time::Instant::now() < deadline {
-        assert!(crate::bridge::brief::deliver_once(
+        crate::bridge::brief::deliver_once(
             &room.keep,
             &room.db,
             &room.key,
@@ -1163,12 +1163,26 @@ fn failed_flush_consumes_winner_claim_and_retries_loser_notice_on_next_prompt() 
                 loser_out.push(block.to_owned());
                 true
             },
-        ));
+        );
+        if !loser_out.iter().any(|b| b.contains(notice)) {
+            assert!(!room.state().demoted_notices.is_empty(), "notice lost");
+        }
     }
-    assert_eq!(loser_out.iter().filter(|b| b.contains(notice)).count(), 1);
+    let shown: usize = loser_out.iter().map(|b| b.matches(notice).count()).sum();
+    assert_eq!(shown, 1, "loser notice must show exactly once");
     assert!(loser_out.last().unwrap().contains(notice));
     assert!(room.state().demoted_notices.is_empty());
     assert!(room.db.briefed(&room.lead.session).unwrap());
+    // The prompt after delivery does not replay the notice.
+    assert!(!crate::bridge::brief::deliver_once(
+        &room.keep,
+        &room.db,
+        &room.key,
+        &room.lead,
+        store::Mode::Interactive,
+        later + 50.,
+        |_| panic!("loser notice replayed"),
+    ));
 
     // Clearing is keyed by (term, provider, session): a concurrent term change is preserved.
     let mut state = room.state();
