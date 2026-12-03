@@ -355,9 +355,15 @@ pub(crate) fn ps_rows(keep: &Path, now: f64) -> anyhow::Result<Vec<Value>> {
         return Ok(Vec::new());
     }
     // A CLI, not a hook: wait the normal 500 ms for a busy lock rather than print no children.
+    if let Ok(store) = store::BridgeStore::open(&db) {
+        if !store.is_read_only() && agents::scan_claude_for_ps(keep, &store, now)? {
+            let records = store.room_agents(None, now)?;
+            return Ok(records.iter().map(|rec| ps_row(rec, now)).collect());
+        }
+    }
     let store = store::BridgeStore::open_read_only(&db)?;
     let stored = store.room_agents(None, now)?;
-    let scanned = crate::bridge::agents::discover_claude(keep, &store, None, now);
+    let scanned = agents::discover_claude(keep, &store, None, now)?;
     let merged = store.merge_scanned_agents(stored, scanned, now)?;
     Ok(merged.iter().map(|rec| ps_row(rec, now)).collect())
 }

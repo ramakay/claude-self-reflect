@@ -459,6 +459,7 @@ fn cli(fx: &Fx, args: &[&str]) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_csr-engine"))
         .env("HOME", fx.home.path())
         .env("CODEX_HOME", fx.home.path().join(".codex"))
+        .env_remove("CLAUDE_CONFIG_DIR")
         .env_remove("CSR_BRIDGE_RUN")
         .env_remove("CSR_NO_BRIDGE")
         .env_remove("CLAUDE_CODE_SESSION_ID")
@@ -584,6 +585,34 @@ fn t9_ps_with_no_database_prints_the_runs_and_creates_nothing() {
     let rows = ps_json(&fx);
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert!(!db.exists(), "ps must not create bridge.db");
+}
+
+fn scan_metadata(fx: &Fx, id: &str) -> PathBuf {
+    let project = fx.home.path().join(".claude/projects/proj");
+    let subagents = project.join(VIEWER).join("subagents");
+    fs::create_dir_all(&subagents).unwrap();
+    fs::write(project.join(format!("{VIEWER}.jsonl")), "{}\n").unwrap();
+    let path = subagents.join(format!("agent-{id}.meta.json"));
+    fs::write(
+        &path,
+        r#"{"agentType":"Explore","description":"Scanned child"}"#,
+    )
+    .unwrap();
+    path
+}
+
+#[test]
+fn t9_ps_writable_persists_scanned_children() {
+    let fx = Fx::new(&[]);
+    let metadata = scan_metadata(&fx, "scanned-child");
+    let child_present = || {
+        ps_json(&fx)
+            .iter()
+            .any(|row| row["agent_id"] == "scanned-child")
+    };
+    assert!(child_present(), "first ps should discover the child");
+    fs::remove_file(metadata).unwrap();
+    assert!(child_present(), "second ps should read the persisted child");
 }
 
 #[cfg(unix)]

@@ -158,16 +158,39 @@ pub fn discover_claude(
     store: &BridgeStore,
     room: Option<&str>,
     now: f64,
-) -> Vec<AgentRecord> {
+) -> anyhow::Result<Vec<AgentRecord>> {
     if !super::scope::is_provider_enabled(keep, Provider::Claude) {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     match super::claude_agents::projects_dir() {
         Some(projects) if projects.is_dir() => {
             super::claude_agents::discover(&projects, store, room, now)
         }
-        _ => Vec::new(),
+        _ => Ok(Vec::new()),
     }
+}
+
+/// Persist the CLI scan. False means SQLite denied a write and `ps` should merge in memory.
+pub(crate) fn scan_claude_for_ps(
+    keep: &Path,
+    store: &BridgeStore,
+    now: f64,
+) -> anyhow::Result<bool> {
+    use rusqlite::{Error, ErrorCode};
+
+    for rec in discover_claude(keep, store, None, now)? {
+        // Keep the best-effort scan for other row-level errors.
+        if let Err(err) = store.upsert_agent(&rec) {
+            if matches!(
+                err.downcast_ref::<Error>()
+                    .and_then(Error::sqlite_error_code),
+                Some(ErrorCode::ReadOnly | ErrorCode::PermissionDenied)
+            ) {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
 }
 
 /// Scan Claude Code `subagents/agent-<id>.meta.json` files under enrolled parents in `room`
