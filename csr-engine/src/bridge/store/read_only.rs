@@ -869,55 +869,108 @@ mod tests {
             updated_at REAL NOT NULL,
             PRIMARY KEY (session, turn_key)
         );
+        CREATE INDEX IF NOT EXISTS idx_bridge_sessions_room ON bridge_sessions(room);
+        CREATE INDEX IF NOT EXISTS idx_bridge_sessions_pid ON bridge_sessions(agent_pid);
+        CREATE INDEX IF NOT EXISTS idx_bridge_items_room_seq ON bridge_items(room, seq DESC);
+        CREATE INDEX IF NOT EXISTS idx_bridge_items_room_time ON bridge_items(room, observed_at);
+        CREATE INDEX IF NOT EXISTS idx_bridge_items_parent ON bridge_items(room, caused_by);
+        CREATE INDEX IF NOT EXISTS idx_bridge_items_expires ON bridge_items(expires_at);
+        CREATE INDEX IF NOT EXISTS idx_bridge_inbox_recipient_state ON bridge_inbox(recipient, state);
+        CREATE INDEX IF NOT EXISTS idx_bridge_inbox_item ON bridge_inbox(item_id);
+        CREATE INDEX IF NOT EXISTS idx_bridge_subscriptions_source ON bridge_subscriptions(source_session);
+
         CREATE TABLE IF NOT EXISTS bridge_turns (
+            id INTEGER PRIMARY KEY,
             room TEXT NOT NULL,
             session TEXT NOT NULL,
-            turn_key TEXT NOT NULL,
-            seq INTEGER NOT NULL DEFAULT 1,
-            started_at REAL,
-            ended_at REAL,
+            key TEXT NOT NULL,
+            provider TEXT NOT NULL,
             prompt TEXT,
-            reply TEXT,
-            running_tool TEXT,
-            running_since REAL,
-            updated_at REAL NOT NULL,
-            PRIMARY KEY (session, turn_key)
-        );
-        CREATE TABLE IF NOT EXISTS bridge_turn_items (
-            session TEXT NOT NULL,
-            turn_key TEXT NOT NULL,
-            item_id TEXT NOT NULL,
-            PRIMARY KEY (session, turn_key, item_id)
-        );
-        CREATE TABLE IF NOT EXISTS bridge_turn_tool_calls (
-            session TEXT NOT NULL,
-            turn_key TEXT NOT NULL,
-            seq INTEGER NOT NULL,
-            tool_name TEXT NOT NULL,
-            status TEXT NOT NULL,
-            summary TEXT,
             started_at REAL,
             ended_at REAL,
+            running_tool TEXT,
             updated_at REAL NOT NULL,
-            PRIMARY KEY (session, turn_key, seq)
+            revision INTEGER NOT NULL DEFAULT 1,
+            UNIQUE(room, session, key)
         );
+        CREATE INDEX IF NOT EXISTS idx_bridge_turns_room ON bridge_turns(room, updated_at DESC);
+        CREATE TABLE IF NOT EXISTS bridge_turn_items (
+            item_id TEXT PRIMARY KEY REFERENCES bridge_items(id) ON DELETE CASCADE,
+            turn_id INTEGER NOT NULL REFERENCES bridge_turns(id) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS idx_bridge_turn_items_turn ON bridge_turn_items(turn_id);
+
+        CREATE TABLE IF NOT EXISTS bridge_turn_tool_calls (
+            id INTEGER PRIMARY KEY,
+            turn_id INTEGER NOT NULL REFERENCES bridge_turns(id) ON DELETE CASCADE,
+            call_id TEXT NOT NULL,
+            name TEXT NOT NULL,
+            started_at REAL NOT NULL,
+            finished INTEGER NOT NULL DEFAULT 0,
+            UNIQUE(turn_id, call_id)
+        );
+
         CREATE TABLE IF NOT EXISTS bridge_agents (
-            agent_id TEXT PRIMARY KEY,
             parent_session TEXT NOT NULL,
+            agent_id TEXT NOT NULL,
+            provider TEXT NOT NULL,
             room TEXT NOT NULL,
+            parent_agent TEXT,
+            depth INTEGER NOT NULL DEFAULT 1,
             agent_type TEXT,
             description TEXT,
-            worktree TEXT,
+            model TEXT,
+            shape TEXT,
+            record_path TEXT,
             started_at REAL NOT NULL,
-            ended_at REAL,
-            last_seen REAL NOT NULL
+            last_seen REAL NOT NULL,
+            finished_at REAL,
+            last_note TEXT,
+            PRIMARY KEY (parent_session, agent_id)
         );
+        CREATE INDEX IF NOT EXISTS idx_bridge_agents_room ON bridge_agents(room, last_seen);
+
         CREATE TABLE IF NOT EXISTS bridge_presence (
             session TEXT PRIMARY KEY,
             mode TEXT NOT NULL,
             briefed_at REAL,
             human_at REAL
         );
+
+        CREATE TABLE IF NOT EXISTS bridge_runs (
+            run TEXT PRIMARY KEY,
+            room TEXT NOT NULL,
+            first_ask TEXT
+        );
+        CREATE TABLE IF NOT EXISTS bridge_run_items (
+            item TEXT PRIMARY KEY,
+            run TEXT NOT NULL,
+            seq INTEGER NOT NULL,
+            kind TEXT NOT NULL,
+            sender TEXT NOT NULL,
+            recipient TEXT,
+            at REAL NOT NULL,
+            summary TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS run_items_order ON bridge_run_items(run, seq);
+        CREATE TABLE IF NOT EXISTS bridge_run_questions (
+            run TEXT NOT NULL,
+            number INTEGER NOT NULL,
+            item TEXT NOT NULL UNIQUE,
+            answered_at REAL,
+            PRIMARY KEY (run, number)
+        );
+        CREATE TABLE IF NOT EXISTS bridge_participants (
+            run TEXT NOT NULL,
+            provider TEXT NOT NULL,
+            session TEXT NOT NULL,
+            role TEXT NOT NULL,
+            first_seen REAL NOT NULL,
+            last_seen REAL NOT NULL,
+            PRIMARY KEY (run, session, role)
+        );
+        CREATE INDEX IF NOT EXISTS run_sessions ON bridge_participants(session, run);
+        CREATE TABLE IF NOT EXISTS bridge_run_migrations (version INTEGER PRIMARY KEY);
     ";
 
     #[test]
@@ -935,14 +988,35 @@ mod tests {
         let db_path = default_path(&keep);
         let room = room_id("/repo");
         let now = now_secs();
+        std::fs::create_dir_all(keep.join("usage")).unwrap();
+        std::fs::write(
+            keep.join("usage").join("s1.json"),
+            json!({"at": now, "model": {"id": "claude-opus-5-5"}}).to_string(),
+        )
+        .unwrap();
 
         {
+            let proc = crate::bridge::scope::proc_info(std::process::id()).unwrap();
             let conn = Connection::open(&db_path).unwrap();
             conn.execute_batch(V1013_SCHEMA_SQL).unwrap();
             conn.execute(
-                "INSERT INTO bridge_sessions (session, provider, room, worktree, last_seen)
-                 VALUES (?1, 'claude', ?2, '/repo', ?3), (?4, 'codex', ?2, '/repo', ?3)",
-                rusqlite::params!["s1", room, now, "s2"],
+                "INSERT INTO bridge_sessions
+                    (session, provider, room, worktree, agent_pid, agent_started_at, last_seen)
+                 VALUES (?1, 'claude', ?2, '/repo', ?3, ?4, ?5),
+                        (?6, 'codex', ?2, '/repo', NULL, NULL, ?5)",
+                rusqlite::params![
+                    "s1",
+                    room,
+                    i64::from(proc.pid),
+                    proc.started_at_us,
+                    now,
+                    "s2"
+                ],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO bridge_session_models (session, model) VALUES ('s1', 'claude-opus-5-5')",
+                [],
             )
             .unwrap();
             conn.execute(
@@ -952,14 +1026,50 @@ mod tests {
             )
             .unwrap();
             conn.execute(
+                "INSERT INTO bridge_turns (room, session, key, provider, prompt, started_at, updated_at)
+                 VALUES (?1, 's1', 'turn-1', 'claude', 'Investigate v10.1.3', ?2, ?2)",
+                rusqlite::params![room, now],
+            )
+            .unwrap();
+            conn.execute(
                 "INSERT INTO bridge_items (id, room, origin_session, origin_provider, kind, summary, data, trust, chain, observed_at, expires_at)
                  VALUES ('b1_v1013task', ?1, 's2', 'codex', 'task', 'Test v10.1.3 task', '{\"task\":\"v10.1.3 task\",\"status\":\"open\"}', 'agent_reported', '[]', ?2, ?3)",
                 rusqlite::params![room, now, now + 3600.0],
             )
             .unwrap();
+            conn.execute(
+                "INSERT INTO bridge_agents (parent_session, agent_id, provider, room, depth, started_at, last_seen)
+                 VALUES ('s1', 'agent-v1013', 'claude', ?1, 1, ?2, ?2)",
+                rusqlite::params![room, now],
+            )
+            .unwrap();
         }
 
         let ro = BridgeStore::open_read_only(&db_path).unwrap();
+        let (bridge_tables, has_lead_terms): (i64, bool) = ro
+            .with_conn(|c| {
+                let count: i64 = c.query_row(
+                    "SELECT COUNT(*) FROM sqlite_schema WHERE type = 'table' AND name LIKE 'bridge_%'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                let has_terms: bool = c.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'bridge_lead_terms')",
+                    [],
+                    |r| r.get(0),
+                )?;
+                Ok((count, has_terms))
+            })
+            .unwrap();
+        assert_eq!(
+            bridge_tables, 20,
+            "v10.1.3 schema must include all 20 bridge tables"
+        );
+        assert!(
+            !has_lead_terms,
+            "v10.1.3 schema must not have bridge_lead_terms"
+        );
+        assert_eq!(ro.room_agents(None, now).unwrap().len(), 1);
 
         let (sessions, items, pending) = ro.summary_stats(now).unwrap();
         assert_eq!((sessions, items, pending), (2, 1, 0));
@@ -982,17 +1092,21 @@ mod tests {
             session: "s1".into(),
             worktree: "/repo".into(),
         };
-        let brief = crate::bridge::brief::view(
-            &keep,
-            &ro,
-            &room,
-            &origin,
-            crate::bridge::store::Mode::Interactive,
-            now,
-        )
-        .unwrap()
-        .expect("v10.1.3 room with peer and task should yield a brief");
-        assert_eq!(brief.tasks.len(), 1);
+        if std::env::var_os("CSR_BRIDGE_RUN").is_none()
+            && std::env::var_os("CSR_NO_BRIDGE").is_none()
+        {
+            let brief = crate::bridge::brief::view(
+                &keep,
+                &ro,
+                &room,
+                &origin,
+                crate::bridge::store::Mode::Interactive,
+                now,
+            )
+            .unwrap()
+            .expect("v10.1.3 room with peer and task should yield a brief");
+            assert_eq!(brief.tasks.len(), 1);
+        }
 
         let policy = crate::bridge::lead::policy::Policy::default();
         let stats = crate::bridge::store_lead::room_stats(
@@ -1025,7 +1139,19 @@ mod tests {
             &policy,
             crate::bridge::lead::election::seed(&room, next_term),
         );
-        assert!(outcome.winner.is_none() || outcome.winner.is_some());
+        let winner_idx = outcome.winner.unwrap_or_else(|| {
+            panic!(
+                "eligible live interactive opus session s1 must win election: ranked={:?}",
+                outcome.ranked
+            )
+        });
+        assert_eq!(
+            cands[winner_idx]
+                .origin
+                .as_ref()
+                .map(|o| o.session.as_str()),
+            Some("s1")
+        );
     }
 
     #[cfg(unix)]
