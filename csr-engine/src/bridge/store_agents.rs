@@ -108,6 +108,61 @@ impl BridgeStore {
         self.with_conn(|conn| query_agents(conn, room, now))
     }
 
+    /// Merge scan-discovered child records into already-loaded `stored` records in memory
+    /// without persisting any rows.
+    pub fn merge_scanned_agents(
+        &self,
+        mut stored: Vec<AgentRecord>,
+        scanned: Vec<AgentRecord>,
+        now: f64,
+    ) -> Result<Vec<AgentRecord>> {
+        if scanned.is_empty() {
+            return Ok(stored);
+        }
+        let mut index: std::collections::HashMap<AgentKey, usize> = stored
+            .iter()
+            .enumerate()
+            .map(|(i, rec)| (rec.key.clone(), i))
+            .collect();
+        self.with_conn(|conn| {
+            for raw in scanned {
+                if check_key(&raw.key).is_err() {
+                    continue;
+                }
+                let rec = cleaned(&raw);
+                if !parent_is_live(conn, &rec.key.parent_session, &rec.room)? {
+                    continue;
+                }
+                if let Some(&idx) = index.get(&rec.key) {
+                    if let Some(mut next) = merge(&stored[idx], &rec) {
+                        if next.finished_at.is_none() && now >= next.last_seen + STALE_SECS {
+                            next.finished_at = Some(next.last_seen + STALE_SECS);
+                        }
+                        stored[idx] = next;
+                    }
+                } else {
+                    let mut next = rec;
+                    if next.finished_at.is_none() && now >= next.last_seen + STALE_SECS {
+                        next.finished_at = Some(next.last_seen + STALE_SECS);
+                    }
+                    if next.finished_at.is_none_or(|at| now - at <= KEEP_DONE_SECS) {
+                        index.insert(next.key.clone(), stored.len());
+                        stored.push(next);
+                    }
+                }
+            }
+            Ok(())
+        })?;
+        stored.retain(|rec| rec.finished_at.is_none_or(|at| now - at <= KEEP_DONE_SECS));
+        stored.sort_by(|a, b| {
+            b.last_seen
+                .total_cmp(&a.last_seen)
+                .then_with(|| a.key.parent_session.cmp(&b.key.parent_session))
+                .then_with(|| a.key.agent_id.cmp(&b.key.agent_id))
+        });
+        Ok(stored)
+    }
+
     /// `(session, room)` of every `provider` session that has not left, in `room` or all
     /// rooms: the parents a scan may find children under. Read-only.
     pub(crate) fn live_parents(
@@ -343,6 +398,14 @@ type ParentRow = (Option<f64>, Option<i64>, Option<i64>, f64);
 
 /// The shared read behind `room_agents` and `read_room_agents`, so their rules cannot drift.
 fn query_agents(conn: &Connection, room: Option<&str>, now: f64) -> Result<Vec<AgentRecord>> {
+    let has_table: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'bridge_agents')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has_table {
+        return Ok(Vec::new());
+    }
     let sql = format!(
         "SELECT {COLUMNS}, s.session IS NOT NULL, s.left_at, s.agent_pid, s.agent_started_at,
                 s.last_seen

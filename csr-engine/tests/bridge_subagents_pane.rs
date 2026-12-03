@@ -586,6 +586,171 @@ fn t9_ps_with_no_database_prints_the_runs_and_creates_nothing() {
     assert!(!db.exists(), "ps must not create bridge.db");
 }
 
+#[cfg(unix)]
+struct RestorePerms(Vec<(PathBuf, u32)>);
+
+#[cfg(unix)]
+impl Drop for RestorePerms {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        for (path, mode) in &self.0 {
+            let _ = fs::set_permissions(path, fs::Permissions::from_mode(*mode));
+        }
+    }
+}
+
+#[cfg(unix)]
+fn chmod_keep_readonly(keep: &Path, db_path: &Path) -> RestorePerms {
+    use std::os::unix::fs::PermissionsExt;
+    let mut restore = vec![(keep.to_path_buf(), 0o700)];
+    let mut targets = vec![db_path.to_path_buf()];
+    for suffix in ["-wal", "-shm"] {
+        let mut sidecar = db_path.as_os_str().to_os_string();
+        sidecar.push(suffix);
+        let sidecar_path = PathBuf::from(sidecar);
+        if sidecar_path.exists() {
+            targets.push(sidecar_path);
+        }
+    }
+    for file in &targets {
+        fs::set_permissions(file, fs::Permissions::from_mode(0o400)).unwrap();
+        restore.push((file.clone(), 0o600));
+    }
+    fs::set_permissions(keep, fs::Permissions::from_mode(0o500)).unwrap();
+    RestorePerms(restore)
+}
+
+#[cfg(unix)]
+#[test]
+fn t9_ps_readonly_sandbox_shows_recorded_and_scanned_children_without_persisting() {
+    if unsafe { libc::geteuid() == 0 } {
+        return;
+    }
+    let fx = Fx::new(&[]);
+    fx.viewer_leads();
+    fx.child("recorded-1", "Recorded one", WORKING);
+    fx.child("recorded-2", "Recorded two", QUIET);
+
+    // Also stage a third scan-discovered Claude subagent on disk without calling scan_claude.
+    let proj = fx.home.path().join(".claude/projects/proj");
+    let subagents = proj.join(VIEWER).join("subagents");
+    fs::create_dir_all(&subagents).unwrap();
+    fs::write(proj.join(format!("{VIEWER}.jsonl")), "{}\n").unwrap();
+    fs::write(
+        subagents.join("agent-scanned-3.meta.json"),
+        json!({
+            "agentType": "Explore",
+            "description": "Scanned three",
+            "model": "claude-opus-5-5",
+            "spawnDepth": 1,
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let db_path = store::default_path(fx.keep());
+    let _restore = chmod_keep_readonly(fx.keep(), &db_path);
+
+    let run_probe = |args: &[&str]| -> Output {
+        #[cfg(target_os = "macos")]
+        {
+            let csr_dir = fx
+                .home
+                .path()
+                .canonicalize()
+                .unwrap()
+                .join(".claude-self-reflect");
+            let profile = fx.home.path().join("deny.sb");
+            fs::write(
+                &profile,
+                format!(
+                    "(version 1)\n(allow default)\n(deny file-write* (subpath \"{}\"))\n",
+                    csr_dir.display()
+                ),
+            )
+            .unwrap();
+            let mut cmd = Command::new("/usr/bin/sandbox-exec");
+            cmd.arg("-f")
+                .arg(&profile)
+                .arg(env!("CARGO_BIN_EXE_csr-engine"));
+            cmd.env("HOME", fx.home.path())
+                .env("CODEX_HOME", fx.home.path().join(".codex"))
+                .env_remove("CLAUDE_CONFIG_DIR")
+                .env_remove("CSR_BRIDGE_RUN")
+                .env_remove("CSR_NO_BRIDGE")
+                .env_remove("CLAUDE_CODE_SESSION_ID")
+                .current_dir(&fx.repo)
+                .args(["companion", "bridge"])
+                .args(args)
+                .output()
+                .unwrap()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Command::new(env!("CARGO_BIN_EXE_csr-engine"))
+                .env("HOME", fx.home.path())
+                .env("CODEX_HOME", fx.home.path().join(".codex"))
+                .env_remove("CLAUDE_CONFIG_DIR")
+                .env_remove("CSR_BRIDGE_RUN")
+                .env_remove("CSR_NO_BRIDGE")
+                .env_remove("CLAUDE_CODE_SESSION_ID")
+                .current_dir(&fx.repo)
+                .args(["companion", "bridge"])
+                .args(args)
+                .output()
+                .unwrap()
+        }
+    };
+    use std::process::Output;
+
+    for args in [
+        &["status"][..],
+        &["team"][..],
+        &["brief"][..],
+        &["lead", "elect"][..],
+    ] {
+        let out = run_probe(args);
+        assert!(
+            out.status.success(),
+            "{args:?} failed under sandbox: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    let ps_out = run_probe(&["ps", "--json"]);
+    assert!(
+        ps_out.status.success(),
+        "ps --json failed under sandbox: {}",
+        String::from_utf8_lossy(&ps_out.stderr)
+    );
+    let rows: Vec<Value> = serde_json::from_slice::<Value>(&ps_out.stdout)
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .clone();
+    let sub_ids: BTreeSet<String> = rows
+        .iter()
+        .filter(|r| r["kind"] == "subagent")
+        .filter_map(|r| r["agent_id"].as_str().map(str::to_owned))
+        .collect();
+    for expected in ["recorded-1", "recorded-2", "scanned-3"] {
+        assert!(
+            sub_ids.contains(expected),
+            "missing child {expected} in sandboxed ps output: {rows:?}"
+        );
+    }
+
+    drop(_restore);
+    let persisted: i64 = rusqlite::Connection::open(&db_path)
+        .unwrap()
+        .query_row("SELECT COUNT(*) FROM bridge_agents", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(
+        persisted, 2,
+        "scan-discovered child must be merged in memory without persisting"
+    );
+}
+
 // S2b: background tasks, who leads, header words, whose peer it is.
 
 const SECRET: &str = "SECRET_TOKEN_123";

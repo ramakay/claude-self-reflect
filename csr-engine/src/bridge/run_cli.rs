@@ -447,7 +447,7 @@ pub(super) fn run_with_message_io(
             // Subagents print after the runs. They are built here and never enter `ps_rows()`,
             // so nothing that counts live runs can see one.
             let children =
-                crate::companion::bridge_view::children::ps_rows(keep, super::store::now_secs());
+                crate::companion::bridge_view::children::ps_rows(keep, super::store::now_secs())?;
             for row in &rows {
                 if !as_json {
                     println!(
