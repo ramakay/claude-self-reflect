@@ -1192,3 +1192,35 @@ fn brief_take_verdict_with_cold_claude_peer_does_zero_transcript_walks() {
         "cold Verdict::Take brief must not read transcripts"
     );
 }
+
+#[test]
+fn brief_take_verdict_with_gone_claude_lead_does_zero_transcript_walks() {
+    let r = Room::new();
+    let me = r.origin(Provider::Codex, "codex-take-0001");
+    r.join(&me, Mode::Interactive, Some(r.now));
+    let gone = r.origin(Provider::Claude, "c01d1000-0000-0000-0000-000000000099");
+    // Older records can lack a model and have no usage file.
+    r.record(&gone, true, false, "", "interactive");
+
+    super::super::team::reset_transcript_counters();
+    lead::identity::MODEL_TRANSCRIPT_WALKS.set(0);
+    let data = view(&r.keep, &r.db, ROOM, &me, Mode::Interactive, r.now)
+        .unwrap()
+        .expect("brief view");
+    assert_eq!(data.verdict, Verdict::Take);
+    let lead = data.lead.as_ref().expect("the gone lead is still shown");
+    assert_eq!(lead.standing, Standing::Gone);
+    assert_eq!(lead.who.label, "Claude Code");
+    assert!(render(&data).contains("Lead: claude-c01d (Claude Code, c01d1000), gone"));
+    assert_eq!(
+        lead::identity::MODEL_TRANSCRIPT_WALKS.get(),
+        0,
+        "rendering the gone lead must not discover a model transcript"
+    );
+    let (walks, reads, _) = super::super::team::transcript_counters();
+    assert_eq!(
+        walks, 0,
+        "rendering the gone lead must not find title transcripts"
+    );
+    assert_eq!(reads, 0, "rendering the gone lead must not read titles");
+}

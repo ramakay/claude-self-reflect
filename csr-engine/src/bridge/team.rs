@@ -1043,9 +1043,23 @@ fn roster_with_walk(
                     .is_none_or(|pid| scope::is_agent_process_alive(pid, p.agent_started_at))
         })
         .collect();
-    let lead = lead::room_roles(keep, room)
-        .0
-        .map(|info| (info.origin, info.model));
+    let lead = if allow_walk {
+        lead::room_roles(keep, room)
+            .0
+            .map(|info| (info.origin, info.model))
+    } else if scope::is_enabled(keep) {
+        lead::record(keep, room).ok().flatten().map(|record| {
+            let origin = record.lead;
+            let model = (origin.provider == Provider::Claude)
+                .then(|| lead::identity::claude_model_from_usage_cache(keep, &origin.session))
+                .flatten()
+                .or_else(|| record.info.and_then(|info| info.model))
+                .or_else(|| lead::identity::load(db, &origin).ok()?.model);
+            (origin, model)
+        })
+    } else {
+        None
+    };
     let codex = codex_ctx(db, room, now);
     let runs = run_state::list(keep)
         .unwrap_or_default()

@@ -121,6 +121,15 @@ pub(crate) fn recover_claude_from_usage(keep: &Path, session: &str) -> Option<St
         .and_then(safe_model)
 }
 
+/// Model recorded in the usage cache, without discovering a transcript.
+pub(in crate::bridge) fn claude_model_from_usage_cache(
+    keep: &Path,
+    session: &str,
+) -> Option<String> {
+    recover_claude_from_usage(keep, session)
+        .filter(|model| has_family(model) || model.starts_with("claude-"))
+}
+
 /// How much of a transcript's end is read for its newest assistant facts.
 const TAIL_BYTES: u64 = 512 * 1024;
 
@@ -221,8 +230,16 @@ type TailKey = (PathBuf, String);
 static TAIL_READS: std::sync::Mutex<BTreeMap<TailKey, TailRead>> =
     std::sync::Mutex::new(BTreeMap::new());
 
+#[cfg(test)]
+std::thread_local! {
+    pub(in crate::bridge) static MODEL_TRANSCRIPT_WALKS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
 /// The session's transcript file: the first project folder that holds `<session>.jsonl`.
 fn find_transcript(keep: &Path, session: &str) -> Option<PathBuf> {
+    #[cfg(test)]
+    MODEL_TRANSCRIPT_WALKS.with(|c| c.set(c.get() + 1));
     projects_dirs(keep)
         .into_iter()
         .filter(|d| d.is_dir())
@@ -355,7 +372,7 @@ pub(super) fn recover_claude_with_keep(
     Ok(found)
 }
 
-pub(super) fn load(db: &BridgeStore, origin: &Origin) -> Result<LeadInfo> {
+pub(in crate::bridge) fn load(db: &BridgeStore, origin: &Origin) -> Result<LeadInfo> {
     let model: Option<String> = db.with_conn(|c| {
         Ok(c.query_row(
             "SELECT model FROM bridge_session_models WHERE session=?",

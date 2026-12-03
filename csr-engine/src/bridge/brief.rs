@@ -533,7 +533,7 @@ pub(crate) fn view(
     };
     let lead = view.as_ref().map(|v| {
         let label = if v.origin.provider == Provider::Claude && !v.label.contains('(') {
-            lead::current_claude_model(keep, &v.origin.session)
+            lead::identity::claude_model_from_usage_cache(keep, &v.origin.session)
                 .map(|m| lead::label(Provider::Claude, Some(&m)))
                 .unwrap_or_else(|| clean(&v.label))
         } else {
