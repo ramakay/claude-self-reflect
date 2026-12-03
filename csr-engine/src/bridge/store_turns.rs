@@ -179,33 +179,56 @@ impl BridgeStore {
         reply: Option<&str>,
         now: f64,
     ) -> Result<()> {
-        self.with_conn(|conn| {
+        let resolved_key = self.with_conn(|conn| {
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            tx.execute(
-                "UPDATE bridge_turns
-                 SET ended_at = ?4, running_tool = NULL,
-                     updated_at = MAX(updated_at, ?4), revision = revision + 1
-                 WHERE room = ?1 AND session = ?2 AND key != ?3
-                   AND ended_at IS NULL AND (started_at IS NULL OR started_at <= ?4)",
-                params![room, origin.session, key, now],
+            let key_existed: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM bridge_turns WHERE room = ?1 AND session = ?2 AND key = ?3)",
+                params![room, origin.session, key],
+                |r| r.get(0),
             )?;
-            tx.execute(
-                "INSERT INTO bridge_turns (room, session, key, provider, ended_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?5)
-                 ON CONFLICT(room, session, key) DO UPDATE SET
-                   ended_at = excluded.ended_at, running_tool = NULL,
-                   updated_at = MAX(bridge_turns.updated_at, excluded.updated_at),
-                   revision = revision + 1
-                 WHERE (bridge_turns.ended_at IS NULL OR excluded.ended_at < bridge_turns.ended_at)
-                   AND (bridge_turns.started_at IS NULL OR excluded.ended_at >= bridge_turns.started_at)",
-                params![room, origin.session, key, origin.provider.as_str(), now],
-            )?;
+            let matched_open: Option<(i64, String)> = if origin.provider == Provider::Agy && !key_existed {
+                tx.query_row(
+                    "SELECT id, key FROM bridge_turns
+                     WHERE room = ?1 AND session = ?2 AND provider = 'agy'
+                       AND ended_at IS NULL AND (started_at IS NULL OR started_at <= ?3)
+                     ORDER BY COALESCE(started_at, updated_at) DESC, id DESC
+                     LIMIT 1",
+                    params![room, origin.session, now],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?
+            } else {
+                None
+            };
+            let resolved_key = if let Some((open_id, open_key)) = matched_open {
+                tx.execute(
+                    "UPDATE bridge_turns
+                     SET ended_at = ?2, running_tool = NULL,
+                         updated_at = MAX(updated_at, ?2), revision = revision + 1
+                     WHERE id = ?1",
+                    params![open_id, now],
+                )?;
+                open_key
+            } else {
+                tx.execute(
+                    "INSERT INTO bridge_turns (room, session, key, provider, ended_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?5)
+                     ON CONFLICT(room, session, key) DO UPDATE SET
+                       ended_at = excluded.ended_at, running_tool = NULL,
+                       updated_at = MAX(bridge_turns.updated_at, excluded.updated_at),
+                       revision = revision + 1
+                     WHERE (bridge_turns.ended_at IS NULL OR excluded.ended_at < bridge_turns.ended_at)
+                       AND (bridge_turns.started_at IS NULL OR excluded.ended_at >= bridge_turns.started_at)",
+                    params![room, origin.session, key, origin.provider.as_str(), now],
+                )?;
+                key.to_owned()
+            };
             prune(&tx, now)?;
             tx.commit()?;
-            Ok(())
+            Ok(resolved_key)
         })?;
         if let Some(reply) = reply {
-            self.record_turn_reply(room, origin, key, reply, now)?;
+            self.record_turn_reply(room, origin, &resolved_key, reply, now)?;
         }
         Ok(())
     }

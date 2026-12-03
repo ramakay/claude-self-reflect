@@ -944,3 +944,74 @@ fn h5_launcher_keeps_control_after_lead_moves_and_ps_labels_launcher() {
         Some(a.session.as_str())
     );
 }
+
+#[test]
+fn h3_review_late_finish_turn_preserves_newer_open_turn_and_agy_closes_single_open() {
+    let h = Harness::new();
+    let sql = rusqlite::Connection::open(store::default_path(&h.keep)).unwrap();
+    let ended = |sid: &str, key: &str| -> Option<f64> {
+        sql.query_row(
+            "SELECT ended_at FROM bridge_turns WHERE room = ?1 AND session = ?2 AND key = ?3",
+            [&h.room, sid, key],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+
+    // Claude: A ended, B open, late finish_turn(A) must keep B open.
+    let claude = h.origin(Provider::Claude, "h3-r2-claude");
+    h.join_live(&claude, store::Mode::Interactive, h.now - 30.);
+    h.db.begin_turn(&h.room, &claude, "turn-a", Some("A"), h.now - 30.)
+        .unwrap();
+    h.db.finish_turn(&h.room, &claude, "turn-a", Some("done A"), h.now - 25.)
+        .unwrap();
+    h.db.begin_turn(&h.room, &claude, "turn-b", Some("B"), h.now - 10.)
+        .unwrap();
+    h.db.finish_turn(&h.room, &claude, "turn-a", None, h.now)
+        .unwrap();
+    assert!(
+        ended(&claude.session, "turn-b").is_none(),
+        "late finish_turn(A) must keep live turn B open for Claude"
+    );
+    assert!(super::super::standing::active_turns(&h.db, &h.room, h.now)
+        .unwrap()
+        .contains(&claude.session));
+
+    // Agy: A already exists (ended), B open, late finish_turn(A) must keep B open.
+    let agy = h.origin(Provider::Agy, "h3-r2-agy");
+    h.join_live(&agy, store::Mode::Interactive, h.now - 30.);
+    h.db.begin_turn(&h.room, &agy, "agy-a", Some("A"), h.now - 30.)
+        .unwrap();
+    h.db.finish_turn(&h.room, &agy, "agy-a", Some("done A"), h.now - 25.)
+        .unwrap();
+    h.db.begin_turn(&h.room, &agy, "agy-b", Some("B"), h.now - 10.)
+        .unwrap();
+    h.db.finish_turn(&h.room, &agy, "agy-a", None, h.now)
+        .unwrap();
+    assert!(
+        ended(&agy.session, "agy-b").is_none(),
+        "late finish_turn(A) must keep live turn B open for Agy"
+    );
+
+    // Agy mismatched fallback key closes ONLY the single newest open turn started <= now.
+    let agy2 = h.origin(Provider::Agy, "h3-r2-agy2");
+    h.join_live(&agy2, store::Mode::Interactive, h.now - 30.);
+    h.db.begin_turn(&h.room, &agy2, "t2", Some("newer"), h.now - 10.)
+        .unwrap();
+    sql.execute(
+        "INSERT INTO bridge_turns (room, session, key, provider, started_at, updated_at)
+         VALUES (?1, ?2, 't1', 'agy', ?3, ?3)",
+        rusqlite::params![&h.room, &agy2.session, h.now - 30.],
+    )
+    .unwrap();
+    h.db.finish_turn(&h.room, &agy2, "turn:fallback", Some("done"), h.now)
+        .unwrap();
+    assert!(
+        ended(&agy2.session, "t2").is_some(),
+        "agy mismatched-key Stop must close the newest open turn (t2)"
+    );
+    assert!(
+        ended(&agy2.session, "t1").is_none(),
+        "agy mismatched-key Stop must close at most one open turn, leaving older t1 open"
+    );
+}
