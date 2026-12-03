@@ -256,13 +256,12 @@ impl AgyHookInput {
     fn workspace(&self) -> Option<&str> {
         self.cwd
             .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .filter(|s| !s.trim().is_empty())
             .or_else(|| {
                 let [only] = self.workspace_paths.as_slice() else {
                     return None;
                 };
-                Some(only.trim()).filter(|s| !s.is_empty())
+                (!only.trim().is_empty()).then_some(only.as_str())
             })
     }
 }

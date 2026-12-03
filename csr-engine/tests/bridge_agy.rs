@@ -927,10 +927,11 @@ fn agy_worker_outside_repo_joins_parent_room_and_gets_brief() {
     let tmp = tempfile::tempdir().unwrap();
     let keep = tmp.path().join("keep");
     let repo_a = tmp.path().join("repo-a");
-    let repo_b = tmp.path().join("repo-b");
+    let repo_b = tmp.path().join("repo ");
     let outside = tmp.path().join("outside");
     fs::create_dir_all(&repo_a).unwrap();
     fs::create_dir_all(&repo_b).unwrap();
+    fs::create_dir_all(tmp.path().join("repo")).unwrap();
     fs::create_dir_all(&outside).unwrap();
     init_git_repo(&repo_a);
     init_git_repo(&repo_b);
@@ -1092,24 +1093,31 @@ fn agy_worker_outside_repo_joins_parent_room_and_gets_brief() {
     .unwrap();
     assert!(store.session_by_id("agy-reused").unwrap().is_none());
 
-    // (e) Worker cwd inside another git repo -> joins that repo's room, not parent's room.
-    let repo_b_in = AgyHookInput {
-        conversation_id: Some("agy-repo-b".into()),
-        cwd: Some(repo_b.to_string_lossy().into_owned()),
-        ..Default::default()
-    };
-    handle_hook_with_chain(
-        &keep,
-        "session-start",
-        &repo_b_in,
-        &matching_chain,
-        &mut Vec::new(),
-        now + 4.,
-    )
-    .unwrap();
-    let repo_b_row = store.session_by_id("agy-repo-b").unwrap().unwrap();
-    assert_eq!(repo_b_row.room, room_b);
-    assert_eq!(repo_b_row.worktree, wt_b);
+    // (e) Both hook path fields must resolve the Git repo with the trailing space.
+    let repo_b_path = repo_b.to_string_lossy().into_owned();
+    for (sid, cwd, workspace_paths) in [
+        ("agy-repo-b-cwd", Some(repo_b_path.clone()), Vec::new()),
+        ("agy-repo-b-workspace", None, vec![repo_b_path]),
+    ] {
+        let input = AgyHookInput {
+            conversation_id: Some(sid.into()),
+            cwd,
+            workspace_paths,
+            ..Default::default()
+        };
+        handle_hook_with_chain(
+            &keep,
+            "session-start",
+            &input,
+            &matching_chain,
+            &mut Vec::new(),
+            now + 4.,
+        )
+        .unwrap();
+        let row = store.session_by_id(sid).unwrap().unwrap();
+        assert_eq!(row.room, room_b, "{sid}");
+        assert_eq!(row.worktree, wt_b, "{sid}");
+    }
 
     // Consent check: agy disabled in bridge.json -> nothing joins.
     scope::set_enabled(&keep, true, "test", &[Provider::Claude]).unwrap();
