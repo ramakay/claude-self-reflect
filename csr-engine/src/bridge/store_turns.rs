@@ -187,6 +187,15 @@ impl BridgeStore {
                 |r| r.get(0),
             )?;
             let matched_open: Option<(i64, String)> = if origin.provider == Provider::Agy && !key_existed {
+                // Reserve this fallback once, even if a replay sees a different open turn.
+                // A stop-only row has no prompt or start and expires with the turn ledger.
+                if tx.execute(
+                    "INSERT OR IGNORE INTO bridge_turns (room, session, key, provider, ended_at, updated_at)
+                     VALUES (?1, ?2, 'agy-stop:' || ?3, 'agy', ?4, ?4)",
+                    params![room, origin.session, key, now],
+                )? == 0 {
+                    return Ok(None);
+                }
                 tx.query_row(
                     "SELECT id, key FROM bridge_turns
                      WHERE room = ?1 AND session = ?2 AND provider = 'agy'
@@ -225,9 +234,9 @@ impl BridgeStore {
             };
             prune(&tx, now)?;
             tx.commit()?;
-            Ok(resolved_key)
+            Ok(Some(resolved_key))
         })?;
-        if let Some(reply) = reply {
+        if let (Some(reply), Some(resolved_key)) = (reply, resolved_key) {
             self.record_turn_reply(room, origin, &resolved_key, reply, now)?;
         }
         Ok(())

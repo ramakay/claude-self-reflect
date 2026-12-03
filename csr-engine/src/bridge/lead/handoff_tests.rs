@@ -974,6 +974,50 @@ fn h5_launcher_keeps_control_after_lead_moves_and_ps_labels_launcher() {
 }
 
 #[test]
+fn replayed_unmatched_agy_stop_leaves_the_next_turn_open() {
+    let h = Harness::new();
+    let worker = h.origin(Provider::Agy, "agy-stop-replay");
+    h.join_live(&worker, store::Mode::Interactive, h.now);
+    let peer = h.origin(Provider::Claude, "reply-reader");
+    h.join_live(&peer, store::Mode::Interactive, h.now);
+    let stop = |at| {
+        h.db.finish_turn(&h.room, &worker, "turn:123", Some("Finished A"), at)
+            .unwrap();
+    };
+    h.db.begin_turn(&h.room, &worker, "a", Some("first"), h.now)
+        .unwrap();
+    stop(h.now + 1.);
+    assert!(h
+        .db
+        .open_turn_key(&h.room, &worker.session)
+        .unwrap()
+        .is_none());
+    h.db.begin_turn(&h.room, &worker, "b", Some("second"), h.now + 2.)
+        .unwrap();
+    stop(h.now + 3.);
+    assert_eq!(
+        h.db.open_turn_key(&h.room, &worker.session)
+            .unwrap()
+            .as_deref(),
+        Some("b")
+    );
+    let (_, card) =
+        h.db.pane_room_snapshot(&h.room, None, 20, h.now + 4.)
+            .unwrap();
+    let replies: Vec<_> = card
+        .turns
+        .iter()
+        .flat_map(|t| {
+            t.items
+                .iter()
+                .filter(|v| v.item.is_peer_reply())
+                .map(|_| t.prompt.as_deref())
+        })
+        .collect();
+    assert_eq!(replies, [Some("first")]);
+}
+
+#[test]
 fn h3_review_late_finish_turn_preserves_newer_open_turn_and_agy_closes_single_open() {
     let h = Harness::new();
     let sql = rusqlite::Connection::open(store::default_path(&h.keep)).unwrap();
