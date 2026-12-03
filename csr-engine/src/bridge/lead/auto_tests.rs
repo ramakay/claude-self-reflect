@@ -513,7 +513,10 @@ fn t4_challenge_respects_min_term_and_moves_when_challenger_outranks_after_900s(
     // Inside min_term (600s < 900s): incumbent keeps the lead.
     room.tick(600.);
     assert_eq!(room.state().lead, room.lead);
-    // Past min_term (901s >= 900s): challenge succeeds.
+    // Past min_term (901s >= 900s) with an active challenger: challenge succeeds.
+    room.db
+        .touch_session(&codex.session, None, None, room.now + 600.)
+        .unwrap();
     room.tick(901.);
     assert_eq!(room.state().lead, codex);
 }
@@ -705,6 +708,9 @@ fn two_claude_sessions_auto_handoff_names_both_by_pane_name_and_short_id() {
     room.db
         .note_presence(&challenger.session, store::Mode::Interactive, true, later)
         .unwrap();
+    room.db
+        .touch_session(&challenger.session, None, None, later)
+        .unwrap();
     let resets = later + 86400.;
     fs::write(
         room.keep.join("usage-history.jsonl"),
@@ -792,6 +798,9 @@ fn prompt_submit_handoff_tells_winner_and_loser_in_you_words() {
     let later = room.now + 510. * 60.;
     room.db
         .note_presence(&challenger.session, store::Mode::Interactive, true, later)
+        .unwrap();
+    room.db
+        .touch_session(&challenger.session, None, None, later)
         .unwrap();
     let resets = later + 86400.;
     fs::write(
@@ -1011,7 +1020,7 @@ fn private_session_title_is_withheld_from_published_lead_move_and_kept_in_brief(
 }
 
 #[test]
-fn failed_flush_preserves_winner_and_loser_notices_for_next_prompt() {
+fn failed_flush_consumes_winner_claim_and_retries_loser_notice_on_next_prompt() {
     let room = Room::new();
     let sessions_dir = room._home.path().join(".claude/sessions");
     fs::create_dir_all(&sessions_dir).unwrap();
@@ -1040,6 +1049,9 @@ fn failed_flush_preserves_winner_and_loser_notices_for_next_prompt() {
     room.db
         .note_presence(&challenger.session, store::Mode::Interactive, true, later)
         .unwrap();
+    room.db
+        .touch_session(&challenger.session, None, None, later)
+        .unwrap();
     let resets = later + 86400.;
     fs::write(
         room.keep.join("usage-history.jsonl"),
@@ -1060,7 +1072,7 @@ fn failed_flush_preserves_winner_and_loser_notices_for_next_prompt() {
     assert_eq!(room.state().lead, challenger);
     assert!(room.state().pending);
 
-    // Winner failed flush must not consume `pending` or mark briefed.
+    // The winner's term is claimed before output. A failed flush does not mark it briefed.
     let mut attempted = Vec::new();
     let winner_ok = crate::bridge::brief::deliver_once(
         &room.keep,
@@ -1076,33 +1088,32 @@ fn failed_flush_preserves_winner_and_loser_notices_for_next_prompt() {
     );
     assert!(!winner_ok);
     assert_eq!(attempted.len(), 1);
-    assert!(
-        room.state().pending,
-        "failed winner flush must leave pending=true"
-    );
+    assert!(attempted[0].starts_with("You are now the lead of this room (term 1, since "));
+    assert!(!room.state().pending);
     assert!(
         !room.db.briefed(&challenger.session).unwrap(),
         "failed winner flush must leave briefed=false"
     );
 
-    // Next prompt with flush=true delivers winner handoff and clears `pending`.
-    let mut winner_out = Vec::new();
-    assert!(crate::bridge::brief::deliver_once(
-        &room.keep,
-        &room.db,
-        &room.key,
-        &challenger,
-        store::Mode::Interactive,
-        later + 20.,
-        |block| {
-            winner_out.push(block.to_owned());
-            true
-        },
-    ));
-    assert_eq!(winner_out.len(), 1);
-    assert!(winner_out[0].starts_with("You are now the lead of this room (term 1, since "));
-    assert!(!room.state().pending);
-    assert!(room.db.briefed(&challenger.session).unwrap());
+    assert!(!inject(&room.keep, &room.key, &challenger, |_| panic!(
+        "claimed winner handoff replayed"
+    )));
+
+    // A demotion must acquire the same recipient lock and room claim as a winner handoff.
+    let recipient = recipient_delivery_lock(&room.keep, &room.lead.session)
+        .unwrap()
+        .unwrap();
+    let try_locked = || {
+        assert!(!inject(&room.keep, &room.key, &room.lead, |_| panic!(
+            "demotion written without its claim"
+        )));
+        assert_eq!(room.state().demoted_notices.len(), 1);
+    };
+    try_locked();
+    fs2::FileExt::unlock(&recipient).unwrap();
+    let guard = room_lock(&room.keep, &room.key, false).unwrap();
+    try_locked();
+    fs2::FileExt::unlock(&guard).unwrap();
 
     // Loser failed flush must not consume its demotion notice or mark briefed.
     let loser_ok = crate::bridge::brief::deliver_once(

@@ -37,8 +37,8 @@ fn ps_json(fx: &Fx) -> Vec<Value> {
         .clone()
 }
 
-/// One live Codex run in the room, written the way `bridge run` leaves it.
-fn live_run(fx: &Fx) {
+/// One Codex run launched by the viewer.
+fn write_run(fx: &Fx, state: &str) {
     let proc = scope::proc_info(std::process::id()).unwrap();
     let dir = fx.home.path().join("run");
     fs::create_dir(&dir).unwrap();
@@ -47,7 +47,8 @@ fn live_run(fx: &Fx) {
         "id": RUN, "lane": "sol", "worktree": fx.repo, "directory": dir, "label": "BRX2",
         "room": fx.room, "lead": fx.origin(VIEWER), "task_key": "fixture",
         "conversation": "peer-codex", "provider": "codex", "model": "", "created": fx.now - 2400.,
-        "pid": proc.pid, "start": proc.started_at_us, "argv": "", "state": "running",
+        "pid": if state == "running" { proc.pid } else { 0 }, "start": proc.started_at_us,
+        "argv": "", "state": state,
         "detail": "", "last_item": "", "grants": [], "before": [], "after": [], "attempt": 1
     });
     for path in [
@@ -63,10 +64,30 @@ fn live_run(fx: &Fx) {
 }
 
 #[test]
+fn ps_names_the_launcher_of_a_run_finished_before_the_room_transfer() {
+    let fx = Fx::new(&[("next-lead", Provider::Claude)]);
+    fx.viewer_leads();
+    write_run(&fx, "done");
+    fx.set_lead("next-lead");
+
+    let out = cli(&fx, &["ps"]);
+    assert!(out.status.success(), "{out:?}");
+    let text = String::from_utf8(out.stdout).unwrap();
+    let row = text.lines().find(|line| line.contains(RUN)).unwrap();
+    let (_, lead) = row.split_once(" lead=").unwrap_or_else(|| panic!("{row}"));
+    let session = lead
+        .split_whitespace()
+        .take_while(|word| !word.contains('='))
+        .last();
+    assert_eq!(session, Some(VIEWER), "{row}");
+    assert!(!row.contains(" room_lead="), "{row}");
+}
+
+#[test]
 fn t9_ps_lists_children_after_the_runs_and_leaves_run_rows_alone() {
     let fx = Fx::new(&[]);
     fx.viewer_leads();
-    live_run(&fx);
+    write_run(&fx, "running");
     let before = ps_json(&fx);
     assert_eq!(before.len(), 1, "{before:?}");
     assert!(
@@ -128,7 +149,7 @@ fn t9_ps_lists_children_after_the_runs_and_leaves_run_rows_alone() {
 #[test]
 fn t9_ps_with_no_database_prints_the_runs_and_creates_nothing() {
     let fx = Fx::new(&[]);
-    live_run(&fx);
+    write_run(&fx, "running");
     let db = store::default_path(fx.keep());
     for suffix in ["", "-wal", "-shm"] {
         let mut name = db.clone().into_os_string();
@@ -143,7 +164,7 @@ fn t9_ps_with_no_database_prints_the_runs_and_creates_nothing() {
 #[test]
 fn t9_ps_keeps_run_output_when_the_child_database_is_locked() {
     let fx = Fx::new(&[]);
-    live_run(&fx);
+    write_run(&fx, "running");
     fx.child("locked-child", "Child behind the lock", WORKING);
     let mut text_cmd = cli_command(&fx, &["ps"]);
     let mut json_cmd = cli_command(&fx, &["ps", "--json"]);

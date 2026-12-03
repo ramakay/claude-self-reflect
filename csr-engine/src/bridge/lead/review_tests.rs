@@ -219,25 +219,36 @@ fn recent_heartbeat_keeps_an_old_turn_active() {
     assert!(r.idle().is_err(), "recent heartbeat must refuse takeover");
 }
 #[test]
-fn delivery_clears_pending_only_after_the_hook_flushes() {
+fn manual_take_claims_before_output_and_restores_pending_on_a_failed_flush() {
+    // Manual take claims the term under the room lock before it prints; a failed flush
+    // restores pending for the same live term, a successful one leaves it cleared.
     let r = Room::new();
-    let mut saw_pending = false;
+    let (caller, chain) = r.taker();
+    let deliver = |flush| {
+        take_and_deliver(&r.keep, &r.projects, &r.db, &caller, &chain, true, |_| {
+            assert!(!record(&r.keep, &r.key).unwrap().unwrap().pending);
+            flush
+        })
+        .unwrap()
+    };
+    assert!(!deliver(false));
+    assert!(record(&r.keep, &r.key).unwrap().unwrap().pending);
+    assert!(deliver(true));
+    assert!(!record(&r.keep, &r.key).unwrap().unwrap().pending);
+}
+
+#[test]
+fn a_claim_is_persisted_before_the_hook_writes() {
+    let r = Room::new();
+    let mut saw_pending = None;
     assert!(!inject(&r.keep, &r.key, &r.lead, |_| {
-        saw_pending = record(&r.keep, &r.key).unwrap().unwrap().pending;
+        saw_pending = Some(record(&r.keep, &r.key).unwrap().unwrap().pending);
         false
     }));
-    assert!(saw_pending, "pending must stay set before flush");
-    assert!(
-        record(&r.keep, &r.key).unwrap().unwrap().pending,
-        "failed flush must keep pending=true"
-    );
-
-    saw_pending = false;
-    assert!(inject(&r.keep, &r.key, &r.lead, |_| {
-        saw_pending = record(&r.keep, &r.key).unwrap().unwrap().pending;
-        true
-    }));
-    assert!(saw_pending, "pending is cleared after flush, not before");
+    assert_eq!(saw_pending, Some(false));
+    assert!(!inject(&r.keep, &r.key, &r.lead, |_| panic!(
+        "claimed term replayed"
+    )));
     assert!(!record(&r.keep, &r.key).unwrap().unwrap().pending);
 }
 

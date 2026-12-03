@@ -1028,6 +1028,60 @@ impl Room {
 }
 
 #[test]
+fn quiet_open_turn_on_a_shared_codex_host_blocks_plain_take() {
+    use crate::bridge::{lead::candidates, team};
+
+    let r = Room::new(true);
+    let host = Daemon::start();
+    let lead = r.origin(Provider::Codex, "quiet-shared-codex");
+    let age = 30. * MIN;
+    let started = r.now - age;
+    r.daemon_lead(&host, &lead, age);
+    lead::observe_model(&r.db, &lead, Some("gpt-6.2-astra")).unwrap();
+    r.db.begin_turn(ROOM, &lead, "quiet", Some("long tool"), started)
+        .unwrap();
+    let taker = r.taker("interactive-taker", Mode::Interactive);
+
+    let (_, pane) =
+        r.db.pane_room_snapshot(ROOM, Some(&lead.session), 20, r.now)
+            .unwrap();
+    assert_eq!(pane.activity[&lead.session].working_since, Some(started));
+    let team = team::roster(&r.keep, &r.db, ROOM, team::Viewer::default(), r.now).unwrap();
+    assert!(team
+        .iter()
+        .any(|m| m.session == lead.session && m.state == "busy"));
+    let candidates = candidates::gather(
+        &r.keep,
+        &r.db,
+        ROOM,
+        None,
+        &lead::policy::Policy::load(&r.keep).unwrap(),
+        &candidates::GatherOpts {
+            now: r.now,
+            automatic: true,
+            include_incumbent: true,
+            exclude_sessions: &[],
+            exclude_seat_lanes: &[],
+        },
+    )
+    .unwrap();
+    let incumbent = candidates
+        .iter()
+        .find(|c| c.origin.as_ref() == Some(&lead))
+        .unwrap();
+    assert!(incumbent.filters.can_turn.is_ok());
+    let err = r
+        .take(&taker, false)
+        .expect_err("plain take displaced a lead with an active turn");
+    assert!(
+        err.to_string().contains("is leading and was active"),
+        "{err}"
+    );
+    assert_eq!(r.json()["lead"]["session"], lead.session);
+    r.take(&taker, true).expect("--force takes the active lead");
+}
+
+#[test]
 #[ignore = "needs CX codex_host on integration (and E step 2 standing)"]
 fn a_tui_on_the_shared_daemon_is_live_with_a_sign_of_life_in_thirty_minutes() {
     let r = Room::new(false);

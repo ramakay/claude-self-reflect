@@ -116,19 +116,6 @@ fn load_room_sessions(db: &BridgeStore, room: &str) -> Result<Vec<SessionRecord>
     })
 }
 
-fn active_turns(db: &BridgeStore, room: &str) -> Result<HashSet<String>> {
-    db.with_conn(|conn| {
-        let mut stmt = conn.prepare(
-            "SELECT DISTINCT session FROM bridge_turns
-             WHERE room = ?1 AND ended_at IS NULL",
-        )?;
-        let rows = stmt
-            .query_map([room], |r| r.get::<_, String>(0))?
-            .collect::<rusqlite::Result<HashSet<_>>>()?;
-        Ok(rows)
-    })
-}
-
 fn last_turn_times(db: &BridgeStore, room: &str) -> Result<HashMap<String, f64>> {
     db.with_conn(|conn| {
         let mut stmt = conn.prepare(
@@ -184,7 +171,7 @@ pub(crate) fn gather(
     let total_live_runs = live_non_seat_runs.len() as u32;
     let max_live_runs = cfg.map_or(4, |c| c.safety.max_live_runs as u32);
     let human_window_sid = db.human_window(room).ok().flatten().map(|(sid, _)| sid);
-    let active = active_turns(db, room).unwrap_or_default();
+    let active = standing::active_turns(db, room, opts.now).unwrap_or_default();
     let turn_times = last_turn_times(db, room).unwrap_or_default();
     let standing_view = lead_rec
         .as_ref()
@@ -272,11 +259,22 @@ pub(crate) fn gather(
         };
 
         let proc_chain = row.agent_pid.map(scope::ancestor_chain).unwrap_or_default();
+        let last_active = turn_times
+            .get(&row.session)
+            .copied()
+            .unwrap_or(row.last_seen)
+            .max(row.last_seen);
 
         let can_turn = match mode {
             Mode::Interactive => {
                 if !opts.automatic || active.contains(&row.session) {
                     Ok(())
+                } else if standing::session_idle_gone(last_active, opts.now) {
+                    Err(format!(
+                        "idle for {:.0} min (limit {:.0} min)",
+                        (opts.now - last_active).max(0.0) / 60.0,
+                        standing::IDLE_SECS / 60.0
+                    ))
                 } else {
                     let attended_limit = policy.election.attended_secs as f64;
                     let human_at = presence.and_then(|p| p.human_at);
@@ -319,11 +317,6 @@ pub(crate) fn gather(
             report::reading_for_model(cfg, keep, row.provider, facts.model.as_deref(), opts.now);
         let quota_filter = Ok(());
 
-        let last_active = turn_times
-            .get(&row.session)
-            .copied()
-            .unwrap_or(row.last_seen)
-            .max(row.last_seen);
         let cache_class = if row.provider == Provider::Claude {
             lease::claude_cache_class(keep, &row.session)
         } else {

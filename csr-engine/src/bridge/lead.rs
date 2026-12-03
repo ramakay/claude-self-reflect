@@ -19,6 +19,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+#[cfg(test)]
+mod handoff_tests;
 pub(super) mod identity;
 pub(crate) mod report;
 #[cfg(test)]
@@ -81,7 +83,7 @@ pub(super) struct RoomLead {
     #[serde(default)]
     observers: BTreeMap<String, LeadInfo>,
     #[serde(default)]
-    automatic: bool,
+    pub(super) automatic: bool,
     #[serde(default)]
     force_hold: bool,
     #[serde(default)]
@@ -109,6 +111,9 @@ pub(super) struct RoomLead {
     /// S12 part 3: sessions recently refused a lead command (session -> unix seconds).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(super) wanted: BTreeMap<String, f64>,
+    /// Distinct outcome when `pending` clears ("picked_up" or "cancelled_on_end").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) pending_outcome: Option<String>,
     /// S4: room-neutral announcement stored separately from the winner-directed handoff text.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub(super) announcement: String,
@@ -278,6 +283,32 @@ pub(super) fn room_lock(keep: &Path, room: &str, try_only: bool) -> Result<File>
         fs2::FileExt::lock_exclusive(&lock)?;
     }
     Ok(lock)
+}
+
+/// Bounded room lock for a hook claiming a handoff: one try plus at most one 2 ms retry.
+fn room_lock_fast(keep: &Path, room: &str) -> Result<File> {
+    let dir = keep.join("bridge-leads");
+    private::ensure_dir(&dir, keep)?;
+    let lock = run_state::lock(&path(keep, room).with_extension("lock"))?;
+    if let Err(first) = fs2::FileExt::try_lock_exclusive(&lock) {
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        fs2::FileExt::try_lock_exclusive(&lock).map_err(|_| {
+            anyhow::Error::from(first).context("Another lead operation is in progress.")
+        })?;
+    }
+    Ok(lock)
+}
+
+fn recipient_delivery_lock(keep: &Path, session: &str) -> Result<Option<File>> {
+    let dir = keep.join("bridge-leads").join("deliver");
+    private::ensure_dir(&dir, keep)?;
+    let hash = blake3::hash(session.as_bytes()).to_hex();
+    let lock = run_state::lock(&dir.join(format!("{hash}.lock")))?;
+    match fs2::FileExt::try_lock_exclusive(&lock) {
+        Ok(()) => Ok(Some(lock)),
+        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
+        Err(err) => Err(err.into()),
+    }
 }
 
 /// A child forked by another thread (gate commands, git, agy) holds a copy of a flock until it
@@ -470,6 +501,9 @@ thread_local! {
     /// one `cargo test` thread fenced the lead tests running beside it (CI 12-01).
     pub(super) static LEAD_TERM_ENV: std::cell::RefCell<Option<String>> =
         const { std::cell::RefCell::new(None) };
+    /// Test-only stand-in for `scope::bind_mcp` so multi-actor run-control tests can switch callers safely.
+    pub(super) static CALLER_OVERRIDE: std::cell::RefCell<Option<(String, Origin)>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// The seat's term fence, `CSR_LEAD_TERM`, as set by `launch` for a lead seat.
@@ -481,6 +515,37 @@ pub(super) fn lead_term_env() -> Option<String> {
     std::env::var("CSR_LEAD_TERM").ok()
 }
 
+pub(super) struct RunControl {
+    pub(super) term: u64,
+    pub(super) is_launcher: bool,
+}
+
+pub(super) fn launcher(keep: &Path, run: &Run) -> Origin {
+    if run.seat {
+        return run.lead.clone();
+    }
+    record(keep, &run.room)
+        .ok()
+        .flatten()
+        .and_then(|s| s.launchers.get(&run.id).cloned())
+        .unwrap_or_else(|| run.lead.clone())
+}
+
+fn check_term_fence(
+    hook_db: Option<&BridgeStore>,
+    room: &str,
+    state: Option<&RoomLead>,
+) -> Result<()> {
+    if let Some(raw_term) = lead_term_env().filter(|s| !s.trim().is_empty()) {
+        let env_term: u64 = raw_term.trim().parse().context("invalid CSR_LEAD_TERM")?;
+        let room_term = latest_room_term(hook_db, room, state);
+        if room_term > 0 && env_term != room_term {
+            bail!("This turn belongs to lead term {env_term}. The room is at term {room_term}.");
+        }
+    }
+    Ok(())
+}
+
 /// Existing shells can still operate legacy rooms. After a handoff, a
 /// supervisor command must come from the process enrolled as the new lead.
 pub(super) fn require_current(keep: &Path, room: &str) -> Result<Authority> {
@@ -490,13 +555,7 @@ pub(super) fn require_current(keep: &Path, room: &str) -> Result<Authority> {
         .exists()
         .then(|| BridgeStore::open_for_hook(&db_path).ok())
         .flatten();
-    if let Some(raw_term) = lead_term_env().filter(|s| !s.trim().is_empty()) {
-        let env_term: u64 = raw_term.trim().parse().context("invalid CSR_LEAD_TERM")?;
-        let room_term = latest_room_term(hook_db.as_ref(), room, state.as_ref());
-        if room_term > 0 && env_term != room_term {
-            bail!("This turn belongs to lead term {env_term}. The room is at term {room_term}.");
-        }
-    }
+    check_term_fence(hook_db.as_ref(), room, state.as_ref())?;
     if state.as_ref().is_none_or(|s| s.handoff.is_empty()) {
         let term = latest_room_term(hook_db.as_ref(), room, state.as_ref());
         return Ok(Authority { term });
@@ -512,6 +571,18 @@ pub(super) fn require_current(keep: &Path, room: &str) -> Result<Authority> {
         .as_ref()
         .map(|info| info.label.as_str())
         .unwrap_or_else(|| identity::harness(state.lead.provider));
+    #[cfg(test)]
+    if let Some((caller_room, caller_origin)) = CALLER_OVERRIDE.with(|c| c.borrow().clone()) {
+        if !(caller_room == room && caller_origin.session == state.lead.session) {
+            if caller_room == room && caller_origin.session != state.lead.session {
+                mark_wanted_caller(keep, room, Some(&db));
+            }
+            bail!("{name} is the room lead.");
+        }
+        return Ok(Authority {
+            term: effective_term(&db, room, &state),
+        });
+    }
     let scope::BindResult::Bound(caller) = scope::bind_mcp(&db) else {
         bail!("{name} is the room lead.")
     };
@@ -532,12 +603,41 @@ pub(super) fn require_current(keep: &Path, room: &str) -> Result<Authority> {
 }
 
 pub(super) fn verified_origin(keep: &Path, room: &str) -> Option<Origin> {
+    #[cfg(test)]
+    if let Some((caller_room, caller_origin)) = CALLER_OVERRIDE.with(|c| c.borrow().clone()) {
+        return (caller_room == room).then_some(caller_origin);
+    }
     let db = BridgeStore::open(&store::default_path(keep)).ok()?;
     let scope::BindResult::Bound(caller) = scope::bind_mcp(&db) else {
         return None;
     };
     let session = db.session_by_id(&caller.origin.session).ok()??;
     (caller.room == room && caller_has_ancestor(&session)).then_some(caller.origin)
+}
+
+/// Allow either the run's launcher or the current room lead to control a non-seat run.
+pub(super) fn require_run_control(keep: &Path, run: &Run) -> Result<RunControl> {
+    let state = record(keep, &run.room)?;
+    let db_path = store::default_path(keep);
+    let hook_db = db_path
+        .exists()
+        .then(|| BridgeStore::open_for_hook(&db_path).ok())
+        .flatten();
+    check_term_fence(hook_db.as_ref(), &run.room, state.as_ref())?;
+    if !run.seat {
+        let owner = launcher(keep, run);
+        if verified_origin(keep, &run.room).is_some_and(|caller| caller.session == owner.session) {
+            return Ok(RunControl {
+                term: latest_room_term(hook_db.as_ref(), &run.room, state.as_ref()),
+                is_launcher: true,
+            });
+        }
+    }
+    let auth = require_current(keep, &run.room)?;
+    Ok(RunControl {
+        term: auth.term,
+        is_launcher: false,
+    })
 }
 
 fn caller_has_ancestor(session: &super::store::SessionRecord) -> bool {
@@ -590,6 +690,7 @@ fn new_record(lead: Origin, since: f64) -> RoomLead {
         announcement: String::new(),
         announcement_data: None,
         demoted_notices: Vec::new(),
+        pending_outcome: None,
     }
 }
 
@@ -640,7 +741,22 @@ pub(super) fn in_progress(run: &Run) -> bool {
 
 pub(super) fn adopt_resume(keep: &Path, run: &mut Run) -> Result<()> {
     let _guard = room_lock(keep, &run.room, false)?;
-    require_current(keep, &run.room)?;
+    let ctl = require_run_control(keep, run)?;
+    if ctl.is_launcher {
+        let owner = launcher(keep, run);
+        if let Some(mut state) = record(keep, &run.room)? {
+            state
+                .launchers
+                .entry(run.id.clone())
+                .or_insert_with(|| owner.clone());
+            save(keep, &run.room, &state)?;
+        }
+        if let Some(worker) = &run.conversation {
+            let db = BridgeStore::open(&store::default_path(keep))?;
+            super::runs::set_roles(&db, &run.id, &owner, run.provider, worker)?;
+        }
+        return Ok(());
+    }
     adopt_resumed_run_locked(keep, run)
 }
 
@@ -690,70 +806,55 @@ fn check_idle_in(
     previous: &RoomLead,
     now: f64,
 ) -> Result<()> {
-    // NEWSESSION1: a gone lead is taken; a headless lead between turns is followed.
     let view = match keep {
         Some(k) => super::standing::of_record_in(k, db, room, previous, now)?,
         None => super::standing::of_record(db, room, previous, now)?,
     };
-    match view.standing {
-        Standing::Gone => return Ok(()),
-        Standing::BetweenTurns => {
-            if let Some(until) = previous.lease_until {
-                let wait = ((until - now).max(0.) / 60.).ceil().max(1.) as u64;
-                let mins = ((until - view.last_active).max(0.) / 60.).round().max(1.) as u64;
-                let until_clock = crate::companion::recall::date(until, "%H:%M %Z");
-                let source_part = previous
-                    .lease_source
-                    .as_deref()
-                    .map(|s| format!("; {s}"))
-                    .unwrap_or_default();
-                let term_part = if view.term > 0 {
-                    format!(", term {}", view.term)
-                } else {
-                    String::new()
-                };
-                let driver_part = view
-                    .driver
-                    .map(|d| format!(" (driven by {})", identity::harness(d.provider)))
-                    .unwrap_or_default();
-                bail!(
+    if view.standing == Standing::BetweenTurns {
+        if let Some(until) = previous.lease_until {
+            let wait = ((until - now).max(0.) / 60.).ceil().max(1.) as u64;
+            let mins = ((until - view.last_active).max(0.) / 60.).round().max(1.) as u64;
+            let until_clock = crate::companion::recall::date(until, "%H:%M %Z");
+            let source_part = previous
+                .lease_source
+                .as_deref()
+                .map(|s| format!("; {s}"))
+                .unwrap_or_default();
+            let term_part = if view.term > 0 {
+                format!(", term {}", view.term)
+            } else {
+                String::new()
+            };
+            let driver_part = view
+                .driver
+                .map(|d| format!(" (driven by {})", identity::harness(d.provider)))
+                .unwrap_or_default();
+            bail!(
                     "{} is leading and is between turns{driver_part}, lease until {until_clock} ({mins} min after its last request{source_part}){term_part}. \
                      Follow it, or take the lead with --force. A plain take works once the lease ends (about {wait} min more).",
                     view.label,
                 )
-            }
-            let wait = ((900. - (now - view.last_active).max(0.)) / 60.)
-                .ceil()
-                .max(1.) as u64;
-            bail!(
-                "{} is leading and is between turns{}. Follow it, or take the lead with --force. \
-                 A plain take works once it has been quiet for 15 minutes (about {wait} min more).",
-                view.label,
-                view.driver
-                    .map(|d| format!(" (driven by {})", identity::harness(d.provider)))
-                    .unwrap_or_default()
-            )
         }
-        Standing::Live => {}
+        let wait = ((900. - (now - view.last_active).max(0.)) / 60.)
+            .ceil()
+            .max(1.) as u64;
+        bail!(
+            "{} is leading and is between turns{}. Follow it, or take the lead with --force. \
+                 A plain take works once it has been quiet for 15 minutes (about {wait} min more).",
+            view.label,
+            view.driver
+                .map(|d| format!(" (driven by {})", identity::harness(d.provider)))
+                .unwrap_or_default()
+        )
     }
-    let origin = &previous.lead;
-    let rec = db.session_by_id(&origin.session)?;
-    let turn: Option<f64> = db.with_conn(|c| {
-        Ok(c.query_row(
-            "SELECT MAX(updated_at) FROM bridge_turns WHERE room=? AND session=?",
-            rusqlite::params![room, origin.session],
-            |r| r.get(0),
-        )?)
-    })?;
-    let at = turn
-        .unwrap_or(previous.since)
-        .max(rec.map_or(previous.since, |s| s.last_seen))
-        .max(previous.since);
-    let age = (now - at).max(0.);
+    let age = (now - view.last_active).max(0.);
+    // A quiet shared host can read as gone while its session still has an active turn.
+    let idle = view.standing == Standing::Gone
+        || super::standing::session_idle_gone(view.last_active, now);
     ensure!(
-        age >= 900.,
+        idle && !super::standing::active_turns(db, room, now)?.contains(&previous.lead.session),
         "{} is leading and was active {} min ago.",
-        identity::load(db, origin)?.label,
+        identity::load(db, &previous.lead)?.label,
         (age / 60.) as u64
     );
     Ok(())
@@ -782,6 +883,23 @@ pub(crate) fn take(
     chain: &[scope::ProcInfo],
     force: bool,
 ) -> Result<String> {
+    let mut out = String::new();
+    let _ = take_and_deliver(keep, projects, db, caller, chain, force, |text| {
+        out = text.to_owned();
+        true
+    })?;
+    Ok(out)
+}
+
+pub(crate) fn take_and_deliver(
+    keep: &Path,
+    projects: &Path,
+    db: &BridgeStore,
+    caller: &BoundCaller,
+    chain: &[scope::ProcInfo],
+    force: bool,
+    deliver: impl FnOnce(&str) -> bool,
+) -> Result<bool> {
     ensure!(scope::is_enabled(keep), "The bridge is disabled.");
     ensure!(
         std::env::var_os("CSR_BRIDGE_RUN").is_none(),
@@ -831,6 +949,29 @@ pub(crate) fn take(
         bail!("{who} cannot lead: {}", taker_judgment.reason);
     }
     let now = store::now_secs();
+    let deliver_manual = |guard: File, runs: &[Run], mut state: RoomLead, note: &str| {
+        let claimed = state.pending;
+        if claimed {
+            claim_locked(keep, &caller.room, &mut state)?;
+        }
+        drop(guard);
+        let flushed =
+            sync_states(keep, runs, &state).map(|()| deliver(&format!("{}{note}", state.handoff)));
+        if claimed {
+            finish_manual_pickup(
+                keep,
+                db,
+                &caller.room,
+                &state,
+                now,
+                matches!(flushed, Ok(true)),
+            )?;
+        } else if matches!(flushed, Ok(true)) {
+            // An explicit repeat take returns the report for an already claimed term.
+            mark_briefed_if_present(db, &caller.origin.session, now);
+        }
+        flushed
+    };
     let prior = match record(keep, &caller.room)? {
         Some(state) => Some(state),
         None => legacy(&runs, &caller.room)?,
@@ -846,27 +987,20 @@ pub(crate) fn take(
     );
     if let Some(old) = &prior {
         let _ = identity::recover_claude_with_keep(db, Some(keep), Some(projects), &old.lead);
-        if old.lead.session == caller.origin.session && !old.ended && !old.handoff.is_empty() {
+        if old.lead.session == caller.origin.session
+            && old.lead.provider == caller.origin.provider
+            && !old.ended
+            && !old.handoff.is_empty()
+        {
             let mut state = prior.expect("room just matched");
-            let mut changed = false;
             if force {
                 state.force_hold = true;
                 state.blocked_since = None;
                 state.checked_at = now;
-                changed = true;
-            }
-            if state.pending {
-                state.pending = false;
-                changed = true;
-            }
-            if changed {
                 save(keep, &caller.room, &state)?;
             }
-            let _ = db.mark_briefed(&caller.origin.session, now);
             announce(keep, db, caller, &mut state, &runs)?;
-            drop(guard);
-            sync_states(keep, &runs, &state)?;
-            return Ok(state.handoff);
+            return deliver_manual(guard, &runs, state, "");
         }
         if !force && old.lead.session != caller.origin.session {
             check_idle_in(Some(keep), db, &caller.room, old, now)?;
@@ -1040,9 +1174,7 @@ pub(crate) fn take(
         },
     };
     let state = transfer.record(now, &at_str, labels, quotas, &message, mode)?;
-    drop(guard);
-    sync_states(keep, &runs, &state)?;
-    Ok(format!("{}{note_line}", state.handoff))
+    deliver_manual(guard, &runs, state, &note_line)
 }
 
 struct ElectionMeta {
@@ -1091,7 +1223,7 @@ impl Transfer<'_> {
             db,
             caller,
             runs,
-            prior,
+            mut prior,
         } = self;
         let term = next_room_term(keep, db, &caller.room, prior.as_ref())?;
         let meta_reason = match &mode {
@@ -1148,8 +1280,6 @@ impl Transfer<'_> {
                 .entry(r.id.clone())
                 .or_insert_with(|| r.lead.clone());
         }
-        let is_manual = matches!(mode, TakeMode::Manual { .. });
-        state.pending = !is_manual;
         state.handoff = report;
         let to_name = published_pane_name(keep, caller.origin.provider, &caller.origin.session);
         let (from_name, from_session) = match &prior {
@@ -1186,6 +1316,7 @@ impl Transfer<'_> {
                 driver,
                 meta,
             } => {
+                state.pending = true;
                 state.force_hold = force;
                 state.mode = Some(taker);
                 state.driver = driver;
@@ -1211,6 +1342,7 @@ impl Transfer<'_> {
                     .recovering
                     .insert(previous.lead.provider.as_str().into(), recovery_at);
                 state.automatic = true;
+                state.pending = true;
                 let taker_mode = super::standing::presence_mode(db, &caller.origin.session)?
                     .unwrap_or(store::Mode::Interactive);
                 state.mode = Some(taker_mode);
@@ -1222,9 +1354,19 @@ impl Transfer<'_> {
             reason: meta.reason.clone(),
             runner_up: meta.runner_up,
         });
+        if let Some(prev) = prior
+            .as_mut()
+            .filter(|p| !p.announced && !p.handoff.is_empty())
+        {
+            let prev_caller = BoundCaller {
+                room: caller.room.clone(),
+                origin: prev.lead.clone(),
+            };
+            let _ = announce(keep, db, &prev_caller, prev, runs);
+        }
         save(keep, &caller.room, &state)?;
-        if is_manual {
-            let _ = db.mark_briefed(&caller.origin.session, now);
+        if state.automatic {
+            store::touch_addressed_signal(keep, &caller.origin.session);
         }
         let facts = eligible::facts(keep, db, &caller.origin, None);
         let term_row = super::store_lead::LeadTermRow {
@@ -1249,7 +1391,9 @@ impl Transfer<'_> {
         if let Err(err) = super::store_lead::log(db, &term_row) {
             tracing::debug!(error = %store::safe_err(&err), "bridge_lead_terms log skipped");
         }
-        announce(keep, db, caller, &mut state, runs)?;
+        announce(keep, db, caller, &mut state, runs).inspect_err(|_| {
+            store::touch_addressed_signal(keep, &caller.origin.session);
+        })?;
         Ok(state)
     }
 }
@@ -1315,6 +1459,27 @@ pub(crate) fn publish_from_session(
     db.publish(req, Some(keep))
 }
 
+#[cfg(test)]
+thread_local! {
+    static FAIL_ANNOUNCE_ONCE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+struct FailAnnounceGuard;
+
+#[cfg(test)]
+impl Drop for FailAnnounceGuard {
+    fn drop(&mut self) {
+        FAIL_ANNOUNCE_ONCE.with(|f| f.set(false));
+    }
+}
+
+#[cfg(test)]
+fn fail_announce_once_guard() -> FailAnnounceGuard {
+    FAIL_ANNOUNCE_ONCE.with(|f| f.set(true));
+    FailAnnounceGuard
+}
+
 fn announce(
     keep: &Path,
     db: &BridgeStore,
@@ -1324,6 +1489,10 @@ fn announce(
 ) -> Result<()> {
     if state.announced {
         return Ok(());
+    }
+    #[cfg(test)]
+    if FAIL_ANNOUNCE_ONCE.with(|f| f.replace(false)) {
+        bail!("injected announce failure");
     }
     let raw_msg = if !state.announcement.is_empty() {
         state.announcement.as_str()
@@ -1335,27 +1504,49 @@ fn announce(
             .context("missing handoff summary")?
     };
     let message = item::truncate_utf8(raw_msg, super::MAX_SUMMARY_BYTES);
-    let key = format!("lead-moved:{}", state.since.to_bits());
+    let mut notify_sessions: Vec<String> = Vec::new();
+    for run in runs
+        .iter()
+        .filter(|r| in_progress(r) && state.launchers.contains_key(&r.id))
+    {
+        if let Some(sid) = &run.conversation {
+            if sid != &caller.origin.session && !notify_sessions.contains(sid) {
+                notify_sessions.push(sid.clone());
+            }
+        }
+    }
+    let mut data = state
+        .announcement_data
+        .as_ref()
+        .and_then(serde_json::Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    if state.automatic {
+        data.insert("monitor".into(), serde_json::Value::Bool(true));
+    }
+    if !notify_sessions.is_empty() {
+        data.insert("notify_sessions".into(), serde_json::json!(notify_sessions));
+    }
     let notice = PublishRequest {
         room: caller.room.clone(),
         origin: caller.origin.clone(),
         kind: ItemKind::Decision,
         summary: message.into(),
-        data: state
-            .announcement_data
-            .clone()
-            .unwrap_or_else(|| serde_json::json!({})),
+        data: serde_json::Value::Object(data),
         to: None,
         body: None,
         enforce_body_cap: true,
         trust: Trust::Observed,
-        event_key: key.clone(),
+        event_key: format!("lead-moved:{}", state.since.to_bits()),
         caused_by: None,
         observed_at: state.since,
         ttl_secs: None,
     };
     let now = store::now_secs();
-    db.publish_at(notice.clone(), Some(keep), None, now)?;
+    db.publish_at(notice, Some(keep), None, now)?;
+    for sid in &notify_sessions {
+        store::touch_addressed_signal(keep, sid);
+    }
     for run in runs
         .iter()
         .filter(|r| in_progress(r) && state.launchers.contains_key(&r.id))
@@ -1363,25 +1554,102 @@ fn announce(
         let Some(sid) = &run.conversation else {
             continue;
         };
-        if !state.automatic {
-            let launcher = &state.launchers[&run.id];
-            let parent = item::item_id(&run.room, &launcher.session, ItemKind::Task, &run.task_key);
-            db.publish_at(
-                PublishRequest {
-                    event_key: format!("{key}:{}", run.id),
-                    to: Some(sid.clone()),
-                    caused_by: (launcher.session != caller.origin.session).then_some(parent),
-                    ..notice.clone()
-                },
-                Some(keep),
-                None,
-                now,
-            )?;
-        }
         super::runs::set_roles(db, &run.id, &caller.origin, run.provider, sid)?;
+        let launcher = &state.launchers[&run.id];
+        if launcher.session != caller.origin.session {
+            super::runs::set_roles(db, &run.id, launcher, run.provider, sid)?;
+        }
     }
     state.announced = true;
     save(keep, &caller.room, state)
+}
+
+enum InjectOutcome {
+    NoPending,
+    Delivered,
+    NotDelivered,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PendingNotice {
+    Winner(u64),
+    Demoted(u64),
+}
+
+fn inject_inner(
+    keep: &Path,
+    room: &str,
+    origin: &Origin,
+    include_demotions: bool,
+    write: impl FnOnce(&str) -> bool,
+) -> InjectOutcome {
+    let notice = match record(keep, room)
+        .map(|state| state.and_then(|s| pending_notice(&s, origin, include_demotions)))
+    {
+        Ok(Some(notice)) => notice,
+        Ok(None) => return InjectOutcome::NoPending,
+        Err(e) => {
+            eprintln!("bridge: skipping handoff injection: {e}");
+            return InjectOutcome::NoPending;
+        }
+    };
+    let _delivery_guard = match recipient_delivery_lock(keep, &origin.session) {
+        Ok(Some(guard)) => guard,
+        Ok(None) => return InjectOutcome::NotDelivered,
+        Err(e) => {
+            eprintln!("bridge: locking handoff delivery: {e}");
+            return InjectOutcome::NotDelivered;
+        }
+    };
+    let state = match claim_pending(keep, room, origin, notice) {
+        Ok(Some(state)) => state,
+        Ok(None) => return InjectOutcome::NotDelivered,
+        Err(e) => {
+            eprintln!("bridge: claiming pending handoff: {e}");
+            return InjectOutcome::NotDelivered;
+        }
+    };
+    let (block, inbox) = match notice {
+        PendingNotice::Winner(_) => {
+            let mut block = state.handoff;
+            let inbox = pending_updates(keep, room, origin, state.since, &mut block)
+                .unwrap_or_else(|e| {
+                    eprintln!("bridge: reading new handoff items: {e}");
+                    None
+                });
+            (block, inbox)
+        }
+        PendingNotice::Demoted(_) => (demoted_notice(keep, &state), None),
+    };
+    if !write(&block) {
+        if let PendingNotice::Demoted(term) = notice {
+            if let Err(e) = restore_demoted_notice(keep, room, origin, term) {
+                eprintln!("bridge: restoring undelivered demotion notice: {e}");
+            }
+        }
+        eprintln!("bridge: handoff delivery did not flush");
+        return InjectOutcome::NotDelivered;
+    }
+    if matches!(notice, PendingNotice::Demoted(_)) {
+        return InjectOutcome::Delivered;
+    }
+    let now = store::now_secs();
+    let db = if let Some((db, ids)) = inbox {
+        if let Err(e) = db.mark_pushed(&origin.session, &ids, now) {
+            eprintln!("bridge: recording delivered handoff updates: {e}");
+        }
+        Some(db)
+    } else {
+        BridgeStore::open_for_hook(&store::default_path(keep)).ok()
+    };
+    if db.is_some_and(|db| matches!(db.has_pending_addressed(&origin.session, now), Ok(false))) {
+        store::clear_addressed_signal(keep, &origin.session);
+        // A new term can arrive while the claimed response is being written.
+        if record(keep, room).is_ok_and(|next| next.is_some_and(|s| is_pending_for(&s, origin))) {
+            store::touch_addressed_signal(keep, &origin.session);
+        }
+    }
+    InjectOutcome::Delivered
 }
 
 pub(crate) fn inject(
@@ -1390,49 +1658,33 @@ pub(crate) fn inject(
     origin: &Origin,
     write: impl FnOnce(&str) -> bool,
 ) -> bool {
-    match peek_pending(keep, room, origin) {
-        Ok(Some((mut block, since, term))) => {
-            let inbox =
-                pending_updates(keep, room, origin, since, &mut block).unwrap_or_else(|e| {
-                    eprintln!("bridge: reading new handoff items: {e}");
-                    None
-                });
-            if write(&block) {
-                if let Err(e) = clear_pending(keep, room, origin, term) {
-                    eprintln!("bridge: clearing delivered handoff: {e}");
-                }
-                if let Some((db, ids)) = inbox {
-                    if let Err(e) = db.mark_pushed(&origin.session, &ids, store::now_secs()) {
-                        eprintln!("bridge: recording delivered handoff updates: {e}");
-                    }
-                }
-                true
-            } else {
-                eprintln!("bridge: handoff delivery did not flush");
-                false
-            }
-        }
-        Ok(None) => match peek_demoted_notice(keep, room, origin) {
-            Ok(Some((notice, term))) => {
-                if write(&notice) {
-                    if let Err(e) = clear_demoted_notice(keep, room, origin, term) {
-                        eprintln!("bridge: clearing delivered demotion notice: {e}");
-                    }
-                    true
-                } else {
-                    eprintln!("bridge: demotion notice did not flush");
-                    false
-                }
-            }
-            Ok(None) => false,
-            Err(e) => {
-                eprintln!("bridge: skipping demotion notice: {e}");
-                false
-            }
-        },
-        Err(e) => {
-            eprintln!("bridge: skipping handoff injection: {e}");
-            false
+    matches!(
+        inject_inner(keep, room, origin, true, write),
+        InjectOutcome::Delivered
+    )
+}
+
+/// Deliver a pending automatic lead handoff mid-turn (PostToolUse / PreInvocation > 0).
+/// Returns `None` without a pending handoff, or whether this hook flushed its response.
+pub(crate) fn inject_mid_turn(
+    keep: &Path,
+    db: &BridgeStore,
+    sid: &str,
+    now: f64,
+    write: impl FnOnce(&str) -> bool,
+) -> Option<bool> {
+    let sess = db.session_by_id(sid).ok().flatten()?;
+    let origin = Origin {
+        provider: sess.provider,
+        session: sess.session,
+        worktree: sess.worktree,
+    };
+    match inject_inner(keep, &sess.room, &origin, false, write) {
+        InjectOutcome::NoPending => None,
+        InjectOutcome::NotDelivered => Some(false),
+        InjectOutcome::Delivered => {
+            mark_briefed_if_present(db, sid, now);
+            Some(true)
         }
     }
 }
@@ -1472,50 +1724,7 @@ fn pending_updates(
     Ok(Some((db, ids)))
 }
 
-fn peek_pending(keep: &Path, room: &str, origin: &Origin) -> Result<Option<(String, f64, u64)>> {
-    let matches = |s: &RoomLead| {
-        s.pending
-            && !s.ended
-            && s.lead.session == origin.session
-            && s.lead.provider == origin.provider
-    };
-    Ok(record(keep, room)?
-        .filter(matches)
-        .map(|s| (s.handoff, s.since, s.term)))
-}
-
-fn clear_pending(keep: &Path, room: &str, origin: &Origin, term: u64) -> Result<()> {
-    let matches = |s: &RoomLead| {
-        s.pending
-            && s.term == term
-            && s.lead.session == origin.session
-            && s.lead.provider == origin.provider
-    };
-    if !record(keep, room)?.as_ref().is_some_and(matches) {
-        return Ok(());
-    }
-    let _guard = room_lock(keep, room, true)?;
-    let Some(mut state) = record(keep, room)?.filter(matches) else {
-        return Ok(());
-    };
-    state.pending = false;
-    save(keep, room, &state)
-}
-
-fn peek_demoted_notice(keep: &Path, room: &str, origin: &Origin) -> Result<Option<(String, u64)>> {
-    let Some(state) = record(keep, room)? else {
-        return Ok(None);
-    };
-    let Some(entry) = state
-        .demoted_notices
-        .iter()
-        .find(|n| n.provider == origin.provider && n.session == origin.session)
-    else {
-        return Ok(None);
-    };
-    if state.lead == *origin {
-        return Ok(None);
-    }
+fn demoted_notice(keep: &Path, state: &RoomLead) -> String {
     let tz = config::repo_root(Path::new(&state.lead.worktree))
         .ok()
         .and_then(|root| config::load(keep, &root).ok())
@@ -1530,28 +1739,114 @@ fn peek_demoted_notice(keep: &Path, room: &str, origin: &Origin) -> Result<Optio
     } else {
         format!("{current_name} ({current_sid})")
     };
-    let notice =
-        format!("You no longer lead this room: {who} leads since {since_str}\n[[CSR:BRIDGE]]");
-    Ok(Some((notice, entry.term)))
+    format!("You no longer lead this room: {who} leads since {since_str}\n[[CSR:BRIDGE]]")
 }
 
-fn clear_demoted_notice(keep: &Path, room: &str, origin: &Origin, term: u64) -> Result<()> {
-    let has_entry = |s: &RoomLead| {
-        s.demoted_notices
-            .iter()
-            .any(|n| n.term == term && n.provider == origin.provider && n.session == origin.session)
+fn is_pending_for(s: &RoomLead, origin: &Origin) -> bool {
+    s.pending && !s.ended && s.lead.session == origin.session && s.lead.provider == origin.provider
+}
+
+fn pending_notice(s: &RoomLead, origin: &Origin, include_demotions: bool) -> Option<PendingNotice> {
+    if is_pending_for(s, origin) {
+        return Some(PendingNotice::Winner(s.term));
+    }
+    if !include_demotions
+        || (s.lead.provider == origin.provider && s.lead.session == origin.session)
+    {
+        return None;
+    }
+    s.demoted_notices
+        .iter()
+        .find(|n| n.provider == origin.provider && n.session == origin.session)
+        .map(|n| PendingNotice::Demoted(n.term))
+}
+
+fn claim_pending(
+    keep: &Path,
+    room: &str,
+    origin: &Origin,
+    notice: PendingNotice,
+) -> Result<Option<RoomLead>> {
+    let _guard = room_lock_fast(keep, room)?;
+    let Some(mut state) =
+        record(keep, room)?.filter(|s| pending_notice(s, origin, true) == Some(notice))
+    else {
+        return Ok(None);
     };
-    if !record(keep, room)?.as_ref().is_some_and(has_entry) {
+    match notice {
+        PendingNotice::Winner(_) => claim_locked(keep, room, &mut state)?,
+        PendingNotice::Demoted(term) => {
+            state.demoted_notices.retain(|n| {
+                !(n.provider == origin.provider && n.session == origin.session && n.term == term)
+            });
+            save(keep, room, &state)?;
+        }
+    }
+    Ok(Some(state))
+}
+
+fn claim_locked(keep: &Path, room: &str, state: &mut RoomLead) -> Result<()> {
+    state.pending = false;
+    state.pending_outcome = Some("picked_up".to_owned());
+    save(keep, room, state)
+}
+
+fn restore_demoted_notice(keep: &Path, room: &str, origin: &Origin, term: u64) -> Result<()> {
+    let _guard = room_lock_fast(keep, room)?;
+    let Some(mut state) = record(keep, room)? else {
+        return Ok(());
+    };
+    // A transfer during output may have promoted this recipient or queued a newer notice.
+    if (state.lead.provider == origin.provider && state.lead.session == origin.session)
+        || pending_notice(&state, origin, true).is_some()
+    {
         return Ok(());
     }
-    let _guard = room_lock(keep, room, true)?;
-    let Some(mut state) = record(keep, room)?.filter(has_entry) else {
-        return Ok(());
-    };
-    state.demoted_notices.retain(|n| {
-        !(n.term == term && n.provider == origin.provider && n.session == origin.session)
+    state.demoted_notices.push(DemotedNotice {
+        provider: origin.provider,
+        session: origin.session.clone(),
+        term,
     });
     save(keep, room, &state)
+}
+
+fn mark_briefed_if_present(db: &BridgeStore, sid: &str, now: f64) {
+    if super::standing::presence_mode(db, sid)
+        .ok()
+        .flatten()
+        .is_some()
+    {
+        let _ = db.mark_briefed(sid, now);
+    }
+}
+
+fn finish_manual_pickup(
+    keep: &Path,
+    db: &BridgeStore,
+    room: &str,
+    claimed: &RoomLead,
+    now: f64,
+    flushed: bool,
+) -> Result<()> {
+    let _guard = room_lock(keep, room, false)?;
+    let Some(mut state) = record(keep, room)?
+        .filter(|s| !s.ended && s.term == claimed.term && s.lead == claimed.lead)
+    else {
+        return Ok(());
+    };
+    let sid = &claimed.lead.session;
+    if flushed {
+        mark_briefed_if_present(db, sid, now);
+        if !db.has_pending_addressed(sid, now).unwrap_or(true) {
+            store::clear_addressed_signal(keep, sid);
+        }
+    } else {
+        state.pending = true;
+        state.pending_outcome = None;
+        save(keep, room, &state)?;
+        store::touch_addressed_signal(keep, sid);
+    }
+    Ok(())
 }
 
 pub(crate) fn ended(keep: &Path, room: &str, sid: &str) -> Result<()> {
@@ -1599,6 +1894,10 @@ pub(crate) fn ended(keep: &Path, room: &str, sid: &str) -> Result<()> {
             }
         });
     state.ended = true;
+    if state.pending {
+        state.pending = false;
+        state.pending_outcome = Some("cancelled_on_end".to_owned());
+    }
     if mode == store::Mode::Headless {
         let policy = policy::Policy::load(keep).unwrap_or_default();
         let class = if state.lead.provider == Provider::Claude {
@@ -1614,7 +1913,6 @@ pub(crate) fn ended(keep: &Path, room: &str, sid: &str) -> Result<()> {
     } else {
         state.lease_until = None;
         state.lease_source = None;
-        state.pending = false;
     }
     save(keep, room, &state)
 }

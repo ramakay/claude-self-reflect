@@ -493,25 +493,32 @@ fn handle_pre_invocation(
                 }
             }
         }
+        let mut attempted_output = false;
+        let mut emit = |block: &str| {
+            attempted_output = true;
+            write_inject_steps(writer, block)
+        };
         let delivered = store::with_addressed_signal(keep, sid, || {
             let store = BridgeStore::open_for_hook(&store::default_path(keep))?;
+            if let Some(flushed) = super::lead::inject_mid_turn(keep, &store, sid, now, &mut emit) {
+                return Ok(flushed.then(|| "lead-handoff".to_owned()));
+            }
             let Some((block, item_id)) = store.prepare_mid_turn_push(sid, &turn_key, now)? else {
                 if !store.has_pending_addressed(sid, now).unwrap_or(true) {
                     store::clear_addressed_signal(keep, sid);
                 }
                 return Ok(None);
             };
-            if !write_inject_steps(writer, &block) {
+            if !emit(&block) {
                 return Ok(None);
             }
             let _ = store.mark_mid_turn_pushed(sid, &turn_key, &item_id, Some(keep), now);
             Ok(Some(item_id))
         })?;
-        if delivered.is_none() {
+        if delivered.is_none() && !attempted_output {
             write_empty(writer);
-            return Ok(false);
         }
-        return Ok(true);
+        return Ok(delivered.is_some());
     }
 
     // Turn start (invocationNum == 0): start a fresh turn key, enroll/refresh
@@ -773,21 +780,33 @@ fn handle_post_tool_use(
 }
 
 fn handle_stop(keep: &Path, sid: &str, input: &AgyHookInput, agent: Option<(u32, i64)>, now: f64) {
-    let Some((room, worktree, _)) = resolve_stdin_room(input) else {
-        return;
-    };
     let Ok(store) = BridgeStore::open_for_hook(&store::default_path(keep)) else {
         return;
     };
+    let (room, worktree, already_enrolled) =
+        if let Some((room, worktree, _)) = resolve_stdin_room(input) {
+            (room, worktree, false)
+        } else if let Some(sess) = store
+            .session_by_id(sid)
+            .ok()
+            .flatten()
+            .filter(|s| s.left_at.is_none())
+        {
+            (sess.room, sess.worktree, true)
+        } else {
+            return;
+        };
     let origin = Origin {
         provider: Provider::Agy,
         session: sid.to_string(),
         worktree,
     };
-    if !matches!(
-        store::ensure_enrolled(&store, &room, &origin, agent, now),
-        Ok(true)
-    ) {
+    if !already_enrolled
+        && !matches!(
+            store::ensure_enrolled(&store, &room, &origin, agent, now),
+            Ok(true)
+        )
+    {
         return;
     }
 

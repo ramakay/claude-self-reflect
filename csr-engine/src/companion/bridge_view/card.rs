@@ -322,7 +322,15 @@ pub struct BridgeCardSnapshot {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub teams: Vec<super::teams::BridgeTeam>,
     #[serde(skip)]
-    session_activity: HashMap<String, (NodeAvailability, Option<f64>, Option<String>)>,
+    session_activity: HashMap<String, SessionActivity>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct SessionActivity {
+    availability: NodeAvailability,
+    working_since: Option<f64>,
+    event_id: Option<String>,
+    has_open_turn: bool,
 }
 
 impl Default for BridgeCardSnapshot {
@@ -565,8 +573,8 @@ impl BridgeCardSnapshot {
                 let turn = items.activity.get(&peer.session);
                 card.session_activity.insert(
                     peer.session.clone(),
-                    (
-                        NodeAvailability {
+                    SessionActivity {
+                        availability: NodeAvailability {
                             seen: Some(peer.last_seen),
                             ready_until: (live_pid && peer.last_seen <= now)
                                 .then_some(peer.last_seen + READY_SECS),
@@ -574,9 +582,10 @@ impl BridgeCardSnapshot {
                             muted_until: peer.muted_until,
                             ..NodeAvailability::default()
                         },
-                        turn.and_then(|t| t.working_since),
-                        turn.and_then(|t| t.event_id.clone()),
-                    ),
+                        working_since: turn.and_then(|t| t.working_since),
+                        event_id: turn.and_then(|t| t.event_id.clone()),
+                        has_open_turn: turn.is_some_and(|t| t.has_open_turn),
+                    },
                 );
             }
         }
@@ -925,10 +934,12 @@ impl BridgeSnapshot {
                 node.is_self = true;
             }
             let provider = node.lane.provider().unwrap_or(Provider::Agy);
-            if let Some((availability, working_since, event_id)) = session_activity.remove(sid) {
-                node.availability = availability;
-                node.working_since = working_since;
-                node.event_id = event_id;
+            let mut has_open_turn = false;
+            if let Some(activity) = session_activity.remove(sid) {
+                node.availability = activity.availability;
+                node.working_since = activity.working_since;
+                node.event_id = activity.event_id;
+                has_open_turn = activity.has_open_turn;
             }
             if let Some(lane) = room_ctx
                 .lane(provider, sid)
@@ -986,7 +997,7 @@ impl BridgeSnapshot {
                 // An open turn never closes when the run's process dies, so a run that is not
                 // live must not read "working" however old the turn is. A run with a recorded
                 // end shows that state and its age (`node_status::lines`).
-                if !worker.live && node.working_since.take().is_some() {
+                if !worker.live && (node.working_since.take().is_some() || has_open_turn) {
                     if let Some(run) = node.run.as_mut() {
                         run.ended_since = worker.ended_at;
                     }

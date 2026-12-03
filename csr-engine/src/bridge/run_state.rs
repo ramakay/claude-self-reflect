@@ -431,8 +431,11 @@ fn publish_locked(
     let (origin, to) = if agent {
         (peer, &lead.session)
     } else {
+        let from_launcher = kind == ItemKind::Task
+            || super::lead::verified_origin(keep, &r.room)
+                .is_some_and(|caller| caller.session == launcher.session);
         (
-            if kind == ItemKind::Task {
+            if from_launcher {
                 launcher.clone()
             } else {
                 lead.clone()
@@ -441,6 +444,8 @@ fn publish_locked(
         )
     };
     let task = item::item_id(&r.room, &launcher.session, ItemKind::Task, &r.task_key);
+    let caused_by =
+        (agent || (kind != ItemKind::Task && origin.session != launcher.session)).then_some(task);
     let summary = item::truncate_utf8(
         text.lines()
             .find(|s| !s.trim().is_empty())
@@ -486,8 +491,7 @@ fn publish_locked(
             enforce_body_cap: false,
             trust,
             event_key,
-            caused_by: (agent || (kind != ItemKind::Task && launcher.session != lead.session))
-                .then_some(task),
+            caused_by,
             observed_at: store::now_secs(),
             ttl_secs: None,
         },
@@ -540,7 +544,7 @@ pub fn stop(r: &Run) -> Result<()> {
 pub(super) fn stop_by_caller(keep: &Path, id: &str) -> Result<String> {
     let (line, receipt, directory) = update(keep, id, |run| {
         let _room = super::lead::room_lock(keep, &run.room, false)?;
-        let auth = super::lead::require_current(keep, &run.room)?;
+        let ctl = super::lead::require_run_control(keep, run)?;
         ensure!(run.state != "stopped", "run already stopped");
         let caller = super::lead::verified_origin(keep, &run.room);
         stop(run)?;
@@ -555,7 +559,7 @@ pub(super) fn stop_by_caller(keep: &Path, id: &str) -> Result<String> {
         let receipt = json!({
             "run": run.id,
             "state": run.state,
-            "lead_term": auth.term,
+            "lead_term": ctl.term,
             "stopped_by": actor,
             "message": line
         });

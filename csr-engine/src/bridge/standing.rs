@@ -55,9 +55,63 @@ pub(crate) struct LeadView {
 /// live while it shows a sign of life inside this window.
 const SHARED_HOST_QUIET_SECS: f64 = 1800.;
 /// A headless lead that ended reads as between turns this long after its last sign of life, and
-/// not a second longer, driver or not. Also the pidless window. Same 15 minutes as
-/// `lead::check_idle`.
-const NO_DRIVER_SECS: f64 = 900.;
+/// not a second longer, driver or not. Also the pidless window and the take idle threshold.
+pub(crate) const IDLE_SECS: f64 = 900.;
+
+/// Shared idle check used by `take`, `election`, and `standing`.
+pub(crate) fn session_idle_gone(last_active: f64, now: f64) -> bool {
+    (now - last_active).max(0.0) >= IDLE_SECS
+}
+
+/// A verified process can spend a whole turn in a tool without another hook update.
+pub(crate) fn open_turn_active(
+    updated_at: f64,
+    now: f64,
+    agent_pid: Option<u32>,
+    agent_started_at: Option<i64>,
+) -> bool {
+    updated_at > now - IDLE_SECS
+        || agent_pid
+            .zip(agent_started_at)
+            .is_some_and(|(pid, start)| scope::is_agent_process_alive(pid, Some(start)))
+}
+
+/// Sessions with an active open turn, shared by team, take and election.
+pub(crate) fn active_turns(
+    db: &BridgeStore,
+    room: &str,
+    now: f64,
+) -> Result<std::collections::HashSet<String>> {
+    db.with_conn(|c| {
+        let mut stmt = c.prepare(
+            "SELECT t.session, s.agent_pid, s.agent_started_at, MAX(t.updated_at)
+             FROM bridge_turns t
+             JOIN bridge_sessions s ON s.session = t.session
+             WHERE t.room = ?1
+               AND t.started_at IS NOT NULL
+               AND t.ended_at IS NULL
+               AND s.room = t.room AND s.left_at IS NULL
+             GROUP BY t.session, s.agent_pid, s.agent_started_at",
+        )?;
+        let rows = stmt
+            .query_map([room], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<i64>>(1)?,
+                    r.get::<_, Option<i64>>(2)?,
+                    r.get::<_, f64>(3)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows
+            .into_iter()
+            .filter(|(_, pid, start, updated)| {
+                open_turn_active(*updated, now, pid.and_then(|p| p.try_into().ok()), *start)
+            })
+            .map(|(session, _, _, _)| session)
+            .collect())
+    })
+}
 
 /// Read the room's lead record and say where it stands. `None`: no record.
 pub(crate) fn standing(
@@ -156,19 +210,46 @@ pub(super) fn of_record(
     of_record_with_seat_lookup(db, room, rec, now, || SeatKind::None)
 }
 
-pub(super) fn last_active_of(db: &BridgeStore, room: &str, rec: &RoomLead) -> Result<f64> {
-    let row = db.session_by_id(&rec.lead.session)?;
+pub(super) fn session_last_active(
+    db: &BridgeStore,
+    room: &str,
+    session: &str,
+    row_last_seen: Option<f64>,
+) -> Result<Option<f64>> {
     let turn: Option<f64> = db.with_conn(|c| {
         Ok(c.query_row(
             "SELECT MAX(updated_at) FROM bridge_turns WHERE room = ?1 AND session = ?2",
-            rusqlite::params![room, rec.lead.session],
+            rusqlite::params![room, session],
             |r| r.get(0),
         )?)
     })?;
-    Ok(turn
-        .unwrap_or(rec.since)
-        .max(row.as_ref().map_or(rec.since, |r| r.last_seen))
-        .max(rec.since))
+    Ok(match (turn, row_last_seen) {
+        (Some(t), Some(s)) => Some(t.max(s)),
+        (Some(t), None) => Some(t),
+        (None, Some(s)) => Some(s),
+        (None, None) => None,
+    })
+}
+
+fn last_active_with_row(
+    db: &BridgeStore,
+    room: &str,
+    rec: &RoomLead,
+    row: Option<&SessionRecord>,
+) -> Result<f64> {
+    let session_at = session_last_active(db, room, &rec.lead.session, row.map(|r| r.last_seen))?;
+    if rec.automatic {
+        // An automatic monitor transfer's `since` records when the monitor moved the lead,
+        // not activity by the new lead itself.
+        Ok(session_at.unwrap_or(0.0))
+    } else {
+        Ok(session_at.unwrap_or(rec.since).max(rec.since))
+    }
+}
+
+pub(super) fn last_active_of(db: &BridgeStore, room: &str, rec: &RoomLead) -> Result<f64> {
+    let row = db.session_by_id(&rec.lead.session)?;
+    last_active_with_row(db, room, rec, row.as_ref())
 }
 
 fn of_record_with_seat_lookup(
@@ -180,17 +261,7 @@ fn of_record_with_seat_lookup(
 ) -> Result<LeadView> {
     let origin = rec.lead.clone();
     let row = db.session_by_id(&origin.session)?;
-    let turn: Option<f64> = db.with_conn(|c| {
-        Ok(c.query_row(
-            "SELECT MAX(updated_at) FROM bridge_turns WHERE room = ?1 AND session = ?2",
-            rusqlite::params![room, origin.session],
-            |r| r.get(0),
-        )?)
-    })?;
-    let last_active = turn
-        .unwrap_or(rec.since)
-        .max(row.as_ref().map_or(rec.since, |r| r.last_seen))
-        .max(rec.since);
+    let last_active = last_active_with_row(db, room, rec, row.as_ref())?;
     let mode = match rec.mode {
         Some(mode) => mode,
         None => presence_mode(db, &origin.session)?.unwrap_or(match origin.provider {
@@ -203,19 +274,19 @@ fn of_record_with_seat_lookup(
     };
     let quiet = (now - last_active).max(0.);
     let alive = match &row {
-        None => !rec.ended && quiet < NO_DRIVER_SECS,
+        None => !rec.ended && quiet < IDLE_SECS,
         Some(r) if r.left_at.is_some() => false,
         Some(r) => match r.agent_pid {
             Some(pid) if origin.provider == Provider::Codex && codex_shared_host(pid) => {
                 !rec.ended && quiet < SHARED_HOST_QUIET_SECS
             }
             Some(pid) => scope::is_agent_process_alive(pid, r.agent_started_at),
-            None => !rec.ended && quiet < NO_DRIVER_SECS,
+            None => !rec.ended && quiet < IDLE_SECS,
         },
     };
     let in_lease = match rec.lease_until {
         Some(until) => now < until,
-        None => quiet < NO_DRIVER_SECS,
+        None => quiet < IDLE_SECS,
     };
     let mut driver = None;
     let standing = if mode == Mode::Interactive {

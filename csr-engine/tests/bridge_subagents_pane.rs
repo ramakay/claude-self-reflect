@@ -118,7 +118,11 @@ impl Fx {
 
     /// The viewer is the room lead, so its node reads `lead`.
     fn viewer_leads(&self) {
-        let lead = self.origin(VIEWER);
+        self.set_lead(VIEWER);
+    }
+
+    fn set_lead(&self, session: &str) {
+        let lead = self.origin(session);
         let records = self.paths.keep.join("bridge-leads");
         fs::create_dir_all(&records).unwrap();
         fs::write(
