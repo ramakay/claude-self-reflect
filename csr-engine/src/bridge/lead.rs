@@ -631,9 +631,9 @@ fn check_idle_in(
     Ok(())
 }
 
-fn refused_seat_taker(keep: &Path, room: &str, session: &str) -> bool {
+fn refused_seat_taker_with_runs(keep: &Path, room: &str, session: &str, runs: &[Run]) -> bool {
     !seat::seat_enabled()
-        && seat::seat_conversation_match(keep, room, session) != seat::SeatMatch::No
+        && seat::seat_conversation_match_in_runs(keep, room, session, runs) != seat::SeatMatch::No
 }
 
 fn worker_session(runs: &[Run], session: &str, chain: &[scope::ProcInfo]) -> bool {
@@ -684,7 +684,7 @@ pub(crate) fn take(
     // Seat off: a persisted seat conversation (or an unreadable seat lookup) never
     // takes the lead. Checked here, under take_lock and room_lock.
     ensure!(
-        !refused_seat_taker(keep, &caller.room, &caller.origin.session),
+        !refused_seat_taker_with_runs(keep, &caller.room, &caller.origin.session, &runs),
         "{}",
         seat::SEAT_DISABLED_MSG
     );
@@ -760,7 +760,7 @@ pub(crate) fn take(
     // An unknown meter refuses only while the old lead still stands (NEWSESSION1).
     let lead_gone = match &prior {
         Some(p) => {
-            super::standing::of_record_in(keep, db, &caller.room, p, now)?.standing
+            super::standing::of_record_in_runs(keep, db, &caller.room, p, now, &runs)?.standing
                 == Standing::Gone
         }
         None => true,
@@ -798,7 +798,7 @@ pub(crate) fn take(
         "A worker session cannot take the lead."
     );
     ensure!(
-        !refused_seat_taker(keep, &caller.room, &caller.origin.session),
+        !refused_seat_taker_with_runs(keep, &caller.room, &caller.origin.session, &runs),
         "{}",
         seat::SEAT_DISABLED_MSG
     );
@@ -872,7 +872,8 @@ pub(crate) fn take(
     );
     let gap_secs = match &latest {
         Some(old_rec) => {
-            let old_view = super::standing::of_record_in(keep, db, &caller.room, old_rec, now)?;
+            let old_view =
+                super::standing::of_record_in_runs(keep, db, &caller.room, old_rec, now, &runs)?;
             if old_view.standing == Standing::Gone {
                 let acting_until = old_rec
                     .lease_until
@@ -1352,29 +1353,27 @@ pub(crate) fn renew(keep: &Path, room: &str, origin: &Origin, now: f64) -> Resul
     if !scope::is_enabled(keep) {
         return Ok(false);
     }
-    let matches_ended = |s: &RoomLead| {
-        s.ended && s.lead.session == origin.session && s.lead.provider == origin.provider
+    let matches_renewable = |s: &RoomLead| {
+        s.ended
+            && s.lead.session == origin.session
+            && s.lead.provider == origin.provider
+            && !s.lease_until.is_some_and(|until| now >= until)
     };
-    if !record(keep, room)?.as_ref().is_some_and(matches_ended) {
-        return Ok(false);
-    }
-    if refused_seat_taker(keep, room, &origin.session) {
+    if !record(keep, room)?.as_ref().is_some_and(matches_renewable) {
         return Ok(false);
     }
     #[cfg(test)]
     fire_renew_before_lock_hook();
     let _guard = room_lock(keep, room, true)?;
-    let Some(mut state) = record(keep, room)?.filter(matches_ended) else {
+    let Some(mut state) = record(keep, room)?.filter(matches_renewable) else {
         return Ok(false);
     };
-    if refused_seat_taker(keep, room, &origin.session) {
-        return Ok(false);
-    }
-    if state.lease_until.is_some_and(|until| now >= until) {
+    let seat_match = seat::seat_conversation_match(keep, room, &origin.session);
+    if !seat::seat_enabled() && seat_match != seat::SeatMatch::No {
         return Ok(false);
     }
     let db = BridgeStore::open_for_hook(&store::default_path(keep))?;
-    let view = super::standing::of_record_in(keep, &db, room, &state, now)?;
+    let view = super::standing::of_record_with_seat_match(&db, room, &state, now, seat_match)?;
     if view.mode != store::Mode::Headless || view.standing == Standing::Gone {
         return Ok(false);
     }

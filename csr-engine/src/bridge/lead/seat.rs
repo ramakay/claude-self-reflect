@@ -604,10 +604,61 @@ pub(crate) enum SeatMatch {
     Unknown,
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static SEAT_MATCH_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static REGISTRY_STATE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_seat_match_counters() {
+    SEAT_MATCH_CALLS.with(|c| c.set(0));
+    REGISTRY_STATE_READS.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn seat_match_calls() -> usize {
+    SEAT_MATCH_CALLS.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+pub(crate) fn registry_state_reads() -> usize {
+    REGISTRY_STATE_READS.with(std::cell::Cell::get)
+}
+
 /// Check whether `sid` is a persisted seat conversation (via room seat state or `run_state`),
 /// preserving `SeatMatch::Unknown` when any seat or run-registry read/parse fails.
 pub(crate) fn seat_conversation_match(keep: &Path, room: &str, sid: &str) -> SeatMatch {
+    #[cfg(test)]
+    SEAT_MATCH_CALLS.with(|c| c.set(c.get() + 1));
     let mut unknown = false;
+    // A seat run can only exist where seat code wrote a *.json file under bridge-seats/.
+    // Skip the global run-registry walk whenever no seat file exists for any room.
+    let folder = dir(keep);
+    let mut has_seat_file = false;
+    match fs::read_dir(&folder) {
+        Ok(entries) => {
+            for entry in entries {
+                let Ok(entry) = entry else {
+                    unknown = true;
+                    continue;
+                };
+                if entry.path().extension().and_then(|e| e.to_str()) == Some("json") {
+                    has_seat_file = true;
+                    break;
+                }
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return SeatMatch::No,
+        Err(_) => return SeatMatch::Unknown,
+    }
+    if !has_seat_file {
+        return if unknown {
+            SeatMatch::Unknown
+        } else {
+            SeatMatch::No
+        };
+    }
     match read(keep, room) {
         Ok(Some(s)) if s.conversation.as_deref() == Some(sid) => return SeatMatch::Yes,
         Ok(_) => {}
@@ -641,6 +692,8 @@ pub(crate) fn seat_conversation_match(keep: &Path, room: &str, sid: &str) -> Sea
                     unknown = true;
                     continue;
                 };
+                #[cfg(test)]
+                REGISTRY_STATE_READS.with(|c| c.set(c.get() + 1));
                 match super::super::run_state::read(keep, &id) {
                     Ok(run) if run.seat && run.conversation.as_deref() == Some(sid) => {
                         return SeatMatch::Yes;
@@ -657,6 +710,26 @@ pub(crate) fn seat_conversation_match(keep: &Path, room: &str, sid: &str) -> Sea
         SeatMatch::Unknown
     } else {
         SeatMatch::No
+    }
+}
+
+/// Same tri-state check as `seat_conversation_match`, reusing a run list already loaded.
+pub(crate) fn seat_conversation_match_in_runs(
+    keep: &Path,
+    room: &str,
+    sid: &str,
+    runs: &[Run],
+) -> SeatMatch {
+    if runs
+        .iter()
+        .any(|r| r.seat && r.conversation.as_deref() == Some(sid))
+    {
+        return SeatMatch::Yes;
+    }
+    match read(keep, room) {
+        Ok(Some(s)) if s.conversation.as_deref() == Some(sid) => SeatMatch::Yes,
+        Ok(_) => SeatMatch::No,
+        Err(_) => SeatMatch::Unknown,
     }
 }
 

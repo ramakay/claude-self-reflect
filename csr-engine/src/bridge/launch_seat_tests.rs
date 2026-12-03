@@ -513,6 +513,135 @@ fn write_ended_headless_lead_record(
     .unwrap();
 }
 
+fn write_other_room_seat(keep: &Path, now: f64) {
+    seat::write(
+        keep,
+        "other-room-seat-gate",
+        &seat::Seat {
+            run: Uuid::new_v4().to_string(),
+            lane: "neon-lead".into(),
+            conversation: Some("other-room-conv".into()),
+            term: 1,
+            last_wake: now - 120.0,
+            wakes: vec![],
+            failures: 0,
+            paused: false,
+            pause_reason: None,
+            wake_attempt: 1,
+            pending_asks: vec![],
+            reported_runs: Default::default(),
+            denied_notified_attempt: 0,
+            needs_election: false,
+            pending_election: None,
+        },
+    )
+    .unwrap();
+}
+
+fn write_live_interactive_lead_record(
+    keep: &Path,
+    room: &str,
+    lead_origin: &Origin,
+    since: f64,
+    term: u64,
+) {
+    let dir = keep.join("bridge-leads");
+    fs::create_dir_all(&dir).unwrap();
+    let rec_path = dir.join(blake3::hash(room.as_bytes()).to_hex().as_str());
+    fs::write(
+        rec_path,
+        json!({
+            "lead": lead_origin,
+            "info": {
+                "origin": lead_origin,
+                "harness": "Claude Code",
+                "model": "claude-opus-4-6",
+                "role": "lead",
+                "label": "Claude Code (Opus)"
+            },
+            "launchers": {},
+            "since": since,
+            "ended": false,
+            "closing_note": "",
+            "handoff": "LIVE_HANDOFF_BODY\n[[CSR:BRIDGE]]",
+            "pending": false,
+            "announced": true,
+            "room": room,
+            "available": {},
+            "checked_at": since,
+            "duties": {},
+            "labels": {},
+            "previous": [],
+            "observers": {},
+            "automatic": false,
+            "force_hold": false,
+            "blocked_since": null,
+            "recovering": {},
+            "mode": "interactive",
+            "driver": null,
+            "term": term,
+            "lease_until": null,
+            "lease_source": null
+        })
+        .to_string(),
+    )
+    .unwrap();
+}
+
+fn seed_non_seat_run_dirs(keep: &Path, repo: &Path, room: &str, count: usize) {
+    let registry = run_state::registry(keep);
+    fs::create_dir_all(&registry).unwrap();
+    let lead = Origin {
+        provider: Provider::Claude,
+        session: "owner-win".into(),
+        worktree: repo.to_string_lossy().into_owned(),
+    };
+    for idx in 0..count {
+        let id = Uuid::new_v4().to_string();
+        let dir = repo.join(".csr/bridge-runs").join(&id);
+        let run = Run {
+            supervisor: None,
+            id: id.clone(),
+            lane: "worker-lane".into(),
+            worktree: repo.to_path_buf(),
+            directory: dir,
+            label: format!("worker-{idx}"),
+            room: room.into(),
+            lead: lead.clone(),
+            task_key: id.clone(),
+            conversation: None,
+            provider: Provider::Codex,
+            model: "gpt-5.4".into(),
+            created: store::now_secs() - 10.0,
+            pid: 0,
+            start: 0,
+            argv: String::new(),
+            state: "done".into(),
+            detail: String::new(),
+            stopped_by: None,
+            sandbox_bypasses: Default::default(),
+            last_item: String::new(),
+            grants: vec![],
+            unguarded: true,
+            guard_incident: None,
+            budget: None,
+            before: vec![],
+            after: vec![],
+            window: None,
+            attempt: 1,
+            seat: false,
+            lead_term: 1,
+        };
+        let run_dir = registry.join(&id);
+        fs::create_dir_all(&run_dir).unwrap();
+        fs::write(
+            run_dir.join("state.json"),
+            serde_json::to_string(&run).unwrap(),
+        )
+        .unwrap();
+    }
+}
+
 #[test]
 fn seat_off_refuses_prompt_hook_renew_of_ended_seat_record() {
     let me = scope::proc_info(std::process::id()).unwrap();
@@ -630,6 +759,7 @@ fn seat_off_refuses_prompt_hook_renew_of_ended_seat_record() {
         "done",
         "",
     );
+    write_other_room_seat(&env_b.keep, env_b.now);
     write_ended_headless_lead_record(
         &env_b.keep,
         &env_b.room,
@@ -744,6 +874,7 @@ fn seat_off_fails_closed_on_malformed_run_state_and_seat_file_only_take() {
     let bad_dir_a = run_state::registry(&env_a.keep).join(Uuid::new_v4().to_string());
     fs::create_dir_all(&bad_dir_a).unwrap();
     fs::write(bad_dir_a.join("state.json"), "{corrupt").unwrap();
+    write_other_room_seat(&env_a.keep, env_a.now);
     write_ended_headless_lead_record(
         &env_a.keep,
         &env_a.room,
@@ -752,6 +883,11 @@ fn seat_off_fails_closed_on_malformed_run_state_and_seat_file_only_take() {
         env_a.now - 120.0,
         env_a.now + 600.0,
         7,
+    );
+    assert_eq!(
+        seat::seat_conversation_match(&env_a.keep, &env_a.room, seat_sid_a),
+        seat::SeatMatch::Yes,
+        "valid seat run alongside corrupt sibling state.json must return SeatMatch::Yes"
     );
     let view_a = crate::bridge::standing::standing(&env_a.keep, &db_a, &env_a.room, env_a.now)
         .unwrap()
@@ -794,6 +930,7 @@ fn seat_off_fails_closed_on_malformed_run_state_and_seat_file_only_take() {
     let bad_dir_b = run_state::registry(&env_b.keep).join(Uuid::new_v4().to_string());
     fs::create_dir_all(&bad_dir_b).unwrap();
     fs::write(bad_dir_b.join("state.json"), "{corrupt").unwrap();
+    write_other_room_seat(&env_b.keep, env_b.now);
     write_ended_headless_lead_record(
         &env_b.keep,
         &env_b.room,
@@ -1254,6 +1391,7 @@ fn locked_seat_guard_refuses_take_and_renew_when_seat_appears_mid_flight() {
         seat::seat_conversation_match(&env_r.keep, &env_r.room, sid_r),
         seat::SeatMatch::No
     );
+    drop(db_r);
 
     let fired_r = Arc::new(AtomicBool::new(false));
     let fired_r_cb = Arc::clone(&fired_r);
@@ -1284,8 +1422,20 @@ fn locked_seat_guard_refuses_take_and_renew_when_seat_appears_mid_flight() {
             },
         )
         .unwrap();
+        // Make opening bridge.db fail if renew falls through past the explicit locked guard to standing.
+        let db_path = store::default_path(&keep_r);
+        let _ = fs::remove_file(&db_path);
+        for suffix in ["-wal", "-shm"] {
+            let sidecar = db_path.with_file_name(format!(
+                "{}{suffix}",
+                db_path.file_name().unwrap().to_string_lossy()
+            ));
+            let _ = fs::remove_file(sidecar);
+        }
+        fs::create_dir(&db_path).unwrap();
     })));
-    let renewed = lead::renew(&env_r.keep, &env_r.room, &origin_r, env_r.now).unwrap();
+    let renewed = lead::renew(&env_r.keep, &env_r.room, &origin_r, env_r.now)
+        .expect("explicit locked guard must refuse before opening bridge.db");
     lead::set_renew_before_lock_hook(None);
     assert!(
         fired_r.load(Ordering::SeqCst),
@@ -1301,5 +1451,225 @@ fn locked_seat_guard_refuses_take_and_renew_when_seat_appears_mid_flight() {
             .unwrap()
             .ended,
         "locked renew refusal must leave ended record ended"
+    );
+}
+
+#[test]
+fn seat_match_skips_registry_walk_without_seat_files_and_fails_closed_on_unreadable_dir() {
+    let env = A1Env::new(false);
+    seed_non_seat_run_dirs(&env.keep, &env.repo, &env.room, 200);
+
+    // 1. Missing bridge-seats directory: zero state.json reads.
+    seat::reset_seat_match_counters();
+    assert_eq!(
+        seat::seat_conversation_match(&env.keep, &env.room, "claude-ordinary"),
+        seat::SeatMatch::No
+    );
+    assert_eq!(
+        seat::registry_state_reads(),
+        0,
+        "missing bridge-seats/ must skip the run registry walk"
+    );
+
+    // 2. Non-empty bridge-seats directory containing only a .lock file: zero state.json reads.
+    let seats_dir = env.keep.join("bridge-seats");
+    fs::create_dir_all(&seats_dir).unwrap();
+    fs::write(seats_dir.join("room.lock"), "").unwrap();
+    seat::reset_seat_match_counters();
+    assert_eq!(
+        seat::seat_conversation_match(&env.keep, &env.room, "claude-ordinary"),
+        seat::SeatMatch::No
+    );
+    assert_eq!(
+        seat::registry_state_reads(),
+        0,
+        "bridge-seats/ with no *.json file must skip the run registry walk"
+    );
+
+    // 3. One *.json seat file present: walks all 200 runs as before.
+    write_other_room_seat(&env.keep, env.now);
+    seat::reset_seat_match_counters();
+    assert_eq!(
+        seat::seat_conversation_match(&env.keep, &env.room, "claude-ordinary"),
+        seat::SeatMatch::No
+    );
+    assert_eq!(
+        seat::registry_state_reads(),
+        200,
+        "present seat *.json file must preserve full run registry check"
+    );
+
+    // 4. Unreadable bridge-seats directory fails closed with SeatMatch::Unknown and zero reads.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _guard = DirModeGuard {
+            path: seats_dir.clone(),
+            restore: 0o700,
+        };
+        fs::set_permissions(&seats_dir, fs::Permissions::from_mode(0o000)).unwrap();
+        seat::reset_seat_match_counters();
+        assert_eq!(
+            seat::seat_conversation_match(&env.keep, &env.room, "claude-ordinary"),
+            seat::SeatMatch::Unknown
+        );
+        assert_eq!(
+            seat::registry_state_reads(),
+            0,
+            "unreadable bridge-seats/ must return Unknown without walking run registry"
+        );
+    }
+}
+
+#[test]
+fn standing_brief_and_renew_defer_and_reuse_seat_match() {
+    let me = scope::proc_info(std::process::id()).unwrap();
+
+    // Subcase A: standing() and brief::view() do not call seat_conversation_match for a live interactive lead.
+    let env = A1Env::new(false);
+    let db = BridgeStore::open(&store::default_path(&env.keep)).unwrap();
+    let lead_origin = Origin {
+        provider: Provider::Claude,
+        session: "claude-live-lead".into(),
+        worktree: env.repo.to_string_lossy().into_owned(),
+    };
+    let peer_origin = Origin {
+        provider: Provider::Claude,
+        session: "claude-live-peer".into(),
+        worktree: env.repo.to_string_lossy().into_owned(),
+    };
+    store::explicit_join(
+        &db,
+        &env.room,
+        &lead_origin,
+        Some((me.pid, me.started_at_us)),
+        env.now - 30.0,
+    )
+    .unwrap();
+    db.note_presence(
+        &lead_origin.session,
+        store::Mode::Interactive,
+        true,
+        env.now - 10.0,
+    )
+    .unwrap();
+    write_live_interactive_lead_record(&env.keep, &env.room, &lead_origin, env.now - 30.0, 2);
+    store::explicit_join(
+        &db,
+        &env.room,
+        &peer_origin,
+        Some((me.pid, me.started_at_us)),
+        env.now - 20.0,
+    )
+    .unwrap();
+    write_other_room_seat(&env.keep, env.now);
+    seed_non_seat_run_dirs(&env.keep, &env.repo, &env.room, 10);
+
+    seat::reset_seat_match_counters();
+    let view = crate::bridge::standing::standing(&env.keep, &db, &env.room, env.now)
+        .unwrap()
+        .unwrap();
+    assert_eq!(view.standing, crate::bridge::standing::Standing::Live);
+    assert_eq!(
+        seat::seat_match_calls(),
+        0,
+        "live interactive lead standing must not call seat_conversation_match"
+    );
+    assert_eq!(seat::registry_state_reads(), 0);
+
+    seat::reset_seat_match_counters();
+    let brief = crate::bridge::brief::view(
+        &env.keep,
+        &db,
+        &env.room,
+        &peer_origin,
+        store::Mode::Interactive,
+        env.now,
+    )
+    .unwrap();
+    assert!(brief.is_some());
+    assert_eq!(
+        seat::seat_match_calls(),
+        0,
+        "brief::view with live interactive lead must not call seat_conversation_match"
+    );
+    assert_eq!(seat::registry_state_reads(), 0);
+
+    // Subcase B: renew skips expired headless record before seat scan, and scans once when in-lease.
+    let env_r = A1Env::new(false);
+    let db_r = BridgeStore::open(&store::default_path(&env_r.keep)).unwrap();
+    write_other_room_seat(&env_r.keep, env_r.now);
+    seed_non_seat_run_dirs(&env_r.keep, &env_r.repo, &env_r.room, 5);
+    let driver = Origin {
+        provider: Provider::Claude,
+        session: "claude-driver".into(),
+        worktree: env_r.repo.to_string_lossy().into_owned(),
+    };
+    let headless = Origin {
+        provider: Provider::Codex,
+        session: "codex-headless".into(),
+        worktree: env_r.repo.to_string_lossy().into_owned(),
+    };
+    store::explicit_join(
+        &db_r,
+        &env_r.room,
+        &driver,
+        Some((me.pid, me.started_at_us)),
+        env_r.now - 30.0,
+    )
+    .unwrap();
+    store::explicit_join(
+        &db_r,
+        &env_r.room,
+        &headless,
+        Some((me.pid, me.started_at_us + 1)),
+        env_r.now - 60.0,
+    )
+    .unwrap();
+
+    write_ended_headless_lead_record(
+        &env_r.keep,
+        &env_r.room,
+        &headless,
+        Some(&driver),
+        env_r.now - 120.0,
+        env_r.now - 10.0,
+        4,
+    );
+    seat::reset_seat_match_counters();
+    assert!(!lead::renew(&env_r.keep, &env_r.room, &headless, env_r.now).unwrap());
+    assert_eq!(
+        seat::seat_match_calls(),
+        0,
+        "expired ended record in renew must exit before scanning seats"
+    );
+    assert_eq!(seat::registry_state_reads(), 0);
+
+    write_ended_headless_lead_record(
+        &env_r.keep,
+        &env_r.room,
+        &headless,
+        Some(&driver),
+        env_r.now - 120.0,
+        env_r.now + 600.0,
+        4,
+    );
+    seat::reset_seat_match_counters();
+    assert!(lead::renew(&env_r.keep, &env_r.room, &headless, env_r.now).unwrap());
+    assert_eq!(
+        seat::seat_match_calls(),
+        1,
+        "renewable ended headless lead must call seat_conversation_match once under room_lock"
+    );
+    assert_eq!(
+        seat::registry_state_reads(),
+        5,
+        "renewable ended headless lead must walk run registry once, not two or three times"
+    );
+    assert!(
+        !lead::record(&env_r.keep, &env_r.room)
+            .unwrap()
+            .unwrap()
+            .ended
     );
 }
