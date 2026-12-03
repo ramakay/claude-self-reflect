@@ -1426,3 +1426,82 @@ fn h4_review_unannounced_manual_move_retried_by_monitor_and_reaches_worker() {
         "worker mid-turn push must include lead-moved decision item: {mid:?}"
     );
 }
+
+#[test]
+fn h5_review_displaced_non_launcher_cannot_persist_grant() {
+    let h = Harness::new();
+    let a = h.origin(Provider::Claude, "h5-r2-launcher-a");
+    h.join_live(&a, store::Mode::Interactive, h.now - 1200.);
+    h.save_lead(&a, h.now - 1200., false, false);
+
+    let worker = h.origin(Provider::Agy, "h5-r2-worker");
+    h.join_live(&worker, store::Mode::Headless, h.now - 1200.);
+    let run_id = run_state::run_id(&h.room, &a, "h5-r2-key");
+    let mut run = h.register_waiting_run(&a, &run_id, &worker.session);
+    run.task_key = "h5-r2-key".into();
+    run_state::save(&h.keep, &run).unwrap();
+
+    // Non-launcher B takes lead (term 2), passes initial check, then is displaced by C (term 3).
+    let b = h.origin(Provider::Agy, "h5-r2-lead-b");
+    let b_chain = h.join_live(&b, store::Mode::Interactive, h.now - 600.);
+    take(
+        &h.keep,
+        &h.projects,
+        &h.db,
+        &BoundCaller {
+            room: h.room.clone(),
+            origin: b.clone(),
+        },
+        &b_chain,
+        true,
+    )
+    .unwrap();
+    {
+        CALLER_OVERRIDE.with(|cell| *cell.borrow_mut() = Some((h.room.clone(), b.clone())));
+        assert!(require_run_control(&h.keep, &run).is_ok());
+        CALLER_OVERRIDE.with(|cell| *cell.borrow_mut() = None);
+    }
+
+    let c = h.origin(Provider::Codex, "h5-r2-lead-c");
+    let c_chain = h.join_live(&c, store::Mode::Interactive, h.now);
+    take(
+        &h.keep,
+        &h.projects,
+        &h.db,
+        &BoundCaller {
+            room: h.room.clone(),
+            origin: c.clone(),
+        },
+        &c_chain,
+        true,
+    )
+    .unwrap();
+
+    // Displaced non-launcher B must be refused under the room lock before persisting a grant.
+    {
+        CALLER_OVERRIDE.with(|cell| *cell.borrow_mut() = Some((h.room.clone(), b.clone())));
+        let res = super::super::run_cli::apply_grant(&h.keep, &run.id, "command(echo ok)");
+        CALLER_OVERRIDE.with(|cell| *cell.borrow_mut() = None);
+        assert!(
+            res.is_err(),
+            "displaced non-launcher B must not persist grant: {res:?}"
+        );
+    }
+    assert!(
+        run_state::read(&h.keep, &run.id).unwrap().grants.is_empty(),
+        "refused grant must leave run.grants empty"
+    );
+
+    // Current lead C succeeds and logs/uses its current term.
+    {
+        CALLER_OVERRIDE.with(|cell| *cell.borrow_mut() = Some((h.room.clone(), c.clone())));
+        let (_, _, _, term) =
+            super::super::run_cli::apply_grant(&h.keep, &run.id, "command(echo ok)").unwrap();
+        CALLER_OVERRIDE.with(|cell| *cell.borrow_mut() = None);
+        assert_eq!(term, h.state().term);
+    }
+    assert_eq!(
+        run_state::read(&h.keep, &run.id).unwrap().grants,
+        vec!["command(echo ok)".to_owned()]
+    );
+}

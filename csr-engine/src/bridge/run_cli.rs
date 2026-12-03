@@ -240,6 +240,32 @@ fn with_lead_input(
     with_write_authority(keep, id, &expected, |r, term| write(r, &text, term))
 }
 
+pub(super) fn apply_grant(
+    keep: &Path,
+    run: &str,
+    grant: &str,
+) -> Result<(bool, String, String, u64)> {
+    ensure!(
+        super::sanitize::scrub_bridge_text(grant)?.1 == 0,
+        "grant contains private text"
+    );
+    let (kind, v) = launch::parse_grant(grant)?;
+    state::update(keep, run, |r| {
+        let _guard = super::lead::room_lock(keep, &r.room, false)?;
+        let ctl = super::lead::require_run_control(keep, r)?;
+        ensure!(!state::alive(r), "worker is still live");
+        let c = config::load(keep, &config::repo_root(&r.worktree)?)?.config;
+        ensure!(
+            config::valid_grant(&c.safety, kind, v),
+            "forbidden grant {grant}"
+        );
+        if !r.grants.iter().any(|g| g == grant) {
+            r.grants.push(grant.to_owned())
+        }
+        Ok((r.seat, r.room.clone(), r.id.clone(), ctl.term))
+    })
+}
+
 pub(super) fn with_write_authority(
     keep: &Path,
     id: &str,
@@ -450,6 +476,8 @@ pub(super) fn run_with_message_io(
             };
             state::update(keep, run, |r| {
                 if r.seat {
+                    let _guard = super::lead::room_lock(keep, &r.room, false)?;
+                    super::lead::require_run_control(keep, r)?;
                     Ok(())
                 } else {
                     super::lead::adopt_resume(keep, r)
@@ -514,28 +542,13 @@ pub(super) fn run_with_message_io(
             gates::passed(&readings)
         }
         Commands::Grant { run, grant } => {
-            ensure!(
-                super::sanitize::scrub_bridge_text(grant)?.1 == 0,
-                "grant contains private text"
-            );
-            let (kind, v) = launch::parse_grant(grant)?;
-            let (is_seat, room, run_id) = state::update(keep, run, |r| {
-                ensure!(!state::alive(r), "worker is still live");
-                let c = config::load(keep, &config::repo_root(&r.worktree)?)?.config;
-                ensure!(
-                    config::valid_grant(&c.safety, kind, v),
-                    "forbidden grant {grant}"
-                );
-                if !r.grants.contains(grant) {
-                    r.grants.push(grant.clone())
-                }
-                Ok((r.seat, r.room.clone(), r.id.clone()))
-            })?;
+            let (is_seat, room, run_id, term) = apply_grant(keep, run, grant)?;
+            let action_term = if term > 0 { term } else { initial_term };
             if is_seat {
                 super::lead::seat::clear_pause_for_run(keep, &room, &run_id)?;
             }
             let updated = state::read(keep, run)?;
-            log_lead_action(&updated, "grant", initial_term);
+            log_lead_action(&updated, "grant", action_term);
             launch::detached(keep, &updated, None)
         }
         Commands::Steer { run, file } => with_lead_input(
