@@ -437,15 +437,36 @@ pub fn load(keep: &Path, repo: &Path) -> Result<Resolved> {
     })
 }
 
+pub fn warnings(c: &Config) -> Vec<String> {
+    if super::lead::seat::seat_enabled() {
+        return Vec::new();
+    }
+    c.lanes
+        .iter()
+        .filter(|(_, l)| l.job == Some(super::routing::Job::Lead))
+        .map(|(name, _)| {
+            format!("warning: lanes.{name}.job: this lane runs as an ordinary worker in 10.1.4")
+        })
+        .collect()
+}
+
 pub fn check(keep: &Path, cwd: &Path) -> Result<()> {
+    let mut stdout = std::io::stdout().lock();
+    check_to(keep, cwd, &mut stdout)
+}
+
+pub fn check_to(keep: &Path, cwd: &Path, out: &mut impl std::io::Write) -> Result<()> {
     let r = load(keep, &repo_root(cwd)?)?;
+    for warning in warnings(&r.config) {
+        writeln!(out, "{warning}")?;
+    }
     for (k, loc) in &r.sources {
         let mut v = &r.values;
         for part in k.split('.') {
             v = &v[part];
         }
         if !v.is_table() {
-            println!("{k} = {v}    # {loc}");
+            writeln!(out, "{k} = {v}    # {loc}")?;
         }
     }
     let policy = super::lead::policy::Policy::load(keep)?;
@@ -455,36 +476,42 @@ pub fn check(keep: &Path, cwd: &Path) -> Result<()> {
     } else {
         "compiled default".to_owned()
     };
-    println!(
+    writeln!(
+        out,
         "lead_policy.ladder.lead_min_rung = {}    # {src}",
         policy.ladder.lead_min_rung
-    );
-    println!(
+    )?;
+    writeln!(
+        out,
         "lead_policy.election.prefer_mode = {:?}    # {src}",
         policy.election.prefer_mode
-    );
-    println!(
+    )?;
+    writeln!(
+        out,
         "lead_policy.election.min_term_secs = {}    # {src}",
         policy.election.min_term_secs
-    );
-    println!(
+    )?;
+    writeln!(
+        out,
         "lead_policy.election.challenge = {}    # {src}",
         policy.election.challenge
-    );
-    println!(
+    )?;
+    writeln!(
+        out,
         "lead_policy.lease = claude_1h:{} claude_5m:{} codex:{} agy:{} default:{}    # {src}",
         policy.lease.claude_1h,
         policy.lease.claude_5m,
         policy.lease.codex,
         policy.lease.agy,
         policy.lease.default
-    );
-    println!(
+    )?;
+    writeln!(
+        out,
         "lead_policy.seat = settle:{} gap:{} max_wakes_per_hour:{} loop_input_tokens:{}    # {src}",
         policy.seat.settle_secs,
         policy.seat.min_gap_secs,
         policy.seat.max_wakes_per_hour,
         policy.seat.loop_input_tokens
-    );
+    )?;
     Ok(())
 }

@@ -191,6 +191,9 @@ pub(crate) fn current(keep: &Path, room: &str) -> Option<LeadInfo> {
         } else {
             lead.mode == Some(store::Mode::Headless)
                 && lead.lease_until.is_some_and(|until| now < until)
+                && (seat::seat_enabled()
+                    || seat::seat_conversation_match(keep, room, &lead.lead.session)
+                        == seat::SeatMatch::No)
         };
         if !holds {
             return None;
@@ -628,14 +631,18 @@ fn check_idle_in(
     Ok(())
 }
 
+fn refused_seat_taker_with_runs(keep: &Path, room: &str, session: &str, runs: &[Run]) -> bool {
+    !seat::seat_enabled()
+        && seat::seat_conversation_match_in_runs(keep, room, session, runs) != seat::SeatMatch::No
+}
+
 fn worker_session(runs: &[Run], session: &str, chain: &[scope::ProcInfo]) -> bool {
     runs.iter().any(|r| {
-        !r.seat
-            && (r.conversation.as_deref() == Some(session)
-                || chain.iter().any(|p| {
-                    (p.pid, p.started_at_us) == (r.pid, r.start)
-                        || Some((p.pid, p.started_at_us)) == r.supervisor
-                }))
+        r.conversation.as_deref() == Some(session)
+            || chain.iter().any(|p| {
+                (p.pid, p.started_at_us) == (r.pid, r.start)
+                    || Some((p.pid, p.started_at_us)) == r.supervisor
+            })
     })
 }
 
@@ -673,6 +680,13 @@ pub(crate) fn take(
     ensure!(
         !worker_session(&runs, &caller.origin.session, chain),
         "A worker session cannot take the lead."
+    );
+    // Seat off: a persisted seat conversation (or an unreadable seat lookup) never
+    // takes the lead. Checked here, under take_lock and room_lock.
+    ensure!(
+        !refused_seat_taker_with_runs(keep, &caller.room, &caller.origin.session, &runs),
+        "{}",
+        seat::SEAT_DISABLED_MSG
     );
     // NEWSESSION1: a headless session (codex exec, agy -p, claude -p) takes only when told to.
     let taker =
@@ -746,7 +760,7 @@ pub(crate) fn take(
     // An unknown meter refuses only while the old lead still stands (NEWSESSION1).
     let lead_gone = match &prior {
         Some(p) => {
-            super::standing::of_record_in(keep, db, &caller.room, p, now)?.standing
+            super::standing::of_record_in_runs(keep, db, &caller.room, p, now, &runs)?.standing
                 == Standing::Gone
         }
         None => true,
@@ -773,8 +787,21 @@ pub(crate) fn take(
         },
     )
     .ok();
+    #[cfg(test)]
+    fire_take_before_second_lock_hook();
     let guard = room_lock(keep, &caller.room, !force)?;
     let runs = run_state::list(keep)?;
+    // Recheck after the unlocked preparation gap so a seat/worker run or seat file created
+    // before the second lock acquisition cannot win a take.
+    ensure!(
+        !worker_session(&runs, &caller.origin.session, chain),
+        "A worker session cannot take the lead."
+    );
+    ensure!(
+        !refused_seat_taker_with_runs(keep, &caller.room, &caller.origin.session, &runs),
+        "{}",
+        seat::SEAT_DISABLED_MSG
+    );
     let latest = match record(keep, &caller.room)? {
         Some(s) => Some(s),
         None => legacy(&runs, &caller.room)?,
@@ -845,7 +872,8 @@ pub(crate) fn take(
     );
     let gap_secs = match &latest {
         Some(old_rec) => {
-            let old_view = super::standing::of_record_in(keep, db, &caller.room, old_rec, now)?;
+            let old_view =
+                super::standing::of_record_in_runs(keep, db, &caller.room, old_rec, now, &runs)?;
             if old_view.standing == Standing::Gone {
                 let acting_until = old_rec
                     .lease_until
@@ -1325,21 +1353,27 @@ pub(crate) fn renew(keep: &Path, room: &str, origin: &Origin, now: f64) -> Resul
     if !scope::is_enabled(keep) {
         return Ok(false);
     }
-    let matches_ended = |s: &RoomLead| {
-        s.ended && s.lead.session == origin.session && s.lead.provider == origin.provider
+    let matches_renewable = |s: &RoomLead| {
+        s.ended
+            && s.lead.session == origin.session
+            && s.lead.provider == origin.provider
+            && !s.lease_until.is_some_and(|until| now >= until)
     };
-    if !record(keep, room)?.as_ref().is_some_and(matches_ended) {
+    if !record(keep, room)?.as_ref().is_some_and(matches_renewable) {
         return Ok(false);
     }
+    #[cfg(test)]
+    fire_renew_before_lock_hook();
     let _guard = room_lock(keep, room, true)?;
-    let Some(mut state) = record(keep, room)?.filter(matches_ended) else {
+    let Some(mut state) = record(keep, room)?.filter(matches_renewable) else {
         return Ok(false);
     };
-    if state.lease_until.is_some_and(|until| now >= until) {
+    let seat_match = seat::seat_conversation_match(keep, room, &origin.session);
+    if !seat::seat_enabled() && seat_match != seat::SeatMatch::No {
         return Ok(false);
     }
     let db = BridgeStore::open_for_hook(&store::default_path(keep))?;
-    let view = super::standing::of_record_in(keep, &db, room, &state, now)?;
+    let view = super::standing::of_record_with_seat_match(&db, room, &state, now, seat_match)?;
     if view.mode != store::Mode::Headless || view.standing == Standing::Gone {
         return Ok(false);
     }
@@ -1349,4 +1383,36 @@ pub(crate) fn renew(keep: &Path, room: &str, origin: &Origin, now: f64) -> Resul
     state.blocked_since = None;
     save(keep, room, &state)?;
     Ok(true)
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static TAKE_BEFORE_SECOND_LOCK_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+    static RENEW_BEFORE_LOCK_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_take_before_second_lock_hook(hook: Option<Box<dyn FnOnce()>>) {
+    TAKE_BEFORE_SECOND_LOCK_HOOK.with(|slot| *slot.borrow_mut() = hook);
+}
+
+#[cfg(test)]
+pub(crate) fn set_renew_before_lock_hook(hook: Option<Box<dyn FnOnce()>>) {
+    RENEW_BEFORE_LOCK_HOOK.with(|slot| *slot.borrow_mut() = hook);
+}
+
+#[cfg(test)]
+fn fire_take_before_second_lock_hook() {
+    if let Some(hook) = TAKE_BEFORE_SECOND_LOCK_HOOK.with(|slot| slot.borrow_mut().take()) {
+        hook();
+    }
+}
+
+#[cfg(test)]
+fn fire_renew_before_lock_hook() {
+    if let Some(hook) = RENEW_BEFORE_LOCK_HOOK.with(|slot| slot.borrow_mut().take()) {
+        hook();
+    }
 }

@@ -96,6 +96,7 @@ pub fn create(
     let root = config::repo_root(source)?;
     let c = config::load(keep, &root)?.config;
     let l = c.lanes.get(&options.lane).context("unknown lane")?;
+    let is_seat = super::lead::seat::seat_enabled() && l.job == Some(super::routing::Job::Lead);
     let unguarded = unguarded(l)?;
     let text = super::sanitize::scrub_bridge_text(&fs::read_to_string(&options.brief)?)?.0;
     let kit = &c.kits[&l.kit];
@@ -138,7 +139,6 @@ pub fn create(
         };
         check_env(&directory, &top)?;
     }
-    let is_seat = l.job == Some(super::routing::Job::Lead);
     let resolved_model = model(l)?;
     if is_seat {
         let policy = super::lead::policy::Policy::load(keep)?;
@@ -351,6 +351,11 @@ pub(crate) fn create_seat_for_election(
     new_term: u64,
     election_meta: super::lead::seat::PendingSeatElection,
 ) -> Result<Run> {
+    ensure!(
+        super::lead::seat::seat_enabled(),
+        "{}",
+        super::lead::seat::SEAT_DISABLED_MSG
+    );
     ensure!(scope::is_enabled(keep), "enable the live bridge first");
     let worktree = worktree
         .canonicalize()
@@ -501,6 +506,11 @@ pub(crate) fn create_seat_recovery(
     new_term: u64,
     reason: &str,
 ) -> Result<Run> {
+    ensure!(
+        super::lead::seat::seat_enabled(),
+        "{}",
+        super::lead::seat::SEAT_DISABLED_MSG
+    );
     ensure!(scope::is_enabled(keep), "enable the live bridge first");
     let root = config::repo_root(&prior.worktree)?;
     let c = config::load(keep, &root)?.config;
@@ -819,6 +829,13 @@ fn capture(
     watch: &mut super::read_watch::ReadWatch,
     config: &Config,
 ) -> Result<()> {
+    if r.seat {
+        ensure!(
+            super::lead::seat::seat_enabled(),
+            "{}",
+            super::lead::seat::SEAT_DISABLED_MSG
+        );
+    }
     let id = &r.id;
     if !*bound {
         let sid = match r.provider {
@@ -991,6 +1008,11 @@ fn gate_names(c: &Config, lane: &Lane, r: &Run, keep: &Path) -> Vec<String> {
 }
 pub fn supervise(keep: &Path, id: &str, message: Option<String>) -> Result<()> {
     let mut r = state::read(keep, id)?;
+    ensure!(
+        !r.seat || super::lead::seat::seat_enabled(),
+        "{}",
+        super::lead::seat::SEAT_DISABLED_MSG
+    );
     ensure!(scope::is_enabled(keep), "bridge is disabled");
     let root = config::repo_root(&r.worktree)?;
     let c = config::load(keep, &root)?.config;
@@ -1183,3 +1205,7 @@ fn background_stall(tail: &[u8]) -> Option<String> {
         .and_then(|s| s.parse::<usize>().ok());
     count.filter(|n| *n > 0).map(|_| last.to_owned())
 }
+
+#[cfg(test)]
+#[path = "launch_seat_tests.rs"]
+mod seat_tests;

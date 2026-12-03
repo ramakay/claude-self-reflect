@@ -13,6 +13,7 @@ use std::{os::unix::fs::PermissionsExt, process::Command};
 use tempfile::TempDir;
 
 struct TestEnv {
+    _seat_guard: SeatEnabledGuard,
     _tmp: TempDir,
     root: std::path::PathBuf,
     repo: std::path::PathBuf,
@@ -23,6 +24,7 @@ struct TestEnv {
 
 impl TestEnv {
     fn new() -> Self {
+        let seat_guard = SeatEnabledGuard::enable();
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().canonicalize().unwrap();
         let repo = root.join("repo");
@@ -95,6 +97,7 @@ max_live=1
         .unwrap();
         let t0 = store::now_secs() + 10.0;
         Self {
+            _seat_guard: seat_guard,
             _tmp: tmp,
             root,
             repo,

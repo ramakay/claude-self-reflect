@@ -7,9 +7,11 @@ use rusqlite::Connection;
 use serde_json::{json, Value};
 use std::{
     fs,
+    io::Read,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
-    process::{Command, Output},
+    process::{Child, Command, Output, Stdio},
+    sync::atomic::{AtomicU64, Ordering},
     time::{Duration, Instant},
 };
 use tempfile::TempDir;
@@ -38,6 +40,14 @@ struct ElectionFixture {
 
 impl ElectionFixture {
     fn new(auto_handoff: bool) -> Self {
+        Self::new_inner(auto_handoff, true)
+    }
+
+    fn new_seat_free(auto_handoff: bool) -> Self {
+        Self::new_inner(auto_handoff, false)
+    }
+
+    fn new_inner(auto_handoff: bool, include_seat: bool) -> Self {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().canonicalize().unwrap();
         let repo = root.join("repo");
@@ -79,19 +89,41 @@ impl ElectionFixture {
             "Read {run_dir}/brief.md for {lead_provider}",
         )
         .unwrap();
-        script(
-            &root.join("agy"),
-            r#"{
+        let (lanes_header, seat_section) = if include_seat {
+            script(
+                &root.join("agy"),
+                r#"{
   printf '===INVOCATION===\n'
   printf '%s\n' "$@"
 } >> "$HOME/agy.argv"
 printf '%s\n' '{"event":"init","conversation_id":"agy-seat-e2e-1"}'
 printf '%s\n' '{"event":"step_update","step_update":{"step_index":1,"state":"DONE","step_type":"agent_response","text_delta":"seated reply"}}'
 sleep 0.1"#,
-        );
+            );
+            (
+                String::new(),
+                format!(
+                    r#"[lanes.neon-lead]
+provider = "agy"
+job = "lead"
+allow_unguarded = true
+binary = "{root}/agy"
+model = "gemini-pro-orchestrator-neon"
+args = []
+env_unset = []
+gates = ["neon"]
+kit = "test"
+max_live = 1
+"#,
+                    root = root.display()
+                ),
+            )
+        } else {
+            ("lanes = {}\n".to_owned(), String::new())
+        };
         let policy = format!(
             r#"schema = 1
-[defaults]
+{lanes_header}[defaults]
 timezone = "America/Los_Angeles"
 watch_poll_secs = 1
 auto_handoff = {auto_handoff}
@@ -120,18 +152,7 @@ max_age_secs = 3600
 rules = "{root}/kit"
 studio = "none"
 kickoff = "{root}/kit"
-[lanes.neon-lead]
-provider = "agy"
-job = "lead"
-allow_unguarded = true
-binary = "{root}/agy"
-model = "gemini-pro-orchestrator-neon"
-args = []
-env_unset = []
-gates = ["neon"]
-kit = "test"
-max_live = 1
-"#,
+{seat_section}"#,
             root = root.display()
         );
         fs::write(keep.join("bridge.toml"), policy).unwrap();
@@ -200,24 +221,114 @@ max_live = 1
 }
 
 #[test]
+fn fixture_live_provider() {
+    let Some(ready_path) = std::env::var_os("CSR_ELECTION_READY_FILE") else {
+        return;
+    };
+    fs::write(ready_path, "ready\n").unwrap();
+    let mut buf = Vec::new();
+    let _ = std::io::stdin().read_to_end(&mut buf);
+}
+
+static READY_SEQ: AtomicU64 = AtomicU64::new(0);
+
+struct LiveProvider {
+    child: Child,
+    info: scope::ProcInfo,
+}
+
+impl LiveProvider {
+    fn spawn(dir: &Path, provider: &str) -> Self {
+        let exe = dir.join(provider);
+        fs::copy(std::env::current_exe().unwrap(), &exe).unwrap();
+        let seq = READY_SEQ.fetch_add(1, Ordering::Relaxed);
+        let ready_file = dir.join(format!("live-ready-{provider}-{seq}.flag"));
+        let _ = fs::remove_file(&ready_file);
+        let mut child = Command::new(&exe)
+            .args(["--exact", "--nocapture", "--", "fixture_live_provider"])
+            .env("CSR_ELECTION_READY_FILE", &ready_file)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !ready_file.is_file() {
+            if let Some(status) = child.try_wait().unwrap() {
+                panic!("live provider exited before signaling ready: {status}");
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for live provider ready file"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let info = scope::proc_info(child.id()).unwrap();
+        assert_eq!(
+            scope::provider_of_comm(&info.comm).map(Provider::as_str),
+            Some(provider),
+            "expected live provider comm {provider}, got {}",
+            info.comm
+        );
+        Self { child, info }
+    }
+}
+
+impl Drop for LiveProvider {
+    fn drop(&mut self) {
+        let _ = self.child.stdin.take();
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[test]
 fn bridge_lead_elect_prints_real_candidate_table_and_stats_without_mutating_room() {
-    let f = ElectionFixture::new(true);
+    let f = ElectionFixture::new_seat_free(true);
     let now = store::now_secs();
     f.write_quotas(now, 0.947, 48.0);
 
-    // Enroll a worker-class Claude session (Sonnet) so the table includes both a filtered
-    // session and an eligible seat lane (`neon-lead`).
+    // Enroll both an eligible interactive Opus session (backed by a real live `claude` process)
+    // and a worker-class Sonnet session so the release binary renders both winner and filtered rows.
+    let live = LiveProvider::spawn(&f.root, "claude");
     let db = BridgeStore::open(&store::default_path(&f.keep)).unwrap();
-    let me = scope::proc_info(std::process::id()).unwrap();
+    let opus = Origin {
+        provider: Provider::Claude,
+        session: "claude-opus-peer".into(),
+        worktree: f.worktree.clone(),
+    };
+    store::explicit_join(
+        &db,
+        &f.room,
+        &opus,
+        Some((live.info.pid, live.info.started_at_us)),
+        now,
+    )
+    .unwrap();
+    db.note_presence(&opus.session, Mode::Interactive, true, now)
+        .unwrap();
+    fs::create_dir_all(f.keep.join("usage")).unwrap();
+    fs::write(
+        f.keep.join("usage").join(format!("{}.json", opus.session)),
+        json!({"at": now, "model": {"id": "claude-opus-5-5"}}).to_string(),
+    )
+    .unwrap();
+
     let sonnet = Origin {
         provider: Provider::Claude,
         session: "claude-sonnet-session".into(),
         worktree: f.worktree.clone(),
     };
-    store::explicit_join(&db, &f.room, &sonnet, Some((me.pid, me.started_at_us)), now).unwrap();
+    store::explicit_join(
+        &db,
+        &f.room,
+        &sonnet,
+        Some((live.info.pid, live.info.started_at_us)),
+        now,
+    )
+    .unwrap();
     db.note_presence(&sonnet.session, Mode::Interactive, true, now)
         .unwrap();
-    fs::create_dir_all(f.keep.join("usage")).unwrap();
     fs::write(
         f.keep
             .join("usage")
@@ -228,10 +339,13 @@ fn bridge_lead_elect_prints_real_candidate_table_and_stats_without_mutating_room
     drop(db);
 
     let table_out = f.call(&["lead", "elect"]);
-    assert!(table_out.contains("Candidate"));
-    assert!(table_out.contains("neon-lead"));
-    assert!(table_out.contains("Winner: neon-lead"));
-    assert!(table_out.contains("filtered:"));
+    assert!(table_out.contains("Candidate"), "{table_out}");
+    assert!(table_out.contains("Claude Code (Opus)"), "{table_out}");
+    assert!(
+        table_out.contains("Winner: Claude Code (Opus)"),
+        "{table_out}"
+    );
+    assert!(table_out.contains("filtered:"), "{table_out}");
     // Read-only: creates no lead record or seat file.
     assert!(!f.lead_record_path().exists());
     assert!(!f.seat_path().exists());
@@ -267,6 +381,7 @@ fn bridge_lead_elect_prints_real_candidate_table_and_stats_without_mutating_room
     assert_eq!(stats_json["total_runs_finished"], 3);
 }
 
+#[ignore = "lead seat is off in 10.1.4"]
 #[test]
 fn gone_lead_waiting_note_and_stub_seat_seats_wakes_and_logs_one_term_row() {
     let f = ElectionFixture::new(true);
@@ -451,10 +566,11 @@ fn gone_lead_waiting_note_and_stub_seat_seats_wakes_and_logs_one_term_row() {
 
 #[test]
 fn auto_handoff_off_e2e_posts_one_notice_and_moves_nothing() {
-    let f = ElectionFixture::new(false);
+    let f = ElectionFixture::new_seat_free(false);
     let now = store::now_secs();
     f.write_quotas(now, 0.95, 60.0);
 
+    let live = LiveProvider::spawn(&f.root, "claude");
     let db = BridgeStore::open(&store::default_path(&f.keep)).unwrap();
     let old_lead = Origin {
         provider: Provider::Claude,
@@ -475,7 +591,8 @@ fn auto_handoff_off_e2e_posts_one_notice_and_moves_nothing() {
     db.note_presence(&old_lead.session, Mode::Interactive, true, now - 7200.0)
         .unwrap();
 
-    // Enroll an interactive peer so the notice has a concrete recipient session as well.
+    // Enroll an interactive peer backed by a real live `claude` process so release-binary polling
+    // ranks it and addresses the take notice to it.
     let claude_peer = Origin {
         provider: Provider::Claude,
         session: "claude-opus-peer".into(),
@@ -485,7 +602,7 @@ fn auto_handoff_off_e2e_posts_one_notice_and_moves_nothing() {
         &db,
         &f.room,
         &claude_peer,
-        Some((me.pid, me.started_at_us)),
+        Some((live.info.pid, live.info.started_at_us)),
         now - 60.0,
     )
     .unwrap();
@@ -575,13 +692,14 @@ fn auto_handoff_off_e2e_posts_one_notice_and_moves_nothing() {
         .unwrap();
     assert_eq!(term_count, 0);
 
-    let notices: Vec<String> = conn
-        .prepare("SELECT summary FROM bridge_items WHERE room = ?1 AND kind = 'context_state'")
+    let notices: Vec<(Option<String>, String)> = conn
+        .prepare("SELECT to_session, summary FROM bridge_items WHERE room = ?1 AND kind = 'context_state'")
         .unwrap()
-        .query_map([&f.room], |r| r.get(0))
+        .query_map([&f.room], |r| Ok((r.get(0)?, r.get(1)?)))
         .unwrap()
         .collect::<rusqlite::Result<_>>()
         .unwrap();
     assert_eq!(notices.len(), 1);
-    assert!(notices[0].contains("Take the lead"));
+    assert_eq!(notices[0].0.as_deref(), Some("claude-opus-peer"));
+    assert!(notices[0].1.contains("Take the lead"));
 }

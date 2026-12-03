@@ -72,7 +72,34 @@ pub(crate) fn standing(
     of_record_in(keep, db, room, &rec, now).map(Some)
 }
 
-/// `standing()` for a record already read, checking seat state on disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SeatKind {
+    None,
+    Enabled,
+    Disabled,
+}
+
+fn seat_kind(match_result: lead::seat::SeatMatch) -> SeatKind {
+    match match_result {
+        lead::seat::SeatMatch::Yes => {
+            if lead::seat::seat_enabled() {
+                SeatKind::Enabled
+            } else {
+                SeatKind::Disabled
+            }
+        }
+        lead::seat::SeatMatch::Unknown => {
+            if lead::seat::seat_enabled() {
+                SeatKind::None
+            } else {
+                SeatKind::Disabled
+            }
+        }
+        lead::seat::SeatMatch::No => SeatKind::None,
+    }
+}
+
+/// `standing()` for a record already read, deferring seat lookup unless seat state can affect standing.
 pub(super) fn of_record_in(
     keep: &Path,
     db: &BridgeStore,
@@ -80,11 +107,43 @@ pub(super) fn of_record_in(
     rec: &RoomLead,
     now: f64,
 ) -> Result<LeadView> {
-    let is_seated = lead::seat::read(keep, room)
-        .ok()
-        .flatten()
-        .is_some_and(|s| s.conversation.as_deref() == Some(rec.lead.session.as_str()));
-    of_record_with_seat(db, room, rec, now, is_seated)
+    of_record_with_seat_lookup(db, room, rec, now, || {
+        seat_kind(lead::seat::seat_conversation_match(
+            keep,
+            room,
+            &rec.lead.session,
+        ))
+    })
+}
+
+/// `standing()` reusing a run list already loaded (avoids an extra registry walk).
+pub(super) fn of_record_in_runs(
+    keep: &Path,
+    db: &BridgeStore,
+    room: &str,
+    rec: &RoomLead,
+    now: f64,
+    runs: &[super::run_state::Run],
+) -> Result<LeadView> {
+    of_record_with_seat_lookup(db, room, rec, now, || {
+        seat_kind(lead::seat::seat_conversation_match_in_runs(
+            keep,
+            room,
+            &rec.lead.session,
+            runs,
+        ))
+    })
+}
+
+/// `standing()` reusing a `SeatMatch` already computed under the lock.
+pub(super) fn of_record_with_seat_match(
+    db: &BridgeStore,
+    room: &str,
+    rec: &RoomLead,
+    now: f64,
+    seat_match: lead::seat::SeatMatch,
+) -> Result<LeadView> {
+    of_record_with_seat_lookup(db, room, rec, now, || seat_kind(seat_match))
 }
 
 /// `standing()` for a record already read (the take path holds it under the room lock).
@@ -94,7 +153,7 @@ pub(super) fn of_record(
     rec: &RoomLead,
     now: f64,
 ) -> Result<LeadView> {
-    of_record_with_seat(db, room, rec, now, false)
+    of_record_with_seat_lookup(db, room, rec, now, || SeatKind::None)
 }
 
 pub(super) fn last_active_of(db: &BridgeStore, room: &str, rec: &RoomLead) -> Result<f64> {
@@ -112,12 +171,12 @@ pub(super) fn last_active_of(db: &BridgeStore, room: &str, rec: &RoomLead) -> Re
         .max(rec.since))
 }
 
-fn of_record_with_seat(
+fn of_record_with_seat_lookup(
     db: &BridgeStore,
     room: &str,
     rec: &RoomLead,
     now: f64,
-    is_seated: bool,
+    lookup_seat: impl FnOnce() -> SeatKind,
 ) -> Result<LeadView> {
     let origin = rec.lead.clone();
     let row = db.session_by_id(&origin.session)?;
@@ -159,44 +218,57 @@ fn of_record_with_seat(
         None => quiet < NO_DRIVER_SECS,
     };
     let mut driver = None;
-    let standing = if rec.ended && mode == Mode::Interactive {
-        // A person's session that ended (quit, /clear) is gone even if its process lives on.
-        Standing::Gone
-    } else if alive {
+    let standing = if mode == Mode::Interactive {
+        if !rec.ended && alive {
+            Standing::Live
+        } else {
+            Standing::Gone
+        }
+    } else if !rec.ended && alive {
         Standing::Live
-    } else if mode == Mode::Interactive || !in_lease {
-        // A headless lead that ended holds the lead only inside its lease (or 15-min fallback
-        // for records with no `lease_until`). Past it the lead is gone, whatever its driver does.
+    } else if !alive && !in_lease {
         Standing::Gone
-    } else if is_seated {
-        // A seated lead is driven by the daemon; it needs no separate driver session.
-        Standing::BetweenTurns
     } else {
-        let found = match &rec.driver {
-            Some(d) => live_session(db, &d.session)?.map(|_| Some(d.clone())),
-            None => {
-                // An older record: the newest live session that led before drives it. With no
-                // such session the lead is still held, inside the window, until it passes.
-                let mut newest = None;
-                for sid in rec.previous.iter().rev().filter(|s| **s != origin.session) {
-                    if let Some(r) = live_session(db, sid)? {
-                        newest = Some(Origin {
-                            provider: r.provider,
-                            session: r.session,
-                            worktree: r.worktree,
-                        });
-                        break;
+        let seat = lookup_seat();
+        if rec.ended && seat == SeatKind::Disabled {
+            // A disabled lead seat that ended is gone even if its pid lives.
+            Standing::Gone
+        } else if alive {
+            Standing::Live
+        } else if seat == SeatKind::Disabled {
+            // A headless lead that ended holds the lead only inside its lease; for a disabled
+            // seat the lead is always gone.
+            Standing::Gone
+        } else if seat == SeatKind::Enabled {
+            // A seated lead is driven by the daemon; it needs no separate driver session.
+            Standing::BetweenTurns
+        } else {
+            let found = match &rec.driver {
+                Some(d) => live_session(db, &d.session)?.map(|_| Some(d.clone())),
+                None => {
+                    // An older record: the newest live session that led before drives it. With no
+                    // such session the lead is still held, inside the window, until it passes.
+                    let mut newest = None;
+                    for sid in rec.previous.iter().rev().filter(|s| **s != origin.session) {
+                        if let Some(r) = live_session(db, sid)? {
+                            newest = Some(Origin {
+                                provider: r.provider,
+                                session: r.session,
+                                worktree: r.worktree,
+                            });
+                            break;
+                        }
                     }
+                    Some(newest)
                 }
-                Some(newest)
+            };
+            match found {
+                Some(d) => {
+                    driver = d;
+                    Standing::BetweenTurns
+                }
+                None => Standing::Gone,
             }
-        };
-        match found {
-            Some(d) => {
-                driver = d;
-                Standing::BetweenTurns
-            }
-            None => Standing::Gone,
         }
     };
     let label = rec

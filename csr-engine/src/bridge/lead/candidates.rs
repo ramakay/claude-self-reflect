@@ -170,7 +170,12 @@ pub(crate) fn gather(
             .map(|p| (p.session.clone(), p))
             .collect();
     let lead_rec = super::record(keep, room)?;
-    let seat_rec = seat::read(keep, room).ok().flatten();
+    let seat_enabled = seat::seat_enabled();
+    let seat_rec = if seat_enabled {
+        seat::read(keep, room).ok().flatten()
+    } else {
+        None
+    };
     let all_runs = run_state::list(keep).unwrap_or_default();
     let live_non_seat_runs: Vec<&Run> = all_runs
         .iter()
@@ -198,6 +203,7 @@ pub(crate) fn gather(
     let last_lead_session = lead_rec.as_ref().map(|r| r.lead.session.clone());
 
     let configured_seat_lanes: HashSet<&str> = cfg
+        .filter(|_| seat_enabled)
         .map(|c| {
             c.lanes
                 .iter()
@@ -386,7 +392,7 @@ pub(crate) fn gather(
         });
     }
 
-    if let Some(c) = cfg {
+    if let Some(c) = cfg.filter(|_| seat_enabled) {
         for (lane_name, lane) in &c.lanes {
             if lane.job != Some(Job::Lead) {
                 continue;

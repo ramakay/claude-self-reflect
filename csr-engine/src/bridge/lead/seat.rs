@@ -26,6 +26,44 @@ use crate::companion::private;
 const MAX_WAKE_BYTES: usize = 4096;
 const HOUR_SECS: f64 = 3600.0;
 
+pub(crate) const SEAT_DISABLED_MSG: &str =
+    "the headless lead seat is not available in 10.1.4; remove the job line";
+
+#[cfg(test)]
+thread_local! {
+    static SEAT_ENABLED_FOR_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Returns whether the headless lead seat is enabled (always `false` in 10.1.4 production builds).
+pub(crate) fn seat_enabled() -> bool {
+    #[cfg(test)]
+    {
+        SEAT_ENABLED_FOR_TEST.with(std::cell::Cell::get)
+    }
+    #[cfg(not(test))]
+    {
+        false
+    }
+}
+
+#[cfg(test)]
+pub(crate) struct SeatEnabledGuard(bool);
+
+#[cfg(test)]
+impl SeatEnabledGuard {
+    pub(crate) fn enable() -> Self {
+        let prev = SEAT_ENABLED_FOR_TEST.with(|c| c.replace(true));
+        Self(prev)
+    }
+}
+
+#[cfg(test)]
+impl Drop for SeatEnabledGuard {
+    fn drop(&mut self) {
+        SEAT_ENABLED_FOR_TEST.with(|c| c.set(self.0));
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct PendingAsk {
     pub item_id: String,
@@ -260,10 +298,11 @@ pub(crate) fn seat_lock(keep: &Path, room: &str) -> Result<File> {
 
 pub(crate) fn read(keep: &Path, room: &str) -> Result<Option<Seat>> {
     let p = path(keep, room);
-    if !p.exists() {
-        return Ok(None);
-    }
-    let bytes = fs::read(&p).with_context(|| format!("reading {}", p.display()))?;
+    let bytes = match fs::read(&p) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err).with_context(|| format!("reading {}", p.display())),
+    };
     let seat =
         serde_json::from_slice(&bytes).with_context(|| format!("parsing {}", p.display()))?;
     Ok(Some(seat))
@@ -295,6 +334,7 @@ pub(crate) fn take_with_projects(
     sid: &str,
     reason: &str,
 ) -> Result<u64> {
+    anyhow::ensure!(seat_enabled(), "{SEAT_DISABLED_MSG}");
     let _take_guard = take_lock(keep, &run.room, true)?;
     let _room_guard = room_lock(keep, &run.room, false)?;
     let _seat_guard = seat_lock(keep, &run.room)?;
@@ -530,6 +570,7 @@ pub(crate) fn take_with_projects(
 
 /// Re-enroll a resumed seat PID and reopen its lead record for a wake turn.
 pub(crate) fn reopen_for_wake(keep: &Path, run: &Run, sid: &str) -> Result<()> {
+    anyhow::ensure!(seat_enabled(), "{SEAT_DISABLED_MSG}");
     let _room_guard = room_lock(keep, &run.room, false)?;
     let db = BridgeStore::open(&store::default_path(keep))?;
     let now = store::now_secs();
@@ -554,6 +595,142 @@ pub(crate) fn reopen_for_wake(keep: &Path, run: &Run, sid: &str) -> Result<()> {
 /// Return true when `sid` is the currently active (non-ended) room lead.
 pub(crate) fn is_current_lead(keep: &Path, room: &str, sid: &str) -> Result<bool> {
     Ok(record(keep, room)?.is_some_and(|rec| rec.lead.session == sid && !rec.ended))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SeatMatch {
+    Yes,
+    No,
+    Unknown,
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static SEAT_MATCH_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static REGISTRY_STATE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_seat_match_counters() {
+    SEAT_MATCH_CALLS.with(|c| c.set(0));
+    REGISTRY_STATE_READS.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn seat_match_calls() -> usize {
+    SEAT_MATCH_CALLS.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+pub(crate) fn registry_state_reads() -> usize {
+    REGISTRY_STATE_READS.with(std::cell::Cell::get)
+}
+
+/// Check whether `sid` is a persisted seat conversation (via room seat state or `run_state`),
+/// preserving `SeatMatch::Unknown` when any seat or run-registry read/parse fails.
+pub(crate) fn seat_conversation_match(keep: &Path, room: &str, sid: &str) -> SeatMatch {
+    #[cfg(test)]
+    SEAT_MATCH_CALLS.with(|c| c.set(c.get() + 1));
+    let mut unknown = false;
+    // A seat run can only exist where seat code wrote a *.json file under bridge-seats/.
+    // Skip the global run-registry walk whenever no seat file exists for any room.
+    let folder = dir(keep);
+    let mut has_seat_file = false;
+    match fs::read_dir(&folder) {
+        Ok(entries) => {
+            for entry in entries {
+                let Ok(entry) = entry else {
+                    unknown = true;
+                    continue;
+                };
+                if entry.path().extension().and_then(|e| e.to_str()) == Some("json") {
+                    has_seat_file = true;
+                    break;
+                }
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return SeatMatch::No,
+        Err(_) => return SeatMatch::Unknown,
+    }
+    if !has_seat_file {
+        return if unknown {
+            SeatMatch::Unknown
+        } else {
+            SeatMatch::No
+        };
+    }
+    match read(keep, room) {
+        Ok(Some(s)) if s.conversation.as_deref() == Some(sid) => return SeatMatch::Yes,
+        Ok(_) => {}
+        Err(_) => unknown = true,
+    }
+    let base = super::super::run_state::registry(keep);
+    match fs::read_dir(&base) {
+        Ok(entries) => {
+            for entry in entries {
+                let Ok(entry) = entry else {
+                    unknown = true;
+                    continue;
+                };
+                let Ok(ft) = entry.file_type() else {
+                    unknown = true;
+                    continue;
+                };
+                if !ft.is_dir() {
+                    continue;
+                }
+                let state_path = entry.path().join("state.json");
+                match state_path.try_exists() {
+                    Ok(true) => {}
+                    Ok(false) => continue,
+                    Err(_) => {
+                        unknown = true;
+                        continue;
+                    }
+                }
+                let Some(id) = entry.file_name().to_str().map(str::to_owned) else {
+                    unknown = true;
+                    continue;
+                };
+                #[cfg(test)]
+                REGISTRY_STATE_READS.with(|c| c.set(c.get() + 1));
+                match super::super::run_state::read(keep, &id) {
+                    Ok(run) if run.seat && run.conversation.as_deref() == Some(sid) => {
+                        return SeatMatch::Yes;
+                    }
+                    Ok(_) => {}
+                    Err(_) => unknown = true,
+                }
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => unknown = true,
+    }
+    if unknown {
+        SeatMatch::Unknown
+    } else {
+        SeatMatch::No
+    }
+}
+
+/// Same tri-state check as `seat_conversation_match`, reusing a run list already loaded.
+pub(crate) fn seat_conversation_match_in_runs(
+    keep: &Path,
+    room: &str,
+    sid: &str,
+    runs: &[Run],
+) -> SeatMatch {
+    if runs
+        .iter()
+        .any(|r| r.seat && r.conversation.as_deref() == Some(sid))
+    {
+        return SeatMatch::Yes;
+    }
+    match read(keep, room) {
+        Ok(Some(s)) if s.conversation.as_deref() == Some(sid) => SeatMatch::Yes,
+        Ok(_) => SeatMatch::No,
+        Err(_) => SeatMatch::Unknown,
+    }
 }
 
 /// Resolve `"lead"` target to the room's current lead session ID.
