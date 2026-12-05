@@ -65,6 +65,14 @@ pub struct Monthly {
 }
 
 impl Monthly {
+    /// Whether anything real backs the month: a figure, a report, or the owner's account file.
+    pub fn has_data(&self) -> bool {
+        self.spend.is_some()
+            || self.has_report
+            || self.tier_cap.is_some()
+            || self.configured_tier.is_some()
+            || self.configured_auto_reload.is_some()
+    }
     pub fn row(&self) -> String {
         let mut row = match self.spend {
             Some(spend) => format!("API month ${spend:.2} spent"),
@@ -156,6 +164,35 @@ impl Usage {
         data["api_credit"] = serde_json::json!(self.credit);
         data["monthly_api"] = serde_json::json!(self.monthly);
     }
+}
+
+/// The API rows of the Usage card. With no API source set up: the one pointer line, or nothing;
+/// never "unavailable" rows for a user who has no API account here.
+pub fn rows(credit: Option<&Credit>, monthly: Option<&Monthly>) -> Vec<String> {
+    let mut rows = Vec::new();
+    match credit {
+        Some(credit) if credit.unconfigured => return vec![credit.row()],
+        Some(credit) => {
+            rows.push(credit.row());
+            rows.extend(credit.lane_row());
+        }
+        None if monthly.is_some_and(Monthly::has_data) => {
+            rows.push("API credit balance unavailable".into());
+        }
+        None => return rows,
+    }
+    if let Some(month) = monthly {
+        rows.push(month.row());
+        rows.push(month.billing_row().into());
+    }
+    rows
+}
+
+/// Whether the card should point to the setup step: nothing backs the month, and the admin
+/// cost cache was written and found no admin key. Before the first fetch lands it cannot tell.
+fn nothing_set_up(monthly: Option<&Monthly>, admin: Option<&super::admin_cost::State>) -> bool {
+    !monthly.is_some_and(Monthly::has_data)
+        && admin.is_some_and(|s| *s == super::admin_cost::State::Missing)
 }
 
 /// The note for a screen with no credit, no admin key and no API key source anywhere.
@@ -339,9 +376,9 @@ pub fn read_live(dir: &Path, home: &Path, now: f64) -> Usage {
     let monthly =
         ac::monthly(cache.as_ref(), now, by_day.as_ref()).map(|m| with_account(m, account));
     let credit = credit.or_else(|| {
-        monthly
-            .as_ref()
-            .map_or_else(|| unconfigured(home), |_| None)
+        nothing_set_up(monthly.as_ref(), cache.as_ref().map(|c| &c.state))
+            .then(|| unconfigured(home))
+            .flatten()
     });
     Usage { credit, monthly }
 }
@@ -534,6 +571,55 @@ mod tests {
             .unwrap()
             .ends_with("2 workers running (up to $5.50)"));
         assert!(busy.row().contains("left by ledger"));
+    }
+
+    fn month(spend: Option<f64>) -> Monthly {
+        Monthly {
+            spend,
+            tier_cap: None,
+            configured_cap: false,
+            configured_tier: None,
+            configured_auto_reload: None,
+            reset: NaiveDate::from_ymd_opt(2026, 12, 1).unwrap(),
+            has_report: false,
+            ledger_estimate: spend.is_some(),
+            stale: None,
+        }
+    }
+
+    #[test]
+    fn a_user_with_no_api_source_gets_the_pointer_or_nothing_never_unavailable_rows() {
+        // An empty home: no credit.json, no ledger, no account file.
+        let home = tempfile::tempdir().unwrap();
+        let usage = read_live(&home.path().join("api-lanes"), home.path(), NOW);
+        assert!(rows(usage.credit.as_ref(), usage.monthly.as_ref()).is_empty());
+        let empty = month(None);
+        assert!(rows(None, Some(&empty)).is_empty());
+        let pointer = Credit {
+            unconfigured: true,
+            ..Default::default()
+        };
+        assert_eq!(rows(Some(&pointer), Some(&empty)), vec![pointer.row()]);
+        // Month spend with no credit.json (an admin key, or ledger rows) keeps its rows.
+        let spent = rows(None, Some(&month(Some(4.))));
+        assert_eq!(spent.len(), 3);
+        assert_eq!(spent[0], "API credit balance unavailable");
+        assert!(spent[1].starts_with("API month $4.00 spent"));
+    }
+
+    #[test]
+    fn the_pointer_waits_until_the_admin_cache_finds_no_admin_key() {
+        use crate::companion::admin_cost::State;
+        let empty = month(None);
+        assert!(nothing_set_up(Some(&empty), Some(&State::Missing)));
+        assert!(nothing_set_up(None, Some(&State::Missing)));
+        assert!(!nothing_set_up(Some(&empty), None));
+        assert!(!nothing_set_up(Some(&empty), Some(&State::Offline)));
+        assert!(!nothing_set_up(Some(&empty), Some(&State::Connected)));
+        assert!(!nothing_set_up(
+            Some(&month(Some(1.))),
+            Some(&State::Missing)
+        ));
     }
 
     #[test]

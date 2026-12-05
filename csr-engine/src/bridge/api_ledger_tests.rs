@@ -100,3 +100,24 @@ fn rows_append_one_line_each_and_leave_earlier_lines_alone() {
         .lines()
         .all(|l| serde_json::from_str::<Value>(l).is_ok()));
 }
+
+#[test]
+fn a_bridge_row_gives_the_pane_the_figures_lanes_py_gives() {
+    // `lanes.py credit 200 --since 2026-12-01` and this one row: `lanes.py status --json` said
+    // credit_left 198.77, today 1.23, week 1.23 (Sat 2026-12-05).
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("credit.json"),
+        "{\n \"amount\": 200.0,\n \"since\": \"2026-12-01\"\n}",
+    )
+    .unwrap();
+    let now = 1_796_506_736.;
+    let mut o = outcome();
+    o.result.as_mut().unwrap()["total_cost_usd"] = json!(1.2345);
+    let row = row(&run("r1"), &lane(), &o, now - 102., now - 60.);
+    append(dir.path(), &row).unwrap();
+    let c = crate::companion::api_credit::read_in(dir.path(), now, &Utc).unwrap();
+    assert!((c.left - 198.7655).abs() < 1e-9);
+    assert!((c.week - 1.2345).abs() < 1e-9);
+    assert_eq!(c.active, 0);
+}

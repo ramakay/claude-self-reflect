@@ -275,18 +275,7 @@ pub(super) fn csr_tap(label_lines: usize) -> f32 {
 }
 
 pub(super) fn api_rows(c: &Composition) -> Vec<String> {
-    let mut rows = Vec::new();
-    if let Some(credit) = &c.credit {
-        rows.push(credit.row());
-        rows.extend(credit.lane_row());
-    } else if c.monthly_api.is_some() {
-        rows.push("API credit balance unavailable".into());
-    }
-    if let Some(month) = &c.monthly_api {
-        rows.push(month.row());
-        rows.push(month.billing_row().into());
-    }
-    rows
+    crate::companion::api_credit::rows(c.credit.as_ref(), c.monthly_api.as_ref())
 }
 
 /// The API rows that sit at the foot of the figure card, wrapped to the card's width, and the

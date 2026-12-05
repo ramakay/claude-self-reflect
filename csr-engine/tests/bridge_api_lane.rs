@@ -232,10 +232,12 @@ fn an_api_worker_gets_the_key_in_its_environment_and_leaves_one_ledger_row() {
     ] {
         assert!(argv.lines().any(|l| l == part), "argv lacks {part}");
     }
+    assert!(!argv.contains(KEY));
     let leaked = Command::new("grep")
         .args(["-rl", KEY])
         .arg(&f.repo)
         .arg(&f.keep)
+        .arg(&f.lanes)
         .output()
         .unwrap();
     assert!(String::from_utf8_lossy(&leaked.stdout).trim().is_empty());
