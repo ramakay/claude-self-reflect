@@ -713,8 +713,7 @@ impl Pane {
                 ));
             }
             if let Some((_, usage)) = &self.credit {
-                data["api_credit"] = json!(usage.credit);
-                data["monthly_api"] = json!(usage.monthly);
+                usage.write_into(&mut data);
             }
             if array(&s["main"]).is_empty()
                 && array(&s["prompts"]).is_empty()

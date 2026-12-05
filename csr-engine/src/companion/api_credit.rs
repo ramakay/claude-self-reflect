@@ -43,6 +43,12 @@ pub struct Credit {
     /// Ledger spend counted for UTC days the cost API has not returned yet: (label, dollars), "today" or "on MM-DD".
     #[serde(default)]
     pub ledger_added: Vec<(String, f64)>,
+    /// The ledger rows since local midnight.
+    #[serde(default)]
+    pub today: f64,
+    /// No API source is set up: the row says how to set one up, and nothing else is real.
+    #[serde(default)]
+    pub unconfigured: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -144,6 +150,24 @@ pub struct Usage {
     pub monthly: Option<Monthly>,
 }
 
+impl Usage {
+    /// Hand the card its data: the credit, the month, and the "no source" note when it applies.
+    pub fn write_into(&self, data: &mut Value) {
+        data["api_credit"] = serde_json::json!(self.credit);
+        data["monthly_api"] = serde_json::json!(self.monthly);
+    }
+}
+
+/// The note for a screen with no credit, no admin key and no API key source anywhere.
+fn unconfigured(home: &Path) -> Option<Credit> {
+    let keep = home.join(".claude-self-reflect/csr-companion");
+    let source = super::api_setup::has_source(&crate::bridge::api_source::security_bin(), &keep);
+    (!source).then(|| Credit {
+        unconfigured: true,
+        ..Default::default()
+    })
+}
+
 /// The folder the runner keeps its files in: `$API_LANES_HOME`, else `~/.agents/api-lanes`.
 pub fn dir(home: &Path, env: Option<std::ffi::OsString>) -> PathBuf {
     match env.filter(|e| !e.is_empty()) {
@@ -204,7 +228,13 @@ fn credit_from_ledger<Tz: TimeZone>(
         .filter(|s| !s.is_empty())
         .and_then(|s| since(s, tz))
         .unwrap_or(0.);
-    let (mut spent, mut week) = (0., 0.);
+    let midnight = tz
+        .timestamp_opt(now as i64, 0)
+        .single()
+        .and_then(|t| t.date_naive().and_hms_opt(0, 0, 0))
+        .and_then(|d| tz.from_local_datetime(&d).earliest())
+        .map_or(now, |t| t.timestamp() as f64);
+    let (mut spent, mut week, mut today) = (0., 0., 0.);
     for line in ledger.lines() {
         let Ok(row) = serde_json::from_str::<Value>(line) else {
             continue;
@@ -213,6 +243,9 @@ fn credit_from_ledger<Tz: TimeZone>(
         let cost = row["cost"].as_f64().unwrap_or(0.);
         if at >= from && at <= now {
             spent += cost;
+        }
+        if at >= midnight && at <= now {
+            today += cost;
         }
         if at >= now - 7. * 86400. && at <= now {
             week += cost;
@@ -251,6 +284,7 @@ fn credit_from_ledger<Tz: TimeZone>(
         active,
         running_caps,
         week,
+        today,
         ..Default::default()
     })
 }
@@ -302,11 +336,14 @@ pub fn read_live(dir: &Path, home: &Path, now: f64) -> Usage {
             by_day.as_ref().unwrap_or(&Default::default()),
         );
     }
-    Usage {
-        credit,
-        monthly: ac::monthly(cache.as_ref(), now, by_day.as_ref())
-            .map(|m| with_account(m, account)),
-    }
+    let monthly =
+        ac::monthly(cache.as_ref(), now, by_day.as_ref()).map(|m| with_account(m, account));
+    let credit = credit.or_else(|| {
+        monthly
+            .as_ref()
+            .map_or_else(|| unconfigured(home), |_| None)
+    });
+    Usage { credit, monthly }
 }
 
 impl Credit {
@@ -330,6 +367,12 @@ impl Credit {
     /// The row under the limit bars: what is left, where the figure comes from, and (when the
     /// Anthropic admin key is not giving real spend) what to tell Claude.
     pub fn row(&self) -> String {
+        if self.unconfigured {
+            return format!(
+                "API lanes: no key set up \u{b7} run {}",
+                crate::bridge::api_source::SETUP
+            );
+        }
         let left = self.left.max(0.);
         let mut out = match &self.key {
             KeyNote::Unchecked => format!("API credit ${left:.2} left by ledger"),
@@ -379,6 +422,25 @@ impl Credit {
             out.push_str(" \u{b7} 2 keychain entries; using the admin one");
         }
         out
+    }
+    /// The API lane's own line: what it spent today and in seven days (the ledger's rows), and
+    /// the workers running now with the most they may still spend. `None` when no source is set.
+    pub fn lane_row(&self) -> Option<String> {
+        if self.unconfigured {
+            return None;
+        }
+        let running = match self.active {
+            0 => "no workers running".to_owned(),
+            n => format!(
+                "{n} worker{} running (up to ${:.2})",
+                if n == 1 { "" } else { "s" },
+                self.running_caps
+            ),
+        };
+        Some(format!(
+            "API lane \u{b7} ${:.2} spent today \u{b7} ${:.2} in 7 days \u{b7} {running}",
+            self.today, self.week
+        ))
     }
     /// The usage headline when the credit runs out soon: its words and its colour. Amber from
     /// under three days, red from under one.
@@ -437,6 +499,52 @@ mod tests {
             fs::copy(fixture().join(f), d.path().join(f)).unwrap();
         }
         d
+    }
+
+    #[test]
+    fn the_lane_row_gives_today_the_week_and_the_running_workers_with_their_caps() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path();
+        fs::write(
+            p.join("credit.json"),
+            r#"{"amount": 50, "since": "2020-01-01"}"#,
+        )
+        .unwrap();
+        let rows = [(NOW - 100., 2.), (NOW - 2. * 86400., 3.)];
+        let ledger: String = rows
+            .iter()
+            .map(|(ts, cost)| format!("{{\"ts\":{ts},\"cost\":{cost}}}\n"))
+            .collect();
+        fs::write(p.join("ledger.jsonl"), ledger).unwrap();
+        let idle = read_in(p, NOW, &Utc).unwrap();
+        assert_eq!((idle.today, idle.week), (2., 5.));
+        assert_eq!(
+            idle.lane_row().unwrap(),
+            "API lane \u{b7} $2.00 spent today \u{b7} $5.00 in 7 days \u{b7} no workers running"
+        );
+        fs::create_dir_all(p.join("live")).unwrap();
+        let live = format!(
+            "{{\"run\":\"x\",\"pid\":{},\"workers\":{{\"a\":{{\"state\":\"running\",\"cap\":4}},\"b\":{{\"state\":\"running\",\"cap\":1.5}}}}}}",
+            std::process::id()
+        );
+        fs::write(p.join("live/x.json"), live).unwrap();
+        let busy = read_in(p, NOW, &Utc).unwrap();
+        assert!(busy
+            .lane_row()
+            .unwrap()
+            .ends_with("2 workers running (up to $5.50)"));
+        assert!(busy.row().contains("left by ledger"));
+    }
+
+    #[test]
+    fn a_screen_with_no_api_source_points_to_the_setup_step_and_has_no_lane_row() {
+        let none = Credit {
+            unconfigured: true,
+            ..Default::default()
+        };
+        assert!(none.row().contains("csr-engine companion api setup"));
+        assert_eq!(none.lane_row(), None);
+        assert_eq!(none.headline(), None);
     }
 
     #[test]

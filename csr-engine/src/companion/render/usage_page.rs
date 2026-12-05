@@ -278,6 +278,7 @@ pub(super) fn api_rows(c: &Composition) -> Vec<String> {
     let mut rows = Vec::new();
     if let Some(credit) = &c.credit {
         rows.push(credit.row());
+        rows.extend(credit.lane_row());
     } else if c.monthly_api.is_some() {
         rows.push("API credit balance unavailable".into());
     }

@@ -1060,7 +1060,7 @@ fn every_admin_key_state_fits_its_credit_row_inside_the_card_at_every_size() {
         if name == "ledger" {
             credit.ledger_added = vec![("on 10-27".into(), 3.), ("today".into(), 14.4)];
         }
-        let row = credit.row();
+        let row = format!("{} {}", credit.row(), credit.lane_row().unwrap());
         c.credit = Some(credit);
         // Every size in the dark theme, and the narrowest in the light one.
         for (theme, size) in [
@@ -1097,7 +1097,7 @@ fn the_api_credit_row_sits_under_the_limit_bars_and_says_it_is_by_ledger() {
             let (d, m) = dash_of(&c, size, theme, usage(false));
             assert_eq!(
                 d.credit_row.as_deref(),
-                Some("API credit $188.25 left by ledger \u{b7} about 61 days at this week's pace ($3.11/day)"),
+                Some("API credit $188.25 left by ledger \u{b7} about 61 days at this week's pace ($3.11/day) API lane \u{b7} $0.00 spent today \u{b7} $21.75 in 7 days \u{b7} no workers running"),
                 "{theme:?} {size:?}"
             );
             // Plenty of credit: the headline is still the limits'.
@@ -1111,7 +1111,9 @@ fn the_api_credit_row_sits_under_the_limit_bars_and_says_it_is_by_ledger() {
     let (d, _) = dash_of(&c, DASH_SIZES[1], Theme::Dark, usage(false));
     let row = d.credit_row.unwrap();
     assert!(
-        row.contains("about 1 day at") && row.ends_with("up to $12.00 still running"),
+        row.contains("about 1 day at")
+            && row.contains("up to $12.00 still running")
+            && row.ends_with("2 workers running (up to $12.00)"),
         "{row}"
     );
 }
@@ -1166,7 +1168,7 @@ fn no_credit_on_record_no_row_and_no_spend_in_a_week_no_days_figure() {
     let (d, _) = dash_of(&idle, DASH_SIZES[1], Theme::Dark, usage(false));
     assert_eq!(
         d.credit_row.as_deref(),
-        Some("API credit $29.23 left by ledger \u{b7} no spend in 7 days")
+        Some("API credit $29.23 left by ledger \u{b7} no spend in 7 days API lane \u{b7} $0.00 spent today \u{b7} $0.00 in 7 days \u{b7} no workers running")
     );
     assert!(
         d.headline.unwrap().0.starts_with("On track."),
