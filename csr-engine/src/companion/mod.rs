@@ -2,6 +2,7 @@ pub mod admin_cost;
 pub mod agents;
 pub mod agy;
 pub mod api_credit;
+pub mod api_setup;
 pub mod app;
 pub mod breakdown;
 pub mod bridge_view;

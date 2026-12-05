@@ -36,6 +36,17 @@ pub fn from_keychain(security: &Path) -> Option<String> {
         .filter(|k| !k.is_empty())
 }
 
+/// Whether the Keychain item exists. No `-w`, so the secret is not read and nothing can prompt.
+pub fn keychain_has(security: &Path) -> bool {
+    Command::new(security)
+        .args(["find-generic-password", "-s", SERVICE])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
 /// The value of `var` in env-file text: `VAR=value` or `export VAR=value`, quotes stripped.
 pub fn parse_env_file(text: &str, var: &str) -> Option<String> {
     text.lines().find_map(|line| {

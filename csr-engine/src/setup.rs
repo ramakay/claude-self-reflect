@@ -180,7 +180,7 @@ pub async fn handle(
         save_anthropic_key(csr_dir, key)?;
         eprintln!("  Saved to {}", csr_dir.join(".env").display());
     } else {
-        eprintln!("[6/8] No --anthropic-key provided (optional)");
+        crate::companion::api_setup::no_key_note();
     }
     eprintln!("{CLAUDE_P_NOTICE}");
 
