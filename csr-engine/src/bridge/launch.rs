@@ -1070,6 +1070,14 @@ pub fn supervise(keep: &Path, id: &str, message: Option<String>) -> Result<()> {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
+    // An API worker is on the api-lanes ledger: a live file while it runs, one row when it ends.
+    let api = super::api_lane::is_api(lane)
+        .then(|| (store::now_secs(), super::api_ledger::dir()))
+        .and_then(|(at, dir)| Some((at, dir?)));
+    let mut api_out = super::api_ledger::Outcome::default();
+    if let Some((at, dir)) = &api {
+        let _ = super::api_ledger::live_start(dir, &r, lane, *at);
+    }
     let result = (|| -> Result<()> {
         r.pid = child.id();
         r.supervisor = scope::proc_info(std::process::id()).map(|p| (p.pid, p.started_at_us));
@@ -1105,6 +1113,9 @@ pub fn supervise(keep: &Path, id: &str, message: Option<String>) -> Result<()> {
             codex_usage,
             |line, event| {
                 let redacted = if let Some(event) = event {
+                    if api.is_some() {
+                        api_out.see(event);
+                    }
                     let clean = scrub.event(event)?;
                     serde_json::to_writer(&mut log_file, &clean)?;
                     writeln!(log_file)?;
@@ -1118,6 +1129,7 @@ pub fn supervise(keep: &Path, id: &str, message: Option<String>) -> Result<()> {
                 Ok(redacted)
             },
         )?;
+        api_out.exit = status.code();
         let stall = if r.provider == item::Provider::Agy {
             background_stall(&stderr_tail)
         } else {
@@ -1168,6 +1180,12 @@ pub fn supervise(keep: &Path, id: &str, message: Option<String>) -> Result<()> {
         }
         Ok(())
     })();
+    if let Some((start, dir)) = &api {
+        let ended = super::api_ledger::finish(dir, &r, lane, &api_out, *start, store::now_secs());
+        if let Err(e) = ended {
+            eprintln!("bridge: api ledger row for {id}: {e:#}");
+        }
+    }
     if let Err(e) = &result {
         if r.pid == child.id() && state::same_process(r.pid, r.start, &r.argv) {
             let _ = child.kill();
