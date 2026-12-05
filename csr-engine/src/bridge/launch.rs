@@ -741,6 +741,13 @@ pub fn command(c: &Config, r: &Run, prompt: &str) -> Result<Command> {
     for k in &l.env_unset {
         cmd.env_remove(k);
     }
+    if super::api_lane::is_api(l) {
+        // The key is set in the child's environment only: never in argv, a file or the saved run.
+        cmd.env(
+            "ANTHROPIC_API_KEY",
+            super::api_source::read(l, c.api.as_ref())?,
+        );
+    }
     cmd.env_remove("HERDR_PANE_ID")
         .env_remove("HERDR_TAB_ID")
         .env_remove("HERDR_WORKSPACE_ID")
