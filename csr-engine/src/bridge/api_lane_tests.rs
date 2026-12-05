@@ -70,6 +70,19 @@ fn an_api_lane_never_takes_the_lead_job() {
 }
 
 #[test]
+fn the_room_names_an_api_worker_with_its_lane_and_api() {
+    let api = lane("billing = \"api\"\ncap_usd = 1\n");
+    assert_eq!(label(&api, "api-sonnet", None), "api-sonnet (API)");
+    assert_eq!(
+        label(&api, "api-sonnet", Some("review")),
+        "review (api-sonnet, API)"
+    );
+    let plan = lane("model = \"opus\"\n");
+    assert_eq!(label(&plan, "writer", None), "writer");
+    assert_eq!(label(&plan, "writer", Some("review")), "review");
+}
+
+#[test]
 fn a_credit_gate_defaults_to_a_five_dollar_floor() {
     let g: Gate = toml::from_str("kind = \"credit\"").unwrap();
     assert!(matches!(g, Gate::Credit { min_left_usd } if min_left_usd == 5.));

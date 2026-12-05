@@ -32,6 +32,16 @@ pub fn literal_model(l: &Lane, literal: &str) -> String {
     }
 }
 
+/// What the room and the bridge map call a run: its label (the lane name by default), and for
+/// an API worker its lane and "API", so the owner sees it is spending the API credit.
+pub fn label(l: &Lane, lane: &str, label: Option<&str>) -> String {
+    match (is_api(l), label) {
+        (false, label) => label.unwrap_or(lane).to_owned(),
+        (true, None) => format!("{lane} (API)"),
+        (true, Some(label)) => format!("{label} ({lane}, API)"),
+    }
+}
+
 fn word(v: &str) -> bool {
     !v.is_empty() && !v.starts_with('-') && !v.contains(char::is_whitespace)
 }

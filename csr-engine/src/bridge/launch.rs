@@ -164,8 +164,12 @@ pub fn create(
         supervisor: None,
         id,
         lane: options.lane.clone(),
-        label: super::sanitize::scrub_bridge_text(options.label.as_ref().unwrap_or(&options.lane))?
-            .0,
+        label: super::sanitize::scrub_bridge_text(&super::api_lane::label(
+            l,
+            &options.lane,
+            options.label.as_deref(),
+        ))?
+        .0,
         directory,
         worktree,
         room,
