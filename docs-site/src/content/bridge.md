@@ -207,6 +207,33 @@ max_live = 1
 
 A repository can add `.csr/bridge.toml` to change values for that repository. It cannot add `recipes`.
 
+### API lanes
+
+A Claude lane with `billing = "api"` spends your Anthropic API credit, not your Claude plan. Run `csr-engine companion api setup` once: it checks your key with the free `count_tokens` call, stores it in the Keychain (service `csr-anthropic-api`), records the credit you added (`--credit 200 --since 2026-12-05`), and adds a disabled example lane to `bridge.toml`. `--key-from-env-file <path> --var <name>` reads the key from a file instead of asking; add `--no-keychain` to keep it there and record only the path and variable. Use a key made inside a workspace: a key that is not scoped to one is refused with HTTP 400.
+
+```toml
+[gates.api-credit]
+kind = "credit"          # credit.json less the ledger, less the caps of running API workers
+min_left_usd = 5         # a run is refused when its own cap would take the credit below this
+
+[lanes.api-sonnet]
+provider = "claude"
+billing = "api"          # default "plan"
+cap_usd = 5              # most one run may spend (--max-budget-usd); required
+model = "claude-sonnet-5-5"
+advisor = "claude-opus-5-5"   # "none" turns it off
+gates = ["api-credit"]
+binary = "claude"
+kit = "plain"
+max_live = 1
+```
+
+- The key is read from the Keychain, else from `api_key_env_file` and `api_key_var` (on the lane or in an `[api]` table). It is set only in the worker's environment, never in a command line, file or log. With no key the run does not start and the error names `csr-engine companion api setup`.
+- A worker runs `claude --bare -p`. `--bare` skips hooks, so the Bridge's command guard hook does not run for an API worker; the lane's `grants` still become `permissions.allow` rules, which Claude Code enforces itself.
+- When a worker ends it adds one row to the api-lanes `ledger.jsonl` (`$API_LANES_HOME`, else `~/.agents/api-lanes`) with the field names `lanes.py` writes, so `lanes.py status`, the Usage card and the Bridge all read one ledger. While it runs it has a file in `live/`, so its cap counts against the credit.
+- The room names the worker with its lane and "API", for example `api-sonnet (API)`. An API worker is headless and never holds the lead; a lane with `job = "lead"` is refused.
+- The Usage card shows credit left (by ledger), what the lane spent today and in 7 days, and the workers running with their caps. With no key, credit or admin key it shows one line pointing to the setup step.
+
 ## Status
 
 ```bash

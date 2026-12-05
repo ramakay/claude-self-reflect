@@ -26,6 +26,7 @@ Lead leases and elections for the Bridge, first-call enrollment for Codex app-se
 - **Session names in notices.** Lead-move notices and the brief name sessions by pane name and short ID instead of the bare vendor, screen private titles, and build the brief from cached titles without walking transcripts. `csr_bridge_pull` replies stay valid JSON within the size cap after redaction.
 - **Read-only commands under a write-denied sandbox.** `bridge status`, `ps`, `team`, `lead elect` and the brief open `bridge.db` read-only (or from a private consistent snapshot) when it cannot be written, instead of failing.
 - **Dated room brief timestamps.** In the room brief, the lead's "last active" time and the owner's "last prompt" time now include the date (for example `Mon 11-30 19:58 -08:00`) when the timestamp is from a prior day; same-day times stay bare.
+- **API lanes on the Bridge.** A Claude lane with `billing = "api"` runs `claude --bare` on your Anthropic API key with a per-run `cap_usd`, a `kind = "credit"` gate, and one row per finished worker in the api-lanes ledger that the Usage card reads. `csr-engine companion api setup` checks and stores the key. A Claude plan lane is unchanged.
 
 ### Companion
 
