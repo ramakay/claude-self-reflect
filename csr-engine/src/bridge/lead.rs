@@ -20,6 +20,8 @@ use std::{
 };
 
 #[cfg(test)]
+mod api_worker_tests;
+#[cfg(test)]
 mod handoff_tests;
 pub(super) mod identity;
 pub(crate) mod report;
