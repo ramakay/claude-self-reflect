@@ -467,7 +467,9 @@ pub(super) fn count_pending(
         return Ok(conn.query_row(
             "SELECT COUNT(*) FROM bridge_inbox b
              JOIN bridge_items i ON i.id = b.item_id
-             WHERE i.expires_at > ?1 AND i.observed_at > ?2 AND b.state IN ('pending', 'pushed')",
+             JOIN bridge_sessions s ON s.session = b.recipient AND s.room = i.room
+             WHERE s.left_at IS NULL AND i.expires_at > ?1 AND i.observed_at > ?2
+               AND b.state IN ('pending', 'pushed')",
             rusqlite::params![now, now - super::PUSH_WINDOW_SECS],
             |r| r.get(0),
         )?);
@@ -477,7 +479,9 @@ pub(super) fn count_pending(
         "SELECT b.recipient, b.state, i.origin_session, i.kind
          FROM bridge_inbox b
          JOIN bridge_items i ON i.id = b.item_id
-         WHERE i.expires_at > ?1 AND i.observed_at > ?2 AND b.state IN ('pending', 'pushed')",
+         JOIN bridge_sessions s ON s.session = b.recipient AND s.room = i.room
+         WHERE s.left_at IS NULL AND i.expires_at > ?1 AND i.observed_at > ?2
+           AND b.state IN ('pending', 'pushed')",
     )?;
     let rows = stmt.query_map(rusqlite::params![now, now - super::PUSH_WINDOW_SECS], |r| {
         Ok((

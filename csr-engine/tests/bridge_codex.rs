@@ -1148,6 +1148,39 @@ fn dead_codex_run_and_multi_token_rollout_never_drip_stale_context_state() {
 
     // 2. Rollout belonging to a dead Run marks the session left and publishes 0 items.
     let dead_sid = "01a223b3-dead-run";
+    store::explicit_join(
+        &store,
+        &room,
+        &Origin {
+            provider: Provider::Codex,
+            session: dead_sid.into(),
+            worktree,
+        },
+        None,
+        now,
+    )
+    .unwrap();
+    let addressed = store
+        .publish(
+            PublishRequest {
+                room: room.clone(),
+                origin: claude.clone(),
+                kind: ItemKind::Ask,
+                summary: "Read this after resuming".into(),
+                data: json!({}),
+                to: Some(dead_sid.into()),
+                body: None,
+                enforce_body_cap: true,
+                trust: Trust::AgentReported,
+                event_key: "tail-managed-exit-pending".into(),
+                caused_by: None,
+                observed_at: now,
+                ttl_secs: None,
+            },
+            None,
+        )
+        .unwrap();
+    assert_eq!(addressed.recipients, 1);
     let run_id = uuid::Uuid::new_v4().to_string();
     let run_dir = keep.join("bridge-control").join(&run_id);
     fs::create_dir_all(&run_dir).unwrap();
@@ -1197,6 +1230,52 @@ fn dead_codex_run_and_multi_token_rollout_never_drip_stale_context_state() {
     .unwrap();
     let pub2 = tail_once(&keep, &codex_home, now).unwrap();
     assert_eq!(pub2, 0);
+    assert!(store
+        .session_by_id(dead_sid)
+        .unwrap()
+        .unwrap()
+        .left_at
+        .is_some());
+    let process = ProcInfo {
+        comm: "codex".into(),
+        ..scope::proc_info(std::process::id()).unwrap()
+    };
+    let resume = codex_root_hook(&repo, dead_sid, "codex-tui");
+    handle_hook_with_chain(
+        &keep,
+        "session-start",
+        &resume,
+        &[process],
+        &mut Vec::new(),
+        now + 1.,
+    )
+    .unwrap();
+    assert!(store
+        .session_by_id(dead_sid)
+        .unwrap()
+        .unwrap()
+        .left_at
+        .is_none());
+    let pull = |at| {
+        store
+            .pull_list(dead_sid, &room, None, Some(&[ItemKind::Ask]), 5, at)
+            .unwrap()
+    };
+    let unread = pull(now + 2.);
+    assert_eq!(unread[0].item.id, addressed.item.id);
+    assert_eq!(unread[0].deliveries[0].state, store::InboxState::Pulled);
+    assert_eq!(unread[0].deliveries[0].acked_at, None);
+    assert_eq!(
+        store.ack(dead_sid, &[addressed.item.id], now + 3.).unwrap(),
+        1
+    );
+    assert_eq!(pull(now + 4.)[0].deliveries[0].acked_at, Some(now + 3.));
+    writeln!(
+        OpenOptions::new().append(true).open(&dead_rollout).unwrap(),
+        "{}",
+        json!({"type": "event_msg", "payload": {"type": "heartbeat"}})
+    )
+    .unwrap();
 
     // 3. A rollout whose mtime is > 120s old must not emit new context_state advisories.
     let aged_rollout = rollout_dir.join("rollout-aged.jsonl");
@@ -1222,6 +1301,12 @@ fn dead_codex_run_and_multi_token_rollout_never_drip_stale_context_state() {
         .unwrap();
     let pub3 = tail_once(&keep, &codex_home, now).unwrap();
     assert_eq!(pub3, 0);
+    assert!(store
+        .session_by_id(dead_sid)
+        .unwrap()
+        .unwrap()
+        .left_at
+        .is_none());
 }
 
 // ---- SUBAGENTS1 T7: Codex helper threads are child rows, never sessions or turns ----
@@ -1479,66 +1564,6 @@ fn codex_helper_threads_become_child_rows_and_their_patches_parent_items_tagged_
         ),
         1
     );
-}
-
-#[test]
-fn codex_helper_waits_for_an_enrolled_parent_then_publishes_without_loss() {
-    let tmp = tempfile::tempdir().unwrap();
-    let keep = tmp.path().join("keep");
-    let codex_home = tmp.path().join("codex-home");
-    let sessions = codex_home.join("sessions/2026/11/29");
-    let repo = tmp.path().join("repo");
-    fs::create_dir_all(&sessions).unwrap();
-    fs::create_dir_all(repo.join("src")).unwrap();
-    init_git_repo(&repo);
-    scope::set_enabled(&keep, true, "test", &[Provider::Claude, Provider::Codex]).unwrap();
-    let (room, worktree) =
-        scope::resolve_room(&repo, Instant::now() + Duration::from_secs(5)).unwrap();
-    let now = store::now_secs().floor();
-    let store = BridgeStore::open(&store::default_path(&keep)).unwrap();
-    let join = |provider, session: &str, at| {
-        store::explicit_join(
-            &store,
-            &room,
-            &Origin {
-                provider,
-                session: session.into(),
-                worktree: worktree.clone(),
-            },
-            None,
-            at,
-        )
-        .unwrap();
-    };
-    join(Provider::Claude, "peer", now);
-
-    let helper_path = sessions.join("rollout-2026-11-29T11-00-00-helper-w.jsonl");
-    let rows = [
-        helper_meta("helper-w", "late-parent", 1, "Pasteur", None, &repo),
-        json!({"ordinal": 6, "type": "event_msg", "payload": {
-            "type": "task_started", "turn_id": "w-turn", "started_at": now}}),
-        file_change(7, "w-edit", &repo.join("src/w.rs"), now),
-    ];
-    fs::write(&helper_path, jsonl(&rows)).unwrap();
-    assert_eq!(tail_once(&keep, &codex_home, now + 1.).unwrap(), 0);
-    assert_eq!(
-        count(&store, "SELECT COUNT(*) FROM bridge_agents"),
-        0,
-        "no parent, no row"
-    );
-    assert_eq!(
-        store.get_offset(helper_path.to_str().unwrap()).unwrap(),
-        None,
-        "the offset waits for the parent"
-    );
-
-    // The parent enrolls: the helper's edit and row arrive on the next pass.
-    join(Provider::Codex, "late-parent", now + 2.);
-    assert_eq!(tail_once(&keep, &codex_home, now + 3.).unwrap(), 1);
-    let kids = store.room_agents(Some(&room), now + 3.).unwrap();
-    assert_eq!(kids.len(), 1, "{kids:#?}");
-    assert_eq!(kids[0].finished_at, None);
-    assert_eq!(count(&store, "SELECT COUNT(*) FROM bridge_sessions"), 2);
 }
 
 fn codex_hook_process_chain() -> [ProcInfo; 2] {
@@ -1959,3 +1984,6 @@ mod review4_cursor;
 
 #[path = "support/bridge_codex_r6_turn.rs"]
 mod review6_turn;
+
+#[path = "support/bridge_codex_helper_wait.rs"]
+mod helper_wait;

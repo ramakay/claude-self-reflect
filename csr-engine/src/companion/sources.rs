@@ -200,6 +200,9 @@ pub struct Reply {
     pub at: f64,
     pub long: bool,
     pub tokens: f64,
+    pub cached: Option<f64>,
+    pub written: f64,
+    pub reuse_percent: Option<f64>,
 }
 
 /// The newest reply in `text`, a run of whole transcript lines. A reply with no input at all is
@@ -217,19 +220,25 @@ pub fn newest_reply(text: &[u8]) -> Option<Reply> {
         if !usage.is_object() {
             return None;
         }
-        let tokens: f64 = [
-            "input_tokens",
-            "cache_read_input_tokens",
-            "cache_creation_input_tokens",
-        ]
-        .iter()
-        .map(|k| num(&usage[k]))
-        .sum();
+        let cached = usage["cache_read_input_tokens"]
+            .as_f64()
+            .filter(|n| *n >= 0.);
+        let fresh = usage["input_tokens"].as_f64().filter(|n| *n >= 0.);
+        let written = usage["cache_creation_input_tokens"]
+            .as_f64()
+            .filter(|n| *n >= 0.);
+        let tokens =
+            fresh.unwrap_or_default() + cached.unwrap_or_default() + written.unwrap_or_default();
         let at = e["timestamp"].as_str().and_then(super::paths::epoch)?;
         (tokens > 0.).then(|| Reply {
             at,
             long: num(&usage["cache_creation"]["ephemeral_1h_input_tokens"]) > 0.,
             tokens,
+            cached,
+            written: written.unwrap_or_default(),
+            reuse_percent: cached
+                .filter(|n| *n == 0. || fresh.is_some() && written.is_some())
+                .map(|n| n / tokens * 100.),
         })
     })
 }
@@ -318,6 +327,10 @@ fn transcript_reply(paths: &Paths, sid: &str, now: f64) -> Option<Reply> {
 /// is the context the usage file reports; the reply's own input stands in without it.
 pub fn prompt_cache(paths: &Paths, sid: &str, now: f64, tokens: Option<f64>) -> Option<Value> {
     let reply = transcript_reply(paths, sid, now)?;
+    let reuse = reply.reuse_percent;
+    if reply.cached == Some(0.) && reply.written == 0. && !reply.long {
+        return Some(json!({ "reuse_percent": reuse, "reuse_tokens": reply.cached }));
+    }
     let ttl = if reply.long {
         CACHE_TTL_LONG
     } else {
@@ -329,6 +342,8 @@ pub fn prompt_cache(paths: &Paths, sid: &str, now: f64, tokens: Option<f64>) -> 
         "ttl": if reply.long { "1h" } else { "5m" },
         "expires_at": expires,
         "recache_tokens_if_cold": tokens.unwrap_or(reply.tokens),
+        "reuse_percent": reuse,
+        "reuse_tokens": reply.cached,
     }))
 }
 

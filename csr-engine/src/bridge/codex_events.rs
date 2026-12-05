@@ -15,19 +15,23 @@ use std::{fmt::Write, path::Path};
 /// UserMessage completion contains exactly the accepted input and carries its turn id.
 /// Historical rollouts without content provenance only have the response item.
 pub(super) fn user_prompt(record: &Value) -> Option<String> {
+    extract_message_text(user_prompt_content(record)?)
+}
+
+fn user_prompt_content(record: &Value) -> Option<&Value> {
     let p = &record["payload"];
     if record["type"] == "event_msg"
         && p["type"] == "item_completed"
         && p["item"]["type"] == "UserMessage"
     {
-        return extract_message_text(&p["item"]["content"]);
+        return p["item"].get("content");
     }
     if record["type"] == "response_item"
         && p["type"] == "message"
         && p["role"] == "user"
         && p["internal_chat_message_metadata_passthrough"]["content_item_kinds"].is_null()
     {
-        return extract_message_text(&p["content"]);
+        return p.get("content");
     }
     None
 }
@@ -97,7 +101,7 @@ impl<'a> Room<'a> {
         self
     }
 
-    pub(super) fn prompt(&self, text: &str, record: &Value, turn: Option<&str>) -> Result<()> {
+    pub(super) fn prompt(&self, text: &str, record: &Value, turn: Option<&str>) -> Result<bool> {
         // The prompt follows task_started and has no turn ID of its own. These lines can land
         // in different tail passes, so recover the active turn from the store.
         let found = if turn.is_none() {
@@ -106,15 +110,31 @@ impl<'a> Room<'a> {
             None
         };
         if let Some(turn) = turn.or(found.as_deref()) {
-            sanitized(self.store.begin_turn(
+            let raw_prompt = user_prompt_content(record).and_then(|content| {
+                content.as_str().or_else(|| {
+                    let [part] = content.as_array()?.as_slice() else {
+                        return None;
+                    };
+                    part["text"].as_str()
+                })
+            });
+            let at = timestamp(record, self.now);
+            if crate::bridge::herdr_wake::matches_turn(
+                self.store,
                 self.room,
                 self.origin,
-                turn,
-                Some(text),
-                timestamp(record, self.now),
-            ))?;
+                crate::bridge::herdr_wake::Observation::Rollout(turn),
+                raw_prompt,
+                at,
+            ) {
+                return Ok(false);
+            }
+            sanitized(
+                self.store
+                    .begin_turn(self.room, self.origin, turn, Some(text), at),
+            )?;
         }
-        Ok(())
+        Ok(true)
     }
 
     pub(super) fn tool(&self, record: &Value, turn: Option<&str>) -> Result<()> {

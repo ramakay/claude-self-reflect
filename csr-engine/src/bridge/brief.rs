@@ -762,14 +762,37 @@ pub(crate) fn deliver_once(
     now: f64,
     write: impl FnOnce(&str) -> bool,
 ) -> bool {
+    deliver_prompt(
+        keep,
+        db,
+        room,
+        me,
+        (mode, mode == Mode::Interactive),
+        now,
+        write,
+    )
+}
+
+pub(super) fn deliver_prompt(
+    keep: &Path,
+    db: &BridgeStore,
+    room: &str,
+    me: &Origin,
+    (mode, human): (Mode, bool),
+    now: f64,
+    write: impl FnOnce(&str) -> bool,
+) -> bool {
     if !scope::is_enabled(keep) {
         return false;
     }
-    // An interactive prompt is the person's: it stamps the owner's window.
-    if let Err(e) = db.note_presence(&me.session, mode, mode == Mode::Interactive, now) {
+    if let Err(e) = db.note_presence(&me.session, mode, human, now) {
         tracing::debug!(error = %store::safe_err(&e), "bridge presence skipped");
     }
-    let _ = lead::renew(keep, room, me, now);
+    let _ = if mode == Mode::Interactive {
+        lead::resume_interactive(keep, db, room, me)
+    } else {
+        lead::renew(keep, room, me, now)
+    };
     let mut write = Some(write);
     if lead::inject(keep, room, me, |block| {
         write.take().is_some_and(|w| w(block))

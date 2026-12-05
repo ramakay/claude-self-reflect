@@ -222,9 +222,9 @@ fn pre_dispatch(
 /// did not write it, so the abstain can be counted. `transport=skipped`: no
 /// socket or fallback ran, and delivery shares (which read socket rows) are
 /// unchanged. `None` for every other silent exit (slash command, empty prompt).
-fn machine_prompt_line(input: &HookInput) -> Option<String> {
+fn machine_prompt_line(input: &HookInput, herdr_wake: bool) -> Option<String> {
     let prompt = input.prompt.as_deref().unwrap_or_default();
-    if !super::prompt_submit::is_machine_prompt(input.source.as_deref(), prompt) {
+    if !herdr_wake && !super::prompt_submit::is_machine_prompt(input.source.as_deref(), prompt) {
         return None;
     }
     let project = crate::search::cross_project::resolve_project_from_cwd(
@@ -275,7 +275,7 @@ pub fn run_client(db_path: &Path, projects_dir: &Path, started: Instant) {
         input.session_id.as_deref(),
     );
     if !dispatch {
-        if let Some(line) = machine_prompt_line(&input) {
+        if let Some(line) = machine_prompt_line(&input, false) {
             if !LINE_WRITTEN.swap(true, Ordering::SeqCst) {
                 crate::telemetry::append_timing_line(&line);
             }
@@ -291,7 +291,14 @@ pub fn run_client(db_path: &Path, projects_dir: &Path, started: Instant) {
     );
     // Live bridge Tier 3 prompt delivery (opt-in, ≤ 512 B, 10 ms DB timeout,
     // flush-before-mark; no-op when bridge is off or subagent).
-    crate::bridge::claude::deliver_on_prompt(db_path, &input);
+    if crate::bridge::claude::deliver_on_prompt_with_source(db_path, &input).herdr_wake {
+        if let Some(line) = machine_prompt_line(&input, true) {
+            if !LINE_WRITTEN.swap(true, Ordering::SeqCst) {
+                crate::telemetry::append_timing_line(&line);
+            }
+        }
+        return;
+    }
     let project = crate::search::cross_project::resolve_project_from_cwd(
         input.cwd.as_deref().unwrap_or_default(),
     )
@@ -802,7 +809,7 @@ mod tests {
                 machine.then_some(DecisionReason::MachinePrompt),
                 "{source:?}: {prompt}"
             );
-            assert_eq!(machine_prompt_line(&input).is_some(), machine, "{prompt}");
+            assert_eq!(machine_prompt_line(&input, false).is_some(), machine, "{prompt}");
         }
         // The release veto passes unknown sources to the H source gate.
         let ask = "fix the queue serialization race";

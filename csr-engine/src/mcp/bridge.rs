@@ -31,6 +31,8 @@ pub struct BridgePublishParams {
     pub data: Option<Value>,
     /// Optional target session id to address a specific peer directly
     pub to: Option<String>,
+    /// Only when the owner asks to wake the recipient: submit a pull-by-ID prompt to its verified idle Herdr pane.
+    pub wake: Option<bool>,
     /// Optional body text (at most 64 KiB; secrets are redacted fail-closed)
     pub body: Option<String>,
     /// Optional body kind: diff, file, transcript, or tool_output (default: transcript)
@@ -375,6 +377,12 @@ pub(crate) fn publish_with_tool_use(
         Some(target) => Some(target.to_string()),
         None => None,
     };
+    if p.wake == Some(true) && to.is_none() {
+        return Err(rmcp::ErrorData::invalid_params(
+            "wake requires an addressed session",
+            None,
+        ));
+    }
     let req = PublishRequest {
         room: caller.room,
         origin: caller.origin,
@@ -392,7 +400,7 @@ pub(crate) fn publish_with_tool_use(
     };
     let outcome = crate::bridge::lead::publish_from_session(keep, store, req)
         .map_err(|e| rmcp::ErrorData::invalid_params(store::safe_err(&e), None))?;
-    let reply = json!({
+    let mut reply = json!({
         "id": outcome.item.id,
         "seq": outcome.item.seq,
         "room": outcome.item.room,
@@ -400,6 +408,15 @@ pub(crate) fn publish_with_tool_use(
         "recipients": outcome.recipients,
         "redacted_secrets": outcome.redacted_secrets,
     });
+    if p.wake == Some(true) {
+        reply["wake"] = json!(crate::bridge::pane_seat::wake_addressed(
+            keep,
+            store,
+            &outcome,
+            &crate::bridge::pane_seat::RealHerdr,
+            now,
+        ));
+    }
     Ok(reply.to_string())
 }
 

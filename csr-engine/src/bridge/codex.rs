@@ -505,9 +505,16 @@ pub fn tail_once(keep: &Path, codex_dir: &Path, now: f64) -> Result<usize> {
                             || r.supervisor
                                 .is_some_and(|(p, s)| scope::is_agent_process_alive(p, Some(s)))
                     })
+                    && !store.session_by_id(sid)?.is_some_and(|session| {
+                        session.left_at.is_none()
+                            && session.provider == Provider::Codex
+                            && session.agent_pid.zip(session.agent_started_at).is_some_and(
+                                |(pid, start)| scope::is_agent_process_alive(pid, Some(start)),
+                            )
+                    })
                 {
                     dead_worker = true;
-                    let _ = store.mark_session_left(sid, now);
+                    host::end_session(&store, keep, sid, now)?;
                     cursor = file_len;
                     break;
                 }
@@ -572,8 +579,7 @@ pub fn tail_once(keep: &Path, codex_dir: &Path, now: f64) -> Result<usize> {
             // Capture user prompt text for subscriber-gated `turn` items.
             if let Some(text) = events::user_prompt(&val) {
                 let turn = payload["turn_id"].as_str().or(turn_hint.as_deref());
-                live.prompt(&text, &val, turn)?;
-                last_user_prompt = Some(text);
+                last_user_prompt = live.prompt(&text, &val, turn)?.then_some(text);
                 recent_files.clear();
                 recent_tools.clear();
                 had_error = false;
@@ -936,11 +942,12 @@ pub fn handle_hook_with_chain(
         return Ok(false);
     };
     let agent = scope::agent_process_from_chain(chain, Provider::Codex);
-    let turn_key = input
+    let reported_turn = input
         .turn_id
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.is_empty());
+    let turn_key = reported_turn
         .map(str::to_string)
         .unwrap_or_else(|| read_turn_key(keep, sid, &Default::default(), now));
 
@@ -1022,12 +1029,21 @@ pub fn handle_hook_with_chain(
                 };
                 if host::enroll_hook(&store, &room, &origin, agent, now, parent_root.as_deref())? {
                     let mut flushed = None;
-                    let delivered = super::brief::deliver_once(
+                    let mode = host::mode(input);
+                    let automated = super::herdr_wake::matches_turn(
+                        &store,
+                        &room,
+                        &origin,
+                        super::herdr_wake::Observation::Hook(reported_turn),
+                        input.prompt.as_deref(),
+                        now,
+                    );
+                    let delivered = super::brief::deliver_prompt(
                         keep,
                         &store,
                         &room,
                         &origin,
-                        host::mode(input),
+                        (mode, mode == store::Mode::Interactive && !automated),
                         now,
                         |block| {
                             let ok = write_prompt_context(writer, block);

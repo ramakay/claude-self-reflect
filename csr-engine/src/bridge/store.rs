@@ -372,6 +372,16 @@ CREATE TABLE IF NOT EXISTS bridge_inbox (
     PRIMARY KEY (recipient, item_id)
 );
 
+CREATE TABLE IF NOT EXISTS bridge_herdr_wakes (
+    item_id TEXT PRIMARY KEY REFERENCES bridge_items(id) ON DELETE CASCADE,
+    room TEXT NOT NULL,
+    recipient TEXT NOT NULL,
+    provider TEXT NOT NULL,
+    sent_at REAL NOT NULL,
+    turn_key TEXT,
+    saw_hook INTEGER NOT NULL DEFAULT 0
+);
+
 CREATE TABLE IF NOT EXISTS bridge_offsets (
     path TEXT PRIMARY KEY,
     inode INTEGER NOT NULL,
@@ -1096,11 +1106,7 @@ impl BridgeStore {
             if !filtered.is_empty() {
                 let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
                 for item in &filtered {
-                    tx.execute(
-                        "UPDATE bridge_inbox SET state = 'pulled'
-                         WHERE recipient = ?1 AND item_id = ?2 AND state IN ('pending', 'pushed')",
-                        params![recipient, item.id],
-                    )?;
+                    mark_item_pulled(&tx, recipient, item)?;
                 }
                 tx.commit()?;
             }
@@ -1201,11 +1207,15 @@ impl BridgeStore {
                 None => None,
             };
 
-            let _ = conn.execute(
-                "UPDATE bridge_inbox SET state = 'pulled'
-                 WHERE recipient = ?1 AND item_id = ?2 AND state IN ('pending', 'pushed')",
-                params![recipient, item_id],
-            );
+            if sess.muted_until.is_none_or(|until| until <= now) && !conn.is_readonly("main")? {
+                // Reading history is still useful if a transient write lock prevents a receipt.
+                let _ = conn
+                    .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                    .and_then(|tx| {
+                        mark_item_pulled(&tx, recipient, &item)?;
+                        tx.commit()
+                    });
+            }
 
             Ok(Some((item, page)))
         })
@@ -1429,18 +1439,50 @@ fn mark_sessions_left_tx(tx: &Connection, sessions: &[String], now: f64) -> Resu
             "UPDATE bridge_sessions SET left_at = ?2, reaped = 1 WHERE session = ?1 AND left_at IS NULL",
             params![session, now],
         )?;
-        tx.execute(
-            "UPDATE bridge_inbox SET state = 'acked', acked_at = ?2
-             WHERE recipient = ?1 AND state != 'acked'",
-            params![session, now],
+        suspend_session_inbox(tx, session, now)?;
+    }
+    Ok(())
+}
+
+/// End live fan-out without impersonating an acknowledgement of a durable direct note.
+pub(super) fn suspend_session_inbox(tx: &Connection, session: &str, now: f64) -> Result<()> {
+    tx.execute(
+        "UPDATE bridge_inbox SET state = 'acked', acked_at = ?2
+         WHERE recipient = ?1 AND state != 'acked'
+           AND item_id NOT IN (
+               SELECT id FROM bridge_items WHERE to_session = ?1
+                 AND kind NOT IN ('turn', 'context_state')
+           )",
+        params![session, now],
+    )?;
+    tx.execute(
+        "UPDATE bridge_inbox SET state = 'acked', acked_at = ?2
+         WHERE state = 'pending' AND item_id IN (
+             SELECT id FROM bridge_items WHERE origin_session = ?1 AND kind = 'context_state'
+         )",
+        params![session, now],
+    )?;
+    Ok(())
+}
+
+/// A direct note can have no live recipient at publish time. On a verified pull, register its
+/// receipt so this same session can acknowledge it after resuming.
+fn mark_item_pulled(conn: &Connection, recipient: &str, item: &BridgeItem) -> rusqlite::Result<()> {
+    if item.to.as_deref() == Some(recipient)
+        && item.origin.session != recipient
+        && !item.kind.is_stream_only()
+    {
+        conn.execute(
+            "INSERT INTO bridge_inbox (recipient, item_id, state) VALUES (?1, ?2, 'pulled')
+             ON CONFLICT (recipient, item_id) DO UPDATE SET state = 'pulled'
+             WHERE bridge_inbox.state IN ('pending', 'pushed')",
+            params![recipient, item.id],
         )?;
-        tx.execute(
-            "UPDATE bridge_inbox SET state = 'acked', acked_at = ?2
-             WHERE state = 'pending'
-               AND item_id IN (
-                   SELECT id FROM bridge_items WHERE origin_session = ?1 AND kind = 'context_state'
-               )",
-            params![session, now],
+    } else {
+        conn.execute(
+            "UPDATE bridge_inbox SET state = 'pulled'
+             WHERE recipient = ?1 AND item_id = ?2 AND state IN ('pending', 'pushed')",
+            params![recipient, item.id],
         )?;
     }
     Ok(())

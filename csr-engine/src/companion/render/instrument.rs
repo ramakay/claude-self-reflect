@@ -196,6 +196,7 @@ pub struct Composition {
     pub soak: Option<crate::companion::live_eval::Card>,
     /// The API credit left by the api-lanes ledger, when it keeps one.
     pub credit: Option<crate::companion::api_credit::Credit>,
+    pub monthly_api: Option<crate::companion::api_credit::Monthly>,
     /// Live bridge snapshot for this repo (empty/disabled when bridge is off).
     pub bridge: crate::companion::bridge_view::BridgeSnapshot,
     /// Lightweight JSON items backing `ObsCard::Bridge` popups.
@@ -654,6 +655,7 @@ impl Composition {
             clocks,
             soak: serde_json::from_value(data["soak"].clone()).ok(),
             credit: serde_json::from_value(data["api_credit"].clone()).ok(),
+            monthly_api: serde_json::from_value(data["monthly_api"].clone()).ok(),
             bridge: Default::default(),
             bridge_items: vec![],
             now,
@@ -5525,6 +5527,7 @@ fn figure(
             return Some((None, None, None, None, None));
         }
     }
+    let (full_h, h) = (h, usage_page::api_band_split(f, data, h, t));
     let expanded =
         expanded && fresh_bar_heights(&data.requests).is_some() && h >= figure_expanded_min_h(g);
     let tokens = g["ctx"]["tokens"].as_f64().filter(|n| *n > 0.);
@@ -5537,7 +5540,7 @@ fn figure(
             || h <= STRIP_H
             || (!expanded && !collapsed_scaled_fits && h < mid_min_h(g) - MID_MIN_SLOP));
     let use_mid = tokens.is_some() && !expanded && !use_strip && !collapsed_scaled_fits;
-    panel(c, y, h, t);
+    usage_page::figure_panel(c, f, data, y, full_h, t);
     if use_strip {
         return Some(draw_context_strip(c, f, data, y, h, t, tokens, size));
     }
@@ -6400,22 +6403,12 @@ fn dash_plan(f: &Fonts, c: &Composition, t: &Tokens) -> Option<DashPlan> {
         start.window = size;
     }
     let buffer = native.map(|w| crate::companion::app::compactor::rules::NATIVE_UNDER.min(w));
-    // The headline is worded once (contract.rs), for this pane and any other.
     let credit_head = c.credit.as_ref().and_then(|credit| credit.headline());
     let (head, head_sev, head_multi) = usage_page::plan_head(f, c, t);
-    let credit = c
-        .credit
-        .as_ref()
-        .map(|credit| {
-            credit_lines(
-                f,
-                &credit.row(),
-                sans(theme::row_caption_size(), t.regular),
-                IW,
-                3,
-            )
-        })
-        .unwrap_or_default();
+    let credit = usage_page::api_rows(c)
+        .iter()
+        .flat_map(|row| credit_lines(f, row, sans(theme::row_caption_size(), t.regular), IW, 3))
+        .collect();
     // The windows (a figure with no outlook still shows its windows, with no pace), the Codex
     // week and agy's are worded once (contract.rs), for this pane and any other.
     let limits = limits_chart::Limits::of(c);
@@ -6449,7 +6442,14 @@ fn dash_plan(f: &Fonts, c: &Composition, t: &Tokens) -> Option<DashPlan> {
         .filter(|l| *l != "--" && !l.is_empty())
         .map(|l| {
             let words = l.replacen("WARM", "warm", 1).replacen("COLD", "cold", 1);
-            (format!("Cache {words}"), g["cache"]["cold"] == true)
+            let line = usage_page::cache_reuse(c).map_or_else(
+                || format!("Cache {words}"),
+                |reuse| format!("Cache {words} · {reuse}"),
+            );
+            (line, g["cache"]["cold"] == true)
+        })
+        .or_else(|| {
+            usage_page::cache_reuse(c).map(|reuse| (format!("Prompt cache · {reuse}"), false))
         });
     // Only what was measured gets a ring. A count has no fraction of anything: a full ring. The
     // words are the contract's (contract.rs), the same for every pane.

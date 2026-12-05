@@ -171,6 +171,95 @@ impl Room {
 }
 
 #[test]
+fn addressed_work_triggers_one_successor_and_public_history_stays_available() {
+    let room = Room::new();
+    room.budgets(80., 61., 49.);
+    let successor = room.peer(Provider::Codex, true);
+    room.peer(Provider::Agy, false);
+    let task = room
+        .db
+        .publish(
+            PublishRequest {
+                room: room.key.clone(),
+                origin: room.lead.clone(),
+                kind: ItemKind::Task,
+                summary: "Resume the open verification".into(),
+                data: json!({"task":"verify-candidate","status":"awaiting-owner"}),
+                to: None,
+                body: None,
+                enforce_body_cap: true,
+                trust: Trust::AgentReported,
+                event_key: "open-candidate-check".into(),
+                caused_by: None,
+                observed_at: room.now,
+                ttl_secs: None,
+            },
+            Some(&room.keep),
+        )
+        .unwrap();
+    room.db
+        .mark_session_left(&room.lead.session, room.now + 1.)
+        .unwrap();
+    room.tick(61.);
+    assert_eq!(room.state().lead, room.lead);
+    assert!(room.items(ItemKind::Decision).is_empty());
+    room.db
+        .publish(
+            PublishRequest {
+                room: room.key.clone(),
+                origin: successor.clone(),
+                kind: ItemKind::Ask,
+                summary: "Pick up the addressed release check".into(),
+                data: json!({}),
+                to: Some(room.lead.session.clone()),
+                body: None,
+                enforce_body_cap: true,
+                trust: Trust::AgentReported,
+                event_key: "addressed-waiting-release".into(),
+                caused_by: None,
+                observed_at: room.now + 75.,
+                ttl_secs: None,
+            },
+            Some(&room.keep),
+        )
+        .unwrap();
+    room.tick(122.);
+    assert_eq!(room.state().lead, successor);
+    let term = room.state().term;
+    let pulled = room
+        .db
+        .pull_item(
+            &successor.session,
+            &room.key,
+            &task.item.id,
+            0,
+            room.now + 123.,
+        )
+        .unwrap();
+    assert_eq!(pulled.unwrap().0.id, task.item.id);
+    store::explicit_join(&room.db, &room.key, &room.lead, None, room.now + 124.).unwrap();
+    assert!(!resume_interactive(&room.keep, &room.db, &room.key, &room.lead).unwrap());
+    room.tick(183.);
+    assert_eq!(room.state().lead, successor);
+    assert_eq!(room.state().term, term);
+    assert_eq!(room.items(ItemKind::Decision).len(), 1);
+}
+
+#[test]
+fn resumed_interactive_lead_reopens_its_current_term() {
+    let room = Room::new();
+    let mut state = room.state();
+    state.mode = Some(store::Mode::Interactive);
+    state.ended = true;
+    state.term = 9;
+    save(&room.keep, &room.key, &state).unwrap();
+    assert!(resume_interactive(&room.keep, &room.db, &room.key, &room.lead).unwrap());
+    assert_eq!(room.state().term, 9);
+    assert!(!room.state().ended);
+    assert!(room.state().mode == Some(store::Mode::Interactive));
+}
+
+#[test]
 fn a_missing_opt_in_keeps_the_lead_even_below_the_floor() {
     let room = Room::new();
     room.config("");

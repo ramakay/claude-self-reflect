@@ -3,7 +3,7 @@
 //!
 //! # When to use the admin key
 //!
-//! * Read-only cost reporting only: `GET /v1/organizations/cost_report`, nothing else.
+//! * Read-only reporting: the organization cost report and its published usage-tier spend cap.
 //! * It lives in the login Keychain (service `csr-anthropic-admin`) and nowhere else. It is read
 //!   in this process by `/usr/bin/security` and handed to `curl` on stdin: never in argv, never
 //!   in an environment, never in a file, a log, a prompt, a transcript or a worker's env.
@@ -17,8 +17,8 @@
 //! The state comes from what the API answers, never from the key's prefix: a `usr` key can be
 //! organization-scoped and valid. Cost buckets are UTC days, and `credit.json`'s `since` is read
 //! as a UTC date here, so a run late on a local evening (already tomorrow in UTC) counts.
-use super::api_credit::{Credit, KeyNote};
-use chrono::{DateTime, Duration, NaiveDate, Utc};
+use super::api_credit::{Credit, KeyNote, Monthly};
+use chrono::{DateTime, Datelike, Duration, Months, NaiveDate, Utc};
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -29,6 +29,7 @@ pub const SERVICE: &str = "csr-anthropic-admin";
 /// Seconds between fetches.
 pub const TTL: f64 = 600.;
 const ENDPOINT: &str = "https://api.anthropic.com/v1/organizations/cost_report";
+const SPEND_LIMITS: &str = "https://api.anthropic.com/v1/organizations/spend_limits?limit=1000";
 const MAX_PAGES: usize = 12;
 
 /// What the outside world gives: the Keychain and the network. Tests pass fakes.
@@ -39,6 +40,9 @@ pub trait Host {
     fn keychain_password(&self, acct: &str, keychain: &str) -> Option<String>;
     /// GET with the key as `x-api-key`: the status and the body.
     fn http_get(&self, key: &str, url: &str) -> Result<(u16, String), String>;
+    fn monthly_tier_cap(&self, _key: &str) -> Option<f64> {
+        None
+    }
 }
 
 pub struct Real;
@@ -70,11 +74,21 @@ impl Host for Real {
     }
     fn http_get(&self, key: &str, url: &str) -> Result<(u16, String), String> {
         use std::io::Write;
-        let mut child = std::process::Command::new("curl")
-            .args(["-s", "--connect-timeout", "8", "-m", "20"])
+        let mut curl = std::process::Command::new("curl");
+        curl.args(["-s", "--connect-timeout", "8", "-m", "20"])
             .args(["-w", "\n%{http_code}", "-H", "@-"])
-            .args(["-H", "anthropic-version: 2023-06-01"])
-            .args(["-A", concat!("csr-engine/", env!("CARGO_PKG_VERSION"))])
+            .args(["-A", concat!("csr-engine/", env!("CARGO_PKG_VERSION"))]);
+        if url == SPEND_LIMITS {
+            curl.args([
+                "-H",
+                "anthropic-version: 2026-10-21",
+                "-H",
+                "anthropic-beta: spend-limit-reads-2026-09-26",
+            ]);
+        } else {
+            curl.args(["-H", "anthropic-version: 2023-06-01"]);
+        }
+        let mut child = curl
             .arg(url)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
@@ -93,6 +107,12 @@ impl Host for Real {
             Ok(c) if c != 0 => Ok((c, body.to_owned())),
             _ => Err("no answer".into()),
         }
+    }
+    fn monthly_tier_cap(&self, key: &str) -> Option<f64> {
+        let (200, body) = self.http_get(key, SPEND_LIMITS).ok()? else {
+            return None;
+        };
+        parse_monthly_tier_cap(&body)
     }
 }
 
@@ -119,6 +139,9 @@ pub struct Cache {
     pub stale: bool,
     /// Dollars by UTC day.
     pub days: BTreeMap<String, f64>,
+    /// Account's usage-tier cap, when the read-only endpoint exposes it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier_cap: Option<f64>,
 }
 
 /// `usr`, `admin`, ...: the letters between `sk-ant-` and the version digits. Anything else is
@@ -194,6 +217,18 @@ pub fn dollars(cents_text: &str) -> Option<f64> {
     cents(cents_text).map(|c| c / 100.)
 }
 
+fn parse_monthly_tier_cap(body: &str) -> Option<f64> {
+    let response: serde_json::Value = serde_json::from_str(body).ok()?;
+    let mut caps = response["data"].as_array()?.iter().filter(|limit| {
+        limit["scope"]["type"] == "usage_tier"
+            && limit["period"] == "monthly"
+            && limit["currency"] == "USD"
+            && limit["is_enabled"] == true
+    });
+    let cap = dollars(caps.next()?["amount"].as_str()?)?;
+    (cap >= 0. && caps.next().is_none() && response["next_page"].is_null()).then_some(cap)
+}
+
 /// One page of the cost report: dollars by UTC day, and the token of the next page.
 pub fn parse_page(body: &str) -> Option<(BTreeMap<String, f64>, Option<String>)> {
     let v: serde_json::Value = serde_json::from_str(body).ok()?;
@@ -245,6 +280,65 @@ fn day_of(now: f64) -> NaiveDate {
         .unwrap_or_default()
 }
 
+pub fn month_start(now: f64) -> NaiveDate {
+    day_of(now)
+        .with_day(1)
+        .expect("every month has a first day")
+}
+
+/// Month-to-date for the current UTC calendar month. Prefer each reported day to that day's
+/// ledger, and label the result when it includes local estimates.
+pub fn monthly(
+    cache: Option<&Cache>,
+    now: f64,
+    ledger: Option<&BTreeMap<String, f64>>,
+) -> Option<Monthly> {
+    let month = month_start(now);
+    let reset = month.checked_add_months(Months::new(1))?;
+    let first = month.to_string();
+    let today = day_of(now).to_string();
+    let report = cache.filter(|c| {
+        c.state == State::Connected
+            && c.from <= first
+            && c.fetched_at <= now
+            && day_of(c.fetched_at) >= month
+    });
+    let in_month = first.as_str()..=today.as_str();
+    let (mut spend, mut has_data) = (0., report.is_some());
+    if let Some(report) = report {
+        spend = report
+            .days
+            .iter()
+            .filter(|(day, _)| in_month.contains(&day.as_str()))
+            .map(|(_, dollars)| dollars)
+            .sum();
+    }
+    let mut ledger_estimate = false;
+    if let Some(ledger) = ledger {
+        for (day, cost) in ledger {
+            if in_month.contains(&day.as_str()) && report.is_none_or(|r| !r.days.contains_key(day))
+            {
+                spend += cost;
+                has_data = true;
+                ledger_estimate = true;
+            }
+        }
+    }
+    Some(Monthly {
+        spend: has_data.then_some(spend),
+        tier_cap: report.and_then(|r| r.tier_cap),
+        configured_cap: false,
+        configured_tier: None,
+        configured_auto_reload: None,
+        reset,
+        has_report: report.is_some(),
+        ledger_estimate,
+        stale: report
+            .filter(|r| r.stale || !fresh(r, &first, now))
+            .map(|r| now - r.fetched_at),
+    })
+}
+
 /// The first day to fetch: `since`, or six days back when that is earlier (the pace needs seven).
 pub fn wanted_from(since: NaiveDate, now: f64) -> String {
     since
@@ -275,6 +369,7 @@ pub fn fetch(h: &dyn Host, from: &str, now: f64, prev: Option<&Cache>) -> Cache 
         dup,
         stale: false,
         days: BTreeMap::new(),
+        tier_cap: None,
     };
     // The network failed: keep what an earlier fetch found, if it reaches back far enough.
     let offline = || match prev {
@@ -313,6 +408,7 @@ pub fn fetch(h: &dyn Host, from: &str, now: f64, prev: Option<&Cache>) -> Cache 
                     None => {
                         let mut c = base(State::Connected);
                         c.days = days;
+                        c.tier_cap = h.monthly_tier_cap(key);
                         return c;
                     }
                 }
@@ -338,7 +434,10 @@ pub fn load(path: &Path) -> Option<Cache> {
 
 /// Asked within [`TTL`], and for a start no earlier than the cache covers.
 pub fn fresh(c: &Cache, from: &str, now: f64) -> bool {
-    now >= c.attempted_at && now - c.attempted_at < TTL && c.from.as_str() <= from
+    now >= c.attempted_at
+        && now - c.attempted_at < TTL
+        && day_of(c.attempted_at) >= month_start(now)
+        && c.from.as_str() <= from
 }
 
 fn write(path: &Path, c: &Cache) -> std::io::Result<()> {
@@ -478,22 +577,23 @@ pub fn apply(
                     .format("%Y-%m-%d")
                     .to_string(),
             );
-            let sum = |from: &str| -> f64 {
-                c.days
-                    .range::<str, _>((std::ops::Bound::Included(from), std::ops::Bound::Unbounded))
-                    .map(|d| d.1)
-                    .sum()
-            };
             // The API publishes a day late: for each UTC day from `since` to today it did not
             // return, the ledger's Claude spend stands in. A day it did return is the API's alone.
             let today = day_of(now).format("%Y-%m-%d").to_string();
+            let sum = |from: &str| -> f64 {
+                c.days
+                    .iter()
+                    .filter(|(day, _)| (from..=today.as_str()).contains(&day.as_str()))
+                    .map(|(_, cost)| cost)
+                    .sum()
+            };
             let (mut left, mut week) = (sum(&since_s), sum(&week_s));
             credit.ledger_added.clear();
-            for (day, cost) in ledger.range::<str, _>((
-                std::ops::Bound::Included(since_s.as_str()),
-                std::ops::Bound::Included(today.as_str()),
-            )) {
-                if c.days.contains_key(day) || *cost <= 0. {
+            for (day, cost) in ledger {
+                if !(since_s.as_str()..=today.as_str()).contains(&day.as_str())
+                    || c.days.contains_key(day)
+                    || *cost <= 0.
+                {
                     continue;
                 }
                 left += cost;
@@ -851,6 +951,7 @@ mod tests {
             dup: false,
             stale: false,
             days: BTreeMap::new(),
+            tier_cap: None,
         };
         assert!(fresh(&c, "2026-10-20", 1100.));
         assert!(fresh(&c, "2026-10-25", 1599.));
@@ -933,10 +1034,47 @@ mod tests {
             dup: false,
             stale: false,
             days: days.iter().map(|d| (d.0.to_owned(), d.1)).collect(),
+            tier_cap: None,
         }
     }
     fn d(y: i32, m: u32, day: u32) -> NaiveDate {
         NaiveDate::from_ymd_opt(y, m, day).unwrap()
+    }
+
+    #[test]
+    fn month_reports_scope_utc_and_prefer_reported_days_to_the_ledger() {
+        let mut cache = cache_of(&[
+            ("2026-09-30", 900.),
+            ("2026-10-01", 23.),
+            ("2026-10-26", 10.),
+            ("2026-10-29", 900.),
+        ]);
+        cache.from = "2026-09-24".into();
+        cache.tier_cap = Some(432.);
+        let ledger = BTreeMap::from([("2026-10-26".into(), 50.), ("2026-10-28".into(), 5.)]);
+        let report = monthly(Some(&cache), now(), Some(&ledger)).unwrap();
+        assert_eq!(report.spend, Some(38.));
+        assert_eq!(report.reset, d(2026, 11, 1));
+        assert_eq!(report.tier_cap, Some(432.));
+        assert!(report.has_report && report.ledger_estimate);
+        let next_month = monthly(Some(&cache), at(2026, 11, 1, 0), Some(&ledger)).unwrap();
+        assert_eq!(next_month.reset, d(2026, 12, 1));
+        assert_eq!(next_month.spend, None);
+        assert_eq!(next_month.tier_cap, None);
+    }
+
+    #[test]
+    fn only_the_published_usd_usage_tier_cap_counts() {
+        let body = r#"{"data":[
+            {"scope":{"type":"organization"},"period":"monthly","amount":"12000","currency":"USD","is_enabled":true},
+            {"scope":{"type":"usage_tier"},"period":"monthly","amount":"12345","currency":"USD","is_enabled":true}
+        ],"next_page":null}"#;
+        assert_eq!(parse_monthly_tier_cap(body), Some(123.45));
+        assert_eq!(parse_monthly_tier_cap(&body.replace("USD", "GBP")), None);
+        assert_eq!(
+            parse_monthly_tier_cap(&body.replace("null", "\"page\"")),
+            None
+        );
     }
 
     #[test]

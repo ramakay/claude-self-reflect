@@ -83,6 +83,40 @@ fn milestone_t3_4_a_codex_sessions_usage_page_plots_every_vendor_and_says_it_in_
 }
 
 #[test]
+fn usage_shows_credit_and_monthly_spend_for_claude_and_codex_in_text_and_picture() {
+    use crate::bridge::item::Provider;
+    use crate::companion::api_credit::Monthly;
+    let mut c = vendors_composition();
+    c.credit = Some(credit_of(12.34, 0., 0, 0.));
+    c.monthly_api = Some(Monthly {
+        spend: Some(56.78),
+        tier_cap: Some(123.45),
+        configured_cap: false,
+        configured_tier: None,
+        configured_auto_reload: None,
+        reset: chrono::NaiveDate::from_ymd_opt(2026, 12, 1).unwrap(),
+        has_report: true,
+        ledger_estimate: false,
+        stale: None,
+    });
+    c.figure["cache"]["reuse_percent"] = json!(87.);
+    c.figure["cache"]["reuse_tokens"] = json!(30000);
+    for provider in [Provider::Claude, Provider::Codex] {
+        c.bridge.card.viewer_provider = Some(provider);
+        let rows = text_rows(&c, 64, 80, usage(false)).join("\n");
+        let (_, picture) = draw(&c, 560, 1600, Theme::Dark, usage(false), false).expect("draws");
+        for output in [rows, words(&picture)] {
+            assert!(output.contains("API credit $12.34"), "{output}");
+            assert!(output.contains("API month $56.78 spent"), "{output}");
+            assert!(output.contains("$123.45 tier cap"), "{output}");
+            if provider == Provider::Claude {
+                assert!(output.contains("30000 tokens reused (87%)"), "{output}");
+            }
+        }
+    }
+}
+
+#[test]
 fn milestone_t3_5_the_self_reflect_row_is_a_tap_through_on_the_usage_page() {
     let c = vendors_composition();
     for (w, h) in [LIVE, (560, 1600)] {

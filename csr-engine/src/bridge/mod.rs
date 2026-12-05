@@ -22,6 +22,7 @@ mod gate_delta;
 pub(crate) mod gates;
 mod guard;
 pub(crate) mod handoff_config;
+mod herdr_wake;
 pub mod instructions;
 pub mod item;
 pub mod kits;

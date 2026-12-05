@@ -279,7 +279,12 @@ pub(super) fn enroll_hook(
 }
 
 /// Match reap semantics without converting a prior explicit leave into a revivable row.
-pub(super) fn end_session(db: &BridgeStore, keep: &Path, sid: &str, now: f64) -> Result<()> {
+pub(in crate::bridge) fn end_session(
+    db: &BridgeStore,
+    keep: &Path,
+    sid: &str,
+    now: f64,
+) -> Result<()> {
     let changed = db.with_conn(|conn| {
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let changed = tx.execute(
@@ -288,17 +293,7 @@ pub(super) fn end_session(db: &BridgeStore, keep: &Path, sid: &str, now: f64) ->
             (sid, now),
         )? != 0;
         if changed {
-            tx.execute(
-                "UPDATE bridge_inbox SET state = 'acked', acked_at = ?2
-                WHERE recipient = ?1 AND state != 'acked'",
-                (sid, now),
-            )?;
-            tx.execute(
-                "UPDATE bridge_inbox SET state = 'acked', acked_at = ?2
-                WHERE state = 'pending' AND item_id IN
-                (SELECT id FROM bridge_items WHERE origin_session = ?1 AND kind = 'context_state')",
-                (sid, now),
-            )?;
+            store::suspend_session_inbox(&tx, sid, now)?;
         }
         tx.commit()?;
         Ok(changed)

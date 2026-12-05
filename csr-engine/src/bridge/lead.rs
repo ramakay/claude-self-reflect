@@ -37,7 +37,7 @@ pub(crate) mod eligible; // WP1
 pub(crate) mod lease; // WP1
 pub(crate) mod policy; // WP1
 pub(crate) mod seat; // WP3
-pub(crate) use monitor::spawn_for_daemon;
+pub(crate) use monitor::{resume_interactive, spawn_for_daemon};
 pub fn poll_once(keep: &Path, projects: &Path, now: f64) {
     monitor::poll(keep, projects, now);
 }

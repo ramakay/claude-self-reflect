@@ -725,6 +725,9 @@ fn pictures_match_pillow_dimensions_and_pixels() {
 
 #[test]
 fn png_mode_writes_the_oracle_session_and_screen_without_touching_home() {
+    // No keychain read and no network, in this process's frames and the child's: the month-spend
+    // fetch writes api-cost.json under HOME.
+    std::env::set_var("CSR_ADMIN_COST", "off");
     let (_home, paths) = bare_home();
     let output = tempfile::tempdir().unwrap();
     fn snapshot(root: &std::path::Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
@@ -903,37 +906,8 @@ fn png_mode_writes_the_oracle_session_and_screen_without_touching_home() {
     );
 }
 
-#[test]
-fn disabling_pixels_keeps_text_strips_even_in_kitty() {
-    let (_home, paths) = bare_home();
-    let out = Command::new(env!("CARGO_BIN_EXE_csr-engine"))
-        .env("HOME", paths.home)
-        .env("TERM_PROGRAM", "kitty")
-        .env("CSR_COMPANION_PIXELS", "0")
-        .args([
-            "companion",
-            "pane",
-            "--repo",
-            args("main", 46, 30).repo.to_str().unwrap(),
-            "--sid",
-            "sess-now",
-            "--frame",
-            "--cols",
-            "46",
-            "--rows",
-            "30",
-            "--now",
-            "1792320000",
-        ])
-        .output()
-        .unwrap();
-    assert!(out.status.success());
-    let actual = String::from_utf8(out.stdout).unwrap();
-    assert!(!actual.contains("\x1b_G"));
-    assert!(actual.contains("What if a frame failed"));
-    assert!(actual.contains("of the week left") && actual.contains("v usage"));
-    assert_eq!(actual, golden(fixture().join("main-46x30.txt"), &actual));
-}
+#[path = "support/companion_pixels_off.rs"]
+mod pixels_off;
 
 #[cfg(test)]
 mod lease_tests {

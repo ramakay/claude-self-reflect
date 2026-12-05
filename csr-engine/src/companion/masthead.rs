@@ -152,6 +152,20 @@ pub fn cache_info(cache: &Value, now: f64) -> Value {
     if !cache.is_object() {
         return out;
     }
+    if let Some(reuse) = cache["reuse_percent"]
+        .as_f64()
+        .filter(|n| (0.0..=100.0).contains(n))
+    {
+        out["reuse_percent"] = json!(reuse);
+    }
+    if let Some(tokens) = cache["reuse_tokens"].as_u64().or_else(|| {
+        cache["reuse_tokens"]
+            .as_f64()
+            .filter(|n| *n >= 0.)
+            .map(|n| n as u64)
+    }) {
+        out["reuse_tokens"] = json!(tokens);
+    }
     let mut expires = seconds_of(&cache["expires_at"]);
     let cost = percent_of(&cache["recache_tokens_if_cold"])
         .filter(|n| *n > 0.)
@@ -1536,6 +1550,30 @@ mod usage_tests {
             &[json!({ "type": "user", "timestamp": stamp(T0) }).to_string()],
         );
         assert_eq!(cache_at(&p, "bare", T0 + 10.)["text"], "CACHE --");
+    }
+    #[test]
+    fn cache_reuse_is_measured_and_a_fresh_reply_does_not_imply_a_warm_cache() {
+        let d = tempfile::tempdir().unwrap();
+        let p = Paths::new(d.path().into());
+        transcript(&p, "s", &[reply(T0, json!({"input_tokens": 400}), false)]);
+        assert!(cache_at(&p, "s", T0 + 20.)["reuse_percent"].is_null());
+        transcript(
+            &p,
+            "s",
+            &[reply(
+                T0,
+                json!({"input_tokens": 400, "cache_read_input_tokens": 0}),
+                false,
+            )],
+        );
+        let missed = cache_at(&p, "s", T0 + 20.);
+        assert_eq!(missed["text"], "CACHE --");
+        assert_eq!(missed["reuse_percent"], 0.);
+        transcript(&p, "s", &[reply(T0, five_minute(), false)]);
+        let hit = cache_at(&p, "s", T0 + 20.);
+        let reuse = hit["reuse_percent"].as_f64().unwrap();
+        assert!((reuse - 100. * 30000. / 34004.).abs() < 1e-6);
+        assert_eq!(hit["reuse_tokens"], 30000);
     }
     #[test]
     fn test_the_cache_reads_the_last_main_thread_reply_and_not_a_side_agents() {

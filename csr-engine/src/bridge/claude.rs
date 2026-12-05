@@ -521,10 +521,14 @@ fn prompt_mode(keep: &Path, room: &str, sid: &str, agent: Option<(u32, i64)>) ->
 /// `/clear`, write turn key, capture subscriber-gated `turn` prompt if subscribed,
 /// and emit ≤ 2 items / ≤ 512 B `[[CSR:BRIDGE]]` block (flush BEFORE `mark_pushed`).
 pub fn deliver_on_prompt(db_path: &Path, input: &HookInput) -> bool {
+    deliver_on_prompt_with_source(db_path, input).wrote
+}
+
+pub(crate) fn deliver_on_prompt_with_source(db_path: &Path, input: &HookInput) -> PromptDelivery {
     let keep = keep_for_db(db_path);
     let stdout = std::io::stdout();
     let mut lock = stdout.lock();
-    deliver_on_prompt_at(&keep, input, &mut lock, store::now_secs())
+    deliver_prompt(&keep, input, &mut lock, store::now_secs())
 }
 
 /// Injectable core of [`deliver_on_prompt`] for tests.
@@ -534,11 +538,26 @@ pub fn deliver_on_prompt_at(
     writer: &mut impl Write,
     now: f64,
 ) -> bool {
+    deliver_prompt(keep, input, writer, now).wrote
+}
+
+#[derive(Default)]
+pub(crate) struct PromptDelivery {
+    wrote: bool,
+    pub herdr_wake: bool,
+}
+
+fn deliver_prompt(
+    keep: &Path,
+    input: &HookInput,
+    writer: &mut impl Write,
+    now: f64,
+) -> PromptDelivery {
     let Some(sid) = session_id(input) else {
-        return false;
+        return PromptDelivery::default();
     };
     if !scope::is_provider_enabled(keep, Provider::Claude) {
-        return false;
+        return PromptDelivery::default();
     }
     let turn_key = input
         .prompt_id
@@ -550,8 +569,9 @@ pub fn deliver_on_prompt_at(
     write_turn_key(keep, sid, &turn_key);
 
     let Ok(store) = BridgeStore::open_for_hook(&store::default_path(keep)) else {
-        return false;
+        return PromptDelivery::default();
     };
+    let mut result = PromptDelivery::default();
 
     // Enroll or refresh this session if inside a git repository.
     let agent = scope::agent_process_for_hook(Provider::Claude);
@@ -584,11 +604,25 @@ pub fn deliver_on_prompt_at(
         // Every prompt that carries a model records it, so the row follows a `/model` switch.
         let _ = super::lead::observe_model(&store, &origin, input.model.as_deref());
         if enrolled {
-            let _ = store.begin_turn(&room, &origin, &turn_key, input.prompt.as_deref(), now);
+            result.herdr_wake = super::herdr_wake::matches_turn(
+                &store,
+                &room,
+                &origin,
+                super::herdr_wake::Observation::Hook(Some(&turn_key)),
+                input.prompt.as_deref(),
+                now,
+            );
+            let prompt = if result.herdr_wake {
+                None
+            } else {
+                input.prompt.as_deref()
+            };
+            let _ = store.begin_turn(&room, &origin, &turn_key, prompt, now);
         }
 
         // L005: capture `turn` prompt ONLY when an active subscriber exists.
         if enrolled
+            && !result.herdr_wake
             && store
                 .has_subscriber(sid, ItemKind::Turn, now)
                 .unwrap_or(false)
@@ -623,30 +657,37 @@ pub fn deliver_on_prompt_at(
             }
         }
         if enrolled {
-            // NEWSESSION1: `deliver_once` stamps presence (an interactive prompt is the owner's
-            // window), runs a pending lead handoff first, else sends the room brief once per
-            // session id. On either, the 512 B push below does not run.
+            // A handoff or first room brief takes priority over the inbox push below.
             let mode = prompt_mode(keep, &room, sid, agent);
-            if super::brief::deliver_once(keep, &store, &room, &origin, mode, now, |block| {
-                writeln!(writer, "{block}").is_ok() && writer.flush().is_ok()
-            }) {
-                return true;
+            let human = mode == store::Mode::Interactive && !result.herdr_wake;
+            if super::brief::deliver_prompt(
+                keep,
+                &store,
+                &room,
+                &origin,
+                (mode, human),
+                now,
+                |block| writeln!(writer, "{block}").is_ok() && writer.flush().is_ok(),
+            ) {
+                result.wrote = true;
+                return result;
             }
         }
     }
 
     let Ok(Some((block, ids))) = store.prepare_push(sid, now) else {
-        return false;
+        return result;
     };
     let line = format!("{block}\n");
     if writer.write_all(line.as_bytes()).is_err() || writer.flush().is_err() {
-        return false;
+        return result;
     }
     let _ = store.mark_pushed(sid, &ids, now);
     if !store.has_pending_addressed(sid, now).unwrap_or(true) {
         store::clear_addressed_signal(keep, sid);
     }
-    true
+    result.wrote = true;
+    result
 }
 
 /// Capture structured episode signals (blockers, decisions, open tasks, plus

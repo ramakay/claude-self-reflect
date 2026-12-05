@@ -1,6 +1,15 @@
 use super::*;
 use crate::companion::{bridge_view, paths, render};
 
+/// What `c` copies and `s` types for a popup: nothing when the popup has no such text yet (a
+/// handoff still being read), so a key then does nothing and never copies an empty draft.
+pub(super) fn action_texts(
+    detail: Option<&observation::Detail>,
+) -> (Option<String>, Option<String>) {
+    let keep = |text: &str| (!text.is_empty()).then(|| text.to_owned());
+    detail.map_or((None, None), |d| (keep(&d.copy), keep(&d.send)))
+}
+
 #[derive(Default)]
 pub(super) struct BridgeActions {
     targets: BTreeMap<String, (Value, bool)>,

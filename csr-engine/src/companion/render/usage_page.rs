@@ -274,6 +274,72 @@ pub(super) fn csr_tap(label_lines: usize) -> f32 {
     block / 1.3
 }
 
+pub(super) fn api_rows(c: &Composition) -> Vec<String> {
+    let mut rows = Vec::new();
+    if let Some(credit) = &c.credit {
+        rows.push(credit.row());
+    } else if c.monthly_api.is_some() {
+        rows.push("API credit balance unavailable".into());
+    }
+    if let Some(month) = &c.monthly_api {
+        rows.push(month.row());
+        rows.push(month.billing_row().into());
+    }
+    rows
+}
+
+/// The API rows that sit at the foot of the figure card, wrapped to the card's width, and the
+/// height they take; both empty/zero when there is none or the card is too short to spare it.
+fn api_band(f: &Fonts, data: &Composition, h: f32, t: &Tokens) -> (Vec<String>, f32) {
+    let st = sans(theme::row_caption_size(), t.regular);
+    let lines: Vec<_> = api_rows(data)
+        .iter()
+        .flat_map(|row| super::credit_lines(f, row, st, IW, 2))
+        .collect();
+    let band_h = 2. * P + lines.len() as f32 * theme::row_caption_line();
+    if !lines.is_empty() && h >= band_h + S2 + 110. {
+        (lines, band_h + S2)
+    } else {
+        (vec![], 0.)
+    }
+}
+
+/// The height the figure's own content keeps once the API rows take their place at the foot.
+pub(super) fn api_band_split(f: &Fonts, data: &Composition, h: f32, t: &Tokens) -> f32 {
+    h - api_band(f, data, h, t).1
+}
+
+/// The figure card's panel, whole, with the API rows inside it below `y + content_h`. The rows
+/// are part of the card, not a second panel: every panel drawn is one registered card region.
+pub(super) fn figure_panel(
+    c: &mut Canvas,
+    f: &Fonts,
+    data: &Composition,
+    y: f32,
+    h: f32,
+    t: &Tokens,
+) {
+    panel(c, y, h, t);
+    let st = sans(theme::row_caption_size(), t.regular);
+    let (lines, taken) = api_band(f, data, h, t);
+    let top = y + h - taken + S2;
+    for (i, line) in lines.iter().enumerate() {
+        let at = top + P + i as f32 * theme::row_caption_line() + f.cap(st);
+        c.text(f, line, IX, at, st, t.quiet, A::L);
+    }
+}
+
+pub(super) fn cache_reuse(c: &Composition) -> Option<String> {
+    let cache = &c.figure["cache"];
+    let tokens = cache["reuse_tokens"].as_u64()?;
+    let percent = cache["reuse_percent"].as_f64();
+    let mut row = format!("Latest Claude reply · {tokens} tokens reused");
+    if let Some(percent) = percent {
+        row.push_str(&format!(" ({percent:.0}%)"));
+    }
+    Some(row)
+}
+
 pub(super) fn vendor_rows(c: &Composition) -> Option<Vec<String>> {
     use crate::bridge::item::Provider;
     if c.bridge.card.viewer() == Provider::Claude {
@@ -288,6 +354,7 @@ pub(super) fn vendor_rows(c: &Composition) -> Option<Vec<String>> {
         contract::headline(c).map(|h| h.0).into_iter().collect()
     };
     rows.push("Context and compaction are available in Claude sessions.".to_string());
+    rows.extend(api_rows(c));
     rows.extend(home_meters::text_lines(c.bridge.card.weekly, c.now));
     rows.extend(super::limits_chart::text_lines(&c.figure, c.now));
     Some(rows)
@@ -370,7 +437,24 @@ pub(super) fn draw_vendor(
         t.quiet,
         t,
     );
-    let meters_y = cap_y + theme::row_caption_line() + S3;
+    cap_y += theme::row_caption_line() + S3;
+    let max = ((y + h - P - home_meters::min_height() - S2 - cap_y) / theme::row_caption_line())
+        .floor()
+        .max(0.) as usize;
+    let (account, rest) = if max >= 2 { (max.min(5), S2) } else { (0, 0.) };
+    let mut api_lines = api_rows(data)
+        .into_iter()
+        .flat_map(|row| super::credit_lines(f, &row, cap_st, IW, 3))
+        .take(account)
+        .peekable();
+    if api_lines.peek().is_some() {
+        for line in api_lines {
+            c.text(f, &line, IX, cap_y + f.cap(cap_st), cap_st, t.quiet, A::L);
+            cap_y += theme::row_caption_line();
+        }
+        cap_y += rest;
+    }
+    let meters_y = cap_y;
     let avail = (y + h - P - meters_y).max(home_meters::min_height());
     // With every vendor's week to plot, the meters give up the lower part of the card to it, but
     // only when the plot fits there: else the meters keep the card (no blank tail).
@@ -438,6 +522,12 @@ pub(super) fn rows(c: &Composition, cols: usize, open: Open, show_figure: bool) 
         contract::headline(c).map_or_else(Vec::new, |(s, _)| wrap(&s))
     };
     lines.append(&mut facts);
+    if let Some(reuse) = cache_reuse(c) {
+        lines.extend(wrap(&format!("Prompt cache · {reuse}")));
+    }
+    for row in api_rows(c) {
+        lines.extend(wrap(&row));
+    }
     for limit in contract::limits(c) {
         if matches!(limit.code.as_str(), "5H" | "7D") {
             // Claude's own windows are in the facts above.

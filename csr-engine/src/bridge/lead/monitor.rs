@@ -6,6 +6,43 @@ use std::sync::{
 
 const POLL_SECS: u64 = 60;
 
+/// An enrolled interactive provider hook can reopen the same term after a resume.
+/// A session superseded while it was away is still an observer.
+pub(crate) fn resume_interactive(
+    keep: &Path,
+    db: &BridgeStore,
+    room: &str,
+    origin: &Origin,
+) -> Result<bool> {
+    let matches_origin = |s: &RoomLead| {
+        s.ended && s.lead.session == origin.session && s.lead.provider == origin.provider
+    };
+    let Some(prior) = record(keep, room)?.filter(matches_origin) else {
+        return Ok(false);
+    };
+    let _guard = room_lock_fast(keep, room)?;
+    let Some(mut state) = record(keep, room)?
+        .filter(|s| matches_origin(s) && s.term == prior.term && s.since == prior.since)
+    else {
+        return Ok(false);
+    };
+    if !scope::is_provider_enabled(keep, origin.provider)
+        || seat::seat_conversation_match(keep, room, &origin.session) != seat::SeatMatch::No
+        || !db
+            .session_by_id(&origin.session)?
+            .is_some_and(|s| s.left_at.is_none() && s.room == room && s.provider == origin.provider)
+    {
+        return Ok(false);
+    }
+    state.mode = Some(store::Mode::Interactive);
+    state.ended = false;
+    state.lease_until = None;
+    state.lease_source = None;
+    state.blocked_since = None;
+    save(keep, room, &state)?;
+    Ok(true)
+}
+
 pub(crate) fn spawn_for_daemon(
     keep: PathBuf,
     projects: PathBuf,
@@ -178,6 +215,8 @@ fn refresh(keep: &Path, projects: &Path, room: &str, now: f64) -> Result<()> {
         due(latest, now)
             && latest.lead == state.lead
             && latest.since == state.since
+            && latest.term == state.term
+            && latest.ended == state.ended
             && latest.checked_at == state.checked_at
             && scope::is_enabled(keep)
     }) else {
@@ -272,10 +311,7 @@ fn refresh(keep: &Path, projects: &Path, room: &str, now: f64) -> Result<()> {
 
     if let Some(kind) = trigger {
         let include_incumbent = matches!(kind, TriggerKind::T4Challenge);
-        let exclude_sessions = if matches!(
-            kind,
-            TriggerKind::T4Challenge | TriggerKind::T1GoneWaitingWork
-        ) {
+        let exclude_sessions = if include_incumbent {
             Vec::new()
         } else {
             vec![state.lead.session.clone()]

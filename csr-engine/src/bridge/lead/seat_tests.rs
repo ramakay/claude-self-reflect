@@ -880,6 +880,7 @@ fn mcp_publish_to_lead_resolves_current_lead_session() {
             summary: "lead question".into(),
             data: None,
             to: Some("lead".into()),
+            wake: None,
             body: None,
             body_kind: None,
             caused_by: None,

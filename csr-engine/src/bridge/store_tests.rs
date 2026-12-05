@@ -1045,6 +1045,75 @@ fn pull_retry_before_ack_returns_same_item_and_ack_is_idempotent_with_zero_dup_i
 }
 
 #[test]
+fn resumed_codex_can_ack_and_reply_to_notes_sent_before_and_during_exit() {
+    let (_dir, keep, store) = test_store();
+    let room = room_id("/repo/.git");
+    enroll(&store, Provider::Claude, "sender", &room, 100.);
+    enroll(&store, Provider::Codex, "receiver", &room, 100.);
+    enroll(&store, Provider::Agy, "other", &room, 100.);
+    let ask = |key, at| {
+        let mut request = make_req(
+            &room,
+            Provider::Claude,
+            "sender",
+            ItemKind::Ask,
+            "Question",
+            key,
+            at,
+        );
+        request.to = Some("receiver".into());
+        request
+    };
+    let early = store.publish(ask("early", 101.), None).unwrap();
+    crate::bridge::codex::host::end_session(&store, &keep, "receiver", 102.).unwrap();
+    let after_exit = store.publish(ask("after-exit", 103.), None).unwrap();
+    assert_eq!(early.recipients, 1);
+    assert_eq!(after_exit.recipients, 0);
+    assert!(
+        !store
+            .publish(ask("after-exit", 104.), None)
+            .unwrap()
+            .created
+    );
+    assert!(store
+        .pull_item("other", &room, &after_exit.item.id, 0, 104.)
+        .unwrap()
+        .is_none());
+    enroll(&store, Provider::Codex, "receiver", &room, 105.);
+    let resumed = store
+        .pull_list("receiver", &room, None, None, 20, 106.)
+        .unwrap();
+    assert_eq!(resumed.len(), 2);
+    for note in resumed {
+        assert_eq!(note.deliveries.len(), 1);
+        assert_eq!(note.deliveries[0].state, InboxState::Pulled);
+    }
+    let ids = [early.item.id, after_exit.item.id];
+    assert_eq!(store.ack("receiver", &ids, 107.).unwrap(), 2);
+    let mut reply = make_req(
+        &room,
+        Provider::Codex,
+        "receiver",
+        ItemKind::Answer,
+        "Reply",
+        "reply-1",
+        108.,
+    );
+    reply.to = Some("sender".into());
+    reply.caused_by = Some(ids[1].clone());
+    let answer = store.publish(reply.clone(), None).unwrap();
+    let retry = store.publish(reply, None).unwrap();
+    assert_eq!(answer.recipients, 1);
+    assert_eq!(retry.item.id, answer.item.id);
+    assert!(!retry.created);
+    let received = store
+        .pull_list("sender", &room, Some(after_exit.item.seq), None, 20, 109.)
+        .unwrap();
+    assert_eq!(received.len(), 1);
+    assert_eq!(received[0].item.caused_by.as_deref(), Some(ids[1].as_str()));
+}
+
+#[test]
 fn offsets_survive_reopen_and_failed_fanout_leaves_zero_partial_item_rows() {
     let (_dir, _keep, store) = test_store();
     let room = room_id("/repo/.git");

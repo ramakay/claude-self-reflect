@@ -131,8 +131,8 @@ pub struct Pane {
     /// The trial on show and when its files were read: they are re-read every 15 s, and the card
     /// is worked out afresh each frame.
     soak: Option<(f64, super::live_eval::Shown)>,
-    /// The API credit and when the ledger was read.
-    credit: Option<(f64, Option<super::api_credit::Credit>)>,
+    /// The API usage and when the local sources were read.
+    credit: Option<(f64, super::api_credit::Usage)>,
     popup: Option<Popup>,
     /// The lines of each observation card at the last frame.
     obs_lines: [Vec<String>; 6],
@@ -184,13 +184,7 @@ pub struct Pane {
     pub encodes: usize,
     pub reused: usize,
 }
-/// What `c` copies and `s` types for a popup: nothing when the popup has no such text yet (a
-/// handoff still being read), so a key then does nothing and never copies an empty draft.
-fn action_texts(detail: Option<&observation::Detail>) -> (Option<String>, Option<String>) {
-    let keep = |text: &str| (!text.is_empty()).then(|| text.to_owned());
-    detail.map_or((None, None), |d| (keep(&d.copy), keep(&d.send)))
-}
-use pane_click::lost_card_first_row;
+use {pane_click::lost_card_first_row, pane_input::action_texts};
 /// The gate's name for the rollout files' fingerprint.
 const CODEX_ROLLOUTS: &str = "codex rollouts";
 /// The gate's name for `bridge.db` room changes.
@@ -718,7 +712,10 @@ impl Pane {
                     super::api_credit::read_live(&dir, &self.paths.home, now),
                 ));
             }
-            data["api_credit"] = json!(self.credit.as_ref().and_then(|c| c.1.clone()));
+            if let Some((_, usage)) = &self.credit {
+                data["api_credit"] = json!(usage.credit);
+                data["monthly_api"] = json!(usage.monthly);
+            }
             if array(&s["main"]).is_empty()
                 && array(&s["prompts"]).is_empty()
                 && masthead::ctx_now(&data["claude_fields"], data["claude_at"].as_f64(), s)
