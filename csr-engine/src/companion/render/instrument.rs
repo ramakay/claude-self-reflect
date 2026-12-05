@@ -3689,8 +3689,8 @@ pub fn draw(
     //   2. its clock and progress bar (the heading and the headline stay),
     //   3. the lists' rows, down to 3,
     //   4. the lists' rows, down to 1,
-    //   5. the API credit row,
-    //   6. "Self-Reflect this session" from rings to one line of words,
+    //   5. "Self-Reflect this session" from rings to one line of words,
+    //   6. the API lanes block's legend and figures (its title row and bar stay),
     //   7. the Context card's "this turn" note and cache line,
     //   8. both lists fold into the stack row,
     //   9. the story ("Where the work stands") folds into the stack row,
@@ -6120,7 +6120,7 @@ struct FitStep {
     soak: u8,
     /// Most rows a list keeps.
     cap: usize,
-    /// Keep the API credit row.
+    /// Keep the API lanes block's legend and figures rows.
     credit: bool,
     /// "Self-Reflect this session" as one line of words instead of rings.
     compact: bool,
@@ -6213,7 +6213,7 @@ const BASE_STEPS: [FitStep; 16] = [
     step(0, usize::MAX, true, false, 0, false, false),
     step(0, 3, true, false, 0, false, false),
     step(0, 1, true, false, 0, false, false),
-    step(0, 1, false, false, 0, false, false),
+    step(0, 1, true, true, 0, false, false),
     step(0, 1, false, true, 0, false, false),
     lean(step(0, 1, false, true, 0, false, false)),
     lean(step(0, 1, false, true, FOLD_LISTS, false, false)),
@@ -6257,51 +6257,6 @@ const fn with_lost_first() -> [FitStep; STEPS_LOST_FIRST + 1 + BASE_STEPS.len()]
         i += 1;
     }
     out
-}
-
-/// The API credit row as one-line items: its parts (cut at " · ") packed into lines that each
-/// fit `w`, a part never split across two lines. At most `max` lines; a part still wider than
-/// the line ends in "…", and so does the last line when parts were left out.
-fn credit_lines(f: &Fonts, row: &str, st: St, w: f32, max: usize) -> Vec<String> {
-    let parts: Vec<&str> = row.split(" · ").collect();
-    let last = parts.len().saturating_sub(1);
-    let tokens: Vec<String> = parts
-        .iter()
-        .enumerate()
-        .map(|(i, p)| {
-            if i < last {
-                format!("{p} ·")
-            } else {
-                (*p).to_owned()
-            }
-        })
-        .collect();
-    let mut lines: Vec<String> = vec![];
-    let mut cur = String::new();
-    for token in tokens {
-        let joined = if cur.is_empty() {
-            token.clone()
-        } else {
-            format!("{cur} {token}")
-        };
-        if f.width(&joined, st) <= w || cur.is_empty() {
-            cur = joined;
-        } else {
-            lines.push(std::mem::take(&mut cur));
-            cur = token;
-        }
-    }
-    if !cur.is_empty() {
-        lines.push(cur);
-    }
-    let cut = lines.len() > max;
-    lines.truncate(max);
-    if cut {
-        if let Some(l) = lines.last_mut() {
-            l.push('…');
-        }
-    }
-    lines.iter().map(|l| f.fit(l, st, w)).collect()
 }
 
 pub(super) fn dash_sev_ink(sev: &str, t: &Tokens) -> Rgba {

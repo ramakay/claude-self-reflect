@@ -38,8 +38,8 @@ fn milestone_t3_3_the_usage_page_says_codex_is_unknown_not_zero_at_the_live_size
     let d = m.dash.as_ref().expect("the dashboard");
     assert!(d.limits.iter().any(|l| l.code == "CX"), "{:?}", d.limits);
     let all = words(&m);
-    assert!(all.contains("?"), "{all}");
-    assert!(all.contains("Codex · meter unknown"), "{all}");
+    // The column says it: "?" over an empty column (its sentence is in the text rows only).
+    assert!(all.contains("? | Codex"), "{all}");
     assert!(!all.contains("Codex 7D 0%"), "{all}");
 }
 
@@ -105,7 +105,28 @@ fn usage_shows_credit_and_monthly_spend_for_claude_and_codex_in_text_and_picture
         c.bridge.card.viewer_provider = Some(provider);
         let rows = text_rows(&c, 64, 80, usage(false)).join("\n");
         let (_, picture) = draw(&c, 560, 1600, Theme::Dark, usage(false), false).expect("draws");
-        for output in [rows, words(&picture)] {
+        if provider == Provider::Claude {
+            // The Usage card: the API lanes block holds the credit; the month and the tier cap
+            // are its detail, which a tap on the block shows.
+            let card = words(&picture);
+            assert!(card.contains("$12.34 left"), "{card}");
+            assert!(!card.contains("tier cap"), "{card}");
+            assert!(card.contains("30000 tokens reused (87%)"), "{card}");
+            let detail = picture
+                .cuts
+                .iter()
+                .find(|cut| cut.title == "API lanes")
+                .map(|cut| cut.full.clone())
+                .unwrap_or_default();
+            assert!(detail.contains("API month $56.78 spent"), "{detail}");
+            assert!(detail.contains("$123.45 tier cap"), "{detail}");
+        }
+        let outputs = if provider == Provider::Claude {
+            vec![rows]
+        } else {
+            vec![rows, words(&picture)]
+        };
+        for output in outputs {
             assert!(output.contains("API credit $12.34"), "{output}");
             assert!(output.contains("API month $56.78 spent"), "{output}");
             assert!(output.contains("$123.45 tier cap"), "{output}");
@@ -216,5 +237,49 @@ fn usage_popup_shots() {
         )
         .unwrap();
         std::fs::write(dir.join(format!("{name}.txt")), words(&m)).unwrap();
+    }
+}
+
+#[test]
+fn the_usage_card_has_no_pace_sentences_and_one_needs_you_strip_with_actions() {
+    use crate::companion::api_credit::KeyNote;
+    let mut c = vendors_composition();
+    // Two days of credit left and a rejected admin key: two items, the credit first.
+    let mut credit = credit_of(10., 35., 0, 0.);
+    credit.key = KeyNote::Rejected("usr".into());
+    c.credit = Some(credit);
+    for (w, h) in [LIVE, (35 * 16, 19 * 34), (560, 1600)] {
+        let (_, m) = draw(&c, w, h, Theme::Dark, usage(false), false).expect("draws");
+        let card = words(&m);
+        for banned in [
+            "On pace",
+            "Admin key",
+            "auto-reload",
+            "lasts",
+            "\u{2264}",
+            "ends in",
+        ] {
+            assert!(!card.contains(banned), "a banned word is on the card");
+        }
+        let d = m.dash.expect("a dashboard");
+        assert_eq!(d.needs_you.len(), 2, "two items");
+        assert!(
+            d.needs_you[0].starts_with("API credit runs out in 2 d."),
+            "the credit item is first"
+        );
+        assert!(
+            d.needs_you[1].starts_with("Anthropic rejected the admin key."),
+            "the admin key item is second"
+        );
+        assert!(
+            d.needs_you
+                .iter()
+                .all(|i| i.contains("Run:") || i.contains("run:") || i.contains("Tell Claude:")),
+            "every item has its action"
+        );
+        assert!(
+            d.rows_bottom <= d.card_bottom + 0.5,
+            "the strip is inside the card"
+        );
     }
 }

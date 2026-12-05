@@ -278,13 +278,58 @@ pub(super) fn api_rows(c: &Composition) -> Vec<String> {
     crate::companion::api_credit::rows(c.credit.as_ref(), c.monthly_api.as_ref())
 }
 
+/// The API credit row as one-line items: its parts (cut at " · ") packed into lines that each
+/// fit `w`, a part never split across two lines. At most `max` lines; a part still wider than
+/// the line ends in "…", and so does the last line when parts were left out.
+fn credit_lines(f: &Fonts, row: &str, st: St, w: f32, max: usize) -> Vec<String> {
+    let parts: Vec<&str> = row.split(" · ").collect();
+    let last = parts.len().saturating_sub(1);
+    let tokens: Vec<String> = parts
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            if i < last {
+                format!("{p} ·")
+            } else {
+                (*p).to_owned()
+            }
+        })
+        .collect();
+    let mut lines: Vec<String> = vec![];
+    let mut cur = String::new();
+    for token in tokens {
+        let joined = if cur.is_empty() {
+            token.clone()
+        } else {
+            format!("{cur} {token}")
+        };
+        if f.width(&joined, st) <= w || cur.is_empty() {
+            cur = joined;
+        } else {
+            lines.push(std::mem::take(&mut cur));
+            cur = token;
+        }
+    }
+    if !cur.is_empty() {
+        lines.push(cur);
+    }
+    let cut = lines.len() > max;
+    lines.truncate(max);
+    if cut {
+        if let Some(l) = lines.last_mut() {
+            l.push('…');
+        }
+    }
+    lines.iter().map(|l| f.fit(l, st, w)).collect()
+}
+
 /// The API rows that sit at the foot of the figure card, wrapped to the card's width, and the
 /// height they take; both empty/zero when there is none or the card is too short to spare it.
 fn api_band(f: &Fonts, data: &Composition, h: f32, t: &Tokens) -> (Vec<String>, f32) {
     let st = sans(theme::row_caption_size(), t.regular);
     let lines: Vec<_> = api_rows(data)
         .iter()
-        .flat_map(|row| super::credit_lines(f, row, st, IW, 2))
+        .flat_map(|row| credit_lines(f, row, st, IW, 2))
         .collect();
     let band_h = 2. * P + lines.len() as f32 * theme::row_caption_line();
     if !lines.is_empty() && h >= band_h + S2 + 110. {
@@ -434,7 +479,7 @@ pub(super) fn draw_vendor(
     let (account, rest) = if max >= 2 { (max.min(5), S2) } else { (0, 0.) };
     let mut api_lines = api_rows(data)
         .into_iter()
-        .flat_map(|row| super::credit_lines(f, &row, cap_st, IW, 3))
+        .flat_map(|row| credit_lines(f, &row, cap_st, IW, 3))
         .take(account)
         .peekable();
     if api_lines.peek().is_some() {

@@ -20,17 +20,50 @@ pub(super) struct Limits {
     cols: Vec<Limit>,
     series: Vec<vendor_forecast::Series>,
     now: f64,
+    /// When each column runs out before its reset at this pace (the forecast's `runs_out`, an
+    /// estimate), else None: the chip under the column.
+    outs: Vec<Option<f64>>,
 }
 
 impl Limits {
     pub(super) fn of(c: &Composition) -> Limits {
+        let cols = crate::companion::contract::limits(c);
+        // Claude's windows are the outlook's, every other vendor's the forecast's meters.
+        let rows: Vec<&Value> = array(&c.figure["outlook"]["windows"])
+            .iter()
+            .chain(array(&c.figure["vendors"]))
+            .collect();
+        let outs = cols
+            .iter()
+            .map(|l| {
+                rows.iter()
+                    .find(|r| r["code"] == l.code.as_str())
+                    .and_then(|r| r["runs_out"].as_f64())
+                    .filter(|_| !l.unknown)
+            })
+            .collect();
         Limits {
-            cols: crate::companion::contract::limits(c),
+            cols,
             series: vendor_forecast::Series::all(&c.figure["series"]),
             now: c.now,
+            outs,
         }
     }
 }
+
+/// The chip under a column that runs out before its reset: "runs out Tue", or "runs out today".
+fn chip(at: f64, now: f64) -> String {
+    use chrono::{Local, TimeZone};
+    let day = |t: f64| Local.timestamp_opt(t as i64, 0).single();
+    match (day(at), day(now)) {
+        (Some(a), Some(n)) if a.date_naive() == n.date_naive() => "runs out today".into(),
+        (Some(a), _) => format!("runs out {}", a.format("%a")),
+        _ => "runs out".into(),
+    }
+}
+
+/// The pace legend under the columns, when a column has a pace mark.
+pub(super) const PACE_LEGEND: &str = "Bars: % used. \u{25b8} = % used at reset, at this pace.*";
 
 impl std::ops::Deref for Limits {
     type Target = [Limit];
@@ -74,48 +107,39 @@ fn col_h(lean: bool) -> f32 {
     }
 }
 
-/// A window's line is drawn when it has words, and on a lean card only when it warns.
-fn shows_line(l: &Limit, lean: bool) -> bool {
-    !l.line.is_empty() && !(lean && l.sev == "ok")
-}
-
 /// A model's own weekly window: a Claude column that is neither of the account's two windows.
 fn is_model(l: &Limit) -> bool {
     l.group == "Claude" && !matches!(l.code.as_str(), "5H" | "7D")
 }
 
-/// The words under the chart for one window: led by whose it is, then for a week with a model's
-/// part stacked in it each part named (the legend of its colours, kept before a cut), then the
-/// window's own line.
-fn words(l: &Limit) -> String {
-    let led = [&l.group, &l.name, &l.label]
-        .iter()
-        .any(|who| !who.is_empty() && l.line.starts_with(who.as_str()));
-    let parts: String = l
-        .parts
-        .iter()
-        .map(|(name, n)| format!("{name} {} · ", n.round() as i64))
-        .collect();
-    if led || l.label.is_empty() {
-        format!("{parts}{}", l.line)
-    } else {
-        format!("{} · {parts}{}", l.label, l.line)
-    }
+/// The pace legend is drawn when a column has a pace mark, and not on a lean card.
+fn shows_legend(ls: &Limits, lean: bool) -> bool {
+    !lean && ls.iter().any(|l| l.tick.is_some())
 }
 
-/// The chart's height: the percents, the columns, their labels, the group names and the lines.
-pub(super) fn height(ls: &[Limit], lean: bool) -> f32 {
+/// The chart's height: the percents, the columns, their labels, the group names, the chips of
+/// the windows that run out before their reset, and the pace legend. The windows' sentences are
+/// not on the card (they stay in the text rows, `text_lines`).
+pub(super) fn height(ls: &Limits, lean: bool) -> f32 {
     if ls.is_empty() {
         return 0.;
     }
-    let lines = ls.iter().filter(|l| shows_line(l, lean)).count() as f32;
     drow()
         + S1
         + col_h(lean)
         + S1
         + drow()
         + if group_row(ls) { drow() } else { 0. }
-        + if lines > 0. { S1 + lines * drow() } else { 0. }
+        + if ls.outs.iter().any(Option::is_some) {
+            drow()
+        } else {
+            0.
+        }
+        + if shows_legend(ls, lean) {
+            S1 + drow()
+        } else {
+            0.
+        }
 }
 
 /// Each column's left edge, the columns' width, and each group's (name, left, right).
@@ -155,7 +179,7 @@ pub(super) fn draw(
     c: &mut Canvas,
     f: &Fonts,
     t: &Tokens,
-    ls: &[Limit],
+    ls: &Limits,
     lean: bool,
     at: f32,
     out: &mut Vec<DashLimit>,
@@ -201,9 +225,14 @@ pub(super) fn draw(
             }
         }
         let tick = l.tick.map(|n| (n / 100.).clamp(0., 1.) as f32);
+        // The pace mark: where the window ends at this pace, in the column's colour, with a
+        // small arrowhead at its right end. It is the card's only sign of pace.
         if let Some(frac) = tick {
-            let ty = (top + h * (1. - frac)).max(top + 1.);
-            c.rect(x - 3., ty - 1., w + 6., 2., t.quiet);
+            let ty = (top + h * (1. - frac)).max(top + 1.5);
+            let ink = if l.unknown { t.quiet } else { ink };
+            c.rect(x - 3., ty - 1.5, w + 6., 3., ink);
+            c.line(x + w + 3., ty - 3.5, x + w + 6.5, ty, 1.5, ink);
+            c.line(x + w + 6.5, ty, x + w + 3., ty + 3.5, 1.5, ink);
         }
         let label = f.fit(col_label(l, ls), label_st, w + 2. * COL_GAP);
         c.text(
@@ -247,22 +276,38 @@ pub(super) fn draw(
         }
         y += drow();
     }
-    let shown: Vec<&Limit> = ls.iter().filter(|l| shows_line(l, lean)).collect();
-    if !shown.is_empty() {
-        y += S1;
+    // A window that runs out before its reset: one chip under it, "runs out Tue", centred on
+    // its column, as wide as the halfway points to the next chips allow.
+    if ls.outs.iter().any(Option::is_some) {
+        let chip_st = sans(theme::row_caption_size(), t.bold);
+        for (i, (l, &x)) in ls.iter().zip(&xs).enumerate() {
+            let Some(at) = ls.outs[i] else { continue };
+            let mid = x + w / 2.;
+            let lo = (0..i)
+                .rev()
+                .find(|j| ls.outs[*j].is_some())
+                .map_or(IX, |j| (xs[j] + w / 2. + mid) / 2. + S1);
+            let hi = (i + 1..ls.len())
+                .find(|j| ls.outs[*j].is_some())
+                .map_or(IX + IW, |j| (mid + xs[j] + w / 2.) / 2. - S1);
+            let room = 2. * (mid - lo).min(hi - mid);
+            let words = f.fit(&chip(at, ls.now), chip_st, room);
+            let ink = if l.sev == "red" { t.risk } else { t.amber };
+            c.text(f, &words, mid, y + f.cap(chip_st), chip_st, ink, A::M);
+        }
+        y += drow();
     }
-    for l in shown {
-        let ink = if l.sev == "red" { t.risk } else { t.quiet };
-        let line = words(l);
+    if shows_legend(ls, lean) {
+        y += S1;
         single(
             c,
             f,
-            &line,
+            PACE_LEGEND,
             IX,
             y + f.cap(label_st),
             IW,
             theme::row_caption_size(),
-            ink,
+            t.quiet,
             t,
         );
         y += drow();

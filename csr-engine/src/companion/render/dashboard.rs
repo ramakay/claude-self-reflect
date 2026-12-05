@@ -2,13 +2,43 @@
 //! `instrument.rs`, which still holds the fit (`FIT_STEPS`) that decides what the card keeps.
 use super::*;
 
+#[path = "needs_you.rs"]
+mod needs_you;
+#[path = "usage_api.rs"]
+mod usage_api;
+
+/// The card's one footnote for the estimate mark `*`.
+pub(super) const FOOTNOTE: &str = "* Estimate. Tap a figure for its source.";
+
+/// A ring's number and words with one estimate mark: `*` after the figure, no "~", "≈" or
+/// "(est.)" (STE100: one mark, one word).
+fn one_mark(number: &str, label: &str) -> (String, String) {
+    let est = label.contains("(est.)") || number.starts_with(['~', '\u{2248}']);
+    let bare = |s: &str| {
+        s.replace(" (est.)", "")
+            .trim_start_matches(['~', '\u{2248}'])
+            .to_owned()
+    };
+    let (mut number, mut label) = (bare(number), bare(label));
+    if est {
+        number.push('*');
+        label = match label.split_once(' ') {
+            Some((figure, rest)) => format!("{figure}* {rest}"),
+            None => format!("{label}*"),
+        };
+    }
+    (number, label)
+}
+
 pub(super) struct DashPlan {
     pub(super) head: Vec<String>,
     pub(super) head_sev: String,
     pub(super) head_multi: Option<usage_page::HeadPlan>,
-    /// The API credit row, wrapped, and whether it warns.
-    pub(super) credit: Vec<String>,
-    pub(super) credit_warns: bool,
+    /// The API lanes block on top of the vendor columns, when an API source or the ledger has
+    /// a credit on record (usage_api.rs).
+    pub(super) api: Option<usage_api::ApiBlock>,
+    /// The "Needs you" strip at the card's foot: each item's lines (needs_you.rs).
+    pub(super) needs: Vec<Vec<String>>,
     /// Every quota window, as the limits chart draws it (limits_chart.rs).
     pub(super) limits: limits_chart::Limits,
     pub(super) ctx: Option<(f64, f64, &'static str)>,
@@ -47,8 +77,9 @@ pub(super) struct DashFit {
 }
 impl DashPlan {
     pub(super) fn fit(&mut self, fit: DashFit) {
-        if !fit.credit {
-            self.credit.clear();
+        // The API block keeps its title row and bar; the fit drops its legend and figures.
+        if let Some(api) = self.api.as_mut() {
+            api.full = fit.credit;
         }
         self.csr_compact = fit.compact_rings;
         self.lean = fit.lean;
@@ -95,12 +126,15 @@ pub(super) fn dash_plan(f: &Fonts, c: &Composition, t: &Tokens) -> Option<DashPl
         start.window = size;
     }
     let buffer = native.map(|w| crate::companion::app::compactor::rules::NATIVE_UNDER.min(w));
-    let credit_head = c.credit.as_ref().and_then(|credit| credit.headline());
-    let (head, head_sev, head_multi) = usage_page::plan_head(f, c, t);
-    let credit = usage_page::api_rows(c)
-        .iter()
-        .flat_map(|row| credit_lines(f, row, sans(theme::row_caption_size(), t.regular), IW, 3))
-        .collect();
+    let (head, head_sev, mut head_multi) = usage_page::plan_head(f, c, t);
+    // The pace lines under the headline go: the columns' pace marks say the same.
+    if let Some(hp) = head_multi.as_mut() {
+        hp.lines.clear();
+    }
+    let api = c
+        .credit
+        .as_ref()
+        .map(|credit| usage_api::ApiBlock::of(credit, usage_page::api_rows(c).join(" \u{b7} ")));
     // The windows (a figure with no outlook still shows its windows, with no pace), the Codex
     // week and agy's are worded once (contract.rs), for this pane and any other.
     let limits = limits_chart::Limits::of(c);
@@ -147,10 +181,13 @@ pub(super) fn dash_plan(f: &Fonts, c: &Composition, t: &Tokens) -> Option<DashPl
     // words are the contract's (contract.rs), the same for every pane.
     let csr: Vec<CsrRing> = crate::companion::contract::csr_parts(c)
         .into_iter()
-        .map(|(number, label, fill)| CsrRing {
-            number,
-            label,
-            fill,
+        .map(|(number, label, fill)| {
+            let (number, label) = one_mark(&number, &label);
+            CsrRing {
+                number,
+                label,
+                fill,
+            }
         })
         .collect();
     let slot = IW / csr.len().max(1) as f32 - S2;
@@ -168,13 +205,17 @@ pub(super) fn dash_plan(f: &Fonts, c: &Composition, t: &Tokens) -> Option<DashPl
         .max()
         .unwrap_or(0);
     let status = csr_status(g).map(|(line, sev)| (line, sev == "red"));
+    let items = needs_you::items(c.credit.as_ref(), status.as_ref().map(|s| s.0.as_str()));
+    // The daemon's item in the strip says it with its action: the status row does not repeat it.
+    let status = status.filter(|_| !items.iter().any(|i| i.contains("CSR daemon")));
+    let needs = needs_you::lines(f, &items, t);
     let legend = legend_lines(f, &parts, t);
     Some(DashPlan {
         head,
         head_sev,
         head_multi,
-        credit,
-        credit_warns: credit_head.is_some(),
+        api,
+        needs,
         limits,
         ctx: tokens
             .zip(size)
@@ -218,11 +259,9 @@ pub(super) fn dash_heights_with(
     let (lean, bare) = (level > 0, level > 1);
     let head = usage_page::head_height(p.head_multi.as_ref(), &p.head, level);
     let limits = limits_chart::height(&p.limits, lean)
-        + if p.credit.is_empty() || !credit {
-            0.
-        } else {
-            p.credit.len() as f32 * drow() + S1
-        };
+        + p.api
+            .as_ref()
+            .map_or(0., |api| api.height(credit && api.full));
     let _ = full;
     let rows = if lean { 0. } else { p.legend.len() as f32 };
     let note = !lean && (p.turn.is_some() || (p.estimated && p.turn.is_none()));
@@ -272,8 +311,26 @@ pub(super) fn dash_heights_with(
             + S2
             + p.csr_label_lines.max(1) as f32 * theme::row_caption_line()
             + S2
-    } + if p.status.is_some() { drow() + S1 } else { 0. };
+    } + if p.status.is_some() { drow() + S1 } else { 0. }
+        + needs_you::height(&p.needs)
+        + if starred(p, credit, level) {
+            drow()
+        } else {
+            0.
+        };
     (head, limits, ctx, csr, P + head + limits + ctx + csr + P)
+}
+
+/// Whether a figure on the card carries the estimate mark `*`: the API block's "runs out", a
+/// ring's number, or the columns' pace marks (their legend ends in `*`).
+fn starred(p: &DashPlan, credit: bool, level: u8) -> bool {
+    let api = p
+        .api
+        .as_ref()
+        .is_some_and(|a| credit && a.full && a.figures.contains('*'));
+    let rings = level < 2 && p.csr.iter().any(|r| r.number.contains('*'));
+    let pace = level == 0 && p.limits.iter().any(|l| l.tick.is_some());
+    api || rings || pace
 }
 
 pub(super) fn dash_full_h(p: &DashPlan) -> f32 {
@@ -463,27 +520,14 @@ pub(super) fn draw_dashboard(
         &mut dash,
         t,
     );
-    // B. the limits: every quota window as a column, grouped by whose it is (limits_chart.rs).
+    // B. the API lanes, on top of the vendor columns (usage_api.rs).
+    if let Some(api) = &p.api {
+        at = usage_api::draw(c, f, t, api, at, &mut dash);
+    }
+    // C. the limits: every quota window as a column, grouped by whose it is (limits_chart.rs).
     let name_st = sans(dash_name(), t.medium);
     let caption = sans(theme::row_caption_size(), t.regular);
     at = limits_chart::draw(c, f, t, &p.limits, p.lean, at, &mut dash.limits);
-    // The API credit, under the bars it sits with: a warning once it runs out within days.
-    if !p.credit.is_empty() {
-        let ink = if p.credit_warns { t.amber } else { t.quiet };
-        for (i, line) in p.credit.iter().enumerate() {
-            c.text(
-                f,
-                line,
-                IX,
-                at + f.cap(caption) + i as f32 * drow(),
-                caption,
-                ink,
-                A::L,
-            );
-        }
-        dash.credit_row = Some(p.credit.join(" "));
-        at += p.credit.len() as f32 * drow() + S1;
-    }
     at += gap;
     // C. the context
     if let Some((tokens, size, state)) = p.ctx {
@@ -511,11 +555,11 @@ pub(super) fn draw_dashboard(
         let buffer = p.buffer.unwrap_or(0.);
         let free = match p.buffer {
             Some(b) => format!(
-                "{} free · {} buffer",
+                "{} left · {} buffer",
                 short((size - tokens - b).max(0.)),
                 short(b)
             ),
-            None => format!("{} free", short((size - tokens).max(0.))),
+            None => format!("{} left", short((size - tokens).max(0.))),
         };
         c.text(f, &free, IX + IW, base, caption, t.quiet, A::R);
         dash.context_head = Some(format!("{used} · {free}"));
@@ -948,7 +992,34 @@ pub(super) fn draw_dashboard(
         );
         at += drow() + S1;
     }
-    at = limits_chart::plot(c, f, t, &p.limits, (at, y + h - P - chart_room), &mut dash);
+    // The week plot takes the room left, above the "Needs you" strip and the footnote.
+    let level = u8::from(p.lean) + u8::from(p.bare);
+    let foot = if starred(p, true, level) { drow() } else { 0. };
+    let strip = needs_you::height(&p.needs) + foot;
+    at = limits_chart::plot(
+        c,
+        f,
+        t,
+        &p.limits,
+        (at, y + h - P - chart_room - strip),
+        &mut dash,
+    );
+    at = needs_you::draw(c, f, t, &p.needs, at, &mut dash);
+    if foot > 0. {
+        single(
+            c,
+            f,
+            FOOTNOTE,
+            IX,
+            at + 1. + f.cap(caption),
+            IW,
+            theme::row_caption_size(),
+            t.quiet,
+            t,
+        );
+        dash.footnote = Some(FOOTNOTE.to_owned());
+        at += drow();
+    }
     dash.rows_bottom = at + P;
     dash.card_bottom = y + h;
     // E. the fresh tokens per turn, under it all

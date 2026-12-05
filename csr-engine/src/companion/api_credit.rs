@@ -27,6 +27,9 @@ pub enum KeyNote {
 pub struct Credit {
     /// `credit.json` less the ledger since its date. A ledger estimate, not an account balance.
     pub left: f64,
+    /// The credit `credit.json` records, the base `left` is counted down from.
+    #[serde(default)]
+    pub amount: Option<f64>,
     /// Workers running now, and the most they may still spend (the sum of their caps).
     pub active: usize,
     pub running_caps: f64,
@@ -318,6 +321,7 @@ fn credit_from_ledger<Tz: TimeZone>(
     }
     Some(Credit {
         left: amount - spent,
+        amount: Some(amount),
         active,
         running_caps,
         week,

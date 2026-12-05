@@ -501,6 +501,7 @@ impl Row {
             "used": self.used,
             "sev": self.sev(),
             "tick": self.estimate.map(|e| e.at_reset.clamp(0., 100.).round()),
+            "runs_out": self.estimate.and_then(|e| e.runs_out),
             "early": self.early,
             "blended": self.estimate.is_some_and(|e| e.blended),
             "line": self.line(now),

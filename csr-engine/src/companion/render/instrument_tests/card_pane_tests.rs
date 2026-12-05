@@ -95,9 +95,10 @@ fn a_figure_without_an_outlook_still_shows_its_windows_and_no_headline() {
 }
 
 #[test]
-fn the_fit_drops_the_credit_row_after_the_lists_are_down_to_one_row_and_before_the_rings() {
-    // perf rows, perf clock, lists to 3, lists to 1, credit, rings, the Context card's turn
-    // note and cache line, lists fold, story folds, section squeeze / Context bare, performance folds.
+fn the_fit_drops_the_api_figures_after_the_rings_and_before_the_turn_note() {
+    // perf rows, perf clock, lists to 3, lists to 1, rings, the API block's legend and figures,
+    // the Context card's turn note and cache line, lists fold, story folds, section squeeze /
+    // Context bare, performance folds.
     let order: Vec<_> = BASE_STEPS
         .iter()
         .map(|s| (s.soak, s.cap, s.credit, s.compact, s.fold))
@@ -116,7 +117,7 @@ fn the_fit_drops_the_credit_row_after_the_lists_are_down_to_one_row_and_before_t
             (0, usize::MAX, true, false, 0),
             (0, 3, true, false, 0),
             (0, 1, true, false, 0),
-            (0, 1, false, false, 0),
+            (0, 1, true, true, 0),
             (0, 1, false, true, 0),
             (0, 1, false, true, 0),
             (0, 1, false, true, FOLD_LISTS),

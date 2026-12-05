@@ -302,16 +302,16 @@ fn direction_for(summaries: &[VendorSummary]) -> (String, &'static str) {
         let text = match (has_claude, has_codex) {
             (true, true) => {
                 format!(
-                    "Send the bulk to agy ({short} {left}% {win} left); keep Claude and Codex for lead and review."
+                    "Send the bulk to agy ({short} {left}% {win} left). Keep Claude and Codex for lead and review."
                 )
             }
             (true, false) => {
                 format!(
-                    "Send the bulk to agy ({short} {left}% {win} left); keep Claude for lead and review."
+                    "Send the bulk to agy ({short} {left}% {win} left). Keep Claude for lead and review."
                 )
             }
             (false, true) => {
-                format!("Send the bulk to agy ({short} {left}% {win} left); keep Codex for review.")
+                format!("Send the bulk to agy ({short} {left}% {win} left). Keep Codex for review.")
             }
             (false, false) => format!("Send the bulk to agy ({short} {left}% {win} left)."),
         };
@@ -322,7 +322,7 @@ fn direction_for(summaries: &[VendorSummary]) -> (String, &'static str) {
         let best = best_by_headroom(&other_open);
         return (
             format!(
-                "agy is near its limit; send work to {} ({:.0}% {} left).",
+                "agy is near its limit. Send work to {} ({:.0}% {} left).",
                 best.label,
                 best.dir_left.round(),
                 best.dir_window
@@ -345,7 +345,7 @@ fn direction_for(summaries: &[VendorSummary]) -> (String, &'static str) {
     }
 
     (
-        "All read vendors are tight; hold non-essential work until a reset.".to_owned(),
+        "Every vendor is near its limit. Hold other work until a reset.".to_owned(),
         "red",
     )
 }
@@ -488,7 +488,10 @@ mod tests {
             meter("Gemini", "AGY-GEMINI-7D", Some(85.), Some(95.)),
         ];
         let tight = build(&tight_claude, &tight_vendors, NOW).expect("tight head");
-        assert!(tight["direction"].as_str().unwrap().contains("tight"));
+        assert!(tight["direction"]
+            .as_str()
+            .unwrap()
+            .starts_with("Every vendor is near its limit."));
         assert_eq!(tight["direction_sev"], "red");
     }
 

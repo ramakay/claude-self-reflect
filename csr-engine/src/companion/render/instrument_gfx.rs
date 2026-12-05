@@ -677,6 +677,12 @@ pub struct Dash {
     pub csr_rings: Vec<DashRing>,
     /// The API credit row, when the ledger keeps one.
     pub credit_row: Option<String>,
+    /// The "Needs you" strip's items, each on one line (needs_you.rs).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub needs_you: Vec<String>,
+    /// The card's one footnote, when a figure on it carries the estimate mark `*`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub footnote: Option<String>,
     pub cache_row: Option<String>,
     /// The card has no reading yet: a new session's start is its Context section.
     pub no_reading: bool,
