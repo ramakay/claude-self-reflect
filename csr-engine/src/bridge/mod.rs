@@ -9,6 +9,7 @@
 pub mod agent_delivery;
 pub mod agents;
 pub mod agy;
+pub(crate) mod api_lane;
 pub(crate) mod brief;
 mod budget;
 mod builder;

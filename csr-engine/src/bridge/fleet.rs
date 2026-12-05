@@ -786,7 +786,7 @@ where
     let mut lanes = Vec::with_capacity(cfg.lanes.len());
     for (name, lane) in &cfg.lanes {
         let model = match &lane.model {
-            Model::Literal(s) => s.clone(),
+            Model::Literal(s) => super::api_lane::literal_model(lane, s),
             Model::Resolve { .. } => lane_last_model.get(name).cloned().unwrap_or_else(|| {
                 lane.effort
                     .as_deref()

@@ -54,7 +54,7 @@ fn check_env(w: &Path, root: &Path) -> Result<()> {
 }
 fn model(l: &Lane) -> Result<String> {
     let m = match &l.model {
-        Model::Literal(s) => s.to_owned(),
+        Model::Literal(s) => super::api_lane::literal_model(l, s),
         Model::Resolve { resolve } => {
             let v: Vec<_> = resolve
                 .iter()
@@ -788,6 +788,9 @@ pub fn command(c: &Config, r: &Run, prompt: &str) -> Result<Command> {
             .arg(&r.directory);
             if let Some(id) = &r.conversation {
                 cmd.args(["--resume", id]);
+            }
+            if super::api_lane::is_api(l) {
+                super::api_lane::add_args(&mut cmd, l);
             }
             cmd.args(&l.args).arg("--").arg(prompt);
         }

@@ -244,6 +244,9 @@ fn validate(c: &Config, src: &BTreeMap<String, String>) -> Result<()> {
                 "unknown builder",
             )?;
         }
+        if let Some((field, why)) = super::api_lane::problem(l) {
+            check(k(field), false, why)?;
+        }
         check(k("kit"), c.kits.contains_key(&l.kit), "unknown kit")?;
         let kit = &c.kits[&l.kit];
         if l.builder.is_some() {
