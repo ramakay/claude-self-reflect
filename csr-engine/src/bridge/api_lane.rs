@@ -2,7 +2,9 @@
 //! This file holds what is particular to such a lane: its defaults, its checks and its launch
 //! arguments. The key itself never enters a `Run` (that state is saved to disk); it is read when
 //! the command is built and set only in the child's environment.
-use super::schema::{Billing, Lane, Model, Provider};
+use super::schema::{Billing, Config, Gate, Lane, Model, Provider};
+use anyhow::{ensure, Result};
+use std::path::Path;
 use std::process::Command;
 
 pub const DEFAULT_MODEL: &str = "claude-sonnet-5-5";
@@ -62,6 +64,9 @@ pub fn problem(l: &Lane) -> Option<(&'static str, &'static str)> {
     if l.job == Some(super::routing::Job::Lead) {
         return Some(("job", "an API worker is headless and never holds the lead"));
     }
+    if l.budget.is_some() {
+        return Some(("budget", "a plan-meter budget does not apply; use cap_usd"));
+    }
     if l.advisor.as_deref().is_some_and(|a| !word(a.trim())) {
         return Some(("advisor", "expected a model name or \"none\""));
     }
@@ -72,6 +77,64 @@ pub fn problem(l: &Lane) -> Option<(&'static str, &'static str)> {
         ));
     }
     None
+}
+
+/// The credit that can still be spent: `credit.json` less the ledger (the figure `api_credit.rs`
+/// reads), less the caps of the workers running now. `None` when no credit is on record.
+pub fn credit_floor(now: f64) -> Option<f64> {
+    credit_floor_in(&super::api_ledger::dir()?, now)
+}
+
+pub fn credit_floor_in(dir: &Path, now: f64) -> Option<f64> {
+    crate::companion::api_credit::read(dir, now).map(|c| c.floor())
+}
+
+/// The reading of a `credit` gate: blocked when the floor, less `extra` (the cap of a run about
+/// to start), would be under `min_left_usd`.
+pub fn credit_reading(min_left_usd: f64, now: f64, extra: f64) -> (bool, String) {
+    reading_in(
+        super::api_ledger::dir().as_deref(),
+        min_left_usd,
+        now,
+        extra,
+    )
+}
+
+pub fn reading_in(dir: Option<&Path>, min_left_usd: f64, now: f64, extra: f64) -> (bool, String) {
+    match dir.and_then(|d| credit_floor_in(d, now)) {
+        Some(left) => {
+            let left = left - extra;
+            (
+                left < min_left_usd,
+                format!("${left:.2} left after running caps (floor ${min_left_usd:.2})"),
+            )
+        }
+        None => (
+            true,
+            format!(
+                "gate unknown: no API credit on record, run `{}`",
+                super::api_source::SETUP
+            ),
+        ),
+    }
+}
+
+/// Refuse a run whose own cap would take the credit under a `credit` gate's floor.
+pub fn room_for(c: &Config, l: &Lane, names: &[String], now: f64) -> Result<()> {
+    if !is_api(l) {
+        return Ok(());
+    }
+    let cap = l.cap_usd.unwrap_or_default();
+    for name in names {
+        if let Some(Gate::Credit { min_left_usd }) = c.gates.get(name) {
+            let (blocked, said) = credit_reading(*min_left_usd, now, cap);
+            ensure!(
+                !blocked,
+                "{name}: a run with a cap of ${cap:.2} would take the credit under its floor: {said}"
+            );
+        }
+    }
+    Ok(())
 }
 
 /// The launch arguments an API lane adds to the Claude headless command.

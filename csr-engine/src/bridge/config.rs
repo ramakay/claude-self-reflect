@@ -247,6 +247,15 @@ fn validate(c: &Config, src: &BTreeMap<String, String>) -> Result<()> {
         if let Some((field, why)) = super::api_lane::problem(l) {
             check(k(field), false, why)?;
         }
+        if super::api_lane::is_api(l) {
+            check(
+                k("gates"),
+                l.gates
+                    .iter()
+                    .any(|g| matches!(c.gates.get(g), Some(Gate::Credit { .. }))),
+                "an API lane needs a gate of kind = \"credit\"",
+            )?;
+        }
         check(k("kit"), c.kits.contains_key(&l.kit), "unknown kit")?;
         let kit = &c.kits[&l.kit];
         if l.builder.is_some() {
@@ -359,6 +368,11 @@ fn validate(c: &Config, src: &BTreeMap<String, String>) -> Result<()> {
                 k("min_left_pct"),
                 (0.0..=100.0).contains(min_left_pct),
                 "expected percent",
+            )?,
+            Gate::Credit { min_left_usd } => check(
+                k("min_left_usd"),
+                min_left_usd.is_finite() && *min_left_usd >= 0.,
+                "expected dollars",
             )?,
         }
     }

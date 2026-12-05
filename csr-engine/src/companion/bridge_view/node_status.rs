@@ -122,6 +122,16 @@ fn quota(
             })
         }
         Gate::BuilderFree { .. } => None,
+        // Dollars, not a percent: the node says only whether the lane may run.
+        Gate::Credit { min_left_usd } => {
+            let left = crate::bridge::api_lane::credit_floor(now)?;
+            Some(Quota {
+                valid_until: now + 60.,
+                blocked: left < *min_left_usd,
+                left: None,
+                reset: None,
+            })
+        }
     }
 }
 

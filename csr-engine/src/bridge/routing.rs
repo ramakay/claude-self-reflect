@@ -383,6 +383,10 @@ fn gate_block(
             None if *on_unknown == Unknown::Block => Some(format!("{name} unknown")),
             None => None,
         },
+        Gate::Credit { min_left_usd } => match super::api_lane::credit_floor(now) {
+            Some(left) => (left < *min_left_usd).then(|| format!("credit ${left:.0}")),
+            None => Some("credit unknown".into()),
+        },
         Gate::BuilderFree { .. } => match stored_gate(room_runs, name, now) {
             Some((false, _)) => None,
             Some((true, _)) => Some("builder disk".into()),

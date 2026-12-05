@@ -571,7 +571,7 @@ fn read_gate_readonly(cfg: &Config, keep: &Path, name: &str, room_runs: &[&Run])
                 },
             }
         }
-        Some(Gate::BuilderFree { .. }) => {
+        Some(Gate::BuilderFree { .. } | Gate::Credit { .. }) => {
             match gates::readings(cfg, keep, &[name.to_owned()], "fleet", "now") {
                 Ok(mut readings) if !readings.is_empty() => {
                     let r = readings.remove(0);

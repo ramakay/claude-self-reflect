@@ -273,6 +273,9 @@ pub fn readings(
                     format!("{free} GB free (floor {min_free_gb} GB)"),
                 )
             }
+            Gate::Credit { min_left_usd } => {
+                super::api_lane::credit_reading(*min_left_usd, super::store::now_secs(), 0.)
+            }
             Gate::Reading {
                 group,
                 window,

@@ -266,7 +266,7 @@ fn quotas_with(
                         reading.blocked,
                     )
                 }
-                Gate::BuilderFree { .. } => continue,
+                Gate::BuilderFree { .. } | Gate::Credit { .. } => continue,
             };
             allowed &= !blocked;
             // A refusal the meter actually read, as opposed to a meter nobody could read.

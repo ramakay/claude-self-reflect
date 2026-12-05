@@ -202,13 +202,9 @@ pub fn create(
         command(&c, &r, "")?;
         grants(&c, &r)?;
         check_capacity(&c, l, &r, keep)?;
-        gates::passed(&gates::readings(
-            &c,
-            keep,
-            &gate_names(&c, l, &r, keep),
-            &r.label,
-            "before",
-        )?)?;
+        let names = gate_names(&c, l, &r, keep);
+        gates::passed(&gates::readings(&c, keep, &names, &r.label, "before")?)?;
+        super::api_lane::room_for(&c, l, &names, store::now_secs())?;
         state::git(
             root,
             &[
@@ -974,6 +970,10 @@ fn check_capacity(c: &Config, lane: &Lane, r: &Run, keep: &Path) -> Result<()> {
 }
 fn gate_names(c: &Config, lane: &Lane, r: &Run, keep: &Path) -> Vec<String> {
     let mut names = lane.gates.clone();
+    if super::api_lane::is_api(lane) {
+        // An API worker spends the API credit, not the plan: only its own gates apply.
+        return names;
+    }
     let agy_lead_group = (r.lead.provider == item::Provider::Agy).then(|| {
         super::lead::current(keep, &r.room)
             .filter(|lead| lead.origin == r.lead)
@@ -989,6 +989,9 @@ fn gate_names(c: &Config, lane: &Lane, r: &Run, keep: &Path) -> Vec<String> {
                 | (Provider::Codex, item::Provider::Codex)
         )
     }) {
+        if super::api_lane::is_api(l) {
+            continue;
+        }
         for g in &l.gates {
             if agy_lead_group.is_some_and(|lead_group| {
                 matches!(
@@ -1045,6 +1048,7 @@ pub fn supervise(keep: &Path, id: &str, message: Option<String>) -> Result<()> {
     let names = gate_names(&c, lane, &r, keep);
     r.before = gates::readings(&c, keep, &names, &r.label, "before")?;
     gates::passed(&r.before)?;
+    super::api_lane::room_for(&c, lane, &names, store::now_secs())?;
     if let Some(budget) = &mut r.budget {
         budget.prepare(keep, &c, lane, r.provider, &r.model)?;
     }

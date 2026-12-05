@@ -123,6 +123,14 @@ pub enum Gate {
         builder: String,
         min_free_gb: u64,
     },
+    /// The API credit left by the api-lanes ledger, less the caps of running API workers.
+    Credit {
+        #[serde(default = "five_usd")]
+        min_left_usd: f64,
+    },
+}
+fn five_usd() -> f64 {
+    5.
 }
 #[derive(Debug, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "lowercase")]
