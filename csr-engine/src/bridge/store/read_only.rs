@@ -149,8 +149,10 @@ struct SourceStamp {
     change_counter: Option<[u8; 4]>,
 }
 
-fn sqlite_file_pointer(conn: &Connection) -> std::io::Result<*mut ffi::sqlite3_file> {
-    let mut file: *mut ffi::sqlite3_file = std::ptr::null_mut();
+fn sqlite_file_pointer(conn: &Connection) -> std::io::Result<std::ptr::NonNull<ffi::sqlite3_file>> {
+    // SQLite writes the file pointer into this slot. It starts zeroed, so a
+    // failed call leaves an empty pointer that `NonNull::new` refuses.
+    let mut slot = std::mem::MaybeUninit::<*mut ffi::sqlite3_file>::zeroed();
     // SAFETY: the connection is live and the output is a pointer-sized slot for
     // SQLITE_FCNTL_FILE_POINTER, whose lifetime is bounded by this connection.
     let result = unsafe {
@@ -158,20 +160,21 @@ fn sqlite_file_pointer(conn: &Connection) -> std::io::Result<*mut ffi::sqlite3_f
             conn.handle(),
             c"main".as_ptr(),
             ffi::SQLITE_FCNTL_FILE_POINTER,
-            (&mut file as *mut *mut ffi::sqlite3_file).cast(),
+            slot.as_mut_ptr().cast(),
         )
     };
-    if result == ffi::SQLITE_OK && !file.is_null() {
-        Ok(file)
-    } else {
-        Err(std::io::Error::other(format!(
+    // SAFETY: the slot holds either the zeroed value or the pointer SQLite wrote.
+    let file = unsafe { slot.assume_init() };
+    match std::ptr::NonNull::new(file) {
+        Some(file) if result == ffi::SQLITE_OK => Ok(file),
+        _ => Err(std::io::Error::other(format!(
             "SQLite file control failed: {result}"
-        )))
+        ))),
     }
 }
 
 fn sqlite_file_read(conn: &Connection, buffer: &mut [u8], offset: u64) -> std::io::Result<()> {
-    let file = sqlite_file_pointer(conn)?;
+    let file = sqlite_file_pointer(conn)?.as_ptr();
     // SAFETY: SQLite owns this file object until `conn` closes. xRead receives
     // a valid writable buffer and an offset within the known database length.
     let result = unsafe {
