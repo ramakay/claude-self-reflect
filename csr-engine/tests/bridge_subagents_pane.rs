@@ -374,6 +374,8 @@ fn t8_children_never_change_the_drawn_nodes() {
                     .iter()
                     .any(|p| s.starts_with(p))
             })
+            // The masthead's worker counts (row 2) count the subagents on purpose.
+            .filter(|s| !(s.starts_with("Claude ") && s.contains(" · Codex ")))
             .collect()
     };
     let before = nodes(fx.now);
@@ -390,6 +392,9 @@ fn t8_children_never_change_the_drawn_nodes() {
     assert_eq!(before, after, "children changed the node list");
     let (home4, bridge4) = pages(&fx, Theme::Dark, "nodes4");
     assert!(home4.iter().any(|s| s.ends_with(" · 4 sub")), "{home4:?}");
+    // Row 2 counts this session's subagents that have not ended: 3 of the 4 (one is Done).
+    assert!(home4.iter().any(|s| s.starts_with("Claude 3 · Codex 0")));
+    assert!(home0.iter().any(|s| s.starts_with("Claude 0 · Codex 0")));
     assert!(
         bridge4.iter().any(|s| s.ends_with("lead · 4 sub")),
         "the Bridge map's lead line carries the count: {bridge4:?}"

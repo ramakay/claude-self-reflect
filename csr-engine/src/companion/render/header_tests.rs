@@ -124,7 +124,9 @@ fn milestone_t1_6_header_names_session_and_ctx() {
             assert!(w.iter().any(|r| r == NAME), "{what}: no name in {w:?}");
             assert!(w.iter().any(|r| r == "ctx 62%"), "{what}: no ctx in {w:?}");
             header_on_top(&m, &what);
-            let team_row = w.iter().any(|r| r.starts_with("lead astra-01a2 · team 2"));
+            let team_row = w
+                .iter()
+                .any(|r| r.starts_with("lead astra-01a2 \u{b7} Claude 0"));
             assert_eq!(
                 team_row, room,
                 "{what}: the team row shows only in a room: {w:?}"
@@ -227,6 +229,98 @@ fn dream_named_composition(with_dream_names: bool) -> (tempfile::TempDir, Compos
 }
 
 #[test]
+fn row_two_counts_workers_by_vendor_and_no_session_twice() {
+    use super::{counts, Counts};
+    use crate::bridge::team::RunRef;
+    let (_dir, paths) = home();
+    let mut c = composition(&paths, Some(124_000.), true);
+    let run = |label: &str| {
+        Some(RunRef {
+            id: "r1".into(),
+            label: label.into(),
+            lane: "lane".into(),
+            task_item: None,
+        })
+    };
+    // The roster: you (Claude), an enrolled Codex window (a peer), a Codex worker run, and an
+    // API-lane run (counted from the API live files, not as Claude).
+    c.bridge.team.push(TeamMember {
+        name: "usage-card".into(),
+        provider: "codex".into(),
+        session: "s-codex-run".into(),
+        role: "worker".into(),
+        state: "running".into(),
+        run: run("usage card"),
+        ..TeamMember::default()
+    });
+    c.bridge.team.push(TeamMember {
+        name: "md".into(),
+        provider: "claude".into(),
+        session: "s-api-run".into(),
+        role: "worker".into(),
+        state: "running".into(),
+        run: run("md (API)"),
+        ..TeamMember::default()
+    });
+    c.credit = Some(crate::companion::api_credit::Credit {
+        active: 1,
+        ..Default::default()
+    });
+    let n = counts(&c);
+    assert_eq!(
+        n,
+        Counts {
+            claude: 0,
+            codex: 1,
+            api: Some(1),
+            agy: 0,
+            peers: 1,
+            asks: 0
+        }
+    );
+    assert_eq!(
+        n.words().0,
+        "Claude 0 \u{b7} Codex 1 \u{b7} API 1 \u{b7} agy 0 \u{b7} 1 peer"
+    );
+    // No API source set up: "API off", never "API 0".
+    c.credit = Some(crate::companion::api_credit::Credit {
+        unconfigured: true,
+        ..Default::default()
+    });
+    assert!(counts(&c).words().0.contains("API off"));
+    c.credit = None;
+    assert!(counts(&c).words().0.contains("API off"));
+    // The picture's row 2 says the counts; you lead: no lead words before them.
+    for m in c.bridge.team.iter_mut() {
+        m.role = if m.you { "lead".into() } else { "peer".into() };
+    }
+    let w = words(&frame(&c, Open::default()));
+    assert!(w.iter().any(|r| r.starts_with("Claude 0 \u{b7} Codex 1")));
+}
+
+#[test]
+fn the_name_is_drawn_at_the_title_size() {
+    let (_dir, paths) = home();
+    let c = composition(&paths, Some(124_000.), false);
+    let m = frame(&c, Open::default());
+    let run = m
+        .text_runs
+        .iter()
+        .find(|r| r.4 == NAME)
+        .expect("the name is drawn");
+    let ctx = m
+        .text_runs
+        .iter()
+        .find(|r| r.4 == "ctx 62%")
+        .expect("ctx is drawn");
+    // 22.5 pt against ctx's 13.75 on large rows, 17 against 10.5 on small ones (theme::pick).
+    assert!(
+        run.3 - run.1 > 1.4 * (ctx.3 - ctx.1),
+        "the name is at the title size"
+    );
+}
+
+#[test]
 fn header_draws_dream_name_and_sheet_keeps_address() {
     use super::super::observation::{ObsCard, PopupAt};
 
@@ -234,7 +328,9 @@ fn header_draws_dream_name_and_sheet_keeps_address() {
     let m = frame(&c, Open::default());
     let w = words(&m);
     assert!(w.iter().any(|r| r == "Masthead name research"));
-    assert!(w.iter().any(|r| r == "lead Release 10.1.4 lead · team 2"));
+    assert!(w
+        .iter()
+        .any(|r| r.starts_with("lead Release 10.1.4 lead \u{b7} ")));
     header_on_top(&m, "dream-named header");
 
     let item = c

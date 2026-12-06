@@ -3,9 +3,10 @@
 //!
 //! Row 1, always: this pane's session (vendor mark, its name) and `ctx N%` at the right, plain
 //! under `CC_CTX_AMBER_TOKENS`, amber from it, red from `CC_CTX_RED_TOKENS`; `ctx --` with no
-//! reading. Row 2, only with the bridge on and another session in the room: the lead (or
-//! "you lead"), the team's size, live runs when you lead, and asks waiting for you in the accent
-//! colour. A tap on either row, or `T`, opens the Team sheet.
+//! reading. Row 2, with the bridge on or a worker running: the workers by vendor
+//! (`Claude 0 · Codex 1 · API 1 · agy 0`), the room's peers, and asks waiting for you in the
+//! accent colour; `lead <name> ·` first when another session leads. A tap on either row, or
+//! `T`, opens the Team sheet.
 use super::{
     instrument::{CardRegion, CardSpec, Composition, IW, IX, M},
     instrument_gfx::*,
@@ -22,9 +23,13 @@ pub(super) const SPEC: CardSpec = CardSpec {
     tier: 1,
     stack: None,
 };
+/// Row 1 holds the session's name at the title size (22.5 pt; 17 pt on small rows) in the row
+/// height it had at 16.5 pt (not the design's 38): at 35x30 a taller header pushed the Lost
+/// and found card off the live page, and at +2 pt the page sat on a fit boundary
+/// (`pane_contract`).
 const ROW1: f32 = 30.;
 const ROW2: f32 = 24.;
-const MARK: f32 = 15.;
+const MARK: f32 = 18.;
 /// The full header starts here.
 const TOP: f32 = S2;
 /// A pane this tall in layout pt (35x30 at 26x58 px cells is about 1,120) draws the full header.
@@ -32,8 +37,18 @@ const TOP: f32 = S2;
 /// the top margin the cards always had, so it costs no height.
 const FULL_FROM: f32 = 1000.;
 /// The compact header's band, inside the top margin `M`.
-const SLIM_TOP: f32 = 2.;
-const SLIM_H: f32 = 13.;
+const SLIM_TOP: f32 = 1.;
+const SLIM_H: f32 = 15.;
+
+/// The name as it fits `maxw`: a dreamer-given name is words, cut at the end with "…"; an
+/// address keeps its number at the end ("anukriti-ca…gns-88").
+fn fit_name(f: &Fonts, m: &TeamMember, st: St, maxw: f32) -> String {
+    if m.name_source == "dream" {
+        f.fit(&m.name, st, maxw)
+    } else {
+        fit_middle(f, &m.name, st, maxw)
+    }
+}
 
 /// The header this pane draws.
 #[derive(Clone, Copy)]
@@ -91,8 +106,10 @@ fn me(c: &Composition) -> Option<&TeamMember> {
 }
 
 /// Row 2 is drawn: the bridge is on and another session is live in the room.
+/// Row 2 is drawn with the bridge on, or while any worker runs (API workers run without the
+/// bridge).
 fn has_team_row(c: &Composition) -> bool {
-    c.bridge.enabled && c.bridge.team.iter().any(|m| !m.you && m.state != "ended")
+    c.bridge.enabled || counts(c).any_worker()
 }
 
 fn vendor(provider: &str) -> Vendor {
@@ -139,33 +156,119 @@ fn ctx_words(c: &Composition, me: Option<&TeamMember>, t: &Tokens) -> (String, R
     (team::ctx_label(percent), colour)
 }
 
-/// Row 2's parts: the plain words, then the asks in the accent colour (empty with none).
-pub(super) fn team_words(c: &Composition) -> (String, String) {
-    let members = &c.bridge.team;
-    let live = members.iter().filter(|m| m.state != "ended").count();
-    let lead = members.iter().find(|m| m.is_lead());
-    let mut words = match lead {
-        Some(l) if l.you => "you lead".to_owned(),
-        Some(l) => format!("lead {}", l.name),
-        None => "no lead".to_owned(),
+/// Row 2's counts (DESIGN §3): workers by vendor, then the room's peers and the asks waiting for
+/// you. A vendor count holds workers only; an interactive session is a peer; a subagent that
+/// ended does not count; no session is in two counts. Scopes: Claude is this session, Codex and
+/// agy this repo, API this Mac (`Credit.active`, the API lanes' live files).
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct Counts {
+    pub(crate) claude: usize,
+    pub(crate) codex: usize,
+    /// None: no API source is set up ("API off").
+    pub(crate) api: Option<usize>,
+    pub(crate) agy: usize,
+    pub(crate) peers: usize,
+    pub(crate) asks: usize,
+}
+
+pub(crate) fn counts(c: &Composition) -> Counts {
+    use crate::bridge::{agents::AgentState, item::Provider};
+    use crate::companion::bridge_view::BridgeLane;
+    let team = &c.bridge.team;
+    let mut n = Counts::default();
+    let mine = |parent: &str| {
+        me(c).is_none_or(|m| {
+            crate::companion::paths::vendor_session(&m.session).map_or(m.session.as_str(), |s| s.1)
+                == parent
+        })
     };
-    words.push_str(&format!(" · team {live}"));
-    if lead.is_some_and(|l| l.you) {
-        let runs = members.iter().filter(|m| m.state == "running").count();
-        if runs > 0 {
-            words.push_str(&format!(
-                " · {runs} run{}",
-                if runs == 1 { "" } else { "s" }
-            ));
+    // This session's subagents while they work, each under its own vendor.
+    for child in c.bridge.card.children.iter().filter(|ch| mine(&ch.parent)) {
+        if child.state(c.now).0 == AgentState::Done {
+            continue;
+        }
+        match child.provider {
+            Provider::Codex => n.codex += 1,
+            Provider::Agy => n.agy += 1,
+            Provider::Claude => n.claude += 1,
         }
     }
-    let asks = c.bridge.card.waiting_rows.len();
-    let asks = if asks == 0 {
-        String::new()
-    } else {
-        format!(" · {asks} ask{}", if asks == 1 { "" } else { "s" })
-    };
-    (words, asks)
+    // Worker runs that work now; an API-lane run counts under API (its live file), not here.
+    for m in team.iter().filter(|m| !m.you && m.state != "ended") {
+        match &m.run {
+            None => n.peers += 1,
+            Some(run) if run.label.ends_with("(API)") => {}
+            Some(_) if matches!(m.state.as_str(), "running" | "busy") => {
+                match m.provider.as_str() {
+                    "codex" => n.codex += 1,
+                    "agy" => n.agy += 1,
+                    _ => n.claude += 1,
+                }
+            }
+            Some(_) => {}
+        }
+    }
+    // Live Codex rollouts in the repo that are no roster member's session.
+    let known: std::collections::HashSet<&str> = team.iter().map(|m| m.session.as_str()).collect();
+    n.codex += c
+        .bridge
+        .card
+        .nodes
+        .iter()
+        .filter(|node| node.lane == BridgeLane::Codex && !node.is_self)
+        .filter(|node| !node.sessions.is_empty())
+        .filter(|node| node.sessions.iter().all(|s| !known.contains(s.as_str())))
+        .count();
+    n.api = c
+        .credit
+        .as_ref()
+        .filter(|cr| !cr.unconfigured)
+        .map(|cr| cr.active);
+    n.asks = c.bridge.card.waiting_rows.len();
+    n
+}
+
+impl Counts {
+    /// "Claude 0 · Codex 1 · API 1 · agy 0 · 2 peers", and the asks apart (" · 1 ask").
+    pub(crate) fn words(&self) -> (String, String) {
+        let api = self
+            .api
+            .map_or_else(|| "API off".to_owned(), |n| format!("API {n}"));
+        let mut words = format!(
+            "Claude {} \u{b7} Codex {} \u{b7} {api} \u{b7} agy {}",
+            self.claude, self.codex, self.agy
+        );
+        if self.peers > 0 {
+            words.push_str(&format!(
+                " \u{b7} {} peer{}",
+                self.peers,
+                if self.peers == 1 { "" } else { "s" }
+            ));
+        }
+        let asks = if self.asks == 0 {
+            String::new()
+        } else {
+            format!(
+                " \u{b7} {} ask{}",
+                self.asks,
+                if self.asks == 1 { "" } else { "s" }
+            )
+        };
+        (words, asks)
+    }
+    fn any_worker(&self) -> bool {
+        self.claude + self.codex + self.agy + self.api.unwrap_or(0) > 0
+    }
+}
+
+/// Row 2's parts: the lead when another session leads, then the counts; the asks apart, in
+/// the accent colour (empty with none).
+pub(super) fn team_words(c: &Composition) -> (String, String) {
+    let (words, asks) = counts(c).words();
+    match c.bridge.team.iter().find(|m| m.is_lead()) {
+        Some(l) if !l.you => (format!("lead {} \u{b7} {words}", l.name), asks),
+        _ => (words, asks),
+    }
 }
 
 /// The one-line header of a short pane, inside the top margin: mark, name, `ctx N%`.
@@ -178,25 +281,17 @@ fn draw_slim(
 ) {
     cards.push(CardRegion::new(TITLE, SLIM_TOP, SLIM_H, 1));
     let me = me(c);
-    let st = sans(theme::CAPTION_SIZE, t.medium);
+    let st = sans(theme::BODY_SIZE, t.medium);
     let (ctx, ctx_ink) = ctx_words(c, me, t);
     let right = IX + IW;
     let mid = SLIM_TOP + SLIM_H / 2.;
     let base = mid + f.cap(st) / 2.;
-    let mark = 9.;
+    let mark = 10.;
     let x = IX + mark + S1;
     if let Some(m) = me {
         vendor_marks::centered(canvas, vendor(&m.provider), IX + mark / 2., mid, mark, t);
         let room = right - f.width(&ctx, st) - S2 - x;
-        canvas.text(
-            f,
-            &fit_middle(f, &m.name, st, room),
-            x,
-            base,
-            st,
-            t.quiet,
-            A::L,
-        );
+        canvas.text(f, &fit_name(f, m, st, room), x, base, st, t.ink, A::L);
     }
     canvas.text(f, &ctx, right, base, st, ctx_ink, A::R);
 }
@@ -213,7 +308,10 @@ fn draw(
     let h = ROW1 + if two { ROW2 } else { 0. };
     cards.push(CardRegion::new(TITLE, TOP, h, 1 + usize::from(two)));
     let me = me(c);
-    let name_st = sans(theme::row_body_size(), t.medium);
+    let name_st = sans(
+        theme::pick(theme::ROW_TITLE_SIZE, theme::TITLE_SIZE),
+        t.bold,
+    );
     let ctx_st = sans(theme::row_caption_size(), t.medium);
     let (ctx, ctx_ink) = ctx_words(c, me, t);
     let right = IX + IW;
@@ -222,7 +320,7 @@ fn draw(
     let x = IX + MARK + S2;
     if let Some(m) = me {
         vendor_marks::centered(canvas, vendor(&m.provider), IX + MARK / 2., mid1, MARK, t);
-        let name = fit_middle(f, &m.name, name_st, right - ctx_w - S2 * 2. - x);
+        let name = fit_name(f, m, name_st, right - ctx_w - S2 * 2. - x);
         canvas.text(
             f,
             &name,
@@ -243,11 +341,13 @@ fn draw(
         A::R,
     );
     if two {
-        let row_st = sans(theme::row_caption_size(), t.regular);
+        let row_st = sans(theme::row_body_size(), t.regular);
         let mid2 = TOP + ROW1 + ROW2 / 2.;
         let base = mid2 + f.cap(row_st) / 2.;
-        if let Some(lead) = c.bridge.team.iter().find(|m| m.is_lead()) {
-            vendor_marks::centered(canvas, vendor(&lead.provider), IX + MARK / 2., mid2, 12., t);
+        // The lead's mark only when another session leads: a mark before "Claude 0" would read
+        // as part of the count.
+        if let Some(lead) = c.bridge.team.iter().find(|m| m.is_lead() && !m.you) {
+            vendor_marks::centered(canvas, vendor(&lead.provider), IX + MARK / 2., mid2, 14., t);
         }
         let (words, asks) = team_words(c);
         let asks_w = f.width(&asks, row_st);

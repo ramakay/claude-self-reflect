@@ -2149,8 +2149,8 @@ fn the_popup_repaints_once_on_open_and_once_on_close() {
         .observation_rows
         .len();
     assert_eq!(places, 5);
-    // Five items, nine terminal rows (the rows are a third taller, so more of them straddle two
-    // terminal rows): every drawn row of an item answers a click.
+    // Five items, eight terminal rows (the rows are a third taller, so some straddle two terminal
+    // rows; the masthead's second row moved the page): every drawn row of an item answers a click.
     let keys: Vec<&str> = pane
         .acts
         .values()
@@ -2159,7 +2159,7 @@ fn the_popup_repaints_once_on_open_and_once_on_close() {
             k.starts_with("observe:") && !k.starts_with("observe:3") && !k.starts_with("observe:4")
         })
         .collect();
-    assert_eq!(keys.len(), 9, "{:?}", pane.acts);
+    assert_eq!(keys.len(), 8, "{:?}", pane.acts);
     let mut distinct = keys.clone();
     distinct.sort_unstable();
     distinct.dedup();
