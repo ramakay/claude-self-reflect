@@ -728,6 +728,9 @@ pub fn popup_view(item: &Value) -> super::handed::View {
     if item["kind"] == "team" {
         return team_view(item);
     }
+    if item["kind"] == "stands" {
+        return super::stands::view(item);
+    }
     let origin = item["origin_label"].as_str().unwrap_or("Peer");
     let kind = item["kind"].as_str().unwrap_or("update").replace('_', " ");
     let caption = item["caption"].as_str().unwrap_or("");

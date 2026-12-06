@@ -21,10 +21,10 @@ pub struct Story {
     pub by_you: usize,
     pub payback: i64,
     /// The compactions' gross saving and their own cost, in the tally's unit: `payback` is
-    /// their difference.
-    #[serde(default)]
+    /// their difference. The tally carries them (`infinite.rs`); the plan's JSON keeps its shape.
+    #[serde(default, skip_serializing)]
     pub gross: i64,
-    #[serde(default)]
+    #[serde(default, skip_serializing)]
     pub cost: i64,
 }
 #[derive(Debug, Serialize, Deserialize)]

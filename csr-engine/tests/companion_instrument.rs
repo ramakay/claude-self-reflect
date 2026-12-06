@@ -2577,7 +2577,7 @@ fn a_click_on_row_n_of_five_opens_n_of_five_in_the_text_and_the_picture() {
     for row in 0..rows - 1 {
         pane.frame(cols, rows, NOW);
         pane.click(row, 4, NOW);
-        let copy = opened_at(&mut pane, cols, rows);
+        let copy = opened_at(&mut pane, cols, rows).filter(|c| !c.starts_with("# Where the work"));
         pane.key("escape");
         if let Some(copy) = copy.filter(|c| !c.contains("\tyou\t")) {
             if !copy.contains(" row number ") {
@@ -3326,7 +3326,7 @@ fn the_api_credit_row_is_drawn_on_owner_usage() {
                 .and_then(|d| d.credit_row.clone());
             assert!(
                 row.as_deref()
-                    .is_some_and(|r| r.starts_with("API credit $29.23 left by ledger")),
+                    .is_some_and(|r| r.starts_with("API lanes $29.23 left")),
                 "35x{rows} {theme:?}: credit row {row:?}; cards {:?}; scale {}",
                 title_rows(&shot),
                 shot.scale

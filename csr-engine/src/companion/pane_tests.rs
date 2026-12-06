@@ -296,3 +296,23 @@ fn a_scroll_that_woke_a_resting_pane_moves_the_page_once() {
     replay(&mut pane);
     assert_eq!(pane.top, 9);
 }
+
+#[test]
+fn a_header_row_on_the_name_opens_the_sheet_and_a_row_on_the_team_row_the_team() {
+    use pane_click::header_rows;
+    let (s, t) = (pane_click::NAME_ACT, "instrument:roster");
+    // 35x30 on the owner's cells: one terminal row each.
+    assert_eq!(header_rows(8., 54., 2, 38.56), vec![(0, s), (1, t)]);
+    // No team row: the whole header is the name.
+    assert_eq!(header_rows(8., 30., 1, 38.56), vec![(0, s)]);
+    // Small rows: two rows on the name, two on the team row.
+    assert_eq!(
+        header_rows(8., 54., 2, 16.9),
+        vec![(0, s), (1, s), (2, t), (3, t)]
+    );
+    // A taller name row (38 + 26) splits the same way.
+    assert_eq!(header_rows(8., 64., 2, 38.56), vec![(0, s), (1, t)]);
+    // The one-line header of a short pane, and no rows at all.
+    assert_eq!(header_rows(2., 13., 1, 21.4), vec![(0, s)]);
+    assert!(header_rows(2., 13., 1, 0.).is_empty());
+}

@@ -22,6 +22,8 @@ use std::time::{Duration, Instant};
 
 /// The sheet's title: the story card's own title, so one title means one thing.
 pub const TITLE: &str = "Where the work stands";
+/// The Blocked line when nothing waits for you.
+pub const NOTHING_BLOCKS: &str = "Nothing blocks the work.";
 /// The longest `git log` may take.
 pub const GIT_TIMEOUT: Duration = Duration::from_millis(300);
 /// How long a commit count is kept before a frame asks for a new one.
@@ -225,7 +227,7 @@ pub fn lines(f: &Facts) -> Vec<Line> {
     let blocked = Line {
         label: "Blocked".into(),
         text: match f.asks {
-            0 => "Nothing blocks the work.".into(),
+            0 => NOTHING_BLOCKS.into(),
             1 => "1 ask waits for you.".into(),
             n => format!("{n} asks wait for you."),
         },
@@ -235,12 +237,14 @@ pub fn lines(f: &Facts) -> Vec<Line> {
     vec![done, now, next, blocked]
 }
 
-/// Where the commit window starts: the session's last compaction, or 12 hours ago if later.
+/// Where the commit window starts: the session's last compaction, or the hour 12 hours ago if
+/// later. The hour keeps the words ("since 05:00") from changing every minute.
 pub fn window_start(s: &Value, now: f64) -> f64 {
+    let hour = ((now - GIT_WINDOW) / 3600.).floor() * 3600.;
     array(&s["compacts"])
         .iter()
         .filter_map(Value::as_f64)
-        .fold(now - GIT_WINDOW, f64::max)
+        .fold(hour, f64::max)
 }
 
 /// Commit times (`%ct`, one a line) at or after `since`, counted.
@@ -323,6 +327,329 @@ pub fn commits(cwd: &Path, since: f64, now: f64) -> Option<Commits> {
         count: count_since(&out, since),
         since,
     })
+}
+
+/// The sheet's popup item id (an `ObsCard::Bridge` item, as the Team sheet is).
+pub const ID: &str = "stands";
+/// The chart's title, unit and the sheet's one footnote.
+pub const CHART: &str = "Cost and value this session";
+pub const UNIT: &str = "in input-price tokens";
+pub const RINGS: &str = "Self-Reflect this session";
+pub const FOOTNOTE: &str = "* Estimate. c copies each row with its source.";
+
+/// One row of the waterfall.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Bar {
+    pub label: String,
+    /// `gain` (adds), `cost` (takes away), `total` (a running total), `net` (the last total).
+    pub kind: String,
+    /// `None`: not measured, drawn hatched with "unknown".
+    pub value: Option<f64>,
+    pub text: String,
+    pub source: String,
+}
+
+/// One ring of "Self-Reflect this session", as the Usage card draws it.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Ring {
+    pub number: String,
+    pub label: String,
+    pub fill: Option<f64>,
+}
+
+/// Everything the sheet draws. No field ticks with the clock: the picture is drawn again only
+/// when a fact changes.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Sheet {
+    /// The shown name, the address when it differs, and "named Wed 7:14 pm" when the name is
+    /// over a day old.
+    pub name: String,
+    pub address: String,
+    pub named: String,
+    pub lines: Vec<Line>,
+    pub headline: String,
+    pub bars: Vec<Bar>,
+    /// "1.4M Gemini tokens", outside the sum; empty when Neon read no look.
+    pub gemini: String,
+    /// "What the recalls replaced: unknown." when recalls were used.
+    pub recalls: String,
+    pub rings: Vec<Ring>,
+    /// What the Compaction cost row's detail holds: the summarizer's measured requests.
+    pub check: String,
+}
+
+/// The waterfall's rows from a session's value, in the chart's order.
+pub fn bars(v: &super::session_value::SessionValue) -> Vec<Bar> {
+    let bar = |label: &str, kind: &str, f: super::session_value::Figure, source: &str| Bar {
+        label: label.into(),
+        kind: kind.into(),
+        value: f.value,
+        text: f.text(),
+        source: source.into(),
+    };
+    vec![
+        bar(
+            "Saved by compaction",
+            "gain",
+            v.saved,
+            "the payback tally's cache model: requests after each compaction × the saving per request",
+        ),
+        bar(
+            "\u{2212} Compaction cost",
+            "cost",
+            v.compaction_cost,
+            "the payback tally's cache model: each compaction's own request",
+        ),
+        bar(
+            "= Net from compaction",
+            "total",
+            v.net_compaction,
+            "the tally: the tokens saved ring",
+        ),
+        bar(
+            "\u{2212} Claude looks",
+            "cost",
+            v.claude_looks,
+            "dreams.jsonl: this session's looks Claude read, their usage",
+        ),
+        bar(
+            "\u{2212} Context injected at start",
+            "cost",
+            v.injected,
+            "not counted in the chart's unit",
+        ),
+        bar(
+            "\u{2212} Story, briefings, memory",
+            "cost",
+            v.story,
+            "narrative_usage and prompt-time memory have no session column",
+        ),
+        bar(
+            "= Net, known costs only",
+            "net",
+            v.net_known(),
+            "the net from compaction less the known costs",
+        ),
+    ]
+}
+
+/// A ring's number and words with one estimate mark: `*` after the figure, never `~` or
+/// "(est.)"; the words under the ring without the figure ("13 compactions" → "compactions").
+pub fn ring(number: &str, label: &str) -> Ring {
+    let est = label.contains("(est.)") || number.starts_with(['~', '\u{2248}']);
+    let mut number = number.trim_start_matches(['~', '\u{2248}']).to_owned();
+    let label = label.replace(" (est.)", "");
+    let label = match label.split_once(' ') {
+        Some((first, rest)) if first.trim_start_matches(['~', '\u{2248}']) == number => {
+            rest.to_owned()
+        }
+        _ => label,
+    };
+    if est {
+        number.push('*');
+    }
+    Ring {
+        number,
+        label,
+        fill: None,
+    }
+}
+
+/// The name line's parts for this pane's session: the shown name, the address when the name is
+/// not it, and the name's age.
+fn name_of(c: &Composition) -> (String, String, String) {
+    let Some(me) = c.bridge.team.iter().find(|m| m.you) else {
+        return Default::default();
+    };
+    (me.name.clone(), String::new(), String::new())
+}
+
+/// The sheet for this pane's session.
+pub fn sheet(c: &Composition, s: &Value, paths: &super::paths::Paths, sid: &str) -> Sheet {
+    let since = window_start(s, c.now);
+    let commits = s["cwd"]
+        .as_str()
+        .and_then(|cwd| commits(Path::new(cwd), since, c.now));
+    let facts = Facts::of(c, s, commits);
+    // Under the "Compacted." notice (2 minutes) the composition holds no tally, so the ring does
+    // not say the notice twice: the sheet reads the tally itself then.
+    let compacted = c
+        .notice
+        .as_deref()
+        .is_some_and(|n| n.starts_with("Compacted."));
+    let tally = if c.tally.is_null() && compacted {
+        let tally = super::infinite::infinite_info(paths, sid, c.now, s)["tally"].clone();
+        if tally.is_null() {
+            serde_json::json!({})
+        } else {
+            tally
+        }
+    } else {
+        c.tally.clone()
+    };
+    let log = super::session_value::log_of(paths, sid);
+    let value = super::session_value::SessionValue::of(&tally, log);
+    let (name, address, named) = name_of(c);
+    let asks = c.figure["asks"].as_u64().unwrap_or(0);
+    Sheet {
+        name,
+        address,
+        named,
+        lines: lines(&facts),
+        headline: value.headline(),
+        bars: bars(&value),
+        gemini: value
+            .gemini
+            .map(|n| format!("{} Gemini tokens", super::pyfmt::short(n as f64)))
+            .unwrap_or_default(),
+        recalls: if asks > 0 {
+            "What the recalls replaced: unknown.".into()
+        } else {
+            String::new()
+        },
+        rings: super::contract::csr_parts(c)
+            .into_iter()
+            .map(|(number, label, fill)| Ring {
+                fill,
+                ..ring(&number, &label)
+            })
+            .collect(),
+        check: if value.log.compact_requests > 0 {
+            format!(
+                "Measured: {} summarizer requests, {} raw tokens.",
+                value.log.compact_requests,
+                super::pyfmt::short(value.log.compact_raw as f64)
+            )
+        } else {
+            String::new()
+        },
+    }
+}
+
+/// The sheet as plain words: what `c` copies, each row with its source. A heading mark starts
+/// it, so it never reads as the story card's own popup ("Where the work stands" and its line).
+pub fn copy_text(sheet: &Sheet) -> String {
+    let mut out = format!("# {TITLE}\n{}\n", name_line(sheet));
+    for l in &sheet.lines {
+        let note = if l.note.is_empty() {
+            String::new()
+        } else {
+            format!(" {}", l.note)
+        };
+        out.push_str(&format!(
+            "{}: {}{note} (source: {})\n",
+            l.label, l.text, l.source
+        ));
+    }
+    out.push_str(&format!("\n{CHART} ({UNIT})\n{}\n", sheet.headline));
+    for b in &sheet.bars {
+        out.push_str(&format!("{}: {} (source: {})\n", b.label, b.text, b.source));
+    }
+    if !sheet.check.is_empty() {
+        out.push_str(&format!("{}\n", sheet.check));
+    }
+    if !sheet.gemini.is_empty() {
+        out.push_str(&format!(
+            "Neon looks: {} (source: dreams.jsonl, not in the sum)\n",
+            sheet.gemini
+        ));
+    }
+    out
+}
+
+/// "10.1.4 release coordination · csr-engine-50 · named Wed 7:14 pm".
+pub fn name_line(sheet: &Sheet) -> String {
+    [&sheet.name, &sheet.address, &sheet.named]
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(" \u{b7} ")
+}
+
+/// The sheet as a Bridge popup item.
+pub fn item(sheet: &Sheet) -> Value {
+    serde_json::json!({
+        "id": ID,
+        "kind": "stands",
+        "stands": sheet,
+        "copy": copy_text(sheet),
+    })
+}
+
+/// Put the sheet's item on the composition (after the Team sheet's), or take it off when the
+/// pane has no session.
+pub fn attach(c: &mut Composition, paths: &super::paths::Paths, sid: &str, s: &Value) {
+    c.bridge_items.retain(|i| i["id"] != ID);
+    if sid.is_empty() {
+        return;
+    }
+    let item = item(&sheet(c, s, paths, sid));
+    c.bridge_items.push(item);
+}
+
+/// The sheet in words for the text pane: the sectioned popup's view.
+pub fn view(item: &Value) -> super::handed::View {
+    use super::handed::{Look, Row, Section, View};
+    let sheet: Sheet = serde_json::from_value(item["stands"].clone()).unwrap_or_default();
+    let row = |label: &str, text: String| Row {
+        label: Some(label.to_owned()),
+        text,
+    };
+    let plain = |text: String| Row { label: None, text };
+    let mut chart = vec![plain(sheet.headline.clone())];
+    chart.extend(sheet.bars.iter().map(|b| row(&b.label, b.text.clone())));
+    if !sheet.gemini.is_empty() {
+        chart.push(row("Neon looks", sheet.gemini.clone()));
+    }
+    if !sheet.recalls.is_empty() {
+        chart.push(plain(sheet.recalls.clone()));
+    }
+    let mut sections = vec![
+        Section {
+            heading: "The work".into(),
+            meta: String::new(),
+            look: Look::Lead,
+            rows: sheet
+                .lines
+                .iter()
+                .map(|l| {
+                    let note = if l.note.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" {}", l.note)
+                    };
+                    row(&l.label, format!("{}{note}", l.text))
+                })
+                .collect(),
+        },
+        Section {
+            heading: CHART.into(),
+            meta: UNIT.into(),
+            look: Look::Lead,
+            rows: chart,
+        },
+    ];
+    if !sheet.rings.is_empty() {
+        sections.push(Section {
+            heading: RINGS.into(),
+            meta: String::new(),
+            look: Look::Plain,
+            rows: vec![plain(
+                sheet
+                    .rings
+                    .iter()
+                    .map(|r| format!("{} {}", r.number, r.label))
+                    .collect::<Vec<_>>()
+                    .join(" \u{b7} "),
+            )],
+        });
+    }
+    View {
+        kicker: name_line(&sheet),
+        caption: FOOTNOTE,
+        sections,
+    }
 }
 
 #[cfg(test)]

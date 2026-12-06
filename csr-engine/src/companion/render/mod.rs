@@ -17,6 +17,7 @@ pub mod observation;
 pub mod pictures;
 pub mod raster;
 pub(super) mod resample;
+mod stands_sheet;
 pub mod text;
 pub mod text_cards;
 pub mod theme;
