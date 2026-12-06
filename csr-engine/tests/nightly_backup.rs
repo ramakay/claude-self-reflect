@@ -273,6 +273,96 @@ fn assert_restore(root: &Path, paths: &[PathBuf; 3]) {
     println!("restored 33 matching tables, a reflection, and a bridge decision with body");
 }
 
+fn start_integrity_daemon(fixture: &Fixture) -> spawn_retry::ChildGuard {
+    let log = File::create(fixture.root.path().join("daemon.log")).unwrap();
+    spawn_retry::ChildGuard(spawn_retry::spawn_retrying(
+        fixture
+            .command(&["daemon", "--no-ai"])
+            .stdout(Stdio::null())
+            .stderr(log),
+    ))
+}
+
+fn wait_for_bridge_change(daemon: &mut spawn_retry::ChildGuard, observed: impl Fn() -> bool) {
+    let until = Instant::now() + Duration::from_secs(45);
+    while !observed() {
+        assert!(
+            daemon.0.try_wait().unwrap().is_none(),
+            "fixture daemon exited"
+        );
+        assert!(
+            Instant::now() < until,
+            "fixture daemon did not complete bridge maintenance"
+        );
+        thread::sleep(Duration::from_millis(150));
+    }
+}
+
+#[test]
+#[ignore = "requires the cached FastEmbed model for an offline daemon"]
+fn bridge_daemon_start_restores_old_snapshot_and_preserves_broken_header() {
+    let f = Fixture::new();
+    let keep = f.bridge.parent().unwrap();
+    let backup = keep.join("backups/bridge-00000000000000000001.db");
+    fs::create_dir(backup.parent().unwrap()).unwrap();
+    fs::copy(&f.bridge, &backup).unwrap();
+    let damaged = b"synthetic corrupted bridge header";
+    fs::write(&f.bridge, damaged).unwrap();
+
+    let mut daemon = start_integrity_daemon(&f);
+    wait_for_bridge_change(&mut daemon, || {
+        fs::read_dir(keep).unwrap().flatten().any(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with("bridge-corrupt-")
+                && fs::read(e.path().join("bridge.db")).is_ok_and(|data| data == damaged)
+        }) && read_only_decision(&f.bridge).as_deref() == Some("synthetic decision")
+    });
+}
+
+fn read_only_decision(path: &Path) -> Option<String> {
+    Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .ok()?
+        .query_row(
+            "SELECT summary FROM bridge_items WHERE kind='decision'",
+            [],
+            |r| r.get(0),
+        )
+        .ok()
+}
+
+#[test]
+#[ignore = "requires the cached FastEmbed model for an offline daemon"]
+fn bridge_daemon_hourly_rotates_24_real_snapshots() {
+    let f = Fixture::new();
+    let backups = f.bridge.parent().unwrap().join("backups");
+    fs::create_dir(&backups).unwrap();
+    for n in 1..=24 {
+        let path = backups.join(format!("bridge-{n:020}.db"));
+        fs::copy(&f.bridge, &path).unwrap();
+        File::open(path)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH)
+            .unwrap();
+    }
+    let mut daemon = start_integrity_daemon(&f);
+    wait_for_bridge_change(&mut daemon, || {
+        !backups.join("bridge-00000000000000000001.db").exists()
+    });
+    let mut retained: Vec<_> = fs::read_dir(&backups)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|e| e == "db"))
+        .collect();
+    retained.sort();
+    assert_eq!(retained.len(), 24);
+    assert_eq!(
+        read_only_decision(retained.last().unwrap()).as_deref(),
+        Some("synthetic decision")
+    );
+}
+
 #[test]
 #[ignore = "requires a primed local FastEmbed model for an offline daemon startup"]
 fn nightly_backup_runs_in_daemon_restores_all_outputs_and_reports_one_failure() {

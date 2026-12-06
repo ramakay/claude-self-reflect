@@ -1335,8 +1335,10 @@ fn exclusive_db_lock_with_200_runs_stays_within_total_budget() {
         .unwrap();
     // Keep sidecars present so `open_bridge_db_readonly` uses normal read-only open
     // (not immutable) and actually contends on the lock.
-    let probe =
-        Connection::open_with_flags(store::default_path(&keep), OpenFlags::SQLITE_OPEN_READ_ONLY);
+    let probe = Connection::open_with_flags(
+        store::default_path(&keep),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    );
     if let Ok(p) = probe {
         let _ = p.busy_timeout(Duration::from_millis(1));
         assert!(

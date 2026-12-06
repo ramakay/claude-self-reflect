@@ -5,7 +5,7 @@
 //! keep the parent as origin and carry `data.agent` ([`item_tag`]). The store half lives in
 //! `store_agents.rs`; the design is `.plans/bridge-card/subagents1/DESIGN.md`.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
 
@@ -152,6 +152,13 @@ pub(crate) fn valid_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"-_:.".contains(&b))
 }
 
+pub(crate) fn claude_scan_projects(keep: &Path) -> Option<PathBuf> {
+    if !super::scope::is_provider_enabled(keep, Provider::Claude) {
+        return None;
+    }
+    super::claude_agents::projects_dir().filter(|projects| projects.is_dir())
+}
+
 /// Scan Claude Code `subagents/agent-<id>.meta.json` files under enrolled parents in `room`
 /// (`None`: every room) without writing to `store`. Bridge off or Claude not consented: returns
 /// empty before reading a projects folder.
@@ -161,14 +168,9 @@ pub fn discover_claude(
     room: Option<&str>,
     now: f64,
 ) -> anyhow::Result<Vec<AgentRecord>> {
-    if !super::scope::is_provider_enabled(keep, Provider::Claude) {
-        return Ok(Vec::new());
-    }
-    match super::claude_agents::projects_dir() {
-        Some(projects) if projects.is_dir() => {
-            super::claude_agents::discover(&projects, store, room, now)
-        }
-        _ => Ok(Vec::new()),
+    match claude_scan_projects(keep) {
+        Some(projects) => super::claude_agents::discover(&projects, store, room, now),
+        None => Ok(Vec::new()),
     }
 }
 
@@ -199,14 +201,9 @@ pub(crate) fn scan_claude_for_ps(
 /// (`None`: every room) and upsert their rows. Returns the rows written. Bridge off or Claude
 /// not consented: returns before it reads a projects folder.
 pub fn scan_claude(keep: &Path, store: &BridgeStore, room: Option<&str>, now: f64) -> usize {
-    if !super::scope::is_provider_enabled(keep, Provider::Claude) {
-        return 0;
-    }
-    match super::claude_agents::projects_dir() {
-        Some(projects) if projects.is_dir() => {
-            super::claude_agents::scan(&projects, store, room, now)
-        }
-        _ => 0,
+    match claude_scan_projects(keep) {
+        Some(projects) => super::claude_agents::scan(&projects, store, room, now),
+        None => 0,
     }
 }
 

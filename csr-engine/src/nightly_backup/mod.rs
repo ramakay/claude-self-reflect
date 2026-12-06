@@ -264,8 +264,11 @@ fn tick(db_path: &Path, now: DateTime<FixedOffset>, shutdown: &AtomicBool) -> Re
     }
     if !state.blockers.is_empty() && scope::is_enabled(&keep) {
         let bridge_path = store::default_path(&keep);
-        snapshot::check_bridge_schema(&bridge_path)
-            .context("backup blocker is pending: bridge database unavailable")?;
+        {
+            let _guard = crate::bridge::integrity::lock_shared(&bridge_path)?;
+            snapshot::check_bridge_schema(&bridge_path)
+                .context("backup blocker is pending: bridge database unavailable")?;
+        }
         let db = store::BridgeStore::open(&bridge_path)?;
         for blocker in &state.blockers {
             post_blocker(&db, &keep, blocker)?;
@@ -286,9 +289,14 @@ fn ship(argv: &[String], dir: &Path, bridge: bool, shutdown: &AtomicBool) -> Res
         .stdin(Stdio::null())
         .env("CSR_BACKUP_CORPUS", dir.join(snapshot::CORPUS_COPY))
         .env("CSR_BACKUP_EXPORT", dir.join(snapshot::MEMORY_EXPORT))
-        .env_remove("CSR_BACKUP_BRIDGE");
+        .env_remove("CSR_BACKUP_BRIDGE")
+        .env_remove("CSR_BACKUP_BRIDGE_HOURLY");
     if bridge {
         command.env("CSR_BACKUP_BRIDGE", dir.join(snapshot::BRIDGE_COPY));
+        let hourly = dir.join(snapshot::HOURLY_COPY);
+        if hourly.is_file() {
+            command.env("CSR_BACKUP_BRIDGE_HOURLY", hourly);
+        }
     }
     let mut child = command.spawn().context("starting Studio ship command")?;
     loop {

@@ -1,23 +1,30 @@
-use std::io::{Read, Write};
+#[cfg(not(unix))]
+use std::io::Read;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
-use rusqlite::{Connection, OpenFlags, OptionalExtension};
+use rusqlite::{ffi, Connection, OpenFlags, OptionalExtension};
 
 use super::{BridgeStore, DEFAULT_BUSY, HOOK_BUSY};
 
 pub(super) struct OwnedConn {
     pub(super) conn: Connection,
     _snapshot: Option<tempfile::NamedTempFile>,
+    _gate: Option<super::super::integrity::BridgeFileLock>,
 }
 
 impl OwnedConn {
-    pub(super) fn live(conn: Connection) -> Self {
+    pub(super) fn live(
+        conn: Connection,
+        gate: Option<super::super::integrity::BridgeFileLock>,
+    ) -> Self {
         Self {
             conn,
             _snapshot: None,
+            _gate: gate,
         }
     }
 }
@@ -46,12 +53,20 @@ impl BridgeStore {
 
     /// Open an existing `bridge.db` strictly read-only with an explicit busy timeout.
     pub fn open_read_only_with_busy(path: &Path, busy: Duration) -> Result<Self> {
-        let owned = open_conn_read_only(path, busy)?;
-        verify_read_only_schema(&owned.conn, path)?;
-        Ok(Self {
-            path: path.to_path_buf(),
-            conn: Mutex::new(owned),
-        })
+        let result = (|| {
+            let resolved = resolve_no_symlink(path)?;
+            let gate = super::super::integrity::lock_shared(&resolved)?;
+            let owned = open_conn_read_only(&resolved, busy, gate)?;
+            verify_read_only_schema(&owned.conn, &resolved)?;
+            Ok(Self {
+                path: resolved,
+                busy,
+                read_only: true,
+                conn: Mutex::new(Some(owned)),
+            })
+        })();
+        super::connection_health::record_open_error(path, &result);
+        result
     }
 
     pub(crate) fn is_read_only(&self) -> bool {
@@ -60,7 +75,11 @@ impl BridgeStore {
     }
 }
 
-fn open_conn_read_only(path: &Path, busy: Duration) -> Result<OwnedConn> {
+fn open_conn_read_only(
+    path: &Path,
+    busy: Duration,
+    gate: super::super::integrity::BridgeFileLock,
+) -> Result<OwnedConn> {
     let resolved = resolve_no_symlink(path)?;
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
         | OpenFlags::SQLITE_OPEN_NO_MUTEX
@@ -70,7 +89,7 @@ fn open_conn_read_only(path: &Path, busy: Duration) -> Result<OwnedConn> {
         .with_context(|| format!("opening {} read-only", path.display()))?;
     conn.busy_timeout(busy)?;
     match probe_readable(&conn) {
-        Ok(()) => Ok(OwnedConn::live(conn)),
+        Ok(()) => Ok(OwnedConn::live(conn, Some(gate))),
         Err(err) if is_readonly_wal_open_error(&err) => {
             if !wal_is_absent_or_empty(&resolved) {
                 return Err(err).with_context(|| {
@@ -80,8 +99,7 @@ fn open_conn_read_only(path: &Path, busy: Duration) -> Result<OwnedConn> {
                     )
                 });
             }
-            drop(conn);
-            open_private_temp_snapshot(&resolved, flags, busy, err)
+            open_private_temp_snapshot(&resolved, conn, flags, busy, err, gate)
         }
         Err(err) => Err(err).with_context(|| format!("probing {} read-only", path.display())),
     }
@@ -111,17 +129,6 @@ fn resolve_no_symlink(path: &Path) -> Result<PathBuf> {
     Ok(resolved)
 }
 
-fn open_file_nofollow(path: &Path) -> std::io::Result<std::fs::File> {
-    let mut opts = std::fs::OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW);
-    }
-    opts.open(path)
-}
-
 const COPY_CHUNK_BYTES: usize = 8192;
 const SNAPSHOT_MAX_TRIES: usize = 3;
 const SQLITE_CHANGE_COUNTER_OFFSET: u64 = 24;
@@ -142,7 +149,99 @@ struct SourceStamp {
     change_counter: Option<[u8; 4]>,
 }
 
-fn read_change_counter(file: &std::fs::File, len: u64) -> std::io::Result<Option<[u8; 4]>> {
+fn sqlite_file_pointer(conn: &Connection) -> std::io::Result<*mut ffi::sqlite3_file> {
+    let mut file: *mut ffi::sqlite3_file = std::ptr::null_mut();
+    // SAFETY: the connection is live and the output is a pointer-sized slot for
+    // SQLITE_FCNTL_FILE_POINTER, whose lifetime is bounded by this connection.
+    let result = unsafe {
+        ffi::sqlite3_file_control(
+            conn.handle(),
+            c"main".as_ptr(),
+            ffi::SQLITE_FCNTL_FILE_POINTER,
+            (&mut file as *mut *mut ffi::sqlite3_file).cast(),
+        )
+    };
+    if result == ffi::SQLITE_OK && !file.is_null() {
+        Ok(file)
+    } else {
+        Err(std::io::Error::other(format!(
+            "SQLite file control failed: {result}"
+        )))
+    }
+}
+
+fn sqlite_file_read(conn: &Connection, buffer: &mut [u8], offset: u64) -> std::io::Result<()> {
+    let file = sqlite_file_pointer(conn)?;
+    // SAFETY: SQLite owns this file object until `conn` closes. xRead receives
+    // a valid writable buffer and an offset within the known database length.
+    let result = unsafe {
+        let methods = (*file).pMethods;
+        if methods.is_null() {
+            return Err(std::io::Error::other("SQLite VFS file has no I/O methods"));
+        }
+        let read = (*methods)
+            .xRead
+            .ok_or_else(|| std::io::Error::other("SQLite VFS has no xRead method"))?;
+        read(
+            file,
+            buffer.as_mut_ptr().cast(),
+            buffer.len() as std::ffi::c_int,
+            offset as ffi::sqlite3_int64,
+        )
+    };
+    if result == ffi::SQLITE_OK {
+        Ok(())
+    } else if result == ffi::SQLITE_IOERR_SHORT_READ {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "SQLite VFS returned a short database read",
+        ))
+    } else {
+        Err(std::io::Error::other(format!(
+            "SQLite VFS xRead failed: {result}"
+        )))
+    }
+}
+
+pub(crate) fn read_database_header(conn: &Connection) -> std::io::Result<[u8; 16]> {
+    let mut header = [0u8; 16];
+    sqlite_file_read(conn, &mut header, 0)?;
+    Ok(header)
+}
+
+fn sqlite_file_has_moved(conn: &Connection) -> std::io::Result<bool> {
+    let mut moved: std::ffi::c_int = 0;
+    // SAFETY: the connection is live and HAS_MOVED expects an int output slot.
+    let result = unsafe {
+        ffi::sqlite3_file_control(
+            conn.handle(),
+            c"main".as_ptr(),
+            ffi::SQLITE_FCNTL_HAS_MOVED,
+            (&mut moved as *mut std::ffi::c_int).cast(),
+        )
+    };
+    if result == ffi::SQLITE_OK {
+        Ok(moved != 0)
+    } else {
+        Err(std::io::Error::other(format!(
+            "SQLite moved-file check failed: {result}"
+        )))
+    }
+}
+
+fn read_change_counter(conn: &Connection, len: u64) -> std::io::Result<Option<[u8; 4]>> {
+    if len < SQLITE_CHANGE_COUNTER_OFFSET + 4 {
+        return Ok(None);
+    }
+    let mut buf = [0u8; 4];
+    sqlite_file_read(conn, &mut buf, SQLITE_CHANGE_COUNTER_OFFSET)?;
+    Ok(Some(buf))
+}
+
+fn read_snapshot_change_counter(
+    file: &std::fs::File,
+    len: u64,
+) -> std::io::Result<Option<[u8; 4]>> {
     if len < SQLITE_CHANGE_COUNTER_OFFSET + 4 {
         return Ok(None);
     }
@@ -158,14 +257,20 @@ fn read_change_counter(file: &std::fs::File, len: u64) -> std::io::Result<Option
         let mut handle = file;
         let saved = handle.stream_position()?;
         handle.seek(std::io::SeekFrom::Start(SQLITE_CHANGE_COUNTER_OFFSET))?;
-        let res = handle.read_exact(&mut buf);
+        let result = handle.read_exact(&mut buf);
         let _ = handle.seek(std::io::SeekFrom::Start(saved));
-        res?;
+        result?;
     }
     Ok(Some(buf))
 }
 
-fn capture_source_stamp(path: &Path, file: &std::fs::File) -> std::io::Result<SourceStamp> {
+fn capture_source_stamp(path: &Path, conn: &Connection) -> std::io::Result<SourceStamp> {
+    if sqlite_file_has_moved(conn)? {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "bridge.db replaced during snapshot",
+        ));
+    }
     let path_meta = std::fs::symlink_metadata(path)?;
     if path_meta.file_type().is_symlink() || !path_meta.file_type().is_file() {
         return Err(std::io::Error::new(
@@ -173,25 +278,18 @@ fn capture_source_stamp(path: &Path, file: &std::fs::File) -> std::io::Result<So
             "bridge.db is not a regular file",
         ));
     }
-    let file_meta = file.metadata()?;
-    let len = file_meta.len();
+    let len = path_meta.len();
     #[cfg(unix)]
     let (dev, ino, mtime_secs, mtime_nsec) = {
         use std::os::unix::fs::MetadataExt;
-        if path_meta.dev() != file_meta.dev() || path_meta.ino() != file_meta.ino() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "bridge.db replaced during snapshot",
-            ));
-        }
         (
-            file_meta.dev(),
-            file_meta.ino(),
-            file_meta.mtime(),
-            file_meta.mtime_nsec(),
+            path_meta.dev(),
+            path_meta.ino(),
+            path_meta.mtime(),
+            path_meta.mtime_nsec(),
         )
     };
-    let change_counter = read_change_counter(file, len)?;
+    let change_counter = read_change_counter(conn, len)?;
     Ok(SourceStamp {
         #[cfg(unix)]
         dev,
@@ -203,7 +301,7 @@ fn capture_source_stamp(path: &Path, file: &std::fs::File) -> std::io::Result<So
         #[cfg(unix)]
         mtime_nsec,
         #[cfg(not(unix))]
-        modified: file_meta.modified().ok(),
+        modified: path_meta.modified().ok(),
         change_counter,
     })
 }
@@ -212,11 +310,12 @@ fn try_open_live_ro(
     path: &Path,
     flags: OpenFlags,
     busy: Duration,
+    _gate: &super::super::integrity::BridgeFileLock,
 ) -> std::result::Result<OwnedConn, rusqlite::Error> {
     let retry_conn = Connection::open_with_flags(path, flags)?;
     retry_conn.busy_timeout(busy)?;
     probe_readable(&retry_conn)?;
-    Ok(OwnedConn::live(retry_conn))
+    Ok(OwnedConn::live(retry_conn, None))
 }
 
 #[cfg(test)]
@@ -260,15 +359,17 @@ fn fire_snapshot_hook(chunk_index: usize) {
     let _ = chunk_index;
 }
 
-fn copy_chunked(src: &mut std::fs::File, dst: &mut std::fs::File) -> std::io::Result<u64> {
+fn copy_chunked(
+    src: &Connection,
+    dst: &mut std::fs::File,
+    source_len: u64,
+) -> std::io::Result<u64> {
     let mut buf = [0u8; COPY_CHUNK_BYTES];
     let mut total = 0u64;
     let mut chunk_index = 0usize;
-    loop {
-        let n = src.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
+    while total < source_len {
+        let n = usize::try_from((source_len - total).min(buf.len() as u64)).unwrap_or(buf.len());
+        sqlite_file_read(src, &mut buf[..n], total)?;
         dst.write_all(&buf[..n])?;
         total += n as u64;
         fire_snapshot_hook(chunk_index);
@@ -279,15 +380,20 @@ fn copy_chunked(src: &mut std::fs::File, dst: &mut std::fs::File) -> std::io::Re
 
 fn open_private_temp_snapshot(
     path: &Path,
+    source: Connection,
     flags: OpenFlags,
     busy: Duration,
     initial_err: rusqlite::Error,
+    gate: super::super::integrity::BridgeFileLock,
 ) -> Result<OwnedConn> {
     for _attempt in 0..SNAPSHOT_MAX_TRIES {
         if !wal_is_absent_or_empty(path) {
             if sidecar_path(path, "-shm").exists() {
-                match try_open_live_ro(path, flags, busy) {
-                    Ok(conn) => return Ok(conn),
+                match try_open_live_ro(path, flags, busy, &gate) {
+                    Ok(mut conn) => {
+                        conn._gate = Some(gate);
+                        return Ok(conn);
+                    }
                     Err(err)
                         if is_readonly_wal_open_error(&err) && wal_is_absent_or_empty(path) => {}
                     Err(err) => {
@@ -316,33 +422,39 @@ fn open_private_temp_snapshot(
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o600))?;
         }
-        let mut src = open_file_nofollow(path)
-            .with_context(|| format!("opening {} for snapshot", path.display()))?;
-        let before = capture_source_stamp(path, &src)
+        let before = capture_source_stamp(path, &source)
             .with_context(|| format!("reading source stamp for {}", path.display()))?;
-        let copied = copy_chunked(&mut src, tmp.as_file_mut())
-            .with_context(|| format!("copying {} to private temp snapshot", path.display()))?;
+        let copied = match copy_chunked(&source, tmp.as_file_mut(), before.len) {
+            Ok(copied) => copied,
+            Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => {
+                drop(tmp);
+                continue;
+            }
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!("copying {} to private temp snapshot", path.display())
+                });
+            }
+        };
         tmp.as_file_mut().flush()?;
 
         if !wal_is_absent_or_empty(path) {
             drop(tmp);
-            drop(src);
             if sidecar_path(path, "-shm").exists() {
-                if let Ok(conn) = try_open_live_ro(path, flags, busy) {
+                if let Ok(mut conn) = try_open_live_ro(path, flags, busy, &gate) {
+                    conn._gate = Some(gate);
                     return Ok(conn);
                 }
             }
             continue;
         }
 
-        let consistent = capture_source_stamp(path, &src)
+        let consistent = capture_source_stamp(path, &source)
             .ok()
-            .zip(read_change_counter(tmp.as_file(), copied).ok())
+            .zip(read_snapshot_change_counter(tmp.as_file(), copied).ok())
             .is_some_and(|(after, tmp_counter)| {
                 copied == before.len && after == before && tmp_counter == before.change_counter
             });
-        drop(src);
-
         if !consistent {
             drop(tmp);
             continue;
@@ -361,6 +473,7 @@ fn open_private_temp_snapshot(
         return Ok(OwnedConn {
             conn: ro_conn,
             _snapshot: Some(tmp),
+            _gate: Some(gate),
         });
     }
 

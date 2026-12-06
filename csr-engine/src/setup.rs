@@ -33,6 +33,8 @@ use crate::import;
 mod busy;
 #[path = "setup_codex.rs"]
 mod codex_import;
+#[path = "setup_install.rs"]
+pub(crate) mod install;
 
 /// One line in the setup output: what calls `claude -p`, under whose account,
 /// and the switch that stops it. The README and the docs-site installation page
@@ -54,6 +56,7 @@ pub async fn handle(
     // and it has to succeed BEFORE the MCP server and hooks are written into
     // Claude's config, so a failed download never leaves setup half-applied.
     let csr_dir = db_path.parent().unwrap_or(Path::new("."));
+    install::backup(&crate::companion::private::default_root())?;
     crate::private_files::create_data_dir(csr_dir)?;
     eprintln!("[1/8] Database directory ready: {}", csr_dir.display());
     // Before the engine writes its first index or model file, so the skip is already in place.
@@ -1995,24 +1998,6 @@ fn plist_program_spans(text: &str) -> ProgramSpans {
     }
 }
 
-/// Does the loaded job run what the agent file asks for? Same arguments, every
-/// environment entry of the file present with the same value, and nothing extra
-/// in the job beyond launchd's own keys and PATH.
-fn loaded_job_matches(wanted: &AgentFacts, loaded: &LoadedJob) -> bool {
-    wanted.program_args == loaded.arguments
-        && wanted
-            .env
-            .iter()
-            .all(|(key, value)| loaded.env.get(key) == Some(value))
-        // A key the loaded job still has but the file no longer does is a
-        // difference too: only launchd's own keys and PATH may be extra.
-        && loaded.env.keys().all(|key| {
-            key == "PATH"
-                || LAUNCHD_INJECTED_ENV.contains(&key.as_str())
-                || wanted.env.contains_key(key)
-        })
-}
-
 /// A launchd agent file that runs `csr-engine daemon`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DaemonAgentFile {
@@ -2256,12 +2241,8 @@ fn real_launchctl(args: &[&str]) -> std::result::Result<String, String> {
 
 /// Write the agent plist when it differs, load it, and make sure the daemon runs.
 ///
-/// Idempotent: an identical plist is not rewritten. A changed one is booted out
-/// first, because `kickstart` does not re-read the file. `bootstrap` right after
-/// `bootout` can fail while launchd tears the old job down, so it is retried.
-/// A job that is already loaded and unchanged is restarted with `kickstart -k`
-/// so a new binary build is the one running. A fresh `bootstrap` starts the job
-/// itself (`RunAtLoad`), so it gets no second start.
+/// An identical plist is preserved. Every loaded job is booted out and allowed
+/// to exit before the plist or daemon is replaced.
 fn install_daemon_agent(
     spec: &DaemonAgentSpec,
     uid: u32,
@@ -2469,18 +2450,12 @@ fn apply_daemon_agent(
         _ => (false, render_daemon_plist(spec)),
     };
     let rewrite = existing.as_deref() != Some(wanted.as_str());
-    let loaded = loaded_job.is_some();
-    // The file can say one thing while launchd runs another (an earlier run
-    // wrote it and could not unload the old job). What counts is the job.
-    let current = loaded_job.as_ref().is_some_and(|job| {
-        parse_plist(&wanted).is_some_and(|p| loaded_job_matches(&agent_facts(&p), job))
-    });
 
     let domain = format!("gui/{uid}");
     let target = agent.job(uid);
     let plist_arg = plist.to_string_lossy().into_owned();
 
-    if loaded && (rewrite || !current) {
+    if loaded_job.is_some() {
         // kickstart does not re-read the file: unload, and check it happened
         // before anything is written, so the file never gets ahead of the job.
         // launchd keeps the job until the old daemon's graceful stop (~20 s) is over.
@@ -2490,6 +2465,14 @@ fn apply_daemon_agent(
                 "launchd still loaded {} {} s after bootout (the old daemon had not exited), so the new settings were not applied. Run: launchctl bootout {target}",
                 agent.label, waited.as_secs()
             ));
+        }
+        let recorded = loaded_job.and_then(|job| job.pid);
+        if let Err(e) = install::wait_for_exit(
+            &spec.home.join(".claude-self-reflect/daemon.lock"),
+            recorded,
+            pause,
+        ) {
+            return DaemonOutcome::Failed(e.to_string());
         }
     }
     if rewrite {
@@ -2506,13 +2489,6 @@ fn apply_daemon_agent(
             let _ = std::fs::remove_file(&tmp);
             return DaemonOutcome::Failed(format!("could not write {}: {e}", plist.display()));
         }
-    } else if loaded && current {
-        // Unchanged and loaded: restart onto the current build.
-        return match launchctl(&["kickstart", "-k", &target]) {
-            Ok(_) if foreign => DaemonOutcome::KeptExisting,
-            Ok(_) => DaemonOutcome::Running { rewritten: false },
-            Err(e) => DaemonOutcome::Failed(e),
-        };
     }
 
     // Not loaded (fresh, or just booted out): load it, which starts it.
@@ -2973,6 +2949,7 @@ fn codex_step_text(outcome: &CodexMcpOutcome) -> String {
 /// `csr-engine setup --codex-only`: the Codex step alone, for an install that is already set up.
 /// Exits non-zero only when Codex is installed and the entry does not name this binary.
 pub fn codex_only() -> Result<()> {
+    install::backup(&crate::companion::private::default_root())?;
     let (text, ok) = codex_step_checked();
     eprint!("{text}");
     if ok {
@@ -4563,6 +4540,9 @@ esac
     }
 
     /// What `launchctl print` would say for a job loaded from `spec`'s own plist.
+    // Outside the operating system PID range, so setup can verify fixture exit.
+    const EXITED_PID: u32 = i32::MAX as u32;
+
     fn print_for(spec: &DaemonAgentSpec, pid: u32) -> String {
         print_of(&render_daemon_plist(spec), pid)
     }
@@ -4675,7 +4655,7 @@ esac
         std::thread::sleep(Duration::from_millis(30));
 
         let mut fake = FakeLaunchctl::new(true);
-        fake.print_text = print_for(&spec, 100);
+        fake.print_text = print_for(&spec, EXITED_PID);
         assert_eq!(
             install(&spec, &mut fake),
             DaemonOutcome::Running { rewritten: false }
@@ -4689,7 +4669,9 @@ esac
             fake.calls,
             vec![
                 "print gui/501/com.ramakay.csr-engine.daemon",
-                "kickstart -k"
+                "bootout gui/501/com.ramakay.csr-engine.daemon",
+                "print gui/501/com.ramakay.csr-engine.daemon",
+                "bootstrap gui/501"
             ]
         );
     }
@@ -5354,7 +5336,7 @@ esac
         spec.env = Default::default();
         let mut as_loaded = spec.clone();
         as_loaded.env = env_of(&[("CSR_NO_DREAMING", "1"), ("CSR_DREAM_THREADS", "2")]);
-        fake.print_text = print_for(&as_loaded, 100);
+        fake.print_text = print_for(&as_loaded, EXITED_PID);
         assert_eq!(
             install(&spec, &mut fake),
             DaemonOutcome::Running { rewritten: false }
@@ -5374,7 +5356,7 @@ esac
         let mut stale = spec.clone();
         stale.engine = "/opt/csr/old/csr-engine".into();
         let mut fake = FakeLaunchctl::new(true);
-        fake.print_text = print_for(&stale, 100);
+        fake.print_text = print_for(&stale, EXITED_PID);
         assert_eq!(
             install(&spec, &mut fake),
             DaemonOutcome::Running { rewritten: false }
@@ -5393,7 +5375,7 @@ esac
         let mut without = spec.clone();
         without.env = Default::default();
         let mut fake = FakeLaunchctl::new(true);
-        fake.print_text = print_for(&without, 100);
+        fake.print_text = print_for(&without, EXITED_PID);
         install(&spec, &mut fake);
         assert!(
             fake.calls.iter().any(|c| c.starts_with("bootout")),
@@ -5412,7 +5394,7 @@ esac
         spec.engine = "/opt/csr/new/csr-engine".into();
 
         let mut fake = FakeLaunchctl::new(true);
-        fake.print_text = print_for(&loaded_as, 100);
+        fake.print_text = print_for(&loaded_as, EXITED_PID);
         fake.bootout_unloads = false;
         let outcome = install(&spec, &mut fake);
         assert!(
@@ -5575,11 +5557,11 @@ esac
         assert!(!spec.plist_path().exists(), "no second job");
         assert_eq!(std::fs::read_to_string(&theirs).unwrap(), before);
         assert!(
-            fake.full.iter().any(|c| c == "kickstart -k gui/501/me.csr"),
+            fake.full.iter().any(|c| c == "bootout gui/501/me.csr"),
             "{:?}",
             fake.full
         );
-        assert!(!fake.full.iter().any(|c| c.starts_with("bootstrap")));
+        assert!(fake.full.iter().any(|c| c.starts_with("bootstrap")));
         let report = daemon_report(&run, Path::new("/opt/csr/bin/csr-engine"));
         assert!(report.contains("me.csr"), "{report}");
     }
@@ -5620,7 +5602,7 @@ esac
 
         // ... but our own agent being loaded is the normal case, lock or not.
         let mut fake = FakeLaunchctl::new(true);
-        fake.print_text = print_for(&spec, 4242);
+        fake.print_text = print_for(&spec, EXITED_PID);
         install(&agent_spec(home.path()), &mut FakeLaunchctl::new(false));
         assert_eq!(
             install(&spec, &mut fake),
@@ -5640,7 +5622,7 @@ esac
             &["/usr/local/bin/csr-engine", "daemon"],
         );
         let mut fake = FakeLaunchctl::new(true);
-        fake.print_text = print_for(&spec, 1);
+        fake.print_text = print_for(&spec, EXITED_PID);
         let run = install_run(&spec, &mut fake);
         assert_eq!(run.outcome, DaemonOutcome::Running { rewritten: false });
         assert_eq!(run.label, DAEMON_LABEL);
@@ -5728,8 +5710,8 @@ esac
         let spec = agent_spec(home.path());
         install(&spec, &mut FakeLaunchctl::new(false));
         let mut fake = FakeLaunchctl::new(true);
-        fake.print_text = print_for(&spec, 4321);
-        assert_eq!(install_run(&spec, &mut fake).previous_pid, Some(4321));
+        fake.print_text = print_for(&spec, EXITED_PID);
+        assert_eq!(install_run(&spec, &mut fake).previous_pid, Some(EXITED_PID));
         assert_eq!(
             install_run(&spec, &mut FakeLaunchctl::new(false)).previous_pid,
             None

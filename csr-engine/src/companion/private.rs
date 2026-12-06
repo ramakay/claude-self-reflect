@@ -1,5 +1,6 @@
 use std::fs::{self, File, OpenOptions, Permissions};
 use std::io::{self, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
@@ -30,13 +31,54 @@ fn refuse_link(path: &Path) -> io::Result<()> {
 }
 
 fn chmod(path: &Path, mode: u32, directory: bool) -> io::Result<()> {
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(
-            libc::O_NOFOLLOW | libc::O_NONBLOCK | if directory { libc::O_DIRECTORY } else { 0 },
+    let metadata = fs::symlink_metadata(path)?;
+    if metadata.file_type().is_symlink() || (directory && !metadata.is_dir()) {
+        return Err(io::Error::from_raw_os_error(libc::ELOOP));
+    }
+    set_mode_nofollow(path, mode)
+}
+
+pub(crate) fn set_mode_nofollow(path: &Path, mode: u32) -> io::Result<()> {
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?;
+    let result = unsafe {
+        libc::fchmodat(
+            libc::AT_FDCWD,
+            path.as_ptr(),
+            mode as libc::mode_t,
+            libc::AT_SYMLINK_NOFOLLOW,
         )
-        .open(path)?;
-    file.set_permissions(Permissions::from_mode(mode))
+    };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+pub fn prepare_private_file(path: &Path, root: &Path) -> io::Result<()> {
+    let path = absolute(path)?;
+    ensure_dir(path.parent().unwrap(), root)?;
+    secure_database_file(&path)
+}
+
+/// Secure a file in an already prepared private directory without closing a
+/// database file descriptor. On POSIX, closing any descriptor for a file can
+/// release advisory locks held by every SQLite connection in this process.
+pub(crate) fn secure_database_file(path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            if !metadata.is_file() || metadata.file_type().is_symlink() {
+                return Err(io::Error::from_raw_os_error(libc::ELOOP));
+            }
+            if metadata.permissions().mode() & 0o7777 == 0o600 {
+                return Ok(());
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    }
+    set_mode_nofollow(path, 0o600)
 }
 
 pub fn ensure_dir(path: &Path, root: &Path) -> io::Result<()> {

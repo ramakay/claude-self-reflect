@@ -54,8 +54,16 @@ pub(crate) fn spawn_for_daemon(
                 return;
             }
             let (keep, projects) = (keep.clone(), projects.clone());
-            let _ = tokio::task::spawn_blocking(move || poll(&keep, &projects, store::now_secs()))
-                .await;
+            let _ = tokio::task::spawn_blocking(move || {
+                if let Err(error) = crate::bridge::integrity::backup_if_due(&keep, false) {
+                    tracing::error!(%error, "hourly bridge backup failed");
+                }
+                if let Err(error) = crate::bridge::integrity::retry_recovery_notice(&keep) {
+                    tracing::warn!(%error, "could not deliver pending bridge recovery notice");
+                }
+                poll(&keep, &projects, store::now_secs());
+            })
+            .await;
             for _ in 0..POLL_SECS {
                 if shutdown.load(Ordering::SeqCst) {
                     return;

@@ -8,6 +8,7 @@ use super::{
     scope::{self, BoundCaller},
     standing::Standing,
     store::{self, BridgeStore, PublishRequest},
+    HeldFlock,
 };
 use crate::companion::private;
 use anyhow::{bail, ensure, Context, Result};
@@ -243,7 +244,7 @@ pub(super) fn lead_move_data(
     })
 }
 
-fn take_lock(keep: &Path, room: &str, force: bool) -> Result<File> {
+fn take_lock(keep: &Path, room: &str, force: bool) -> Result<HeldFlock> {
     private::ensure_dir(&keep.join("bridge-leads"), keep)?;
     let lock = run_state::lock(&path(keep, room).with_extension("take-lock"))?;
     if force {
@@ -251,7 +252,7 @@ fn take_lock(keep: &Path, room: &str, force: bool) -> Result<File> {
     } else {
         try_lock_briefly(&lock, "Another take is in progress. Try again.")?;
     }
-    Ok(lock)
+    Ok(HeldFlock(lock))
 }
 
 fn path(keep: &Path, room: &str) -> PathBuf {
@@ -275,7 +276,7 @@ fn save(keep: &Path, room: &str, state: &RoomLead) -> Result<()> {
     )?)
 }
 
-pub(super) fn room_lock(keep: &Path, room: &str, try_only: bool) -> Result<File> {
+pub(super) fn room_lock(keep: &Path, room: &str, try_only: bool) -> Result<HeldFlock> {
     let dir = keep.join("bridge-leads");
     private::ensure_dir(&dir, keep)?;
     let lock = run_state::lock(&path(keep, room).with_extension("lock"))?;
@@ -284,11 +285,11 @@ pub(super) fn room_lock(keep: &Path, room: &str, try_only: bool) -> Result<File>
     } else {
         fs2::FileExt::lock_exclusive(&lock)?;
     }
-    Ok(lock)
+    Ok(HeldFlock(lock))
 }
 
 /// Bounded room lock for a hook claiming a handoff: one try plus at most one 2 ms retry.
-fn room_lock_fast(keep: &Path, room: &str) -> Result<File> {
+fn room_lock_fast(keep: &Path, room: &str) -> Result<HeldFlock> {
     let dir = keep.join("bridge-leads");
     private::ensure_dir(&dir, keep)?;
     let lock = run_state::lock(&path(keep, room).with_extension("lock"))?;
@@ -298,16 +299,16 @@ fn room_lock_fast(keep: &Path, room: &str) -> Result<File> {
             anyhow::Error::from(first).context("Another lead operation is in progress.")
         })?;
     }
-    Ok(lock)
+    Ok(HeldFlock(lock))
 }
 
-fn recipient_delivery_lock(keep: &Path, session: &str) -> Result<Option<File>> {
+fn recipient_delivery_lock(keep: &Path, session: &str) -> Result<Option<HeldFlock>> {
     let dir = keep.join("bridge-leads").join("deliver");
     private::ensure_dir(&dir, keep)?;
     let hash = blake3::hash(session.as_bytes()).to_hex();
     let lock = run_state::lock(&dir.join(format!("{hash}.lock")))?;
     match fs2::FileExt::try_lock_exclusive(&lock) {
-        Ok(()) => Ok(Some(lock)),
+        Ok(()) => Ok(Some(HeldFlock(lock))),
         Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
         Err(err) => Err(err.into()),
     }
@@ -951,7 +952,7 @@ pub(crate) fn take_and_deliver(
         bail!("{who} cannot lead: {}", taker_judgment.reason);
     }
     let now = store::now_secs();
-    let deliver_manual = |guard: File, runs: &[Run], mut state: RoomLead, note: &str| {
+    let deliver_manual = |guard: HeldFlock, runs: &[Run], mut state: RoomLead, note: &str| {
         let claimed = state.pending;
         if claimed {
             claim_locked(keep, &caller.room, &mut state)?;

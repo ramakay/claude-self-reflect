@@ -3,9 +3,9 @@
 #![allow(dead_code)] // Wired by S12 WP4.
 
 use super::item::Provider;
-use super::store::{BridgeStore, Mode, DB_FILE, HOOK_BUSY};
+use super::store::{BridgeStore, Mode, HOOK_BUSY};
 use anyhow::{ensure, Context, Result};
-use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use std::fmt::Write as _;
 use std::path::Path;
@@ -352,14 +352,7 @@ pub(crate) fn list(store: &BridgeStore, room: &str) -> Result<Vec<LeadTermRow>> 
 /// Read every `bridge_lead_terms` row of `room` without creating or migrating anything.
 /// An older database with no `bridge_lead_terms` table answers empty.
 pub(crate) fn read_terms(db: &Path, room: &str) -> Result<Vec<LeadTermRow>> {
-    let parent = db
-        .parent()
-        .context("bridge.db has no parent")?
-        .canonicalize()?;
-    let conn = Connection::open_with_flags(
-        parent.join(DB_FILE),
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    )?;
+    let conn = crate::bridge::reader::Reader::open(db)?;
     conn.busy_timeout(HOOK_BUSY)?;
     list_terms_conn(&conn, room)
 }

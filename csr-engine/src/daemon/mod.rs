@@ -219,8 +219,6 @@ impl Daemon {
         let _lock = lock;
         tracing::info!("daemon started, acquired lockfile");
         crate::telemetry::timing_scrub::scrub_once(&self.storage);
-        // Heartbeat: MCP servers started within a day of it leave the index
-        // and the model to this daemon, even while it restarts.
         let data_dir = self
             .index_dir
             .parent()
@@ -230,6 +228,7 @@ impl Daemon {
             .storage
             .with_connection(|conn| Ok(conn.path().map(PathBuf::from)))?
             .unwrap_or_else(|| data_dir.join("csr-engine.db"));
+        crate::bridge::integrity::repair_on_start(&data_dir.join("csr-companion"))?;
         crate::search::vector_ipc::write_heartbeat_for_database(&db_path);
 
         // gap-G2: a run-registry record so `status` can see this process

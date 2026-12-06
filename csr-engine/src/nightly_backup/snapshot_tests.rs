@@ -63,6 +63,26 @@ impl Fixture {
 }
 
 #[test]
+fn nightly_includes_last_hourly_snapshot_and_current_live_data() {
+    let f = Fixture::new();
+    crate::bridge::integrity::backup_if_due(f.bridge.parent().unwrap(), true).unwrap();
+    f.peer
+        .execute("UPDATE bridge_items SET value='new decision'", [])
+        .unwrap();
+    assert!(f.run().unwrap());
+    for (name, expected) in [
+        ("db-backups/bridge.hourly.db", "retained decision"),
+        (BRIDGE_COPY, "new decision"),
+    ] {
+        let copy = Connection::open(f.path(name)).unwrap();
+        let value: String = copy
+            .query_row("SELECT value FROM bridge_items", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(value, expected);
+    }
+}
+
+#[test]
 fn wal_snapshots_restore_all_authored_rows_and_bridge_history() {
     let f = Fixture::new();
     assert!(f.path("csr-engine.db-wal").is_file());

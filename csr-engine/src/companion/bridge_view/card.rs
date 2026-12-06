@@ -806,12 +806,23 @@ impl BridgeSnapshot {
                 && crate::companion::paths::vendor_session(viewer_sid).is_some())
         {
             let db = store::default_path(&paths.keep);
-            let peers = db
-                .exists()
-                .then(|| scope::resolve_room(repo, Instant::now() + ROOM_BUDGET))
-                .flatten()
-                .and_then(|(room, _)| store::read_room_peers(&db, &room, now).ok())
-                .unwrap_or_default();
+            let peers = if db.exists() {
+                let room = self.room.clone().or_else(|| {
+                    scope::resolve_room_in(&paths.keep, repo, Instant::now() + ROOM_BUDGET)
+                        .map(|(room, _)| room)
+                });
+                let peers = room
+                    .as_deref()
+                    .and_then(|room| store::read_room_peers(&db, room, now).ok())
+                    .unwrap_or_default();
+                if self.enabled {
+                    // A successful retry also identifies the room for workers and teams.
+                    self.room = room;
+                }
+                peers
+            } else {
+                Vec::new()
+            };
             self.card = BridgeCardSnapshot::from_room(
                 viewer_sid,
                 &peers,
@@ -1173,6 +1184,26 @@ fn neon_state(repo: &Path, look: &Value, receipt: &Value, now: f64) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_successful_card_retry_restores_the_room_for_workers_only_when_enabled() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths::new(home.path().into());
+        let repo = home.path().join("project");
+        std::fs::create_dir(&repo).unwrap();
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        scope::folder_rooms::add(&paths.keep, home.path(), &repo, deadline).unwrap();
+        let (room, _) = scope::resolve_room_in(&paths.keep, &repo, deadline).unwrap();
+        drop(store::BridgeStore::open(&store::default_path(&paths.keep)).unwrap());
+        for enabled in [true, false] {
+            let card = BridgeSnapshot {
+                enabled,
+                ..Default::default()
+            }
+            .with_card(&paths, &repo, "agy:lead", &Value::Null, &Value::Null, 1.);
+            assert_eq!(card.room.as_ref(), enabled.then_some(&room));
+        }
+    }
 
     #[test]
     fn weekly_reset_labels_fit_and_old_snapshots_load() {

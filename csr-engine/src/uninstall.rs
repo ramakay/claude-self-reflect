@@ -891,7 +891,7 @@ fn marketplace_gone(out: &mut Vec<String>) -> bool {
 }
 
 /// Where launchd stands on one label.
-enum Launchd {
+pub(crate) enum Launchd {
     /// No such job.
     NotLoaded,
     /// A job with this label, loaded from this very plist, with the pid launchd gives its
@@ -910,7 +910,7 @@ enum Launchd {
 const NO_DOMAIN_EXIT: i32 = 125;
 const NO_DOMAIN_TEXT: &str = "Domain does not support specified action";
 
-fn launchd_state(job: &str, here: &str) -> Launchd {
+pub(crate) fn launchd_state(job: &str, here: &str) -> Launchd {
     match run_cmd("launchctl", &["print", job], Duration::from_secs(20)) {
         Err(e) => Launchd::Unknown(e),
         Ok(run) if run.success => {
@@ -1342,6 +1342,16 @@ fn data_step(home: &Path, apply: bool, args: &UninstallArgs, out: &mut Vec<Strin
         }
         return !unlisted;
     }
+    let _bridge = match crate::bridge::integrity::guard_purge(&data.join("csr-companion")) {
+        Ok(guard) => guard,
+        Err(error) => {
+            out.push(format!(
+                "data: keeping {} until bridge clients close: {error:#}",
+                data.display()
+            ));
+            return false;
+        }
+    };
     let mut ok = !unlisted;
     let mirror_report = mirror.exists().then(|| mirror_note(keep_mirror));
     for child in &doomed {
@@ -1377,6 +1387,28 @@ fn data_step(home: &Path, apply: bool, args: &UninstallArgs, out: &mut Vec<Strin
     }
     out.extend(mirror_report);
     ok
+}
+
+#[cfg(test)]
+#[test]
+fn explicit_purge_waits_for_bridge_clients_before_unlinking_data() {
+    let home = tempfile::tempdir().unwrap();
+    let keep = home.path().join(DATA_DIR).join("csr-companion");
+    let database = keep.join("bridge.db");
+    let store = crate::bridge::store::BridgeStore::open(&database).unwrap();
+    let args = UninstallArgs {
+        dry_run: false,
+        yes: true,
+        purge: true,
+        purge_mirror: true,
+        keep_data: false,
+    };
+    let mut output = Vec::new();
+    assert!(!data_step(home.path(), true, &args, &mut output));
+    assert!(database.is_file());
+    drop(store);
+    assert!(data_step(home.path(), true, &args, &mut output));
+    assert!(!database.exists());
 }
 
 /// The model cache, `<cache dir>/csr-engine` (`~/Library/Caches/csr-engine` on macOS): the

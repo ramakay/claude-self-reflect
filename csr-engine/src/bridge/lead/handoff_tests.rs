@@ -1437,7 +1437,7 @@ fn held_recipient_lock_defers_to_the_next_hook_within_hook_busy() {
     );
     assert!(h.state().pending);
     // Unlock the file description itself, including any descriptor inherited by a fork.
-    fs2::FileExt::unlock(&lock).unwrap();
+    lock.unlock().unwrap();
     assert!(deliver(&h, &winner, |_| true));
     assert!(!h.state().pending);
 }
@@ -1468,7 +1468,7 @@ fn r3_claim_contention_counts_both_hook_writers_and_the_retry() {
         0,
         "a busy room cannot authorize a write"
     );
-    fs2::FileExt::unlock(&lock).unwrap();
+    lock.unlock().unwrap();
     assert!(deliver(&h, &winner, write));
     assert_eq!(writes.load(Ordering::SeqCst), 1);
     assert!(!h.state().pending);
@@ -1499,7 +1499,7 @@ fn r3_claim_agy_returns_one_json_response_per_hook() {
     };
     let lock = room_lock(&h.keep, &h.room, false).unwrap();
     assert_eq!(invoke(), (false, json!({})));
-    fs2::FileExt::unlock(&lock).unwrap();
+    lock.unlock().unwrap();
     // Retry only the busy answer: not sent and an empty response.
     let busy = |out: &(bool, serde_json::Value)| *out == (false, json!({}));
     let (sent, response) = super::review_tests::next_hook(|_| invoke(), |out| !busy(out));
@@ -1591,7 +1591,7 @@ fn h1_review_concurrent_deliveries_emit_once_and_contended_lock_stays_in_budget(
     );
     assert!(h.state().pending);
 
-    fs2::FileExt::unlock(&held_lock).unwrap();
+    held_lock.unlock().unwrap();
     assert!(
         deliver(&h, &taker2, |_| true),
         "later hook after room lock release must deliver and clear pending"
