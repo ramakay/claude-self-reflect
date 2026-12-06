@@ -61,6 +61,7 @@ fn run_over_loaded_job(linger: Option<usize>) -> (DaemonOutcome, Vec<String>, Du
             }
         },
         &|gap| paused.set(paused.get() + gap),
+        &|_, pid| pid == Some(4242),
     );
     let written = spec.plist_path().exists();
     (run.outcome, calls, paused.get(), written)

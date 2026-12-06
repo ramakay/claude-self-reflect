@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, ensure, Context, Result};
@@ -18,6 +19,25 @@ pub(super) fn backup(keep: &Path) -> Result<()> {
 pub(crate) struct StoppedDaemon {
     pub job: String,
     pub plist: PathBuf,
+}
+
+pub(super) fn real_launchctl(args: &[&str]) -> std::result::Result<String, String> {
+    let out = Command::new("launchctl")
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("could not run launchctl: {e}"))?;
+    if out.status.success() {
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    } else {
+        let detail = String::from_utf8_lossy(&out.stderr);
+        Err(format!(
+            "launchctl {} failed ({}): {}",
+            args.join(" "),
+            out.status,
+            detail.trim()
+        ))
+    }
 }
 
 /// Run from the incoming artifact, including when the installed version predates backups.
@@ -73,7 +93,7 @@ fn stop_managed(home: &Path, lock: &Path) -> Result<Option<StoppedDaemon>> {
         ensure_stopped(lock)?;
         return Ok(None);
     };
-    super::real_launchctl(&["bootout", &job]).map_err(anyhow::Error::msg)?;
+    real_launchctl(&["bootout", &job]).map_err(anyhow::Error::msg)?;
     let until = Instant::now() + super::daemon_stop_wait();
     loop {
         if matches!(
@@ -100,13 +120,21 @@ pub(super) fn ensure_stopped(lock: &Path) -> Result<()> {
     }
 }
 
-pub(super) fn wait_for_exit(lock: &Path, pid: Option<u32>, pause: &dyn Fn(Duration)) -> Result<()> {
+pub(super) fn daemon_exited(lock: &Path, pid: Option<u32>) -> bool {
+    matches!(lock_file_probe(lock), LockProbe::Free)
+        && !pid.is_some_and(crate::codemap::session::pid_alive)
+}
+
+pub(super) fn wait_for_exit(
+    lock: &Path,
+    pid: Option<u32>,
+    pause: &dyn Fn(Duration),
+    daemon_exited: &dyn Fn(&Path, Option<u32>) -> bool,
+) -> Result<()> {
     let gap = Duration::from_millis(200);
     let mut waited = Duration::ZERO;
     loop {
-        if matches!(lock_file_probe(lock), LockProbe::Free)
-            && !pid.is_some_and(crate::codemap::session::pid_alive)
-        {
+        if daemon_exited(lock, pid) {
             return Ok(());
         }
         ensure!(
@@ -129,8 +157,16 @@ mod tests {
         let lock = home.path().join("daemon.lock");
         let holder = std::fs::File::create(&lock).unwrap();
         fs2::FileExt::lock_exclusive(&holder).unwrap();
-        assert!(wait_for_exit(&lock, None, &|_| {}).is_err());
-        drop(holder);
-        wait_for_exit(&lock, None, &|_| {}).unwrap();
+        assert!(wait_for_exit(&lock, None, &|_| {}, &daemon_exited).is_err());
+        fs2::FileExt::unlock(&holder).unwrap();
+        wait_for_exit(&lock, None, &|_| {}, &daemon_exited).unwrap();
+    }
+
+    #[test]
+    fn setup_waits_for_the_recorded_process_even_when_the_lock_is_free() {
+        let home = tempfile::tempdir().unwrap();
+        let lock = home.path().join("daemon.lock");
+        let running_pid = Some(std::process::id());
+        assert!(wait_for_exit(&lock, running_pid, &|_| {}, &daemon_exited).is_err());
     }
 }

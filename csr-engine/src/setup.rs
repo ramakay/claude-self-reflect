@@ -2220,25 +2220,6 @@ fn daemon_opted_out() -> bool {
     std::env::var("CSR_NO_DAEMON").is_ok_and(|v| matches!(v.trim(), "1" | "true"))
 }
 
-fn real_launchctl(args: &[&str]) -> std::result::Result<String, String> {
-    let out = Command::new("launchctl")
-        .args(args)
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| format!("could not run launchctl: {e}"))?;
-    if out.status.success() {
-        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
-    } else {
-        let detail = String::from_utf8_lossy(&out.stderr);
-        Err(format!(
-            "launchctl {} failed ({}): {}",
-            args.join(" "),
-            out.status,
-            detail.trim()
-        ))
-    }
-}
-
 /// Write the agent plist when it differs, load it, and make sure the daemon runs.
 ///
 /// An identical plist is preserved. Every loaded job is booted out and allowed
@@ -2248,6 +2229,7 @@ fn install_daemon_agent(
     uid: u32,
     launchctl: &mut LaunchctlRun,
     pause: &dyn Fn(Duration),
+    daemon_exited: &dyn Fn(&Path, Option<u32>) -> bool,
 ) -> DaemonRun {
     // Which job is the daemon? Ours by default. A hand-installed agent under
     // another label is the daemon already: adopt it rather than add a second
@@ -2349,6 +2331,7 @@ fn install_daemon_agent(
         uid,
         launchctl,
         pause,
+        daemon_exited,
         &mut notes,
     );
     DaemonRun {
@@ -2381,6 +2364,7 @@ fn apply_daemon_agent(
     uid: u32,
     launchctl: &mut LaunchctlRun,
     pause: &dyn Fn(Duration),
+    daemon_exited: &dyn Fn(&Path, Option<u32>) -> bool,
     notes: &mut Vec<String>,
 ) -> DaemonOutcome {
     let plist = agent.plist.clone();
@@ -2471,6 +2455,7 @@ fn apply_daemon_agent(
             &spec.home.join(".claude-self-reflect/daemon.lock"),
             recorded,
             pause,
+            daemon_exited,
         ) {
             return DaemonOutcome::Failed(e.to_string());
         }
@@ -2532,7 +2517,7 @@ fn daemon_step(
     } else if !macos {
         bare(DaemonOutcome::Manual)
     } else {
-        install_daemon_agent(spec, uid, launchctl, pause)
+        install_daemon_agent(spec, uid, launchctl, pause, &install::daemon_exited)
     }
 }
 
@@ -2561,7 +2546,7 @@ fn daemon_step_live(db_path: &Path, projects_dir: &Path, opted_out: bool) -> (St
         opted_out,
         cfg!(target_os = "macos"),
         uid,
-        &mut real_launchctl,
+        &mut install::real_launchctl,
         &std::thread::sleep,
     );
     let mut text = daemon_report(&run, &engine);
@@ -2578,7 +2563,7 @@ fn daemon_step_live(db_path: &Path, projects_dir: &Path, opted_out: bool) -> (St
             run.previous_pid,
             80,
             &mut || DaemonProbe {
-                job_pid: real_launchctl(&["print", &job])
+                job_pid: install::real_launchctl(&["print", &job])
                     .ok()
                     .and_then(|text| parse_launchctl_print(&text).pid),
                 lock_held: crate::daemon::lock_file_held(&lock),
@@ -4539,10 +4524,9 @@ esac
         }
     }
 
-    /// What `launchctl print` would say for a job loaded from `spec`'s own plist.
-    // Outside the operating system PID range, so setup can verify fixture exit.
-    const EXITED_PID: u32 = i32::MAX as u32;
+    const JOB_PID: u32 = 77;
 
+    /// What `launchctl print` would say for a job loaded from `spec`'s own plist.
     fn print_for(spec: &DaemonAgentSpec, pid: u32) -> String {
         print_of(&render_daemon_plist(spec), pid)
     }
@@ -4564,7 +4548,8 @@ esac
     }
 
     fn install_run(spec: &DaemonAgentSpec, fake: &mut FakeLaunchctl) -> DaemonRun {
-        install_daemon_agent(spec, 501, &mut |args| fake.run(args), &|_| {})
+        // After a successful fake bootout, the fake process is gone and its lock is free.
+        install_daemon_agent(spec, 501, &mut |args| fake.run(args), &|_| {}, &|_, _| true)
     }
 
     fn install(spec: &DaemonAgentSpec, fake: &mut FakeLaunchctl) -> DaemonOutcome {
@@ -4655,7 +4640,7 @@ esac
         std::thread::sleep(Duration::from_millis(30));
 
         let mut fake = FakeLaunchctl::new(true);
-        fake.print_text = print_for(&spec, EXITED_PID);
+        fake.print_text = print_for(&spec, JOB_PID);
         assert_eq!(
             install(&spec, &mut fake),
             DaemonOutcome::Running { rewritten: false }
@@ -5054,7 +5039,7 @@ esac
         assert_ne!(edited, before);
         std::fs::write(spec.plist_path(), &edited).unwrap();
         let mut fake = FakeLaunchctl::new(true);
-        fake.print_text = print_of(&before, 77);
+        fake.print_text = print_of(&before, JOB_PID);
 
         spec.env = Default::default();
         install(&spec, &mut fake);
@@ -5270,10 +5255,13 @@ esac
         assert_ne!(edited, before, "the fixture must have changed");
         std::fs::write(spec.plist_path(), &edited).unwrap();
         let mut fake = FakeLaunchctl::new(true);
-        fake.print_text = print_of(&before, 77);
+        fake.print_text = print_of(&before, JOB_PID);
 
         spec.env = Default::default();
-        install(&spec, &mut fake);
+        assert_eq!(
+            install(&spec, &mut fake),
+            DaemonOutcome::Running { rewritten: false }
+        );
         let facts = agent_facts(
             &parse_plist(&std::fs::read_to_string(spec.plist_path()).unwrap()).unwrap(),
         );
@@ -5336,7 +5324,7 @@ esac
         spec.env = Default::default();
         let mut as_loaded = spec.clone();
         as_loaded.env = env_of(&[("CSR_NO_DREAMING", "1"), ("CSR_DREAM_THREADS", "2")]);
-        fake.print_text = print_for(&as_loaded, EXITED_PID);
+        fake.print_text = print_for(&as_loaded, JOB_PID);
         assert_eq!(
             install(&spec, &mut fake),
             DaemonOutcome::Running { rewritten: false }
@@ -5356,7 +5344,7 @@ esac
         let mut stale = spec.clone();
         stale.engine = "/opt/csr/old/csr-engine".into();
         let mut fake = FakeLaunchctl::new(true);
-        fake.print_text = print_for(&stale, EXITED_PID);
+        fake.print_text = print_for(&stale, JOB_PID);
         assert_eq!(
             install(&spec, &mut fake),
             DaemonOutcome::Running { rewritten: false }
@@ -5375,7 +5363,7 @@ esac
         let mut without = spec.clone();
         without.env = Default::default();
         let mut fake = FakeLaunchctl::new(true);
-        fake.print_text = print_for(&without, EXITED_PID);
+        fake.print_text = print_for(&without, JOB_PID);
         install(&spec, &mut fake);
         assert!(
             fake.calls.iter().any(|c| c.starts_with("bootout")),
@@ -5394,7 +5382,7 @@ esac
         spec.engine = "/opt/csr/new/csr-engine".into();
 
         let mut fake = FakeLaunchctl::new(true);
-        fake.print_text = print_for(&loaded_as, EXITED_PID);
+        fake.print_text = print_for(&loaded_as, JOB_PID);
         fake.bootout_unloads = false;
         let outcome = install(&spec, &mut fake);
         assert!(
@@ -5549,7 +5537,7 @@ esac
         );
         let before = std::fs::read_to_string(&theirs).unwrap();
         let mut fake = FakeLaunchctl::new(true);
-        fake.print_text = print_of(&before, 77);
+        fake.print_text = print_of(&before, JOB_PID);
         fake.only_label = Some("me.csr".into());
         let run = install_run(&spec, &mut fake);
         assert_eq!(run.outcome, DaemonOutcome::KeptExisting);
@@ -5602,7 +5590,7 @@ esac
 
         // ... but our own agent being loaded is the normal case, lock or not.
         let mut fake = FakeLaunchctl::new(true);
-        fake.print_text = print_for(&spec, EXITED_PID);
+        fake.print_text = print_for(&spec, JOB_PID);
         install(&agent_spec(home.path()), &mut FakeLaunchctl::new(false));
         assert_eq!(
             install(&spec, &mut fake),
@@ -5622,7 +5610,7 @@ esac
             &["/usr/local/bin/csr-engine", "daemon"],
         );
         let mut fake = FakeLaunchctl::new(true);
-        fake.print_text = print_for(&spec, EXITED_PID);
+        fake.print_text = print_for(&spec, JOB_PID);
         let run = install_run(&spec, &mut fake);
         assert_eq!(run.outcome, DaemonOutcome::Running { rewritten: false });
         assert_eq!(run.label, DAEMON_LABEL);
@@ -5710,8 +5698,8 @@ esac
         let spec = agent_spec(home.path());
         install(&spec, &mut FakeLaunchctl::new(false));
         let mut fake = FakeLaunchctl::new(true);
-        fake.print_text = print_for(&spec, EXITED_PID);
-        assert_eq!(install_run(&spec, &mut fake).previous_pid, Some(EXITED_PID));
+        fake.print_text = print_for(&spec, JOB_PID);
+        assert_eq!(install_run(&spec, &mut fake).previous_pid, Some(JOB_PID));
         assert_eq!(
             install_run(&spec, &mut FakeLaunchctl::new(false)).previous_pid,
             None
