@@ -28,6 +28,6 @@ Self-Reflect complements herdr and T3 Code. Use them together.
 - **With herdr:** the Self-Reflect pane opens beside your session in herdr. See [Choose your view](#/docs/companion-views).
 - **With T3 Code:** T3 Code hosts the session; Self-Reflect keeps the record of the sessions you run in a terminal.
 
-"Not documented" means we did not find it in that project's own docs. It does not mean the project lacks it.
+"Not documented" means we did not find it in that project's README or docs. It does not mean the project lacks it.
 
-Sources, read 6 December 2026: the [herdr README](https://github.com/herdrdev/herdr) and the T3 Code docs.
+Sources, read 6 December 2026: for herdr, its [README](https://github.com/herdrdev/herdr) only; for T3 Code, its docs.

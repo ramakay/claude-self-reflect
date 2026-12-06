@@ -46,7 +46,7 @@ With `CSR_DREAM_THREADS=1`, the daemon's dream cycle also runs a `claude -p` ext
 | Dreams row in `/config` | No companion looks; the daemon's git check keeps running |
 | `CSR_NO_AI_NARRATIVES=1` | No model calls for dreams (dream threads, strategy dreams, backfill). The local git check and the companion's looks keep running |
 
-The daemon reads `CSR_NO_DREAMING` from its launchd agent. Setup copies the `CSR_*` variables of the shell it runs in into that agent, so run setup again after you set it. See [Features](#/docs/features) for the full rule.
+`CSR_NO_DREAMING=1` stops the daemon's dream cycle and the companion's looks, even when Dreams is on in `/config`; the panes, `/csr dreams` and the status text then say dreams are stopped. The companion reads the variable from the environment Claude Code runs in, so it takes effect when Claude Code starts again. The daemon reads it from its launchd agent, and setup copies the `CSR_*` variables of the shell it runs in into that agent, so run setup again after you set it. See [How the companion thinks](#/docs/how-the-companion-thinks).
 
 ## Where it works
 
