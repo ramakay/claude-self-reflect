@@ -3326,7 +3326,7 @@ fn the_api_credit_row_is_drawn_on_owner_usage() {
                 .and_then(|d| d.credit_row.clone());
             assert!(
                 row.as_deref()
-                    .is_some_and(|r| r.starts_with("API credit $29.23 left by ledger")),
+                    .is_some_and(|r| r.starts_with("API lanes $29.23 left")),
                 "35x{rows} {theme:?}: credit row {row:?}; cards {:?}; scale {}",
                 title_rows(&shot),
                 shot.scale

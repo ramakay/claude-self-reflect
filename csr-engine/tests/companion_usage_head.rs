@@ -6,7 +6,7 @@ use clap::Parser;
 use csr_engine::companion::{
     cli::PaneArgs,
     contract,
-    forecast::{self, record},
+    forecast::record,
     pane::Pane,
     paths::Paths,
     png::compose,
@@ -277,15 +277,20 @@ fn screenshot_readings_give_four_vendor_lines_and_direction_toward_agy() {
     assert!(metrics.overdrawn.is_empty());
     assert_eq!(overlaps(&metrics.text_runs), 0);
     let dash = metrics.dash.as_ref().unwrap();
+    // DESIGN §5 A: the card's headline is the direction alone. The four pace lines under it are
+    // gone; each vendor is a column of the chart with its pace mark (DESIGN §5 C).
     let head_text = dash.headline.as_ref().unwrap().0.clone();
-    assert!(head_text.contains("Claude"));
-    assert!(head_text.contains("Codex"));
-    assert!(head_text.contains("agy Gemini"));
-    assert!(head_text.contains("agy Claude/GPT"));
+    assert!(head_text.contains("Send the bulk to agy"));
     assert!(head_text.contains("95% weekly left"));
+    assert!(!head_text.contains("runs out"));
     assert!(!head_text.contains("7D"));
     assert!(!head_text.contains("5H"));
     assert!(!head_text.contains("CX"));
+    let names: Vec<&str> = dash.limits.iter().map(|l| l.name.as_str()).collect();
+    assert!(dash.limits.iter().any(|l| l.code == "5H"), "{names:?}");
+    for vendor in ["Codex", "agy Gemini", "agy Claude/GPT"] {
+        assert!(names.iter().any(|n| n.starts_with(vendor)), "{vendor}");
+    }
 
     // Text mode (35 cols) also carries all 4 vendor lines and the direction.
     pane.pixels = false;
@@ -296,12 +301,6 @@ fn screenshot_readings_give_four_vendor_lines_and_direction_toward_agy() {
     assert!(text_frame.contains("agy Gemini"));
     assert!(text_frame.contains("agy Claude/GPT"));
     assert!(text_frame.contains("Send the bulk to agy"));
-
-    // Verify exact local clock timestamps appear in the head.
-    let claude_clock = forecast::clock(now + 278_880., now);
-    let codex_clock = forecast::clock(now + 210_120., now);
-    assert!(head_text.contains(&claude_clock));
-    assert!(head_text.contains(&codex_clock));
 }
 
 #[test]
@@ -368,7 +367,8 @@ fn agy_near_limit_directs_work_away_from_agy() {
         .unwrap();
     let hot_title = card_hot["title"].as_str().unwrap();
     assert!(!hot_title.contains("bulk to agy"));
-    assert!(hot_title.contains("tight"));
+    // Fable Table 1 row 46: the words of this variant, a full stop in place of the `;`.
+    assert!(hot_title.contains("Every vendor is near its limit. Hold other work until a reset."));
 }
 
 #[test]
@@ -435,23 +435,20 @@ fn unread_or_unknown_vendor_gets_no_head_line() {
     pane2.enable_cards();
     pane2.frame(35, 30, now);
     set_cell_override(None);
-    let head2 = pane2
+    let dash2 = pane2
         .instrument_metrics
         .as_ref()
         .unwrap()
         .dash
         .as_ref()
-        .unwrap()
-        .headline
-        .as_ref()
-        .unwrap()
-        .0
-        .clone();
-    assert!(head2.contains("Claude"));
-    assert!(head2.contains("Codex"));
+        .unwrap();
+    // DESIGN §5 A: the headline holds no vendor line; Claude and Codex are columns of the chart.
+    let head2 = dash2.headline.as_ref().unwrap().0.clone();
     assert!(!head2.contains("agy Gemini"));
     assert!(!head2.contains("agy Claude/GPT"));
     assert!(!head2.contains("bulk to agy"));
+    assert!(dash2.limits.iter().any(|l| l.code == "5H"));
+    assert!(dash2.limits.iter().any(|l| l.name.starts_with("Codex")));
 }
 
 #[test]
