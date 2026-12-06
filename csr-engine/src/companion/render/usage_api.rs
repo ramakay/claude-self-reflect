@@ -41,7 +41,7 @@ pub(super) fn dollars(x: f64) -> String {
 /// When the credit runs out at the week's pace: an estimate, so it carries the `*`.
 fn runs_out(left: f64, days: f64) -> String {
     if left <= 0. {
-        "used up".into()
+        "credit used up".into()
     } else if days < 1. {
         "runs out in under 1 d*".into()
     } else {

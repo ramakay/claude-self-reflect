@@ -51,7 +51,7 @@ fn milestone_t3_4_the_forecast_plot_draws_each_vendor_to_its_reset() {
     let d = m.dash.as_ref().expect("the dashboard");
     assert_eq!(
         d.forecast,
-        ["Claude → ~71% (est.)", "Gemini → ~96% (est., 1 reading)"],
+        ["Claude → 71%*", "Gemini → 96%* · 1 reading"],
         "{}",
         words(&m)
     );
@@ -69,12 +69,15 @@ fn milestone_t3_4_a_codex_sessions_usage_page_plots_every_vendor_and_says_it_in_
     let all = words(&m);
     assert!(all.contains("Weekly limits"), "{all}");
     assert!(all.contains("Each vendor's week, to its reset"), "{all}");
-    assert!(all.contains("Gemini → ~96% (est., 1 reading)"), "{all}");
+    assert!(all.contains("Gemini → 96%* · 1 reading"), "{all}");
+    assert!(all.contains("after now: * estimate"), "{all}");
     let rows = text_rows(&c, 60, 80, usage(false)).join("\n");
     assert!(
-        rows.contains("Forecast · Claude 45% now → ~71% at its reset"),
+        rows.contains("Forecast · Claude 45% now → 71%* at its reset"),
         "{rows}"
     );
+    // The `*` carries its footnote on the text page too.
+    assert!(rows.contains("* Estimate."), "{rows}");
     assert!(rows.contains("Forecast · Gemini 48% now"), "{rows}");
     // With no series the meters keep the whole card: nothing is plotted, nothing left blank.
     c.figure["series"] = json!([]);
@@ -128,10 +131,13 @@ fn usage_shows_credit_and_monthly_spend_for_claude_and_codex_in_text_and_picture
             assert!(rows.contains("30000 tokens reused (87%)"), "{rows}");
             continue;
         }
+        // A Codex or agy session's page says the API lanes in the same words as the card: the
+        // block's title, legend and figures; the month and the tier cap stay on the Claude
+        // card's tap.
         for output in [rows, words(&picture)] {
-            assert!(output.contains("API credit $12.34"), "{output}");
-            assert!(output.contains("API month $56.78 spent"), "{output}");
-            assert!(output.contains("$123.45 tier cap"), "{output}");
+            assert!(output.contains("API lanes $12.34 left"), "{output}");
+            assert!(!output.contains("API credit"), "{output}");
+            assert!(!output.contains("tier cap"), "{output}");
         }
     }
 }

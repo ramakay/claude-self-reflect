@@ -285,6 +285,16 @@ pub(super) fn api_rows(c: &Composition) -> Vec<String> {
     crate::companion::api_credit::rows(c.credit.as_ref(), c.monthly_api.as_ref())
 }
 
+/// The API lanes' words on every Usage page, in the API block's words: its title, legend and
+/// figures (`usage_api::text_rows`). With no credit on record the card draws no block, so the
+/// month's rows are the only words.
+pub(super) fn api_text(c: &Composition) -> Vec<String> {
+    match &c.credit {
+        Some(credit) => super::dashboard::usage_api::text_rows(credit),
+        None => api_rows(c),
+    }
+}
+
 /// The API credit row as one-line items: its parts (cut at " · ") packed into lines that each
 /// fit `w`, a part never split across two lines. At most `max` lines; a part still wider than
 /// the line ends in "…", and so does the last line when parts were left out.
@@ -396,9 +406,12 @@ pub(super) fn vendor_rows(c: &Composition) -> Option<Vec<String>> {
         contract::headline(c).map(|h| h.0).into_iter().collect()
     };
     rows.push("Context and compaction are available in Claude sessions.".to_string());
-    rows.extend(api_rows(c));
+    rows.extend(api_text(c));
     rows.extend(home_meters::text_lines(c.bridge.card.weekly, None, c.now));
     rows.extend(super::limits_chart::text_lines(&c.figure, c.now));
+    if rows.iter().any(|l| l.contains('*')) {
+        rows.push(super::dashboard::FOOTNOTE.to_owned());
+    }
     Some(rows)
 }
 
@@ -484,7 +497,7 @@ pub(super) fn draw_vendor(
         .floor()
         .max(0.) as usize;
     let (account, rest) = if max >= 2 { (max.min(5), S2) } else { (0, 0.) };
-    let mut api_lines = api_rows(data)
+    let mut api_lines = api_text(data)
         .into_iter()
         .flat_map(|row| credit_lines(f, &row, cap_st, IW, 3))
         .take(account)
@@ -565,18 +578,8 @@ pub(super) fn rows(c: &Composition, cols: usize, open: Open, show_figure: bool) 
     } else {
         contract::headline(c).map_or_else(Vec::new, |(s, _)| wrap(&s))
     };
-    match &c.credit {
-        Some(credit) => {
-            for row in super::dashboard::usage_api::text_rows(credit) {
-                lines.extend(wrap(&row));
-            }
-        }
-        // No credit on record: the card draws no block, so the month's rows are the only words.
-        None => {
-            for row in api_rows(c) {
-                lines.extend(wrap(&row));
-            }
-        }
+    for row in api_text(c) {
+        lines.extend(wrap(&row));
     }
     lines.append(&mut facts);
     if let Some(reuse) = cache_reuse(c) {
