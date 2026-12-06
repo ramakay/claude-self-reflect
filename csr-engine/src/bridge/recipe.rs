@@ -118,7 +118,14 @@ fn backup(source: &Path, dest: &Path) -> Result<()> {
     Ok(())
 }
 
-fn install(r: &Recipe, report: &Report, host: &str, label: &str, dry: bool) -> Result<()> {
+fn install(
+    r: &Recipe,
+    report: &Report,
+    host: &str,
+    label: &str,
+    dry: bool,
+    engine_keep: Option<&Path>,
+) -> Result<()> {
     state::valid_name(label)?;
     ensure!(
         report.tip.len() == 40 && report.tip.bytes().all(|b| b.is_ascii_hexdigit()),
@@ -189,7 +196,21 @@ fn install(r: &Recipe, report: &Report, host: &str, label: &str, dry: bool) -> R
         println!("{} {description} (PID {})", older.len(), older.join(", "));
     }
     staged.as_file().sync_all()?;
-    staged.persist(&target).context("atomic install")?;
+    let stopped = engine_keep
+        .map(crate::setup::install::prepare_install)
+        .transpose()?
+        .flatten();
+    let swapped = staged.persist(&target);
+    if let Some(daemon) = &stopped {
+        gates::output(
+            Command::new("launchctl")
+                .arg("bootstrap")
+                .arg(format!("gui/{}", unsafe { libc::getuid() }))
+                .arg(&daemon.plist),
+        )
+        .context("restart stopped daemon")?;
+    }
+    swapped.context("atomic install")?;
     for (pid, start, argv) in dormant {
         if state::same_process(pid, start, &argv) {
             let pid = i32::try_from(pid)?;
@@ -201,7 +222,16 @@ fn install(r: &Recipe, report: &Report, host: &str, label: &str, dry: bool) -> R
             }
         }
     }
-    gates::output(Command::new(&restart[0]).args(&restart[1..])).context("restart")?;
+    let daemon_restart = restart.get(1).is_some_and(|word| word == "kickstart")
+        && Path::new(&restart[0])
+            .file_name()
+            .is_some_and(|name| name == "launchctl")
+        && stopped
+            .as_ref()
+            .is_some_and(|daemon| restart.last() == Some(&daemon.job));
+    if !daemon_restart {
+        gates::output(Command::new(&restart[0]).args(&restart[1..])).context("restart")?;
+    }
     let deadline = Instant::now() + timeout;
     while !before.is_empty() {
         let now = pane_processes(&r.wait_reload.process)?;
@@ -255,5 +285,12 @@ pub fn run(
         "release report has a different tip or builder"
     );
     let host = if dry { &b.host } else { gates::host(b)? };
-    install(r, &report, host, label.unwrap_or(name), dry)
+    install(
+        r,
+        &report,
+        host,
+        label.unwrap_or(name),
+        dry,
+        (name == "install-csr-engine").then_some(keep),
+    )
 }

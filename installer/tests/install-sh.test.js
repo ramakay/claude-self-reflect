@@ -90,7 +90,9 @@ function buildRelease({ setupWrites, setupRecordsEnv, handoffState, bridgePrompt
   }
   mkdirSync(join(dirs.home, '.claude'));
 
-  let body = '#!/bin/sh\ncase "$1" in\n  --version) echo "csr-engine 10.1.0" ;;\n';
+  let body = '#!/bin/sh\nif [ "$*" = "companion bridge prepare-install" ]; then\n' +
+    '  [ ! -f "$HOME/preflight-fails" ] || exit 1\n  echo fixture.plist\n  exit 0\nfi\n' +
+    'case "$1" in\n  --version) echo "csr-engine 10.1.0" ;;\n';
   if (handoffState || setupRecordsEnv) {
     if (handoffState) assert.match(handoffState, /^(off|on)$/);
     const prompt = bridgePrompt ??
@@ -176,10 +178,7 @@ if [ -n "$out" ]; then cp "$src" "$out"; else cat "$src"; fi
   );
   chmodSync(join(dirs.fakebin, 'curl'), 0o755);
 
-  // install.sh ends with `launchctl kickstart -k` on the user's daemon. The
-  // real one would restart the live csr-engine daemon of whoever runs these
-  // tests, so a stub first on PATH answers instead: `print` says the label is
-  // loaded (so the kickstart path runs), and every call is written to a log.
+  // Capture the restarted fixture job without contacting launchd.
   const launchctlLog = join(root, 'launchctl.calls');
   writeFileSync(
     join(dirs.fakebin, 'launchctl'),
@@ -247,6 +246,17 @@ function stageLeftovers(dir) {
 }
 
 describe('install.sh: staging the binary', { skip: !HAVE_SH && 'no /bin/sh' }, () => {
+  test('failed bridge backup or shutdown preserves the installed binary', () => {
+    const { dirs, launchctlLog } = buildRelease();
+    const dest = join(dirs.installdir, 'csr-engine');
+    writeFileSync(dest, 'old engine');
+    writeFileSync(join(dirs.home, 'preflight-fails'), '');
+    const result = runInstall({ dirs, extraEnv: { CSR_SKIP_SETUP: '1' } });
+    assert.equal(result.status, 1);
+    assert.equal(readFileSync(dest, 'utf8'), 'old engine');
+    assert.deepEqual(launchctlCalls(launchctlLog), []);
+  });
+
   test('a symlinked destination is replaced, and its target is untouched', () => {
     const { dirs } = buildRelease();
     const outside = join(dirs.outside, 'other-install');
@@ -380,8 +390,8 @@ describe('install.sh: activation', { skip: !HAVE_SH && 'no /bin/sh' }, () => {
     // The daemon restart went to the stub, never to the real launchctl.
     const calls = launchctlCalls(rebuilt.launchctlLog);
     assert.ok(
-      calls.some((c) => /^kickstart -k gui\/\d+\/com\.ramakay\.csr-engine\.daemon$/.test(c)),
-      `kickstart was requested through the stub: ${JSON.stringify(calls)}`
+      calls.some((c) => /^bootstrap gui\/\d+ fixture\.plist$/.test(c)),
+      `bootstrap was requested through the stub: ${JSON.stringify(calls)}`
     );
   });
 });

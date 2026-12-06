@@ -20,6 +20,9 @@ pub struct BridgeArgs {
 
 #[derive(Subcommand, Debug)]
 pub enum BridgeCmd {
+    /// Back up the bridge, stop the managed daemon and print its plist for restart.
+    #[command(hide = true)]
+    PrepareInstall,
     /// Verify an exact commit in a fresh Studio worktree and stamp its artifact.
     Verify {
         #[arg(long)]
@@ -161,6 +164,12 @@ fn keep_dir() -> PathBuf {
 pub fn run(args: &BridgeArgs) -> Result<()> {
     let keep = keep_dir();
     match &args.command {
+        BridgeCmd::PrepareInstall => {
+            if let Some(daemon) = crate::setup::install::prepare_install(&keep)? {
+                println!("{}", daemon.plist.display());
+            }
+            Ok(())
+        }
         BridgeCmd::Verify { tip } => super::verify::run(&keep, tip.as_deref()),
         BridgeCmd::Recipe {
             name,
@@ -279,6 +288,33 @@ fn run_room(keep: &std::path::Path, command: &RoomCmd) -> Result<()> {
 }
 
 fn run_status(keep: &std::path::Path, cwd: Option<&std::path::Path>, as_json: bool) -> Result<()> {
+    for (name, message) in [
+        (
+            "bridge-integrity-pending",
+            "Bridge integrity recovery is pending",
+        ),
+        (
+            "bridge.blocked",
+            "Bridge writes stopped after repeated SQLite errors",
+        ),
+    ] {
+        let marker = keep.join(name);
+        if marker.try_exists()? {
+            if as_json {
+                println!(
+                    "{}",
+                    json!({"state":"blocked","blocker":message,"file":marker})
+                );
+            } else {
+                println!("BLOCKER: {message}. See {}", marker.display());
+            }
+            return Ok(());
+        }
+    }
+    let integrity_notice = keep
+        .join("bridge-integrity-blocker.json")
+        .try_exists()?
+        .then_some("Bridge integrity recovery needs attention. A room notice is pending.");
     let enabled = scope::is_enabled(keep);
     let consent = scope::consent_state(keep);
     let kill_switched = scope::kill_switched();
@@ -374,7 +410,7 @@ fn run_status(keep: &std::path::Path, cwd: Option<&std::path::Path>, as_json: bo
     });
 
     if as_json {
-        let out = json!({
+        let mut out = json!({
             "enabled": enabled,
             "consent": consent,
             "kill_switched": kill_switched,
@@ -392,8 +428,14 @@ fn run_status(keep: &std::path::Path, cwd: Option<&std::path::Path>, as_json: bo
             "lead": lead_json,
             "seat": seat_json,
         });
+        if let Some(notice) = integrity_notice {
+            out["integrity_notice"] = json!(notice);
+        }
         println!("{}", serde_json::to_string_pretty(&out)?);
     } else {
+        if let Some(notice) = integrity_notice {
+            println!("BLOCKER: {notice}");
+        }
         println!(
             "CSR live bridge: {} (kill_switch={})",
             if enabled { "on" } else { "off" },

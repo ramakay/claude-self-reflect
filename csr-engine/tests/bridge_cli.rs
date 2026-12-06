@@ -102,7 +102,8 @@ esac"#,
     script(&f.root.join("codesign"), "exit 0");
     script(
         &f.root.join("launchctl"),
-        r#"echo restart >> "$HOME/restarts""#,
+        r#"if [ "$1" = print ]; then echo "Could not find service" >&2; exit 113; fi
+echo restart >> "$HOME/restarts""#,
     );
     script(
         &f.root.join("ps"),

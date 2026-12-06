@@ -253,11 +253,9 @@ function runOrExplainActivation(destPath, pathBinary) {
   console.log('\n  \x1b[32mDone. Restart Claude Code to activate.\x1b[0m\n');
 }
 
-// --- Stale-process report + daemon restart (gap-G2 spec 2e) ---
+// --- Stale-process report (gap-G2 spec 2e) ---
 
-const DAEMON_LABEL = 'com.ramakay.csr-engine.daemon';
-
-function reportStaleAndKickstart(binaryPath) {
+function reportStale(binaryPath) {
   try {
     // `status --stale` is a DB-free fast path (run-registry read + a
     // liveness check per pid, milliseconds) — NOT the full `status`, whose
@@ -290,22 +288,6 @@ function reportStaleAndKickstart(binaryPath) {
     console.log('  could not determine stale processes');
   }
 
-  if (platform() !== 'darwin') return;
-  try {
-    execFileSync('launchctl', ['print', `gui/${process.getuid()}/${DAEMON_LABEL}`], {
-      stdio: ['ignore', 'ignore', 'ignore'],
-    });
-  } catch {
-    return; // daemon label not loaded — nothing to restart
-  }
-  try {
-    console.log(`  Restarting daemon (${DAEMON_LABEL}) to pick up the new build...`);
-    execFileSync('launchctl', ['kickstart', '-k', `gui/${process.getuid()}/${DAEMON_LABEL}`], {
-      stdio: ['ignore', 'ignore', 'inherit'],
-    });
-  } catch {
-    console.log('  launchctl kickstart failed; restart the daemon manually.');
-  }
 }
 
 // --- Shadowed installation detection ---
@@ -414,13 +396,20 @@ async function main() {
     }
 
     // Staged rename, never a write through the destination — see installBinary.
-    installBinary(binaryPath, destPath);
+    const plist = execFileSync(binaryPath, ['companion', 'bridge', 'prepare-install'], {
+      encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'],
+    }).trimEnd();
+    try {
+      installBinary(binaryPath, destPath);
+    } finally {
+      if (plist) execFileSync('launchctl', ['bootstrap', `gui/${process.getuid()}`, plist], { stdio: 'inherit' });
+    }
 
     console.log(`  \x1b[1;32mInstalled:\x1b[0m ${destPath}`);
 
     warnAboutStaleCopies(destPath, pathBinary);
     runOrExplainActivation(destPath, pathBinary);
-    reportStaleAndKickstart(destPath);
+    reportStale(destPath);
 
     if (pythonSignals.length > 0) {
       console.log('  Old Python stack can be cleaned up:');

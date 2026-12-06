@@ -373,7 +373,16 @@ download_and_install() {
     chmod 700 "$STAGE_DIR"
     cat "$BINARY_PATH" > "${STAGE_DIR}/${BINARY_NAME}"
     chmod 755 "${STAGE_DIR}/${BINARY_NAME}"
-    mv -f "${STAGE_DIR}/${BINARY_NAME}" "${INSTALL_DIR}/${BINARY_NAME}"
+    # Ask the verified incoming engine so upgrades from older releases are covered.
+    STOPPED_PLIST="$("${STAGE_DIR}/${BINARY_NAME}" companion bridge prepare-install)" ||
+        err "Bridge backup or daemon shutdown failed before install"
+    swap_status=0
+    mv -f "${STAGE_DIR}/${BINARY_NAME}" "${INSTALL_DIR}/${BINARY_NAME}" || swap_status=$?
+    if [ -n "$STOPPED_PLIST" ]; then
+        launchctl bootstrap "gui/$(id -u)" "$STOPPED_PLIST" ||
+            err "Could not restart daemon from $STOPPED_PLIST"
+    fi
+    [ "$swap_status" -eq 0 ] || err "Could not replace $BINARY_NAME"
     rmdir "$STAGE_DIR"
     STAGE_DIR=""
 
@@ -382,7 +391,7 @@ download_and_install() {
 
 # --- Report stale processes + restart the daemon (gap-G2 spec 2e) ---
 
-report_stale_and_kickstart() {
+report_stale() {
     # `status --stale` is a DB-free fast path (run-registry read + a
     # liveness check per pid, milliseconds) — NOT the full `status`, whose
     # SQLite gather measured 8-31s on a 563k-chunk corpus under load
@@ -404,11 +413,6 @@ report_stale_and_kickstart() {
         warn "could not determine stale processes"
     fi
 
-    DAEMON_LABEL="com.ramakay.csr-engine.daemon"
-    if command -v launchctl >/dev/null 2>&1 && launchctl print "gui/$(id -u)/${DAEMON_LABEL}" >/dev/null 2>&1; then
-        info "Restarting" "daemon (${DAEMON_LABEL}) to pick up the new build..."
-        launchctl kickstart -k "gui/$(id -u)/${DAEMON_LABEL}" 2>/dev/null || warn "launchctl kickstart failed; restart the daemon manually."
-    fi
 }
 
 # --- Ensure PATH ---
@@ -821,7 +825,7 @@ build, so the engine cannot be built for this platform either."
     resolve_source
     download_and_install
     verify
-    report_stale_and_kickstart
+    report_stale
     check_path
     check_shadow
 
