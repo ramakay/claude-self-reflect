@@ -2,6 +2,17 @@
 title: What we're working on
 ---
 
+## Coming in 10.1.5: Continuity
+
+Two tracks. Neither has shipped.
+
+- **Recall.** Exact words find a session today. A description in other words often does not. Continuity works on that first.
+- **The same in every agent.** You switch between Claude Code, Codex and agy. Today the recap and the prompt context are Claude Code only. Continuity works on what the other two see.
+
+We put numbers on this page when we have them.
+
+## Known gaps in 10.1.0
+
 Seven things in 10.1.0 are not where we want them. Each one has a measured number, a target and the work under way. All measurements are from 2026-11-18 on one real install: 1,083,965 chunks across 6,322 conversations and 345 projects, read with the installed `csr-engine 10.1.0`. They are single readings on one machine, not benchmarks. "Not measured yet" means we have no number and are not guessing.
 
 | Item | Measured 2026-11-18 | Target |
@@ -74,6 +85,25 @@ Three tools return less than their names promise: `csr_code_graph`, `csr_search_
 - **Measured:** not measured yet.
 - **Target:** each returns a non-empty answer with receipts on a 10-query test set.
 - **Doing:** writing the test set and deepening the three tools.
+
+## Help wanted
+
+Every result so far comes from one person's history. An outside run is the most useful thing you can send.
+
+| Item | What would help |
+|---|---|
+| Someone else's history | Rerun the T3 and T4 kits in `csr-engine/eval-kit/` on another corpus and publish the queries, labels and scores. |
+| A public contamination fixture | E3 used one dose on a private corpus. A rerunnable fixture with several doses and paraphrased re-asks would let others test it. |
+| Recovery after compaction, in real use | Deleted transcripts stay readable, but agents rarely call `csr_transcript` after a compaction. Resume the same task with and without it. |
+| Paraphrased questions | Verbatim recall is near ceiling; paraphrase recall is weak. A fresh query set and a ranking change that clears a stated bar. |
+| Staleness benchmark | T4 needs a held-out tag with a change that was later restored. |
+| Lost and found, Same page | Both are built; neither has a labelled accuracy set yet. |
+
+Work only in a throwaway environment (a Linux container, a VM or a CI runner); on macOS, setup also installs a launch agent. Read `docs/plans/annaswamy-2026-evaluating-self-recording-agents.pdf` and `csr-engine/eval-kit/README.md` first. Before you measure, write down the question, the metric, the control and the bar that would count as a pass. Report the corpus, the bar, the result, what failed and the exact commands. A null or a loss is a useful result. Never invent a number.
+
+No corpus of your own? Two public, MIT-licensed sets of Claude Code transcripts are on Hugging Face (`armand0e/claude-fable-5-claude-code`, `crispwisp/wisp-claude-code-sessions`). Both helped fine-tune the shipped reranker (see `csr-engine/assets/models/ettin-tuned-run2/NOTICE`), so use them to try the harness, not to score retrieval.
+
+[Open an issue](https://github.com/ramakay/claude-self-reflect/issues/new) or [start a discussion](https://github.com/ramakay/claude-self-reflect/discussions).
 
 ## How we measure
 

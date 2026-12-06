@@ -2,7 +2,20 @@
 title: The Companion pane
 ---
 
-The Companion pane sits beside your session. It shows what Self-Reflect knows, what each vendor has left, and who is working in the room. See [Choose your view](#/docs/companion-views) for setup, and [How the companion thinks](#/docs/how-the-companion-thinks) for how the dreamer runs.
+## See where the work stands.
+
+In herdr, a pane opens beside your session. In any terminal, type `/csr` in Claude Code. It shows context, active agents, weekly limits, and what Self-Reflect told Claude.
+
+![The whole pane in herdr, top to bottom: the dreamer, Same page?, a proposal, Lost and found, where the work stands, usage pace and the context gauge](images/pane-full-10.webp)
+
+What you see, top to bottom:
+
+- **The masthead:** the session's name, its context use, and who else is in the room.
+- **The cards:** the dreamer's last look, asks Claude may have missed, proposals, and threads left open.
+- **Where the work stands:** what got done, what runs now, what is next, and what blocks it.
+- **Usage and context:** each vendor's weekly limit with a forecast to its reset, and what fills the context window.
+
+Claude Code is the pane's host. In herdr, Codex and agy sessions get a pane too. See [Choose your view](#/docs/companion-views) for setup, and [How the companion thinks](#/docs/how-the-companion-thinks) for how the dreamer runs.
 
 ## Masthead
 
@@ -10,7 +23,6 @@ Every page in the pane starts with a two-row header. A short pane (under 1,000 l
 
 ### Row 1: session name and context
 
-- **Name size.** The session name draws at 22.5 pt in full rows, 17 pt on small rows, and 12.5 pt in a short pane's one-line header.
 - **Session work names.** Sessions without an explicit `/rename`, a user-set Claude registry name, a Codex `thread_name`, or an `agy` title get a short display name (2 to 4 words, sanitized, at most 48 characters) from the dreamer's existing look. This uses no extra model call. Explicit renames and titles always win.
 - **Held names.** The first dreamer name shows after one look. After that, a new name replaces the shown one only when it changes more than half of the words, two consecutive looks agree on it, and those two looks are at least 30 minutes apart and at least 30 minutes after the shown name. A denied look keeps the last name.
 - **Address.** When the work name differs from the session's address (for example `csr-engine-50`), the address sits after it in quiet text when it fits. Display names never replace real addresses in `SendMessage` or `csr-engine companion bridge team`.
@@ -113,6 +125,20 @@ After silent faults, **Needs you** shows up to the 3-item cap in this order:
 - **Bridge headers.** Both the Home Bridge card and the Bridge page (`g`) headers count workers by vendor (`Claude 0 · Codex 1 · API 1 · agy 0`, omitting `API` when unconfigured). Each header then shows asks (`· N for Claude` on Home; `· N waiting for you` on the Bridge page).
 - **Bridge page.** Groups load-balancer, route, hand-off, week-left, run, and unattached context-window lines into one compact routing card. Subagents draw as branch rows under their parent and fold out 2 minutes after finishing. Runs whose process died clear `working` and show `lost · last seen <age> ago`, or `<state> · ended <age> ago` when an ended run still holds an open turn.
 
+## Pages behind the cards
+
+See what Claude did, exactly what Self-Reflect told it, and what it suggests you keep.
+
+- **Monologue** (`t`): the session thinking out loud, one row per event. *Left open* marks a thread that never finished; it comes back in Lost and found. *Delegated* and *heard back* pair up: work Claude sent to a worker, and the answer coming home.
+- **What CSR told Claude**: every block Self-Reflect put in front of Claude this run, and its size. Claude reads it as history, not as tasks. `r` resumes from it, `c` copies it. It opens from the "CSR handed over" row.
+- **Should be a skill, memory or tool** (`o`): something you keep asking for, and where it belongs. The evidence is your own words. `s` sends it to Claude, `x` hides it.
+
+![The Monologue page](images/pane-monologue-10.webp)
+
+![What CSR told Claude](images/pane-told-claude-10.webp)
+
+![A proposal to save a memory, with the evidence and the send, copy and hide keys](images/pane-proposal-10.webp)
+
 ## Keys
 
 | Key | Action |
@@ -129,3 +155,7 @@ After silent faults, **Needs you** shows up to the 3-item cap in this order:
 | `e` / `n` | Expand folded cards / step to the next folded card |
 | `b` | Switch light or dark theme |
 | `q` / `Esc` | Close the open sheet or pane |
+
+## Reference
+
+- **Name size.** The session name draws at 22.5 pt in full rows, 17 pt on small rows, and 12.5 pt in a short pane's one-line header.

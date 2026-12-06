@@ -6,17 +6,17 @@ title: Quick Start
 
 ## Your First Search
 
-Open Claude Code and ask:
+Open Claude Code, Codex or agy and ask:
 
 > "What did we work on recently?"
 
-Claude uses `get_recent_work` to show recent sessions grouped by project.
+The agent uses `get_recent_work` to show recent sessions grouped by project.
 
 ## Search Past Conversations
 
 > "Have we dealt with Docker memory issues before?"
 
-Claude uses `csr_reflect_on_past` for semantic search across all history.
+The agent uses `csr_reflect_on_past` for semantic search across all history.
 
 ## Search by File
 

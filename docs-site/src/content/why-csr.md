@@ -4,7 +4,7 @@ title: Why Self-Reflect?
 
 ## Claude looking back at its own work
 
-Claude Code starts every session cold. What it decided last week, why a function looks the way it does, which fix was tried and dropped: none of that is in front of it unless something puts it there.
+Claude Code starts every session cold. What it decided last week, why a function looks the way it does, which fix was tried and dropped: none of that is in front of it unless something puts it there. So do Codex and agy. They get the same MCP tools to look back, and a room brief at their first prompt.
 
 Self-Reflect lets Claude reflect on its own work. It reads the record of past sessions and answers questions such as:
 
@@ -13,6 +13,10 @@ Self-Reflect lets Claude reflect on its own work. It reads the record of past se
 - Did a commit make an earlier conclusion obsolete?
 
 To do that, Self-Reflect keeps a local index of your sessions. That index is infrastructure. The point is what Claude can do with it. See [Features](#/docs/features) for the full list.
+
+## An engine that checks, a Claude that looks back
+
+Self-Reflect joins two parts. The engine is deterministic Rust: the same input gives the same output. It does the indexing, the search, the git checks, the code map and the sanitizer, and hands back facts with receipts. Claude does the reflecting: the recap, dreams, lessons that become CLAUDE.md lines, and how Claude read you. Each part checks the other. A dream says a conclusion still holds; the engine checks it against git, and if the code changed, it flags the conclusion with the commit that changed it. No model makes that check.
 
 ## Single binary
 
@@ -40,11 +44,11 @@ A 3-layer pipeline improves what Claude can find:
 
 ## Every project, one index
 
-All your Claude Code projects are indexed automatically. A solution from one project can surface in another. There is no per-project configuration.
+All your Claude Code projects and Codex sessions are indexed automatically. agy sessions join when they work in a project CSR knows. A solution from one project can surface in another. There is no per-project configuration.
 
 ## Privacy
 
-Search, storage and embeddings run on your machine. There are no accounts and no telemetry. The first run downloads the embedding model. A few features call a model through your own Claude Code login, and each has an off switch. See [Privacy & Security](#/docs/privacy).
+Search, storage and embeddings run on your machine. There are no accounts and no telemetry. The first run downloads the embedding model. A few features call a model through your own Claude Code login, and each has an off switch. One opt-in reader runs a Gemini model through agy instead. See [Privacy & Security](#/docs/privacy).
 
 ## Consent first
 

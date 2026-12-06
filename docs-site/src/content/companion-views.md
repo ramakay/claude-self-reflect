@@ -57,6 +57,14 @@ Use herdr if you want the companion on screen all the time, with the full cards.
 
 `/csr` in herdr closes any older `CSR` pane in the same tab and opens a fresh one, so the pane always follows the session you typed it in. Its answer reads `CSR pane opened beside this one`.
 
+### Why herdr
+
+herdr is a terminal workspace manager for AI coding agents. Claude Code runs in one pane; the companion runs in the pane beside it and never covers it. herdr tells the pane when you look at it, so a resting pane wakes at once. The pane rests only when herdr says Claude is idle and unfocused. The pane draws charts and cards as pictures, and herdr shows them in the split.
+
+### Without herdr
+
+Recall, the recap, dreams and all 16 MCP tools work the same. Type `/csr` to open the panel. In a narrower window, a one-line notice says the panel is ready. herdr adds the live pane beside Claude, with the picture cards.
+
 ## Check which view is active
 
 - Type `/csr`. The answer says `CSR pane opened beside this one` in herdr, and `CSR pane opened` for the in-Claude panel.

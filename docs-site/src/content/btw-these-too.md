@@ -18,7 +18,7 @@ Smaller features that ship in this release. Each line says what you get.
 
 ## It keeps what Claude Code throws away
 
-- **Transcript mirror:** a scrubbed, zstd-compressed copy of every main and subagent transcript, kept after Claude Code deletes the original. Manage it with `csr-engine mirror sync|status|purge --yes`.
+- **Transcript mirror:** a scrubbed, zstd-compressed copy of every main and subagent transcript, kept after Claude Code deletes the original. Codex and agy sessions are kept the same way. Manage it with `csr-engine mirror sync|status|purge --yes`.
 - **Queued prompts:** what you type while Claude is still busy is indexed and searchable like any other prompt.
 - **Codex sessions:** if `~/.codex/sessions` exists, your Codex work is searchable next to Claude's. Nothing to set up.
 - **Memory file catalogue:** CSR knows which Claude memory files exist (metadata only, never embedded).

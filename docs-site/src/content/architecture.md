@@ -4,7 +4,7 @@ title: Architecture
 
 ## Overview
 
-CSR is a single Rust binary of about 138 MB. Storage, search, embeddings, the MCP server, the hooks, enrichment and the companion all run from it. No database servers, no containers, no network services. Claude Code starts the MCP server and the hooks as `csr-engine` processes. The one long-running process is `csr-engine daemon`. On macOS `csr-engine setup` installs it as a launchd agent and starts it (`CSR_NO_DAEMON=1` skips that; `scripts/launchd/` holds a template for doing it by hand). Hooks and the MCP server still work without it, with less: see "The daemon" below.
+CSR is a single Rust binary of about 138 MB. Storage, search, embeddings, the MCP server, the hooks, enrichment and the companion all run from it. No database servers, no containers, no network services. Claude Code starts the MCP server and the hooks as `csr-engine` processes. Codex and agy start the same MCP server and their own Bridge hooks. The one long-running process is `csr-engine daemon`. On macOS `csr-engine setup` installs it as a launchd agent and starts it (`CSR_NO_DAEMON=1` skips that; `scripts/launchd/` holds a template for doing it by hand). Hooks and the MCP server still work without it, with less: see "The daemon" below.
 
 ![CSR architecture: JSONL transcripts are imported, embedded locally and stored in SQLite with an HNSW index; the daemon enriches, the MCP server (16 tools) serves searches, and eight hooks on seven events inject and record context](images/system-map-10.svg)
 
@@ -17,6 +17,7 @@ CSR is a single Rust binary of about 138 MB. Storage, search, embeddings, the MC
 | `~/.claude/tasks/<session>/` | the Stop hook | the session's todos and outcome. A finished task that matches a still-open item becomes a proposal; `csr_resolve` closes it. |
 | `~/.claude/plans/*.md` | the daemon, every 30 minutes | plan chunks (`source='plan'`), linked to the conversation that wrote them when the match is clear |
 | `~/.codex/sessions/**/rollout-*.jsonl` | the daemon, every 30 minutes, when Codex is installed (`CSR_NO_CODEX_IMPORT=1` stops it) | Codex chunks (`source='codex_rollout'`) |
+| `~/.gemini/antigravity-cli/conversations/*.db` | the daemon's watcher, when agy is installed | a scrubbed mirror copy; chunks when the session is in the Bridge or its workspace is a project CSR indexes |
 | `~/.claude/history.jsonl` | the daemon, every 10 minutes | the session registry only. Never embedded, never injected. |
 | `~/.claude/projects/*/memory/*.md` | the daemon, every 30 minutes (`CSR_NO_MEMORY_REGISTRY=1` stops it) | names and metadata only. The content is never embedded or injected. |
 
@@ -84,7 +85,7 @@ Single database at `~/.claude-self-reflect/csr-engine.db`. Thread-safe via `Mute
 Stores: conversation chunks, vector embeddings, reflections (stored insights), enrichment state, retrieval events (for TAD scoring), import deduplication state.
 
 ### MCP Server (`src/mcp/`)
-Built on rmcp. Exposes 16 tools via Model Context Protocol. With the Bridge on, it lists 5 more. Runs as a stdio server that Claude Code starts on demand. The MCP server opens no port. The optional `csr-engine daemon` does background work and hosts the loopback-only dream journal.
+Built on rmcp. Exposes 16 tools via Model Context Protocol. With the Bridge on, it lists 5 more. Runs as a stdio server that Claude Code, Codex, or agy (with the Bridge on) starts on demand. The MCP server opens no port. The optional `csr-engine daemon` does background work and hosts the loopback-only dream journal.
 
 ### Enrichment Pipeline (`src/extraction/`)
 Three-layer progressive enrichment. Each layer supersedes the previous in the search index:

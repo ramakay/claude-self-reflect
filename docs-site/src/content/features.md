@@ -26,32 +26,15 @@ If Claude Code renames an internal format, the `aux.schema_misses` field of the 
 
 ## Recap at session start
 
-On startup and resume, SessionStart injects one short paragraph, but only when the last session left evidence: intent, what got done, what was settled, what is open and the next step. Each clause drops when there is no evidence. `Next:` is never invented. This path makes no model call. With no evidence, the older `CSR CONTINUUM` and `LAST` lines appear instead.
-
-A separate learnt line lists what Self-Reflect stored for the previous session: notes, verdicts you confirmed and anchors a commit retired.
-
-`CSR_NO_RECAP=1` turns the recap off.
+When the last session left evidence, the next one opens with one paragraph: what got done, what was settled, what is open. No model writes it. See [Recap](#/docs/recap).
 
 ## Dreams
 
-Dreaming runs in the background and is on by default. A dream checks old conclusions against your git history. When a conclusion no longer holds, search marks it `[stale anchor]` or `[evolved]` and cites the commit.
-
-- `CSR_NO_DREAMING=1` stops the daemon's dream cycle and the companion's looks, even when Dreams is on in `/config`. The Dreams row in `/config` stops the companion's looks only. With the variable set, the panes, `/csr dreams` and the status text say that dreams are stopped, with the row on or off. The terminal pane and the status text say it from the session's first usage report on. The companion reads the variable from the environment Claude Code runs in. The daemon reads it from its launchd agent, and setup copies the `CSR_*` variables of the environment it runs in into that agent, so a variable you export in a running session does not reach the companion until Claude Code starts again, and it does not reach an installed daemon until you run setup again.
-- `CSR_DREAM_INTERVAL_SECS` changes the six-hour default.
-- `csr-engine dreams` prints this week's dream for each project. `csr-engine dream` runs one cycle.
-
-Dream threads call a model through your own Claude Code login. See [Installation](#/docs/installation) for what calls `claude -p` and how to switch each caller off.
+While you are away, the daemon checks old conclusions against git and marks the ones the code moved past, with the commit. See [Dreams](#/docs/dreams).
 
 ## Receipts and compaction
 
-Claude Code compacts long sessions. Self-Reflect keeps what compaction drops.
-
-- PreCompact refreshes the recap anchor. PostCompact stores Claude Code's own compaction summary once, as derived context.
-- After a compact, SessionStart shows a compact receipt.
-- `csr_transcript` reads a past or deleted session: compact receipts, prompts, tools, files, errors, slices and grep.
-- `csr-engine mirror` keeps scrubbed, compressed copies of your transcripts after Claude Code deletes the originals.
-
-The recap states a clause only when it has evidence for it. Dream notes in search results cite the commit behind them.
+After a compaction, a receipt points Claude to the turns the summary replaced, and `csr_transcript` reads them, even after the original is deleted. See [Read back](#/docs/transcripts).
 
 ## Code map
 
@@ -59,11 +42,15 @@ The recap states a clause only when it has evidence for it. Dream notes in searc
 
 ## Companion pane
 
-The companion plugin shows what Self-Reflect handed Claude and which code changed since your past sessions. It needs Claude Code 2.1.296 or later. Inside the [herdr](https://herdr.dev) terminal multiplexer it is a pane beside the session that opens by itself. Without herdr it is a panel inside Claude Code that you open with `/csr`. `csr-engine setup` installs the plugin after you confirm. `csr-engine setup --no-companion` skips it. See [Choose your view](#/docs/companion-views). For what starts a dream look, what it costs and how to stop it, see [How the companion thinks](#/docs/how-the-companion-thinks).
+A pane beside the session in herdr, or a panel inside Claude Code with `/csr`: context, active agents, weekly limits, and what Self-Reflect told Claude. See [The Companion pane](#/docs/companion) and [Choose your view](#/docs/companion-views).
 
 ## The Bridge
 
-Claude Code, Codex and Antigravity can pass short notes to each other through one local store. A note reaches an agent that is already working, and never wakes an idle one. It is off until you turn it on. See [The Bridge](#/docs/bridge).
+Claude Code, Codex and Antigravity sessions in one repo share a room with a lead, and pass short notes through one local store. It is on by default since 10.1.3; `csr-engine companion bridge off` turns it off. See [The Bridge](#/docs/bridge).
+
+## Codex and agy read the same history
+
+Setup registers the same MCP server with Codex when Codex is installed, and with agy when the Bridge is on, so Claude Code, Codex and agy can ask why code exists, record a verified verdict, read original turns, or see what a session learned.
 
 ## MCP tools and hooks
 

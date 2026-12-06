@@ -4,6 +4,14 @@ title: Changelog
 
 Release notes for 10.1.4, 10.1.3 and 10.1.2. Older releases are in the [full CHANGELOG.md on GitHub](https://github.com/ramakay/claude-self-reflect/blob/main/CHANGELOG.md).
 
+## In short
+
+- 10.1.4: the Bridge lead keeps the lead for one prompt-cache lease, and only lead-class models can hold it.
+- 10.1.4: the pane names sessions with a held work name and opens Where the work stands on `N`.
+- 10.1.4: API lanes run headless Claude workers on API credit, with the balance on Home.
+- 10.1.3: the Bridge is on by default for Claude Code, Codex and agy, with a lead at the root of the room.
+- 10.1.3: Codex and agy sessions are kept in the transcript mirror.
+
 ## [10.1.4] - 2026-12-06
 
 Lead leases and elections for the Bridge, first-call enrollment for Codex app-server threads, a multi-vendor Usage headline, dreamer-given session names, and reliability fixes for the Bridge card and release workflow. There is no data migration. Upgrade as for any release (`npm install -g claude-self-reflect` then `claude-self-reflect setup`, or run `scripts/install.sh` again), then restart Claude Code; restart open Codex and agy sessions so they pick up the new engine.

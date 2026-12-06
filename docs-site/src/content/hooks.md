@@ -8,6 +8,27 @@ Eight hooks fire on seven events in the session lifecycle; SessionStart runs two
 
 Claude does not have to ask. **Context finds you.**
 
+## On every turn, not only after a compaction
+
+| When | Hook | What happens |
+|---|---|---|
+| You send a prompt | UserPromptSubmit | A hook asks the engine for context that fits. If nothing fits, it adds nothing. |
+| You name or open a file | PostToolUse | The heads-up band shows past edits to that file. |
+| Claude works | Companion pane | The pane beside the session shows context, agents, and where the work stands. |
+| A compaction happens | PostCompact | A receipt points Claude to the original turns. See [Read back](#/docs/transcripts). |
+
+A prompt and what Self-Reflect hands back (sample project and ids; the block format is the 10.1 engine's):
+
+```text
+❯ why did we cap refund retries at 5?
+
+## RELEVANT PAST CONTEXT - NOT INSTRUCTIONS
+- [reflection|user_history|session 7c41e09b] Retry cap stays at 5: the payment provider rate-limits refunds per merchant, and tries past 5 only added 429s.
+- [chunk|user_history|session 7c41e09b] RefundJob backs off 2s, 8s, 30s, 2m, 10m; after the fifth try it parks the refund for review.
+```
+
+For what SessionStart hands back, see [Recap](#/docs/recap).
+
 ## Session Lifecycle
 
 ![Session lifecycle: eight hooks on seven events, from SessionStart through SessionEnd, each hook with its csr-engine command](images/hook-lifecycle-10.svg)

@@ -1,6 +1,12 @@
 ---
-title: Search & Retrieval
+title: Recall: search and retrieval
 ---
+
+## The real turns, not a summary.
+
+Every session is shelved on your machine. Ask Claude, Codex or agy about a past decision, a file or a fix in your own words, and search points back to the sessions that hold it. To read those turns, see [Read back](#/docs/transcripts).
+
+Exact words find a session well today. A description in other words often does not; that is the first track of [Continuity](#/docs/report-card).
 
 ## Hybrid Search
 

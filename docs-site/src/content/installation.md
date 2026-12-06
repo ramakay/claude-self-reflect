@@ -17,7 +17,7 @@ No Docker, no API keys, and no Node, TypeScript or Python at run time: the compa
 curl -fsSL https://raw.githubusercontent.com/ramakay/claude-self-reflect/main/scripts/install.sh | sh
 ```
 
-Downloads the binary (SHA256-verified) and then **asks before activating**. Setup, which imports conversations, registers the MCP server, installs all 8 hooks on 7 events, installs the csr-companion plugin and, on macOS, installs and starts the background daemon, only runs after you confirm at the prompt. With the Bridge on, it also adds hooks to Codex and agy.
+Downloads the binary (SHA256-verified) and then **asks before activating**. Setup, which imports conversations, registers the MCP server with Claude Code (and with Codex when Codex is installed), installs all 8 hooks on 7 events, installs the csr-companion plugin and, on macOS, installs and starts the background daemon, only runs after you confirm at the prompt. With the Bridge on, it also adds Codex and agy hooks and registers the MCP server with agy.
 
 Non-interactive installs (CI, scripts) never activate automatically. Control the behavior with:
 
@@ -85,7 +85,7 @@ After the other steps succeed, setup installs csr-companion, under the same cons
 csr-engine status
 ```
 
-Then restart Claude Code and try: "What did we work on recently?"
+Then restart Claude Code and any open Codex or agy sessions, and try: "What did we work on recently?"
 
 ## Platform Support
 
@@ -128,15 +128,16 @@ csr-engine uninstall --yes --purge-mirror # delete the data folder and the mirro
 
 It removes CSR's hooks from `~/.claude/settings.json` (your other hooks stay; a `settings.json.csr-uninstall-<time>` backup is written first), the `claude-self-reflect` MCP entry (and any project-scoped entry of that name, through `claude mcp remove -s local` run from the project folder), the companion plugin and its cache under `~/.claude/plugins/cache/claude-self-reflect`, the launch agent `setup` wrote (a plist you wrote yourself is left alone), and the npm global package `claude-self-reflect` when `npm ls -g` lists it. Your data is kept by default: `~/.claude-self-reflect/` (database, settings, the transcript mirror) stays, and its path and size are printed with "kept; --purge deletes it". `--purge` deletes that folder except the transcript mirror, the only copy of transcripts Claude Code has deleted; `--purge-mirror` deletes the mirror too. (`--keep-data` from older versions is still accepted and does nothing.) `~/.claude/projects` is never touched. The Codex MCP entry is removed through `codex mcp remove`, with Codex's `config.toml` copied aside first. The launch agent is booted out and its plist deleted first, so nothing starts the daemon again at login. Uninstall then waits up to 35 s (launchd's `ExitTimeOut` plus 5 s) for the daemon to exit. A daemon still running then gets one SIGTERM, sent only when launchd and `daemon.lock` name the same pid, and 5 s more. If the daemon has not stopped, the npm package, the binary and, with `--purge`, the data folder stay, the command exits 1, and its last line starts with "not finished:" and gives the exact command that finishes once `launchctl print` no longer finds the job. It also deletes the model cache `~/Library/Caches/csr-engine` (the downloaded embedding model; it is not your data, so it goes without `--purge` too), and last every csr-engine binary the hooks, the MCP entries and the launch agent named, plus the one running: a copy in `~/.local/bin` is deleted, any other (a build folder, `/usr/local/bin`) is not touched and its exact `rm` line is printed. Every step prints a line for what it removed or kept. Running csr-engine sessions are listed at the end with their PIDs, and never signalled (only the launchd daemon can get that one SIGTERM): restart them, or they keep using the old hooks and, after `--purge`, recreate the data folder. The plan (without `--yes`) runs only read-only probes (`npm ls`, `ps`). It also removes CSR's entries from `~/.codex/hooks.json`, `~/.gemini/config/hooks.json` and `~/.gemini/config/mcp_config.json`, and keeps every other entry.
 
-By hand, if you prefer:
+Prefer `csr-engine uninstall`: it removes the Claude Code, Codex and agy entries in one pass. By hand, if you prefer:
 
 ```bash
 # 1. Stop the daemon LaunchAgent that setup installed (macOS)
 launchctl bootout gui/$(id -u)/com.ramakay.csr-engine.daemon
 rm ~/Library/LaunchAgents/com.ramakay.csr-engine.daemon.plist
 
-# 2. Unregister the MCP server
+# 2. Unregister the MCP server from Claude Code, and from Codex if you use it
 claude mcp remove claude-self-reflect
+codex mcp remove claude-self-reflect
 
 # 3. Delete CSR's data, including the transcript mirror
 rm -rf ~/.claude-self-reflect/
@@ -146,4 +147,4 @@ rm ~/.local/bin/csr-engine
 npm uninstall -g claude-self-reflect  # if installed via npm
 ```
 
-Then open `~/.claude/settings.json` and delete every entry under `hooks` whose command starts with `csr-engine hook` (SessionStart, UserPromptSubmit, PostToolUse, Stop, PreCompact, PostCompact, SessionEnd). Claude Code keeps calling them until you do, and they fail once the binary is gone. If you installed the companion plugin, remove it with `/plugin` in Claude Code.
+Then open `~/.claude/settings.json` and delete every entry under `hooks` whose command starts with `csr-engine hook` (SessionStart, UserPromptSubmit, PostToolUse, Stop, PreCompact, PostCompact, SessionEnd). Claude Code keeps calling them until you do, and they fail once the binary is gone. If you installed the companion plugin, remove it with `/plugin` in Claude Code. For Codex and agy, also remove CSR's entries from `~/.codex/hooks.json`, the `csr-bridge` block from `~/.gemini/config/hooks.json`, and `claude-self-reflect` from `~/.gemini/config/mcp_config.json`; they fail once the binary is gone.

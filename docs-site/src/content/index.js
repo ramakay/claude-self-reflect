@@ -14,15 +14,24 @@ export const navigation = [
     ],
   },
   {
+    label: 'The machine',
+    icon: 'Zap',
+    items: [
+      { label: 'Recall: search and retrieval', href: '/docs/search' },
+      { label: 'Read back', href: '/docs/transcripts' },
+      { label: 'The Bridge', href: '/docs/bridge' },
+      { label: 'Recap', href: '/docs/recap' },
+      { label: 'Dreams', href: '/docs/dreams' },
+      { label: 'The Companion pane', href: '/docs/companion' },
+    ],
+  },
+  {
     label: 'How It Works',
     icon: 'Zap',
     items: [
       { label: 'Architecture', href: '/docs/architecture' },
-      { label: 'The Companion pane', href: '/docs/companion' },
       { label: 'How the companion thinks', href: '/docs/how-the-companion-thinks' },
-      { label: 'The Bridge', href: '/docs/bridge' },
       { label: 'Session hooks', href: '/docs/hooks' },
-      { label: 'Search & Retrieval', href: '/docs/search' },
       { label: 'Enrichment Pipeline', href: '/docs/enrichment' },
     ],
   },
@@ -90,11 +99,14 @@ import structure from './structure.md?raw'
 import btwTheseToo from './btw-these-too.md?raw'
 import whatsNew from './whats-new.md?raw'
 import changelog from './changelog.md?raw'
+import transcripts from './transcripts.md?raw'
+import recap from './recap.md?raw'
+import dreams from './dreams.md?raw'
 
 export const pages = {
   '/docs/why-csr': { title: 'Why Self-Reflect?', description: 'Claude reflecting on its own work, on top of a local index of your sessions.', content: stripFrontmatter(whyCsr), path: '/docs/why-csr' },
   '/docs/features': { title: 'Features', description: 'What Self-Reflect does in 10.1: sources, recap, dreams, receipts, code map, companion pane.', content: stripFrontmatter(features), path: '/docs/features' },
-  '/docs/report-card': { title: 'What we\'re working on', description: 'Seven known gaps in 10.1.0, with measured numbers, targets and the work under way.', content: stripFrontmatter(reportCard), path: '/docs/report-card' },
+  '/docs/report-card': { title: 'What we\'re working on', description: 'Coming in 10.1.5: Continuity. Seven known gaps in 10.1.0, with measured numbers and targets, and where help is wanted.', content: stripFrontmatter(reportCard), path: '/docs/report-card' },
   '/docs/installation': { title: 'Installation', description: 'Install CSR in under a minute. One command, zero dependencies.', content: stripFrontmatter(installation), path: '/docs/installation' },
   '/docs/quickstart': { title: 'Quick Start', description: 'Your first search in 60 seconds.', content: stripFrontmatter(quickstart), path: '/docs/quickstart' },
   '/docs/companion-views': { title: 'Choose your view: herdr pane or in-Claude panel', description: 'Where the companion shows, how to set up each view, how to switch, and how to turn it off.', content: stripFrontmatter(companionViews), path: '/docs/companion-views' },
@@ -103,11 +115,14 @@ export const pages = {
   '/docs/architecture': { title: 'Architecture', description: 'How CSR works — single binary, five components, zero services.', content: stripFrontmatter(architecture), path: '/docs/architecture' },
   '/docs/companion': { title: 'The Companion pane', description: 'What the pane shows and how to read it: masthead names, Where the work stands, Usage card, API lanes, and Needs you.', content: stripFrontmatter(companion), path: '/docs/companion' },
   '/docs/how-the-companion-thinks': { title: 'How the companion thinks', description: 'What starts a dream look, what the model sees, what is checked, what it costs, and how to turn it off.', content: stripFrontmatter(howTheCompanionThinks), path: '/docs/how-the-companion-thinks' },
+  '/docs/transcripts': { title: 'Read back', description: 'Read the real turns of a past session: after a compaction, after Claude Code deletes the transcript, and for Codex and agy sessions.', content: stripFrontmatter(transcripts), path: '/docs/transcripts' },
+  '/docs/recap': { title: 'Recap', description: 'One paragraph at session start: what got done, what was settled, what is open. No model writes it.', content: stripFrontmatter(recap), path: '/docs/recap' },
+  '/docs/dreams': { title: 'Dreams', description: 'The daemon checks old conclusions against git with no model; the companion\'s looks are a separate, model-run feature.', content: stripFrontmatter(dreams), path: '/docs/dreams' },
   '/docs/bridge': { title: 'The Bridge', description: 'Pass short notes between Claude Code, Codex and Antigravity through one local store. On by default; you can turn it off.', content: stripFrontmatter(bridge), path: '/docs/bridge' },
   '/docs/hooks': { title: 'Session hooks', description: 'Eight hooks on seven events: they inject context when Claude needs it and capture the rest.', content: stripFrontmatter(hooks), path: '/docs/hooks' },
-  '/docs/search': { title: 'Search & Retrieval', description: 'How CSR finds relevant context: hybrid search, cross-encoder re-ranking, project scope.', content: stripFrontmatter(search), path: '/docs/search' },
+  '/docs/search': { title: 'Recall: search and retrieval', description: 'How CSR finds relevant context: hybrid search, cross-encoder re-ranking, project scope.', content: stripFrontmatter(search), path: '/docs/search' },
   '/docs/enrichment': { title: 'Enrichment Pipeline', description: 'Three layers of progressive enrichment.', content: stripFrontmatter(enrichment), path: '/docs/enrichment' },
-  '/docs/mcp-tools': { title: 'MCP Tools Reference', description: 'All 16 MCP tools with parameters, examples, and return formats.', content: stripFrontmatter(mcpTools), path: '/docs/mcp-tools' },
+  '/docs/mcp-tools': { title: 'MCP Tools Reference', description: 'All 16 MCP tools, for Claude Code, Codex and agy, with parameters, examples, and return formats.', content: stripFrontmatter(mcpTools), path: '/docs/mcp-tools' },
   '/docs/cli': { title: 'CLI Reference', description: 'Every csr-engine command and flag.', content: stripFrontmatter(cli), path: '/docs/cli' },
   '/docs/configuration': { title: 'Configuration', description: 'Environment variables, settings, and customization.', content: stripFrontmatter(configuration), path: '/docs/configuration' },
   '/docs/upgrading': { title: 'Upgrading', description: 'Upgrade from 9.5.8, within 10.x, or from the v7.x Python stack.', content: stripFrontmatter(upgrading), path: '/docs/upgrading' },
