@@ -920,17 +920,21 @@ fn s2c_a_cut_label_draws_the_model_word_alone_on_the_node_map() {
 #[test]
 fn s2b_the_header_says_what_it_counts() {
     let fx = Fx::new(&[("peer-codex", Provider::Codex)]);
-    // The Bridge page. The Home card keeps its words: 216 frame goldens hold them.
+    // The Bridge page: the masthead's counts by vendor, then the unread requests.
     let (_, bridge) = pages(&fx, Theme::Dark, "header");
     assert!(
         !bridge.iter().any(|s| s.contains(" for Claude")),
         "old header words: {bridge:?}"
     );
     assert!(
+        !bridge.iter().any(|s| s.contains(" agents")),
+        "the page header still counts agents: {bridge:?}"
+    );
+    assert!(
         bridge
             .iter()
-            .any(|s| s.contains(" agents · ") && s.ends_with(" waiting for you")),
-        "no plain header: {bridge:?}"
+            .any(|s| s.starts_with("Claude 0 · Codex ") && s.ends_with(" waiting for you")),
+        "no counts header: {bridge:?}"
     );
 }
 
@@ -1266,13 +1270,19 @@ fn s4_router_map_shows_branch_rows_from_viewer_and_parent_views() {
                     }
                 }
                 assert_no_overlaps(&pane, &format!("{who}-home-35x{rows_n}-{theme:?}"));
+                // The counts hold this session's own subagents: the parent runs one, the
+                // viewer none (the child is the parent's).
+                let counts = format!(
+                    "Claude {} · Codex 0 · agy 0",
+                    if who == "parent" { 1 } else { 0 }
+                );
                 let expected_home = if who == "parent" {
-                    "3 agents · 1 sub · 0 for Claude Code (Opus) · lead"
+                    format!("{counts} · 0 for Claude Code (Opus) · lead")
                 } else {
-                    "3 agents · 1 sub · 0 for Claude"
+                    format!("{counts} · 0 for Claude")
                 };
                 assert!(
-                    home.iter().any(|s| s == expected_home),
+                    home.contains(&expected_home),
                     "{who} 35x{rows_n} {theme:?}: Home header missing `{expected_home}`: {home:?}"
                 );
 
@@ -1280,10 +1290,8 @@ fn s4_router_map_shows_branch_rows_from_viewer_and_parent_views() {
                 let bridge = runs_at(&mut pane, rows_n, fx.now);
                 assert_no_overlaps(&pane, &format!("{who}-bridge-35x{rows_n}-{theme:?}"));
                 assert!(
-                    bridge
-                        .iter()
-                        .any(|s| s == "3 agents · 1 sub · 0 waiting for you"),
-                    "{who} 35x{rows_n} {theme:?}: Bridge header missing `1 sub`: {bridge:?}"
+                    bridge.contains(&format!("{counts} · 0 waiting for you")),
+                    "{who} 35x{rows_n} {theme:?}: Bridge header missing the counts: {bridge:?}"
                 );
                 let map = map_runs_above_lb(&pane);
                 let map_words: Vec<&str> = map.iter().map(|r| r.4.as_str()).collect();
@@ -1312,13 +1320,15 @@ fn s4_router_map_shows_branch_rows_from_viewer_and_parent_views() {
         }
     }
 
-    // 3 live children under P: at most 2 branch rows + `└ +1 more`, header says `3 sub`.
+    // 3 live children under P: at most 2 branch rows + `└ +1 more`. The viewer's headers count
+    // its own subagents (none; the children are P's).
     add_child(&fx, parent, "b2", "Second worker", 120., 15., None);
     add_child(&fx, parent, "b3", "Third worker", 180., 20., None);
     let mut pane = pane_at(&fx, VIEWER, 30, Theme::Dark);
     let home = runs(&mut pane, fx.now);
     assert!(
-        home.iter().any(|s| s == "3 agents · 3 sub · 0 for Claude"),
+        home.iter()
+            .any(|s| s == "Claude 0 · Codex 0 · agy 0 · 0 for Claude"),
         "{home:?}"
     );
     pane.key("g");
@@ -1327,7 +1337,7 @@ fn s4_router_map_shows_branch_rows_from_viewer_and_parent_views() {
     assert!(
         bridge
             .iter()
-            .any(|s| s == "3 agents · 3 sub · 0 waiting for you"),
+            .any(|s| s == "Claude 0 · Codex 0 · agy 0 · 0 waiting for you"),
         "{bridge:?}"
     );
     let map = map_runs_above_lb(&pane);
@@ -1500,7 +1510,8 @@ fn assert_branch_budget(
         add_child(&fx, parent, id, desc, started_ago, seen_ago, finished_ago);
     }
 
-    let expected_hdr = format!("3 agents · {} sub · 0 waiting for you", children.len());
+    // The viewer's own subagents: none (the children are the parent's).
+    let expected_hdr = "Claude 0 · Codex 0 · agy 0 · 0 waiting for you".to_owned();
     for (t_idx, theme) in [Theme::Dark, Theme::Light].into_iter().enumerate() {
         let mut pane = pane_at(&fx, VIEWER, rows_n, theme);
         pane.key("g");
@@ -1646,17 +1657,19 @@ fn s4_crowded_room_header_counts_folded_parent_subagents() {
             home.iter().any(|s| s.contains("+1 more")),
             "{theme:?}: expected 6th peer folded into +1 more: {home:?}"
         );
+        // The headers say the viewer's own counts: the folded peer's subagent is not its own.
         assert!(
-            home.iter().any(|s| s.contains("agents · 1 sub · ")),
-            "{theme:?}: Home header dropped folded parent's sub count: {home:?}"
+            home.iter()
+                .any(|s| s.starts_with("Claude 0 · Codex 0 · agy 0")),
+            "{theme:?}: Home header lost its counts: {home:?}"
         );
         pane.key("g");
         let bridge = runs_at(&mut pane, 30, fx.now);
         assert!(
             bridge
                 .iter()
-                .any(|s| s.ends_with("agents · 1 sub · 0 waiting for you")),
-            "{theme:?}: Bridge header dropped folded parent's sub count: {bridge:?}"
+                .any(|s| s == "Claude 0 · Codex 0 · agy 0 · 0 waiting for you"),
+            "{theme:?}: Bridge header lost its counts: {bridge:?}"
         );
         kitty::set_cell_override(None);
     }

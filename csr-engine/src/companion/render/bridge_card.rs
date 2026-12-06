@@ -74,36 +74,57 @@ pub(crate) fn state_words(b: &BridgeSnapshot) -> String {
     }
 }
 
-fn sub_tag(b: &BridgeSnapshot) -> String {
-    let subs = children::total_count(b);
-    if subs > 0 {
-        format!(" · {subs} sub")
-    } else {
-        String::new()
-    }
+/// The workers by vendor, in the masthead row 2's words (`header::counts_with` is the one
+/// counting rule): `Claude 0 · Codex 1 · API 1 · agy 0`. "API off" is not a count, so with no API
+/// source the word is left out here (the masthead row says it).
+fn vendor_words(b: &BridgeSnapshot, now: f64) -> String {
+    let api = b.card.api.map(|a| a.active);
+    super::header::counts_with(b, api, now).vendors(false)
 }
 
-pub(super) fn header(b: &BridgeSnapshot) -> String {
-    let n = b.card.agent_count;
-    format!(
-        "{n} agent{}{} · {} for {}",
-        if n == 1 { "" } else { "s" },
-        sub_tag(b),
-        b.card.waiting_rows.len(),
-        b.card.addressed_heading().trim_start_matches("For ")
-    )
+/// The Home Bridge card's header, longest first: the counts and the asks addressed to this
+/// session ("0 for Claude"), then the counts alone.
+pub(super) fn header_candidates(b: &BridgeSnapshot, now: f64) -> Vec<String> {
+    let counts = vendor_words(b, now);
+    vec![
+        format!(
+            "{counts} · {} for {}",
+            b.card.waiting_rows.len(),
+            b.card.addressed_heading().trim_start_matches("For ")
+        ),
+        counts,
+    ]
 }
 
-/// The Bridge page's header, in plain words. `waiting_rows` are the unread requests addressed
-/// to this session. (The Home card keeps `header`: 216 frame goldens hold its words.)
-pub(super) fn page_header(b: &BridgeSnapshot) -> String {
-    let n = b.card.agent_count;
-    format!(
-        "{n} agent{}{} · {} waiting for you",
-        if n == 1 { "" } else { "s" },
-        sub_tag(b),
-        b.card.waiting_rows.len(),
-    )
+/// The Bridge page's header, longest first: the counts and the unread requests addressed to
+/// this session, then the counts alone.
+pub(super) fn page_header_candidates(b: &BridgeSnapshot, now: f64) -> Vec<String> {
+    let counts = vendor_words(b, now);
+    vec![
+        format!("{counts} · {} waiting for you", b.card.waiting_rows.len()),
+        counts,
+    ]
+}
+
+/// The first of `candidates` that `fits`, else the last.
+pub(super) fn first_fitting(candidates: &[String], fits: impl Fn(&str) -> bool) -> &str {
+    candidates
+        .iter()
+        .find(|c| fits(c))
+        .or(candidates.last())
+        .map_or("", String::as_str)
+}
+
+/// The Bridge section's first text row, as the form that takes the fewest rows of `cols` (the
+/// first of equals, so the longest): each header with the `Bridge · ` lead, then without it. A
+/// header that is one row at 35 columns keeps its lead only when the lead fits too.
+pub(super) fn header_row(candidates: &[String], cols: usize) -> String {
+    candidates
+        .iter()
+        .flat_map(|c| [format!("Bridge \u{b7} {c}"), c.clone()])
+        .map(|s| (super::text::wrap(&s, cols.max(1), 1000).len(), s))
+        .reduce(|best, next| if next.0 < best.0 { next } else { best })
+        .map_or_else(String::new, |(_, s)| s)
 }
 
 /// Only the displayed age and the grey threshold affect cached pictures.
@@ -221,11 +242,22 @@ fn compact_state_h(b: &BridgeSnapshot) -> f32 {
     theme::row_body_line() * lines + 11.
 }
 
+/// The API lanes' meter row, drawn only when the card was given room for it: `height` (the least
+/// the layout reserves) holds the three weekly rows, so a pane that is full (35x20, where the
+/// card with a fourth row needs 806 pt of 800, PANE_RULES #1 and #2; or 35x30 with every card
+/// open, where a fourth row would push out the Lost and found card) has no API row. The Usage
+/// card keeps the API block there. The card takes the pane's spare height (`figure_h`), so a
+/// pane with 25 pt (28 pt for the compact card) to spare shows the row.
+fn api_row(b: &BridgeSnapshot, h: f32) -> Option<crate::companion::bridge_view::ApiMeter> {
+    let need = home_meters::api_extra(compact(b));
+    b.card.api.filter(|_| h >= height(b) + need)
+}
+
 pub(super) fn height(b: &BridgeSnapshot) -> f32 {
     if compact(b) {
-        return COMPACT_TOP + home_meters::roomy_height() + COMPACT_GAP + compact_state_h(b);
+        return COMPACT_TOP + home_meters::roomy_height(None) + COMPACT_GAP + compact_state_h(b);
     }
-    let meters = home_meters::min_height();
+    let meters = home_meters::min_height(None);
     node_bottom(b) + 10. + meters + 8. + list_height(b) + 28.
 }
 
@@ -411,8 +443,28 @@ pub(super) fn node_lines(b: &BridgeSnapshot, now: f64, bridge: bool) -> Vec<Stri
     lines
 }
 
-pub(super) fn text_rows(b: &BridgeSnapshot, cols: usize, now: f64) -> Vec<String> {
-    let mut lines: Vec<String> = home_meters::text_lines(b.card.weekly, now);
+/// The Home card's text rows. `used` rows are above them in a pane of `rows`, and the key row
+/// is below. The card sits at the bottom and cuts the content above it to fit, so the API
+/// lanes' row is added only when the pane has a row to spare for it (as the picture adds its
+/// row only from spare height); the three weekly rows and the rest never give way for it.
+pub(super) fn text_rows(
+    b: &BridgeSnapshot,
+    cols: usize,
+    now: f64,
+    rows: usize,
+    used: usize,
+) -> Vec<String> {
+    let full = text_rows_with(b, cols, now, true);
+    if full.len() + used < rows {
+        full
+    } else {
+        text_rows_with(b, cols, now, false)
+    }
+}
+
+fn text_rows_with(b: &BridgeSnapshot, cols: usize, now: f64, api: bool) -> Vec<String> {
+    let api = b.card.api.filter(|_| api);
+    let mut lines: Vec<String> = home_meters::text_lines(b.card.weekly, api, now);
     if compact(b) {
         lines.push(state_words(b));
         return lines
@@ -420,7 +472,7 @@ pub(super) fn text_rows(b: &BridgeSnapshot, cols: usize, now: f64) -> Vec<String
             .flat_map(|l| super::text::wrap(&l, cols.max(1), 1000))
             .collect();
     }
-    lines.push(format!("Bridge · {}", header(b)));
+    lines.push(header_row(&header_candidates(b, now), cols));
     lines.extend(node_lines(b, now, false));
     lines.push(state_words(b));
     if b.enabled {
@@ -670,11 +722,12 @@ pub(super) fn draw(
     if compact(b) {
         let state_h = compact_state_h(b);
         let avail_meters =
-            (h - COMPACT_TOP - COMPACT_GAP - state_h).max(home_meters::roomy_height());
+            (h - COMPACT_TOP - COMPACT_GAP - state_h).max(home_meters::roomy_height(None));
         let drawn = home_meters::draw(
             canvas,
             f,
             b.card.weekly,
+            api_row(b, h),
             now,
             [IX, y + COMPACT_TOP, IW, avail_meters],
             t,
@@ -696,9 +749,15 @@ pub(super) fn draw(
         t.ink,
         A::L,
     );
+    let room = (IW - title_w - 14.).max(40.);
+    let words = header_candidates(b, now);
     canvas.text(
         f,
-        &f.fit(&header(b), cap_st, (IW - title_w - 14.).max(40.)),
+        &f.fit(
+            first_fitting(&words, |s| f.width(s, cap_st) <= room),
+            cap_st,
+            room,
+        ),
         IX + IW,
         y + 30.,
         cap_st,
@@ -729,8 +788,9 @@ pub(super) fn draw(
         canvas,
         f,
         b.card.weekly,
+        api_row(b, h),
         now,
-        [IX, meter_y + 8., IW, home_meters::min_height() + extra],
+        [IX, meter_y + 8., IW, home_meters::min_height(None) + extra],
         t,
     );
     let mut at = meter_y + 8. + meter_h + 6.;

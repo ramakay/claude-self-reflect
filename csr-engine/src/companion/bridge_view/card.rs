@@ -275,8 +275,39 @@ impl BridgeGauge {
     }
 }
 
+/// The API lanes' credit as the Home meter block shows it (the same `Credit` the Usage card's
+/// API block reads). Absent for a user with no API source.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ApiMeter {
+    /// Credit left: the Console balance when the daemon read one, else the ledger's.
+    pub left: f64,
+    /// The credit on record, the base the bar counts spent against.
+    pub amount: Option<f64>,
+    /// Ledger spend since local midnight.
+    pub today: f64,
+    /// API workers running now (the masthead's `API N`).
+    pub active: usize,
+}
+
+impl ApiMeter {
+    /// From the pane's `data["api_credit"]`; `None` with no source set up or no reading.
+    pub fn of(data: &Value) -> Option<ApiMeter> {
+        let credit: crate::companion::api_credit::Credit =
+            serde_json::from_value(data["api_credit"].clone()).ok()?;
+        (!credit.unconfigured).then_some(ApiMeter {
+            left: credit.left,
+            amount: credit.amount.filter(|a| *a > 0.),
+            today: credit.today,
+            active: credit.active,
+        })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct BridgeCardSnapshot {
+    /// The API lanes' meter row under the three weekly rows; `None` with no API source.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api: Option<ApiMeter>,
     #[serde(default)]
     pub viewer_provider: Option<Provider>,
     /// The enrolled viewer. The Home card can also show a local session outside the room.
@@ -336,6 +367,7 @@ struct SessionActivity {
 impl Default for BridgeCardSnapshot {
     fn default() -> Self {
         Self {
+            api: None,
             weekly: [None; 3],
             viewer_provider: None,
             room_viewer: None,
@@ -836,6 +868,7 @@ impl BridgeSnapshot {
         );
         let gemini = gemini_week(&data["limits"], now);
         self.card.weekly = [claude, codex, gemini];
+        self.card.api = ApiMeter::of(data);
 
         // Expand non-Neon nodes to per-session entries so every role/model stays distinct,
         // then re-fold only role-less peers that share the same (harness, model).

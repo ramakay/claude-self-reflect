@@ -313,12 +313,6 @@ pub(crate) enum BranchMode {
     Hidden,
 }
 
-/// Total live/recent children across the room (includes children whose parents were folded
-/// away by `arrange_nodes`).
-pub(crate) fn total_count(b: &BridgeSnapshot) -> usize {
-    b.card.children.len()
-}
-
 /// How many map branch lines draw directly under `node`. Folding collapses multi-child nodes
 /// to a single line; `Hidden` drops branch lines to protect page-1 turns.
 pub(crate) fn branch_line_count(b: &BridgeSnapshot, node: &BridgeNode, mode: BranchMode) -> usize {

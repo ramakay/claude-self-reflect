@@ -1982,7 +1982,7 @@ fn assemble(
             out.extend(wrap(warning));
         }
     }
-    let card = super::bridge_card::text_rows(&c.bridge, cols, c.now);
+    let card = super::bridge_card::text_rows(&c.bridge, cols, c.now, rows, out.len());
     // Reserve the bottom of the home text view for the same tier-0 card as the picture.
     let room = rows.saturating_sub(1 + card.len());
     if !open.agents && !open.dreams && out.len() > room {

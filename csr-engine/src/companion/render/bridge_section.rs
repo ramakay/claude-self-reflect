@@ -82,10 +82,6 @@ enum PageEntry<'a> {
     Turn(&'a BridgeTurnView),
 }
 
-fn header(b: &BridgeSnapshot) -> String {
-    bridge_card::page_header(b)
-}
-
 fn section(turn: &BridgeTurnView, b: &BridgeSnapshot) -> String {
     if turn.status.waiting() {
         b.card.addressed_heading()
@@ -385,16 +381,24 @@ pub(super) fn draw_bridge_page(
         t.ink,
         A::L,
     );
-    let hdr_st = sans(theme::row_caption_size(), t.medium);
-    canvas.text(
-        f,
-        &f.fit(&header(b), hdr_st, (IW - title_w - 14.).max(40.)),
-        IX + IW,
-        y + 31.,
-        hdr_st,
-        t.quiet,
-        A::R,
-    );
+    // The counts at the body size (DESIGN §3), the caption size when the body size does not
+    // fit beside the title.
+    let room = (IW - title_w - 14.).max(40.);
+    let words = bridge_card::page_header_candidates(b, now);
+    let body = sans(theme::row_body_size(), t.medium);
+    let caption = sans(theme::row_caption_size(), t.medium);
+    let (hdr_st, shown) = match words.iter().find(|w| f.width(w, body) <= room) {
+        Some(w) => (body, w.clone()),
+        None => (
+            caption,
+            f.fit(
+                bridge_card::first_fitting(&words, |s| f.width(s, caption) <= room),
+                caption,
+                room,
+            ),
+        ),
+    };
+    canvas.text(f, &shown, IX + IW, y + 31., hdr_st, t.quiet, A::R);
     let mode = branch_mode(b, height, drill_line);
     let mut at = y + node_map::PAGE_INSET;
     at += node_map::draw_router_map(canvas, f, b, at, now, mode, t);
@@ -542,7 +546,10 @@ pub(super) fn bridge_page_text_rows(
     now: f64,
 ) -> Vec<String> {
     let wrap = |s: &str| text::wrap(s, cols.max(1), 1000);
-    let mut out = wrap(&format!("Bridge · {}", header(b)));
+    let mut out = wrap(&bridge_card::header_row(
+        &bridge_card::page_header_candidates(b, now),
+        cols,
+    ));
     if let Some(notice) = &b.action_notice {
         out.extend(wrap(notice));
     }

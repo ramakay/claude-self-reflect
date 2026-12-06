@@ -64,7 +64,7 @@ pub(crate) mod children;
 pub(crate) mod node_status;
 mod runs_info;
 pub(crate) mod teams;
-pub use card::{BridgeCardSnapshot, BridgeGauge, BridgeLane, BridgeNode};
+pub use card::{ApiMeter, BridgeCardSnapshot, BridgeGauge, BridgeLane, BridgeNode};
 pub use children::BridgeChild;
 pub use runs_info::BridgeRunDetail;
 pub use teams::BridgeTeam;

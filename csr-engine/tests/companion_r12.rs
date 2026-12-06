@@ -484,7 +484,7 @@ fn bridge_off_vendor_usage_and_room_now_labels_and_tap_to_bridge_work() {
     let hdr_run = gm
         .text_runs
         .iter()
-        .find(|r| r.4.contains("agents ·"))
+        .find(|r| r.4.starts_with("Claude ") && r.4.contains(" waiting for you"))
         .expect("Bridge header summary run missing");
     assert!(
         hdr_run.0 >= title_run.2 + 10.,

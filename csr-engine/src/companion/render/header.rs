@@ -14,6 +14,7 @@ use super::{
     vendor_marks::{self, Vendor},
 };
 use crate::bridge::team::{self, TeamMember};
+use crate::companion::bridge_view::BridgeSnapshot;
 
 /// The header's card title (`CARD_REGISTRY`, `Metrics::cards`).
 pub(super) const TITLE: &str = "header";
@@ -172,19 +173,30 @@ pub(crate) struct Counts {
 }
 
 pub(crate) fn counts(c: &Composition) -> Counts {
+    let api = c
+        .credit
+        .as_ref()
+        .filter(|cr| !cr.unconfigured)
+        .map(|cr| cr.active);
+    counts_with(&c.bridge, api, c.now)
+}
+
+/// The one counting rule: the masthead's row 2 and both Bridge headers call it. `api` is the
+/// API lanes' live workers, `None` with no API source.
+pub(crate) fn counts_with(b: &BridgeSnapshot, api: Option<usize>, now: f64) -> Counts {
     use crate::bridge::{agents::AgentState, item::Provider};
     use crate::companion::bridge_view::BridgeLane;
-    let team = &c.bridge.team;
+    let team = &b.team;
     let mut n = Counts::default();
     let mine = |parent: &str| {
-        me(c).is_none_or(|m| {
+        team.iter().find(|m| m.you).is_none_or(|m| {
             crate::companion::paths::vendor_session(&m.session).map_or(m.session.as_str(), |s| s.1)
                 == parent
         })
     };
     // This session's subagents while they work, each under its own vendor.
-    for child in c.bridge.card.children.iter().filter(|ch| mine(&ch.parent)) {
-        if child.state(c.now).0 == AgentState::Done {
+    for child in b.card.children.iter().filter(|ch| mine(&ch.parent)) {
+        if child.state(now).0 == AgentState::Done {
             continue;
         }
         match child.provider {
@@ -197,12 +209,15 @@ pub(crate) fn counts(c: &Composition) -> Counts {
     for m in team.iter().filter(|m| !m.you && m.state != "ended") {
         match &m.run {
             None => n.peers += 1,
-            Some(run) if run.label.ends_with("(API)") => {}
+            // An API-lane run is billed to the API, so it counts under API (its live file).
+            Some(run) if crate::bridge::api_lane::is_api_label(&run.label) => {}
             Some(_) if matches!(m.state.as_str(), "running" | "busy") => {
+                // A provider word this build does not know counts nowhere.
                 match m.provider.as_str() {
                     "codex" => n.codex += 1,
                     "agy" => n.agy += 1,
-                    _ => n.claude += 1,
+                    "claude" => n.claude += 1,
+                    _ => {}
                 }
             }
             Some(_) => {}
@@ -210,8 +225,7 @@ pub(crate) fn counts(c: &Composition) -> Counts {
     }
     // Live Codex rollouts in the repo that are no roster member's session.
     let known: std::collections::HashSet<&str> = team.iter().map(|m| m.session.as_str()).collect();
-    n.codex += c
-        .bridge
+    n.codex += b
         .card
         .nodes
         .iter()
@@ -219,25 +233,15 @@ pub(crate) fn counts(c: &Composition) -> Counts {
         .filter(|node| !node.sessions.is_empty())
         .filter(|node| node.sessions.iter().all(|s| !known.contains(s.as_str())))
         .count();
-    n.api = c
-        .credit
-        .as_ref()
-        .filter(|cr| !cr.unconfigured)
-        .map(|cr| cr.active);
-    n.asks = c.bridge.card.waiting_rows.len();
+    n.api = api;
+    n.asks = b.card.waiting_rows.len();
     n
 }
 
 impl Counts {
     /// "Claude 0 · Codex 1 · API 1 · agy 0 · 2 peers", and the asks apart (" · 1 ask").
     pub(crate) fn words(&self) -> (String, String) {
-        let api = self
-            .api
-            .map_or_else(|| "API off".to_owned(), |n| format!("API {n}"));
-        let mut words = format!(
-            "Claude {} \u{b7} Codex {} \u{b7} {api} \u{b7} agy {}",
-            self.claude, self.codex, self.agy
-        );
+        let mut words = self.vendors(true);
         if self.peers > 0 {
             words.push_str(&format!(
                 " \u{b7} {} peer{}",
@@ -255,6 +259,21 @@ impl Counts {
             )
         };
         (words, asks)
+    }
+    /// "Claude 0 · Codex 1 · API 1 · agy 0". With no API source: "API off" when `say_off`,
+    /// else no API word (it is not a count).
+    pub(crate) fn vendors(&self, say_off: bool) -> String {
+        let mut parts = vec![
+            format!("Claude {}", self.claude),
+            format!("Codex {}", self.codex),
+        ];
+        match self.api {
+            Some(n) => parts.push(format!("API {n}")),
+            None if say_off => parts.push("API off".to_owned()),
+            None => {}
+        }
+        parts.push(format!("agy {}", self.agy));
+        parts.join(" \u{b7} ")
     }
     fn any_worker(&self) -> bool {
         self.claude + self.codex + self.agy + self.api.unwrap_or(0) > 0

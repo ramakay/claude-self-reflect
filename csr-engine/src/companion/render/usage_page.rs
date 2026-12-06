@@ -397,7 +397,7 @@ pub(super) fn vendor_rows(c: &Composition) -> Option<Vec<String>> {
     };
     rows.push("Context and compaction are available in Claude sessions.".to_string());
     rows.extend(api_rows(c));
-    rows.extend(home_meters::text_lines(c.bridge.card.weekly, c.now));
+    rows.extend(home_meters::text_lines(c.bridge.card.weekly, None, c.now));
     rows.extend(super::limits_chart::text_lines(&c.figure, c.now));
     Some(rows)
 }
@@ -480,7 +480,7 @@ pub(super) fn draw_vendor(
         t,
     );
     cap_y += theme::row_caption_line() + S3;
-    let max = ((y + h - P - home_meters::min_height() - S2 - cap_y) / theme::row_caption_line())
+    let max = ((y + h - P - home_meters::min_height(None) - S2 - cap_y) / theme::row_caption_line())
         .floor()
         .max(0.) as usize;
     let (account, rest) = if max >= 2 { (max.min(5), S2) } else { (0, 0.) };
@@ -497,14 +497,14 @@ pub(super) fn draw_vendor(
         cap_y += rest;
     }
     let meters_y = cap_y;
-    let avail = (y + h - P - meters_y).max(home_meters::min_height());
+    let avail = (y + h - P - meters_y).max(home_meters::min_height(None));
     // With every vendor's week to plot, the meters give up the lower part of the card to it, but
     // only when the plot fits there: else the meters keep the card (no blank tail).
     let n = crate::companion::array(&data.figure["series"]).len();
     let least = super::limits_chart::plot_block(n).0 + S2;
-    let plotted = n > 0 && avail - home_meters::min_height() >= least;
+    let plotted = n > 0 && avail - home_meters::min_height(None) >= least;
     let meters_h = if plotted {
-        home_meters::min_height()
+        home_meters::min_height(None)
             .max(avail * 0.4)
             .min(avail - least)
     } else {
@@ -514,6 +514,7 @@ pub(super) fn draw_vendor(
         c,
         f,
         data.bridge.card.weekly,
+        None,
         data.now,
         [IX, meters_y, IW, meters_h],
         t,

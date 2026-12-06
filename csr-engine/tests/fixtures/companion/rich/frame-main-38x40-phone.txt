@@ -16,7 +16,7 @@
 [48;2;18;20;23m[38;2;242;244;246mCodex · 59% of the week left · resets [0m
 [48;2;18;20;23m[38;2;242;244;246min 3d 22h                             [0m
 [48;2;18;20;23m[38;2;242;244;246mGemini · no reading                   [0m
-[48;2;18;20;23m[38;2;242;244;246mBridge · 3 agents · 0 for Claude      [0m
+[48;2;18;20;23m[38;2;242;244;246mBridge · Claude 0 · Codex 1 · agy 0   [0m
 [48;2;18;20;23m[38;2;242;244;246mClaude Code (Sonnet) · this session   [0m
 [48;2;18;20;23m[38;2;242;244;246mcontext 8%                            [0m
 [48;2;18;20;23m[38;2;242;244;246mCodex · +1 more · idle                [0m

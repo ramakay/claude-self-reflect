@@ -299,6 +299,73 @@ fn row_two_counts_workers_by_vendor_and_no_session_twice() {
 }
 
 #[test]
+fn an_api_run_with_its_own_label_and_an_unknown_provider_are_not_claude_workers() {
+    use super::counts;
+    use crate::bridge::team::RunRef;
+    let (_dir, paths) = home();
+    let mut c = composition(&paths, Some(124_000.), true);
+    let worker = |session: &str, provider: &str, label: &str| TeamMember {
+        name: session.into(),
+        provider: provider.into(),
+        session: session.into(),
+        role: "worker".into(),
+        state: "running".into(),
+        run: Some(RunRef {
+            id: session.into(),
+            label: label.into(),
+            lane: "lane".into(),
+            task_item: None,
+        }),
+        ..TeamMember::default()
+    };
+    // `name (lane, API)` is the label an API run gets when it has its own label.
+    c.bridge
+        .team
+        .push(worker("s-named-api", "claude", "usage card (md, API)"));
+    c.bridge.team.push(worker("s-new", "newvendor", "x"));
+    c.bridge.team.push(worker("s-plan", "claude", "review"));
+    c.credit = Some(crate::companion::api_credit::Credit {
+        active: 1,
+        ..Default::default()
+    });
+    let n = counts(&c);
+    assert_eq!((n.claude, n.api), (1, Some(1)), "only the plan-billed run");
+    assert_eq!((n.codex, n.agy), (0, 0));
+}
+
+#[test]
+fn both_bridge_headers_say_the_counts_the_masthead_says() {
+    use super::counts;
+    use crate::companion::render::bridge_card::{header_candidates, page_header_candidates};
+    let (_dir, paths) = home();
+    let mut c = composition(&paths, Some(124_000.), true);
+    c.credit = Some(crate::companion::api_credit::Credit {
+        active: 2,
+        ..Default::default()
+    });
+    c.bridge.card.api = crate::companion::bridge_view::ApiMeter::of(&json!({
+        "api_credit": {"left": 42., "amount": 200., "active": 2, "running_caps": 0.,
+                       "week": 98., "today": 3.}
+    }));
+    let want = counts(&c).vendors(false);
+    assert_eq!(want, "Claude 0 \u{b7} Codex 0 \u{b7} API 2 \u{b7} agy 0");
+    let home = header_candidates(&c.bridge, c.now);
+    assert_eq!(home[0], format!("{want} \u{b7} 0 for Claude"));
+    assert_eq!(home[1], want);
+    let page = page_header_candidates(&c.bridge, c.now);
+    assert_eq!(page[0], format!("{want} \u{b7} 0 waiting for you"));
+    assert_eq!(page[1], want);
+    // No API source: the card headers carry no API word; the masthead row says "API off".
+    c.bridge.card.api = None;
+    c.credit = None;
+    assert_eq!(
+        header_candidates(&c.bridge, c.now)[1],
+        "Claude 0 \u{b7} Codex 0 \u{b7} agy 0"
+    );
+    assert!(counts(&c).words().0.contains("API off"));
+}
+
+#[test]
 fn the_name_is_drawn_at_the_title_size() {
     let (_dir, paths) = home();
     let c = composition(&paths, Some(124_000.), false);
