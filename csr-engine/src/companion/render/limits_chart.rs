@@ -51,6 +51,42 @@ impl Limits {
     }
 }
 
+impl Limits {
+    /// The text path's rows, one per column (a model's own share of the week is a part of
+    /// Claude's Weekly column, so it has no row), in the columns' words:
+    /// `Codex Weekly 40% → 61%* at reset · runs out Tue`. A meter with no reading says
+    /// "unknown". No rows when there is no window.
+    pub(super) fn text_rows(&self) -> Vec<String> {
+        let rows: Vec<String> = self
+            .cols
+            .iter()
+            .zip(&self.outs)
+            .filter(|(l, _)| !is_model(l))
+            .map(|(l, out)| {
+                let mut row = format!(
+                    "{} {} {}",
+                    l.group,
+                    l.label,
+                    crate::companion::contract::used_text(l)
+                );
+                if let Some(tick) = l.tick.filter(|_| !l.unknown) {
+                    row.push_str(&format!(" \u{2192} {tick:.0}%* at reset"));
+                }
+                if let Some(at) = out {
+                    row.push_str(&format!(" \u{b7} {}", chip(*at, self.now)));
+                }
+                row
+            })
+            .collect();
+        if rows.is_empty() {
+            return rows;
+        }
+        let mut out = vec!["Vendors: % used".to_owned()];
+        out.extend(rows);
+        out
+    }
+}
+
 /// The chip under a column that runs out before its reset: "runs out Tue", or "runs out today".
 fn chip(at: f64, now: f64) -> String {
     use chrono::{Local, TimeZone};

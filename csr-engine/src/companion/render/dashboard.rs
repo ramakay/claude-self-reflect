@@ -3,16 +3,16 @@
 use super::*;
 
 #[path = "needs_you.rs"]
-mod needs_you;
+pub(super) mod needs_you;
 #[path = "usage_api.rs"]
-mod usage_api;
+pub(super) mod usage_api;
 
 /// The card's one footnote for the estimate mark `*`.
 pub(super) const FOOTNOTE: &str = "* Estimate. Tap a figure for its source.";
 
 /// A ring's number and words with one estimate mark: `*` after the figure, no "~", "≈" or
 /// "(est.)" (STE100: one mark, one word).
-fn one_mark(number: &str, label: &str) -> (String, String) {
+pub(super) fn one_mark(number: &str, label: &str) -> (String, String) {
     let est = label.contains("(est.)") || number.starts_with(['~', '\u{2248}']);
     let bare = |s: &str| {
         s.replace(" (est.)", "")
@@ -127,14 +127,18 @@ pub(super) fn dash_plan(f: &Fonts, c: &Composition, t: &Tokens) -> Option<DashPl
     }
     let buffer = native.map(|w| crate::companion::app::compactor::rules::NATIVE_UNDER.min(w));
     let (head, head_sev, mut head_multi) = usage_page::plan_head(f, c, t);
-    // The pace lines under the headline go: the columns' pace marks say the same.
+    // The pace lines under the headline go: the columns' pace marks say the same. One line
+    // stays: where Claude work can go (plan, agy, API), when a source is read.
     if let Some(hp) = head_multi.as_mut() {
-        hp.lines.clear();
+        hp.lines = crate::companion::contract::usage_head(c)
+            .and_then(|uh| uh.claude_models)
+            .map(|line| (line, "ok".to_owned()))
+            .into_iter()
+            .collect();
     }
-    let api = c
-        .credit
-        .as_ref()
-        .map(|credit| usage_api::ApiBlock::of(credit, usage_page::api_rows(c).join(" \u{b7} ")));
+    let api = c.credit.as_ref().map(|credit| {
+        usage_api::ApiBlock::of(credit, usage_api::detail(credit, &usage_page::api_rows(c)))
+    });
     // The windows (a figure with no outlook still shows its windows, with no pace), the Codex
     // week and agy's are worded once (contract.rs), for this pane and any other.
     let limits = limits_chart::Limits::of(c);

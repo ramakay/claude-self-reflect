@@ -292,15 +292,16 @@ fn screenshot_readings_give_four_vendor_lines_and_direction_toward_agy() {
         assert!(names.iter().any(|n| n.starts_with(vendor)), "{vendor}");
     }
 
-    // Text mode (35 cols) also carries all 4 vendor lines and the direction.
+    // Text mode (35 cols): the direction, then a row per vendor window in the card's words.
     pane.pixels = false;
     let text_frame = pane.frame(35, 30, now).join("\n");
     set_cell_override(None);
-    assert!(text_frame.contains("Claude"));
-    assert!(text_frame.contains("Codex"));
+    assert!(text_frame.contains("Send the bulk to agy"));
+    assert!(text_frame.contains("Vendors: % used"));
+    assert!(text_frame.contains("Codex Weekly"));
     assert!(text_frame.contains("agy Gemini"));
     assert!(text_frame.contains("agy Claude/GPT"));
-    assert!(text_frame.contains("Send the bulk to agy"));
+    assert!(!text_frame.contains("(est.)"));
 }
 
 #[test]
@@ -449,6 +450,46 @@ fn unread_or_unknown_vendor_gets_no_head_line() {
     assert!(!head2.contains("bulk to agy"));
     assert!(dash2.limits.iter().any(|l| l.code == "5H"));
     assert!(dash2.limits.iter().any(|l| l.name.starts_with("Codex")));
+}
+
+#[test]
+fn a_plan_under_its_floor_puts_the_next_claude_source_in_the_headline_and_the_models_line_under_it()
+{
+    let (_home, paths, now) = screenshot_fixture();
+    // The plan's week is 95% used: 5% left, under the default floor of 10%. A later sample, so it
+    // is the history's last one (the plan's meter reads the last `seven_day` sample).
+    let now = now + 120.;
+    seed_claude(&paths, now, 10., now + 3. * 3600., 95., now + 3.5 * DAY);
+    set_cell_override(Some((26, 58)));
+    let mut pane = Pane::new(paths, &pane_args("usage", 35, 30));
+    pane.theme = Theme::Dark;
+    pane.pixels = true;
+    pane.enable_cards();
+    pane.frame(35, 30, now);
+    let head = pane
+        .instrument_metrics
+        .as_ref()
+        .unwrap()
+        .dash
+        .as_ref()
+        .unwrap()
+        .headline
+        .as_ref()
+        .unwrap()
+        .0
+        .clone();
+    assert!(
+        head.starts_with("Claude plan is low (5% left, floor 10%)."),
+        "the headline names the low plan first"
+    );
+    assert!(head.contains("Next Claude source with room:") || head.contains("move work to"));
+    assert!(head.contains("Claude models: plan 5%"));
+    // The text rows say the same two things.
+    pane.pixels = false;
+    let text = pane.frame(35, 30, now).join("\n");
+    set_cell_override(None);
+    assert!(text.contains("Claude plan is low"));
+    assert!(text.contains("Claude models: plan 5%"));
 }
 
 #[test]

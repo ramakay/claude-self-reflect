@@ -52,6 +52,56 @@ pub struct Credit {
     /// No API source is set up: the row says how to set one up, and nothing else is real.
     #[serde(default)]
     pub unconfigured: bool,
+    /// The Console wallet, when the daemon read one (`console_balance`).
+    #[serde(default)]
+    pub console: ConsoleNote,
+    /// The account's own limits as the last 1-token read gave them (`bridge::api_limits`), one
+    /// row each, the first the heading ("Account limits, read 2 h ago on ..."). The API detail
+    /// shows them. Empty when no read exists.
+    #[serde(default)]
+    pub limits: Vec<String>,
+}
+
+/// What the Console reading gives the API block: the wallet in dollars (it replaces the ledger's
+/// `left`), the rest of its words (`incl. promo $5.00 · Acme · 12 min old`), and the one thing
+/// the user must do, when a state needs it. All empty with no Console reading.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ConsoleNote {
+    pub dollars: Option<f64>,
+    pub detail: Option<String>,
+    pub needs: Option<String>,
+}
+
+impl ConsoleNote {
+    pub fn of(r: &super::console_balance::Reading) -> ConsoleNote {
+        use super::console_balance::{State, SETUP};
+        let detail = r
+            .words()
+            .map(|w| {
+                w.split(" \u{b7} ")
+                    .skip(1)
+                    .collect::<Vec<_>>()
+                    .join(" \u{b7} ")
+            })
+            .filter(|d| !d.is_empty());
+        let needs = match r.state {
+            State::Expired => Some(format!("Console session expired. Run: {SETUP}")),
+            State::NoBilling => Some(format!(
+                "This Console member cannot see billing. Use a member with the Billing role. Then run: {SETUP}"
+            )),
+            State::OrgMissing => Some(format!("Console organization not found. Run: {SETUP}")),
+            // An ask that failed and no figure young enough to show: the old figure is not shown.
+            State::Offline if r.figure().is_none() => {
+                Some(format!("Console balance did not answer. Run: {SETUP}"))
+            }
+            _ => None,
+        };
+        ConsoleNote {
+            dollars: r.dollars(),
+            detail,
+            needs,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -337,6 +387,23 @@ pub fn read(dir: &Path, now: f64) -> Option<Credit> {
 /// Read the credit ledger and the current month's API spend. A stale cache starts a fetch on a
 /// background thread, so the pane can render the latest local values immediately.
 pub fn read_live(dir: &Path, home: &Path, now: f64) -> Usage {
+    let mut usage = read_live_spend(dir, home, now);
+    // The Console wallet, when the daemon read one, is the credit left; its states that need the
+    // user ride along for the Needs you strip. The pane only reads the cache.
+    if let Some(credit) = usage.credit.as_mut().filter(|c| !c.unconfigured) {
+        credit.console = ConsoleNote::of(&super::console_balance::read(home, now));
+        if let Some(dollars) = credit.console.dollars {
+            credit.left = dollars;
+        }
+        let keep = home.join(".claude-self-reflect/csr-companion");
+        credit.limits = crate::bridge::api_limits::read(&keep)
+            .map(|l| l.rows(now))
+            .unwrap_or_default();
+    }
+    usage
+}
+
+fn read_live_spend(dir: &Path, home: &Path, now: f64) -> Usage {
     use super::admin_cost as ac;
     let file = read_json(&dir.join("credit.json")).unwrap_or_default();
     let ledger = std::fs::read_to_string(dir.join("ledger.jsonl")).ok();
@@ -852,6 +919,103 @@ mod tests {
         )
         .unwrap();
         assert_eq!(read_in(d.path(), NOW, &Utc).unwrap().left, 300. - 1.25);
+    }
+
+    #[test]
+    fn the_console_reading_gives_the_wallet_and_the_states_that_need_the_user() {
+        use super::super::console_balance::{Balance, Reading, State, SETUP};
+        let r = |state, age: Option<f64>, balance: bool| Reading {
+            state,
+            org: "Acme".into(),
+            balance: balance.then(|| Balance {
+                minor: 1842,
+                exponent: 2,
+                currency: "USD".into(),
+                promo_minor: 500,
+            }),
+            age,
+        };
+        let ok = ConsoleNote::of(&r(State::Connected, Some(60.), true));
+        assert_eq!(ok.dollars, Some(18.42));
+        assert_eq!(ok.detail.as_deref(), Some("incl. promo $5.00 \u{b7} Acme"));
+        assert_eq!(ok.needs, None);
+        let expired = ConsoleNote::of(&r(State::Expired, None, false));
+        assert_eq!(expired.dollars, None);
+        assert_eq!(
+            expired.needs,
+            Some(format!("Console session expired. Run: {SETUP}"))
+        );
+        // A failed ask with a young figure shows it with its age and asks nothing of the user;
+        // with an old figure it shows nothing and says so.
+        let young = ConsoleNote::of(&r(State::Offline, Some(720.), true));
+        assert!(young.needs.is_none() && young.dollars == Some(18.42));
+        assert!(young.detail.unwrap().ends_with("12 min old"));
+        let old = ConsoleNote::of(&r(State::Offline, Some(4000.), true));
+        assert!(old.dollars.is_none() && old.needs.unwrap().ends_with(SETUP));
+        assert_eq!(ConsoleNote::of(&Reading::default()), ConsoleNote::default());
+    }
+
+    #[test]
+    fn the_live_read_puts_the_wallet_and_the_account_limits_on_the_credit() {
+        use super::super::console_balance::{self as cb, Balance, Cache, Pin, State};
+        use crate::bridge::api_limits::{self, Limit, Limits};
+        let home = tempfile::tempdir().unwrap();
+        let lanes = home.path().join("api-lanes");
+        fs::create_dir_all(&lanes).unwrap();
+        fs::write(
+            lanes.join("credit.json"),
+            r#"{"amount": 200, "since": "2020-01-01"}"#,
+        )
+        .unwrap();
+        // No Console reading and no limits read yet: the ledger's credit, no wallet, no rows.
+        let plain = read_live(&lanes, home.path(), NOW).credit.unwrap();
+        assert_eq!(plain.console, ConsoleNote::default());
+        assert!(plain.limits.is_empty());
+        assert_eq!(plain.left, 200.);
+        let pin = Pin {
+            uuid: "org-1".into(),
+            name: "Acme".into(),
+        };
+        cb::save_pin(home.path(), &pin).unwrap();
+        cb::write_cache(
+            home.path(),
+            &Cache {
+                attempted_at: NOW - 60.,
+                fetched_at: NOW - 60.,
+                state: State::Connected,
+                org_uuid: "org-1".into(),
+                org_name: "Acme".into(),
+                balance: Some(Balance {
+                    minor: 1842,
+                    exponent: 2,
+                    currency: "USD".into(),
+                    promo_minor: 0,
+                }),
+            },
+        )
+        .unwrap();
+        let keep = home.path().join(".claude-self-reflect/csr-companion");
+        let one = Limit {
+            limit: Some(4_000),
+            remaining: None,
+            reset: None,
+        };
+        api_limits::record(
+            &keep,
+            &Limits {
+                at: NOW - 7_200.,
+                model: "claude-haiku-5-5".into(),
+                requests: one,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let credit = read_live(&lanes, home.path(), NOW).credit.unwrap();
+        assert_eq!(credit.left, 18.42);
+        assert_eq!(credit.console.dollars, Some(18.42));
+        assert_eq!(credit.limits.len(), 2);
+        assert!(credit.limits[0].starts_with("Account limits, read 2 h ago"));
+        assert_eq!(credit.limits[1], "Requests 4,000");
     }
 
     #[test]

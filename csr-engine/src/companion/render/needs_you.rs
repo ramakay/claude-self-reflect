@@ -3,9 +3,11 @@
 //! here (the figure rows say "by ledger" or "unknown" instead). Fixed order:
 //! 1. the API credit is used up or runs out in 3 days or less,
 //! 2. the API lanes have no key,
-//! 3. Anthropic rejected the admin key (the admin key is Keychain `csr-anthropic-admin`, which
+//! 3. the Console reading needs the user (expired session, no billing role, organization not
+//!    found, no answer): the action is `csr-engine companion api setup --console`,
+//! 4. Anthropic rejected the admin key (the admin key is Keychain `csr-anthropic-admin`, which
 //!    `csr-engine companion api setup` does not touch),
-//! 4. the CSR daemon is down.
+//! 5. the CSR daemon is down.
 use super::*;
 use crate::bridge::api_source::SETUP;
 use crate::companion::api_credit::{Credit, KeyNote, WARN_DAYS};
@@ -17,7 +19,10 @@ const ITEM_LINES: usize = 2;
 const ICON_W: f32 = 18.;
 
 /// The strip's items, most urgent first. `status` is the CSR status line (`csr_status`).
-pub(super) fn items(credit: Option<&Credit>, status: Option<&str>) -> Vec<String> {
+pub(in crate::companion::render) fn items(
+    credit: Option<&Credit>,
+    status: Option<&str>,
+) -> Vec<String> {
     let mut out = vec![];
     if let Some(credit) = credit.filter(|c| !c.unconfigured) {
         let days = credit.days();
@@ -38,6 +43,9 @@ pub(super) fn items(credit: Option<&Credit>, status: Option<&str>) -> Vec<String
     if credit.is_some_and(|c| c.unconfigured) {
         out.push(format!("API lanes have no key. Run: {SETUP}"));
     }
+    // The Console reading's own states (expired session, no billing role, org not found, no
+    // answer and no young figure): each with the setup step that clears it.
+    out.extend(credit.and_then(|c| c.console.needs.clone()));
     if credit.is_some_and(|c| matches!(c.key, KeyNote::Rejected(_))) {
         out.push("Anthropic rejected the admin key. Tell Claude: fix my admin key.".into());
     }
@@ -163,6 +171,26 @@ mod tests {
                 assert!(!item.contains(banned), "banned word {banned}");
             }
         }
+    }
+
+    #[test]
+    fn a_console_state_that_needs_the_user_is_an_item_with_the_console_setup_step() {
+        use crate::companion::api_credit::ConsoleNote;
+        use crate::companion::console_balance::SETUP as CONSOLE_SETUP;
+        let mut c = credit(180.72, 19.28);
+        c.console = ConsoleNote {
+            needs: Some(format!("Console session expired. Run: {CONSOLE_SETUP}")),
+            ..Default::default()
+        };
+        let got = items(Some(&c), None);
+        assert_eq!(
+            got,
+            vec![format!("Console session expired. Run: {CONSOLE_SETUP}")]
+        );
+        assert!(got[0].ends_with("api setup --console"));
+        // No need, no item.
+        c.console.needs = None;
+        assert!(items(Some(&c), None).is_empty());
     }
 
     #[test]

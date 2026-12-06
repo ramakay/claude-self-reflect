@@ -148,8 +148,9 @@ fn milestone_t3_3_an_unknown_meter_says_unknown_never_zero() {
         ..Open::default()
     };
     let rows = text_rows(&c, 60, 80, usage).join("\n");
-    assert!(rows.contains("Codex · meter unknown"), "{rows}");
-    assert!(rows.contains("agy Gemini · meter unknown"), "{rows}");
+    // The text rows match the Usage card: one row per window, "unknown" for a meter with no reading.
+    assert!(rows.contains("Codex Weekly unknown"), "{rows}");
+    assert!(rows.contains("agy Gemini Weekly unknown"), "{rows}");
     assert!(!rows.contains("Codex 7D · 0%"), "{rows}");
 }
 

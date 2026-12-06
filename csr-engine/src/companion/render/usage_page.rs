@@ -34,9 +34,16 @@ pub(super) fn plan_head(
     if let Some(uh) = contract::usage_head(c) {
         let st = sans(theme::row_body_size(), t.bold);
         let mut dir_lines = f.wrap(&uh.direction, st, IW);
-        if dir_lines.len() > 2 {
-            let tail = dir_lines[1..].join(" ");
-            dir_lines.truncate(1);
+        // The advice for a plan under its floor (`bridge::capacity`) names where Claude work can
+        // go, so it keeps a third line before a cut loses those words.
+        let most = if uh.direction.starts_with("Claude plan is low") {
+            3
+        } else {
+            2
+        };
+        if dir_lines.len() > most {
+            let tail = dir_lines[most - 1..].join(" ");
+            dir_lines.truncate(most - 1);
             dir_lines.push(f.fit(&tail, st, IW));
         }
         let lines = uh.lines.into_iter().map(|l| (l.text, l.sev)).collect();
@@ -547,46 +554,60 @@ pub(super) fn rows(c: &Composition, cols: usize, open: Open, show_figure: bool) 
         return facts;
     }
     let wrap = |s: &str| text::wrap(s, cols.max(1), 1000);
+    // The card's words, in the card's order: the direction (the pace lines are the vendor rows
+    // below, as the columns' marks are on the card), API lanes, the figure's facts, the vendors,
+    // the rings, Needs you and the one footnote.
     let mut lines = if let Some(uh) = contract::usage_head(c) {
         let mut out = wrap(&uh.direction);
-        for l in &uh.lines {
-            out.extend(wrap(&l.text));
-        }
+        out.extend(uh.claude_models.iter().flat_map(|line| wrap(line)));
         out
     } else {
         contract::headline(c).map_or_else(Vec::new, |(s, _)| wrap(&s))
     };
+    match &c.credit {
+        Some(credit) => {
+            for row in super::dashboard::usage_api::text_rows(credit) {
+                lines.extend(wrap(&row));
+            }
+        }
+        // No credit on record: the card draws no block, so the month's rows are the only words.
+        None => {
+            for row in api_rows(c) {
+                lines.extend(wrap(&row));
+            }
+        }
+    }
     lines.append(&mut facts);
     if let Some(reuse) = cache_reuse(c) {
         lines.extend(wrap(&format!("Prompt cache · {reuse}")));
     }
-    for row in api_rows(c) {
+    for row in super::limits_chart::Limits::of(c).text_rows() {
         lines.extend(wrap(&row));
     }
-    for limit in contract::limits(c) {
-        if matches!(limit.code.as_str(), "5H" | "7D") {
-            // Claude's own windows are in the facts above.
-            continue;
-        }
-        if limit.unknown || limit.group == "Codex" {
-            // Codex's percent is in the facts; its pace (or its unknown meter) is said here.
-            lines.extend(wrap(&limit.line));
-        } else {
-            let pace = limit
-                .tick
-                .map(|t| format!(" · ~{t:.0}% at reset (est.)"))
-                .unwrap_or_default();
-            lines.extend(wrap(&format!(
-                "{} · {:.0}% used{pace}",
-                limit.name, limit.used
-            )));
+    let rings: Vec<String> = contract::csr_parts(c)
+        .into_iter()
+        .map(|(number, label, _)| super::dashboard::one_mark(&number, &label).1)
+        .collect();
+    if !rings.is_empty() {
+        lines.extend(wrap(&format!(
+            "{} {}",
+            contract::CSR_LEAD,
+            rings.join(" \u{b7} ")
+        )));
+    }
+    let status = super::csr_status(&c.figure);
+    let items = super::dashboard::needs_you::items(
+        c.credit.as_ref(),
+        status.as_ref().map(|s| s.0.as_str()),
+    );
+    if !items.is_empty() {
+        lines.push("Needs you:".to_owned());
+        for item in &items {
+            lines.extend(wrap(&format!("\u{2022} {item}")));
         }
     }
-    for line in super::limits_chart::text_lines(&c.figure, c.now) {
-        lines.extend(wrap(&line));
-    }
-    if let Some(csr) = contract::csr_row(c) {
-        lines.extend(wrap(&format!("{} {}", csr.lead, csr.parts.join(" · "))));
+    if lines.iter().any(|l| l.contains('*')) {
+        lines.extend(wrap(super::dashboard::FOOTNOTE));
     }
     lines
 }

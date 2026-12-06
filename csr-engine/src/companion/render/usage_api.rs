@@ -49,6 +49,21 @@ fn runs_out(left: f64, days: f64) -> String {
     }
 }
 
+/// The API detail a tap on the block shows: the month, tier cap and auto-reload rows, then the
+/// account's limits (`bridge::api_limits`): the heading, then a row each, as one text.
+pub(super) fn detail(credit: &Credit, rows: &[String]) -> String {
+    let mut text = rows.join(" \u{b7} ");
+    if let Some((heading, limits)) = credit.limits.split_first() {
+        if !text.is_empty() {
+            text.push_str(" \u{b7} ");
+        }
+        text.push_str(heading);
+        text.push(' ');
+        text.push_str(&limits.join(" \u{b7} "));
+    }
+    text
+}
+
 impl ApiBlock {
     pub(super) fn of(credit: &Credit, detail: String) -> ApiBlock {
         let mut b = ApiBlock {
@@ -65,9 +80,14 @@ impl ApiBlock {
             return b;
         }
         let left = credit.left.max(0.);
-        let source = match credit.key {
-            KeyNote::Connected => "by cost API",
-            _ => "by ledger",
+        // The Console wallet is the account's own balance; the cost API gives real spend; else
+        // the ledger's sums.
+        let source = if credit.console.dollars.is_some() {
+            crate::companion::console_balance::LABEL
+        } else if credit.key == KeyNote::Connected {
+            "by cost API"
+        } else {
+            "by ledger"
         };
         b.left = format!("${left:.2} left");
         let amount = credit.amount.filter(|a| *a > 0.);
@@ -91,6 +111,8 @@ impl ApiBlock {
                 dollars(credit.running_caps)
             ));
         }
+        // The wallet's own words: its promo part, the organization, how old when an ask failed.
+        legend.extend(credit.console.detail.clone());
         b.legend = legend.join(" \u{b7} ");
         b.figures = format!(
             "Today ${:.2} \u{b7} 7 days ${:.2}",
@@ -137,6 +159,18 @@ impl ApiBlock {
         }
         out
     }
+}
+
+/// The block's rows on a text terminal, in the card's words: the title row, the legend and the
+/// figures, one row each. "API lanes off" when no API source is set up.
+pub(in crate::companion::render) fn text_rows(credit: &Credit) -> Vec<String> {
+    let b = ApiBlock::of(credit, String::new());
+    if b.off {
+        return vec![b.words()];
+    }
+    let mut rows = vec![format!("API lanes {}{}", b.left, b.of)];
+    rows.extend([b.legend, b.figures].into_iter().filter(|s| !s.is_empty()));
+    rows
 }
 
 /// Draw the block from `at`; returns the y under it.
@@ -280,6 +314,45 @@ mod tests {
         for banned in ["~", "est.", "lasts", "\u{2264}", "ends in", "free"] {
             assert!(!b.words().contains(banned), "banned word {banned}");
         }
+    }
+
+    #[test]
+    fn the_console_wallet_is_the_label_and_its_words_ride_the_legend() {
+        use crate::companion::api_credit::ConsoleNote;
+        let mut c = owner();
+        c.left = 18.42;
+        c.console = ConsoleNote {
+            dollars: Some(18.42),
+            detail: Some("incl. promo $5.00 \u{b7} Acme".into()),
+            needs: None,
+        };
+        let b = ApiBlock::of(&c, String::new());
+        assert_eq!(b.left, "$18.42 left");
+        assert_eq!(b.of, " of $200 \u{b7} Console balance");
+        assert!(b.legend.ends_with("incl. promo $5.00 \u{b7} Acme"));
+        // Without a wallet figure the source is the ledger again.
+        c.console = ConsoleNote::default();
+        assert_eq!(
+            ApiBlock::of(&c, String::new()).of,
+            " of $200 \u{b7} by ledger"
+        );
+    }
+
+    #[test]
+    fn the_detail_adds_the_account_limits_after_the_api_rows() {
+        let mut c = owner();
+        c.limits = vec![
+            "Account limits, read 2 h ago on claude-haiku-5-5 (a minute):".into(),
+            "Input tokens 10,000,000 (9,999,999 left at that read)".into(),
+            "Requests 4,000".into(),
+        ];
+        let rows = ["API month $4.10".to_owned()];
+        assert_eq!(
+            detail(&c, &rows),
+            "API month $4.10 \u{b7} Account limits, read 2 h ago on claude-haiku-5-5 (a minute): Input tokens 10,000,000 (9,999,999 left at that read) \u{b7} Requests 4,000"
+        );
+        c.limits.clear();
+        assert_eq!(detail(&c, &rows), "API month $4.10");
     }
 
     #[test]

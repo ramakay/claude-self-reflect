@@ -121,18 +121,17 @@ fn usage_shows_credit_and_monthly_spend_for_claude_and_codex_in_text_and_picture
             assert!(detail.contains("API month $56.78 spent"), "{detail}");
             assert!(detail.contains("$123.45 tier cap"), "{detail}");
         }
-        let outputs = if provider == Provider::Claude {
-            vec![rows]
-        } else {
-            vec![rows, words(&picture)]
-        };
-        for output in outputs {
+        if provider == Provider::Claude {
+            // The text rows match the card: the API lanes block, no month or tier cap.
+            assert!(rows.contains("API lanes $12.34 left"), "{rows}");
+            assert!(!rows.contains("tier cap"), "{rows}");
+            assert!(rows.contains("30000 tokens reused (87%)"), "{rows}");
+            continue;
+        }
+        for output in [rows, words(&picture)] {
             assert!(output.contains("API credit $12.34"), "{output}");
             assert!(output.contains("API month $56.78 spent"), "{output}");
             assert!(output.contains("$123.45 tier cap"), "{output}");
-            if provider == Provider::Claude {
-                assert!(output.contains("30000 tokens reused (87%)"), "{output}");
-            }
         }
     }
 }
