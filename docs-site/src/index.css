@@ -3766,6 +3766,14 @@ html { scroll-padding-top: calc(var(--nav-offset) + 8px); }
 .docs-home__news-kicker { font: 400 18px/1.2 var(--font-serif); color: var(--color-ink); }
 .docs-home__news svg { margin-left: auto; align-self: center; color: var(--vermilion); }
 .docs-home__news:hover { border-color: var(--vermilion); }
+.docs-home__machine { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; margin-bottom: 8px; }
+.docs-home__mcard { display: flex; flex-direction: column; gap: 4px; border: 1px solid var(--paper-rule); border-radius: 12px; background: var(--paper-card); text-decoration: none; padding: 0 0 14px; overflow: hidden; transition: border-color 160ms ease; }
+.docs-home__mcard img { display: block; width: 100%; height: auto; aspect-ratio: 5 / 3; object-fit: cover; border-bottom: 1px solid var(--paper-rule); margin-bottom: 10px; }
+.docs-home__mcard strong { padding: 0 14px; font: 400 19px/1.2 var(--font-serif); letter-spacing: -.02em; color: var(--color-ink); }
+.docs-home__mcard span { padding: 0 14px; font-size: 14px; line-height: 1.45; color: var(--color-muted); }
+.docs-home__mcard:hover { border-color: var(--vermilion); }
+@media (max-width: 1024px) { .docs-home__machine { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (max-width: 640px) { .docs-home__machine { grid-template-columns: minmax(0, 1fr); } }
 .docs-home__groups { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 32px; }
 .docs-home__groups ul { margin: 0; padding: 0; list-style: none; border-top: 1px solid var(--paper-rule); }
 .docs-home__groups li { padding: 10px 0; border-bottom: 1px solid var(--paper-rule); }
@@ -3784,3 +3792,10 @@ html { scroll-padding-top: calc(var(--nav-offset) + 8px); }
 /* Tall pane captures: phone-width, not the full column. */
 .prose img[src*="pane-"] { max-width: 420px; margin-inline: 0; border-radius: 10px; }
 .prose img[src*="pane-proposal"] { max-width: 560px; }
+/* Images fit the column at any width; tables and code scroll inside it. */
+.prose img { max-width: 100%; height: auto; }
+@media (max-width: 640px) {
+  .prose img[src*="pane-"] { max-width: 100%; }
+  .prose table { display: block; overflow-x: auto; }
+  .prose pre { overflow-x: auto; }
+}

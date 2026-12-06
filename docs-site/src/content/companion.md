@@ -2,6 +2,8 @@
 title: The Companion pane
 ---
 
+<img src="images/machine-pane.webp" alt="The machine drawing: the console screen, lit." width="1200" height="720" />
+
 ## See where the work stands.
 
 In herdr, a pane opens beside your session. In any terminal, type `/csr` in Claude Code. It shows context, active agents, weekly limits, and what Self-Reflect told Claude.

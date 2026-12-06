@@ -2,6 +2,8 @@
 title: Recap
 ---
 
+<img src="images/machine-recap.webp" alt="The machine drawing: the recap printer, lit." width="1200" height="720" />
+
 ## Pick up where you left off.
 
 When the last session left evidence, the next one opens with one paragraph: what got done, what was settled, what is open. It comes from commits, tasks and your own turns. No model writes it.

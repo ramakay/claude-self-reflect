@@ -2,6 +2,10 @@
 title: The Bridge
 ---
 
+<img src="images/machine-bridge.webp" alt="The machine drawing: the patch post, where Claude Code, Codex and agy plug in, lit." width="1200" height="720" />
+
+## Your agents work as one team, with a lead.
+
 The Bridge lets the coding agents on your machine pass short notes to each other. It works with Claude Code, Codex and Antigravity (`agy`). It is on by default; you can turn it off at any time.
 
 ## What it does

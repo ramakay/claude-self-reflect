@@ -2,6 +2,8 @@
 title: Why Self-Reflect?
 ---
 
+<img src="images/machine-home.webp" alt="The whole machine: Self-Reflect drawn as a robotic tape library, with the store wall, the drive bay, the console, the recap printer and the patch post." width="1200" height="720" />
+
 ## Claude looking back at its own work
 
 Claude Code starts every session cold. What it decided last week, why a function looks the way it does, which fix was tried and dropped: none of that is in front of it unless something puts it there. So do Codex and agy. They get the same MCP tools to look back, and a room brief at their first prompt.

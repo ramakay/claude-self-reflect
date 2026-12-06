@@ -2,6 +2,8 @@
 title: Recall: search and retrieval
 ---
 
+<img src="images/machine-store.webp" alt="The machine drawing: the store wall, where every session is shelved, lit." width="1200" height="720" />
+
 ## The real turns, not a summary.
 
 Every session is shelved on your machine. Ask Claude, Codex or agy about a past decision, a file or a fix in your own words, and search points back to the sessions that hold it. To read those turns, see [Read back](#/docs/transcripts).

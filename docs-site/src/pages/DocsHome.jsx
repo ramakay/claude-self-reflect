@@ -9,6 +9,19 @@ const slug = s => s.toLowerCase().replace(/[^a-z0-9]+/g, '-')
 
 const START_SLUGS = ['/docs/installation', '/docs/quickstart', '/docs/companion-views', '/docs/why-csr']
 
+// The release the "New in" callout names. Change it here only.
+const NEW_IN = '10.1.4'
+
+// "The machine, part by part": the landing's scroll steps, in its order, each with its still.
+const MACHINE = [
+  { href: '/docs/search', still: 'machine-store.webp', line: 'Every session is shelved on your machine.' },
+  { href: '/docs/transcripts', still: 'machine-drives.webp', line: 'The real turns, not a summary.' },
+  { href: '/docs/bridge', still: 'machine-bridge.webp', line: 'Your agents work as one team, with a lead.' },
+  { href: '/docs/recap', still: 'machine-recap.webp', line: 'Pick up where you left off.' },
+  { href: '/docs/dreams', still: 'machine-dream.webp', line: 'Check what still holds.' },
+  { href: '/docs/companion', still: 'machine-pane.webp', line: 'See where the work stands.' },
+]
+
 /** The docs index: what the docs app shows at its root. The marketing landing lives at LANDING_URL. */
 export default function DocsHome({ version = 'current' }) {
   const v = versions[version]
@@ -16,8 +29,11 @@ export default function DocsHome({ version = 'current' }) {
   const page = href => v.pages[href]
   const start = START_SLUGS.map(s => page(`${v.prefix}${s}`)).filter(Boolean).slice(0, 3)
   const whatsNew = page(`${v.prefix}/docs/whats-new`)
+  // The machine cards are for the current docs only; 9.x has no such pages.
+  const machine = version === 'current' ? MACHINE.filter(m => page(m.href)) : []
   // Pages already shown as a card or the what's-new callout are not listed again
-  const shown = new Set([...start, whatsNew].filter(Boolean).map(p => p.path))
+  const shown = new Set([...start, whatsNew, ...machine.map(m => page(m.href))].filter(Boolean).map(p => p.path))
+  const labelOf = href => v.navigation.flatMap(g => g.items).find(i => i.href === href)?.label
   const groups = v.navigation
     .map(g => ({ ...g, items: g.items.filter(i => !shown.has(i.href)) }))
     .filter(g => g.items.length)
@@ -47,6 +63,21 @@ export default function DocsHome({ version = 'current' }) {
         <kbd>/</kbd>
       </button>
 
+      {machine.length > 0 && (
+        <section aria-labelledby="the-machine">
+          <h2 id="the-machine" className="docs-home__h2">The machine, part by part</h2>
+          <div className="docs-home__machine">
+            {machine.map(m => (
+              <Link key={m.href} to={m.href} className="docs-home__mcard">
+                <img src={`${import.meta.env.BASE_URL}images/${m.still}`} alt="" width="1200" height="720" loading="lazy" decoding="async" />
+                <strong>{labelOf(m.href) ?? page(m.href).title}</strong>
+                <span>{m.line}</span>
+              </Link>
+            ))}
+          </div>
+        </section>
+      )}
+
       <section aria-labelledby="start-here">
         <h2 id="start-here" className="docs-home__h2">Start here</h2>
         <div className="docs-home__cards">
@@ -62,7 +93,7 @@ export default function DocsHome({ version = 'current' }) {
 
       {whatsNew && (
         <Link to={whatsNew.path} className="docs-home__news">
-          <span className="docs-home__news-kicker">New in 10.1.3</span>
+          <span className="docs-home__news-kicker">New in {NEW_IN}</span>
           <span>{whatsNew.description}</span>
           <ArrowRight size={15} aria-hidden="true" />
         </Link>

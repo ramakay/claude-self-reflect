@@ -2,6 +2,8 @@
 title: Dreams
 ---
 
+<img src="images/machine-dream.webp" alt="The machine drawing: the imager on the store wall, lit, with the door cut away." width="1200" height="720" />
+
 ## Check what still holds.
 
 While you are away, the daemon checks old conclusions against git. When the code moves on, the old conclusion gets the commit that changed it. No model makes that check.
