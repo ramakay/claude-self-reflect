@@ -67,6 +67,7 @@ pub mod session_value;
 pub mod shiftmap;
 pub mod sleep_log;
 pub mod sources;
+pub mod stands;
 pub mod start;
 pub mod store;
 pub mod story;
