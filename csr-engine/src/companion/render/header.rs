@@ -1,7 +1,7 @@
 //! The thin header on every page (HEADER1, release bar T1.6). Positions are in the
 //! instrument's layout points.
 //!
-//! Row 1, always: this pane's session (vendor mark, its name) and `ctx N%` at the right, plain
+//! Row 1, always: this pane's session (vendor mark, work name and address) and `ctx N%` at the right, plain
 //! under `CC_CTX_AMBER_TOKENS`, amber from it, red from `CC_CTX_RED_TOKENS`; `ctx --` with no
 //! reading. Row 2, with the bridge on or a worker running: the workers by vendor
 //! (`Claude 0 · Codex 1 · API 1 · agy 0`), the room's peers, and asks waiting for you in the
@@ -14,7 +14,7 @@ use super::{
     vendor_marks::{self, Vendor},
 };
 use crate::bridge::team::{self, TeamMember};
-use crate::companion::bridge_view::BridgeSnapshot;
+use crate::companion::{bridge_view::BridgeSnapshot, work_name};
 
 /// The header's card title (`CARD_REGISTRY`, `Metrics::cards`).
 pub(super) const TITLE: &str = "header";
@@ -41,14 +41,46 @@ const FULL_FROM: f32 = 1000.;
 const SLIM_TOP: f32 = 1.;
 const SLIM_H: f32 = 15.;
 
-/// The name as it fits `maxw`: a dreamer-given name is words, cut at the end with "…"; an
-/// address keeps its number at the end ("anukriti-ca…gns-88").
-fn fit_name(f: &Fonts, m: &TeamMember, st: St, maxw: f32) -> String {
-    if m.name_source == "dream" {
-        f.fit(&m.name, st, maxw)
+/// A work name is cut at the end with "…"; a registry address keeps its number at the end.
+fn draw_name(
+    canvas: &mut Canvas,
+    f: &Fonts,
+    m: &TeamMember,
+    (x, base): (f32, f32),
+    st: St,
+    room: f32,
+    t: &Tokens,
+) {
+    let (name, address) = work_name::display_name(m);
+    let fitted = if !address.is_empty() || m.name_source == "dream" {
+        f.fit(&name, st, room)
     } else {
-        fit_middle(f, &m.name, st, maxw)
+        fit_middle(f, &name, st, room)
+    };
+    let used = canvas.text(f, &fitted, x, base, st, t.ink, A::L);
+    if !address.is_empty() && fitted == name {
+        let address = format!("· {address}");
+        let st = sans(theme::CAPTION_SIZE, t.medium);
+        if used + S1 + f.width(&address, st) <= room {
+            canvas.text(f, &address, x + used + S1, base, st, t.quiet, A::L);
+        }
     }
+}
+
+/// Text panes show one line for a named session. An unnamed session keeps its existing layout.
+pub(in crate::companion) fn text_row(c: &Composition, cols: usize) -> Option<String> {
+    let m = me(c)?;
+    let (name, address) = work_name::display_name(m);
+    if cols == 0 || name.is_empty() || (m.name_source == "fallback" && name == m.name) {
+        return None;
+    }
+    let fits = super::text::len(&name) + 3 + super::text::len(&address) <= cols;
+    let row = if !address.is_empty() && fits {
+        format!("{name} · {address}")
+    } else {
+        super::text::fit(&name, cols)
+    };
+    Some(row)
 }
 
 /// The header this pane draws.
@@ -310,7 +342,7 @@ fn draw_slim(
     if let Some(m) = me {
         vendor_marks::centered(canvas, vendor(&m.provider), IX + mark / 2., mid, mark, t);
         let room = right - f.width(&ctx, st) - S2 - x;
-        canvas.text(f, &fit_name(f, m, st, room), x, base, st, t.ink, A::L);
+        draw_name(canvas, f, m, (x, base), st, room, t);
     }
     canvas.text(f, &ctx, right, base, st, ctx_ink, A::R);
 }
@@ -339,15 +371,14 @@ fn draw(
     let x = IX + MARK + S2;
     if let Some(m) = me {
         vendor_marks::centered(canvas, vendor(&m.provider), IX + MARK / 2., mid1, MARK, t);
-        let name = fit_name(f, m, name_st, right - ctx_w - S2 * 2. - x);
-        canvas.text(
+        draw_name(
+            canvas,
             f,
-            &name,
-            x,
-            mid1 + f.cap(name_st) / 2.,
+            m,
+            (x, mid1 + f.cap(name_st) / 2.),
             name_st,
-            t.ink,
-            A::L,
+            right - ctx_w - S2 * 2. - x,
+            t,
         );
     }
     canvas.text(

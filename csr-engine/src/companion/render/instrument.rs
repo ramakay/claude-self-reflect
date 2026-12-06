@@ -7,7 +7,7 @@ use super::{
     instrument_gfx::*,
     instrument_icons::{self as icons, Icon},
     observation::{self, Detail, ObsCard, PopupAt},
-    text,
+    text::{self, fact_rows},
     theme::{self, Theme, Tokens, ICON_GAP, S1, S2, S3, S4, S5},
 };
 use crate::companion::{
@@ -1602,27 +1602,6 @@ pub fn footer(c: &Composition) -> String {
         }
     )
 }
-/// Keep each instrument or metadata fact intact; an oversized fact is omitted at tiny widths.
-fn fact_rows(s: &str, cols: usize) -> Vec<String> {
-    let mut rows = Vec::new();
-    let mut row = String::new();
-    for piece in s.split(" · ").filter(|piece| !piece.is_empty()) {
-        if text::len(piece) > cols {
-            continue;
-        }
-        if !row.is_empty() && text::len(&row) + 3 + text::len(piece) > cols {
-            rows.push(std::mem::take(&mut row));
-        }
-        if !row.is_empty() {
-            row.push_str(" · ");
-        }
-        row.push_str(piece);
-    }
-    if !row.is_empty() {
-        rows.push(row);
-    }
-    rows
-}
 /// The last first row the open popup can show as text, with a row left for the keys.
 pub fn text_popup_max(c: &Composition, cols: usize, rows: usize, open: Open) -> usize {
     open.popup.and_then(|at| c.detail(at)).map_or(0, |d| {
@@ -1648,13 +1627,15 @@ pub fn rows_with_figure(
         out.drain(..at.scroll.min(max));
         return out;
     }
-    let (out, short) = assemble(c, cols, rows, open, show_figure, false);
+    let head = super::header::text_row(c, cols);
+    let rows = rows.saturating_sub(usize::from(head.is_some()));
+    let (mut out, short) = assemble(c, cols, rows, open, show_figure, false);
     if short {
         // An open section never gets squeezed out: fold the two observation cards to a row each.
-        assemble(c, cols, rows, open, show_figure, true).0
-    } else {
-        out
+        out = assemble(c, cols, rows, open, show_figure, true).0;
     }
+    out.splice(..0, head);
+    out
 }
 /// The heading of the story card.
 pub fn story_title(c: &Composition) -> &'static str {
@@ -1733,7 +1714,11 @@ pub fn river_row_tags(c: &Composition, cols: usize, rows: usize, open: Open) -> 
     if !open.threads {
         return vec![];
     }
-    page_text_rows_tagged(c, cols, rows, open).1
+    let head = super::header::text_row(c, cols);
+    let rows = rows.saturating_sub(usize::from(head.is_some()));
+    let mut tags = page_text_rows_tagged(c, cols, rows, open).1;
+    tags.splice(..0, head.map(|_| None));
+    tags
 }
 /// [`page_text_rows`] and, row by row, the river row each belongs to.
 fn page_text_rows_tagged(

@@ -388,6 +388,51 @@ fn the_name_is_drawn_at_the_title_size() {
 }
 
 #[test]
+fn the_held_work_name_and_address_reach_both_mastheads() {
+    use super::super::instrument::text_rows;
+    use crate::companion::work_name::offer;
+
+    let (_dir, paths) = home();
+    std::fs::write(
+        paths.home.join(".claude/sessions/4242.json"),
+        json!({"pid": 4242, "sessionId": SID, "name": "csr-engine-50", "nameSource": "derived"})
+            .to_string(),
+    )
+    .unwrap();
+    let registry = composition(&paths, Some(124_000.), true);
+    offer(&paths.keep, SID, "Release work", registry.now).unwrap();
+    let held = composition(&paths, Some(124_000.), true);
+    let open = Open::default();
+
+    for rows in [30, 20] {
+        let render = |c| {
+            draw(c, 35 * 26, (rows - 1) as u32 * 58, Theme::Dark, open, false)
+                .unwrap()
+                .1
+        };
+        let plain = render(&registry);
+        let named = render(&held);
+        let w = words(&plain);
+        assert!(w.iter().any(|r| r == "csr-engine-50"));
+        assert!(!w.iter().any(|r| r == "Release work"));
+        let w = words(&named);
+        assert!(w.iter().any(|r| r == "Release work"));
+        assert!(w.iter().any(|r| r == "· csr-engine-50"));
+        let head = |m: &Metrics| {
+            let h = m.cards.iter().find(|c| c.title == "header").unwrap();
+            (h.top, h.height, h.body_rows)
+        };
+        assert_eq!(head(&plain), head(&named));
+        assert_eq!(text_rows(&registry, 35, rows, open)[0], "csr-engine-50");
+        assert_eq!(
+            text_rows(&held, 35, rows, open)[0],
+            "Release work · csr-engine-50"
+        );
+        assert_eq!(text_rows(&held, 20, rows, open)[0], "Release work");
+    }
+}
+
+#[test]
 fn header_draws_dream_name_and_sheet_keeps_address() {
     use super::super::observation::{ObsCard, PopupAt};
 

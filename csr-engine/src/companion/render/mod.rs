@@ -4,7 +4,7 @@ mod bufpool;
 pub mod cards;
 mod dream_score_page;
 mod dreamer_heading;
-mod header;
+pub(super) mod header;
 mod home_meters;
 pub mod instrument;
 pub(super) mod instrument_gfx;

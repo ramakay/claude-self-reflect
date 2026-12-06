@@ -1207,15 +1207,7 @@ impl Pane {
                 self.acts.insert(actual, act);
             }
         }
-        if composition.dream.state == instrument::Batch::Ready {
-            let question_rows =
-                text::wrap(&format!("☾ {}", composition.question()), cols.max(1), 1000).len();
-            for row in 0..question_rows.min(semantic.len()) {
-                self.acts
-                    .entry(row)
-                    .or_insert_with(|| json!({"key":"instrument:dreams"}));
-            }
-        }
+        pane_click::register_text_masthead(&mut self.acts, composition, open, cols, semantic.len());
         self.pill = None;
         // Every wrapped row of an observation opens it, not only its first.
         let mut more: Vec<Value> = vec![];

@@ -282,6 +282,29 @@ const NAME_SHARE: f32 = 30. / 54.;
 /// The act of a header row on the name: it opens "Where the work stands".
 pub(super) const NAME_ACT: &str = "instrument:team";
 
+pub(super) fn register_text_masthead(
+    acts: &mut BTreeMap<usize, Value>,
+    composition: &crate::companion::render::instrument::Composition,
+    open: crate::companion::render::instrument::Open,
+    cols: usize,
+    rows: usize,
+) {
+    use crate::companion::render::{header, instrument::Batch, text};
+    let has_name = open.popup.is_none() && header::text_row(composition, cols).is_some();
+    let start = usize::from(has_name);
+    if has_name {
+        acts.insert(0, json!({"key": NAME_ACT}));
+    }
+    if composition.dream.state == Batch::Ready {
+        let question_rows =
+            text::wrap(&format!("☾ {}", composition.question()), cols.max(1), 1000).len();
+        for row in start..(start + question_rows).min(rows) {
+            acts.entry(row)
+                .or_insert_with(|| json!({"key":"instrument:dreams"}));
+        }
+    }
+}
+
 /// The header's taps: a row on the name opens "Where the work stands", a row on the team row
 /// (`instrument:roster`) the Team sheet. The name rows keep the act name the header always had,
 /// `instrument:team`, which the instrument fixtures pin. Registered after the cards under it: a
