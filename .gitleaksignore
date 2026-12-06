@@ -1,9 +1,9 @@
-# Triaged gitleaks findings in published history. One fingerprint per finding:
-# commit:path:rule:line. A new commit, path or line is not covered, so a new
-# leak still fails the scan. Value-shaped allowlists live in .gitleaks.toml.
-
-# jwt, csr-engine/src/companion/paste.rs, test `pasted_data_is_a_paste`:
-# the jwt.io sample header and payload ({"sub":"1234567890"}) with a cut
-# signature, a paste fixture. Never a credential. Same line in both commits.
-0b51dff8341993f01e2104ba5761d30ae128c9ef:csr-engine/src/companion/paste.rs:jwt:89
-36a35abfbf54e6217e6af1f74b392a7e13f1c54a:csr-engine/src/companion/paste.rs:jwt:110
+# Test fixtures, not secrets. Each line is a gitleaks fingerprint: commit:file:rule:line.
+# csr-engine/src/mcp/bridge.rs tests (mod tests) publish a fake credential-shaped map key and a
+# PEM-shaped field made of "x" characters, to prove the bridge redacts them before storing.
+# 6dac662b is the 10.1.4 squash on main; 88b2ac07 and bab496f4 are the same fixtures on the
+# release branch history.
+6dac662b9ca51416e2ed897be60eeccc86184efc:csr-engine/src/mcp/bridge.rs:aws-access-token:1519
+6dac662b9ca51416e2ed897be60eeccc86184efc:csr-engine/src/mcp/bridge.rs:private-key:1591
+88b2ac07db32baddd245dc54978405400996533b:csr-engine/src/mcp/bridge.rs:private-key:1574
+bab496f41ca6f3854a453a299f38f73cd6b834cf:csr-engine/src/mcp/bridge.rs:aws-access-token:1500
