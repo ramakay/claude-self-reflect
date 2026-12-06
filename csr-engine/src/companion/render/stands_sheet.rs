@@ -261,14 +261,17 @@ pub(super) fn overlay(
     let base = centred(f, cap_med, cursor, POP_CAPTION_LINE);
     let name = one_line(f, &sheet.name, cap_med, TEXT_W);
     let w = canvas.text(f, &name, TEXT_X, base, cap_med, t.ink, A::L);
-    let rest: String = [&sheet.address, &sheet.named]
+    // The gap before the first `·` is drawn as space, not as text: a run's edge space is trimmed.
+    let rest = [&sheet.address, &sheet.named]
         .into_iter()
         .filter(|s| !s.is_empty())
-        .map(|s| format!(" \u{b7} {s}"))
-        .collect();
-    if !rest.is_empty() && TEXT_W - w > 40. {
-        let rest = one_line(f, &rest, cap, TEXT_W - w);
-        canvas.text(f, &rest, TEXT_X + w, base, cap, t.quiet, A::L);
+        .map(|s| format!("\u{b7} {s}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let gap = f.width(" ", cap).max(3.);
+    if !rest.is_empty() && TEXT_W - w - gap > 40. {
+        let rest = one_line(f, &rest, cap, TEXT_W - w - gap);
+        canvas.text(f, &rest, TEXT_X + w + gap, base, cap, t.quiet, A::L);
     }
     cursor += POP_CAPTION_LINE + S1;
     canvas.hair(TEXT_X, cursor + S3 / 2., TEXT_W, t.hair);

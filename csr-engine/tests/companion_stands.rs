@@ -165,6 +165,48 @@ fn after_a_compaction_the_sheet_reads_the_tally_saving_and_cost_from_the_live_pa
     }
 }
 
+/// The sheet through the candidate CLI, for review: `CSR_SHEET_SHOTS=<dir>` writes
+/// `sheet-35x30/` and `sheet-35x20/` (both themes) from the compacted fixture session with a
+/// derived registry name, a held work name 2 days old and Neon looks. Nothing runs without it.
+#[test]
+fn export_the_sheet_for_review() {
+    let Some(dir) = std::env::var_os("CSR_SHEET_SHOTS").map(std::path::PathBuf::from) else {
+        return;
+    };
+    let (_home, paths) = state_home("06-after");
+    let sessions = paths.home.join(".claude/sessions");
+    std::fs::create_dir_all(&sessions).unwrap();
+    let registry = r#"{"sessionId":"sess-now","name":"csr-engine-50","nameSource":"derived"}"#;
+    std::fs::write(sessions.join("4242.json"), registry).unwrap();
+    let named = csr_engine::companion::work_name::offer(
+        &paths.keep,
+        "sess-now",
+        "10.1.4 release coordination",
+        NOW - 2. * 86400.,
+    );
+    assert!(named.unwrap());
+    let look = serde_json::json!({"kind": "look", "session": "sess-now", "reader": "neon",
+        "outcome": "none", "at": NOW - 900.,
+        "usage": {"input_tokens": 990_000, "output_tokens": 270_000,
+            "cache_read_input_tokens": 140_000}});
+    let mut log = std::fs::read_to_string(paths.keep.join("dreams.jsonl")).unwrap_or_default();
+    log.push_str(&format!("{look}\n"));
+    std::fs::write(paths.keep.join("dreams.jsonl"), log).unwrap();
+    for rows in [30, 20] {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_csr-engine"))
+            .env("HOME", &paths.home)
+            .env("CSR_COMPANION_CELL", "26x58")
+            .env("CSR_PANE_KEYS", "N")
+            .args(["companion", "pane", "--sid", "sess-now", "--cols", "35"])
+            .args(["--rows", &rows.to_string(), "--now", &NOW.to_string()])
+            .args(["--page", "main", "--png"])
+            .arg(dir.join(format!("sheet-35x{rows}")))
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "the candidate CLI drew the sheet");
+    }
+}
+
 #[test]
 fn the_text_pane_reads_the_sheet_in_35_columns() {
     let (cols, rows) = (35, 30);

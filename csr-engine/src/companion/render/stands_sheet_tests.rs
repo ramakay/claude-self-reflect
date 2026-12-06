@@ -237,6 +237,11 @@ fn the_name_line_shows_the_held_work_name_its_address_and_its_age() {
     assert!(has(&m, name));
     let rest = format!("\u{b7} claude-4c1d \u{b7} named {when}");
     assert!(words(&m).iter().any(|w| w.trim() == rest));
+    // A space between the name and its first `·`.
+    let runs = sheet_runs(&m);
+    let name_end = runs.iter().find(|r| r.4 == name).unwrap().2;
+    let rest_at = runs.iter().find(|r| r.4.trim() == rest).unwrap().0;
+    assert!(rest_at >= name_end + 2.);
     // The masthead's call gives the same name and address.
     let me = c.bridge.team.iter().find(|m| m.you).unwrap();
     assert_eq!(
