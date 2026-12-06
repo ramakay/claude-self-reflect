@@ -34,6 +34,9 @@ const MAX_PAGES: usize = 12;
 
 /// What the outside world gives: the Keychain and the network. Tests pass fakes.
 pub trait Host {
+    /// Whether any item of [`SERVICE`] is in a keychain. It asks for the item's existence only:
+    /// no password is read and nothing is listed.
+    fn keychain_has_item(&self) -> bool;
     /// `security dump-keychain` (attributes only, no secrets).
     fn keychain_dump(&self) -> String;
     /// The password of the item with this account in this keychain (either may be empty).
@@ -48,6 +51,15 @@ pub trait Host {
 pub struct Real;
 
 impl Host for Real {
+    fn keychain_has_item(&self) -> bool {
+        // No `-w` and no `-g`: the answer is the exit status, and all output is dropped.
+        std::process::Command::new("/usr/bin/security")
+            .args(["find-generic-password", "-s", SERVICE])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    }
     fn keychain_dump(&self) -> String {
         std::process::Command::new("/usr/bin/security")
             .arg("dump-keychain")
@@ -360,7 +372,12 @@ fn encode(s: &str) -> String {
 
 /// Ask for the cost report from `from` to the end of today (UTC), page by page.
 pub fn fetch(h: &dyn Host, from: &str, now: f64, prev: Option<&Cache>) -> Cache {
-    let (keys, dup) = read_keys(h);
+    // A user with no admin key never lists the Keychain: one existence check, then done.
+    let (keys, dup) = if h.keychain_has_item() {
+        read_keys(h)
+    } else {
+        (vec![], false)
+    };
     let base = |state: State| Cache {
         attempted_at: now,
         fetched_at: now,
@@ -662,6 +679,7 @@ mod tests {
         http: RefCell<VecDeque<Result<(u16, String), String>>>,
         urls: RefCell<Vec<String>>,
         used: RefCell<Vec<String>>,
+        dumps: std::cell::Cell<usize>,
     }
     impl Fake {
         fn with(accts: &[(&str, &str)], answers: Vec<Result<(u16, String), String>>) -> Fake {
@@ -674,7 +692,11 @@ mod tests {
         }
     }
     impl Host for Fake {
+        fn keychain_has_item(&self) -> bool {
+            !self.keys.is_empty()
+        }
         fn keychain_dump(&self) -> String {
+            self.dumps.set(self.dumps.get() + 1);
             self.dump.clone()
         }
         fn keychain_password(&self, acct: &str, keychain: &str) -> Option<String> {
@@ -760,6 +782,20 @@ mod tests {
         assert!(!dup, "two copies of one key are not a difference");
         let none = Fake::with(&[], vec![]);
         assert_eq!(read_keys(&none), (vec![], false));
+    }
+
+    #[test]
+    fn no_admin_item_means_no_keychain_listing_and_no_request() {
+        let h = Fake::with(&[], vec![]);
+        let c = fetch(&h, "2026-10-27", now(), None);
+        assert_eq!(c.state, State::Missing);
+        assert!(!c.dup);
+        assert_eq!(h.dumps.get(), 0, "the Keychain was listed");
+        assert!(h.urls.borrow().is_empty());
+        // With an item, the listing runs once and the key is used.
+        let h = Fake::with(&[("a", KEY_USR)], vec![Ok((401, BODY_401.into()))]);
+        fetch(&h, "2026-10-27", now(), None);
+        assert_eq!(h.dumps.get(), 1);
     }
 
     #[test]
