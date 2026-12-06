@@ -1,4 +1,4 @@
-<!doctype html><html lang="en"><head><meta charset="utf-8"><script>document.documentElement.classList.add('js');(function(){function go(){var h=location.hash;if(/^#\/docs(\/|$|\?)/.test(h)){location.replace('/claude-self-reflect/docs/'+h);}}go();addEventListener('hashchange',go);})();</script><meta name="description" content="Self-Reflect works beside Claude Code on every turn, so Claude can reflect on its own work: read back after a compaction, check old conclusions against git, and see where it missed an ask."><link rel="icon" href="assets/favicon.png" type="image/png"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Self-Reflect 10.1 for Claude Code</title><link rel="canonical" href="https://ramakay.github.io/claude-self-reflect/"><meta property="og:type" content="website"><meta property="og:site_name" content="Self-Reflect"><meta property="og:title" content="Self-Reflect 10.1 for Claude Code"><meta property="og:description" content="Self-Reflect works beside Claude Code on every turn, so Claude can reflect on its own work: read back after a compaction, check old conclusions against git, and see where it missed an ask."><meta property="og:url" content="https://ramakay.github.io/claude-self-reflect/"><meta property="og:image" content="https://ramakay.github.io/claude-self-reflect/assets/film/poster.jpg"><meta property="og:image:width" content="1920"><meta property="og:image:height" content="1080"><meta property="og:image:alt" content="Self-Reflect, a silent Blender film about Claude Code reflecting on its own work"><meta name="twitter:card" content="summary_large_image"><meta name="twitter:title" content="Self-Reflect 10.1 for Claude Code"><meta name="twitter:description" content="Self-Reflect works beside Claude Code on every turn, so Claude can reflect on its own work: read back after a compaction, check old conclusions against git, and see where it missed an ask."><meta name="twitter:image" content="https://ramakay.github.io/claude-self-reflect/assets/film/poster.jpg"><style>
+<!doctype html><html lang="en"><head><meta charset="utf-8"><script>document.documentElement.classList.add('js');(function(){function go(){var h=location.hash;if(/^#\/docs(\/|$|\?)/.test(h)){location.replace('/claude-self-reflect/docs/'+h);}}go();addEventListener('hashchange',go);})();</script><meta name="description" content="Self-Reflect works beside Claude Code on every turn, so Claude can reflect on its own work: read back after a compaction, check old conclusions against git, and see where it missed an ask."><link rel="icon" href="assets/favicon.png" type="image/png"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Self-Reflect 10.1 for Claude Code</title><link rel="canonical" href="https://ramakay.github.io/claude-self-reflect/"><meta property="og:type" content="website"><meta property="og:site_name" content="Self-Reflect"><meta property="og:title" content="Self-Reflect 10.1 for Claude Code"><meta property="og:description" content="Self-Reflect works beside Claude Code on every turn, so Claude can reflect on its own work: read back after a compaction, check old conclusions against git, and see where it missed an ask."><meta property="og:url" content="https://ramakay.github.io/claude-self-reflect/"><meta property="og:image" content="https://ramakay.github.io/claude-self-reflect/assets/film/poster.jpg"><meta property="og:image:width" content="1920"><meta property="og:image:height" content="1080"><meta property="og:image:alt" content="Self-Reflect, a silent Blender film: a Claude Code session looks back, then a Codex lead runs its workers"><meta name="twitter:card" content="summary_large_image"><meta name="twitter:title" content="Self-Reflect 10.1 for Claude Code"><meta name="twitter:description" content="Self-Reflect works beside Claude Code on every turn, so Claude can reflect on its own work: read back after a compaction, check old conclusions against git, and see where it missed an ask."><meta name="twitter:image" content="https://ramakay.github.io/claude-self-reflect/assets/film/poster.jpg"><style>
 .iso{
   --anatomy-page:#0b0b0b;--anatomy-card:#131313;--anatomy-text:#a3a3a3;--anatomy-strong:#e6e6e6;--anatomy-muted:#6e6e6e;
   --anatomy-paper:#131313;--anatomy-face:#1b1b1b;--anatomy-top:#1c1c1c;
@@ -406,6 +406,8 @@ html[data-nav-stuck] .nav-glow { opacity: .62; }
 .film-install:hover { color: #24211e; background: #fffaf2; }
 .film-controls { align-items: flex-end; min-height: 38px; padding-bottom: max(28px, env(safe-area-inset-bottom)); }
 .film-caption { margin: 0; padding-block: 4px; font-size: clamp(17px, 1.83vw, 28px); line-height: 1.3; letter-spacing: -.015em; text-shadow: 0 1px 6px #100904; }
+.film-scroll { padding-block: 4px; font-size: clamp(16px, 1.5vw, 22px); line-height: 1.3; text-decoration: underline !important; text-underline-offset: 5px; text-shadow: 0 1px 6px #100904; }
+.film-scroll[hidden] { display: none; }
 .film-button { flex: none; margin-left: auto; color: inherit; background: #21181399; border: 1px solid #fffaf265; border-radius: 999px; padding: 9px 14px; min-height: 38px; font: 560 14px/1.1 var(--sans); cursor: pointer; }
 .film-button:hover { border-color: #fffaf2; }
 .film-progress { position: absolute; z-index: 2; inset: auto 0 0; height: 2px; background: #fffaf232; }
@@ -1257,6 +1259,7 @@ html.js .nav-links > a.nav-feat-fallback { display: none; }
   <div class="film-intro"><h1><span>Your live sessions</span> <span>need a trusty sidekick.</span></h1></div>
   <div class="film-controls">
     <p class="film-caption"></p>
+    <a class="film-scroll" href="#machine" hidden>The machine, part by part <span aria-hidden="true">↓</span></a>
     <button class="film-button" type="button" hidden>Play film</button>
   </div>
   <div class="film-progress" aria-hidden="true"><span></span></div>
@@ -1958,10 +1961,11 @@ my everyday account; on macOS, setup also installs a launch agent.
   </nav>
   <p class="sr-name"><img class="sr-name-mark" src="assets/self-reflect-mark.svg" alt="" width="64" height="57">Self-Reflect</p>
   <p class="sr-small">MIT licence. Example data on this page is synthetic and labelled. Renders of the tape library made in Blender.</p>
-</footer></div><script>(() => { const film = {"film":"hero-1080.mp4","duration":59,"captions":[[0.6,5.4,"Late. One long Claude Code session."],[6,12.4,"Your agent did a lot of work tonight. It never looked back."],[12.8,16.4,"Self-Reflect is the part that does."],[16.7,20.4,"Every session is shelved here, on your machine."],[20.7,24.9,"After a compaction, it reads back the real turns."],[25.2,28.9,"While you're away, it re-checks conclusions against git."],[29.2,33.2,"Your next session opens with a one-paragraph recap."],[33.6,37,"One local binary."],[37.2,41.6,"Background calls use your plan. One switch turns them off."],[42.3,45.8,"A real run on 29 November. The Codex lead hands tasks to its workers."],[45.9,47.6,"A worker posts its ready note on the bridge."],[47.7,49.7,"The lead takes its turn and answers."],[49.9,51.6,"Another worker reports ready. The lead sends the next task."],[51.7,59,"TITLE"]]};
+</footer></div><script>(() => { const film = {"film":"hero-1080.mp4","duration":57,"captions":[[0.6,5.4,"Late. One long Claude Code session."],[6,12.4,"Your agent did a lot of work tonight. It never looked back."],[12.8,16.4,"Self-Reflect is the part that does."],[16.7,20.4,"Every session is shelved here, on your machine."],[20.7,24.9,"After a compaction, it reads back the real turns."],[25.2,28.9,"While you're away, it re-checks conclusions against git."],[29.2,31.9,"Your next session opens with a recap."],[32.3,33.9,"A real run from 29 November, sped up."],[34.0,35.5,"The Codex lead hands tasks to its workers."],[35.6,37.3,"A worker posts its ready note on the bridge."],[37.4,39.4,"The lead takes its turn and answers."],[39.6,41.4,"Another worker reports ready. The lead sends the next task."],[43.6,47.0,"One local binary."],[47.2,51.6,"Background calls use your plan. One switch turns them off."],[51.8,57,"TITLE"]]};
 const hero = document.querySelector('.film');
 const video = hero.querySelector('video');
 const caption = hero.querySelector('.film-caption');
+const scrollLink = hero.querySelector('.film-scroll');
 const button = hero.querySelector('.film-button');
 const progress = hero.querySelector('.film-progress span');
 const reduceMotion = matchMedia('(prefers-reduced-motion: reduce)');
@@ -1982,6 +1986,8 @@ function updateFilm() {
   const hasTitle = cue?.[2] === 'TITLE' || video.ended;
   const words = cue && !hasTitle ? cue[2] : '';
   if (caption.textContent !== words) caption.textContent = words;
+  // At the end title, and with reduced motion from the start, the caption slot offers the scroll.
+  if (scrollLink) scrollLink.hidden = !(hasTitle || reduceMotion.matches);
   hero.toggleAttribute('data-title-card', hasTitle);
   hero.toggleAttribute('data-through-intro', time >= 5.4 || hasTitle);
   progress.style.transform = `scaleX(${Math.min(1, time / film.duration)})`;
@@ -2074,7 +2080,13 @@ button.addEventListener('click', () => {
   else if (video.paused || video.ended) {
     if (video.ended) {
       pendingSeek = null;
-      video.load();
+      // Seek back in place when the start is seekable, so the picture never empties; reload only when it is not.
+      let canSeekStart = false;
+      for (let index = 0; index < video.seekable.length; index++) {
+        if (video.seekable.start(index) <= 0 && video.seekable.end(index) >= 0) canSeekStart = true;
+      }
+      if (canSeekStart) video.currentTime = 0;
+      else video.load();
     }
     playFilm();
   } else video.pause();
@@ -2082,9 +2094,11 @@ button.addEventListener('click', () => {
 
 reduceMotion.addEventListener('change', () => {
   if (reduceMotion.matches) video.pause();
+  updateFilm();
 });
 
 button.hidden = false;
+updateFilm();
 if (fixedTime !== null) loadSnapshot(fixedTime);
 else if (!reduceMotion.matches) loadFilm(0, true);
  })();
