@@ -10,6 +10,7 @@ export const navigation = [
       { label: 'Quick Start', href: '/docs/quickstart' },
       { label: 'Choose your view', href: '/docs/companion-views' },
       { label: 'What\'s new in 10.1', href: '/docs/whats-new' },
+      { label: 'Changelog', href: '/docs/changelog' },
     ],
   },
   {
@@ -17,6 +18,7 @@ export const navigation = [
     icon: 'Zap',
     items: [
       { label: 'Architecture', href: '/docs/architecture' },
+      { label: 'The Companion pane', href: '/docs/companion' },
       { label: 'How the companion thinks', href: '/docs/how-the-companion-thinks' },
       { label: 'The Bridge', href: '/docs/bridge' },
       { label: 'Session hooks', href: '/docs/hooks' },
@@ -69,6 +71,7 @@ import reportCard from './report-card.md?raw'
 import installation from './installation.md?raw'
 import quickstart from './quickstart.md?raw'
 import companionViews from './companion-views.md?raw'
+import companion from './companion.md?raw'
 import howTheCompanionThinks from './how-the-companion-thinks.md?raw'
 import bridge from './bridge.md?raw'
 import architecture from './architecture.md?raw'
@@ -86,6 +89,7 @@ import devSetup from './dev-setup.md?raw'
 import structure from './structure.md?raw'
 import btwTheseToo from './btw-these-too.md?raw'
 import whatsNew from './whats-new.md?raw'
+import changelog from './changelog.md?raw'
 
 export const pages = {
   '/docs/why-csr': { title: 'Why Self-Reflect?', description: 'Claude reflecting on its own work, on top of a local index of your sessions.', content: stripFrontmatter(whyCsr), path: '/docs/why-csr' },
@@ -94,8 +98,10 @@ export const pages = {
   '/docs/installation': { title: 'Installation', description: 'Install CSR in under a minute. One command, zero dependencies.', content: stripFrontmatter(installation), path: '/docs/installation' },
   '/docs/quickstart': { title: 'Quick Start', description: 'Your first search in 60 seconds.', content: stripFrontmatter(quickstart), path: '/docs/quickstart' },
   '/docs/companion-views': { title: 'Choose your view: herdr pane or in-Claude panel', description: 'Where the companion shows, how to set up each view, how to switch, and how to turn it off.', content: stripFrontmatter(companionViews), path: '/docs/companion-views' },
-  '/docs/whats-new': { title: 'What\'s new in 10.1', description: 'The Bridge is now on by default, with teams, a Team sheet and a room brief. Plus a usage page for every vendor.', content: stripFrontmatter(whatsNew), path: '/docs/whats-new' },
+  '/docs/whats-new': { title: 'What\'s new in 10.1', description: 'Held masthead session names, Where the work stands, API lanes, per-vendor worker counts, Bridge lead leases and elections, silent faults, and DB integrity.', content: stripFrontmatter(whatsNew), path: '/docs/whats-new' },
+  '/docs/changelog': { title: 'Changelog', description: 'Release notes for 10.1.4, 10.1.3 and 10.1.2, with a link to the full changelog on GitHub.', content: stripFrontmatter(changelog), path: '/docs/changelog' },
   '/docs/architecture': { title: 'Architecture', description: 'How CSR works — single binary, five components, zero services.', content: stripFrontmatter(architecture), path: '/docs/architecture' },
+  '/docs/companion': { title: 'The Companion pane', description: 'What the pane shows and how to read it: masthead names, Where the work stands, Usage card, API lanes, and Needs you.', content: stripFrontmatter(companion), path: '/docs/companion' },
   '/docs/how-the-companion-thinks': { title: 'How the companion thinks', description: 'What starts a dream look, what the model sees, what is checked, what it costs, and how to turn it off.', content: stripFrontmatter(howTheCompanionThinks), path: '/docs/how-the-companion-thinks' },
   '/docs/bridge': { title: 'The Bridge', description: 'Pass short notes between Claude Code, Codex and Antigravity through one local store. On by default; you can turn it off.', content: stripFrontmatter(bridge), path: '/docs/bridge' },
   '/docs/hooks': { title: 'Session hooks', description: 'Eight hooks on seven events: they inject context when Claude needs it and capture the rest.', content: stripFrontmatter(hooks), path: '/docs/hooks' },

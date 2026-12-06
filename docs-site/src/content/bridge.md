@@ -8,7 +8,7 @@ The Bridge lets the coding agents on your machine pass short notes to each other
 
 - Each agent session in a git repository publishes small typed notes: a decision, a changed file, a blocker, a task, what it waits on, its context state, a question or an answer.
 - The notes go into one local database, `~/.claude-self-reflect/csr-companion/bridge.db`.
-- Sessions in the same repository share one room. A main checkout and its linked worktrees are one room. Another repository, or a folder outside git, is not in the room.
+- Sessions in the same repository share one room. A main checkout and its linked worktrees are one room. Another repository, or a folder outside git, is not in the room. A folder outside git can get its own room with `csr-engine companion bridge room add <folder>`, and a headless Codex or `agy` worker launched from an enrolled session joins its parent's room even outside a repository.
 - The companion pane shows the notes and who is working.
 - A note never starts a turn. It never wakes an idle session and never presses Enter.
 
@@ -45,7 +45,7 @@ When you turn it on, setup (or `bridge on`) does these steps:
 
 Then do these steps:
 
-1. **Codex:** start `codex` once in a terminal and accept the new CSR hook when Codex asks. CSR never writes Codex's trust for you. Codex skips a hook that is not trusted, without a message.
+1. **Codex:** start `codex` once in a terminal and accept the new CSR hook when Codex asks. CSR never writes Codex's trust for you. Codex skips a hook that is not trusted, without a message. Codex app-server threads (such as ChatGPT desktop Work threads) enroll on their first MCP call.
 2. **agy:** restart agy sessions that were open. agy reads its hooks when it starts. To enroll a running agy session without a restart, run `csr-engine companion bridge join --provider agy --session <id> --cwd <repo>`.
 3. **Claude Code:** restart open sessions. The five bridge MCP tools are listed only by an MCP server that started with the Bridge on.
 
@@ -89,9 +89,9 @@ Identity: CSR binds each session to the process of its agent and the start time 
 ## Hand-off and the lead
 
 - One session in a room can be the lead. Say "Take lead" in that session, and it calls `csr_bridge_take_lead` (or run `csr-engine companion bridge lead take`). The lead sees new asks, answers and open work.
-- **Model gate (5-rung ladder):** Only top-tier lead-class models (rung 4 or above: Opus at high effort, Fable, Astra at high/xhigh effort, Neon at high effort, Orchestrator) can lead. Worker-class models (Haiku, Sonnet, Sol, Luna, Mini, Hydrogen, Carbon, Argon, Flash) and unknown models are refused even with `--force`. The ladder and weights live in `~/.claude-self-reflect/csr-companion/bridge-lead.toml` (`csr-engine companion bridge config check` prints the effective policy).
+- **Model gate (5-rung ladder):** Only top-tier lead-class models (rung 4 or above: Opus at high effort, Fable, Astra at high or xhigh effort, Neon at high effort, Orchestrator) can lead. Worker-class models (Haiku, Sonnet, Sol, Luna, Mini, Hydrogen, Carbon, Argon, Flash), lower-effort variants where effort is checked, and unknown models are refused even with `--force`. The ladder and weights live in `~/.claude-self-reflect/csr-companion/bridge-lead.toml` (`csr-engine companion bridge config check` prints the effective policy).
 - **Headless lead lease:** A headless lead whose turn ended holds the lead between turns for one prompt-cache lease: Claude Code 1 hour or 5 minutes (read from its transcript's cache creation class), Codex and `agy` 15 minutes by default (`[lease]` in `bridge-lead.toml`). Inside the lease, its next turn renews the same term; after the lease expires, the lead reads `gone` and another eligible session or election takes over with `term + 1`.
-- **Headless lead seats:** A lane with `job = "lead"` runs a headless lead seat (e.g. `agy` Orchestrator). The daemon's driver wakes the seat when notes, run completions or owner asks wait, subject to settle, cooldown and hourly wake limits. Reach or unpause a seat from a terminal with `csr-engine companion bridge lead say "<text>"`, `csr-engine companion bridge lead wake`, or `csr-engine companion bridge resume <run> --text "<text>"`.
+- **Headless lead seats are disabled:** In 10.1.4, headless lead seats ship disabled at every entry point: no seat is launched, renewed, taken, or elected. A lane with `job = "lead"` in `bridge.toml` (valid in 10.1.3) still loads and runs as an ordinary worker, and `csr-engine companion bridge config check` prints one warning. `csr-engine companion bridge lead wake` returns the disabled message. To send an ask to the room's current lead from a terminal, use `csr-engine companion bridge lead say "<text>"`, or send a follow-up to a worker run with `csr-engine companion bridge resume <run> --text "<text>"`.
 - **Lead elections and terms:** Every lead transfer increments the room's `term` and logs a row with reason and candidate scores in `bridge_lead_terms`. Elections rank eligible candidates by weekly quota headroom (40), model capability rung (30), warm cache (10), holding the work (8), owner's window (6), context headroom (4), and load (2), plus a +10 incumbent bonus (`prefer_mode = "tiebreak"` uses `prefer` only for near-ties). Inspect the live ranking or per-term outcome metrics without changing state:
 
 ```bash
@@ -111,39 +111,42 @@ csr-engine companion bridge lead elect --stats
 
 ![The Bridge page with teams: the Claude Code lead at the root with "you are here", and a team heading, "Build the pane · led by Claude Code (Opus)", over the nodes of that task. Other nodes sit under "Other". Three load-balancer lines sit above the team.](images/bridge-teams-1013.webp)
 
-- **Load balancer:** Three lines show how the room routes work, and each run adds one line.
+- **Routing card:** On the Bridge page, the load-balancer, route, hand-off setting, week-left, run, and unattached context-window lines sit in one compact card:
   - `Load balancer · Lead: <name>` names the lead, or says `Lead: none yet`.
   - `Auto lead hand-off: on (below floor + N points)` or `Auto lead hand-off: off (setup can turn it on)` repeats the `auto_handoff` setting, with its margin.
   - `Week left · Claude N% · Codex N% · Gemini N%` shows how much of each vendor's own week is left. A reading older than an hour adds `(old)`. A vendor with no reading says `no reading`.
   - `Run <label> went to the <lane> lane (<agent>) · <state>` says which lane each run went to.
+- **Subagents:** Subagents draw as branch rows under their parent on the map and fold out 2 minutes after finishing.
 
 ![The Bridge page with a Codex lead at the root of the map. "You are here" is on the Claude Code child below it. The load-balancer lines sit under the routing lines.](images/bridge-lead-root-1013.webp)
 
 - **Roles and next-ask precedence:** Under each icon on the Bridge page, CSR shows the node's role (`lead`, `builder`, `reviewer`, `dreamer` or `browser`). The node picked for the next queued ask gets a highlight ring and `next: <task>` (also shown on the Home card). Other eligible nodes show their rank (`2nd`, `3rd`, ...). Nodes that cannot take work are dimmed with the reason (such as quota below floor, full capacity or muted). With no queued task, routing follows the configured task-kind picks (`Build`, `Research / images`, `Browser`, `Review / install`) using the same shared ranking function as the dreamer's fleet block.
 - **Live state and time:** Instead of plain "idle", peer nodes show the first applicable state in order, with time or context on a second line:
+  - `lost` with `last seen <age> ago` (when a run's process died without recording an exit)
   - `compacting · <n>s`
   - `working · <age>`
   - `running <label> · <age>` (with current milestone, if any)
   - `paused · quota <n>%` (with `resets <HH:MM>`, if known)
   - `muted` (with `until <HH:MM>`)
   - `looping, stopped`, `stopped · ceiling` (shown for 30 minutes after a ceiling stop), or `stopped` (for a manual stop)
+  - `<state>` with `ended <age> ago` (for an ended run whose session still holds an unclosed turn)
   - `ready` with `last turn <age> ago` (only when seen within 5 minutes and gate checks pass)
   - `away` with `seen <age> ago`
   Neon keeps its `dreamer` role/state line.
 
 ## Who is in the room
 
-Every pane page has a header. Row 1 is the name of this pane's session, the name other agents message it by, and `ctx N%` at the right. `ctx --` means there is no reading. The percentage turns amber and then red as the context fills. Row 2 appears when the Bridge is on and another session is live in the room. It reads `lead <name> · team N · K asks`, or `you lead · team N · R runs · K asks` when this session leads. `team N` counts the live sessions. A short pane shows one line, the name and `ctx N%`.
+Every pane page has a header. Row 1 shows the session's work name (with its address after it in quiet text when they differ) and `ctx N%` at the right. `ctx --` means there is no reading. The percentage turns amber and then red as the context fills. Row 2 appears when the Bridge is on or while any worker runs. It counts workers by vendor (`Claude 0 · Codex 1 · API 1 · agy 0`, or `API off` when no API source is set up), then peers and asks, prefixed with `lead <name> ·` when another session leads. A short pane shows one line, the name and `ctx N%`. See [The Companion pane](#/docs/companion) for details on work names and counts.
 
 ![The Home page with the header: the session name and ctx 62% on row 1, and "lead astra-01a2 · team 3" on row 2.](images/bridge-header-1013.webp)
 
-Tap the header, or press `T` on the Home page, to open the Team sheet. It lists every session in the room, the lead first. Each entry shows:
+Tap row 1 (or press `N`) to open **Where the work stands**. Tap row 2 (or press `T` on the Home page) to open the Team sheet. It lists every session in the room, the lead first. Each entry shows:
 
 - the name, and the role: `lead`, `you`, `worker` or `peer`;
 - the vendor and the model, the context use, and the state (`busy`, `idle`, `running` or `ended`);
 - the full session id. A worker run adds its label and run id. A session in another worktree adds the worktree path.
 
-Press `c` to copy the whole roster: one line per session with name, vendor, role, session id and the name that Claude Code's SendMessage tool uses for it. `g` goes back and `esc` closes the sheet.
+Press `c` to copy the whole roster: a tab-separated header row followed by one line per session with `name`, `vendor`, `role`, `session-id`, `address`, and `reach-with` (`SendMessage` name for Claude Code, bridge session id for Codex and `agy`, or empty for a worker run without a session id yet). `g` goes back and `esc` closes the sheet.
 
 ![The Team sheet over the Home page: three sessions, a Codex lead, the Claude Code session marked "you", and an agy worker with its run label.](images/bridge-team-sheet-1013.webp)
 
@@ -160,9 +163,9 @@ Where a name comes from, first match wins:
 
 | Agent | Source | Fallback |
 |-------|--------|----------|
-| Claude Code | The name in its session registry (`~/.claude/sessions/<pid>.json`, which `/rename` updates), then the transcript's rename or title | `claude-<4 characters of the id>` |
-| Codex | `thread_name` in `~/.codex/session_index.jsonl`, the newest line | `codex-<4>` |
-| agy | The title, then the agent name, in `~/.gemini/antigravity-cli/conversation_summaries.db` | `neon-<4>` |
+| Claude Code | The name in its session registry (`~/.claude/sessions/<pid>.json`, which `/rename` updates), then the transcript's rename or title, then a dreamer-given work name | `claude-<first 4 characters of the id>` |
+| Codex | `thread_name` in `~/.codex/session_index.jsonl`, the newest line, then a dreamer-given work name | `codex-<last 4 characters of the id>` |
+| agy | The title, then the agent name, in `~/.gemini/antigravity-cli/conversation_summaries.db`, then a dreamer-given work name | `neon-<first 4 characters of the id>` |
 
 A worker run shows as `worker`, with its run label for its name.
 
@@ -184,9 +187,10 @@ Setup writes this file when it asks the hand-off question. It starts with no lan
 | top level | `schema` (1), `lanes` | Format version; the lanes |
 | `[defaults]` | `timezone`, `watch_poll_secs`, `auto_handoff` (default `false`), `auto_handoff_margin_pct` | Clock, watch interval, automatic lead hand-off |
 | `[safety]` | `forbid_args`, `forbid_grants`, `deny`, `agy_workdir_without_env`, `one_implementer_per_worktree`, `stop_only_own_pid`, `max_live_runs`, `loop_guard` | Commands a worker may not run, and run limits. A `deny` entry is `{argv_contains = "..."}`, `{argv_prefix = [...], unless_arg_prefix = "..."}` or `{env_assign = "..."}`. `loop_guard` sets `output_tokens` (default 32,000), `input_tokens` (150,000) and `repeated_lines` (20) |
-| `[gates.<name>]` | `kind = "reading"`: `group`, `window`, `min_left_pct`, `max_age_secs` | A lane starts only when that limit reading has room. The template has `claude`, `codex`, `neon` and `agy-claude-gpt` |
+| `[api]` | `api_key_env_file`, `api_key_var` | Fallback env file and variable when the Keychain has no API key |
+| `[gates.<name>]` | `kind = "reading"`: `group`, `window`, `min_left_pct`, `max_age_secs`; `kind = "credit"`: `min_left_usd` (default `5`) | A lane starts only when that limit or credit reading has room. The template has `claude`, `codex`, `neon` and `agy-claude-gpt` |
 | `[kits.<name>]` | `rules`, `kickoff`, `studio` (`"none"` or `"builder"`) | The rules and the first message a worker gets |
-| `[lanes.<name>]` | `provider` (`codex`, `agy` or `claude`), `binary`, `model` (a name, or `{resolve = [command...]}`), `gates`, `kit`, `max_live`; optional `job` (`"lead"` for a lead seat), `effort`, `sandbox`, `args`, `env_unset`, `budget`, `builder`, `grants`, `loop_guard` (`output_tokens`, `input_tokens`, `repeated_lines` overriding `[safety] loop_guard`), `allow_unguarded` | One worker or lead seat lane |
+| `[lanes.<name>]` | `provider` (`codex`, `agy` or `claude`), `binary`, `model` (a name, or `{resolve = [command...]}`), `gates`, `kit`, `max_live`; optional `billing` (`"plan"` or `"api"`), `cap_usd`, `advisor`, `api_key_env_file`, `api_key_var`, `job` (`"lead"` is accepted for compatibility, warns once in `config check`, and runs as an ordinary worker in 10.1.4; refused on `billing = "api"` lanes), `effort`, `sandbox`, `args`, `env_unset`, `budget`, `builder`, `grants`, `loop_guard` (`output_tokens`, `input_tokens`, `repeated_lines` overriding `[safety] loop_guard`), `allow_unguarded` | One worker lane |
 
 Setup writes a plain kit to `~/.claude-self-reflect/csr-companion/bridge-kits/plain/` (`RULES.md`, `KICKOFF.md`). A minimal lane that uses it (delete the `lanes = {}` line first):
 
@@ -230,13 +234,13 @@ max_live = 1
 
 - The key is read from the Keychain, else from `api_key_env_file` and `api_key_var` (on the lane or in an `[api]` table). It is set only in the worker's environment, never in a command line, file or log. With no key the run does not start and the error names `csr-engine companion api setup`.
 - A worker runs `claude --bare -p`. `--bare` skips hooks, so the Bridge's command guard hook does not run for an API worker; the lane's `grants` still become `permissions.allow` rules, which Claude Code enforces itself.
-- When a worker ends it adds one row to the api-lanes `ledger.jsonl` (`$API_LANES_HOME`, else `~/.agents/api-lanes`) with the field names `lanes.py` writes, so `lanes.py status`, the Usage card and the Bridge all read one ledger. While it runs it has a file in `live/`, so its cap counts against the credit.
+- When a worker ends, it adds one row to `ledger.jsonl` in the api-lanes folder (`$API_LANES_HOME`, else `~/.agents/api-lanes`). While it runs, it writes a file in `live/` (for example `live/csr-<run>.json`) so its cap counts against the credit. Both the Usage card and the Bridge read that ledger.
 - The room names the worker with its lane and "API", for example `api-sonnet (API)`. An API worker is headless and never holds the lead; a lane with `job = "lead"` is refused.
-- The Usage card shows credit left (by ledger), what the lane spent today and in 7 days, and the workers running with their caps. With no key, credit or admin key it shows one line pointing to the setup step.
+- The Usage card shows credit left (`Console balance` when connected and fresh, `by cost API` with an admin key, or `by ledger`), what the lane spent today and in 7 days, and the workers running with their caps. With no key or credit it shows `API lanes off` and points to the setup step in Needs you.
 
 #### Size before spend
 
-`csr-engine companion bridge run <api-lane> --brief FILE --dry` counts the kickoff and the brief with the free `count_tokens` call, prints the input tokens, the first turn's input cost from the price table in `src/bridge/api_price.rs` (dated; it names the pricing page), the lane's cap as the ceiling and the credit left, and starts nothing. `csr-engine companion api setup` also makes one 1-token call on the cheapest current model and keeps the account's limits (input, output, requests, tokens a minute) as figures and a time in `~/.claude-self-reflect/csr-companion/api-limits.json`, for the API detail page.
+`csr-engine companion bridge run <api-lane> --brief FILE --dry` counts the kickoff and the brief with the free `count_tokens` call, prints the input tokens, the first turn's input cost from a dated price table (which names the Anthropic pricing page), the lane's cap as the ceiling and the credit left, and starts nothing. `csr-engine companion api setup` also makes one 1-token call on the cheapest current model (`claude-haiku-5-5`) and keeps the account's limits (input, output, requests, tokens a minute) as figures and a time in `~/.claude-self-reflect/csr-companion/api-limits.json`, for the API detail page.
 
 #### Claude models in three places
 
@@ -248,7 +252,7 @@ The ledger only counts what the lanes spent. To see the real prepaid wallet, run
 
 Use a separate Console member with the **Billing** role for this cookie, never your Admin login: the Billing role can see billing but cannot manage API keys or users (the Console has no read-only billing role). A member without it gets "this Console member cannot see billing (needs the Billing role)".
 
-The daemon reads the wallet at most every 10 minutes and caches figures and times only (`~/.claude-self-reflect/console-balance.json`). States: Connected; Expired (the Console refused the session: "Console session expired, run `csr-engine companion api setup --console`"); Offline (the last figure stays, marked old); Unchecked. If the pinned organization is no longer listed, the answer is "Console org not found", never another organization's money. The API block is labelled "Console balance" when it shows this figure and "by ledger" otherwise. When the wallet includes promotional credit it says "incl. promo $X". The route is the Console's own, not a documented API; `CSR_CONSOLE_BALANCE=off` stops the poll.
+The daemon reads the wallet at most every 10 minutes and caches figures and times only (`~/.claude-self-reflect/console-balance.json`). States: Connected; Expired (the Console refused the session: "Console session expired, run `csr-engine companion api setup --console`"); Offline (the last figure stays, marked old); Unchecked. If the pinned organization is no longer listed, the answer is "Console org not found", never another organization's money. The API block is labelled "Console balance" when it shows this figure, "by cost API" with a connected admin key, and "by ledger" otherwise. When the wallet includes promotional credit it says "incl. promo $X". The route is the Console's own, not a documented API; `CSR_CONSOLE_BALANCE=off` stops the poll.
 
 ## Status
 

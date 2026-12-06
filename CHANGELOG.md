@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [10.1.4] - 2026-12-03
+## [10.1.4] - 2026-12-06
 
 Lead leases and elections for the Bridge, first-call enrollment for Codex app-server threads, a multi-vendor Usage headline, dreamer-given session names, and reliability fixes for the Bridge card and release workflow. There is no data migration. Upgrade as for any release (`npm install -g claude-self-reflect` then `claude-self-reflect setup`, or run `scripts/install.sh` again), then restart Claude Code; restart open Codex and agy sessions so they pick up the new engine.
 
@@ -29,7 +29,7 @@ Lead leases and elections for the Bridge, first-call enrollment for Codex app-se
 - **Dated room brief timestamps.** In the room brief, the lead's "last active" time and the owner's "last prompt" time now include the date (for example `Mon 11-30 19:58 -08:00`) when the timestamp is from a prior day; same-day times stay bare.
 - **Size an API run before it spends.** `bridge run <api-lane> --brief FILE --dry` counts the first prompt for free, prices the first turn from a dated price table and shows the cap; `api setup` records the account's rate limits with one 1-token call.
 - **Claude models are counted wherever they are billed.** `bridge status`, the room brief, the lead hand-off and blocker text and the Usage head's direction line now read one view, `Claude models: plan 16% · agy 82% · API $200`; when the plan is low they name agy or an API lane before another vendor. A worker on an API lane is held to the credit gate, not the plan meter, and its run delta reads the credit.
-- **Console balance.** `csr-engine companion api setup --console` pins your Console organization and keeps a Console `sessionKey` (use a Billing-role member) in the Keychain; the daemon reads the real prepaid wallet at most every 10 minutes. The data is ready for the Usage card, which still draws the ledger figure until it is wired.
+- **Console balance.** `csr-engine companion api setup --console` pins your Console organization and keeps a Console `sessionKey` (use a Billing-role member) in the Keychain; the daemon reads the real prepaid wallet at most every 10 minutes. When a reading exists, the Usage card's API block shows that wallet as the amount left and labels it "Console balance"; otherwise it falls back to the cost API or the ledger.
 - **API lanes on the Bridge.** A Claude lane with `billing = "api"` runs `claude --bare` on your Anthropic API key with a per-run `cap_usd`, a `kind = "credit"` gate, and one row per finished worker in the api-lanes ledger that the Usage card reads. `csr-engine companion api setup` checks and stores the key. A Claude plan lane is unchanged.
 
 ### Companion

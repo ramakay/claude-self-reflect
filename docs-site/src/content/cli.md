@@ -18,6 +18,7 @@ csr-engine setup --no-companion   # skip the plugin
 ```bash
 csr-engine status           # Full JSON (incl. "narratives" block: AI calls/tokens today + total)
 csr-engine status --compact  # One-line for statusbar, e.g. "AI 3c/12.4k tok today" or "AI off"
+csr-engine status --deep     # Force a fresh integrity check and exact provenance counts (slower on large DBs)
 ```
 
 ### hook
@@ -74,10 +75,53 @@ csr-engine quality src/main.rs
 | Command | What it does |
 |---------|--------------|
 | `csr-engine companion bridge on` / `off` | Turn the Bridge on or off |
-| `csr-engine companion bridge status [--json]` | Consent, kill switch, room, peers, item counts, `bridge.db` size |
-| `csr-engine companion bridge join --provider <claude|codex|agy> --session <id> [--cwd <repo>]` | Enroll a running session by hand |
+| `csr-engine companion bridge status [--cwd <path>] [--json]` | Consent, kill switch, room, peers, item counts, `bridge.db` size |
+| `csr-engine companion bridge team [--cwd <folder>] [--session <id>] [--json]` | List every session in the folder's room (read-only) |
+| `csr-engine companion bridge brief [--session <provider:session>] [--json]` | Print the room brief a session receives at its first prompt (read-only) |
+| `csr-engine companion bridge room add <folder>` | Give a folder outside git its own room |
+| `csr-engine companion bridge room remove <folder>` | Stop treating a folder outside git as a room |
+| `csr-engine companion bridge room list [--json]` | List named folders and their room IDs |
+| `csr-engine companion bridge join --provider <claude\|codex\|agy> --session <id> [--cwd <repo>] [--pid <pid>] [--stream-json <path>]` | Enroll a running session by hand |
 | `csr-engine companion bridge leave --session <id>` | Leave the Bridge and clear the session's waiting notes |
-| `csr-engine companion bridge config check` | Print each Bridge setting and the file line it came from |
+| `csr-engine companion bridge config check [--repo <path>]` | Print each Bridge setting and the file line it came from |
+| `csr-engine companion bridge lead take [--force]` | Take the room lead and read the hand-off (subject to the 5-rung model gate) |
+| `csr-engine companion bridge lead elect [--stats] [--json]` | Show the live lead candidate ranking or per-term outcome metrics (read-only) |
+| `csr-engine companion bridge lead say "<text>"` | Send an ask to the room's current lead |
+| `csr-engine companion bridge lead wake` | **Disabled in 10.1.4** (headless lead seats ship off at every entry point) |
+| `csr-engine companion bridge run <lane> --brief <file> (--worktree <path> \| --new-worktree <branch> --from <sha> \| --dry) [--label <text>] [--budget <points>] [--lead <provider:session>]` | Start a worker run in a worktree, or size an API lane prompt with `--dry` |
+| `csr-engine companion bridge resume <run> [--message <file> \| --text "<text>"]` | Send a follow-up prompt to a worker run |
+| `csr-engine companion bridge ps [--json]` | List runs, live status, quota deltas, and subagents |
+| `csr-engine companion bridge watch <run> [--until exit\|note\|ready]` | Wait for a worker run to exit, post a note, or write `ready-for-review.md` |
+| `csr-engine companion bridge stop <run>` | Stop a live worker run after verifying its process identity |
+| `csr-engine companion bridge steer <run> <file>` | Append a lead decision to the run brief |
+| `csr-engine companion bridge answer <run> <number> <file>` | Reply to a numbered worker question |
+| `csr-engine companion bridge grant <run> <grant>` | Add a checked run-local permission and resume the worker |
+| `csr-engine companion bridge gate <names>...` | Evaluate the named budget, credit, or reading gates |
+| `csr-engine companion bridge publish --kind <kind> --summary "<text>" [--data <json>] [--to <target>] [--wake] [--body <text> \| --body-file <file>] [--body-kind diff\|file\|transcript\|tool_output] [--caused-by <id>] [--event-key <key>] [--ttl-secs <n>]` | Publish a sanitized note from the current enrolled session |
+| `csr-engine companion bridge pull [--kinds <list>] [--limit <n>] [--since-seq <seq>] [--since <unix>] [--before <unix>] [--thread <id>]` | List Bridge notes in the current session's room |
+| `csr-engine companion bridge read <id> [--offset <n>]` | Read a Bridge note and its paged body |
+| `csr-engine companion bridge ack <id>...` | Acknowledge Bridge notes for the current enrolled session |
+
+### companion api
+
+Set up an Anthropic API key for `billing = "api"` worker lanes, or set up Claude Console prepaid wallet polling:
+
+```bash
+csr-engine companion api setup
+csr-engine companion api setup --credit 200 --since 2026-12-05
+csr-engine companion api setup --key-from-env-file ~/.env --var ANTHROPIC_API_KEY --no-keychain
+csr-engine companion api setup --console [--org <uuid-or-name>]
+```
+
+| Flag | What it does |
+|------|--------------|
+| `--credit <usd>` | Record the API credit you added in dollars |
+| `--since <YYYY-MM-DD>` | Date the credit counts from (default: today; requires `--credit`) |
+| `--key-from-env-file <path>` | Read the API key from an env file instead of prompting |
+| `--var <name>` | Variable name in that file (default: `ANTHROPIC_API_KEY`; requires `--key-from-env-file`) |
+| `--no-keychain` | Keep the key in the env file and record its path and variable in `bridge.toml` instead of storing in the Keychain (requires `--key-from-env-file`) |
+| `--console` | Store a Claude Console `sessionKey` cookie (from a Billing-role member) in the Keychain (`csr-anthropic-console`) and pin an organization; conflicts with `--key-from-env-file`, `--var`, `--credit`, `--since`, `--no-keychain` |
+| `--org <uuid-or-name>` | Pin the Console organization by UUID or exact name without prompting (requires `--console`) |
 
 ### companion reader
 

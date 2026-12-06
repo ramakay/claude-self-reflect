@@ -2,6 +2,17 @@
 title: What's new in 10.1
 ---
 
+## 10.1.4
+
+- **Held masthead session names and Where the work stands.** Sessions without an explicit rename get a short (2 to 4 word) display name from the dreamer's existing look with no extra model call. A new name replaces the held one only when it changes more than half of the words, two consecutive looks agree on it, and those looks are at least 30 minutes apart and at least 30 minutes after the shown name. Tap the masthead name or press `N` to open **Where the work stands** (Done, Now, Next, Blocked, session cost and value in input-price tokens with unknown costs marked `unknown`, and share of Claude's week). See [The Companion pane](#/docs/companion).
+- **API lanes, `companion api setup`, and the API row on Home.** Run headless Claude workers on Anthropic API credit (`billing = "api"`, `cap_usd`, `kind = "credit"` gate) with free prompt sizing (`csr-engine companion bridge run <api-lane> --brief FILE --dry`), Keychain and Console balance setup (`csr-engine companion api setup`, plus `--console`), one unified Claude capacity line (`Claude models: plan … · agy … · API …`), an **API lanes** block at the top of the Usage card, and an API row on the Home meters when the card has room.
+- **Per-vendor worker counts on headers.** The larger masthead (22.5 pt full rows, 17 pt small rows, 12.5 pt short-pane header) and both Bridge headers count live workers by vendor (`Claude 0 · Codex 1 · API 1 · agy 0`, or `API off` in the masthead when unconfigured), counting active subagents under their own vendor and interactive sessions as peers.
+- **Bridge lead leases, 5-rung model gate, and elections.** Headless leads keep the lead between turns only for one prompt-cache lease (Claude Code 1 hour or 5 minutes; Codex and `agy` 15 minutes by default in `bridge-lead.toml`). Only rung 4–5 lead-class models can hold the lead. Every transfer increments the room `term` (`CSR_LEAD_TERM` fencing) and logs scores to `bridge_lead_terms`. Inspect rankings without changing state using `csr-engine companion bridge lead elect [--stats]`. Headless lead seats (`job = "lead"`) ship disabled at every entry point in 10.1.4 (`config check` warns once and runs the lane as an ordinary worker). See [The Bridge](#/docs/bridge).
+- **Silent faults in Needs you.** Once a minute, local checks inspect daemon logs and usage feeds (with no model calls or network requests) and place silent faults first in **Needs you**: 5 or more daemon `WARN` or `ERROR` lines in 30 minutes (`Run: csr-engine status --deep`), or stale/missing feeds (`Reopen the pane.`).
+- **Bridge database integrity and read-only sandbox access.** Bridge opens preserve SQLite process locks, repeated I/O or integrity errors block writes, the daemon keeps 24 verified hourly snapshots for startup recovery while quarantining damaged files, and read-only commands (`status`, `ps`, `team`, `lead elect`, `brief`) open `bridge.db` read-only or from a private snapshot under write-denied sandboxes.
+
+See [CLI Reference](#/docs/cli) for new flags and [Changelog](#/docs/changelog) for the full 10.1.4 notes.
+
 ## 10.1.3
 
 - **The Bridge is on by default.** Claude Code, Codex and Antigravity pass short notes to each other through one local store. Setup shows a 3-line notice: what the Bridge shares, every file it writes, and how to turn it off. `csr-engine companion bridge off` or `CSR_NO_BRIDGE=1` turns it off. An upgrade keeps the answer you gave. See [The Bridge](#/docs/bridge).

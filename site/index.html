@@ -1253,7 +1253,7 @@ html.js .nav-links > a.nav-feat-fallback { display: none; }
       <a class="film-install" href="#install">Install</a>
     </nav>
   </header>
-  <p class="film-new">New in 10.1.3: the Bridge puts your agents in one room, with a lead. <a href="docs/#/docs/whats-new">What&#x27;s new</a></p>
+  <p class="film-new">New in 10.1.4: held work names, API lanes on Home, lead leases and silent fault checks. <a href="docs/#/docs/whats-new">What&#x27;s new</a></p>
   <div class="film-intro"><h1><span>Your live sessions</span> <span>need a trusty sidekick.</span></h1></div>
   <div class="film-controls">
     <p class="film-caption"></p>
@@ -1277,8 +1277,22 @@ html.js .nav-links > a.nav-feat-fallback { display: none; }
   </ul>
 </section>
 
+<section class="sr-sec sr-bridge" id="whats-new" aria-labelledby="new-1014-h">
+  <p class="story-kicker">New in 10.1.4</p>
+  <h2 id="new-1014-h">Held work names, API lanes, and lead leases.</h2>
+  <p class="story-lead">Self-Reflect 10.1.4 keeps session work names steady in the masthead, brings Anthropic API credit onto Home and Usage, and adds prompt-cache lead leases and silent fault checks. <mark class="sr-hl">See where the work stands and what needs you without extra model calls.</mark> <a class="sr-link" href="docs/#/docs/whats-new">Read the 10.1.4 notes</a></p>
+  <dl class="br-facts">
+    <div><dt>Held work names and status sheet</dt><dd>Sessions without a manual rename get a 2 to 4 word work name from the existing dreamer look, with no extra model call. After the first name, a new name replaces it only when it changes more than half the words, two consecutive looks agree on it, and those two looks are at least 30 minutes apart and at least 30 minutes after the shown name. Tap the masthead name or press <code>N</code> to open Where the work stands: Done, Now, Next, Blocked, session cost and value in input-price tokens (<code>unknown</code> when unmeasured), and share of Claude&#x27;s week. Press <code>T</code> for Team or <code>c</code> to copy every row with its source.</dd></div>
+    <div><dt>API lanes and Home balance</dt><dd>Run headless Claude workers on Anthropic API credit with free first-prompt sizing via <code>csr-engine companion bridge run &lt;api-lane&gt; --brief FILE --dry</code>. Set up Keychain keys and prepaid tracking with <code>csr-engine companion api setup</code> (or <code>--console</code> for Console balance polling). The Usage card shows an API lanes block labelled <code>Console balance</code>, <code>by cost API</code>, or <code>by ledger</code>. Home weekly meters add an API row when the card has room, beside the unified <code>Claude models</code> capacity line.</dd></div>
+    <div><dt>Per-vendor worker counts</dt><dd>The larger masthead (22.5 pt full rows, 17 pt small rows, 12.5 pt one-line header on short panes) and both Bridge headers count live workers by vendor: <code>Claude 0 &middot; Codex 1 &middot; API 1 &middot; agy 0</code>. The masthead shows <code>API off</code> when no API source is set up. Active subagents count under their own vendor, and interactive sessions count as peers.</dd></div>
+    <div><dt>Bridge lead leases and elections</dt><dd>Headless leads keep the lead between turns for one prompt-cache lease (Claude Code 1 hour or 5 minutes; Codex and <code>agy</code> 15 minutes by default). Only rung 4 or 5 lead-class models can hold the lead. Each transfer increments the room term (<code>CSR_LEAD_TERM</code> fencing) and logs candidate scores. Run <code>csr-engine companion bridge lead elect</code> to inspect rankings without changing state. Headless lead seats (<code>job = &quot;lead&quot;</code>) ship disabled in 10.1.4 and run as ordinary workers.</dd></div>
+    <div><dt>Silent faults in Needs you</dt><dd>Once a minute, local checks inspect daemon logs and usage feeds with no model calls or network requests. Faults appear at the top of the Usage card&#x27;s Needs you strip, up to 3 items total, each with one clearing action. Five or more daemon <code>WARN</code> or <code>ERROR</code> lines in 30 minutes prompt <code>csr-engine status --deep</code>. Stale feeds (Claude 7-day over 30 minutes; Codex or <code>agy</code> over 2 hours) prompt reopening the pane.</dd></div>
+    <div><dt>Bridge database integrity</dt><dd>Bridge opens hold SQLite process locks across connections. Three or more I/O or integrity errors block writes to protect the store. The daemon keeps 24 verified hourly snapshots for startup recovery and quarantines damaged files. Read-only Bridge commands (<code>status</code>, <code>ps</code>, <code>team</code>, <code>lead elect</code>, <code>brief</code>) open <code>bridge.db</code> read-only or use a private snapshot under write-denied sandboxes.</dd></div>
+  </dl>
+</section>
+
 <section class="sr-sec sr-bridge" id="bridge" aria-labelledby="bridge-h">
-  <p class="story-kicker">The Bridge, new in 10.1.3</p>
+  <p class="story-kicker">The Bridge</p>
   <h2 id="bridge-h">Your agents work as one team, with a lead.</h2>
   <p class="story-lead">Claude Code, Codex and Antigravity (agy) sessions in one repo share a room, and the companion pane draws it. <mark class="sr-hl">The room&#x27;s lead sits at the root of the map.</mark> Every session can see who leads, who works on what, and how much of each week is left.</p>
   <div class="br-shots">
@@ -1298,7 +1312,7 @@ html.js .nav-links > a.nav-feat-fallback { display: none; }
   <p class="br-note">Drawn by the 10.1.3 pane at 35x30 from test rooms.</p>
   <dl class="br-facts">
     <div><dt>On by default</dt><dd>Setup turns the bridge on and prints a notice that names every file it writes: hooks, an MCP server entry, and a marked <code>csr:bridge</code> block for each agent it finds. One command turns it off: <code>csr-engine companion bridge off</code>, or set <code>CSR_NO_BRIDGE=1</code>. An upgrade keeps the answer you gave before.</dd></div>
-    <div><dt>A lead at the root</dt><dd>The map starts at the room&#x27;s lead, whichever agent it is, and your own window says &ldquo;you are here&rdquo;. A Codex lead stays the lead between its exec turns. A new session takes the lead only when the room has none or the old lead is gone.</dd></div>
+    <div><dt>A lead at the root</dt><dd>The map starts at the room&#x27;s lead, whichever agent it is, and your own window says &ldquo;you are here&rdquo;. A headless lead keeps the lead between turns for one prompt-cache lease. A new session takes the lead only when the room has none or the old lead is gone.</dd></div>
     <div><dt>Teams</dt><dd>Each open task is a team: the session that assigned it and the sessions working on it, under &ldquo;task &middot; led by&rdquo;. Subagents sit under their lead, with counts of subagents and background tasks.</dd></div>
     <div><dt>Load-balancer lines</dt><dd>Under the map, plain lines say which lane takes each kind of work, who leads, whether auto lead hand-off is on, and the week left for Claude, Codex and Gemini. Auto hand-off is off until setup turns it on.</dd></div>
     <div><dt>The Team sheet</dt><dd>Every session in the room, by the name you and the agents use, with its role, context, state and id. The same list prints in a terminal with <code>csr-engine companion bridge team</code>, or <code>--json</code>.</dd></div>
