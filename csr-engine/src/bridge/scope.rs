@@ -23,6 +23,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
+use rusqlite::OptionalExtension;
 use serde_json::json;
 
 use super::item::{room_id, Origin, Provider};
@@ -193,6 +194,213 @@ pub fn resolve_room_in(keep: &Path, cwd: &Path, deadline: Instant) -> Option<(St
         ));
     }
     folder_rooms::named_room(keep, cwd)
+}
+
+/// Slice `chain` strictly above `pid` (its parent and earlier ancestors),
+/// or empty if `pid` is absent or has no ancestors above it.
+pub fn ancestors_above_pid(chain: &[ProcInfo], pid: u32) -> &[ProcInfo] {
+    chain
+        .iter()
+        .position(|p| p.pid == pid)
+        .and_then(|idx| chain.get(idx + 1..))
+        .unwrap_or(&[])
+}
+
+/// True when `cwd` (after symlink resolution) sits inside `<keep>/neon/work`.
+pub(crate) fn is_neon_workspace(keep: &Path, cwd: &Path) -> bool {
+    paths::realpath(cwd).starts_with(paths::realpath(&keep.join("neon/work")))
+}
+
+fn is_git_dir(dir: &Path) -> bool {
+    dir.join(".git").exists()
+        || (dir.join("HEAD").is_file() && dir.join("objects").is_dir() && dir.join("refs").is_dir())
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct RoomBinding {
+    pub room: String,
+    pub worktree: String,
+    pub parent_root: Option<String>,
+}
+
+impl RoomBinding {
+    pub(crate) fn direct((room, worktree): (String, String)) -> Self {
+        Self {
+            room,
+            worktree,
+            parent_root: None,
+        }
+    }
+
+    pub(crate) fn into_location(self) -> (String, String) {
+        (self.room, self.worktree)
+    }
+}
+
+fn room_still_resolves(keep: &Path, root: &str, room: &str, deadline: Instant) -> bool {
+    Instant::now() < deadline
+        && Path::new(root).is_dir()
+        && resolve_room_in(keep, Path::new(root), deadline).is_some_and(|(id, _)| id == room)
+}
+
+fn parent_room_from_chain(
+    keep: &Path,
+    store: &BridgeStore,
+    ancestors: &[ProcInfo],
+    deadline: Instant,
+) -> Option<(String, String)> {
+    for proc in ancestors {
+        if Instant::now() >= deadline {
+            return None;
+        }
+        if super::codex::host::is_shared_host_proc(proc) {
+            return None;
+        }
+        let Ok(rows) = store.sessions_for_pid(proc.pid) else {
+            return None;
+        };
+        let mut live = rows.into_iter().filter(|row| {
+            row.left_at.is_none() && row.agent_started_at == Some(proc.started_at_us)
+        });
+        let Some(first) = live.next() else {
+            continue;
+        };
+        if live.next().is_some() {
+            // Ambiguous shared-host PID (2+ live rows): stop and decline inheritance.
+            return None;
+        }
+        if first.provider == Provider::Codex && super::codex::host::shared_host(proc.pid) {
+            return None;
+        }
+        let root = store
+            .inherited_room_root(&first)
+            .ok()?
+            .unwrap_or(first.worktree);
+        return room_still_resolves(keep, &root, &first.room, deadline)
+            .then_some((first.room, root));
+    }
+    None
+}
+
+/// Reuse an active inherited enrollment only for the same process and worktree.
+pub(crate) fn enrolled_room_for_session(
+    keep: &Path,
+    store: &BridgeStore,
+    sid: &str,
+    provider: Provider,
+    agent: Option<(u32, i64)>,
+    cwd: &Path,
+    deadline: Instant,
+) -> Option<RoomBinding> {
+    let (pid, started) = agent?;
+    let row = store.session_by_id(sid).ok().flatten()?;
+    if row.provider != provider
+        || row.agent_pid != Some(pid)
+        || row.agent_started_at != Some(started)
+    {
+        return None;
+    }
+    reuse_inherited_room(keep, store, row, cwd, deadline)
+}
+
+fn reuse_inherited_room(
+    keep: &Path,
+    store: &BridgeStore,
+    row: SessionRecord,
+    cwd: &Path,
+    deadline: Instant,
+) -> Option<RoomBinding> {
+    if row.left_at.is_some() || row.worktree.is_empty() {
+        return None;
+    }
+    let here = cwd.canonicalize().ok()?;
+    if here.ancestors().any(is_git_dir) || Path::new(&row.worktree).canonicalize().ok()? != here {
+        return None;
+    }
+    let root = store.inherited_room_root(&row).ok().flatten()?;
+    room_still_resolves(keep, &root, &row.room, deadline).then(|| RoomBinding {
+        room: row.room,
+        worktree: here.to_string_lossy().into_owned(),
+        parent_root: Some(root),
+    })
+}
+
+/// Tailer-side reuse also verifies the recorded process is still alive.
+pub(crate) fn verified_tail_room_for_session(
+    keep: &Path,
+    store: &BridgeStore,
+    sid: &str,
+    cwd: &Path,
+    deadline: Instant,
+) -> Option<RoomBinding> {
+    let row = store.session_by_id(sid).ok().flatten()?;
+    let (pid, started) = (row.agent_pid?, row.agent_started_at?);
+    if row.provider != Provider::Codex || !is_agent_process_alive(pid, Some(started)) {
+        return None;
+    }
+    reuse_inherited_room(keep, store, row, cwd, deadline)
+}
+
+/// Fall back to an enrolled ancestor process's room when `cwd` is outside any
+/// git repository and named folder, keeping the worker's own canonical `cwd`
+/// as worktree. Fails closed on expired deadline, broken canonicalize, git
+/// checkout/bare repo, ambiguous shared host, or lookup error.
+pub(crate) fn parent_room_for_cwd(
+    keep: &Path,
+    store: &BridgeStore,
+    cwd: &Path,
+    ancestors: &[ProcInfo],
+    deadline: Instant,
+) -> Option<RoomBinding> {
+    if Instant::now() >= deadline {
+        return None;
+    }
+    let here = cwd.canonicalize().ok()?;
+    if here.ancestors().any(is_git_dir) {
+        return None;
+    }
+    let (room, root) = parent_room_from_chain(keep, store, ancestors, deadline)?;
+    Some(RoomBinding {
+        room,
+        worktree: here.to_string_lossy().into_owned(),
+        parent_root: Some(root),
+    })
+}
+
+/// Like [`resolve_room_or_parent`] against an explicit `<keep>` and pre-collected `ancestors`.
+pub fn resolve_room_or_parent_with_chain(
+    keep: &Path,
+    store: &BridgeStore,
+    cwd: &Path,
+    ancestors: &[ProcInfo],
+    deadline: Instant,
+) -> Option<(String, String)> {
+    resolve_room_in(keep, cwd, deadline).or_else(|| {
+        parent_room_for_cwd(keep, store, cwd, ancestors, deadline).map(RoomBinding::into_location)
+    })
+}
+
+/// Resolve `(room_id, canonical_worktree_toplevel)` for `cwd`, falling back
+/// when `None` to the nearest enrolled ancestor strictly above `agent_pid`.
+pub fn resolve_room_or_parent(
+    store: &BridgeStore,
+    cwd: &Path,
+    agent_pid: Option<u32>,
+    deadline: Instant,
+) -> Option<(String, String)> {
+    let keep = store
+        .path()
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(private::default_root);
+    if let Some(found) = resolve_room_in(&keep, cwd, deadline) {
+        return Some(found);
+    }
+    let chain = agent_pid.map(ancestor_chain).unwrap_or_default();
+    let ancestors = agent_pid
+        .map(|pid| ancestors_above_pid(&chain, pid))
+        .unwrap_or(&[]);
+    parent_room_for_cwd(&keep, store, cwd, ancestors, deadline).map(RoomBinding::into_location)
 }
 
 /// Verified OS process metadata for ancestor correlation and PID-reuse defense.
@@ -447,6 +655,15 @@ pub const UNBOUND_HELP: &str = "Session is not bound to the CSR bridge. Enable t
 
 /// Bind the current MCP process dynamically on each tool call.
 pub fn bind_mcp(store: &BridgeStore) -> BindResult {
+    bind_mcp_from_env(store, true)
+}
+
+/// Read-only identity lookup for CLI previews: never upserts, touches, or reaps.
+pub fn lookup_mcp(store: &BridgeStore) -> BindResult {
+    bind_mcp_from_env(store, false)
+}
+
+fn bind_mcp_from_env(store: &BridgeStore, allow_writes: bool) -> BindResult {
     let chain = ancestor_chain(current_ppid());
     let claude_dir = crate::claude_sessions::sessions_dir();
     let claude_env = std::env::var("CLAUDE_CODE_SESSION_ID")
@@ -455,13 +672,34 @@ pub fn bind_mcp(store: &BridgeStore) -> BindResult {
         .filter(|s| !s.is_empty());
     let cwd = std::env::current_dir().ok();
     let now = super::store::now_secs();
-    bind_mcp_with(
+    bind_mcp_core(
         store,
         &chain,
         claude_dir.as_deref(),
         claude_env.as_deref(),
         cwd.as_deref(),
         now,
+        allow_writes,
+    )
+}
+
+/// Read-only injectable identity lookup for tests and previews.
+pub fn lookup_mcp_with(
+    store: &BridgeStore,
+    chain: &[ProcInfo],
+    claude_sessions_dir: Option<&Path>,
+    claude_env_sid: Option<&str>,
+    fallback_cwd: Option<&Path>,
+    now: f64,
+) -> BindResult {
+    bind_mcp_core(
+        store,
+        chain,
+        claude_sessions_dir,
+        claude_env_sid,
+        fallback_cwd,
+        now,
+        false,
     )
 }
 
@@ -474,9 +712,28 @@ pub fn bind_mcp_with(
     fallback_cwd: Option<&Path>,
     now: f64,
 ) -> BindResult {
-    // Codex 0.170 sends the session ID to the hook, but not to its stdio MCP
-    // child. Both share the Codex parent, so look up its hook enrollment on
-    // each call. An unenrolled inner agent cannot use an outer agent's identity.
+    bind_mcp_core(
+        store,
+        chain,
+        claude_sessions_dir,
+        claude_env_sid,
+        fallback_cwd,
+        now,
+        true,
+    )
+}
+
+fn bind_mcp_core(
+    store: &BridgeStore,
+    chain: &[ProcInfo],
+    claude_sessions_dir: Option<&Path>,
+    claude_env_sid: Option<&str>,
+    fallback_cwd: Option<&Path>,
+    now: f64,
+    allow_writes: bool,
+) -> BindResult {
+    // An unenrolled inner agent cannot use an outer agent's identity. On a
+    // shared Codex host, request metadata also selects the thread on that host.
     let host = chain
         .iter()
         .find_map(|proc| Some((proc, provider_of_comm(&proc.comm)?)));
@@ -499,12 +756,14 @@ pub fn bind_mcp_with(
                             ),
                         };
                     }
-                    let _ = store.touch_session(
-                        &cs.session_id,
-                        Some(proc.pid),
-                        Some(proc.started_at_us),
-                        now,
-                    );
+                    if allow_writes {
+                        let _ = store.touch_session(
+                            &cs.session_id,
+                            Some(proc.pid),
+                            Some(proc.started_at_us),
+                            now,
+                        );
+                    }
                     return BindResult::Bound(BoundCaller {
                         room: existing.room,
                         origin: Origin {
@@ -534,7 +793,7 @@ pub fn bind_mcp_with(
                         muted_until: None,
                         left_at: None,
                     };
-                    if matches!(store.upsert_session(&rec, false), Ok(true)) {
+                    if !allow_writes || matches!(store.upsert_session(&rec, false), Ok(true)) {
                         return BindResult::Bound(BoundCaller {
                             room,
                             origin: Origin {
@@ -561,12 +820,14 @@ pub fn bind_mcp_with(
                 }
                 match row.agent_started_at {
                     Some(started) if started == proc.started_at_us => {
-                        let _ = store.touch_session(
-                            &row.session,
-                            Some(proc.pid),
-                            Some(proc.started_at_us),
-                            now,
-                        );
+                        if allow_writes {
+                            let _ = store.touch_session(
+                                &row.session,
+                                Some(proc.pid),
+                                Some(proc.started_at_us),
+                                now,
+                            );
+                        }
                         return BindResult::Bound(BoundCaller {
                             room: row.room,
                             origin: Origin {
@@ -579,14 +840,34 @@ pub fn bind_mcp_with(
                     _ => {
                         // PID was reused by a different process (or row lacked start time):
                         // Reap it after rechecking its current binding under the write lock.
-                        let _ = store.reap_dead_sessions(Some(&row.room), now);
+                        if allow_writes {
+                            let _ = store.reap_dead_sessions(Some(&row.room), now);
+                        }
                     }
                 }
             }
         }
     }
 
-    // 3. Claude's env may be stale after /clear and may be inherited by other agents.
+    // 3. A verified Codex ancestor and current request thread can enroll on
+    // first use. Never use the server's startup environment or cwd for this.
+    if let Some((proc, Provider::Codex)) = host {
+        if let Some(thread) = super::codex::host::request_thread() {
+            return bind_codex_first_call(
+                store,
+                proc,
+                &thread,
+                now,
+                || {
+                    let codex_home = crate::hooks::install_codex::codex_home(&dirs::home_dir()?);
+                    super::codex::host::thread_cwd(&codex_home, &thread)
+                },
+                allow_writes,
+            );
+        }
+    }
+
+    // 4. Claude's env may be stale after /clear and may be inherited by other agents.
     if use_claude_identity {
         if let Some(sid) = claude_env_sid.map(str::trim).filter(|s| !s.is_empty()) {
             if let Ok(Some(existing)) = store.session_by_id(sid) {
@@ -620,7 +901,7 @@ pub fn bind_mcp_with(
                     muted_until: None,
                     left_at: None,
                 };
-                if matches!(store.upsert_session(&rec, false), Ok(true)) {
+                if !allow_writes || matches!(store.upsert_session(&rec, false), Ok(true)) {
                     return BindResult::Bound(BoundCaller {
                         room,
                         origin: Origin {
@@ -639,12 +920,81 @@ pub fn bind_mcp_with(
     }
 }
 
+fn bind_codex_first_call(
+    store: &BridgeStore,
+    proc: &ProcInfo,
+    thread: &str,
+    now: f64,
+    thread_cwd: impl FnOnce() -> Option<PathBuf>,
+    allow_writes: bool,
+) -> BindResult {
+    let unbound = |reason: &str| BindResult::Unbound {
+        reason: reason.into(),
+    };
+    let Some(keep) = store.path().parent() else {
+        return unbound(UNBOUND_HELP);
+    };
+    if !is_provider_enabled(keep, Provider::Codex)
+        || !is_agent_process_alive(proc.pid, Some(proc.started_at_us))
+    {
+        return unbound(UNBOUND_HELP);
+    }
+    if store
+        .with_conn(|conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT 1 FROM bridge_sessions
+                     WHERE session = ?1 AND provider = 'codex'
+                       AND left_at IS NOT NULL AND reaped = 0",
+                    [thread],
+                    |_| Ok(()),
+                )
+                .optional()?
+                .is_some())
+        })
+        .unwrap_or(false)
+    {
+        return unbound(
+            "This Codex thread left the bridge. Run `csr-engine companion bridge join` to rejoin.",
+        );
+    }
+    let Some(cwd) = thread_cwd() else {
+        return unbound(UNBOUND_HELP);
+    };
+    let Some((room, worktree)) = resolve_room_in(keep, &cwd, Instant::now() + GIT_PLACE_BUDGET)
+    else {
+        return unbound("Current Codex thread is not inside a git repository or a named folder.");
+    };
+    let rec = SessionRecord {
+        session: thread.to_owned(),
+        provider: Provider::Codex,
+        room: room.clone(),
+        worktree: worktree.clone(),
+        agent_pid: Some(proc.pid),
+        agent_started_at: Some(proc.started_at_us),
+        last_seen: now,
+        muted_until: None,
+        left_at: None,
+    };
+    if allow_writes && !matches!(store.claim_mcp_session(&rec), Ok(true)) {
+        return unbound(UNBOUND_HELP);
+    }
+    BindResult::Bound(BoundCaller {
+        room,
+        origin: Origin {
+            provider: Provider::Codex,
+            session: rec.session,
+            worktree,
+        },
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::process::Command;
 
-    fn init_git_repo(dir: &Path) {
+    pub(super) fn init_git_repo(dir: &Path) {
         let mut cmd = Command::new("git");
         for (k, _) in std::env::vars_os() {
             if k.to_string_lossy().starts_with("GIT_") {
@@ -658,6 +1008,146 @@ mod tests {
             .status()
             .unwrap()
             .success());
+    }
+
+    #[test]
+    fn codex_first_calls_in_one_process_keep_distinct_rooms() {
+        let tmp = tempfile::tempdir().unwrap();
+        let keep = tmp.path().join("keep");
+        set_enabled(&keep, true, "test", &[Provider::Codex]).unwrap();
+        let store = BridgeStore::open(&keep.join("bridge.db")).unwrap();
+        let proc = proc_info(std::process::id()).unwrap();
+
+        let enroll = |thread: &str| {
+            let cwd = tmp.path().join(thread);
+            std::fs::create_dir(&cwd).unwrap();
+            init_git_repo(&cwd);
+            let BindResult::Bound(caller) =
+                bind_codex_first_call(&store, &proc, thread, 10., || Some(cwd.clone()), true)
+            else {
+                panic!("first call should enroll its own thread");
+            };
+            assert_eq!(caller.origin.session, thread);
+            assert_eq!(
+                Path::new(&caller.origin.worktree),
+                cwd.canonicalize().unwrap()
+            );
+            let row = store.session_by_id(thread).unwrap().unwrap();
+            assert_eq!(row.agent_pid, Some(proc.pid));
+            assert_eq!(row.agent_started_at, Some(proc.started_at_us));
+            assert_eq!(row.room, caller.room);
+            caller.room
+        };
+        assert_ne!(enroll("thread-a"), enroll("thread-b"));
+    }
+
+    #[test]
+    fn codex_first_call_checks_consent_process_room_and_existing_binding() {
+        let tmp = tempfile::tempdir().unwrap();
+        let keep = tmp.path().join("keep");
+        set_enabled(&keep, true, "test", &[Provider::Claude]).unwrap();
+        let store = BridgeStore::open(&keep.join("bridge.db")).unwrap();
+        let proc = proc_info(std::process::id()).unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        init_git_repo(&repo);
+        let call = |proc: &ProcInfo, thread, cwd: Option<PathBuf>| {
+            bind_codex_first_call(&store, proc, thread, 20., || cwd, true)
+        };
+
+        assert!(matches!(
+            call(&proc, "thread", Some(repo.clone())),
+            BindResult::Unbound { .. }
+        ));
+        set_enabled(&keep, true, "test", &[Provider::Codex]).unwrap();
+        {
+            let _kill = KillSwitchForTest::set(true);
+            assert!(matches!(
+                call(&proc, "thread", Some(repo.clone())),
+                BindResult::Unbound { .. }
+            ));
+        }
+        let stale = ProcInfo {
+            started_at_us: proc.started_at_us - 1,
+            ..proc.clone()
+        };
+        assert!(matches!(
+            call(&stale, "thread", Some(repo.clone())),
+            BindResult::Unbound { .. }
+        ));
+        assert!(matches!(
+            call(&proc, "thread", None),
+            BindResult::Unbound { .. }
+        ));
+        assert!(matches!(
+            call(&proc, "thread", Some(tmp.path().to_owned())),
+            BindResult::Unbound { .. }
+        ));
+        assert!(store.session_by_id("thread").unwrap().is_none());
+
+        let room = room_id("/prior/.git");
+        let origin = Origin {
+            provider: Provider::Codex,
+            session: "thread".into(),
+            worktree: "/prior".into(),
+        };
+        super::super::store::explicit_join(&store, &room, &origin, None, 1.).unwrap();
+        assert!(matches!(
+            call(&proc, "thread", Some(repo.clone())),
+            BindResult::Bound(_)
+        ));
+        store.mark_session_left("thread", 25.).unwrap();
+        assert!(matches!(
+            call(&proc, "thread", Some(repo.clone())),
+            BindResult::Unbound { .. }
+        ));
+        assert_eq!(
+            store.session_by_id("thread").unwrap().unwrap().left_at,
+            Some(25.)
+        );
+
+        super::super::store::explicit_join(
+            &store,
+            &room,
+            &origin,
+            Some((stale.pid, stale.started_at_us)),
+            30.,
+        )
+        .unwrap();
+        assert!(matches!(
+            call(&proc, "thread", Some(repo.clone())),
+            BindResult::Unbound { .. }
+        ));
+        let row = store.session_by_id("thread").unwrap().unwrap();
+        assert_eq!(row.agent_started_at, Some(stale.started_at_us));
+        assert_eq!(row.room, room);
+
+        // Live different process cannot hijack; reaped row revives on a new live PID.
+        let mut child = Command::new("sleep").arg("60").spawn().unwrap();
+        let other = proc_info(child.id()).unwrap();
+        super::super::store::explicit_join(
+            &store,
+            &room,
+            &origin,
+            Some((other.pid, other.started_at_us)),
+            35.,
+        )
+        .unwrap();
+        assert!(matches!(
+            call(&proc, "thread", Some(repo.clone())),
+            BindResult::Unbound { .. }
+        ));
+        let _ = child.kill();
+        let _ = child.wait();
+        assert_eq!(store.reap_dead_sessions(Some(&room), 40.).unwrap(), 1);
+        assert!(matches!(
+            call(&proc, "thread", Some(repo)),
+            BindResult::Bound(_)
+        ));
+        let revived = store.session_by_id("thread").unwrap().unwrap();
+        assert_eq!(revived.agent_pid, Some(proc.pid));
+        assert_eq!(revived.agent_started_at, Some(proc.started_at_us));
+        assert_eq!(revived.left_at, None);
     }
 
     #[test]
@@ -959,4 +1449,106 @@ mod tests {
             Some((8262, 20))
         );
     }
+
+    #[test]
+    fn r2_f4_lookup_mcp_binds_unenrolled_claude_pid_read_only_without_writes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        init_git_repo(&repo);
+        let claude_dir = tmp.path().join("claude-sessions");
+        std::fs::create_dir_all(&claude_dir).unwrap();
+        std::fs::write(
+            claude_dir.join("12345.json"),
+            serde_json::json!({
+                "pid": 12345,
+                "sessionId": "unenrolled-claude-1",
+                "cwd": repo.to_string_lossy(),
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let db_path = tmp.path().join("bridge.db");
+        let room = room_id(&repo.join(".git").to_string_lossy());
+        {
+            let rw = BridgeStore::open(&db_path).unwrap();
+            rw.upsert_session(
+                &SessionRecord {
+                    session: "enrolled-claude-1".into(),
+                    provider: Provider::Claude,
+                    room,
+                    worktree: repo.to_string_lossy().into_owned(),
+                    agent_pid: Some(22345),
+                    agent_started_at: Some(900),
+                    last_seen: 100.0,
+                    muted_until: None,
+                    left_at: None,
+                },
+                true,
+            )
+            .unwrap();
+        }
+
+        let ro = BridgeStore::open_read_only(&db_path).unwrap();
+        let chain_unenrolled = vec![ProcInfo {
+            pid: 12345,
+            ppid: 1,
+            started_at_us: 500,
+            comm: "claude".into(),
+        }];
+        let res = lookup_mcp_with(
+            &ro,
+            &chain_unenrolled,
+            Some(&claude_dir),
+            None,
+            Some(&repo),
+            200.0,
+        );
+        match res {
+            BindResult::Bound(b) => assert_eq!(b.origin.session, "unenrolled-claude-1"),
+            other => panic!("expected Bound for unenrolled claude pid, got {other:?}"),
+        }
+        drop(ro);
+
+        let rw = BridgeStore::open(&db_path).unwrap();
+        let res_rw = lookup_mcp_with(
+            &rw,
+            &chain_unenrolled,
+            Some(&claude_dir),
+            None,
+            Some(&repo),
+            200.0,
+        );
+        assert!(matches!(res_rw, BindResult::Bound(_)));
+        assert!(
+            rw.session_by_id("unenrolled-claude-1").unwrap().is_none(),
+            "lookup_mcp_with must not upsert unenrolled session"
+        );
+
+        let chain_enrolled = vec![ProcInfo {
+            pid: 22345,
+            ppid: 1,
+            started_at_us: 900,
+            comm: "claude".into(),
+        }];
+        let res_enrolled = lookup_mcp_with(
+            &rw,
+            &chain_enrolled,
+            Some(&claude_dir),
+            None,
+            Some(&repo),
+            200.0,
+        );
+        assert!(matches!(res_enrolled, BindResult::Bound(_)));
+        let after = rw.session_by_id("enrolled-claude-1").unwrap().unwrap();
+        assert_eq!(
+            after.last_seen, 100.0,
+            "lookup_mcp_with must not write heartbeat last_seen"
+        );
+    }
 }
+
+#[cfg(test)]
+#[path = "scope_parent_tests.rs"]
+mod parent_tests;

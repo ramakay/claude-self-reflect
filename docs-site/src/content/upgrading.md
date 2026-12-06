@@ -11,7 +11,7 @@ title: Upgrading
 
 Then restart Claude Code. 9.5.8 setup installed no companion plugin; this setup adds csr-companion. Inside herdr it opens a pane beside Claude; without herdr, type `/csr` to open its panel. See [Choose your view](#/docs/companion-views). Setup repoints the MCP registration at the new binary and adds the hooks 10.1.0 needs. Your data is not touched. The first daemon start rebuilds the vector index once, and MCP tools answer keyword-only until it publishes. Then check `csr-engine status` as described in "Upgrading within 10.x" below.
 
-## What Changed in v8
+## What changed in v8
 
 
 v8.0 replaced the Python/Docker/Qdrant stack with a single Rust binary.
@@ -31,7 +31,7 @@ v8.0 replaced the Python/Docker/Qdrant stack with a single Rust binary.
 docker compose down 2>/dev/null
 claude mcp remove claude-self-reflect 2>/dev/null
 
-# Install v8 — the installer asks before running setup
+# Install v8 (the installer asks before running setup)
 curl -fsSL https://raw.githubusercontent.com/ramakay/claude-self-reflect/main/scripts/install.sh | sh
 
 # If you declined (or installed non-interactively), activate explicitly:
@@ -56,6 +56,12 @@ With npm, use `claude-self-reflect setup` for step 1, not `csr-engine setup`. np
 
 The daemon restarts on its own when its binary is replaced. Your data in `~/.claude-self-reflect/` and `~/.claude/projects/` is not touched.
 
+### From 10.1.3 to 10.1.4
+
+There is no data migration. Upgrade as above: run `npm install -g claude-self-reflect` then `claude-self-reflect setup` (or run `scripts/install.sh` again). Restart Claude Code, and restart open Codex and `agy` sessions so they pick up the new engine.
+
+If your `bridge.toml` from 10.1.3 defines a lane with `job = "lead"`, it still loads and runs as an ordinary worker in 10.1.4 because headless lead seats ship disabled at every entry point. `csr-engine companion bridge config check` prints one warning for it.
+
 ### From 10.1.2 to 10.1.3
 
 There is no data migration. Upgrade as above. The Bridge is new and is on by default. Setup prints a 3-line notice that names every file it writes. An answer you gave earlier is kept. To keep it off, answer `n`, run `csr-engine companion bridge off`, or set `CSR_NO_BRIDGE=1`. With the Bridge on, do these steps:
@@ -66,9 +72,9 @@ There is no data migration. Upgrade as above. The Bridge is new and is on by def
 
 If agy is installed, the daemon now keeps a scrubbed copy of agy sessions in the transcript mirror. `CSR_NO_MIRROR=1` stops it.
 
-## Coming from Another Tool
+## Coming from another tool
 
-Install CSR alongside your current tool. Test both. CSR indexes the same `~/.claude/projects/**/*.jsonl` files — no migration needed.
+Install CSR alongside your current tool. Test both. CSR indexes the same `~/.claude/projects/**/*.jsonl` files with no migration needed.
 
 ## Rollback to v7.x
 

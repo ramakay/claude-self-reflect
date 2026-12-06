@@ -80,7 +80,26 @@ pub struct Run {
     pub(super) budget: Option<super::budget::Budget>,
     pub before: Vec<Reading>,
     pub after: Vec<Reading>,
+    /// When this attempt ran, for the quota delta (see `gate_delta`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window: Option<super::gate_delta::RunWindow>,
     pub attempt: u32,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub seat: bool,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub lead_term: u64,
+}
+
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
+pub(crate) fn env_run_id() -> Option<String> {
+    std::env::var("CSR_BRIDGE_RUN")
+        .ok()
+        .or_else(|| std::env::var("CSR_BRIDGE_SEAT").ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
 }
 pub(crate) fn supervisor_terminal(state: &str) -> bool {
     state == "stopped" || state.starts_with("looping, ") || state.starts_with("budget, ")
@@ -205,7 +224,15 @@ pub fn input(file: &Path) -> Result<String> {
         std::io::stdin().read_to_string(&mut s)?;
         Ok(s)
     } else {
-        Ok(fs::read_to_string(file)?)
+        fs::read_to_string(file).map_err(|e| {
+            let raw = file.display().to_string();
+            let hint = if e.kind() == std::io::ErrorKind::NotFound && raw.contains(' ') {
+                ". `--message` takes a file. Use `--text` for the message itself."
+            } else {
+                ""
+            };
+            anyhow::anyhow!("read message file {raw}: {e}{hint}")
+        })
     }
 }
 pub fn write(r: &Run, relative: &str, text: &str) -> Result<()> {
@@ -239,9 +266,34 @@ pub fn git(w: &Path, args: &[&str]) -> Result<String> {
     gates::output(&mut cmd)
 }
 pub fn identity(w: &Path, keep: &Path, explicit: Option<&str>) -> Result<(String, Origin)> {
+    let db = BridgeStore::open(&store::default_path(keep))?;
+    identity_with_store(w, &db, explicit)
+}
+
+pub fn identity_with_store(
+    w: &Path,
+    db: &BridgeStore,
+    explicit: Option<&str>,
+) -> Result<(String, Origin)> {
+    identity_inner(w, db, explicit, false)
+}
+
+pub fn identity_read_only(
+    w: &Path,
+    db: &BridgeStore,
+    explicit: Option<&str>,
+) -> Result<(String, Origin)> {
+    identity_inner(w, db, explicit, true)
+}
+
+fn identity_inner(
+    w: &Path,
+    db: &BridgeStore,
+    explicit: Option<&str>,
+    read_only: bool,
+) -> Result<(String, Origin)> {
     let (room, worktree) = scope::resolve_room(w, Instant::now() + crate::process::GIT_TIMEOUT)
         .context("worktree has no bridge room")?;
-    let db = BridgeStore::open(&store::default_path(keep))?;
     let origin = if let Some(spec) = explicit {
         let (provider, session) = spec.split_once(':').context("expected provider:session")?;
         valid_name(session)?;
@@ -273,7 +325,12 @@ pub fn identity(w: &Path, keep: &Path, explicit: Option<&str>) -> Result<(String
         }
         origin
     } else {
-        match scope::bind_mcp(&db) {
+        let bind = if read_only {
+            scope::lookup_mcp(db)
+        } else {
+            scope::bind_mcp(db)
+        };
+        match bind {
             scope::BindResult::Bound(b) if b.room == room => b.origin,
             _ => anyhow::bail!(
                 "no enrolled provider ancestor in this room; specify --lead provider:session"
@@ -347,8 +404,9 @@ fn publish_locked(
 ) -> Result<String> {
     ensure!(scope::is_enabled(keep), "bridge disabled");
     let room = super::lead::record(keep, &r.room)?;
-    let assignment = room
-        .as_ref()
+    let assignment = (!r.seat)
+        .then_some(room.as_ref())
+        .flatten()
         .filter(|room| room.launchers.contains_key(&r.id));
     let lead = assignment.map_or(&r.lead, |room| &room.lead);
     let launcher = assignment.map_or(&r.lead, |room| &room.launchers[&r.id]);
@@ -373,8 +431,11 @@ fn publish_locked(
     let (origin, to) = if agent {
         (peer, &lead.session)
     } else {
+        let from_launcher = kind == ItemKind::Task
+            || super::lead::verified_origin(keep, &r.room)
+                .is_some_and(|caller| caller.session == launcher.session);
         (
-            if kind == ItemKind::Task {
+            if from_launcher {
                 launcher.clone()
             } else {
                 lead.clone()
@@ -383,6 +444,8 @@ fn publish_locked(
         )
     };
     let task = item::item_id(&r.room, &launcher.session, ItemKind::Task, &r.task_key);
+    let caused_by =
+        (agent || (kind != ItemKind::Task && origin.session != launcher.session)).then_some(task);
     let summary = item::truncate_utf8(
         text.lines()
             .find(|s| !s.trim().is_empty())
@@ -390,7 +453,7 @@ fn publish_locked(
         super::MAX_SUMMARY_BYTES,
     )
     .to_owned();
-    let (event_key, data, trust) = match observed {
+    let (event_key, mut data, trust) = match observed {
         Some((key, data)) => (key, data, Trust::Observed),
         None => (
             if kind == ItemKind::Task {
@@ -402,6 +465,20 @@ fn publish_locked(
             Trust::AgentReported,
         ),
     };
+    if !agent {
+        let env_term = super::lead::lead_term_env()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(0);
+        let rec_term = room
+            .as_ref()
+            .map_or(0, |rec| super::lead::effective_term(&db, &r.room, rec));
+        let term = env_term.max(rec_term);
+        if term > 0 {
+            if let Some(obj) = data.as_object_mut() {
+                obj.insert("lead_term".into(), json!(term));
+            }
+        }
+    }
     let outcome = db.publish(
         PublishRequest {
             room: r.room.clone(),
@@ -414,8 +491,7 @@ fn publish_locked(
             enforce_body_cap: false,
             trust,
             event_key,
-            caused_by: (agent || (kind != ItemKind::Task && launcher.session != lead.session))
-                .then_some(task),
+            caused_by,
             observed_at: store::now_secs(),
             ttl_secs: None,
         },
@@ -441,6 +517,23 @@ pub fn alive(r: &Run) -> bool {
 }
 pub fn argv(pid: u32) -> Result<String> {
     gates::output(Command::new("ps").args(["-ww", "-p", &pid.to_string(), "-o", "command="]))
+}
+/// A test child's command line once its exec is done. On Linux `spawn` can return before the
+/// kernel publishes the new argv, so `ps` reads `[comm]` or the parent's argv for a moment.
+#[cfg(test)]
+pub(crate) fn argv_after_exec(pid: u32, ready: impl Fn(&str) -> bool) -> String {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let seen = argv(pid).unwrap_or_default();
+        if ready(&seen) {
+            return seen;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "pid {pid} argv: {seen:?}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
 }
 fn argv_digest(argv: &str) -> String {
     format!("blake3:{}", blake3::hash(argv.as_bytes()))
@@ -468,7 +561,7 @@ pub fn stop(r: &Run) -> Result<()> {
 pub(super) fn stop_by_caller(keep: &Path, id: &str) -> Result<String> {
     let (line, receipt, directory) = update(keep, id, |run| {
         let _room = super::lead::room_lock(keep, &run.room, false)?;
-        super::lead::require_current(keep, &run.room)?;
+        let ctl = super::lead::require_run_control(keep, run)?;
         ensure!(run.state != "stopped", "run already stopped");
         let caller = super::lead::verified_origin(keep, &run.room);
         stop(run)?;
@@ -480,8 +573,13 @@ pub(super) fn stop_by_caller(keep: &Path, id: &str) -> Result<String> {
         run.detail = actor.description();
         run.state = "stopped".into();
         let line = format!("run {} {}", run.id, run.detail);
-        let receipt =
-            json!({"run": run.id, "state": run.state, "stopped_by": actor, "message": line});
+        let receipt = json!({
+            "run": run.id,
+            "state": run.state,
+            "lead_term": ctl.term,
+            "stopped_by": actor,
+            "message": line
+        });
         run.stopped_by = Some(actor);
         Ok((line, receipt, run.directory.clone()))
     })?;

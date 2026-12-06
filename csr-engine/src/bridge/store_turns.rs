@@ -36,6 +36,7 @@ CREATE INDEX IF NOT EXISTS idx_bridge_turn_items_turn ON bridge_turn_items(turn_
 #[derive(Clone, Default)]
 pub(crate) struct TurnActivity {
     pub working_since: Option<f64>,
+    pub has_open_turn: bool,
     pub event_id: Option<String>,
     pub observed_at: Option<f64>,
 }
@@ -178,22 +179,65 @@ impl BridgeStore {
         reply: Option<&str>,
         now: f64,
     ) -> Result<()> {
-        self.with_conn(|conn| {
-            conn.execute(
-                "INSERT INTO bridge_turns (room, session, key, provider, ended_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?5)
-                 ON CONFLICT(room, session, key) DO UPDATE SET
-                   ended_at = excluded.ended_at, running_tool = NULL,
-                   updated_at = MAX(bridge_turns.updated_at, excluded.updated_at),
-                   revision = revision + 1
-                 WHERE (bridge_turns.ended_at IS NULL OR excluded.ended_at < bridge_turns.ended_at)
-                   AND (bridge_turns.started_at IS NULL OR excluded.ended_at >= bridge_turns.started_at)",
-                params![room, origin.session, key, origin.provider.as_str(), now],
+        let resolved_key = self.with_conn(|conn| {
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let key_existed: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM bridge_turns WHERE room = ?1 AND session = ?2 AND key = ?3)",
+                params![room, origin.session, key],
+                |r| r.get(0),
             )?;
-            prune(conn, now)
+            let matched_open: Option<(i64, String)> = if origin.provider == Provider::Agy && !key_existed {
+                // Reserve this fallback once, even if a replay sees a different open turn.
+                // A stop-only row has no prompt or start and expires with the turn ledger.
+                if tx.execute(
+                    "INSERT OR IGNORE INTO bridge_turns (room, session, key, provider, ended_at, updated_at)
+                     VALUES (?1, ?2, 'agy-stop:' || ?3, 'agy', ?4, ?4)",
+                    params![room, origin.session, key, now],
+                )? == 0 {
+                    return Ok(None);
+                }
+                tx.query_row(
+                    "SELECT id, key FROM bridge_turns
+                     WHERE room = ?1 AND session = ?2 AND provider = 'agy'
+                       AND ended_at IS NULL AND (started_at IS NULL OR started_at <= ?3)
+                     ORDER BY COALESCE(started_at, updated_at) DESC, id DESC
+                     LIMIT 1",
+                    params![room, origin.session, now],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?
+            } else {
+                None
+            };
+            let resolved_key = if let Some((open_id, open_key)) = matched_open {
+                tx.execute(
+                    "UPDATE bridge_turns
+                     SET ended_at = ?2, running_tool = NULL,
+                         updated_at = MAX(updated_at, ?2), revision = revision + 1
+                     WHERE id = ?1",
+                    params![open_id, now],
+                )?;
+                open_key
+            } else {
+                tx.execute(
+                    "INSERT INTO bridge_turns (room, session, key, provider, ended_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?5)
+                     ON CONFLICT(room, session, key) DO UPDATE SET
+                       ended_at = excluded.ended_at, running_tool = NULL,
+                       updated_at = MAX(bridge_turns.updated_at, excluded.updated_at),
+                       revision = revision + 1
+                     WHERE (bridge_turns.ended_at IS NULL OR excluded.ended_at < bridge_turns.ended_at)
+                       AND (bridge_turns.started_at IS NULL OR excluded.ended_at >= bridge_turns.started_at)",
+                    params![room, origin.session, key, origin.provider.as_str(), now],
+                )?;
+                key.to_owned()
+            };
+            prune(&tx, now)?;
+            tx.commit()?;
+            Ok(Some(resolved_key))
         })?;
-        if let Some(reply) = reply {
-            self.record_turn_reply(room, origin, key, reply, now)?;
+        if let (Some(reply), Some(resolved_key)) = (reply, resolved_key) {
+            self.record_turn_reply(room, origin, &resolved_key, reply, now)?;
         }
         Ok(())
     }
@@ -231,13 +275,26 @@ fn first_sentence(body: &str) -> String {
     line[..cut].to_owned()
 }
 
+/// Items the lead monitor posts on the room's behalf carry `Trust::Observed` and a monitor
+/// marker. They must not link into a session's open turn or refresh its activity timestamp.
+fn is_monitor_item(item: &BridgeItem) -> bool {
+    item.trust == Trust::Observed
+        && (item.data["monitor"] == true
+            || item.data["auto_handoff"] == true
+            || item.data["lead_election_notice"] == true
+            || item.data["local_weekly_gate"] == true)
+}
+
 pub(super) fn link_item(
     conn: &Connection,
     item: &BridgeItem,
     explicit_key: Option<&str>,
     peer_reply: bool,
 ) -> Result<()> {
-    if item.kind == ItemKind::ContextState || (item.kind.is_stream_only() && !peer_reply) {
+    if item.kind == ItemKind::ContextState
+        || (item.kind.is_stream_only() && !peer_reply)
+        || is_monitor_item(item)
+    {
         return Ok(());
     }
     let key = explicit_key.or(item.data["turn_id"].as_str());
@@ -307,8 +364,9 @@ pub(super) fn room_turns(
     let mut activity = HashMap::<String, TurnActivity>::new();
     {
         let mut recent = conn.prepare(
-            "SELECT id, session, started_at, ended_at, revision FROM bridge_turns
-             WHERE room = ?1 AND updated_at > ?2
+            "SELECT id, session, started_at, ended_at, revision, updated_at
+             FROM bridge_turns
+             WHERE room = ?1 AND (updated_at > ?2 OR (started_at IS NOT NULL AND ended_at IS NULL))
              ORDER BY updated_at DESC, id DESC",
         )?;
         for row in recent.query_map(params![room, now - PUSH_WINDOW_SECS], |r| {
@@ -318,16 +376,29 @@ pub(super) fn room_turns(
                 r.get::<_, Option<f64>>(2)?,
                 r.get::<_, Option<f64>>(3)?,
                 r.get::<_, i64>(4)?,
+                r.get::<_, f64>(5)?,
             ))
         })? {
-            let (id, session, start, end, revision) = row?;
-            if viewer == Some(session.as_str()) || peers.iter().any(|p| p.session == session) {
-                let open_since = start.filter(|_| end.is_none());
+            let (id, session, start, end, revision, updated_at) = row?;
+            let peer = peers.iter().find(|p| p.session == session);
+            if viewer == Some(session.as_str()) || peer.is_some() {
+                let has_open_turn = start.is_some() && end.is_none();
+                let open_since = start.filter(|_| {
+                    end.is_none()
+                        && crate::bridge::standing::open_turn_active(
+                            updated_at,
+                            now,
+                            peer.and_then(|p| p.agent_pid),
+                            peer.and_then(|p| p.agent_started_at),
+                        )
+                });
                 let activity = activity.entry(session).or_insert_with(|| TurnActivity {
                     working_since: None,
+                    has_open_turn: false,
                     event_id: Some(format!("turn:{id}:{revision}")),
                     observed_at: None,
                 });
+                activity.has_open_turn |= has_open_turn;
                 if open_since > activity.working_since {
                     activity.working_since = open_since;
                 }
@@ -336,8 +407,20 @@ pub(super) fn room_turns(
         let mut latest_items = conn.prepare(
             "SELECT origin_session,
                     MAX(seq) FILTER (WHERE kind != 'context_state'
-                      AND (kind != 'turn' OR json_extract(data, '$.channel') = 'peer_reply')),
-                    MAX(observed_at) FILTER (WHERE observed_at <= ?2)
+                      AND (kind != 'turn' OR json_extract(data, '$.channel') = 'peer_reply')
+                      AND NOT (trust = 'observed' AND (
+                        COALESCE(json_extract(data, '$.monitor'), 0) = 1
+                        OR COALESCE(json_extract(data, '$.auto_handoff'), 0) = 1
+                        OR COALESCE(json_extract(data, '$.lead_election_notice'), 0) = 1
+                        OR COALESCE(json_extract(data, '$.local_weekly_gate'), 0) = 1
+                      ))),
+                    MAX(observed_at) FILTER (WHERE observed_at <= ?2
+                      AND NOT (trust = 'observed' AND (
+                        COALESCE(json_extract(data, '$.monitor'), 0) = 1
+                        OR COALESCE(json_extract(data, '$.auto_handoff'), 0) = 1
+                        OR COALESCE(json_extract(data, '$.lead_election_notice'), 0) = 1
+                        OR COALESCE(json_extract(data, '$.local_weekly_gate'), 0) = 1
+                      )))
              FROM bridge_items WHERE room = ?1 AND expires_at > ?2
                AND (to_session IS NULL OR to_session = ?3 OR origin_session = ?3)
              GROUP BY origin_session",
@@ -365,7 +448,8 @@ pub(super) fn room_turns(
 
     let mut stmt = conn.prepare(
         "SELECT id, session, provider, prompt, started_at, ended_at, running_tool, updated_at
-         FROM bridge_turns t WHERE t.room = ?1 AND t.updated_at > ?2
+         FROM bridge_turns t WHERE t.room = ?1
+           AND (t.updated_at > ?2 OR (t.started_at IS NOT NULL AND t.ended_at IS NULL))
          ORDER BY EXISTS (
              SELECT 1 FROM bridge_turn_items l
              JOIN bridge_items i ON i.id = l.item_id

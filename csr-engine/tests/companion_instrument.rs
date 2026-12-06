@@ -2149,8 +2149,8 @@ fn the_popup_repaints_once_on_open_and_once_on_close() {
         .observation_rows
         .len();
     assert_eq!(places, 5);
-    // Five items, nine terminal rows (the rows are a third taller, so more of them straddle two
-    // terminal rows): every drawn row of an item answers a click.
+    // Five items, eight terminal rows (the rows are a third taller, so some straddle two terminal
+    // rows; the masthead's second row moved the page): every drawn row of an item answers a click.
     let keys: Vec<&str> = pane
         .acts
         .values()
@@ -2159,7 +2159,7 @@ fn the_popup_repaints_once_on_open_and_once_on_close() {
             k.starts_with("observe:") && !k.starts_with("observe:3") && !k.starts_with("observe:4")
         })
         .collect();
-    assert_eq!(keys.len(), 9, "{:?}", pane.acts);
+    assert_eq!(keys.len(), 8, "{:?}", pane.acts);
     let mut distinct = keys.clone();
     distinct.sort_unstable();
     distinct.dedup();
@@ -2577,7 +2577,7 @@ fn a_click_on_row_n_of_five_opens_n_of_five_in_the_text_and_the_picture() {
     for row in 0..rows - 1 {
         pane.frame(cols, rows, NOW);
         pane.click(row, 4, NOW);
-        let copy = opened_at(&mut pane, cols, rows);
+        let copy = opened_at(&mut pane, cols, rows).filter(|c| !c.starts_with("# Where the work"));
         pane.key("escape");
         if let Some(copy) = copy.filter(|c| !c.contains("\tyou\t")) {
             if !copy.contains(" row number ") {
@@ -3326,7 +3326,7 @@ fn the_api_credit_row_is_drawn_on_owner_usage() {
                 .and_then(|d| d.credit_row.clone());
             assert!(
                 row.as_deref()
-                    .is_some_and(|r| r.starts_with("API credit $29.23 left by ledger")),
+                    .is_some_and(|r| r.starts_with("API lanes $29.23 left")),
                 "35x{rows} {theme:?}: credit row {row:?}; cards {:?}; scale {}",
                 title_rows(&shot),
                 shot.scale

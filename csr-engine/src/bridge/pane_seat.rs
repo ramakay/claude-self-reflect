@@ -17,6 +17,7 @@
 //! 2026-11-30 08:2x PT: `pane list` per socket under `~/.config/herdr/sessions/*/herdr.sock`
 //! answered each server's own panes).
 use super::item::Provider;
+use super::store::{BridgeStore, PublishOutcome};
 use crate::companion::app::pane_cmd::{Outside, Ran, Real as RealOutside};
 use crate::process::CommandDeadline;
 use async_trait::async_trait;
@@ -24,7 +25,7 @@ use serde_json::Value;
 use std::{
     collections::HashSet,
     path::{Path, PathBuf},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 /// The label of the CSR pane (`pane_cmd::LABEL`).
@@ -91,6 +92,142 @@ fn vendor_agent(provider: Provider, agent: &str) -> bool {
         Provider::Claude => agent == "claude",
         Provider::Codex => agent == "codex",
         Provider::Agy => agent == "agy" || agent.starts_with("antigravity"),
+    }
+}
+
+fn native_agent(agent: &Value, provider: Provider, session: &str) -> bool {
+    let (vendor, source) = match provider {
+        Provider::Claude => ("claude", "herdr:claude"),
+        Provider::Codex => ("codex", "herdr:codex"),
+        Provider::Agy => return false,
+    };
+    let native = &agent["agent_session"];
+    agent["agent"] == vendor
+        && native["source"] == source
+        && native["agent"] == vendor
+        && native["kind"] == "id"
+        && native["value"] == session
+}
+
+fn idle_agent(agent: &Value) -> bool {
+    matches!(agent["agent_status"].as_str(), Some("idle" | "done"))
+        && agent["launch_pending"] != true
+        && agent["focused"] == false
+}
+
+fn agent_result(herdr: &dyn Herdr, socket: &Path, args: &[&str]) -> Option<Value> {
+    let raw = herdr.run(socket, args)?;
+    let mut value: Value = serde_json::from_str(&raw).ok()?;
+    value.get_mut("result").map(Value::take)
+}
+
+/// The database is the mailbox. Herdr gets only a pointer, once, after confirming a unique
+/// native agent identity and rechecking the pane. Its submission result is not a CSR receipt.
+pub(crate) fn wake_addressed(
+    keep: &Path,
+    db: &BridgeStore,
+    sent: &PublishOutcome,
+    herdr: &dyn Herdr,
+    now: f64,
+) -> &'static str {
+    use rusqlite::{params, OptionalExtension};
+
+    if !sent.created {
+        return "already_published";
+    }
+    let Some(session) = sent.item.to.as_deref() else {
+        return "requires_address";
+    };
+    if sent.item.data["to_agent"].is_string() || sent.item.kind.is_stream_only() {
+        return "no_verified_target";
+    }
+    let pending_provider = || {
+        db.with_conn(|conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT s.provider FROM bridge_sessions s
+             LEFT JOIN bridge_inbox b ON b.recipient = s.session AND b.item_id = ?3
+             WHERE s.session = ?1 AND s.room = ?2
+               AND (s.muted_until IS NULL OR s.muted_until <= ?4)
+               AND ((s.left_at IS NULL AND b.state = 'pending')
+                 OR (s.left_at IS NOT NULL AND s.reaped = 1 AND b.item_id IS NULL))",
+                    params![session, sent.item.room, sent.item.id, now],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?)
+        })
+        .ok()
+        .flatten()
+        .as_deref()
+        .and_then(Provider::parse)
+    };
+    let Some(provider) = pending_provider() else {
+        return "no_active_pending_delivery";
+    };
+    if !super::scope::is_provider_enabled(keep, provider) {
+        return "wake_unavailable";
+    }
+
+    let mut sockets: HashSet<PathBuf> = herdr.sockets().into_iter().collect();
+    if let Some(socket) = herdr
+        .env("HERDR_SOCKET_PATH")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+    {
+        sockets.insert(socket);
+    }
+    let mut found = None;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    for socket in sockets {
+        if Instant::now() >= deadline {
+            return "no_verified_target";
+        }
+        let Some(mut result) = agent_result(herdr, &socket, &["agent", "list"]) else {
+            continue;
+        };
+        let Some(agents) = result.get_mut("agents").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        for agent in agents
+            .iter_mut()
+            .filter(|a| native_agent(a, provider, session))
+        {
+            if found.is_some() {
+                return "ambiguous_target";
+            }
+            found = Some((socket.clone(), agent.take()));
+        }
+    }
+    let Some((socket, agent)) = found else {
+        return "no_verified_target";
+    };
+    let (Some(pane), Some(terminal)) = (agent["pane_id"].as_str(), agent["terminal_id"].as_str())
+    else {
+        return "no_verified_target";
+    };
+    if !idle_agent(&agent) {
+        return "target_not_idle";
+    }
+    let same_target = |a: &Value| {
+        native_agent(a, provider, session) && a["pane_id"] == pane && a["terminal_id"] == terminal
+    };
+    if !agent_result(herdr, &socket, &["agent", "get", pane])
+        .is_some_and(|r| same_target(&r["agent"]) && idle_agent(&r["agent"]))
+    {
+        return "no_verified_target";
+    }
+    if pending_provider() != Some(provider) {
+        return "no_pending_delivery";
+    }
+    let Ok(Some(prompt)) = super::herdr_wake::register(db, sent, session, provider, now) else {
+        return "wake_provenance_unavailable";
+    };
+    if agent_result(herdr, &socket, &["agent", "prompt", pane, &prompt])
+        .is_some_and(|r| r["type"] == "agent_prompted" && same_target(&r["agent"]))
+    {
+        "submitted"
+    } else {
+        "submission_unconfirmed"
     }
 }
 

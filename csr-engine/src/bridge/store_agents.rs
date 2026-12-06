@@ -5,10 +5,10 @@
 //! `bridge_sessions`, the inbox or the run tables. The 2 s scan reads first and writes only
 //! on a change, so an unchanged child takes no write lock on the live database.
 
-use std::path::Path;
+use std::{collections::HashMap, path::Path};
 
-use anyhow::{bail, Context};
-use rusqlite::{params, OpenFlags, OptionalExtension};
+use anyhow::bail;
+use rusqlite::{params, OptionalExtension};
 
 use super::{scope, BridgeStore, Connection, Result, HOOK_BUSY};
 use crate::bridge::agents::{
@@ -61,7 +61,7 @@ impl BridgeStore {
         check_key(&rec.key)?;
         let rec = cleaned(rec);
         self.with_conn(|conn| {
-            if !parent_is_live(conn, &rec.key.parent_session, &rec.room)? {
+            if live_parent(conn, &rec.key.parent_session, &rec.room)?.is_none() {
                 return Ok(false);
             }
             match load_agent(conn, &rec.key)? {
@@ -76,10 +76,11 @@ impl BridgeStore {
                     }
                     Ok(wrote)
                 }
-                Some(old) => match merge(&old, &rec) {
+                Some(Some(old)) => match merge(&old, &rec) {
                     Some(next) => write_agent(conn, &next, false),
                     None => Ok(false),
                 },
+                Some(None) => Ok(false),
             }
         })
     }
@@ -106,6 +107,61 @@ impl BridgeStore {
     /// never writes. Newest `last_seen` first.
     pub fn room_agents(&self, room: Option<&str>, now: f64) -> Result<Vec<AgentRecord>> {
         self.with_conn(|conn| query_agents(conn, room, now))
+    }
+
+    /// Apply the scan to raw stored records before deriving visibility, without saving rows.
+    pub fn merge_scanned_agents(
+        &self,
+        scanned: Vec<AgentRecord>,
+        now: f64,
+    ) -> Result<Vec<AgentRecord>> {
+        if scanned.is_empty() {
+            return self.room_agents(None, now);
+        }
+        self.with_conn(|conn| {
+            let stored = read_agent_rows(conn, None, now)?;
+            let has_table = stored.is_some();
+            let mut stored = stored.unwrap_or_default();
+            let mut index: HashMap<_, _> = stored
+                .iter()
+                .enumerate()
+                .map(|(i, (rec, _))| (rec.key.clone(), i))
+                .collect();
+            for raw in scanned {
+                if check_key(&raw.key).is_err() {
+                    continue;
+                }
+                let rec = cleaned(&raw);
+                let Some(parent) = live_parent(conn, &rec.key.parent_session, &rec.room)? else {
+                    continue;
+                };
+                if let Some(&idx) = index.get(&rec.key) {
+                    if let Some(next) = merge(&stored[idx].0, &rec) {
+                        stored[idx] = (next, Some(parent));
+                    }
+                    continue;
+                }
+                // A scan can revive a row too old for the visibility query's time window.
+                let next = if has_table {
+                    match load_agent(conn, &rec.key)? {
+                        Some(Some(old)) => merge(&old, &rec).unwrap_or(old),
+                        Some(None) => continue,
+                        None => rec,
+                    }
+                } else {
+                    rec
+                };
+                index.insert(next.key.clone(), stored.len());
+                stored.push((next, Some(parent)));
+            }
+            stored.sort_by(|(a, _), (b, _)| {
+                b.last_seen
+                    .total_cmp(&a.last_seen)
+                    .then_with(|| a.key.parent_session.cmp(&b.key.parent_session))
+                    .then_with(|| a.key.agent_id.cmp(&b.key.agent_id))
+            });
+            Ok(visible_agents(stored, now))
+        })
     }
 
     /// `(session, room)` of every `provider` session that has not left, in `room` or all
@@ -137,16 +193,7 @@ pub(crate) fn read_room_agents(db: &Path, room: &str, now: f64) -> Result<Vec<Ag
     if !db.exists() {
         return Ok(Vec::new());
     }
-    // Canonicalize the parent so macOS's /var alias does not trip SQLITE_OPEN_NOFOLLOW.
-    let parent = db
-        .parent()
-        .context("bridge.db has no parent")?
-        .canonicalize()?;
-    let name = db.file_name().context("bridge.db has no file name")?;
-    let conn = Connection::open_with_flags(
-        parent.join(name),
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    )?;
+    let conn = crate::bridge::reader::Reader::open(db)?;
     conn.busy_timeout(HOOK_BUSY)?;
     let has_table: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'bridge_agents')",
@@ -197,20 +244,16 @@ fn cleaned(rec: &AgentRecord) -> AgentRecord {
     out
 }
 
-fn parent_is_live(conn: &Connection, parent: &str, room: &str) -> Result<bool> {
-    let row: Option<(Option<i64>, Option<i64>)> = conn
+fn live_parent(conn: &Connection, parent: &str, room: &str) -> Result<Option<ParentRow>> {
+    let row: Option<ParentRow> = conn
         .query_row(
-            "SELECT agent_pid, agent_started_at FROM bridge_sessions
+            "SELECT left_at, agent_pid, agent_started_at, last_seen FROM bridge_sessions
              WHERE session = ?1 AND room = ?2 AND left_at IS NULL",
             params![parent, room],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .optional()?;
-    Ok(match row {
-        None => false,
-        Some((None, _)) => true,
-        Some((Some(pid), started)) => pid_alive(pid, started),
-    })
+    Ok(row.filter(|&(_, pid, started, _)| pid.is_none_or(|pid| pid_alive(pid, started))))
 }
 
 fn pid_alive(pid: i64, started_at: Option<i64>) -> bool {
@@ -219,7 +262,8 @@ fn pid_alive(pid: i64, started_at: Option<i64>) -> bool {
         .is_some_and(|pid| scope::is_agent_process_alive(pid, started_at))
 }
 
-fn load_agent(conn: &Connection, key: &AgentKey) -> Result<Option<AgentRecord>> {
+/// The inner option is empty for a stored row whose provider is unknown.
+fn load_agent(conn: &Connection, key: &AgentKey) -> Result<Option<Option<AgentRecord>>> {
     let sql = format!(
         "SELECT {COLUMNS} FROM bridge_agents a WHERE a.parent_session = ?1 AND a.agent_id = ?2"
     );
@@ -229,8 +273,7 @@ fn load_agent(conn: &Connection, key: &AgentKey) -> Result<Option<AgentRecord>> 
             params![key.parent_session, key.agent_id],
             row_to_agent,
         )
-        .optional()?
-        .flatten())
+        .optional()?)
 }
 
 /// The row after applying `new` to `old`, or `None` when nothing material changed.
@@ -340,9 +383,28 @@ fn row_to_agent(row: &rusqlite::Row<'_>) -> rusqlite::Result<Option<AgentRecord>
 
 /// The parent fields `room_agents` needs: `(left_at, agent_pid, agent_started_at, last_seen)`.
 type ParentRow = (Option<f64>, Option<i64>, Option<i64>, f64);
+type AgentRow = (AgentRecord, Option<ParentRow>);
 
 /// The shared read behind `room_agents` and `read_room_agents`, so their rules cannot drift.
 fn query_agents(conn: &Connection, room: Option<&str>, now: f64) -> Result<Vec<AgentRecord>> {
+    let rows = read_agent_rows(conn, room, now)?.unwrap_or_default();
+    Ok(visible_agents(rows, now))
+}
+
+/// Raw visibility candidates. `None` means the optional table is absent.
+fn read_agent_rows(
+    conn: &Connection,
+    room: Option<&str>,
+    now: f64,
+) -> Result<Option<Vec<AgentRow>>> {
+    let has_table: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'bridge_agents')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has_table {
+        return Ok(None);
+    }
     let sql = format!(
         "SELECT {COLUMNS}, s.session IS NOT NULL, s.left_at, s.agent_pid, s.agent_started_at,
                 s.last_seen
@@ -363,9 +425,11 @@ fn query_agents(conn: &Connection, room: Option<&str>, now: f64) -> Result<Vec<A
             Ok(row_to_agent(row)?.map(|rec| (rec, parent)))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(rows
-        .into_iter()
-        .flatten()
+    Ok(Some(rows.into_iter().flatten().collect()))
+}
+
+fn visible_agents(rows: Vec<AgentRow>, now: f64) -> Vec<AgentRecord> {
+    rows.into_iter()
         .filter_map(|(mut rec, parent)| {
             if rec.finished_at.is_none() {
                 rec.finished_at = derived_done(&rec, parent, now);
@@ -374,7 +438,7 @@ fn query_agents(conn: &Connection, room: Option<&str>, now: f64) -> Result<Vec<A
                 .is_none_or(|at| now - at <= KEEP_DONE_SECS)
                 .then_some(rec)
         })
-        .collect())
+        .collect()
 }
 
 /// When an unfinished child reads as done: its parent has no row, left, was reaped or has a

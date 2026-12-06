@@ -469,6 +469,24 @@ fn explain_body(text: &str) -> Option<&str> {
     None
 }
 
+fn strip_session_name_label(line: &str) -> Option<&str> {
+    let bytes = line.as_bytes();
+    for label in [b"session name:".as_slice(), b"session_name:".as_slice()] {
+        if bytes.len() >= label.len() && bytes[..label.len()].eq_ignore_ascii_case(label) {
+            return Some(js_trim(&line[label.len()..]));
+        }
+    }
+    None
+}
+
+/// The reply's `session name:` line, sanitized for display, when present and valid.
+pub fn parse_session_name(reply: &str) -> Option<String> {
+    reply
+        .lines()
+        .find_map(|line| strip_session_name_label(js_trim(line)))
+        .and_then(crate::bridge::team::sanitize_dream_name)
+}
+
 /// The reply's `dream_receipt:` line, when present and not `none`.
 pub fn parse_dream_receipt(reply: &str) -> Option<String> {
     let raw = reply.lines().find_map(|line| {
@@ -510,12 +528,14 @@ pub fn parse_dream(reply: &str) -> Option<Dream> {
         return None;
     }
     let after = &reply[end..];
+    // Byte offsets come from the real segment lengths: `lines()` drops "\r\n" as one, and a +1 per
+    // line drifted into a UTF-8 character on CRLF replies and panicked the slice below.
     let boundary = after
-        .lines()
-        .scan(0, |at, line| {
+        .split_inclusive('\n')
+        .scan(0, |at, seg| {
             let start = *at;
-            *at += line.len() + 1;
-            Some((start, line.trim()))
+            *at += seg.len();
+            Some((start, seg.trim()))
         })
         .find(|(_, line)| {
             line.starts_with("confusing_claude:")
@@ -528,6 +548,16 @@ pub fn parse_dream(reply: &str) -> Option<Dream> {
         .map_or(after.len(), |(at, _)| at);
     let after = &after[..boundary.min(after.len())];
     let body = js_trim(explain_body(after).unwrap_or(""));
+    let name_at = body
+        .split_inclusive('\n')
+        .scan(0, |at, seg| {
+            let start = *at;
+            *at += seg.len();
+            Some((start, js_trim(seg.trim_end_matches(['\r', '\n']))))
+        })
+        .find(|(_, line)| strip_session_name_label(line).is_some())
+        .map_or(body.len(), |(at, _)| at);
+    let body = js_trim(&body[..name_at.min(body.len())]);
     let lines: Vec<&str> = body.split('\n').collect();
     let bold = bold_title(js_trim(lines[0]));
     let title = bold.map(js_trim).filter(|title| !title.is_empty());

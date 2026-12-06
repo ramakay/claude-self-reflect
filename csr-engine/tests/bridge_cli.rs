@@ -8,6 +8,8 @@ use std::{
 };
 use tempfile::TempDir;
 
+#[path = "support/exec_script.rs"]
+mod exec_script;
 #[path = "support/bridge_cli_worker_stream.rs"]
 mod worker_stream;
 
@@ -100,7 +102,8 @@ esac"#,
     script(&f.root.join("codesign"), "exit 0");
     script(
         &f.root.join("launchctl"),
-        r#"echo restart >> "$HOME/restarts""#,
+        r#"if [ "$1" = print ]; then echo "Could not find service" >&2; exit 113; fi
+echo restart >> "$HOME/restarts""#,
     );
     script(
         &f.root.join("ps"),
@@ -202,8 +205,7 @@ fn ok(o: Output) -> String {
     String::from_utf8(o.stdout).unwrap()
 }
 fn script(path: &Path, body: &str) {
-    fs::write(path, format!("#!/bin/sh\nset -eu\n{body}\n")).unwrap();
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    exec_script::write_executable(path, format!("#!/bin/sh\nset -eu\n{body}\n"));
 }
 struct Fixture {
     _tmp: TempDir,
@@ -377,6 +379,12 @@ grants.command=["git -C {{worktree}} status"]
             policy,
         };
         f.call(&["join", "--provider", "agy", "--session", "test-lead"]);
+        let conn = rusqlite::Connection::open(f.keep.join("bridge.db")).unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO bridge_session_models (session, model) VALUES ('test-lead', 'gemini-4-neon-high')",
+            [],
+        )
+        .unwrap();
         f
     }
     fn cli(&self) -> Command {
@@ -1855,6 +1863,12 @@ fn local_commit_rollback_preserves_unrelated_staged_work_and_handles_staging_fai
         .args(["join", "--provider", "agy", "--session", "unborn-lead"])
         .output()
         .unwrap());
+    let conn = rusqlite::Connection::open(f.keep.join("bridge.db")).unwrap();
+    conn.execute(
+        "INSERT OR REPLACE INTO bridge_session_models (session, model) VALUES ('unborn-lead', 'gemini-4-neon-high')",
+        [],
+    )
+    .unwrap();
     let out = ok(f
         .cli()
         .current_dir(&unborn)

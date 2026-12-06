@@ -15,7 +15,7 @@ Text parity is ready for review.
 Claude · 48% of the week left · resets in 3d 22h
 Codex · 59% of the week left · resets in 3d 22h
 Gemini · no reading
-Bridge · 3 agents · 0 for Claude
+Bridge · Claude 0 · Codex 1 · agy 0 · 0 for Claude
 Claude Code (Sonnet) · this session · context 19%
 Codex · +1 more · idle
 Bridge off · w turns it on

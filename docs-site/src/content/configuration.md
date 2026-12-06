@@ -36,7 +36,12 @@ Configured in `~/.claude/settings.json` via `csr-engine hook install --apply`.
 | CSR_AGY_BIN | — | Path to the `agy` binary for the usage reading |
 | CSR_READER | — | `neon` selects the Neon reader for this process; the file `~/.claude-self-reflect/csr-companion/reader` sets it for all |
 | CSR_NO_NEON | — | Set to `1`: the Neon reader stays off |
-| CSR_NO_PANE | — | Set to `1`: no pane opens for a Codex or agy session inside herdr |
+| CSR_NO_PANE | (none) | Set to `1`: no pane opens for a Codex or agy session inside herdr |
+| CSR_CONSOLE_BALANCE | (none) | Set to `off` or `0` to stop the daemon from polling the Claude Console balance |
+| CSR_LEAD_TERM | (none) | Room lead term number passed to a lead-scoped turn; stale terms are refused |
+| CC_CTX_AMBER_TOKENS | 100000 | Token count where the masthead context readout turns amber |
+| CC_CTX_RED_TOKENS | 400000 | Token count where the masthead context readout turns red |
+| API_LANES_HOME | ~/.agents/api-lanes | Folder where API workers write `ledger.jsonl` and `live/` files and read `credit.json` |
 
 ### Code map
 
@@ -53,6 +58,16 @@ The code map reads your repos and stores the map in the local database. `CSR_NO_
 | CSR_CODEMAP_LOCK_WAIT_SECS | 30 | Seconds a scan waits for another scan of the same repo before it gives up |
 
 The briefing, story, ratification and dream calls run through the Claude Code CLI (`claude -p`), which signs in the way Claude Code does on your machine. `ANTHROPIC_API_KEY` is read directly only by the optional Batch API narrator, in the daemon or in the MCP server. A `claude -p` call also inherits a key that is in its environment.
+
+## Bridge and API config files
+
+| File | What it configures |
+|------|--------------------|
+| `~/.claude-self-reflect/csr-companion/bridge.toml` | Worker lanes, gates, kits, safety rules, `[api]` key fallback, and `[defaults]` (`auto_handoff`) |
+| `~/.claude-self-reflect/csr-companion/bridge-lead.toml` | Lead policy overrides: `[ladder]` (5-rung model table), `[lease]` (prompt-cache TTLs), `[election]` (weights and preferences), and `[seat]` (unused while headless lead seats stay disabled in 10.1.4) |
+| `~/.claude-self-reflect/csr-companion/api-limits.json` | Recorded Anthropic API account rate limits and timestamp written by `csr-engine companion api setup` |
+| `~/.claude-self-reflect/console-org.json` | Pinned Claude Console organization UUID and name written by `csr-engine companion api setup --console` |
+| `~/.claude-self-reflect/console-balance.json` | Cached Console prepaid wallet balance, state, and fetch time (refreshed at most every 10 minutes) |
 
 ## Database
 

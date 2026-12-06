@@ -2,6 +2,7 @@ use super::*;
 use crate::bridge::item::room_id;
 use crate::redact::DisabledForTest;
 use serde_json::json;
+use std::os::unix::fs::PermissionsExt;
 
 fn test_store() -> (tempfile::TempDir, PathBuf, BridgeStore) {
     let dir = tempfile::tempdir().unwrap();
@@ -9,6 +10,42 @@ fn test_store() -> (tempfile::TempDir, PathBuf, BridgeStore) {
     let db = default_path(&keep);
     let store = BridgeStore::open(&db).unwrap();
     (dir, keep, store)
+}
+
+#[test]
+fn sqlite_io_error_retires_handle_without_checkpoint_and_reopens_on_next_call() {
+    let (_dir, _keep, store) = test_store();
+    let wal_path = store.path().with_file_name("bridge.db-wal");
+    let before = std::fs::read(&wal_path).expect("WAL from schema writes");
+    store
+        .with_conn(|conn| {
+            conn.execute_batch("CREATE TEMP TABLE connection_marker (value)")
+                .map_err(Into::into)
+        })
+        .unwrap();
+    let error = store
+        .with_conn(|_| -> Result<()> {
+            Err(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_IOERR),
+                None,
+            )
+            .into())
+        })
+        .expect_err("injected SQLite I/O failure");
+
+    assert!(is_bridge_io_error(&error));
+    assert_eq!(std::fs::read(&wal_path).unwrap(), before);
+    let marker_survived = store
+        .with_conn(|conn| {
+            conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_temp_master WHERE name = 'connection_marker')",
+                [],
+                |row| row.get::<_, bool>(0),
+            )
+            .map_err(Into::into)
+        })
+        .expect("next operation opens a fresh bridge connection");
+    assert!(!marker_survived);
 }
 
 fn enroll(store: &BridgeStore, provider: Provider, session: &str, room: &str, now: f64) {
@@ -1042,6 +1079,75 @@ fn pull_retry_before_ack_returns_same_item_and_ack_is_idempotent_with_zero_dup_i
     assert_eq!(inbox_rows, 1, "zero duplicate inbox rows");
     let after_ack = store.pull_list("s2", &room, None, None, 20, 105.0).unwrap();
     assert_eq!(after_ack[0].deliveries[0].state, InboxState::Acked);
+}
+
+#[test]
+fn resumed_codex_can_ack_and_reply_to_notes_sent_before_and_during_exit() {
+    let (_dir, keep, store) = test_store();
+    let room = room_id("/repo/.git");
+    enroll(&store, Provider::Claude, "sender", &room, 100.);
+    enroll(&store, Provider::Codex, "receiver", &room, 100.);
+    enroll(&store, Provider::Agy, "other", &room, 100.);
+    let ask = |key, at| {
+        let mut request = make_req(
+            &room,
+            Provider::Claude,
+            "sender",
+            ItemKind::Ask,
+            "Question",
+            key,
+            at,
+        );
+        request.to = Some("receiver".into());
+        request
+    };
+    let early = store.publish(ask("early", 101.), None).unwrap();
+    crate::bridge::codex::host::end_session(&store, &keep, "receiver", 102.).unwrap();
+    let after_exit = store.publish(ask("after-exit", 103.), None).unwrap();
+    assert_eq!(early.recipients, 1);
+    assert_eq!(after_exit.recipients, 0);
+    assert!(
+        !store
+            .publish(ask("after-exit", 104.), None)
+            .unwrap()
+            .created
+    );
+    assert!(store
+        .pull_item("other", &room, &after_exit.item.id, 0, 104.)
+        .unwrap()
+        .is_none());
+    enroll(&store, Provider::Codex, "receiver", &room, 105.);
+    let resumed = store
+        .pull_list("receiver", &room, None, None, 20, 106.)
+        .unwrap();
+    assert_eq!(resumed.len(), 2);
+    for note in resumed {
+        assert_eq!(note.deliveries.len(), 1);
+        assert_eq!(note.deliveries[0].state, InboxState::Pulled);
+    }
+    let ids = [early.item.id, after_exit.item.id];
+    assert_eq!(store.ack("receiver", &ids, 107.).unwrap(), 2);
+    let mut reply = make_req(
+        &room,
+        Provider::Codex,
+        "receiver",
+        ItemKind::Answer,
+        "Reply",
+        "reply-1",
+        108.,
+    );
+    reply.to = Some("sender".into());
+    reply.caused_by = Some(ids[1].clone());
+    let answer = store.publish(reply.clone(), None).unwrap();
+    let retry = store.publish(reply, None).unwrap();
+    assert_eq!(answer.recipients, 1);
+    assert_eq!(retry.item.id, answer.item.id);
+    assert!(!retry.created);
+    let received = store
+        .pull_list("sender", &room, Some(after_exit.item.seq), None, 20, 109.)
+        .unwrap();
+    assert_eq!(received.len(), 1);
+    assert_eq!(received[0].item.caused_by.as_deref(), Some(ids[1].as_str()));
 }
 
 #[test]

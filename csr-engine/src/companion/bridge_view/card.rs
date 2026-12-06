@@ -275,8 +275,39 @@ impl BridgeGauge {
     }
 }
 
+/// The API lanes' credit as the Home meter block shows it (the same `Credit` the Usage card's
+/// API block reads). Absent for a user with no API source.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ApiMeter {
+    /// Credit left: the Console balance when the daemon read one, else the ledger's.
+    pub left: f64,
+    /// The credit on record, the base the bar counts spent against.
+    pub amount: Option<f64>,
+    /// Ledger spend since local midnight.
+    pub today: f64,
+    /// API workers running now (the masthead's `API N`).
+    pub active: usize,
+}
+
+impl ApiMeter {
+    /// From the pane's `data["api_credit"]`; `None` with no source set up or no reading.
+    pub fn of(data: &Value) -> Option<ApiMeter> {
+        let credit: crate::companion::api_credit::Credit =
+            serde_json::from_value(data["api_credit"].clone()).ok()?;
+        (!credit.unconfigured).then_some(ApiMeter {
+            left: credit.left,
+            amount: credit.amount.filter(|a| *a > 0.),
+            today: credit.today,
+            active: credit.active,
+        })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct BridgeCardSnapshot {
+    /// The API lanes' meter row under the three weekly rows; `None` with no API source.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api: Option<ApiMeter>,
     #[serde(default)]
     pub viewer_provider: Option<Provider>,
     /// The enrolled viewer. The Home card can also show a local session outside the room.
@@ -322,12 +353,21 @@ pub struct BridgeCardSnapshot {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub teams: Vec<super::teams::BridgeTeam>,
     #[serde(skip)]
-    session_activity: HashMap<String, (NodeAvailability, Option<f64>, Option<String>)>,
+    session_activity: HashMap<String, SessionActivity>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct SessionActivity {
+    availability: NodeAvailability,
+    working_since: Option<f64>,
+    event_id: Option<String>,
+    has_open_turn: bool,
 }
 
 impl Default for BridgeCardSnapshot {
     fn default() -> Self {
         Self {
+            api: None,
             weekly: [None; 3],
             viewer_provider: None,
             room_viewer: None,
@@ -565,8 +605,8 @@ impl BridgeCardSnapshot {
                 let turn = items.activity.get(&peer.session);
                 card.session_activity.insert(
                     peer.session.clone(),
-                    (
-                        NodeAvailability {
+                    SessionActivity {
+                        availability: NodeAvailability {
                             seen: Some(peer.last_seen),
                             ready_until: (live_pid && peer.last_seen <= now)
                                 .then_some(peer.last_seen + READY_SECS),
@@ -574,9 +614,10 @@ impl BridgeCardSnapshot {
                             muted_until: peer.muted_until,
                             ..NodeAvailability::default()
                         },
-                        turn.and_then(|t| t.working_since),
-                        turn.and_then(|t| t.event_id.clone()),
-                    ),
+                        working_since: turn.and_then(|t| t.working_since),
+                        event_id: turn.and_then(|t| t.event_id.clone()),
+                        has_open_turn: turn.is_some_and(|t| t.has_open_turn),
+                    },
                 );
             }
         }
@@ -765,12 +806,23 @@ impl BridgeSnapshot {
                 && crate::companion::paths::vendor_session(viewer_sid).is_some())
         {
             let db = store::default_path(&paths.keep);
-            let peers = db
-                .exists()
-                .then(|| scope::resolve_room(repo, Instant::now() + ROOM_BUDGET))
-                .flatten()
-                .and_then(|(room, _)| store::read_room_peers(&db, &room, now).ok())
-                .unwrap_or_default();
+            let peers = if db.exists() {
+                let room = self.room.clone().or_else(|| {
+                    scope::resolve_room_in(&paths.keep, repo, Instant::now() + ROOM_BUDGET)
+                        .map(|(room, _)| room)
+                });
+                let peers = room
+                    .as_deref()
+                    .and_then(|room| store::read_room_peers(&db, room, now).ok())
+                    .unwrap_or_default();
+                if self.enabled {
+                    // A successful retry also identifies the room for workers and teams.
+                    self.room = room;
+                }
+                peers
+            } else {
+                Vec::new()
+            };
             self.card = BridgeCardSnapshot::from_room(
                 viewer_sid,
                 &peers,
@@ -792,7 +844,6 @@ impl BridgeSnapshot {
         self.card.bg = Default::default();
         self.card.teams = Vec::new();
         if self.enabled {
-            self.card.bg = super::children::bg(paths, &self.card.nodes, bare, now);
             if let Some(room) = self.room.as_deref() {
                 self.card.teams = super::teams::load(&store::default_path(&paths.keep), room, now);
             }
@@ -828,6 +879,7 @@ impl BridgeSnapshot {
         );
         let gemini = gemini_week(&data["limits"], now);
         self.card.weekly = [claude, codex, gemini];
+        self.card.api = ApiMeter::of(data);
 
         // Expand non-Neon nodes to per-session entries so every role/model stays distinct,
         // then re-fold only role-less peers that share the same (harness, model).
@@ -912,6 +964,10 @@ impl BridgeSnapshot {
             }
         }
 
+        if self.enabled {
+            self.card.bg = super::children::bg(paths, &self.card.nodes, bare, now);
+        }
+
         let mut session_activity = std::mem::take(&mut self.card.session_activity);
         for node in &mut self.card.nodes {
             let sid = node.sessions.first().cloned().unwrap_or_default();
@@ -922,10 +978,12 @@ impl BridgeSnapshot {
                 node.is_self = true;
             }
             let provider = node.lane.provider().unwrap_or(Provider::Agy);
-            if let Some((availability, working_since, event_id)) = session_activity.remove(sid) {
-                node.availability = availability;
-                node.working_since = working_since;
-                node.event_id = event_id;
+            let mut has_open_turn = false;
+            if let Some(activity) = session_activity.remove(sid) {
+                node.availability = activity.availability;
+                node.working_since = activity.working_since;
+                node.event_id = activity.event_id;
+                has_open_turn = activity.has_open_turn;
             }
             if let Some(lane) = room_ctx
                 .lane(provider, sid)
@@ -980,6 +1038,14 @@ impl BridgeSnapshot {
 
             if let Some(worker) = worker_hit {
                 node.run = Some(worker.detail.clone());
+                // An open turn never closes when the run's process dies, so a run that is not
+                // live must not read "working" however old the turn is. A run with a recorded
+                // end shows that state and its age (`node_status::lines`).
+                if !worker.live && (node.working_since.take().is_some() || has_open_turn) {
+                    if let Some(run) = node.run.as_mut() {
+                        run.ended_since = worker.ended_at;
+                    }
+                }
                 node.availability.manual_stop_until = worker.manual_stop_until;
                 if worker.ceiling_until.is_none() {
                     node.availability.loop_stop_until = worker.loop_stop_until;
@@ -1118,6 +1184,26 @@ fn neon_state(repo: &Path, look: &Value, receipt: &Value, now: f64) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_successful_card_retry_restores_the_room_for_workers_only_when_enabled() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths::new(home.path().into());
+        let repo = home.path().join("project");
+        std::fs::create_dir(&repo).unwrap();
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        scope::folder_rooms::add(&paths.keep, home.path(), &repo, deadline).unwrap();
+        let (room, _) = scope::resolve_room_in(&paths.keep, &repo, deadline).unwrap();
+        drop(store::BridgeStore::open(&store::default_path(&paths.keep)).unwrap());
+        for enabled in [true, false] {
+            let card = BridgeSnapshot {
+                enabled,
+                ..Default::default()
+            }
+            .with_card(&paths, &repo, "agy:lead", &Value::Null, &Value::Null, 1.);
+            assert_eq!(card.room.as_ref(), enabled.then_some(&room));
+        }
+    }
 
     #[test]
     fn weekly_reset_labels_fit_and_old_snapshots_load() {

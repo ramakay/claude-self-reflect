@@ -25,6 +25,17 @@ pub enum CompanionCmd {
     },
     Reader(super::neon::ReaderArgs),
     Bridge(crate::bridge::cli::BridgeArgs),
+    /// The Anthropic API as a bridge worker lane.
+    Api {
+        #[command(subcommand)]
+        command: ApiCmd,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum ApiCmd {
+    /// Take an API key, check it, keep it in the Keychain, record the credit and add an example lane.
+    Setup(super::api_setup::SetupArgs),
 }
 
 #[derive(Subcommand, Debug)]
@@ -218,6 +229,9 @@ pub fn run(args: &CompanionArgs) -> i32 {
         } => return crate::setup::relay_install_command(),
         CompanionCmd::Plugin { command } => run_plugin(command),
         CompanionCmd::Bridge(args) => crate::bridge::cli::run(args),
+        CompanionCmd::Api {
+            command: ApiCmd::Setup(args),
+        } => super::api_setup::run(args),
     };
     match result {
         Ok(()) => 0,

@@ -5,7 +5,7 @@
 //! keep the parent as origin and carry `data.agent` ([`item_tag`]). The store half lives in
 //! `store_agents.rs`; the design is `.plans/bridge-card/subagents1/DESIGN.md`.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
 
@@ -100,11 +100,13 @@ impl AgentState {
 }
 
 /// The child's state and the time it started: `Working` since `started_at`, `Quiet` since
-/// `last_seen`, `Done` since `finished_at`. Age is `now - since`. Pure: rows from
-/// `room_agents` already carry a derived `finished_at` when the parent left or was reaped.
+/// `last_seen`, `Done` since `finished_at` (or `last_seen + STALE_SECS` when unfinished and
+/// idle for `STALE_SECS`). Age is `now - since`. Pure: rows from `room_agents` already carry
+/// a derived `finished_at` when the parent left or was reaped.
 pub fn state(rec: &AgentRecord, now: f64) -> (AgentState, f64) {
     match rec.finished_at {
         Some(at) => (AgentState::Done, at),
+        None if now - rec.last_seen >= STALE_SECS => (AgentState::Done, rec.last_seen + STALE_SECS),
         None if now - rec.last_seen <= WORKING_SECS => (AgentState::Working, rec.started_at),
         None => (AgentState::Quiet, rec.last_seen),
     }
@@ -150,18 +152,58 @@ pub(crate) fn valid_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"-_:.".contains(&b))
 }
 
+pub(crate) fn claude_scan_projects(keep: &Path) -> Option<PathBuf> {
+    if !super::scope::is_provider_enabled(keep, Provider::Claude) {
+        return None;
+    }
+    super::claude_agents::projects_dir().filter(|projects| projects.is_dir())
+}
+
+/// Scan Claude Code `subagents/agent-<id>.meta.json` files under enrolled parents in `room`
+/// (`None`: every room) without writing to `store`. Bridge off or Claude not consented: returns
+/// empty before reading a projects folder.
+pub fn discover_claude(
+    keep: &Path,
+    store: &BridgeStore,
+    room: Option<&str>,
+    now: f64,
+) -> anyhow::Result<Vec<AgentRecord>> {
+    match claude_scan_projects(keep) {
+        Some(projects) => super::claude_agents::discover(&projects, store, room, now),
+        None => Ok(Vec::new()),
+    }
+}
+
+/// Persist the CLI scan. False means SQLite denied a write and `ps` should merge in memory.
+pub(crate) fn scan_claude_for_ps(
+    keep: &Path,
+    store: &BridgeStore,
+    now: f64,
+) -> anyhow::Result<bool> {
+    use rusqlite::{Error, ErrorCode};
+
+    for rec in discover_claude(keep, store, None, now)? {
+        // Keep the best-effort scan for other row-level errors.
+        if let Err(err) = store.upsert_agent(&rec) {
+            if matches!(
+                err.downcast_ref::<Error>()
+                    .and_then(Error::sqlite_error_code),
+                Some(ErrorCode::ReadOnly | ErrorCode::PermissionDenied)
+            ) {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
 /// Scan Claude Code `subagents/agent-<id>.meta.json` files under enrolled parents in `room`
 /// (`None`: every room) and upsert their rows. Returns the rows written. Bridge off or Claude
 /// not consented: returns before it reads a projects folder.
 pub fn scan_claude(keep: &Path, store: &BridgeStore, room: Option<&str>, now: f64) -> usize {
-    if !super::scope::is_provider_enabled(keep, Provider::Claude) {
-        return 0;
-    }
-    match super::claude_agents::projects_dir() {
-        Some(projects) if projects.is_dir() => {
-            super::claude_agents::scan(&projects, store, room, now)
-        }
-        _ => 0,
+    match claude_scan_projects(keep) {
+        Some(projects) => super::claude_agents::scan(&projects, store, room, now),
+        None => 0,
     }
 }
 

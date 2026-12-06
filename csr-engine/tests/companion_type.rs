@@ -171,7 +171,7 @@ const SCENARIOS: [Scenario; 18] = [
         name: "pop-lost-first",
         home: rich_now,
         sid: "sess-now",
-        steps: &[Step::Key("t"), Step::Click("observe:3:0")],
+        steps: &[Step::Key("t"), Step::Click("observe:3:")],
     },
     Scenario {
         name: "pop-lost-last",
@@ -179,7 +179,7 @@ const SCENARIOS: [Scenario; 18] = [
         sid: "sess-now",
         steps: &[
             Step::Key("t"),
-            Step::Click("observe:3:0"),
+            Step::Click("observe:3:"),
             Step::Key("tab"),
             Step::Key("tab"),
             Step::Key("tab"),

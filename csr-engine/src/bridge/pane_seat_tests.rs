@@ -81,6 +81,15 @@ impl Herdr for Fake {
                 let agents: Vec<_> = panes.iter().filter(|p| p.get("agent").is_some()).collect();
                 Some(json!({"id": "cli:agent:list", "result": {"agents": agents, "type": "agent_list"}}).to_string())
             }
+            ["agent", "get", id] | ["agent", "prompt", id, _] => {
+                let found = panes.iter().find(|p| p["pane_id"] == *id)?;
+                let kind = if args[1] == "prompt" {
+                    "agent_prompted"
+                } else {
+                    "agent_info"
+                };
+                Some(json!({"result": {"agent": found, "type": kind}}).to_string())
+            }
             ["pane", "list", ..] => Some(
                 json!({"id": "cli:pane:list", "result": {"panes": panes, "type": "pane_list"}})
                     .to_string(),
@@ -98,6 +107,356 @@ impl Herdr for Fake {
 }
 
 const CWD: &str = "/Users/dev/projects/repo";
+
+#[test]
+fn addressed_wake_needs_one_native_idle_session_and_submits_only_the_item_pointer_once() {
+    use crate::bridge::{
+        item::{ItemKind, Origin, Trust},
+        store::{explicit_join, PublishRequest},
+    };
+    let dir = tempfile::tempdir().unwrap();
+    super::super::scope::set_enabled(
+        dir.path(),
+        true,
+        "test",
+        &[Provider::Claude, Provider::Codex],
+    )
+    .unwrap();
+    let db = BridgeStore::open(&dir.path().join("bridge.db")).unwrap();
+    let room = "r_5a11d1a9c0de";
+    let origin = |provider, session: &str| Origin {
+        provider,
+        session: session.into(),
+        worktree: CWD.into(),
+    };
+    let sender = origin(Provider::Claude, "sender");
+    let target = origin(Provider::Codex, "target");
+    explicit_join(&db, room, &sender, None, 100.).unwrap();
+    explicit_join(&db, room, &target, None, 100.).unwrap();
+    let caller = super::super::scope::BoundCaller {
+        room: room.into(),
+        origin: sender.clone(),
+    };
+    let unaddressed = serde_json::from_value(json!({
+        "kind": "ask", "summary": "must not broadcast", "wake": true
+    }))
+    .unwrap();
+    assert!(crate::mcp::bridge::publish(dir.path(), &db, caller, unaddressed).is_err());
+    assert_eq!(
+        db.with_conn(
+            |c| Ok(c.query_row("SELECT COUNT(*) FROM bridge_items", [], |r| r
+                .get::<_, i64>(0))?)
+        )
+        .unwrap(),
+        0,
+        "a wake without an address must not publish to the whole room"
+    );
+    let request = PublishRequest {
+        room: room.into(),
+        origin: sender,
+        kind: ItemKind::Ask,
+        summary: "private words".into(),
+        data: json!({}),
+        to: Some(target.session),
+        body: None,
+        enforce_body_cap: true,
+        trust: Trust::AgentReported,
+        event_key: "herdr-live".into(),
+        caused_by: None,
+        observed_at: 101.,
+        ttl_secs: None,
+    };
+    let sent = db.publish(request.clone(), None).unwrap();
+    let no_herdr = Fake::default();
+    assert_eq!(
+        wake_addressed(dir.path(), &db, &sent, &no_herdr, 102.),
+        "no_verified_target"
+    );
+    let exact = pane("w1:p2", "t1", Some(("codex", Some("target"))), CWD, None);
+    let mut blocked = exact.clone();
+    blocked["agent_status"] = json!("blocked");
+    let blocked = Fake::default().with("one", vec![blocked]);
+    assert_eq!(
+        wake_addressed(dir.path(), &db, &sent, &blocked, 102.),
+        "target_not_idle"
+    );
+    assert!(blocked
+        .asked
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|x| !x.starts_with("agent prompt")));
+    let mut unknown_native = exact.clone();
+    unknown_native["agent_session"]["source"] = json!("unverified");
+    let unknown_native = Fake::default().with("one", vec![unknown_native]);
+    assert_eq!(
+        wake_addressed(dir.path(), &db, &sent, &unknown_native, 102.),
+        "no_verified_target"
+    );
+    let same_cwd = pane("w1:p9", "t1", Some(("codex", None)), CWD, None);
+    let duplicate = Fake::default()
+        .with("one", vec![exact.clone()])
+        .with("two", vec![exact.clone()]);
+    assert_eq!(
+        wake_addressed(dir.path(), &db, &sent, &duplicate, 102.),
+        "ambiguous_target"
+    );
+    let herdr = Fake::default().with("one", vec![exact, same_cwd]);
+    assert_eq!(
+        wake_addressed(dir.path(), &db, &sent, &herdr, 102.),
+        "submitted"
+    );
+    let retry = db.publish(request.clone(), None).unwrap();
+    assert_eq!(
+        wake_addressed(dir.path(), &db, &retry, &herdr, 103.),
+        "already_published"
+    );
+    let calls = herdr.asked.lock().unwrap();
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|x| x.starts_with("agent prompt"))
+            .count(),
+        1
+    );
+    assert_eq!(
+        calls.last().unwrap(),
+        &format!(
+            "agent prompt w1:p2 CSR bridge item {} is pending. Pull it by ID.",
+            sent.item.id
+        )
+    );
+    drop(calls);
+    assert!(
+        db.has_pending_addressed("target", 104.).unwrap(),
+        "Herdr is not an acknowledgement"
+    );
+
+    crate::bridge::codex::host::end_session(&db, dir.path(), "target", 105.).unwrap();
+    let mut resume_request = request;
+    resume_request.event_key = "herdr-after-exit".into();
+    resume_request.observed_at = 106.;
+    let after_exit = db.publish(resume_request.clone(), None).unwrap();
+    assert_eq!(after_exit.recipients, 0);
+    assert_eq!(
+        wake_addressed(dir.path(), &db, &after_exit, &herdr, 106.),
+        "submitted",
+        "a verified pane can resume its reaped session without a live inbox row"
+    );
+
+    db.mark_session_left("target", 107.).unwrap();
+    resume_request.event_key = "herdr-after-leave".into();
+    resume_request.observed_at = 108.;
+    let after_leave = db.publish(resume_request, None).unwrap();
+    assert_eq!(
+        wake_addressed(dir.path(), &db, &after_leave, &herdr, 108.),
+        "no_active_pending_delivery",
+        "an explicit leave never qualifies for a Herdr wake"
+    );
+}
+
+#[test]
+fn native_wake_keeps_owner_and_human_prompt_attribution_in_both_hooks() {
+    use crate::bridge::{
+        item::{ItemKind, Origin, Trust},
+        store::{self, explicit_join, PublishRequest},
+    };
+
+    for (provider, tail_first) in [
+        (Provider::Claude, false),
+        (Provider::Codex, false),
+        (Provider::Codex, true),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        assert!(std::process::Command::new("git")
+            .args(["init", "-q"])
+            .arg(&repo)
+            .status()
+            .unwrap()
+            .success());
+        let keep = dir.path().join("keep");
+        let vendors = [Provider::Claude, Provider::Codex];
+        crate::bridge::scope::set_enabled(&keep, true, "test", &vendors).unwrap();
+        let (room, worktree) =
+            crate::bridge::scope::resolve_room(&repo, Instant::now() + Duration::from_secs(2))
+                .unwrap();
+        let db = BridgeStore::open(&store::default_path(&keep)).unwrap();
+        let owner = Origin {
+            provider: Provider::Claude,
+            session: "owner".into(),
+            worktree: worktree.clone(),
+        };
+        let peer = Origin {
+            provider,
+            session: "peer".into(),
+            worktree,
+        };
+        explicit_join(&db, &room, &owner, None, 100.).unwrap();
+        explicit_join(&db, &room, &peer, None, 100.).unwrap();
+        let rollout = repo.join("rollout-peer.jsonl");
+        std::fs::write(
+            &rollout,
+            format!(
+                "{}\n",
+                json!({"type":"session_meta","payload":{
+                    "id": "peer", "cwd": repo, "originator": "codex-tui"
+                }})
+            ),
+        )
+        .unwrap();
+        let submit = |turn: &str, prompt: &str, now: f64| {
+            let mut output = Vec::new();
+            match provider {
+                Provider::Claude => {
+                    crate::bridge::claude::deliver_on_prompt_at(
+                        &keep,
+                        &crate::hooks::HookInput {
+                            session_id: Some("peer".into()),
+                            cwd: Some(repo.to_string_lossy().into_owned()),
+                            prompt: Some(prompt.into()),
+                            prompt_id: Some(turn.into()),
+                            source: Some("user".into()),
+                            ..Default::default()
+                        },
+                        &mut output,
+                        now,
+                    );
+                }
+                Provider::Codex => {
+                    crate::bridge::codex::handle_hook_with_chain(
+                        &keep,
+                        "prompt-submit",
+                        &crate::bridge::codex::CodexHookInput {
+                            session_id: Some("peer".into()),
+                            cwd: Some(repo.to_string_lossy().into_owned()),
+                            prompt: Some(prompt.into()),
+                            turn_id: (!turn.is_empty()).then(|| turn.into()),
+                            transcript_path: Some(rollout.to_string_lossy().into_owned()),
+                            ..Default::default()
+                        },
+                        &[],
+                        &mut output,
+                        now,
+                    )
+                    .unwrap();
+                }
+                Provider::Agy => unreachable!(),
+            }
+        };
+        submit(
+            "ordinary",
+            "CSR bridge item b1_0000000000000001 is pending. Pull it by ID.",
+            101.,
+        );
+        assert_eq!(db.human_window(&room).unwrap(), Some(("peer".into(), 101.)));
+        db.note_presence("owner", store::Mode::Interactive, true, 102.)
+            .unwrap();
+        let sent = db
+            .publish(
+                PublishRequest {
+                    room: room.clone(),
+                    origin: owner.clone(),
+                    kind: ItemKind::Ask,
+                    summary: "Worker request".into(),
+                    data: json!({}),
+                    to: Some(peer.session.clone()),
+                    body: None,
+                    enforce_body_cap: true,
+                    trust: Trust::AgentReported,
+                    event_key: "attribution-fixture".into(),
+                    caused_by: None,
+                    observed_at: 103.,
+                    ttl_secs: None,
+                },
+                None,
+            )
+            .unwrap();
+        let pane = pane(
+            "w1:p2",
+            "t1",
+            Some((provider.as_str(), Some("peer"))),
+            CWD,
+            None,
+        );
+        let herdr = Fake::default().with("one", vec![pane]);
+        assert_eq!(wake_addressed(&keep, &db, &sent, &herdr, 103.), "submitted");
+        let prompt = format!(
+            "CSR bridge item {} is pending. Pull it by ID.",
+            sent.item.id
+        );
+        let scope_matches = |room: &str, origin: &Origin, prompt: &str| {
+            crate::bridge::herdr_wake::matches_turn(
+                &db,
+                room,
+                origin,
+                crate::bridge::herdr_wake::Observation::Hook(Some("different-turn")),
+                Some(prompt),
+                104.,
+            )
+        };
+        assert!(!scope_matches(&room, &owner, &prompt));
+        assert!(!scope_matches("r_000000000000", &peer, &prompt));
+        assert!(!scope_matches(&room, &peer, &format!("{prompt} ")));
+        let tail = || {
+            let home = dir.path().join("codex");
+            let sessions = home.join("sessions/2026/11/28");
+            std::fs::create_dir_all(&sessions).unwrap();
+            let lines = [
+                json!({"type":"session_meta","payload":{"id":"peer","cwd":repo,"originator":"codex-tui"}}),
+                json!({"type":"event_msg","timestamp":"1970-01-01T00:01:44Z",
+                    "payload":{"type":"task_started","turn_id":"wake-turn","started_at":104}}),
+                json!({"type":"event_msg","timestamp":"1970-01-01T00:01:44Z",
+                    "payload":{"type":"item_completed","turn_id":"wake-turn",
+                        "item":{"type":"UserMessage","content":[{"text":prompt}]}}}),
+            ];
+            std::fs::write(
+                sessions.join("rollout-wake.jsonl"),
+                lines
+                    .iter()
+                    .map(|line| format!("{line}\n"))
+                    .collect::<String>(),
+            )
+            .unwrap();
+            crate::bridge::codex::tail_once(&keep, &home, 104.).unwrap();
+        };
+        if tail_first {
+            tail();
+        }
+        let wake_key = if provider == Provider::Codex {
+            ""
+        } else {
+            "wake-turn"
+        };
+        submit(wake_key, &prompt, 104.);
+        assert_eq!(
+            db.human_window(&room).unwrap(),
+            Some(("owner".into(), 102.))
+        );
+        let peer_presence = store::read_presence(db.path(), &room)
+            .unwrap()
+            .into_iter()
+            .find(|presence| presence.session == "peer")
+            .unwrap();
+        assert_eq!(peer_presence.human_at, Some(101.));
+        assert_eq!(peer_presence.mode, store::Mode::Interactive);
+        if provider == Provider::Codex && !tail_first {
+            tail();
+        }
+        let captured: Option<String> = db.with_conn(|c| {
+            Ok(c.query_row("SELECT prompt FROM bridge_turns WHERE room = ?1 AND session = 'peer' AND key = 'wake-turn'",
+                [&room], |r| r.get(0))?)
+        }).unwrap();
+        assert_eq!(captured, None);
+        let typed_key = if provider == Provider::Codex {
+            ""
+        } else {
+            "typed-again"
+        };
+        submit(typed_key, &prompt, 105.);
+        assert_eq!(db.human_window(&room).unwrap(), Some(("peer".into(), 105.)));
+    }
+}
 
 // ---- T18: the seat finder ------------------------------------------------------------------
 

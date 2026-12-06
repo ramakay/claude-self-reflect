@@ -545,9 +545,11 @@ fn home_and_usage_show_measured_words_in_both_themes_and_heights() {
                     assert!(usage.contains(name), "{name}: {usage}");
                 }
                 assert!(
-                    usage.contains("On track.") && usage.contains("Self-Reflect this session"),
-                    "{usage}"
+                    usage.contains("Send the bulk to agy")
+                        && usage.contains("Self-Reflect this session")
                 );
+                // The pace lines under the headline are gone: the columns' marks say it.
+                assert!(!usage.contains("Claude: ~23% used at reset"));
                 assert!(!usage.contains("for Claude"));
                 pane.key("v");
                 pane.frame(35, rows, NOW);

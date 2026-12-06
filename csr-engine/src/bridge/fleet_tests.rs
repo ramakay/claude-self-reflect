@@ -28,8 +28,7 @@ fn init_git_repo(dir: &Path) {
 }
 
 fn make_exec(path: &Path) {
-    fs::write(path, "#!/bin/sh\nexit 0\n").unwrap();
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    crate::exec_script::write_executable(path, "#!/bin/sh\nexit 0\n");
 }
 
 fn write_fixture_bridge_toml(keep: &Path, bin_dir: &Path, max_live_runs: usize) {
@@ -204,7 +203,10 @@ fn make_run(
         grants: vec![],
         before: vec![],
         after: vec![],
+        window: None,
         attempt: 1,
+        seat: false,
+        lead_term: 0,
         unguarded: false,
         guard_incident: None,
         budget: None,
@@ -1207,6 +1209,7 @@ fn snapshot_never_runs_command_gate_reads_stored_or_unknown() {
         at: "2026-11-28 15:00:00 PST".into(),
         message: "38% left (62% used)".into(),
         blocked: false,
+        observed: None,
     });
     let info_stored = read_gate_readonly(&cfg, &keep, "codex", &[&run]);
     assert!(!marker.exists(), "snapshot executed owner command gate!");
@@ -1332,8 +1335,10 @@ fn exclusive_db_lock_with_200_runs_stays_within_total_budget() {
         .unwrap();
     // Keep sidecars present so `open_bridge_db_readonly` uses normal read-only open
     // (not immutable) and actually contends on the lock.
-    let probe =
-        Connection::open_with_flags(store::default_path(&keep), OpenFlags::SQLITE_OPEN_READ_ONLY);
+    let probe = Connection::open_with_flags(
+        store::default_path(&keep),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    );
     if let Ok(p) = probe {
         let _ = p.busy_timeout(Duration::from_millis(1));
         assert!(
@@ -1791,6 +1796,7 @@ fn stored_gate_reading_picks_newest_reading_time_not_run_created() {
         at: "2026-11-28 10:30:00 PST".into(),
         message: "gate blocked: 5% left".into(),
         blocked: true,
+        observed: None,
     });
 
     // Run B created later at 10:10 with an earlier `before` OK reading at 10:10.
@@ -1814,6 +1820,7 @@ fn stored_gate_reading_picks_newest_reading_time_not_run_created() {
         at: "2026-11-28 10:10:00 PST".into(),
         message: "40% left".into(),
         blocked: false,
+        observed: None,
     });
 
     // Pass newest-created first (`run_b`, then `run_a`), matching load_data_with.

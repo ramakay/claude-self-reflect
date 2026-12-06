@@ -142,6 +142,27 @@ pub fn fit_pieces(text: &str, width: usize) -> String {
     }
     fit(&pieces.join(" · "), width)
 }
+/// Keep each fact intact, omitting facts that are too wide for a row.
+pub(super) fn fact_rows(s: &str, cols: usize) -> Vec<String> {
+    let mut rows = Vec::new();
+    let mut row = String::new();
+    for piece in s.split(" · ").filter(|piece| !piece.is_empty()) {
+        if len(piece) > cols {
+            continue;
+        }
+        if !row.is_empty() && len(&row) + 3 + len(piece) > cols {
+            rows.push(std::mem::take(&mut row));
+        }
+        if !row.is_empty() {
+            row.push_str(" · ");
+        }
+        row.push_str(piece);
+    }
+    if !row.is_empty() {
+        rows.push(row);
+    }
+    rows
+}
 pub fn plain(text: &str) -> String {
     static RE: std::sync::LazyLock<regex::Regex> =
         std::sync::LazyLock::new(|| regex::Regex::new(r"\x1b\[[0-9;]*m").unwrap());

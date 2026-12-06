@@ -88,6 +88,33 @@ fn quiet_pane() -> (tempfile::TempDir, Pane) {
     (home, pane)
 }
 
+#[test]
+fn the_usage_pane_refreshes_silent_faults_once_a_minute() {
+    const NOW: f64 = 1_796_526_000.;
+    let (_home, mut pane) = quiet_pane();
+    let logs = pane.paths.home.join(".claude-self-reflect/logs");
+    std::fs::create_dir_all(&logs).unwrap();
+    drop(crate::storage::Storage::open(&pane.paths.db).unwrap());
+    pane.pixels = false;
+    pane.key("v");
+    let shows_fault = |p: &mut Pane, now| {
+        p.frame(76, 67, now)
+            .iter()
+            .any(|line| line.contains("Daemon failing 1 m (no access)."))
+    };
+    assert!(!shows_fault(&mut pane, NOW));
+    let at = chrono::DateTime::from_timestamp(NOW as i64, 0)
+        .unwrap()
+        .to_rfc3339();
+    let warning = format!("{at} WARN csr_engine::daemon: worker failed error=permission denied\n");
+    std::fs::write(logs.join("daemon.err.log"), warning.repeat(5)).unwrap();
+    assert!(!shows_fault(&mut pane, NOW + 59.));
+    assert!(shows_fault(&mut pane, NOW + 60.));
+    std::fs::remove_file(logs.join("daemon.err.log")).unwrap();
+    assert!(shows_fault(&mut pane, NOW + 119.));
+    assert!(!shows_fault(&mut pane, NOW + 120.));
+}
+
 fn lost_popup(key: &str) -> Popup {
     Popup {
         card: ObsCard::Lost,
@@ -295,4 +322,24 @@ fn a_scroll_that_woke_a_resting_pane_moves_the_page_once() {
     wake_input::take_from_env();
     replay(&mut pane);
     assert_eq!(pane.top, 9);
+}
+
+#[test]
+fn a_header_row_on_the_name_opens_the_sheet_and_a_row_on_the_team_row_the_team() {
+    use pane_click::header_rows;
+    let (s, t) = (pane_click::NAME_ACT, "instrument:roster");
+    // 35x30 on the owner's cells: one terminal row each.
+    assert_eq!(header_rows(8., 54., 2, 38.56), vec![(0, s), (1, t)]);
+    // No team row: the whole header is the name.
+    assert_eq!(header_rows(8., 30., 1, 38.56), vec![(0, s)]);
+    // Small rows: two rows on the name, two on the team row.
+    assert_eq!(
+        header_rows(8., 54., 2, 16.9),
+        vec![(0, s), (1, s), (2, t), (3, t)]
+    );
+    // A taller name row (38 + 26) splits the same way.
+    assert_eq!(header_rows(8., 64., 2, 38.56), vec![(0, s), (1, t)]);
+    // The one-line header of a short pane, and no rows at all.
+    assert_eq!(header_rows(2., 13., 1, 21.4), vec![(0, s)]);
+    assert!(header_rows(2., 13., 1, 0.).is_empty());
 }

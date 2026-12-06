@@ -1,7 +1,7 @@
 //! Durable run membership survives pruning the short-lived delivery inbox.
 use super::{item::BridgeItem, store};
 use anyhow::Result;
-use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 use std::path::Path;
 
@@ -208,12 +208,8 @@ pub(super) fn record(db: &Connection, item: &mut BridgeItem, recipients: &[Strin
     Ok(())
 }
 
-fn opened(data: &Path) -> Option<Connection> {
-    Connection::open_with_flags(
-        store::default_path(&data.join("csr-companion")),
-        OpenFlags::SQLITE_OPEN_READ_ONLY,
-    )
-    .ok()
+fn opened(data: &Path) -> Option<crate::bridge::reader::Reader> {
+    crate::bridge::reader::Reader::open(&store::default_path(&data.join("csr-companion"))).ok()
 }
 
 pub(super) fn set_roles(
@@ -308,7 +304,8 @@ fn detail(db: &Connection, id: &str, items: bool) -> Result<Value> {
 
 pub(crate) fn run(data: Option<&Path>, id: &str, offset: usize, budget: usize) -> Option<Value> {
     let id = uuid::Uuid::parse_str(id).ok()?.to_string();
-    let mut value = detail(&opened(data?)?, &id, true).ok()?;
+    let reader = opened(data?)?;
+    let mut value = detail(&reader, &id, true).ok()?;
     if offset == 0 && value.to_string().chars().count() <= budget {
         return Some(value);
     }

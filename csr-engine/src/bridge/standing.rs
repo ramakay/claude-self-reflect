@@ -7,7 +7,7 @@
 
 use super::{
     item::{Origin, Provider},
-    lead::{self, RoomLead},
+    lead::{self, identity::TranscriptLookup, RoomLead},
     scope,
     store::{BridgeStore, Mode, SessionRecord},
 };
@@ -22,11 +22,12 @@ use std::{path::Path, time::Duration};
 pub(crate) enum Standing {
     /// Its process (or, for a shared Codex daemon, its thread) is alive, or a headless turn runs.
     Live,
-    /// A headless lead whose turn ended while its driver session is alive (or, with no driver
-    /// known, ended under 15 minutes ago). Others follow; nobody takes it without `--force`.
+    /// A headless lead whose turn ended inside the last 15 minutes, with its driver session alive
+    /// (or, on an older record with no driver field, no live session known). Others follow;
+    /// nobody takes it without `--force`.
     BetweenTurns,
-    /// Dead, left, ended with no live driver, or quiet past the window. An interactive session
-    /// takes it.
+    /// Dead, left, ended with no live driver, or quiet for 15 minutes or more (a headless lead
+    /// included, whatever its driver does). An interactive session takes it.
     Gone,
 }
 
@@ -42,14 +43,75 @@ pub(crate) struct LeadView {
     pub mode: Mode,
     /// The live session that started a headless lead, when known.
     pub driver: Option<Origin>,
+    /// When a headless lead's lease expires (unix seconds), if recorded.
+    pub lease_until: Option<f64>,
+    /// Why the lease has that duration.
+    pub lease_source: Option<String>,
+    /// Effective term of the current lead.
+    pub term: u64,
 }
 
 /// A lead with no tty of its own (a Codex TUI on the shared daemon, or a row with no pid) is
 /// live while it shows a sign of life inside this window.
 const SHARED_HOST_QUIET_SECS: f64 = 1800.;
-/// A headless lead with no known driver reads as between turns this long after its last sign of
-/// life. Also the pidless window. Same 15 minutes as `lead::check_idle`.
-const NO_DRIVER_SECS: f64 = 900.;
+/// A headless lead that ended reads as between turns this long after its last sign of life, and
+/// not a second longer, driver or not. Also the pidless window and the take idle threshold.
+pub(crate) const IDLE_SECS: f64 = 900.;
+
+/// Shared idle check used by `take`, `election`, and `standing`.
+pub(crate) fn session_idle_gone(last_active: f64, now: f64) -> bool {
+    (now - last_active).max(0.0) >= IDLE_SECS
+}
+
+/// A verified process can spend a whole turn in a tool without another hook update.
+pub(crate) fn open_turn_active(
+    updated_at: f64,
+    now: f64,
+    agent_pid: Option<u32>,
+    agent_started_at: Option<i64>,
+) -> bool {
+    match agent_pid.zip(agent_started_at) {
+        Some((pid, start)) => scope::is_agent_process_alive(pid, Some(start)),
+        None => updated_at > now - IDLE_SECS,
+    }
+}
+
+/// Sessions with an active open turn, shared by team, take and election.
+pub(crate) fn active_turns(
+    db: &BridgeStore,
+    room: &str,
+    now: f64,
+) -> Result<std::collections::HashSet<String>> {
+    db.with_conn(|c| {
+        let mut stmt = c.prepare(
+            "SELECT t.session, s.agent_pid, s.agent_started_at, MAX(t.updated_at)
+             FROM bridge_turns t
+             JOIN bridge_sessions s ON s.session = t.session
+             WHERE t.room = ?1
+               AND t.started_at IS NOT NULL
+               AND t.ended_at IS NULL
+               AND s.room = t.room AND s.left_at IS NULL
+             GROUP BY t.session, s.agent_pid, s.agent_started_at",
+        )?;
+        let rows = stmt
+            .query_map([room], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<i64>>(1)?,
+                    r.get::<_, Option<i64>>(2)?,
+                    r.get::<_, f64>(3)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows
+            .into_iter()
+            .filter(|(_, pid, start, updated)| {
+                open_turn_active(*updated, now, pid.and_then(|p| p.try_into().ok()), *start)
+            })
+            .map(|(session, _, _, _)| session)
+            .collect())
+    })
+}
 
 /// Read the room's lead record and say where it stands. `None`: no record.
 pub(crate) fn standing(
@@ -61,7 +123,99 @@ pub(crate) fn standing(
     let Some(rec) = lead::record(keep, room)? else {
         return Ok(None);
     };
-    of_record(db, room, &rec, now).map(Some)
+    of_record_in(keep, db, room, &rec, now).map(Some)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SeatKind {
+    None,
+    Enabled,
+    Disabled,
+}
+
+fn seat_kind(match_result: lead::seat::SeatMatch) -> SeatKind {
+    match match_result {
+        lead::seat::SeatMatch::Yes => {
+            if lead::seat::seat_enabled() {
+                SeatKind::Enabled
+            } else {
+                SeatKind::Disabled
+            }
+        }
+        lead::seat::SeatMatch::Unknown => {
+            if lead::seat::seat_enabled() {
+                SeatKind::None
+            } else {
+                SeatKind::Disabled
+            }
+        }
+        lead::seat::SeatMatch::No => SeatKind::None,
+    }
+}
+
+/// `standing()` for a record already read, deferring seat lookup unless seat state can affect standing.
+pub(super) fn of_record_in(
+    keep: &Path,
+    db: &BridgeStore,
+    room: &str,
+    rec: &RoomLead,
+    now: f64,
+) -> Result<LeadView> {
+    of_record_with_lookup(keep, db, room, rec, now, TranscriptLookup::Discover)
+}
+
+pub(super) fn of_record_with_lookup(
+    keep: &Path,
+    db: &BridgeStore,
+    room: &str,
+    rec: &RoomLead,
+    now: f64,
+    lookup: TranscriptLookup,
+) -> Result<LeadView> {
+    of_record_with_seat_lookup(Some((keep, lookup)), db, room, rec, now, || {
+        seat_kind(lead::seat::seat_conversation_match(
+            keep,
+            room,
+            &rec.lead.session,
+        ))
+    })
+}
+
+/// `standing()` reusing a run list already loaded (avoids an extra registry walk).
+pub(super) fn of_record_in_runs(
+    keep: &Path,
+    db: &BridgeStore,
+    room: &str,
+    rec: &RoomLead,
+    now: f64,
+    runs: &[super::run_state::Run],
+) -> Result<LeadView> {
+    of_record_with_seat_lookup(
+        Some((keep, TranscriptLookup::Discover)),
+        db,
+        room,
+        rec,
+        now,
+        || {
+            seat_kind(lead::seat::seat_conversation_match_in_runs(
+                keep,
+                room,
+                &rec.lead.session,
+                runs,
+            ))
+        },
+    )
+}
+
+/// `standing()` reusing a `SeatMatch` already computed under the lock.
+pub(super) fn of_record_with_seat_match(
+    db: &BridgeStore,
+    room: &str,
+    rec: &RoomLead,
+    now: f64,
+    seat_match: lead::seat::SeatMatch,
+) -> Result<LeadView> {
+    of_record_with_seat_lookup(None, db, room, rec, now, || seat_kind(seat_match))
 }
 
 /// `standing()` for a record already read (the take path holds it under the room lock).
@@ -71,19 +225,62 @@ pub(super) fn of_record(
     rec: &RoomLead,
     now: f64,
 ) -> Result<LeadView> {
-    let origin = rec.lead.clone();
-    let row = db.session_by_id(&origin.session)?;
+    of_record_with_seat_lookup(None, db, room, rec, now, || SeatKind::None)
+}
+
+pub(super) fn session_last_active(
+    db: &BridgeStore,
+    room: &str,
+    session: &str,
+    row_last_seen: Option<f64>,
+) -> Result<Option<f64>> {
     let turn: Option<f64> = db.with_conn(|c| {
         Ok(c.query_row(
             "SELECT MAX(updated_at) FROM bridge_turns WHERE room = ?1 AND session = ?2",
-            rusqlite::params![room, origin.session],
+            rusqlite::params![room, session],
             |r| r.get(0),
         )?)
     })?;
-    let last_active = turn
-        .unwrap_or(rec.since)
-        .max(row.as_ref().map_or(rec.since, |r| r.last_seen))
-        .max(rec.since);
+    Ok(match (turn, row_last_seen) {
+        (Some(t), Some(s)) => Some(t.max(s)),
+        (Some(t), None) => Some(t),
+        (None, Some(s)) => Some(s),
+        (None, None) => None,
+    })
+}
+
+fn last_active_with_row(
+    db: &BridgeStore,
+    room: &str,
+    rec: &RoomLead,
+    row: Option<&SessionRecord>,
+) -> Result<f64> {
+    let session_at = session_last_active(db, room, &rec.lead.session, row.map(|r| r.last_seen))?;
+    if rec.automatic {
+        // An automatic monitor transfer's `since` records when the monitor moved the lead,
+        // not activity by the new lead itself.
+        Ok(session_at.unwrap_or(0.0))
+    } else {
+        Ok(session_at.unwrap_or(rec.since).max(rec.since))
+    }
+}
+
+pub(super) fn last_active_of(db: &BridgeStore, room: &str, rec: &RoomLead) -> Result<f64> {
+    let row = db.session_by_id(&rec.lead.session)?;
+    last_active_with_row(db, room, rec, row.as_ref())
+}
+
+fn of_record_with_seat_lookup(
+    model_lookup: Option<(&Path, TranscriptLookup)>,
+    db: &BridgeStore,
+    room: &str,
+    rec: &RoomLead,
+    now: f64,
+    lookup_seat: impl FnOnce() -> SeatKind,
+) -> Result<LeadView> {
+    let origin = rec.lead.clone();
+    let row = db.session_by_id(&origin.session)?;
+    let last_active = last_active_with_row(db, room, rec, row.as_ref())?;
     let mode = match rec.mode {
         Some(mode) => mode,
         None => presence_mode(db, &origin.session)?.unwrap_or(match origin.provider {
@@ -96,59 +293,90 @@ pub(super) fn of_record(
     };
     let quiet = (now - last_active).max(0.);
     let alive = match &row {
-        None => !rec.ended && quiet < NO_DRIVER_SECS,
+        None => !rec.ended && quiet < IDLE_SECS,
         Some(r) if r.left_at.is_some() => false,
         Some(r) => match r.agent_pid {
             Some(pid) if origin.provider == Provider::Codex && codex_shared_host(pid) => {
                 !rec.ended && quiet < SHARED_HOST_QUIET_SECS
             }
             Some(pid) => scope::is_agent_process_alive(pid, r.agent_started_at),
-            None => !rec.ended && quiet < NO_DRIVER_SECS,
+            None => !rec.ended && quiet < IDLE_SECS,
         },
     };
+    let in_lease = match rec.lease_until {
+        Some(until) => now < until,
+        None => quiet < IDLE_SECS,
+    };
     let mut driver = None;
-    let standing = if rec.ended && mode == Mode::Interactive {
-        // A person's session that ended (quit, /clear) is gone even if its process lives on.
-        Standing::Gone
-    } else if alive {
+    let standing = if mode == Mode::Interactive {
+        if !rec.ended && alive {
+            Standing::Live
+        } else {
+            Standing::Gone
+        }
+    } else if !rec.ended && alive {
         Standing::Live
-    } else if mode == Mode::Interactive {
+    } else if !alive && !in_lease {
         Standing::Gone
     } else {
-        match &rec.driver {
-            Some(d) => {
-                if live_session(db, &d.session)?.is_some() {
-                    driver = Some(d.clone());
-                    Standing::BetweenTurns
-                } else {
-                    Standing::Gone
-                }
-            }
-            None => {
-                // An older record: the newest live session that led before drives it.
-                for sid in rec.previous.iter().rev().filter(|s| **s != origin.session) {
-                    if let Some(r) = live_session(db, sid)? {
-                        driver = Some(Origin {
-                            provider: r.provider,
-                            session: r.session,
-                            worktree: r.worktree,
-                        });
-                        break;
+        let seat = lookup_seat();
+        if rec.ended && seat == SeatKind::Disabled {
+            // A disabled lead seat that ended is gone even if its pid lives.
+            Standing::Gone
+        } else if alive {
+            Standing::Live
+        } else if seat == SeatKind::Disabled {
+            // A headless lead that ended holds the lead only inside its lease; for a disabled
+            // seat the lead is always gone.
+            Standing::Gone
+        } else if seat == SeatKind::Enabled {
+            // A seated lead is driven by the daemon; it needs no separate driver session.
+            Standing::BetweenTurns
+        } else {
+            let found = match &rec.driver {
+                Some(d) => live_session(db, &d.session)?.map(|_| Some(d.clone())),
+                None => {
+                    // An older record: the newest live session that led before drives it. With no
+                    // such session the lead is still held, inside the window, until it passes.
+                    let mut newest = None;
+                    for sid in rec.previous.iter().rev().filter(|s| **s != origin.session) {
+                        if let Some(r) = live_session(db, sid)? {
+                            newest = Some(Origin {
+                                provider: r.provider,
+                                session: r.session,
+                                worktree: r.worktree,
+                            });
+                            break;
+                        }
                     }
+                    Some(newest)
                 }
-                if driver.is_some() || quiet < NO_DRIVER_SECS {
+            };
+            match found {
+                Some(d) => {
+                    driver = d;
                     Standing::BetweenTurns
-                } else {
-                    Standing::Gone
                 }
+                None => Standing::Gone,
             }
         }
     };
-    let label = rec
+    let saved_label = rec
         .info
         .as_ref()
-        .map(|i| i.label.clone())
-        .filter(|l| !l.is_empty())
+        .map(|info| info.label.as_str())
+        .filter(|label| !label.is_empty());
+    let claude_model = match (origin.provider, standing, saved_label) {
+        (Provider::Claude, Standing::Gone, None) => model_lookup.and_then(|(keep, _)| {
+            lead::identity::claude_model_from_usage_cache(keep, &origin.session)
+        }),
+        (Provider::Claude, Standing::Live | Standing::BetweenTurns, _) => model_lookup
+            .and_then(|(keep, lookup)| lead::identity::claude_model(keep, &origin.session, lookup)),
+        _ => None,
+    };
+    let label = claude_model
+        .map(|model| lead::label(origin.provider, Some(&model)))
+        .or_else(|| saved_label.map(str::to_owned))
         .unwrap_or_else(|| lead::label(origin.provider, None));
     Ok(LeadView {
         origin,
@@ -157,10 +385,13 @@ pub(super) fn of_record(
         last_active,
         mode,
         driver,
+        lease_until: rec.lease_until,
+        lease_source: rec.lease_source.clone(),
+        term: lead::effective_term(db, room, rec),
     })
 }
 
-fn presence_mode(db: &BridgeStore, session: &str) -> Result<Option<Mode>> {
+pub(super) fn presence_mode(db: &BridgeStore, session: &str) -> Result<Option<Mode>> {
     db.with_conn(|c| {
         Ok(c.query_row(
             "SELECT mode FROM bridge_presence WHERE session = ?1",
@@ -268,22 +499,28 @@ pub(super) fn driver_from_chain(
 pub(crate) enum Verdict {
     /// The lead is live or between turns: follow it.
     Follow,
-    /// No lead, or the lead is gone, and this session is interactive: take it.
+    /// No lead, or the lead is gone, and this session is interactive and eligible: take it.
     Take,
     /// This session is the recorded lead (a resume, a clear, a compact): carry on leading.
     Resume,
     /// A headless session never takes the lead.
     HeadlessNoTake,
+    /// This session's model is worker-class or unknown and cannot lead.
+    NotEligible,
 }
 
-/// The decision for `me`, given the lead view. Pure.
-pub(crate) fn verdict(lead: Option<&LeadView>, me: &Origin, mode: Mode) -> Verdict {
+/// The decision for `me`, given the lead view and whether `me` passes the model gate. Pure.
+pub(crate) fn verdict(lead: Option<&LeadView>, me: &Origin, mode: Mode, eligible: bool) -> Verdict {
     if let Some(lead) = lead {
         if lead.origin.provider == me.provider && lead.origin.session == me.session {
             // Its own record that reads gone (it ended, or its row left) refuses lead commands
             // until it is taken back; a take of one's own record needs no --force.
             return if lead.standing == Standing::Gone {
-                Verdict::Take
+                if eligible {
+                    Verdict::Take
+                } else {
+                    Verdict::NotEligible
+                }
             } else {
                 Verdict::Resume
             };
@@ -293,7 +530,8 @@ pub(crate) fn verdict(lead: Option<&LeadView>, me: &Origin, mode: Mode) -> Verdi
         }
     }
     match mode {
-        Mode::Interactive => Verdict::Take,
+        Mode::Interactive if eligible => Verdict::Take,
+        Mode::Interactive => Verdict::NotEligible,
         Mode::Headless => Verdict::HeadlessNoTake,
     }
 }

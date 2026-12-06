@@ -35,6 +35,9 @@ pub struct PublishArgs {
     data: String,
     #[arg(long)]
     to: Option<String>,
+    /// Try to wake the addressed recipient's verified idle Herdr pane.
+    #[arg(long, requires = "to")]
+    wake: bool,
     #[arg(long, conflicts_with = "body_file")]
     body: Option<String>,
     #[arg(long)]
@@ -88,6 +91,7 @@ fn parse_publish(args: &PublishArgs) -> Result<BridgePublishParams> {
         summary: args.summary.clone(),
         data: Some(serde_json::from_str(&args.data).context("parsing --data JSON")?),
         to: args.to.clone(),
+        wake: Some(args.wake),
         body,
         body_kind: args.body_kind.clone(),
         caused_by: args.caused_by.clone(),

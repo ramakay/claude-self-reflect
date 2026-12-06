@@ -115,6 +115,85 @@ pub fn headline(c: &Composition) -> Option<(String, String)> {
     head
 }
 
+/// One vendor's status line inside the multi-vendor usage card head.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct HeadLine {
+    pub vendor: String,
+    pub text: String,
+    pub sev: String,
+}
+
+/// Multi-vendor usage card head: one line per read vendor plus a work-routing direction.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct UsageHead {
+    pub lines: Vec<HeadLine>,
+    pub direction: String,
+    pub direction_sev: String,
+    pub sev: String,
+    /// `Claude models: plan 16% · agy 82% · API $200`: where Claude work can still go
+    /// (`bridge::capacity`). When the plan is under its floor the direction already says so.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub claude_models: Option<String>,
+}
+
+fn head_sev_rank(sev: &str) -> u8 {
+    match sev {
+        "red" => 3,
+        "amber" => 2,
+        "ok" => 1,
+        _ => 0,
+    }
+}
+
+/// The multi-vendor usage head when two or more vendors have current readings.
+pub fn usage_head(c: &Composition) -> Option<UsageHead> {
+    let h = &c.figure["outlook"]["head"];
+    if !h.is_object() {
+        return None;
+    }
+    let mut lines: Vec<HeadLine> = array(&h["lines"])
+        .iter()
+        .filter_map(|item| {
+            let text = string(&item["text"]);
+            if text.is_empty() {
+                return None;
+            }
+            Some(HeadLine {
+                vendor: string(&item["vendor"]).to_owned(),
+                text: text.to_owned(),
+                sev: string(&item["sev"]).to_owned(),
+            })
+        })
+        .collect();
+    if lines.is_empty() {
+        return None;
+    }
+    let direction = string(&h["direction"]).to_owned();
+    let direction_sev = string(&h["direction_sev"]).to_owned();
+    let mut sev = string(&h["sev"]).to_owned();
+    if let Some((text, credit_sev)) = c.credit.as_ref().and_then(|credit| credit.headline()) {
+        lines.push(HeadLine {
+            vendor: "API credit".into(),
+            text,
+            sev: credit_sev.to_owned(),
+        });
+        if head_sev_rank(credit_sev) > head_sev_rank(&sev) {
+            sev = credit_sev.to_owned();
+        }
+    }
+    let claude_models = h["claude_models"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    Some(UsageHead {
+        lines,
+        direction,
+        direction_sev,
+        sev,
+        claude_models,
+    })
+}
+
 /// One limit window as the limits card draws it: a column of its group's chart.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Limit {
@@ -538,11 +617,21 @@ fn story(c: &Composition) -> Option<Card> {
     })
 }
 
+fn head_line_style(sev: &str) -> &'static str {
+    match sev {
+        "red" => "body",
+        "amber" => "gold",
+        "ok" => "mint",
+        _ => "dim",
+    }
+}
+
 fn limits_card(c: &Composition) -> Option<Card> {
     // Every window, the Codex week among them (`limits`).
     let windows = limits(c);
+    let multi = usage_head(c);
     let head = headline(c);
-    if windows.is_empty() && head.is_none() {
+    if windows.is_empty() && multi.is_none() && head.is_none() {
         return None;
     }
     let rows: Vec<Row> = windows
@@ -558,12 +647,28 @@ fn limits_card(c: &Composition) -> Option<Card> {
             tone: w.sev.clone(),
         })
         .collect();
-    let lines: Vec<Line> = windows
-        .iter()
-        .filter(|w| !w.line.is_empty())
-        .map(|w| line(w.line.clone(), "caption"))
-        .collect();
-    let (title, tone) = head.map_or((String::new(), None), |(t, s)| (t, Some(s)));
+    let (title, tone, lines) = if let Some(uh) = multi {
+        let mut lines: Vec<Line> = uh
+            .lines
+            .into_iter()
+            .map(|l| line(l.text, head_line_style(&l.sev)))
+            .collect();
+        lines.extend(
+            windows
+                .iter()
+                .filter(|w| !w.line.is_empty())
+                .map(|w| line(w.line.clone(), "caption")),
+        );
+        (uh.direction, Some(uh.sev), lines)
+    } else {
+        let lines: Vec<Line> = windows
+            .iter()
+            .filter(|w| !w.line.is_empty())
+            .map(|w| line(w.line.clone(), "caption"))
+            .collect();
+        let (title, tone) = head.map_or((String::new(), None), |(t, s)| (t, Some(s)));
+        (title, tone, lines)
+    };
     Some(Card {
         id: "limits",
         title,

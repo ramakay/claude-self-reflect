@@ -16,7 +16,7 @@
 //! answers true, the hook skips the 512 B push on that prompt; its items stay pending.
 use super::{
     item::{short_sid, truncate_utf8, Origin, Provider},
-    lead::{self, report::clean},
+    lead::{self, identity::TranscriptLookup, report::clean},
     routing, run_state, scope,
     standing::{self, Standing, Verdict},
     store::{self, BridgeStore, Mode},
@@ -44,6 +44,23 @@ const AGENTS_WRAPPER: &str = "# AGENTS.md instructions";
 /// same bytes in every zone.
 fn clock(at: f64) -> String {
     let text = crate::companion::recall::date(at, "%H:%M %Z");
+    if text.is_empty() {
+        "unknown time".into()
+    } else {
+        text
+    }
+}
+
+/// A clock time that carries its day when the day is not `now`'s: `19:58 -08:00` today,
+/// `Mon 11-30 19:58 -08:00` on another day. A bare clock time read the morning after looks like
+/// it happened a few minutes ago.
+fn clock_dated(at: f64, now: f64) -> String {
+    let day = |t: f64| crate::companion::recall::date(t, "%Y-%m-%d");
+    let (then, today) = (day(at), day(now));
+    if then.is_empty() || then == today {
+        return clock(at);
+    }
+    let text = crate::companion::recall::date(at, "%a %m-%d %H:%M %Z");
     if text.is_empty() {
         "unknown time".into()
     } else {
@@ -177,8 +194,18 @@ impl Parts {
 pub(crate) struct Party {
     pub provider: Provider,
     pub session: String,
-    /// Display label, cleaned (`Codex (Astra)`, `Claude`).
+    /// Display label, cleaned (`Codex (Astra)`, `Claude Code`).
     pub label: String,
+    /// Pane / `bridge team` session name (`team::name_of`), cleaned.
+    pub name: String,
+}
+
+fn flat_label(label: &str) -> String {
+    label
+        .replace(['(', ')'], "")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 impl Party {
@@ -187,11 +214,34 @@ impl Party {
             provider,
             session: session.to_owned(),
             label: lead::label(provider, None),
+            name: super::team::fallback_name(provider, session),
+        }
+    }
+
+    fn named(keep: &Path, provider: Provider, session: &str, label: String) -> Self {
+        let raw = super::team::name_of_in_keep_cached(
+            keep,
+            provider,
+            session,
+            super::team::Titles::default(),
+        )
+        .0;
+        Self {
+            provider,
+            session: session.to_owned(),
+            label,
+            name: clean(&raw),
         }
     }
 
     fn short(&self) -> String {
-        format!("{} {}", self.label, short_sid(&self.session))
+        let label = flat_label(&self.label);
+        let sid = short_sid(&self.session);
+        if self.name.is_empty() {
+            format!("{label} {sid}")
+        } else {
+            format!("{} ({label}, {sid})", self.name)
+        }
     }
 }
 
@@ -203,6 +253,12 @@ pub(crate) struct LeadPart {
     pub mode: Mode,
     pub last_active: f64,
     pub driver: Option<Party>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub term: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_until: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_source: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -250,6 +306,8 @@ pub(crate) struct BriefView {
     pub pane: Option<String>,
     /// Every session in the room, lead first (`team::roster`): data only, not in the block.
     pub team: Vec<super::team::TeamMember>,
+    /// `Claude models: plan 16% · agy 82% · API $200` (`capacity`); none when nothing is read.
+    pub claude_models: Option<String>,
 }
 
 /// A full brief view with fixed values: the contamination canary renders it, and the import
@@ -266,6 +324,9 @@ pub(crate) fn sample_view() -> BriefView {
             mode: Mode::Interactive,
             last_active: 1_795_729_900.0,
             driver: None,
+            term: None,
+            lease_until: None,
+            lease_source: None,
         }),
         owner: Some(OwnerPart {
             who: Party::of(Provider::Claude, "e8804001-aaaa"),
@@ -287,6 +348,7 @@ pub(crate) fn sample_view() -> BriefView {
         next: "Next: follow the lead.".into(),
         pane: None,
         team: Vec::new(),
+        claude_models: None,
     }
 }
 
@@ -304,12 +366,22 @@ pub(crate) fn build(
 
 /// Render a view as the hook block, inside `BRIEF_MAX_BYTES`.
 pub(crate) fn render(v: &BriefView) -> String {
+    let you_role = if v
+        .lead
+        .as_ref()
+        .is_some_and(|l| l.who.session == v.you.session)
+    {
+        "lead"
+    } else {
+        "peer"
+    };
     let mut head = vec![
         format!("{BRIEF_HEADER}, read {}", clock(v.read_at)),
         format!(
-            "Room: {}. You: {} ({}).",
+            "Room: {}. You: {}, {} ({}).",
             v.room,
             v.you.short(),
+            you_role,
             v.mode.as_str()
         ),
     ];
@@ -326,26 +398,53 @@ pub(crate) fn render(v: &BriefView) -> String {
                 .as_ref()
                 .map(|d| format!(", driven by {}", d.short()))
                 .unwrap_or_default();
+            let lease_note = if l.standing == Standing::BetweenTurns {
+                if let Some(until) = l.lease_until {
+                    let mins = ((until - l.last_active).max(0.) / 60.).round().max(1.) as u64;
+                    let src = l
+                        .lease_source
+                        .as_deref()
+                        .map(|s| format!("; {s}"))
+                        .unwrap_or_default();
+                    format!(
+                        ", lease until {} ({mins} min after its last request{src})",
+                        clock_dated(until, v.read_at)
+                    )
+                } else {
+                    String::new()
+                }
+            } else {
+                String::new()
+            };
+            let term_note = l
+                .term
+                .filter(|t| *t > 0)
+                .map(|t| format!(", term {t}"))
+                .unwrap_or_default();
             format!(
-                "Lead: {}, {} ({}{driver}), last active {}.",
+                "Lead: {}, {} ({}{driver}){lease_note}{term_note}, last active {}.",
                 l.who.short(),
                 standing,
                 l.mode.as_str(),
-                clock(l.last_active)
+                clock_dated(l.last_active, v.read_at)
             )
         }
     });
     head.push(match &v.owner {
         Some(o) if o.this_session => {
-            format!("Owner's window: this session, last prompt {}.", clock(o.at))
+            format!(
+                "Owner's window: this session, last prompt {}.",
+                clock_dated(o.at, v.read_at)
+            )
         }
         Some(o) => format!(
             "Owner's window: {}, last prompt {}.",
             o.who.short(),
-            clock(o.at)
+            clock_dated(o.at, v.read_at)
         ),
         None => "Owner's window: not seen yet.".into(),
     });
+    head.extend(v.claude_models.clone());
     // The block ends with the pane command (design section 5): it closes the next line, after
     // the take tool and the take command, so the next line stays the block's last line.
     let next = match &v.pane {
@@ -375,6 +474,61 @@ pub(crate) fn render(v: &BriefView) -> String {
     .fit()
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Test-only stand-in for `CSR_BRIDGE_RUN`: the variable is process-wide, and setting it in
+    /// one `cargo test` thread changed briefs, takes and runs in the threads beside it.
+    pub(super) static MANAGED_RUN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// True inside a managed worker run (`CSR_BRIDGE_RUN`), which gets no brief.
+fn managed_run() -> bool {
+    #[cfg(test)]
+    if MANAGED_RUN.with(std::cell::Cell::get) {
+        return true;
+    }
+    std::env::var_os("CSR_BRIDGE_RUN").is_some()
+}
+
+/// Resolve the room's human-readable name from a worktree that actually
+/// belongs to `room` (handling inherited workers running in a scratch folder).
+fn room_display_name(
+    keep: &Path,
+    db: &BridgeStore,
+    room: &str,
+    me: &Origin,
+    view: Option<&standing::LeadView>,
+    now: f64,
+) -> String {
+    let budget = std::time::Instant::now() + std::time::Duration::from_millis(50);
+    let matches_room = |wt: &str| {
+        !wt.is_empty()
+            && scope::resolve_room_in(keep, Path::new(wt), budget).is_some_and(|(r, _)| r == room)
+    };
+    let direct = matches_room(&me.worktree)
+        .then_some(me.worktree.as_str())
+        .or_else(|| {
+            view.filter(|v| matches_room(&v.origin.worktree))
+                .map(|v| v.origin.worktree.as_str())
+        });
+    let chosen = direct.map(str::to_owned).or_else(|| {
+        db.with_conn(|c| store::room_peers(c, room, now))
+            .unwrap_or_default()
+            .into_iter()
+            .find(|p| matches_room(&p.worktree))
+            .map(|p| p.worktree)
+    });
+    match chosen {
+        Some(wt) => clean(
+            Path::new(&wt)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(&wt),
+        ),
+        None => clean(room),
+    }
+}
+
 /// The room brief as data for `me`, or `None` when no brief is due. Reads only.
 pub(crate) fn view(
     keep: &Path,
@@ -384,19 +538,21 @@ pub(crate) fn view(
     mode: Mode,
     now: f64,
 ) -> Result<Option<BriefView>> {
-    if !scope::is_enabled(keep)
-        || !scope::is_provider_enabled(keep, me.provider)
-        || std::env::var_os("CSR_BRIDGE_RUN").is_some()
-    {
+    if !scope::is_enabled(keep) || !scope::is_provider_enabled(keep, me.provider) || managed_run() {
         return Ok(None);
     }
-    let view = standing::standing(keep, db, room, now)?;
+    let view = lead::record(keep, room)?
+        .as_ref()
+        .map(|rec| {
+            standing::of_record_with_lookup(keep, db, room, rec, now, TranscriptLookup::Cached)
+        })
+        .transpose()?;
     let tasks = db.with_conn(|c| routing::open_tasks(c, room, now))?;
     let peers = live_peers(db, room, &me.session, now)?;
     let all_runs = run_state::list(keep).unwrap_or_default();
     let workers: Vec<String> = all_runs
         .iter()
-        .filter(|r| r.room == room)
+        .filter(|r| r.room == room && !r.seat)
         .filter_map(|r| r.conversation.clone())
         .collect();
     if workers.contains(&me.session) {
@@ -417,35 +573,85 @@ pub(crate) fn view(
                 .map_or(Provider::Claude, |r| r.provider);
             Some(OwnerPart {
                 this_session: session == me.session,
-                who: Party::of(provider, &session),
+                who: Party::named(keep, provider, &session, lead::label(provider, None)),
                 at,
             })
         }
         None => None,
     };
     let lead = view.as_ref().map(|v| LeadPart {
-        who: Party {
-            provider: v.origin.provider,
-            session: v.origin.session.clone(),
-            label: clean(&v.label),
-        },
+        who: Party::named(keep, v.origin.provider, &v.origin.session, clean(&v.label)),
         standing: v.standing,
         mode: v.mode,
         last_active: v.last_active,
-        driver: v.driver.as_ref().map(|d| Party::of(d.provider, &d.session)),
+        driver: v
+            .driver
+            .as_ref()
+            .map(|d| Party::named(keep, d.provider, &d.session, lead::label(d.provider, None))),
+        term: (v.term > 0).then_some(v.term),
+        lease_until: v.lease_until,
+        lease_source: v.lease_source.clone(),
     });
-    let verdict = standing::verdict(view.as_ref(), me, mode);
+    let policy = lead::policy::Policy::load(keep).unwrap_or_default();
+    let me_facts = lead::eligible::facts_with_lookup(keep, db, me, None, TranscriptLookup::Cached);
+    let me_judgment = lead::eligible::judge(&policy, &me_facts);
+    let me_eligible =
+        me_judgment.eligible && me_judgment.class == Some(lead::eligible::Class::Lead);
+    let verdict = standing::verdict(view.as_ref(), me, mode, me_eligible);
+    let better_candidate = if verdict == Verdict::Take {
+        let cfg = super::config::repo_root(Path::new(&me.worktree))
+            .ok()
+            .and_then(|root| super::config::load(keep, &root).ok())
+            .map(|r| r.config);
+        let next_term = db.next_lead_term(room).unwrap_or(1);
+        lead::candidates::gather_with_lookup(
+            keep,
+            db,
+            room,
+            cfg.as_ref(),
+            &policy,
+            &lead::candidates::GatherOpts {
+                now,
+                automatic: true,
+                include_incumbent: false,
+                exclude_sessions: &[],
+                exclude_seat_lanes: &[],
+            },
+            TranscriptLookup::Cached,
+        )
+        .ok()
+        .and_then(|cands| {
+            let outcome =
+                lead::election::elect(&cands, &policy, lead::election::seed(room, next_term));
+            let w_idx = outcome.winner?;
+            let winner = &cands[w_idx];
+            let is_me = winner
+                .origin
+                .as_ref()
+                .is_some_and(|o| o.session == me.session);
+            let winner_display = match &winner.origin {
+                Some(orig) => {
+                    Party::named(keep, orig.provider, &orig.session, clean(&winner.label)).short()
+                }
+                None => clean(&winner.label),
+            };
+            (!is_me).then(|| (winner_display, clean(&outcome.reason)))
+        })
+    } else {
+        None
+    };
+    let lead_who = lead.as_ref().map(|l| &l.who);
     Ok(Some(BriefView {
         read_at: now,
-        room: clean(
-            Path::new(&me.worktree)
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or(&me.worktree),
+        room: room_display_name(keep, db, room, me, view.as_ref(), now),
+        you: Party::named(
+            keep,
+            me.provider,
+            &me.session,
+            lead::label(me.provider, None),
         ),
-        you: Party::of(me.provider, &me.session),
         mode,
-        next: next_line(verdict, view.as_ref()),
+        next: next_line(verdict, lead_who, view.as_ref(), better_candidate.as_ref()),
         verdict,
         pane: pane_command(me),
         lead,
@@ -469,7 +675,7 @@ pub(crate) fn view(
             })
             .collect(),
         asks: owner_asks(db, room, &workers, MAX_ASKS)?,
-        team: super::team::roster(
+        team: super::team::roster_cached(
             keep,
             db,
             room,
@@ -481,6 +687,7 @@ pub(crate) fn view(
             now,
         )
         .unwrap_or_default(),
+        claude_models: super::capacity::read(None, keep, now).words(),
     }))
 }
 
@@ -499,28 +706,48 @@ fn pane_command(me: &Origin) -> Option<String> {
     })
 }
 
-fn next_line(verdict: Verdict, view: Option<&standing::LeadView>) -> String {
+fn next_line(
+    verdict: Verdict,
+    lead_who: Option<&Party>,
+    view: Option<&standing::LeadView>,
+    better_candidate: Option<&(String, String)>,
+) -> String {
     let exe = engine_path();
     match verdict {
         Verdict::Follow => {
-            let lead = view.map(|v| clean(&v.label)).unwrap_or_default();
+            let lead = lead_who
+                .map(Party::short)
+                .or_else(|| view.map(|v| clean(&v.label)))
+                .unwrap_or_default();
             format!(
                 "Next: follow. {lead} keeps the lead; work on the open task or run above, \
-                 report to the room, and leave the lead alone (a take without --force is refused)."
+                 report to the room, and leave the lead alone (a take without --force is refused \
+                 until the lead has been quiet for 15 minutes)."
             )
         }
-        Verdict::Take => format!(
-            "Next: take. The lead is {}. Take it with the MCP tool csr_bridge_take_lead, or run \
-             {exe} companion bridge lead take, then read the handoff and continue the open work. \
-             A refusal means another session took the lead first or the weekly gate is under its \
-             floor: then follow, and tell the owner the refusal line.",
-            if view.is_some() { "gone" } else { "unassigned" }
-        ),
+        Verdict::Take => {
+            if let Some((winner, reason)) = better_candidate {
+                return format!(
+                    "Next: follow. {winner} is the better candidate ({reason}). Take the lead if it has not taken in 10 minutes."
+                );
+            }
+            format!(
+                "Next: take. The lead is {}. Take it with the MCP tool csr_bridge_take_lead, or run \
+                 {exe} companion bridge lead take, then read the handoff and continue the open work. \
+                 A refusal means another session took the lead first or the weekly gate is under its \
+                 floor: then follow, and tell the owner the refusal line.",
+                if view.is_some() { "gone" } else { "unassigned" }
+            )
+        }
         Verdict::Resume => "Next: resume. This session is the recorded lead; continue the open \
              work above."
             .into(),
         Verdict::HeadlessNoTake => {
             "Next: headless: does not take. Report to the lead and finish this run's task.".into()
+        }
+        Verdict::NotEligible => {
+            "Next: this session's model does not lead. Report to the lead and work on the open task."
+                .into()
         }
     }
 }
@@ -540,13 +767,37 @@ pub(crate) fn deliver_once(
     now: f64,
     write: impl FnOnce(&str) -> bool,
 ) -> bool {
+    deliver_prompt(
+        keep,
+        db,
+        room,
+        me,
+        (mode, mode == Mode::Interactive),
+        now,
+        write,
+    )
+}
+
+pub(super) fn deliver_prompt(
+    keep: &Path,
+    db: &BridgeStore,
+    room: &str,
+    me: &Origin,
+    (mode, human): (Mode, bool),
+    now: f64,
+    write: impl FnOnce(&str) -> bool,
+) -> bool {
     if !scope::is_enabled(keep) {
         return false;
     }
-    // An interactive prompt is the person's: it stamps the owner's window.
-    if let Err(e) = db.note_presence(&me.session, mode, mode == Mode::Interactive, now) {
+    if let Err(e) = db.note_presence(&me.session, mode, human, now) {
         tracing::debug!(error = %store::safe_err(&e), "bridge presence skipped");
     }
+    let _ = if mode == Mode::Interactive {
+        lead::resume_interactive(keep, db, room, me)
+    } else {
+        lead::renew(keep, room, me, now)
+    };
     let mut write = Some(write);
     if lead::inject(keep, room, me, |block| {
         write.take().is_some_and(|w| w(block))
@@ -604,6 +855,12 @@ mod smoke {
         .unwrap();
         let db = BridgeStore::open(&store::default_path(&keep)).unwrap();
         let now = store::now_secs();
+        std::fs::create_dir_all(keep.join("usage")).unwrap();
+        std::fs::write(
+            keep.join("usage").join("me.json"),
+            serde_json::json!({"at": now, "model": {"id": "claude-opus-5-5"}}).to_string(),
+        )
+        .unwrap();
         store::explicit_join(&db, "room", &origin("me"), None, now).unwrap();
         assert_eq!(
             build(&keep, &db, "room", &origin("me"), Mode::Interactive, now).unwrap(),

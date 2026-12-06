@@ -9,19 +9,29 @@
 pub mod agent_delivery;
 pub mod agents;
 pub mod agy;
+pub(crate) mod api_lane;
+pub(crate) mod api_ledger;
+pub(crate) mod api_limits;
+pub(crate) mod api_price;
+pub(crate) mod api_source;
 pub(crate) mod brief;
 mod budget;
 mod builder;
+pub(crate) mod capacity;
 pub mod claude;
 mod claude_agents;
 pub mod cli;
 pub mod codex;
 pub mod config;
+mod dry_run;
 pub mod fleet;
+mod gate_delta;
 pub(crate) mod gates;
 mod guard;
 pub(crate) mod handoff_config;
+mod herdr_wake;
 pub mod instructions;
+pub(crate) mod integrity;
 pub mod item;
 pub mod kits;
 mod launch;
@@ -33,6 +43,7 @@ pub mod offer;
 pub(crate) mod pane_seat;
 mod pane_start;
 mod read_watch;
+pub(crate) mod reader;
 mod recipe;
 pub mod routing;
 mod run_cli;
@@ -46,8 +57,29 @@ pub mod setup_agy;
 pub(crate) mod setup_vendors;
 pub(crate) mod standing;
 pub mod store;
+pub(crate) mod store_lead; // S12 WP2: bridge_lead_terms (declared here, not in store.rs, which is near 2,000 lines)
 pub mod team;
 mod verify;
+
+/// Explicitly unlock at the end of the operation. A helper forked by another
+/// thread can still hold a duplicate of this open file description until exec.
+pub(crate) struct HeldFlock(std::fs::File);
+
+impl HeldFlock {
+    fn unlock(&self) -> std::io::Result<()> {
+        fs2::FileExt::unlock(&self.0)
+    }
+}
+
+impl Drop for HeldFlock {
+    fn drop(&mut self) {
+        let _ = self.unlock();
+    }
+}
+
+pub fn poll_lead_monitor(keep: &std::path::Path, projects: &std::path::Path, now: f64) {
+    lead::poll_once(keep, projects, now);
+}
 
 fn maintain_retention(keep: &std::path::Path, now: f64) {
     let Some(data_dir) = keep.parent() else {

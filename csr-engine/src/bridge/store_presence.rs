@@ -8,8 +8,7 @@
 //! Additive only: `CREATE TABLE IF NOT EXISTS`, no `ALTER`. An older binary ignores the table.
 //! Readers that must not create it use [`read_presence`], which answers empty with no table.
 use super::{BridgeStore, Connection, OptionalExtension, Result, HOOK_BUSY};
-use anyhow::Context;
-use rusqlite::{params, OpenFlags};
+use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
@@ -136,16 +135,13 @@ fn human_window_conn(conn: &Connection, room: &str) -> Result<Option<(String, f6
 /// no `bridge_presence` table (an older binary made it) answers empty.
 #[allow(dead_code)] // For S2's "you are here" and the CLI; no engine reader yet.
 pub(crate) fn read_presence(db: &Path, room: &str) -> Result<Vec<Presence>> {
-    // Canonicalize the parent so macOS's /var alias does not trip SQLITE_OPEN_NOFOLLOW.
-    let parent = db
-        .parent()
-        .context("bridge.db has no parent")?
-        .canonicalize()?;
-    let conn = Connection::open_with_flags(
-        parent.join(super::DB_FILE),
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    )?;
+    let conn = crate::bridge::reader::Reader::open(db)?;
     conn.busy_timeout(HOOK_BUSY)?;
+    read_presence_conn(&conn, room)
+}
+
+/// Read every presence row of `room` using an existing connection without creating or migrating anything.
+pub(crate) fn read_presence_conn(conn: &Connection, room: &str) -> Result<Vec<Presence>> {
     let has_table: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'bridge_presence')",
         [],

@@ -11,6 +11,7 @@ use rusqlite::{Connection, OpenFlags};
 
 pub(super) const CORPUS_COPY: &str = "db-backups/csr-engine.nightly.db";
 pub(super) const BRIDGE_COPY: &str = "db-backups/bridge.nightly.db";
+pub(super) const HOURLY_COPY: &str = "db-backups/bridge.hourly.db";
 pub(super) const MEMORY_EXPORT: &str = "export/csr-memory.db";
 
 const MEMORY_TABLES: &[&str] = &[
@@ -66,9 +67,15 @@ pub(super) fn run(db_path: &Path, data_dir: &Path, shutdown: &AtomicBool) -> Res
     let mut staged = vec![(corpus_next, corpus), (export_next, export)];
     let has_bridge = bridge_db.try_exists()? || crate::bridge::scope::is_enabled(&keep);
     if has_bridge {
+        let _guard = crate::bridge::integrity::lock_shared(&bridge_db)?;
         online_copy(&bridge_db, &bridge_next, shutdown).context("bridge snapshot")?;
         check_bridge_schema(&bridge_next).context("bridge snapshot")?;
         staged.push((bridge_next, bridge));
+        if let Some(hourly) = crate::bridge::integrity::newest_verified_backup(&keep)? {
+            let next = backup_stage.path().join("hourly.db");
+            online_copy(&hourly, &next, shutdown).context("copying the retained bridge backup")?;
+            staged.push((next, data_dir.join(HOURLY_COPY)));
+        }
     }
     ensure!(!shutdown.load(Ordering::Relaxed), "daemon stopping");
     publish(staged, [backup_stage, export_stage])?;

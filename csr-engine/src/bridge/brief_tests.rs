@@ -65,7 +65,7 @@ impl Room {
         }
     }
 
-    /// Enroll `o` (alive: bound to this test process) with a presence row.
+    /// Enroll `o` (alive: bound to this test process) with a presence row and eligible model.
     fn join(&self, o: &Origin, mode: Mode, human_at: Option<f64>) {
         let (pid, start) = me_pid();
         store::explicit_join(&self.db, ROOM, o, Some((pid, start)), self.now - 5.).unwrap();
@@ -74,6 +74,22 @@ impl Room {
             .unwrap();
         if let Some(at) = human_at {
             self.db.note_presence(&o.session, mode, true, at).unwrap();
+        }
+        match o.provider {
+            Provider::Claude => {
+                fs::create_dir_all(self.keep.join("usage")).unwrap();
+                fs::write(
+                    self.keep.join("usage").join(format!("{}.json", o.session)),
+                    json!({"at": self.now, "model": {"id": "claude-opus-5-5"}}).to_string(),
+                )
+                .unwrap();
+            }
+            Provider::Codex => {
+                lead::observe_model(&self.db, o, Some("gpt-6.2-astra")).unwrap();
+            }
+            Provider::Agy => {
+                lead::observe_model(&self.db, o, Some("gemini-4-neon-high")).unwrap();
+            }
         }
     }
 
@@ -439,20 +455,15 @@ fn bridge_off_or_a_vendor_not_consented_gets_no_brief_and_creates_no_file() {
     assert!(made.is_empty(), "no file was created: {made:?}");
 }
 
-/// `CSR_BRIDGE_RUN` is a process-wide variable (also read by `lead::take`). Fine under nextest
-/// (a process per test, the pre-commit runner); under plain `cargo test` it can disturb a take
-/// test running in parallel, so this test sits alone and restores the variable.
+/// `CSR_BRIDGE_RUN` is process-wide (also read by `lead::take`); setting it here broke briefs
+/// and takes in parallel `cargo test` threads (CI 12-01). The thread-local stand-in keeps it here.
 #[test]
 fn a_managed_run_gets_no_brief() {
     let p = populated(false);
     assert!(p.r.build(&p.me, Mode::Interactive).is_some(), "control");
-    let prior = std::env::var_os("CSR_BRIDGE_RUN");
-    std::env::set_var("CSR_BRIDGE_RUN", uuid::Uuid::new_v4().to_string());
+    super::MANAGED_RUN.with(|m| m.set(true));
     let got = p.r.build(&p.me, Mode::Interactive);
-    match prior {
-        Some(v) => std::env::set_var("CSR_BRIDGE_RUN", v),
-        None => std::env::remove_var("CSR_BRIDGE_RUN"),
-    }
+    super::MANAGED_RUN.with(|m| m.set(false));
     assert_eq!(got, None);
 }
 
@@ -772,4 +783,560 @@ fn the_brief_cap_is_under_both_vendor_limits() {
     // Claude Code spills hook output over 10,000 characters; Codex's default is about 2,500
     // tokens (four bytes each). One brief must sit well under both.
     assert_eq!(BRIEF_MAX_BYTES, 2048);
+}
+
+// ---- last active carries its day -------------------------------------------------------------
+
+/// The sample view read on 2026-11-26 21:53 UTC, with the lead and the owner last active
+/// `lead_ago` and `owner_ago` seconds before the read.
+fn dated_block(lead_ago: f64, owner_ago: f64) -> String {
+    crate::companion::recall::with_utc_dates(|| {
+        let mut v = sample_view();
+        v.lead.as_mut().unwrap().last_active = v.read_at - lead_ago;
+        v.owner.as_mut().unwrap().at = v.read_at - owner_ago;
+        render(&v)
+    })
+}
+
+#[test]
+fn last_active_today_stays_a_bare_clock_time() {
+    let block = dated_block(100., 50.);
+    assert!(
+        block.contains("last active 21:51 UTC."),
+        "same-day clock time: {block}"
+    );
+    assert!(block.contains("last prompt 21:52 UTC."), "{block}");
+}
+
+#[test]
+fn last_active_on_an_earlier_day_names_the_day() {
+    // Lead last active 2026-11-24 21:51 (a Tuesday); the owner's prompt, 2026-11-25 21:52.
+    let block = dated_block(2. * 86_400. + 100., 86_400. + 50.);
+    assert!(
+        block.contains("last active Tue 11-24 21:51 UTC."),
+        "an earlier day carries its date: {block}"
+    );
+    assert!(
+        block.contains("last prompt Wed 11-25 21:52 UTC."),
+        "{block}"
+    );
+}
+
+#[test]
+fn worker_model_and_unknown_model_get_not_eligible_next_line() {
+    let p = populated(false);
+    p.r.record(&p.lead, true, false, "", "interactive");
+    p.r.db.mark_session_left(&p.lead.session, p.r.now).unwrap();
+    // Worker-class Codex model (sol) cannot lead.
+    lead::observe_model(&p.r.db, &p.me, Some("gpt-6.2-sol")).unwrap();
+    let block = p.r.build(&p.me, Mode::Interactive).unwrap();
+    assert!(block.contains(
+        "Next: this session's model does not lead. Report to the lead and work on the open task."
+    ));
+    let data = view(&p.r.keep, &p.r.db, ROOM, &p.me, Mode::Interactive, p.r.now)
+        .unwrap()
+        .unwrap();
+    assert_eq!(data.verdict, Verdict::NotEligible);
+
+    // Unknown Claude model (no usage file) cannot lead.
+    let unknown_claude = p.r.origin(Provider::Claude, "unknown-claude-0000");
+    store::explicit_join(&p.r.db, ROOM, &unknown_claude, Some(me_pid()), p.r.now).unwrap();
+    p.r.db
+        .note_presence(&unknown_claude.session, Mode::Interactive, true, p.r.now)
+        .unwrap();
+    let block2 = p.r.build(&unknown_claude, Mode::Interactive).unwrap();
+    assert!(block2.contains("Next: this session's model does not lead."));
+}
+
+#[test]
+fn brief_advises_taking_lead_for_codex_model_found_only_in_rollout() {
+    let r = Room::new();
+    let sid = "019b1234-5678-7000-8000-000000000002";
+    let me = r.origin(Provider::Codex, sid);
+    // Room::join would also record a model in bridge_session_models.
+    store::explicit_join(&r.db, ROOM, &me, Some(me_pid()), r.now - 5.).unwrap();
+    r.db.note_presence(sid, Mode::Interactive, true, r.now)
+        .unwrap();
+    r.task(&me, "CHECK1", "queued", "Check the build", 1.);
+    assert!(lead::identity::load(&r.db, &me).unwrap().model.is_none());
+
+    let sessions = r._tmp.path().join(".codex/sessions/2026/12/01");
+    fs::create_dir_all(&sessions).unwrap();
+    let meta = json!({"type": "session_meta", "payload": {"id": sid}});
+    let context =
+        json!({"type": "turn_context", "payload": {"model": "gpt-6.2-astra", "effort": "high"}});
+    fs::write(
+        sessions.join(format!("rollout-2026-12-01T16-00-00-{sid}.jsonl")),
+        format!("{meta}\n{context}\n"),
+    )
+    .unwrap();
+
+    let block = r
+        .build(&me, Mode::Interactive)
+        .expect("brief for open work");
+    assert!(
+        block.contains("Next: take. The lead is unassigned."),
+        "{block}"
+    );
+}
+
+#[test]
+fn between_turns_lead_renders_lease_end_and_term() {
+    crate::companion::recall::with_utc_dates(|| {
+        let mut v = sample_view();
+        let l = v.lead.as_mut().unwrap();
+        l.standing = Standing::BetweenTurns;
+        l.mode = Mode::Headless;
+        l.last_active = v.read_at - 300.;
+        l.lease_until = Some(v.read_at + 600.);
+        l.lease_source = Some("default: no published TTL".into());
+        l.term = Some(7);
+        let block = render(&v);
+        assert!(block.contains("between turns (headless), lease until"));
+        assert!(block.contains("15 min after its last request; default: no published TTL"));
+        assert!(block.contains("term 7"));
+    });
+}
+
+#[test]
+fn election_aware_brief_tells_non_winner_to_follow_better_candidate() {
+    let r = Room::new();
+    let repo_dir = r._tmp.path().join("real-repo");
+    fs::create_dir_all(&repo_dir).unwrap();
+    assert!(std::process::Command::new("git")
+        .args(["init", "-q"])
+        .arg(&repo_dir)
+        .status()
+        .unwrap()
+        .success());
+    fs::write(
+        r.keep.join("bridge.toml"),
+        include_str!("../../tests/fixtures/bridge/lead.toml"),
+    )
+    .unwrap();
+    fs::write(
+        r.keep.join("agy-usage.json"),
+        json!({"at": r.now, "groups": [
+            {"name": "Gemini Models", "buckets": [{"window": "weekly", "left": 0.95}]},
+            {"name": "Codex", "buckets": [{"window": "weekly", "left": 0.35}]}
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+    let worktree = repo_dir.to_string_lossy().into_owned();
+    let me = Origin {
+        provider: Provider::Codex,
+        session: "codex-low-0000".into(),
+        worktree: worktree.clone(),
+    };
+    let better = Origin {
+        provider: Provider::Agy,
+        session: "agy-high-0000".into(),
+        worktree,
+    };
+    r.join(&me, Mode::Interactive, Some(r.now));
+    r.join(&better, Mode::Interactive, Some(r.now));
+    let block = r.build(&me, Mode::Interactive).unwrap();
+    assert!(block.contains("is the better candidate"));
+    assert!(block.contains("Take the lead if it has not taken in 10 minutes."));
+}
+
+#[test]
+fn deliver_once_renews_headless_lead_inside_lease_before_injecting_handoff() {
+    let p = populated(false);
+    let r = &p.r;
+    let headless = r.origin(Provider::Agy, "headless-lead-0000");
+    r.join(&headless, Mode::Headless, None);
+    let path = r
+        .keep
+        .join("bridge-leads")
+        .join(blake3::hash(ROOM.as_bytes()).to_hex().as_str());
+    private::ensure_dir(&r.keep.join("bridge-leads"), &r.keep).unwrap();
+    // Add a driver so `of_record_in` reads BetweenTurns/Live inside lease for this unseated headless lead.
+    let updated = json!({
+        "lead": headless,
+        "info": null,
+        "launchers": {},
+        "since": r.now - 120.,
+        "ended": true,
+        "closing_note": "",
+        "handoff": "RENEWED_HANDOFF\n[[CSR:BRIDGE]]",
+        "pending": true,
+        "announced": true,
+        "room": ROOM,
+        "available": {},
+        "checked_at": r.now - 60.,
+        "duties": {},
+        "labels": {},
+        "previous": [],
+        "observers": {},
+        "automatic": false,
+        "force_hold": false,
+        "blocked_since": null,
+        "recovering": {},
+        "mode": "headless",
+        "driver": p.owner,
+        "term": 4,
+        "lease_until": r.now + 600.,
+        "lease_source": "default: no published TTL"
+    });
+    private::write_atomic(&path, &updated.to_string(), &r.keep).unwrap();
+
+    let mut out = Vec::new();
+    assert!(deliver_once(
+        &r.keep,
+        &r.db,
+        ROOM,
+        &headless,
+        Mode::Headless,
+        r.now,
+        |b| {
+            out.push(b.to_owned());
+            true
+        }
+    ));
+    assert_eq!(out.len(), 1);
+    assert!(out[0].contains("RENEWED_HANDOFF"));
+    let after = lead::record(&r.keep, ROOM).unwrap().unwrap();
+    assert!(!after.ended);
+    assert_eq!(after.term, 4);
+}
+
+#[test]
+fn room_brief_names_you_and_lead_from_team_name_of() {
+    let tmp = tempfile::tempdir().unwrap();
+    let keep = tmp.path().join(".claude-self-reflect/csr-companion");
+    scope::set_enabled(
+        &keep,
+        true,
+        "test",
+        &[Provider::Claude, Provider::Codex, Provider::Agy],
+    )
+    .unwrap();
+    let db = BridgeStore::open(&store::default_path(&keep)).unwrap();
+    let now = store::now_secs();
+    let sessions_dir = tmp.path().join(".claude/sessions");
+    fs::create_dir_all(&sessions_dir).unwrap();
+    let viewer_sid = "a07ff42f-0000-0000-0000-000000000001";
+    let lead_sid = "0c829848-0000-0000-0000-000000000002";
+    fs::write(
+        sessions_dir.join("1001.json"),
+        json!({"sessionId": viewer_sid, "name": "csr-engine-7c"}).to_string(),
+    )
+    .unwrap();
+    fs::write(
+        sessions_dir.join("1002.json"),
+        json!({"sessionId": lead_sid, "name": "csr-engine-3b"}).to_string(),
+    )
+    .unwrap();
+
+    let origin = |sid: &str| Origin {
+        provider: Provider::Claude,
+        session: sid.into(),
+        worktree: "/repo".into(),
+    };
+    let viewer = origin(viewer_sid);
+    let lead_origin = origin(lead_sid);
+    let (pid, start) = me_pid();
+    for o in [&lead_origin, &viewer] {
+        store::explicit_join(&db, ROOM, o, Some((pid, start)), now - 5.).unwrap();
+        db.note_presence(&o.session, Mode::Interactive, true, now - 5.)
+            .unwrap();
+    }
+    fs::create_dir_all(keep.join("usage")).unwrap();
+    fs::write(
+        keep.join("usage").join(format!("{lead_sid}.json")),
+        json!({"at": now, "model": {"id": "claude-opus-5-5"}}).to_string(),
+    )
+    .unwrap();
+
+    let rec = json!({
+        "lead": lead_origin, "info": null, "launchers": {}, "since": now - HOUR,
+        "ended": false, "closing_note": "", "handoff": "", "pending": false,
+        "announced": true, "room": ROOM, "available": {}, "checked_at": now - HOUR,
+        "duties": {}, "labels": {}, "previous": [], "observers": {}, "automatic": false,
+        "force_hold": false, "blocked_since": null, "recovering": {}, "mode": "interactive"
+    });
+    private::ensure_dir(&keep.join("bridge-leads"), &keep).unwrap();
+    let path = keep
+        .join("bridge-leads")
+        .join(blake3::hash(ROOM.as_bytes()).to_hex().as_str());
+    private::write_atomic(&path, &rec.to_string(), &keep).unwrap();
+
+    let block = build(&keep, &db, ROOM, &viewer, Mode::Interactive, now)
+        .unwrap()
+        .expect("a brief is due");
+    assert!(
+        block.contains("You: csr-engine-7c (Claude Code, a07ff42f), peer"),
+        "{block}"
+    );
+    assert!(
+        block.contains("Lead: csr-engine-3b (Claude Code Opus, 0c829848)"),
+        "{block}"
+    );
+    assert!(block.len() <= BRIEF_MAX_BYTES, "{} bytes", block.len());
+
+    let data = view(&keep, &db, ROOM, &viewer, Mode::Interactive, now)
+        .unwrap()
+        .unwrap();
+    let json = serde_json::to_value(&data).unwrap();
+    assert_eq!(json["you"]["name"], "csr-engine-7c");
+    assert_eq!(json["lead"]["name"], "csr-engine-3b");
+}
+
+#[test]
+fn room_brief_uses_claude_transcript_rename_when_no_registry_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let keep = tmp.path().join(".claude-self-reflect/csr-companion");
+    scope::set_enabled(
+        &keep,
+        true,
+        "test",
+        &[Provider::Claude, Provider::Codex, Provider::Agy],
+    )
+    .unwrap();
+    let db = BridgeStore::open(&store::default_path(&keep)).unwrap();
+    let now = store::now_secs();
+    let viewer_sid = "a07ff42f-0000-0000-0000-000000000001";
+    let peer_sid = "0c829848-0000-0000-0000-000000000002";
+
+    // No ~/.claude/sessions registry file; only the Claude transcript `/rename` entry exists.
+    let proj = tmp.path().join(".claude/projects/repo");
+    fs::create_dir_all(&proj).unwrap();
+    fs::write(
+        proj.join(format!("{viewer_sid}.jsonl")),
+        format!(
+            "{}\n",
+            json!({"type": "custom-title", "customTitle": "rename-from-transcript"})
+        ),
+    )
+    .unwrap();
+
+    let origin = |sid: &str| Origin {
+        provider: Provider::Claude,
+        session: sid.into(),
+        worktree: "/repo".into(),
+    };
+    let viewer = origin(viewer_sid);
+    let peer = origin(peer_sid);
+    let (pid, start) = me_pid();
+    for o in [&viewer, &peer] {
+        store::explicit_join(&db, ROOM, o, Some((pid, start)), now - 5.).unwrap();
+        db.note_presence(&o.session, Mode::Interactive, true, now - 5.)
+            .unwrap();
+    }
+    super::super::team::reset_transcript_counters();
+    let cold_block = build(&keep, &db, ROOM, &viewer, Mode::Interactive, now)
+        .unwrap()
+        .expect("a brief is due");
+    let (cold_walks, cold_reads, _) = super::super::team::transcript_counters();
+    assert_eq!(cold_walks, 0, "brief must never walk transcript dirs");
+    assert_eq!(cold_reads, 0, "cold brief must not read transcripts");
+    assert!(
+        cold_block.contains("You: claude-a07f (Claude Code, a07ff42f)"),
+        "cold brief without registry must fall back without walking: {cold_block}"
+    );
+
+    // Non-hook path populates the process cache once.
+    super::super::team::reset_transcript_counters();
+    assert_eq!(
+        super::super::team::claude_transcript_titles(&keep, viewer_sid),
+        (Some("rename-from-transcript".into()), None)
+    );
+    let (warm_walks, warm_reads, _) = super::super::team::transcript_counters();
+    assert_eq!(warm_walks, 1);
+    assert_eq!(warm_reads, 1);
+
+    // Warm hook brief uses the cached transcript rename without walking or reading.
+    super::super::team::reset_transcript_counters();
+    let data = view(&keep, &db, ROOM, &viewer, Mode::Interactive, now)
+        .unwrap()
+        .expect("brief view");
+    let block = render(&data);
+    let (hit_walks, hit_reads, _) = super::super::team::transcript_counters();
+    assert_eq!(hit_walks, 0, "warm brief must do zero directory walks");
+    assert_eq!(hit_reads, 0, "warm brief hit must do zero file reads");
+    assert!(
+        block.contains("You: rename-from-transcript (Claude Code, a07ff42f)"),
+        "warm brief must use cached transcript /rename when registry file is absent: {block}"
+    );
+}
+
+#[test]
+fn brief_take_verdict_with_cold_claude_peer_does_zero_transcript_walks() {
+    let tmp = tempfile::tempdir().unwrap();
+    let keep = tmp.path().join(".claude-self-reflect/csr-companion");
+    scope::set_enabled(
+        &keep,
+        true,
+        "test",
+        &[Provider::Claude, Provider::Codex, Provider::Agy],
+    )
+    .unwrap();
+    let db = BridgeStore::open(&store::default_path(&keep)).unwrap();
+    let now = store::now_secs();
+    let (pid, start) = me_pid();
+
+    // Eligible Codex viewer in a room with no lead -> Verdict::Take, which runs candidates::gather.
+    let me = Origin {
+        provider: Provider::Codex,
+        session: "codex-take-0001".into(),
+        worktree: "/repo".into(),
+    };
+    store::explicit_join(&db, ROOM, &me, Some((pid, start)), now - 5.).unwrap();
+    db.note_presence(&me.session, Mode::Interactive, true, now - 5.)
+        .unwrap();
+    lead::observe_model(&db, &me, Some("gpt-6.2-astra")).unwrap();
+
+    // Cold Claude peer with an uncached transcript rename and no registry file.
+    let peer_sid = "c01d0000-0000-0000-0000-000000000099";
+    let peer = Origin {
+        provider: Provider::Claude,
+        session: peer_sid.into(),
+        worktree: "/repo".into(),
+    };
+    store::explicit_join(&db, ROOM, &peer, Some((pid, start)), now - 5.).unwrap();
+    db.note_presence(&peer.session, Mode::Interactive, true, now - 5.)
+        .unwrap();
+    let proj = tmp.path().join(".claude/projects/repo");
+    fs::create_dir_all(&proj).unwrap();
+    fs::write(
+        proj.join(format!("{peer_sid}.jsonl")),
+        format!(
+            "{}\n",
+            json!({"type": "custom-title", "customTitle": "cold-peer-rename"})
+        ),
+    )
+    .unwrap();
+
+    super::super::team::reset_transcript_counters();
+    let data = view(&keep, &db, ROOM, &me, Mode::Interactive, now)
+        .unwrap()
+        .expect("brief view");
+    assert_eq!(data.verdict, Verdict::Take);
+    let (walks, reads, _) = super::super::team::transcript_counters();
+    assert_eq!(
+        walks, 0,
+        "Verdict::Take brief must never walk transcript dirs"
+    );
+    assert_eq!(
+        reads, 0,
+        "cold Verdict::Take brief must not read transcripts"
+    );
+}
+
+#[test]
+fn brief_take_verdict_with_gone_claude_lead_does_zero_transcript_walks() {
+    let r = Room::new();
+    let me = r.origin(Provider::Codex, "codex-take-0001");
+    r.join(&me, Mode::Interactive, Some(r.now));
+    let gone = r.origin(Provider::Claude, "c01d1000-0000-0000-0000-000000000099");
+    // Older records can lack a model and have no usage file.
+    r.record(&gone, true, false, "", "interactive");
+
+    super::super::team::reset_transcript_counters();
+    lead::identity::MODEL_TRANSCRIPT_WALKS.set(0);
+    let data = view(&r.keep, &r.db, ROOM, &me, Mode::Interactive, r.now)
+        .unwrap()
+        .expect("brief view");
+    assert_eq!(data.verdict, Verdict::Take);
+    let lead = data.lead.as_ref().expect("the gone lead is still shown");
+    assert_eq!(lead.standing, Standing::Gone);
+    assert_eq!(lead.who.label, "Claude Code");
+    assert!(render(&data).contains("Lead: claude-c01d (Claude Code, c01d1000), gone"));
+    assert_eq!(
+        lead::identity::MODEL_TRANSCRIPT_WALKS.get(),
+        0,
+        "rendering the gone lead must not discover a model transcript"
+    );
+    let (walks, reads, _) = super::super::team::transcript_counters();
+    assert_eq!(
+        walks, 0,
+        "rendering the gone lead must not find title transcripts"
+    );
+    assert_eq!(reads, 0, "rendering the gone lead must not read titles");
+}
+
+#[test]
+fn s4_review3_brief_room_name_falls_back_to_room_id_when_no_worktree_resolves() {
+    let r = Room::new();
+    let outside_a = r._tmp.path().join("outside-a");
+    let outside_b = r._tmp.path().join("outside-b");
+    fs::create_dir_all(&outside_a).unwrap();
+    fs::create_dir_all(&outside_b).unwrap();
+
+    // Parent enrolled and then left; two workers sit in non-git scratch folders.
+    let parent = Origin {
+        provider: Provider::Claude,
+        session: "parent".into(),
+        worktree: "/nonexistent/repo-a".into(),
+    };
+    r.join(&parent, Mode::Interactive, Some(r.now - 10.));
+    r.db.mark_session_left("parent", r.now - 2.).unwrap();
+
+    let w1 = Origin {
+        provider: Provider::Codex,
+        session: "w1".into(),
+        worktree: outside_a.to_string_lossy().into_owned(),
+    };
+    let w2 = Origin {
+        provider: Provider::Agy,
+        session: "w2".into(),
+        worktree: outside_b.to_string_lossy().into_owned(),
+    };
+    r.join(&w1, Mode::Headless, None);
+    r.join(&w2, Mode::Headless, None);
+
+    let block = build(&r.keep, &r.db, ROOM, &w1, Mode::Headless, r.now)
+        .unwrap()
+        .expect("room with two live workers gets a brief");
+    assert!(
+        block.contains(&format!("Room: {ROOM}.")),
+        "unresolvable room must fall back to room id {ROOM}, got:\n{block}"
+    );
+    assert!(
+        !block.contains("Room: outside-a."),
+        "must not print scratch folder basename, got:\n{block}"
+    );
+}
+
+#[test]
+fn brief_uses_cached_model_facts_for_candidates_and_the_live_lead() {
+    let r = Room::new();
+    let me = r.origin(Provider::Claude, "c01d2000-0000-0000-0000-000000000099");
+    r.join(&me, Mode::Interactive, Some(r.now));
+    r.join(
+        &r.origin(Provider::Codex, "codex-peer"),
+        Mode::Interactive,
+        None,
+    );
+    let project = r._tmp.path().join("projects/fixture");
+    fs::create_dir_all(&project).unwrap();
+    fs::write(
+        project.join(format!("{}.jsonl", me.session)),
+        json!({"type":"assistant","timestamp": r.now + 1., "message":{"model":"claude-haiku-5-5"}})
+            .to_string(),
+    )
+    .unwrap();
+    let brief = || {
+        view(&r.keep, &r.db, ROOM, &me, Mode::Interactive, r.now)
+            .unwrap()
+            .unwrap()
+    };
+    let walks = &lead::identity::MODEL_TRANSCRIPT_WALKS;
+    walks.set(0);
+    assert_eq!(brief().verdict, Verdict::Take);
+    assert_eq!(walks.get(), 0);
+
+    r.record(&me, false, false, "", "interactive");
+    assert_eq!(brief().lead.unwrap().who.label, "Claude Code (Opus)");
+    assert_eq!(walks.get(), 0);
+
+    assert_eq!(
+        lead::current_claude_model(&r.keep, &me.session).as_deref(),
+        Some("claude-haiku-5-5")
+    );
+    walks.set(0);
+    assert_eq!(brief().lead.unwrap().who.label, "Claude Code (Haiku)");
+    assert_eq!(walks.get(), 0);
 }

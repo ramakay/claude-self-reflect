@@ -38,7 +38,7 @@ pub fn attach_team(c: &mut Composition, paths: &Paths, sid: &str, s: &Value) {
     let mut members = std::mem::take(&mut c.bridge.team);
     match members.iter_mut().find(|m| m.you) {
         Some(me) => {
-            if me.name_source == "fallback" {
+            if matches!(me.name_source.as_str(), "fallback" | "dream") {
                 let solo = team::solo(&paths.home, viewer);
                 me.name = solo.name;
                 me.name_source = solo.name_source;
@@ -52,12 +52,16 @@ pub fn attach_team(c: &mut Composition, paths: &Paths, sid: &str, s: &Value) {
         None => {}
     }
     team::sort(&mut members);
+    crate::companion::work_name::attach(&paths.keep, &mut members, c.now);
     let item = team_item(&members);
     c.bridge.team = members;
     match c.bridge_items.iter_mut().find(|i| i["id"] == TEAM_ID) {
         Some(slot) => *slot = item,
         None => c.bridge_items.push(item),
     }
+    // "Where the work stands" rides the Bridge popup after the Team sheet: it reads the team's
+    // name for this session.
+    crate::companion::stands::attach(c, paths, sid, s);
 }
 
 /// The Team sheet: one section per session, lead first, `you` marked, the full id and the
@@ -72,9 +76,33 @@ pub fn team_view(item: &Value) -> View {
             } else {
                 format!(" · {}", m.model)
             };
+            let handle = if m.provider == "claude"
+                && !matches!(m.name_source.as_str(), "" | "registry" | "fallback")
+            {
+                let addr = m
+                    .send_name
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| {
+                        team::fallback_name(crate::bridge::item::Provider::Claude, &m.session)
+                    });
+                if !addr.is_empty() && addr != m.name {
+                    format!(" · {addr}")
+                } else {
+                    String::new()
+                }
+            } else {
+                String::new()
+            };
             let mut rows = vec![Row {
                 label: None,
-                text: format!("{}{model} · {} · {}", m.vendor(), m.ctx_label(), m.state),
+                text: format!(
+                    "{}{model}{handle} · {} · {}",
+                    m.vendor(),
+                    m.ctx_label(),
+                    m.state
+                ),
             }];
             let mut id = format!("id {}", m.session);
             if let Some(run) = &m.run {
@@ -100,7 +128,7 @@ pub fn team_view(item: &Value) -> View {
         .collect();
     View {
         kicker: format!(
-            "{} session{} · c copies every id",
+            "{} session{} · c copies addresses",
             members.len(),
             if members.len() == 1 { "" } else { "s" }
         ),

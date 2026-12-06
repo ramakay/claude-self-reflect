@@ -9,7 +9,7 @@
 
 use std::path::Path;
 
-use rusqlite::{params, Connection, OpenFlags};
+use rusqlite::params;
 use serde::{Deserialize, Serialize};
 
 use super::{BridgeNode, BridgeSnapshot};
@@ -36,21 +36,11 @@ pub(crate) fn load(db: &Path, room: &str, now: f64) -> Vec<BridgeTeam> {
     read(db, room, now).unwrap_or_default()
 }
 
-fn read(db: &Path, room: &str, now: f64) -> rusqlite::Result<Vec<BridgeTeam>> {
+fn read(db: &Path, room: &str, now: f64) -> anyhow::Result<Vec<BridgeTeam>> {
     if !db.exists() {
         return Ok(Vec::new());
     }
-    // Canonicalize the parent so macOS's /var alias does not trip SQLITE_OPEN_NOFOLLOW.
-    let (Some(parent), Some(name)) = (
-        db.parent().and_then(|p| p.canonicalize().ok()),
-        db.file_name(),
-    ) else {
-        return Ok(Vec::new());
-    };
-    let conn = Connection::open_with_flags(
-        parent.join(name),
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    )?;
+    let conn = crate::bridge::reader::Reader::open(db)?;
     conn.busy_timeout(crate::bridge::store::HOOK_BUSY)?;
     let mut tasks = conn.prepare(
         "SELECT r.run, t.summary, t.sender

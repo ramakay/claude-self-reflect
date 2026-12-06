@@ -1354,8 +1354,11 @@ impl ServerHandler for CsrServer {
             return Ok(CallToolResponse::Task(CreateTaskResult::new(task)));
         }
 
+        let meta = context.meta.clone();
         let tool_call = ToolCallContext::new(self, request, context);
-        let response = self.active_tool_router().call(tool_call).await?;
+        let router = self.active_tool_router();
+        let response =
+            crate::bridge::codex::host::with_request_meta(&meta, router.call(tool_call)).await?;
         Ok(match response {
             CallToolResponse::Complete(result) => CallToolResponse::Complete(
                 crate::binary_identity::append_binary_replaced_notice(result, binary_notice),

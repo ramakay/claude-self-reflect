@@ -506,6 +506,7 @@ fn popup_detail(card: ObsCard) -> Detail {
         bridge_recipient: None,
         lost,
         handed: None,
+        stands: None,
     }
 }
 

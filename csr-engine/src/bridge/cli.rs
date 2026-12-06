@@ -20,6 +20,9 @@ pub struct BridgeArgs {
 
 #[derive(Subcommand, Debug)]
 pub enum BridgeCmd {
+    /// Back up the bridge, stop the managed daemon and print its plist for restart.
+    #[command(hide = true)]
+    PrepareInstall,
     /// Verify an exact commit in a fresh Studio worktree and stamp its artifact.
     Verify {
         #[arg(long)]
@@ -161,6 +164,12 @@ fn keep_dir() -> PathBuf {
 pub fn run(args: &BridgeArgs) -> Result<()> {
     let keep = keep_dir();
     match &args.command {
+        BridgeCmd::PrepareInstall => {
+            if let Some(daemon) = crate::setup::install::prepare_install(&keep)? {
+                println!("{}", daemon.plist.display());
+            }
+            Ok(())
+        }
         BridgeCmd::Verify { tip } => super::verify::run(&keep, tip.as_deref()),
         BridgeCmd::Recipe {
             name,
@@ -279,6 +288,33 @@ fn run_room(keep: &std::path::Path, command: &RoomCmd) -> Result<()> {
 }
 
 fn run_status(keep: &std::path::Path, cwd: Option<&std::path::Path>, as_json: bool) -> Result<()> {
+    for (name, message) in [
+        (
+            "bridge-integrity-pending",
+            "Bridge integrity recovery is pending",
+        ),
+        (
+            "bridge.blocked",
+            "Bridge writes stopped after repeated SQLite errors",
+        ),
+    ] {
+        let marker = keep.join(name);
+        if marker.try_exists()? {
+            if as_json {
+                println!(
+                    "{}",
+                    json!({"state":"blocked","blocker":message,"file":marker})
+                );
+            } else {
+                println!("BLOCKER: {message}. See {}", marker.display());
+            }
+            return Ok(());
+        }
+    }
+    let integrity_notice = keep
+        .join("bridge-integrity-blocker.json")
+        .try_exists()?
+        .then_some("Bridge integrity recovery needs attention. A room notice is pending.");
     let enabled = scope::is_enabled(keep);
     let consent = scope::consent_state(keep);
     let kill_switched = scope::kill_switched();
@@ -293,14 +329,19 @@ fn run_status(keep: &std::path::Path, cwd: Option<&std::path::Path>, as_json: bo
         .and_then(|d| scope::resolve_room(d, Instant::now() + crate::process::GIT_TIMEOUT));
     let now = store::now_secs();
     let db_path = store::default_path(keep);
+    let capacity = super::capacity::read(None, keep, now);
     let agy = if crate::companion::agy::enabled() {
         crate::companion::paths::read_json(&keep.join(crate::companion::agy::FILE))
     } else {
         serde_json::Value::Null
     };
 
-    let (sessions, items, pending, stop_blocks, room_peers) = if db_path.exists() {
-        let store = BridgeStore::open(&db_path)?;
+    let store = if db_path.exists() {
+        Some(BridgeStore::open_read_only(&db_path)?)
+    } else {
+        None
+    };
+    let (sessions, items, pending, stop_blocks, room_peers) = if let Some(store) = &store {
         let (s, i, p) = store.summary_stats(now)?;
         let sb = store.total_stop_blocks(None)?;
         let peers = match &room {
@@ -317,8 +358,59 @@ fn run_status(keep: &std::path::Path, cwd: Option<&std::path::Path>, as_json: bo
         Err(error) => return Err(error.into()),
     };
 
+    let (lead_view, lead_rec, seat_rec) = if let Some((r, _)) = &room {
+        let rec = super::lead::record(keep, r).ok().flatten();
+        let seat = super::lead::seat::read(keep, r).ok().flatten();
+        let view = rec.as_ref().and_then(|rec| {
+            store
+                .as_ref()
+                .and_then(|db| super::standing::of_record_in(keep, db, r, rec, now).ok())
+        });
+        (view, rec, seat)
+    } else {
+        (None, None, None)
+    };
+
+    let lead_json = lead_rec.as_ref().map(|rec| {
+        let standing = lead_view.as_ref().map(|v| v.standing);
+        let term = lead_view.as_ref().map_or(rec.term, |v| v.term);
+        let label = lead_view
+            .as_ref()
+            .map(|v| v.label.clone())
+            .or_else(|| rec.info.as_ref().map(|i| i.label.clone()))
+            .unwrap_or_else(|| super::lead::label(rec.lead.provider, None));
+        json!({
+            "session": rec.lead.session,
+            "provider": rec.lead.provider,
+            "label": label,
+            "standing": standing,
+            "mode": lead_view.as_ref().map(|v| v.mode).or(rec.mode),
+            "term": term,
+            "lease_until": rec.lease_until,
+            "lease_source": rec.lease_source,
+            "last_election": rec.election,
+        })
+    });
+    let seat_json = seat_rec.as_ref().map(|s| {
+        let wakes_1h = s
+            .wakes
+            .iter()
+            .filter(|&&ts| ts <= now && now - ts < 3600.0)
+            .count();
+        json!({
+            "lane": s.lane,
+            "run": s.run,
+            "conversation": s.conversation,
+            "term": s.term,
+            "last_wake": s.last_wake,
+            "wakes_last_hour": wakes_1h,
+            "paused": s.paused,
+            "pause_reason": s.pause_reason,
+        })
+    });
+
     if as_json {
-        let out = json!({
+        let mut out = json!({
             "enabled": enabled,
             "consent": consent,
             "kill_switched": kill_switched,
@@ -332,9 +424,18 @@ fn run_status(keep: &std::path::Path, cwd: Option<&std::path::Path>, as_json: bo
             "stop_blocks": stop_blocks,
             "db_bytes": db_bytes,
             "agy": agy,
+            "claude_models": capacity,
+            "lead": lead_json,
+            "seat": seat_json,
         });
+        if let Some(notice) = integrity_notice {
+            out["integrity_notice"] = json!(notice);
+        }
         println!("{}", serde_json::to_string_pretty(&out)?);
     } else {
+        if let Some(notice) = integrity_notice {
+            println!("BLOCKER: {notice}");
+        }
         println!(
             "CSR live bridge: {} (kill_switch={})",
             if enabled { "on" } else { "off" },
@@ -348,10 +449,75 @@ fn run_status(keep: &std::path::Path, cwd: Option<&std::path::Path>, as_json: bo
             _ => println!("Auto lead hand-off: off (setup can turn it on)"),
         }
         println!("  vendors: {}", scope::vendor_disclosure(&vendors));
+        if let Some(line) = capacity.line() {
+            println!("  {line}");
+        }
+        if let Some(advice) = capacity.advice() {
+            println!("  {advice}");
+        }
         if let Some((r, w)) = &room {
             println!("  room: {r} ({w}) — {room_peers} active peer(s)");
         } else {
             println!("  room: none (not inside a git repository or a named folder)");
+        }
+        if let Some(rec) = &lead_rec {
+            let label = lead_view
+                .as_ref()
+                .map(|v| v.label.as_str())
+                .or_else(|| rec.info.as_ref().map(|i| i.label.as_str()))
+                .unwrap_or("unknown");
+            let standing_str = match lead_view.as_ref().map(|v| v.standing) {
+                Some(super::standing::Standing::Live) => "live",
+                Some(super::standing::Standing::BetweenTurns) => "between turns",
+                Some(super::standing::Standing::Gone) => "gone",
+                None if rec.ended => "ended",
+                None => "live",
+            };
+            let term = lead_view.as_ref().map_or(rec.term, |v| v.term);
+            let term_part = if term > 0 {
+                format!(", term {term}")
+            } else {
+                String::new()
+            };
+            let lease_part = if lead_view
+                .as_ref()
+                .is_some_and(|v| v.standing == super::standing::Standing::BetweenTurns)
+            {
+                rec.lease_until
+                    .and_then(super::gates::pacific_time_at)
+                    .map(|t| format!(", lease until {t}"))
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+            println!("  lead: {label} ({standing_str}{term_part}{lease_part})");
+            if let Some(elec) = &rec.election {
+                println!("  last election: {}", elec.reason);
+            }
+        }
+        if let Some(s) = &seat_rec {
+            let wakes_1h = s
+                .wakes
+                .iter()
+                .filter(|&&ts| ts <= now && now - ts < 3600.0)
+                .count();
+            let last_wake_str = if s.last_wake > 0.0 {
+                super::gates::pacific_time_at(s.last_wake).unwrap_or_else(|| "unknown".into())
+            } else {
+                "never".into()
+            };
+            let pause_part = if s.paused {
+                format!(
+                    ", paused ({})",
+                    s.pause_reason.as_deref().unwrap_or("manual/cap")
+                )
+            } else {
+                String::new()
+            };
+            println!(
+                "  lead seat: {} (run {}, term {}, last wake {}, {} wake(s) in last hour{})",
+                s.lane, s.run, s.term, last_wake_str, wakes_1h, pause_part
+            );
         }
         println!(
             "  store: {sessions} active session(s), {items} item(s), {pending} pending, {stop_blocks} stop block(s)"

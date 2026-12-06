@@ -387,7 +387,7 @@ fn format_dream_summary(
     let Some(last_run) = dream.last_daemon_run.as_deref() else {
         return format!(
             "☾ dreaming: never run ({} witnesses ledgered)",
-            dream.witnesses_ledgered
+            dream.witnesses_ledgered.unwrap_or(0)
         );
     };
 
@@ -434,7 +434,7 @@ mod tests {
                 reinstated: 3,
             },
             demoted_symbols: 3,
-            witnesses_ledgered: 17,
+            witnesses_ledgered: Some(17),
             ancestry_cached_conversations: 9,
             last_daemon_run: Some("2026-08-06T10:00:00Z".into()),
             next_due: Some("2026-08-06T18:00:00Z".into()),
@@ -460,7 +460,7 @@ mod tests {
     #[test]
     fn dream_summary_reports_never_run_with_witness_count() {
         let dream = DreamStatus {
-            witnesses_ledgered: 17,
+            witnesses_ledgered: Some(17),
             ..DreamStatus::default()
         };
 
@@ -468,5 +468,19 @@ mod tests {
             format_dream_summary(&dream, now()),
             "☾ dreaming: never run (17 witnesses ledgered)"
         );
+    }
+
+    #[test]
+    fn the_witness_count_is_a_number_when_counted_and_null_when_not() {
+        let json = |count| {
+            let dream = DreamStatus {
+                witnesses_ledgered: count,
+                ..DreamStatus::default()
+            };
+            serde_json::to_value(&dream).unwrap()["witnesses_ledgered"].clone()
+        };
+        assert_eq!(json(Some(710_492)), 710_492);
+        assert!(json(None).is_null());
+        assert!(DreamStatus::default().witnesses_ledgered.is_none());
     }
 }

@@ -31,19 +31,47 @@ fn viewer_peer(b: &BridgeSnapshot) -> Option<usize> {
     b.card.room_viewer_index().filter(|i| *i != hub_index(b))
 }
 
-pub(crate) fn node_center(b: &BridgeSnapshot, top: f32, index: usize) -> (f32, f32) {
+fn hub_branch_extra(b: &BridgeSnapshot, mode: children::BranchMode) -> f32 {
+    b.card.nodes.get(hub_index(b)).map_or(0., |hub| {
+        ROUTING_ROW * children::branch_line_count(b, hub, mode) as f32
+    })
+}
+
+fn peer_branch_extra(b: &BridgeSnapshot, mode: children::BranchMode) -> f32 {
+    let hub = hub_index(b);
+    let max_rows = b
+        .card
+        .nodes
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| *i != hub)
+        .map(|(_, node)| children::branch_line_count(b, node, mode))
+        .max()
+        .unwrap_or(0);
+    ROUTING_ROW * max_rows as f32
+}
+
+pub(crate) fn node_center_with(
+    b: &BridgeSnapshot,
+    top: f32,
+    index: usize,
+    mode: children::BranchMode,
+) -> (f32, f32) {
     let hub = hub_index(b);
     if index == hub {
         (IX + IW / 2., top + HUB_Y)
     } else {
         let column = index - usize::from(index > hub);
         let width = IW / (b.card.nodes.len() - 1) as f32;
-        (IX + width * (column as f32 + 0.5), top + PEER_Y)
+        (
+            IX + width * (column as f32 + 0.5),
+            top + PEER_Y + hub_branch_extra(b, mode),
+        )
     }
 }
 
-pub(crate) fn bus_y(top: f32) -> f32 {
-    top + BUS_Y
+pub(crate) fn bus_y_with(b: &BridgeSnapshot, top: f32, mode: children::BranchMode) -> f32 {
+    top + BUS_Y + hub_branch_extra(b, mode)
 }
 
 /// A `Harness (Model)` label that does not fit its column draws the model word alone (`Fable`,
@@ -105,6 +133,63 @@ fn with_kind(words: &Option<(String, String)>, line: String) -> String {
         Some((_, kind)) => format!("{kind} · {line}"),
         None => line,
     }
+}
+
+/// Fit a peer's router-map subline into `max_w`. When the peer has subagents, keep `N sub`
+/// visible: drop `N bg` first, then drop the model word, before falling back to `N sub`.
+fn fit_peer_subline(
+    f: &Fonts,
+    b: &BridgeSnapshot,
+    peer: &BridgeNode,
+    words: &Option<(String, String)>,
+    base_sub: &str,
+    style: St,
+    max_w: f32,
+) -> String {
+    let with_words = match (words, whose(peer)) {
+        (Some(_), _) => with_kind(words, base_sub.to_owned()),
+        (None, Some(id)) if base_sub.is_empty() => id,
+        (None, Some(id)) => format!("{base_sub} · {id}"),
+        (None, None) => base_sub.to_owned(),
+    };
+    let full = children::with_count(b, peer, with_words.clone());
+    if f.width(&full, style) <= max_w {
+        return full;
+    }
+    let subs = children::count(b, peer);
+    if subs == 0 {
+        return f.fit(&full, style, max_w);
+    }
+    let sub_tag = format!("{subs} sub");
+    let join = |head: &str| {
+        if head.is_empty() {
+            sub_tag.clone()
+        } else {
+            format!("{head} · {sub_tag}")
+        }
+    };
+    let no_bg = join(&with_words);
+    if f.width(&no_bg, style) <= max_w {
+        return no_bg;
+    }
+    let no_model_head = match (words, whose(peer)) {
+        (Some((_, kind)), _) => {
+            let vendor = kind.split(" · ").next().unwrap_or(kind);
+            if base_sub.is_empty() {
+                vendor.to_owned()
+            } else {
+                format!("{vendor} · {base_sub}")
+            }
+        }
+        (None, Some(id)) if base_sub.is_empty() => id,
+        (None, Some(id)) => format!("{base_sub} · {id}"),
+        (None, None) => base_sub.to_owned(),
+    };
+    let no_model = join(&no_model_head);
+    if f.width(&no_model, style) <= max_w {
+        return no_model;
+    }
+    f.fit(&sub_tag, style, max_w)
 }
 
 #[derive(Clone, Debug)]
@@ -270,9 +355,120 @@ pub(super) fn detail_blocks(b: &BridgeSnapshot, now: f64) -> Vec<DetailBlock> {
     blocks.into_iter().map(|(_, block)| block).collect()
 }
 
-pub(super) fn map_height(b: &BridgeSnapshot) -> f32 {
+fn is_cluster_continuation(chars: &[char], idx: usize) -> bool {
+    if idx == 0 || idx >= chars.len() {
+        return false;
+    }
+    let prev = chars[idx - 1];
+    let c = chars[idx];
+    if prev == '\u{200D}' || c == '\u{200D}' {
+        return true;
+    }
+    if ('\u{1F1E6}'..='\u{1F1FF}').contains(&c) {
+        let ri_before = chars[..idx]
+            .iter()
+            .rev()
+            .take_while(|&&ch| ('\u{1F1E6}'..='\u{1F1FF}').contains(&ch))
+            .count();
+        return ri_before % 2 == 1;
+    }
+    ('\u{0300}'..='\u{036F}').contains(&c)
+        || ('\u{1AB0}'..='\u{1AFF}').contains(&c)
+        || ('\u{1DC0}'..='\u{1DFF}').contains(&c)
+        || ('\u{20D0}'..='\u{20FF}').contains(&c)
+        || ('\u{FE00}'..='\u{FE0F}').contains(&c)
+        || ('\u{FE20}'..='\u{FE2F}').contains(&c)
+        || ('\u{3099}'..='\u{309A}').contains(&c)
+        || ('\u{1F3FB}'..='\u{1F3FF}').contains(&c)
+        || ('\u{E0020}'..='\u{E007F}').contains(&c)
+        || ('\u{E0100}'..='\u{E01EF}').contains(&c)
+}
+
+fn fit_grapheme_safe(f: &Fonts, s: &str, st: St, maxw: f32) -> String {
+    if f.width(s, st) <= maxw {
+        return s.to_owned();
+    }
+    let words: Vec<&str> = s.split(' ').collect();
+    for k in (1..words.len()).rev() {
+        let mut t = words[..k].join(" ");
+        t = t
+            .trim_end_matches([' ', ',', '.', '(', ':', ';', '\u{b7}'])
+            .to_string();
+        t.push('\u{2026}');
+        if f.width(&t, st) <= maxw {
+            return t;
+        }
+    }
+    let chars: Vec<char> = s.chars().collect();
+    for cut in (1..chars.len()).rev() {
+        if is_cluster_continuation(&chars, cut) {
+            continue;
+        }
+        let mut t: String = chars[..cut].iter().collect();
+        t = t
+            .trim_end_matches([' ', ',', '.', '(', '\u{b7}'])
+            .to_string();
+        t.push('\u{2026}');
+        if f.width(&t, st) <= maxw {
+            return t;
+        }
+    }
+    "\u{2026}".to_owned()
+}
+
+fn fit_branch_line(f: &Fonts, branch: &children::MapBranch, style: St, max_w: f32) -> String {
+    match branch {
+        children::MapBranch::Summary(text) => fit_grapheme_safe(f, text, style, max_w),
+        children::MapBranch::Child { model, desc, age } => {
+            let fit_model_only = || {
+                let base = format!("└ {model} · {age}");
+                if f.width(&base, style) <= max_w {
+                    return base;
+                }
+                let prefix = "└ ";
+                let suffix = format!(" · {age}");
+                let avail_m = max_w - f.width(prefix, style) - f.width(&suffix, style);
+                if avail_m >= f.width("\u{2026}", style) {
+                    let cut = fit_grapheme_safe(f, model, style, avail_m);
+                    let cand = format!("{prefix}{cut}{suffix}");
+                    if f.width(&cand, style) <= max_w {
+                        return cand;
+                    }
+                }
+                let no_prefix = format!("└ {age}");
+                if f.width(&no_prefix, style) <= max_w {
+                    no_prefix
+                } else {
+                    age.clone()
+                }
+            };
+            if desc.is_empty() {
+                return fit_model_only();
+            }
+            let head = format!("└ {model} · ");
+            let tail = format!(" · {age}");
+            let fixed = f.width(&head, style) + f.width(&tail, style);
+            let avail = max_w - fixed;
+            if avail < f.width("\u{2026}", style) {
+                fit_model_only()
+            } else if fixed + f.width(desc, style) <= max_w {
+                format!("{head}{desc}{tail}")
+            } else {
+                let cut_desc = fit_grapheme_safe(f, desc, style, avail);
+                let cand = format!("{head}{cut_desc}{tail}");
+                if f.width(&cand, style) <= max_w {
+                    cand
+                } else {
+                    fit_model_only()
+                }
+            }
+        }
+    }
+}
+
+pub(super) fn map_height_with(b: &BridgeSnapshot, mode: children::BranchMode) -> f32 {
     if b.card.nodes.len() <= 1 {
-        SINGLE_MAP_H
+        SINGLE_MAP_H + hub_branch_extra(b, mode)
     } else {
         let has_peer_routing = b.card.nodes.iter().enumerate().any(|(index, node)| {
             index != hub_index(b) && (node.routing_rank.is_some() || node.routing_reason.is_some())
@@ -285,6 +481,8 @@ pub(super) fn map_height(b: &BridgeSnapshot) -> f32 {
             } else {
                 0.
             }
+            + hub_branch_extra(b, mode)
+            + peer_branch_extra(b, mode)
     }
 }
 
@@ -294,6 +492,7 @@ pub(super) fn draw_router_map(
     b: &BridgeSnapshot,
     y: f32,
     now: f64,
+    mode: children::BranchMode,
     t: &Tokens,
 ) -> f32 {
     if b.card.nodes.is_empty() {
@@ -310,7 +509,7 @@ pub(super) fn draw_router_map(
         .filter(|(i, _)| *i != hub_idx)
         .collect();
 
-    let (hub_x, hub_y) = node_center(b, y, hub_idx);
+    let (hub_x, hub_y) = node_center_with(b, y, hub_idx, mode);
     let hub_ink = bridge_card::color(hub.lane, t);
     let cap_bold = sans(theme::row_caption_size(), t.bold);
     let cap_med = sans(theme::row_caption_size(), t.medium);
@@ -389,26 +588,39 @@ pub(super) fn draw_router_map(
             A::M,
         );
     }
+    let mut hub_branch_y = hub_y + if two_lines { 62. } else { 49. };
+    for branch in children::branch_rows(b, hub, now, mode) {
+        canvas.text(
+            f,
+            &fit_branch_line(f, &branch, cap_reg, IW - 24.),
+            hub_x,
+            hub_branch_y,
+            cap_reg,
+            t.quiet,
+            A::M,
+        );
+        hub_branch_y += ROUTING_ROW;
+    }
     if peers.is_empty() {
-        return SINGLE_MAP_H;
+        return map_height_with(b, mode);
     }
 
-    let bus_y = bus_y(y);
+    let bus_y = bus_y_with(b, y, mode);
     let count = peers.len();
     let col_w = IW / count as f32;
     let max_w = (col_w - 6.).max(24.);
 
-    let stem_y = hub_y + if two_lines { 51. } else { 38. };
+    let stem_y = hub_y + if two_lines { 51. } else { 38. } + hub_branch_extra(b, mode);
     canvas.line(hub_x, stem_y, hub_x, bus_y, 1.5, t.track);
-    let first_px = node_center(b, y, peers[0].0).0;
-    let last_px = node_center(b, y, peers[count - 1].0).0;
+    let first_px = node_center_with(b, y, peers[0].0, mode).0;
+    let last_px = node_center_with(b, y, peers[count - 1].0, mode).0;
     if count > 1 {
         canvas.line(first_px, bus_y, last_px, bus_y, 1.5, t.track);
     }
 
     let total_nodes = b.card.nodes.len();
     for (orig_idx, peer) in peers {
-        let (px, peer_y) = node_center(b, y, orig_idx);
+        let (px, peer_y) = node_center_with(b, y, orig_idx, mode);
         let ink = bridge_card::color(peer.lane, t);
         canvas.line(px, bus_y, px, peer_y - 18., 1.5, t.track);
         canvas.rrect(
@@ -453,18 +665,12 @@ pub(super) fn draw_router_map(
         let sub =
             bridge_card::node_subline(peer, orig_idx + 1 == total_nodes, b.card.folded_nodes, true);
         let peer_status = bridge_card::uses_peer_status(b, peer);
-        let (sub, style, color) = if sub.is_empty() && !peer_status {
+        let (base_sub, style, color) = if sub.is_empty() && !peer_status {
             (bridge_card::legacy_state_line(peer, now), cap_reg, t.quiet)
         } else {
             (sub, cap_med, ink)
         };
-        let sub = match (&words, whose(peer)) {
-            (Some(_), _) => with_kind(&words, sub),
-            (None, Some(id)) if sub.is_empty() => id,
-            (None, Some(id)) => format!("{sub} · {id}"),
-            (None, None) => sub,
-        };
-        let sub = children::with_count(b, peer, sub);
+        let sub = fit_peer_subline(f, b, peer, &words, &base_sub, style, max_w);
         let mut next_y = peer_y + if peer_status { 49. } else { 50. };
         if viewer == Some(orig_idx) {
             // The viewer is a child here, not the root: say where it is.
@@ -472,15 +678,7 @@ pub(super) fn draw_router_map(
             next_y += ROUTING_ROW;
         }
         if !sub.is_empty() {
-            canvas.text(
-                f,
-                &f.fit(&sub, cap_med, max_w),
-                px,
-                next_y,
-                style,
-                color,
-                A::M,
-            );
+            canvas.text(f, &sub, px, next_y, style, color, A::M);
             next_y += ROUTING_ROW;
         }
         if let Some(route) = bridge_card::routing_line(b, peer) {
@@ -512,8 +710,20 @@ pub(super) fn draw_router_map(
             );
             next_y += ROUTING_ROW;
         }
+        for branch in children::branch_rows(b, peer, now, mode) {
+            canvas.text(
+                f,
+                &fit_branch_line(f, &branch, cap_reg, max_w),
+                px,
+                next_y,
+                cap_reg,
+                t.quiet,
+                A::M,
+            );
+            next_y += ROUTING_ROW;
+        }
     }
-    map_height(b)
+    map_height_with(b, mode)
 }
 
 /// `Claude Code (Opus) · subagent · <description>` on the left, `working · 12m` on the right.

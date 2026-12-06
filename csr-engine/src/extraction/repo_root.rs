@@ -242,7 +242,17 @@ pub fn git_place_cached(dir: &Path, deadline: std::time::Instant) -> Option<GitP
     let place = git_place(dir, deadline);
     let now = std::time::Instant::now();
     if now < deadline {
-        place_cache().put(dir, now, place.clone());
+        // A pane uses the physical toplevel returned by git. Remember it when
+        // the lookup used another spelling of the same directory (e.g. /var
+        // and /private/var), so its first frame needn't launch git again.
+        let same_root = place.as_ref().filter(|p| {
+            dir != p.toplevel && dir.canonicalize().is_ok_and(|path| path == p.toplevel)
+        });
+        let mut cache = place_cache();
+        if let Some(root) = same_root {
+            cache.put(&root.toplevel, now, place.clone());
+        }
+        cache.put(dir, now, place.clone());
     }
     place
 }
@@ -362,6 +372,22 @@ mod tests {
             git_place_cached(&repo, soon()),
             first,
             "a hit spawns no git"
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn resolving_a_toplevel_alias_warms_the_physical_pane_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir(&repo).unwrap();
+        assert!(git(&["init", "-q"], &repo));
+        let alias = tmp.path().join("alias");
+        std::os::unix::fs::symlink(&repo, &alias).unwrap();
+        let place = git_place_cached(&alias, soon()).unwrap();
+        assert_eq!(
+            git_place_cached(&place.toplevel, std::time::Instant::now()),
+            Some(place)
         );
     }
 

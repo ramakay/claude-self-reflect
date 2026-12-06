@@ -27,6 +27,9 @@ pub enum KeyNote {
 pub struct Credit {
     /// `credit.json` less the ledger since its date. A ledger estimate, not an account balance.
     pub left: f64,
+    /// The credit `credit.json` records, the base `left` is counted down from.
+    #[serde(default)]
+    pub amount: Option<f64>,
     /// Workers running now, and the most they may still spend (the sum of their caps).
     pub active: usize,
     pub running_caps: f64,
@@ -43,6 +46,216 @@ pub struct Credit {
     /// Ledger spend counted for UTC days the cost API has not returned yet: (label, dollars), "today" or "on MM-DD".
     #[serde(default)]
     pub ledger_added: Vec<(String, f64)>,
+    /// The ledger rows since local midnight.
+    #[serde(default)]
+    pub today: f64,
+    /// No API source is set up: the row says how to set one up, and nothing else is real.
+    #[serde(default)]
+    pub unconfigured: bool,
+    /// The Console wallet, when the daemon read one (`console_balance`).
+    #[serde(default)]
+    pub console: ConsoleNote,
+    /// The account's own limits as the last 1-token read gave them (`bridge::api_limits`), one
+    /// row each, the first the heading ("Account limits, read 2 h ago on ..."). The API detail
+    /// shows them. Empty when no read exists.
+    #[serde(default)]
+    pub limits: Vec<String>,
+}
+
+/// What the Console reading gives the API block: the wallet in dollars (it replaces the ledger's
+/// `left`), the rest of its words (`incl. promo $5.00 · Acme · 12 min old`), and the one thing
+/// the user must do, when a state needs it. All empty with no Console reading.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ConsoleNote {
+    pub dollars: Option<f64>,
+    pub detail: Option<String>,
+    pub needs: Option<String>,
+}
+
+impl ConsoleNote {
+    pub fn of(r: &super::console_balance::Reading) -> ConsoleNote {
+        use super::console_balance::{State, SETUP};
+        let detail = r
+            .words()
+            .map(|w| {
+                w.split(" \u{b7} ")
+                    .skip(1)
+                    .collect::<Vec<_>>()
+                    .join(" \u{b7} ")
+            })
+            .filter(|d| !d.is_empty());
+        let needs = match r.state {
+            State::Expired => Some(format!("Console session expired. Run: {SETUP}")),
+            State::NoBilling => Some(format!(
+                "This Console member cannot see billing. Use a member with the Billing role. Then run: {SETUP}"
+            )),
+            State::OrgMissing => Some(format!("Console organization not found. Run: {SETUP}")),
+            // An ask that failed and no figure young enough to show: the old figure is not shown.
+            State::Offline if r.figure().is_none() => {
+                Some(format!("Console balance did not answer. Run: {SETUP}"))
+            }
+            _ => None,
+        };
+        ConsoleNote {
+            dollars: r.dollars(),
+            detail,
+            needs,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Monthly {
+    pub spend: Option<f64>,
+    pub tier_cap: Option<f64>,
+    pub configured_cap: bool,
+    pub configured_tier: Option<String>,
+    pub configured_auto_reload: Option<bool>,
+    pub reset: NaiveDate,
+    pub has_report: bool,
+    pub ledger_estimate: bool,
+    pub stale: Option<f64>,
+}
+
+impl Monthly {
+    /// Whether anything real backs the month: a figure, a report, or the owner's account file.
+    pub fn has_data(&self) -> bool {
+        self.spend.is_some()
+            || self.has_report
+            || self.tier_cap.is_some()
+            || self.configured_tier.is_some()
+            || self.configured_auto_reload.is_some()
+    }
+    pub fn row(&self) -> String {
+        let mut row = match self.spend {
+            Some(spend) => format!("API month ${spend:.2} spent"),
+            None => "API month spend unavailable".into(),
+        };
+        if let Some(cap) = self.tier_cap {
+            let source = if self.configured_cap {
+                "configured"
+            } else {
+                "Anthropic"
+            };
+            row.push_str(&format!(" · ${cap:.2} tier cap ({source})"));
+        } else {
+            row.push_str(" · tier cap unavailable");
+        }
+        if let Some(tier) = &self.configured_tier {
+            row.push_str(&format!(" · {tier} tier (configured)"));
+        }
+        row.push_str(&format!(
+            " · resets {} 00:00 UTC",
+            self.reset.format("%b %-d")
+        ));
+        if self.ledger_estimate {
+            row.push_str(if self.has_report {
+                " · includes ledger estimate"
+            } else {
+                " · ledger estimate"
+            });
+        }
+        if let Some(age) = self.stale {
+            row.push_str(&format!(" · report as of {}", ago(age)));
+        }
+        row
+    }
+
+    pub fn billing_row(&self) -> &'static str {
+        match self.configured_auto_reload {
+            Some(true) => "API auto-reload on (configured)",
+            Some(false) => "API auto-reload off (configured)",
+            None => "API auto-reload unknown · Claude Console Billing",
+        }
+    }
+}
+
+/// Optional owner-provided Console observations in `api-account.json`. The admin cost report
+/// remains the source for spend, and the spend-limit API takes precedence for a published cap.
+#[derive(Default, serde::Deserialize)]
+struct AccountSnapshot {
+    tier: Option<String>,
+    monthly_tier_cap_usd: Option<f64>,
+    auto_reload: Option<bool>,
+}
+
+fn read_account(home: &Path) -> AccountSnapshot {
+    let path = home.join(".claude-self-reflect/api-account.json");
+    std::fs::read(path)
+        .ok()
+        .and_then(|raw| serde_json::from_slice(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn with_account(mut month: Monthly, account: AccountSnapshot) -> Monthly {
+    month.configured_tier = account.tier.filter(|tier| {
+        !tier.trim().is_empty()
+            && tier.len() <= 32
+            && tier
+                .bytes()
+                .all(|ch| ch.is_ascii_alphanumeric() || b" -_".contains(&ch))
+    });
+    if month.tier_cap.is_none() {
+        month.tier_cap = account
+            .monthly_tier_cap_usd
+            .filter(|cap| cap.is_finite() && *cap >= 0.);
+        month.configured_cap = month.tier_cap.is_some();
+    }
+    month.configured_auto_reload = account.auto_reload;
+    month
+}
+
+#[derive(Default)]
+pub struct Usage {
+    pub credit: Option<Credit>,
+    pub monthly: Option<Monthly>,
+}
+
+impl Usage {
+    /// Hand the card its data: the credit, the month, and the "no source" note when it applies.
+    pub fn write_into(&self, data: &mut Value) {
+        data["api_credit"] = serde_json::json!(self.credit);
+        data["monthly_api"] = serde_json::json!(self.monthly);
+    }
+}
+
+/// The API rows of the Usage card. With no API source set up: the one pointer line, or nothing;
+/// never "unavailable" rows for a user who has no API account here.
+pub fn rows(credit: Option<&Credit>, monthly: Option<&Monthly>) -> Vec<String> {
+    let mut rows = Vec::new();
+    match credit {
+        Some(credit) if credit.unconfigured => return vec![credit.row()],
+        Some(credit) => {
+            rows.push(credit.row());
+            rows.extend(credit.lane_row());
+        }
+        None if monthly.is_some_and(Monthly::has_data) => {
+            rows.push("API credit balance unavailable".into());
+        }
+        None => return rows,
+    }
+    if let Some(month) = monthly {
+        rows.push(month.row());
+        rows.push(month.billing_row().into());
+    }
+    rows
+}
+
+/// Whether the card should point to the setup step: nothing backs the month, and the admin
+/// cost cache was written and found no admin key. Before the first fetch lands it cannot tell.
+fn nothing_set_up(monthly: Option<&Monthly>, admin: Option<&super::admin_cost::State>) -> bool {
+    !monthly.is_some_and(Monthly::has_data)
+        && admin.is_some_and(|s| *s == super::admin_cost::State::Missing)
+}
+
+/// The note for a screen with no credit, no admin key and no API key source anywhere.
+fn unconfigured(home: &Path) -> Option<Credit> {
+    let keep = home.join(".claude-self-reflect/csr-companion");
+    let source = super::api_setup::has_source(&crate::bridge::api_source::security_bin(), &keep);
+    (!source).then(|| Credit {
+        unconfigured: true,
+        ..Default::default()
+    })
 }
 
 /// The folder the runner keeps its files in: `$API_LANES_HOME`, else `~/.agents/api-lanes`.
@@ -88,26 +301,43 @@ fn alive(pid: i64) -> bool {
 /// amount in it): then the pane says nothing about it.
 pub fn read_in<Tz: TimeZone>(dir: &Path, now: f64, tz: &Tz) -> Option<Credit> {
     let credit = read_json(&dir.join("credit.json"))?;
-    let amount = credit["amount"].as_f64().filter(|a| *a != 0.)?;
+    let ledger = std::fs::read_to_string(dir.join("ledger.jsonl")).ok();
+    credit_from_ledger(dir, now, tz, &credit, ledger.as_deref().unwrap_or_default())
+}
+
+fn credit_from_ledger<Tz: TimeZone>(
+    dir: &Path,
+    now: f64,
+    tz: &Tz,
+    credit: &Value,
+    ledger: &str,
+) -> Option<Credit> {
+    let amount = credit["amount"].as_f64().filter(|a| *a > 0.)?;
     let from = credit["since"]
         .as_str()
         .filter(|s| !s.is_empty())
         .and_then(|s| since(s, tz))
         .unwrap_or(0.);
-    let (mut spent, mut week) = (0., 0.);
-    for line in std::fs::read_to_string(dir.join("ledger.jsonl"))
-        .unwrap_or_default()
-        .lines()
-    {
+    let midnight = tz
+        .timestamp_opt(now as i64, 0)
+        .single()
+        .and_then(|t| t.date_naive().and_hms_opt(0, 0, 0))
+        .and_then(|d| tz.from_local_datetime(&d).earliest())
+        .map_or(now, |t| t.timestamp() as f64);
+    let (mut spent, mut week, mut today) = (0., 0., 0.);
+    for line in ledger.lines() {
         let Ok(row) = serde_json::from_str::<Value>(line) else {
             continue;
         };
         let at = row["ts"].as_f64().unwrap_or(0.);
         let cost = row["cost"].as_f64().unwrap_or(0.);
-        if at >= from {
+        if at >= from && at <= now {
             spent += cost;
         }
-        if at >= now - 7. * 86400. {
+        if at >= midnight && at <= now {
+            today += cost;
+        }
+        if at >= now - 7. * 86400. && at <= now {
             week += cost;
         }
     }
@@ -141,9 +371,11 @@ pub fn read_in<Tz: TimeZone>(dir: &Path, now: f64, tz: &Tz) -> Option<Credit> {
     }
     Some(Credit {
         left: amount - spent,
+        amount: Some(amount),
         active,
         running_caps,
         week,
+        today,
         ..Default::default()
     })
 }
@@ -152,34 +384,74 @@ pub fn read(dir: &Path, now: f64) -> Option<Credit> {
     read_in(dir, now, &Local)
 }
 
-/// [`read`], with real Anthropic spend from the admin cost cache in place of the ledger's when
-/// the key allows it, and the key's state either way. A stale cache starts a fetch on a thread;
-/// this call only ever reads the cache.
-pub fn read_live(dir: &Path, home: &Path, now: f64) -> Option<Credit> {
-    use super::admin_cost as ac;
-    let mut credit = read(dir, now)?;
-    if !ac::enabled() {
-        return Some(credit);
+/// Read the credit ledger and the current month's API spend. A stale cache starts a fetch on a
+/// background thread, so the pane can render the latest local values immediately.
+pub fn read_live(dir: &Path, home: &Path, now: f64) -> Usage {
+    let mut usage = read_live_spend(dir, home, now);
+    // The Console wallet, when the daemon read one, is the credit left; its states that need the
+    // user ride along for the Needs you strip. The pane only reads the cache.
+    if let Some(credit) = usage.credit.as_mut().filter(|c| !c.unconfigured) {
+        credit.console = ConsoleNote::of(&super::console_balance::read(home, now));
+        if let Some(dollars) = credit.console.dollars {
+            credit.left = dollars;
+        }
+        let keep = home.join(".claude-self-reflect/csr-companion");
+        credit.limits = crate::bridge::api_limits::read(&keep)
+            .map(|l| l.rows(now))
+            .unwrap_or_default();
     }
-    let file = read_json(&dir.join("credit.json"))?;
-    let amount = file["amount"].as_f64()?;
-    let since = file["since"]
-        .as_str()
-        .and_then(ac::since_date)
-        .unwrap_or_else(|| {
-            DateTime::from_timestamp(now as i64, 0)
-                .map_or_else(Default::default, |t| t.date_naive())
-                - chrono::Duration::days(30)
-        });
-    let from = ac::wanted_from(since, now);
+    usage
+}
+
+fn read_live_spend(dir: &Path, home: &Path, now: f64) -> Usage {
+    use super::admin_cost as ac;
+    let file = read_json(&dir.join("credit.json")).unwrap_or_default();
+    let ledger = std::fs::read_to_string(dir.join("ledger.jsonl")).ok();
+    let mut credit = credit_from_ledger(
+        dir,
+        now,
+        &Local,
+        &file,
+        ledger.as_deref().unwrap_or_default(),
+    );
+    let by_day = ledger.as_deref().map(ac::ledger_by_day);
+    let account = read_account(home);
+    if !ac::enabled() {
+        return Usage {
+            credit,
+            monthly: ac::monthly(None, now, by_day.as_ref()).map(|m| with_account(m, account)),
+        };
+    }
+    let since = file["since"].as_str().and_then(ac::since_date);
+    let month = ac::month_start(now).to_string();
+    let from = since
+        .map(|from| ac::wanted_from(from, now))
+        .unwrap_or_else(|| month.clone())
+        .min(month);
     let cache = ac::load(&ac::cache_path(home));
     if !cache.as_ref().is_some_and(|c| ac::fresh(c, &from, now)) {
         ac::spawn_refresh(home.to_owned(), from, now);
     }
-    let ledger =
-        ac::ledger_by_day(&std::fs::read_to_string(dir.join("ledger.jsonl")).unwrap_or_default());
-    ac::apply(&mut credit, cache.as_ref(), amount, since, now, &ledger);
-    Some(credit)
+    if let (Some(credit), Some(amount), Some(since)) =
+        (credit.as_mut(), file["amount"].as_f64(), since)
+    {
+        ac::apply(
+            credit,
+            cache.as_ref(),
+            amount,
+            since,
+            now,
+            by_day.as_ref().unwrap_or(&Default::default()),
+        );
+    }
+    let monthly =
+        ac::monthly(cache.as_ref(), now, by_day.as_ref()).map(|m| with_account(m, account));
+    let credit = credit.or_else(|| {
+        nothing_set_up(monthly.as_ref(), cache.as_ref().map(|c| &c.state))
+            .then(|| unconfigured(home))
+            .flatten()
+    });
+    Usage { credit, monthly }
 }
 
 impl Credit {
@@ -203,6 +475,12 @@ impl Credit {
     /// The row under the limit bars: what is left, where the figure comes from, and (when the
     /// Anthropic admin key is not giving real spend) what to tell Claude.
     pub fn row(&self) -> String {
+        if self.unconfigured {
+            return format!(
+                "API lanes: no key set up \u{b7} run {}",
+                crate::bridge::api_source::SETUP
+            );
+        }
         let left = self.left.max(0.);
         let mut out = match &self.key {
             KeyNote::Unchecked => format!("API credit ${left:.2} left by ledger"),
@@ -252,6 +530,25 @@ impl Credit {
             out.push_str(" \u{b7} 2 keychain entries; using the admin one");
         }
         out
+    }
+    /// The API lane's own line: what it spent today and in seven days (the ledger's rows), and
+    /// the workers running now with the most they may still spend. `None` when no source is set.
+    pub fn lane_row(&self) -> Option<String> {
+        if self.unconfigured {
+            return None;
+        }
+        let running = match self.active {
+            0 => "no workers running".to_owned(),
+            n => format!(
+                "{n} worker{} running (up to ${:.2})",
+                if n == 1 { "" } else { "s" },
+                self.running_caps
+            ),
+        };
+        Some(format!(
+            "API lane \u{b7} ${:.2} spent today \u{b7} ${:.2} in 7 days \u{b7} {running}",
+            self.today, self.week
+        ))
     }
     /// The usage headline when the credit runs out soon: its words and its colour. Amber from
     /// under three days, red from under one.
@@ -310,6 +607,131 @@ mod tests {
             fs::copy(fixture().join(f), d.path().join(f)).unwrap();
         }
         d
+    }
+
+    #[test]
+    fn the_lane_row_gives_today_the_week_and_the_running_workers_with_their_caps() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path();
+        fs::write(
+            p.join("credit.json"),
+            r#"{"amount": 50, "since": "2020-01-01"}"#,
+        )
+        .unwrap();
+        let rows = [(NOW - 100., 2.), (NOW - 2. * 86400., 3.)];
+        let ledger: String = rows
+            .iter()
+            .map(|(ts, cost)| format!("{{\"ts\":{ts},\"cost\":{cost}}}\n"))
+            .collect();
+        fs::write(p.join("ledger.jsonl"), ledger).unwrap();
+        let idle = read_in(p, NOW, &Utc).unwrap();
+        assert_eq!((idle.today, idle.week), (2., 5.));
+        assert_eq!(
+            idle.lane_row().unwrap(),
+            "API lane \u{b7} $2.00 spent today \u{b7} $5.00 in 7 days \u{b7} no workers running"
+        );
+        fs::create_dir_all(p.join("live")).unwrap();
+        let live = format!(
+            "{{\"run\":\"x\",\"pid\":{},\"workers\":{{\"a\":{{\"state\":\"running\",\"cap\":4}},\"b\":{{\"state\":\"running\",\"cap\":1.5}}}}}}",
+            std::process::id()
+        );
+        fs::write(p.join("live/x.json"), live).unwrap();
+        let busy = read_in(p, NOW, &Utc).unwrap();
+        assert!(busy
+            .lane_row()
+            .unwrap()
+            .ends_with("2 workers running (up to $5.50)"));
+        assert!(busy.row().contains("left by ledger"));
+    }
+
+    fn month(spend: Option<f64>) -> Monthly {
+        Monthly {
+            spend,
+            tier_cap: None,
+            configured_cap: false,
+            configured_tier: None,
+            configured_auto_reload: None,
+            reset: NaiveDate::from_ymd_opt(2026, 12, 1).unwrap(),
+            has_report: false,
+            ledger_estimate: spend.is_some(),
+            stale: None,
+        }
+    }
+
+    #[test]
+    fn a_user_with_no_api_source_gets_the_pointer_or_nothing_never_unavailable_rows() {
+        // An empty home: no credit.json, no ledger, no account file.
+        let home = tempfile::tempdir().unwrap();
+        let usage = read_live(&home.path().join("api-lanes"), home.path(), NOW);
+        assert!(rows(usage.credit.as_ref(), usage.monthly.as_ref()).is_empty());
+        let empty = month(None);
+        assert!(rows(None, Some(&empty)).is_empty());
+        let pointer = Credit {
+            unconfigured: true,
+            ..Default::default()
+        };
+        assert_eq!(rows(Some(&pointer), Some(&empty)), vec![pointer.row()]);
+        // Month spend with no credit.json (an admin key, or ledger rows) keeps its rows.
+        let spent = rows(None, Some(&month(Some(4.))));
+        assert_eq!(spent.len(), 3);
+        assert_eq!(spent[0], "API credit balance unavailable");
+        assert!(spent[1].starts_with("API month $4.00 spent"));
+    }
+
+    #[test]
+    fn the_pointer_waits_until_the_admin_cache_finds_no_admin_key() {
+        use crate::companion::admin_cost::State;
+        let empty = month(None);
+        assert!(nothing_set_up(Some(&empty), Some(&State::Missing)));
+        assert!(nothing_set_up(None, Some(&State::Missing)));
+        assert!(!nothing_set_up(Some(&empty), None));
+        assert!(!nothing_set_up(Some(&empty), Some(&State::Offline)));
+        assert!(!nothing_set_up(Some(&empty), Some(&State::Connected)));
+        assert!(!nothing_set_up(
+            Some(&month(Some(1.))),
+            Some(&State::Missing)
+        ));
+    }
+
+    #[test]
+    fn a_screen_with_no_api_source_points_to_the_setup_step_and_has_no_lane_row() {
+        let none = Credit {
+            unconfigured: true,
+            ..Default::default()
+        };
+        assert!(none.row().contains("csr-engine companion api setup"));
+        assert_eq!(none.lane_row(), None);
+        assert_eq!(none.headline(), None);
+    }
+
+    #[test]
+    fn account_snapshot_is_an_optional_labelled_fallback() {
+        let home = tempfile::tempdir().unwrap();
+        let ledger = home.path().join("api-lanes");
+        let use_without = read_live(&ledger, home.path(), NOW).monthly.unwrap();
+        assert!(use_without.tier_cap.is_none());
+        assert_eq!(
+            use_without.billing_row(),
+            "API auto-reload unknown · Claude Console Billing"
+        );
+        let config = home.path().join(".claude-self-reflect");
+        fs::create_dir(&config).unwrap();
+        fs::write(
+            config.join("api-account.json"),
+            r#"{"tier":"Build","monthly_tier_cap_usd":975.25,"auto_reload":false}"#,
+        )
+        .unwrap();
+        let configured = read_live(&ledger, home.path(), NOW).monthly.unwrap();
+        assert_eq!(configured.tier_cap, Some(975.25));
+        assert!(configured.configured_cap);
+        assert!(configured.row().contains("Build tier (configured)"));
+        assert_eq!(configured.billing_row(), "API auto-reload off (configured)");
+
+        let mut provider_month = use_without;
+        provider_month.tier_cap = Some(500.);
+        let merged = with_account(provider_month, read_account(home.path()));
+        assert_eq!(merged.tier_cap, Some(500.));
+        assert!(!merged.configured_cap);
     }
 
     #[test]
@@ -497,6 +919,103 @@ mod tests {
         )
         .unwrap();
         assert_eq!(read_in(d.path(), NOW, &Utc).unwrap().left, 300. - 1.25);
+    }
+
+    #[test]
+    fn the_console_reading_gives_the_wallet_and_the_states_that_need_the_user() {
+        use super::super::console_balance::{Balance, Reading, State, SETUP};
+        let r = |state, age: Option<f64>, balance: bool| Reading {
+            state,
+            org: "Acme".into(),
+            balance: balance.then(|| Balance {
+                minor: 1842,
+                exponent: 2,
+                currency: "USD".into(),
+                promo_minor: 500,
+            }),
+            age,
+        };
+        let ok = ConsoleNote::of(&r(State::Connected, Some(60.), true));
+        assert_eq!(ok.dollars, Some(18.42));
+        assert_eq!(ok.detail.as_deref(), Some("incl. promo $5.00 \u{b7} Acme"));
+        assert_eq!(ok.needs, None);
+        let expired = ConsoleNote::of(&r(State::Expired, None, false));
+        assert_eq!(expired.dollars, None);
+        assert_eq!(
+            expired.needs,
+            Some(format!("Console session expired. Run: {SETUP}"))
+        );
+        // A failed ask with a young figure shows it with its age and asks nothing of the user;
+        // with an old figure it shows nothing and says so.
+        let young = ConsoleNote::of(&r(State::Offline, Some(720.), true));
+        assert!(young.needs.is_none() && young.dollars == Some(18.42));
+        assert!(young.detail.unwrap().ends_with("12 min old"));
+        let old = ConsoleNote::of(&r(State::Offline, Some(4000.), true));
+        assert!(old.dollars.is_none() && old.needs.unwrap().ends_with(SETUP));
+        assert_eq!(ConsoleNote::of(&Reading::default()), ConsoleNote::default());
+    }
+
+    #[test]
+    fn the_live_read_puts_the_wallet_and_the_account_limits_on_the_credit() {
+        use super::super::console_balance::{self as cb, Balance, Cache, Pin, State};
+        use crate::bridge::api_limits::{self, Limit, Limits};
+        let home = tempfile::tempdir().unwrap();
+        let lanes = home.path().join("api-lanes");
+        fs::create_dir_all(&lanes).unwrap();
+        fs::write(
+            lanes.join("credit.json"),
+            r#"{"amount": 200, "since": "2020-01-01"}"#,
+        )
+        .unwrap();
+        // No Console reading and no limits read yet: the ledger's credit, no wallet, no rows.
+        let plain = read_live(&lanes, home.path(), NOW).credit.unwrap();
+        assert_eq!(plain.console, ConsoleNote::default());
+        assert!(plain.limits.is_empty());
+        assert_eq!(plain.left, 200.);
+        let pin = Pin {
+            uuid: "org-1".into(),
+            name: "Acme".into(),
+        };
+        cb::save_pin(home.path(), &pin).unwrap();
+        cb::write_cache(
+            home.path(),
+            &Cache {
+                attempted_at: NOW - 60.,
+                fetched_at: NOW - 60.,
+                state: State::Connected,
+                org_uuid: "org-1".into(),
+                org_name: "Acme".into(),
+                balance: Some(Balance {
+                    minor: 1842,
+                    exponent: 2,
+                    currency: "USD".into(),
+                    promo_minor: 0,
+                }),
+            },
+        )
+        .unwrap();
+        let keep = home.path().join(".claude-self-reflect/csr-companion");
+        let one = Limit {
+            limit: Some(4_000),
+            remaining: None,
+            reset: None,
+        };
+        api_limits::record(
+            &keep,
+            &Limits {
+                at: NOW - 7_200.,
+                model: "claude-haiku-5-5".into(),
+                requests: one,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let credit = read_live(&lanes, home.path(), NOW).credit.unwrap();
+        assert_eq!(credit.left, 18.42);
+        assert_eq!(credit.console.dollars, Some(18.42));
+        assert_eq!(credit.limits.len(), 2);
+        assert!(credit.limits[0].starts_with("Account limits, read 2 h ago"));
+        assert_eq!(credit.limits[1], "Requests 4,000");
     }
 
     #[test]

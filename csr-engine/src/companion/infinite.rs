@@ -88,7 +88,8 @@ pub fn infinite_info(paths: &Paths, sid: &str, now: f64, s: &Value) -> Value {
             &s["summary_sizes"],
         ) {
             story = json!(made.text);
-            tally = json!({"by_csr": made.by_csr, "by_you": made.by_you, "payback": made.payback});
+            tally = json!({"by_csr": made.by_csr, "by_you": made.by_you, "payback": made.payback,
+                "gross": made.gross, "cost": made.cost});
         }
         // the card reads the two newest summaries, which hold what the window learnt
         let summaries = array(&s["summaries"]);

@@ -15,8 +15,8 @@ use super::store::{self, SessionRecord};
 
 #[path = "routing_tasks.rs"]
 mod tasks;
-pub(crate) use tasks::open_tasks;
 use tasks::Task;
+pub(crate) use tasks::{open_tasks, visible_open_task_count};
 
 const MAX_STORED_GATE_AGE: f64 = 3600.;
 const ACTIVE_SESSION_AGE: f64 = 300.;
@@ -382,6 +382,10 @@ fn gate_block(
             .then(|| left.map_or_else(|| format!("{name} blocked"), quota)),
             None if *on_unknown == Unknown::Block => Some(format!("{name} unknown")),
             None => None,
+        },
+        Gate::Credit { min_left_usd } => match super::api_lane::credit_floor(now) {
+            Some(left) => (left < *min_left_usd).then(|| format!("credit ${left:.0}")),
+            None => Some("credit unknown".into()),
         },
         Gate::BuilderFree { .. } => match stored_gate(room_runs, name, now) {
             Some((false, _)) => None,

@@ -1925,8 +1925,8 @@ fn bridge_page_keeps_edits_asks_replies_and_their_details_in_turns_at_35x30() {
             main_m
                 .text_runs
                 .iter()
-                .any(|r| r.4.contains("agents ·") && r.4.contains("for Claude")),
-            "{theme:?}: home Bridge card must show agents and addressed unread: {:?}",
+                .any(|r| r.4.starts_with("Claude 0 · Codex 0") && r.4.contains("for Claude")),
+            "{theme:?}: home Bridge card must show the counts and addressed unread: {:?}",
             main_m.text_runs
         );
         assert!(

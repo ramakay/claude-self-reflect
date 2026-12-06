@@ -2,6 +2,26 @@ use super::*;
 use serde_json::json;
 use std::time::{Duration, Instant};
 
+/// A delivery check right after an earlier hook released its locks. A child forked by another
+/// test thread holds a copy of a flock until it execs (see `try_lock_briefly`), so a free lock
+/// can read busy for a moment on Linux; the handoff stays pending for the next hook. Retry an
+/// attempt that wrote nothing and is not `done`, for up to 250 ms. `hook` sets the flag when it
+/// writes; `done` is false only for the busy answer.
+pub(super) fn next_hook<T>(
+    mut hook: impl FnMut(&std::cell::Cell<bool>) -> T,
+    done: impl Fn(&T) -> bool,
+) -> T {
+    let deadline = Instant::now() + Duration::from_millis(250);
+    loop {
+        let wrote = std::cell::Cell::new(false);
+        let out = hook(&wrote);
+        if done(&out) || wrote.get() || Instant::now() >= deadline {
+            return out;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 struct Room {
     _tmp: tempfile::TempDir,
     repo: PathBuf,
@@ -119,6 +139,7 @@ impl Room {
             self.now,
         )
         .unwrap();
+        observe_model(&self.db, &origin, Some("gemini-4-neon-high")).unwrap();
         (
             BoundCaller {
                 room: self.key.clone(),
@@ -218,14 +239,37 @@ fn recent_heartbeat_keeps_an_old_turn_active() {
     assert!(r.idle().is_err(), "recent heartbeat must refuse takeover");
 }
 #[test]
-fn delivery_is_persisted_before_the_hook_emits_bytes() {
+fn manual_take_claims_before_output_and_restores_pending_on_a_failed_flush() {
+    // Manual take claims the term under the room lock before it prints; a failed flush
+    // restores pending for the same live term, a successful one leaves it cleared.
     let r = Room::new();
-    let mut saw_pending = false;
-    assert!(inject(&r.keep, &r.key, &r.lead, |_| {
-        saw_pending = record(&r.keep, &r.key).unwrap().unwrap().pending;
-        true
+    let (caller, chain) = r.taker();
+    let deliver = |flush| {
+        take_and_deliver(&r.keep, &r.projects, &r.db, &caller, &chain, true, |_| {
+            assert!(!record(&r.keep, &r.key).unwrap().unwrap().pending);
+            flush
+        })
+        .unwrap()
+    };
+    assert!(!deliver(false));
+    assert!(record(&r.keep, &r.key).unwrap().unwrap().pending);
+    assert!(deliver(true));
+    assert!(!record(&r.keep, &r.key).unwrap().unwrap().pending);
+}
+
+#[test]
+fn a_claim_is_persisted_before_the_hook_writes() {
+    let r = Room::new();
+    let mut saw_pending = None;
+    assert!(!inject(&r.keep, &r.key, &r.lead, |_| {
+        saw_pending = Some(record(&r.keep, &r.key).unwrap().unwrap().pending);
+        false
     }));
-    assert!(!saw_pending);
+    assert_eq!(saw_pending, Some(false));
+    assert!(!inject(&r.keep, &r.key, &r.lead, |_| panic!(
+        "claimed term replayed"
+    )));
+    assert!(!record(&r.keep, &r.key).unwrap().unwrap().pending);
 }
 
 #[test]
@@ -262,10 +306,14 @@ fn a_later_worker_question_arrives_once_in_the_pending_handoff() {
     let original = record(&r.keep, &r.key).unwrap().unwrap().handoff;
     assert!(!original.contains("Which locale?"));
     let mut delivered = String::new();
-    assert!(inject(&r.keep, &r.key, &r.lead, |s| {
-        delivered = s.into();
-        true
-    }));
+    let hook = |w: &std::cell::Cell<bool>| {
+        inject(&r.keep, &r.key, &r.lead, |s| {
+            w.set(true);
+            delivered = s.into();
+            true
+        })
+    };
+    assert!(next_hook(hook, |sent| *sent));
     assert!(delivered.contains(&original));
     assert_eq!(delivered.matches("Which locale?").count(), 1);
     assert!(!inject(&r.keep, &r.key, &r.lead, |_| panic!(
@@ -375,7 +423,7 @@ fn write_callback_is_refused_if_the_recorded_actor_changed() {
     current.launchers.insert(run.id.clone(), run.lead.clone());
     save(&r.keep, &r.key, &current).unwrap();
     let mut wrote = false;
-    let result = super::super::run_cli::with_write_authority(&r.keep, &run.id, &r.lead, |_| {
+    let result = super::super::run_cli::with_write_authority(&r.keep, &run.id, &r.lead, |_, _| {
         wrote = true;
         Ok(())
     });
@@ -751,9 +799,12 @@ fn a_usage_alias_never_stands_over_the_transcript_or_alone() {
     );
     let p = r.projects.join("fixture");
     fs::create_dir_all(&p).unwrap();
+    let ts_older = chrono::DateTime::from_timestamp((r.now - 60.) as i64, 0)
+        .unwrap()
+        .to_rfc3339();
     fs::write(
         p.join(format!("{}.jsonl", r.lead.session)),
-        assistant_line("claude-fable-5-2"),
+        json!({"type":"assistant","timestamp":ts_older,"message":{"role":"assistant","model":"claude-fable-5-2","content":[]}}).to_string() + "\n",
     )
     .unwrap();
     assert_eq!(

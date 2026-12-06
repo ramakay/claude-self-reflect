@@ -240,7 +240,8 @@ fn agent_timeline_rows(status: &str, quiet: f64, done: bool) -> Vec<String> {
         threads: true,
         ..Open::default()
     };
-    page_text_rows(&c, 100, 40, open)
+    page_text_rows_tagged(&c, 100, 40, open)
+        .0
         .into_iter()
         .filter(|l| l.contains("Scan the repo"))
         .collect()
@@ -839,11 +840,11 @@ fn the_dashboard_reads_top_to_bottom_in_words_at_every_size_and_theme() {
                         .contains("120k of 1M (12%)"),
                     "{at}"
                 );
-                assert!(d.context_head.as_deref().unwrap().contains("880k free"));
+                assert!(d.context_head.as_deref().unwrap().contains("880k left"));
                 let row = d.csr_row.as_deref().expect("a CSR row");
                 assert!(
                     row.starts_with(
-                        "Self-Reflect this session: 2 compactions · ~851k tokens saved (est.)"
+                        "Self-Reflect this session: 2 compactions · 851k* tokens saved"
                     ),
                     "{at}: {row}"
                 );
@@ -998,7 +999,7 @@ fn the_csr_row_drops_each_part_that_has_no_data() {
     // card's width the last part (the share of the weekly limit) is the one that gives way; it
     // shows whenever the row has room for it (below). The rows are a third larger now, so at
     // this width the recalls part gives way too, and the rows below check it with the room.
-    for part in ["2 compactions", "~851k tokens saved (est.)"] {
+    for part in ["2 compactions", "851k* tokens saved"] {
         assert!(all.contains(part), "{all}");
     }
     let no_tally = row(&|c| c.tally = Value::Null).unwrap();
@@ -1018,7 +1019,7 @@ fn the_csr_row_drops_each_part_that_has_no_data() {
     })
     .unwrap();
     assert!(
-        only_share.contains("≈0.4% of Claude's week"),
+        only_share.contains("0.4%* of Claude's week"),
         "{only_share}"
     );
     let none = row(&|c| {
@@ -1060,7 +1061,12 @@ fn every_admin_key_state_fits_its_credit_row_inside_the_card_at_every_size() {
         if name == "ledger" {
             credit.ledger_added = vec![("on 10-27".into(), 3.), ("today".into(), 14.4)];
         }
-        let row = credit.row();
+        let source = if credit.key == KeyNote::Connected {
+            "by cost API"
+        } else {
+            "by ledger"
+        };
+        let row = format!("API lanes $231.76 left \u{b7} {source}");
         c.credit = Some(credit);
         // Every size in the dark theme, and the narrowest in the light one.
         for (theme, size) in [
@@ -1070,11 +1076,10 @@ fn every_admin_key_state_fits_its_credit_row_inside_the_card_at_every_size() {
             (Theme::Light, DASH_SIZES[0]),
         ] {
             let (d, m) = dash_of(&c, size, theme, usage(false));
-            assert_eq!(
-                d.credit_row.as_deref(),
-                Some(row.as_str()),
-                "{name} {size:?}"
-            );
+            // The title row is never dropped; the admin key's words are not on the card.
+            let shown = d.credit_row.unwrap_or_default();
+            assert!(shown.starts_with(&row), "{name} {size:?}");
+            assert!(!shown.contains("Admin key"), "{name} {size:?}");
             let (top, h) = m.figure_region;
             assert!(
                 top + h <= m.height,
@@ -1089,15 +1094,17 @@ fn every_admin_key_state_fits_its_credit_row_inside_the_card_at_every_size() {
 }
 
 #[test]
-fn the_api_credit_row_sits_under_the_limit_bars_and_says_it_is_by_ledger() {
+fn the_api_lanes_block_says_what_is_left_by_ledger_and_when_it_runs_out() {
     let mut c = dash_composition("ok");
     c.credit = Some(credit_of(188.25, 21.75, 0, 0.));
     for theme in [Theme::Dark, Theme::Light] {
         for size in DASH_SIZES {
             let (d, m) = dash_of(&c, size, theme, usage(false));
-            assert_eq!(
-                d.credit_row.as_deref(),
-                Some("API credit $188.25 left by ledger \u{b7} about 61 days at this week's pace ($3.11/day)"),
+            let row = d.credit_row.clone().unwrap_or_default();
+            // The fit may drop the figures row on a short pane; the title row stays.
+            assert!(
+                row == "API lanes $188.25 left \u{b7} by ledger Today $0.00 \u{b7} 7 days $21.75 \u{b7} runs out in 61 d*"
+                    || row == "API lanes $188.25 left \u{b7} by ledger",
                 "{theme:?} {size:?}"
             );
             // Plenty of credit: the headline is still the limits'.
@@ -1111,7 +1118,7 @@ fn the_api_credit_row_sits_under_the_limit_bars_and_says_it_is_by_ledger() {
     let (d, _) = dash_of(&c, DASH_SIZES[1], Theme::Dark, usage(false));
     let row = d.credit_row.unwrap();
     assert!(
-        row.contains("about 1 day at") && row.ends_with("up to $12.00 still running"),
+        row.contains("2 running, up to $12") && row.ends_with("runs out in 1 d*"),
         "{row}"
     );
 }
@@ -1166,7 +1173,7 @@ fn no_credit_on_record_no_row_and_no_spend_in_a_week_no_days_figure() {
     let (d, _) = dash_of(&idle, DASH_SIZES[1], Theme::Dark, usage(false));
     assert_eq!(
         d.credit_row.as_deref(),
-        Some("API credit $29.23 left by ledger \u{b7} no spend in 7 days")
+        Some("API lanes $29.23 left \u{b7} by ledger Today $0.00 \u{b7} 7 days $0.00")
     );
     assert!(
         d.headline.unwrap().0.starts_with("On track."),
@@ -1194,9 +1201,9 @@ fn csr_this_session_is_a_ring_to_each_measured_value_with_its_words_under_it() {
                 rings,
                 [
                     ("2", "2 compactions"),
-                    ("~851k", "~851k tokens saved (est.)"),
+                    ("851k*", "851k* tokens saved"),
                     ("4", "4 recalls used"),
-                    ("0.4%", "≈0.4% of Claude's week (est.)"),
+                    ("0.4%*", "0.4%* of Claude's week"),
                 ],
                 "{at}"
             );

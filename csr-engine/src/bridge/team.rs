@@ -9,11 +9,14 @@
 //!   SendMessage address, which `/rename` updates). The file is not in the public docs, so it is
 //!   read defensively: a file that parses but has no `sessionId` or `name` is a miss
 //!   (`aux_schema_miss:cc_session_name`). Then the transcript's `/rename` title, then its
-//!   ai-title (the pane passes both for its own session), then `claude-<id[:4]>`.
+//!   ai-title (the pane passes both for its own session), then a dreamer-given session name
+//!   (`<keep>/session-names/<sid>.json`), then `claude-<id[:4]>`.
 //! - Codex: `~/.codex/session_index.jsonl` `thread_name` by `id`, the newest line winning (Codex
-//!   appends a line per rename), then `codex-<id[:4]>`.
+//!   appends a line per rename), then a dreamer-given session name, then `codex-<id[-4:]>` (a
+//!   UUIDv7 starts with the clock).
 //! - agy: `~/.gemini/antigravity-cli/conversation_summaries.db` `title`, then `agent_name`, by
-//!   `conversation_id`, opened read-only; then `neon-<id[:4]>`. An empty string is no name.
+//!   `conversation_id`, opened read-only; then a dreamer-given session name, then
+//!   `neon-<id[:4]>`. An empty string is no name.
 //!
 //! Every reader takes the home folder from the caller (never `dirs::home_dir()`), keeps what it
 //! read in a process-wide cache keyed by the file's modified time, and never fails: what cannot
@@ -36,6 +39,10 @@ const ENDED_RUN_SECS: f64 = 600.;
 const CTX_FRESH_SECS: f64 = 6. * 3600.;
 /// How long an agy title lookup is kept: its database changes every few seconds.
 const AGY_KEEP: Duration = Duration::from_secs(30);
+/// Folder under `<keep>` storing display-only session names written by the dreamer.
+pub const DREAM_NAMES_FOLDER: &str = "session-names";
+/// Maximum character count accepted for a dreamer-given session name; overlong names are dropped.
+pub const DREAM_NAME_MAX_CHARS: usize = 48;
 
 /// Who a member is to the room.
 pub const ROLE_LEAD: &str = "lead";
@@ -49,7 +56,7 @@ pub struct TeamMember {
     /// The name the owner and the agents use.
     pub name: String,
     /// Where the name came from: `registry`, `rename`, `ai_title`, `thread_name`, `title`,
-    /// `agent_name`, `run_label` or `fallback`.
+    /// `agent_name`, `dream`, `run_label` or `fallback`.
     pub name_source: String,
     /// `claude`, `codex` or `agy`.
     pub provider: String,
@@ -73,6 +80,9 @@ pub struct TeamMember {
     /// The name the SendMessage tool reaches this session by (Claude Code only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub send_name: Option<String>,
+    /// What the masthead and the sheet show (`work_name::attach`); never in the JSON.
+    #[serde(skip)]
+    pub shown: Option<crate::companion::work_name::Shown>,
 }
 
 impl TeamMember {
@@ -137,6 +147,160 @@ fn clean_name(s: &str) -> Option<String> {
     (!s.is_empty()).then(|| super::item::truncate_utf8(s, 80).to_owned())
 }
 
+fn is_zero_width(c: char) -> bool {
+    matches!(
+        c,
+        '\u{200B}' | '\u{200C}' | '\u{200D}' | '\u{2060}' | '\u{FEFF}' | '\u{00AD}'
+    )
+}
+
+fn has_csr_marker(text: &str) -> bool {
+    if crate::extraction::provenance::contains_machine_sentinel(text)
+        || crate::extraction::provenance::is_csr_emission(text)
+    {
+        return true;
+    }
+    let normalized: String = text
+        .chars()
+        .filter(|&c| !is_zero_width(c))
+        .map(|c| match c {
+            '\u{FF3B}' | '\u{27E6}' | '\u{2E28}' => '[',
+            '\u{FF3D}' | '\u{27E7}' | '\u{2E29}' => ']',
+            other => other,
+        })
+        .collect::<String>()
+        .to_ascii_lowercase();
+    [
+        "[[csr:",
+        "[[/csr:",
+        "<system-reminder>",
+        "</system-reminder>",
+    ]
+    .iter()
+    .any(|marker| normalized.contains(marker))
+}
+
+/// Sanitize a dreamer-given session name before storing or drawing it.
+///
+/// Rejects multi-line strings, control characters, CSR markers/sentinels, secrets,
+/// unfilled template placeholders, and overlong names (> [`DREAM_NAME_MAX_CHARS`] chars).
+pub fn sanitize_dream_name(raw: &str) -> Option<String> {
+    if raw
+        .chars()
+        .any(|c| matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}'))
+    {
+        return None;
+    }
+    if raw.chars().any(|c| c.is_control() && c != '\t') {
+        return None;
+    }
+    if has_csr_marker(raw) {
+        return None;
+    }
+    let mut s = String::with_capacity(raw.len());
+    let mut prev_space = true;
+    for c in raw.chars().filter(|&c| !is_zero_width(c)) {
+        let c = if c == '\t' { ' ' } else { c };
+        if c.is_whitespace() {
+            if !prev_space {
+                s.push(' ');
+                prev_space = true;
+            }
+        } else {
+            s.push(c);
+            prev_space = false;
+        }
+    }
+    let mut s = s.trim();
+    if s.starts_with("**") && s.ends_with("**") && s.len() > 4 {
+        s = s[2..s.len() - 2].trim();
+    }
+    let outer = |c: char| {
+        matches!(
+            c,
+            '"' | '\'' | '`' | '\u{201C}' | '\u{201D}' | '\u{2018}' | '\u{2019}' | '«' | '»'
+        ) || c.is_whitespace()
+    };
+    let s = s.trim_matches(outer).trim_end_matches(['.', ':']).trim();
+    if s.is_empty() {
+        return None;
+    }
+    if (s.starts_with('<') && s.ends_with('>')) || (s.starts_with('[') && s.ends_with(']')) {
+        return None;
+    }
+    if ["none", "n/a", "null", "unknown", "untitled"]
+        .iter()
+        .any(|p| s.eq_ignore_ascii_case(p))
+    {
+        return None;
+    }
+    if !s.chars().any(char::is_alphanumeric) {
+        return None;
+    }
+    if s.chars().count() > DREAM_NAME_MAX_CHARS {
+        return None;
+    }
+    if crate::redact::redact_private(s) != s {
+        return None;
+    }
+    if has_csr_marker(s) {
+        return None;
+    }
+    Some(s.to_owned())
+}
+
+/// Write a sanitized dreamer-given session name to `<keep>/session-names/<sid>.json`.
+pub fn write_dream_name(keep: &Path, session: &str, name: &str, at: f64) -> std::io::Result<bool> {
+    let sid = bare(session);
+    if !crate::companion::paths::valid_id(sid) {
+        return Ok(false);
+    }
+    let Some(clean) = sanitize_dream_name(name) else {
+        return Ok(false);
+    };
+    let at = if at.is_finite() {
+        at.trunc() as i64
+    } else {
+        crate::companion::paths::now().trunc() as i64
+    };
+    let path = keep.join(DREAM_NAMES_FOLDER).join(format!("{sid}.json"));
+    let body = serde_json::json!({"name": clean, "at": at}).to_string();
+    crate::companion::private::write_atomic(&path, &body, keep)?;
+    Ok(true)
+}
+
+/// Read the cached dreamer-given session name from `<home>/.claude-self-reflect/csr-companion/session-names/<sid>.json`.
+pub fn dream_session_name(home: &Path, session: &str) -> Option<String> {
+    type DreamNameCache = HashMap<PathBuf, ((SystemTime, u64), Option<String>)>;
+    static CACHE: OnceLock<Mutex<DreamNameCache>> = OnceLock::new();
+    let sid = bare(session);
+    if !crate::companion::paths::valid_id(sid) {
+        return None;
+    }
+    let path = home
+        .join(".claude-self-reflect/csr-companion")
+        .join(DREAM_NAMES_FOLDER)
+        .join(format!("{sid}.json"));
+    let now = stamp(&path)?;
+    let cache = CACHE.get_or_init(Default::default);
+    if let Some((at, entry)) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&path) {
+        if *at == now {
+            return entry.clone();
+        }
+    }
+    let entry = std::fs::read(&path)
+        .ok()
+        .and_then(|raw| serde_json::from_slice::<serde_json::Value>(&raw).ok())
+        .and_then(|v| v["name"].as_str().and_then(sanitize_dream_name));
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.len() > 256 {
+        guard.clear();
+    }
+    guard.insert(path, (now, entry.clone()));
+    entry
+}
+
+/// The first four alphanumerics of an id.
 fn short4(session: &str) -> String {
     session
         .chars()
@@ -145,14 +309,325 @@ fn short4(session: &str) -> String {
         .collect()
 }
 
-/// The fallback name: `claude-1a2b`, `codex-1a2b` or `neon-1a2b`.
+/// The last four alphanumerics of an id.
+fn tail4(session: &str) -> String {
+    let mut tail: Vec<char> = session
+        .chars()
+        .rev()
+        .filter(char::is_ascii_alphanumeric)
+        .take(4)
+        .collect();
+    tail.reverse();
+    tail.into_iter().collect()
+}
+
+/// The fallback name: `claude-1a2b`, `codex-9f3c` or `neon-1a2b`. Claude and agy ids are random
+/// from the first character, so the name takes the first four. Codex ids are UUIDv7: the first
+/// characters are the clock (every Codex session of a few days begins `01a2`), so the name takes
+/// the last four, which are random bits.
 pub fn fallback_name(provider: Provider, session: &str) -> String {
-    let word = match provider {
-        Provider::Claude => "claude",
-        Provider::Codex => "codex",
-        Provider::Agy => "neon",
+    let (word, id) = match provider {
+        Provider::Claude => ("claude", short4(session)),
+        Provider::Codex => ("codex", tail4(session)),
+        Provider::Agy => ("neon", short4(session)),
     };
-    format!("{word}-{}", short4(session))
+    format!("{word}-{id}")
+}
+
+const TRANSCRIPT_TAIL_CAP_BYTES: u64 = 256 * 1024;
+
+type TitlePair = (Option<String>, Option<String>);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileStamp {
+    mtime: SystemTime,
+    len: u64,
+    file_id: Option<(u64, u64)>,
+}
+
+fn file_id(meta: &std::fs::Metadata) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some((meta.dev(), meta.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        None
+    }
+}
+
+fn transcript_stamp(path: &Path) -> Option<FileStamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some(FileStamp {
+        mtime: meta.modified().ok()?,
+        len: meta.len(),
+        file_id: file_id(&meta),
+    })
+}
+
+#[derive(Clone)]
+struct TranscriptTitleEntry {
+    path: PathBuf,
+    stamp: FileStamp,
+    offset: u64,
+    titles: TitlePair,
+}
+
+type TranscriptTitlesCache = HashMap<(PathBuf, String), TranscriptTitleEntry>;
+
+#[cfg(test)]
+std::thread_local! {
+    static TRANSCRIPT_DIR_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static TRANSCRIPT_FILE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static TRANSCRIPT_BYTES_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_transcript_counters() {
+    TRANSCRIPT_DIR_WALKS.with(|c| c.set(0));
+    TRANSCRIPT_FILE_READS.with(|c| c.set(0));
+    TRANSCRIPT_BYTES_READ.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn transcript_counters() -> (usize, usize, usize) {
+    (
+        TRANSCRIPT_DIR_WALKS.with(|c| c.get()),
+        TRANSCRIPT_FILE_READS.with(|c| c.get()),
+        TRANSCRIPT_BYTES_READ.with(|c| c.get()),
+    )
+}
+
+fn transcript_titles_cache() -> &'static Mutex<TranscriptTitlesCache> {
+    static CACHE: OnceLock<Mutex<TranscriptTitlesCache>> = OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+
+fn find_claude_transcript(keep: &Path, session: &str) -> Option<PathBuf> {
+    if !crate::companion::paths::valid_id(session) {
+        return None;
+    }
+    #[cfg(test)]
+    TRANSCRIPT_DIR_WALKS.with(|c| c.set(c.get() + 1));
+    let home = home_of(keep);
+    let mut dirs = Vec::new();
+    if !home.as_os_str().is_empty() {
+        dirs.push(home.join(".claude/projects"));
+    }
+    if let Some(data) = keep.parent() {
+        let p = data.join("projects");
+        if !dirs.contains(&p) {
+            dirs.push(p);
+        }
+    }
+    dirs.into_iter().filter(|d| d.is_dir()).find_map(|dir| {
+        match crate::mcp::tools::find_conversation_file(&dir, session, None) {
+            crate::mcp::tools::ConversationLookup::Found(path, _) => Some(path),
+            _ => None,
+        }
+    })
+}
+
+fn parse_transcript_lines(text: &str, titles: &mut TitlePair) {
+    for line in text.lines() {
+        if !line.contains("custom-title") && !line.contains("ai-title") {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        match v["type"].as_str() {
+            Some("custom-title") => {
+                if let Some(t) = v["customTitle"].as_str().and_then(clean_name) {
+                    titles.0 = Some(t);
+                }
+            }
+            Some("ai-title") => {
+                if let Some(t) = v["aiTitle"].as_str().and_then(clean_name) {
+                    titles.1 = Some(t);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn read_transcript_tail(
+    path: &Path,
+    start_offset: u64,
+    len: u64,
+    initial: TitlePair,
+) -> Option<(u64, TitlePair)> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let capped_start = len.saturating_sub(TRANSCRIPT_TAIL_CAP_BYTES);
+    let actual_start = start_offset.max(capped_start);
+    let mut file = std::fs::File::open(path).ok()?;
+    let drop_partial_first = if actual_start > start_offset {
+        file.seek(SeekFrom::Start(actual_start - 1)).ok()?;
+        let mut prev = [0u8; 1];
+        file.read_exact(&mut prev).ok()?;
+        prev[0] != b'\n'
+    } else {
+        file.seek(SeekFrom::Start(actual_start)).ok()?;
+        false
+    };
+    let mut buf = Vec::new();
+    file.take(TRANSCRIPT_TAIL_CAP_BYTES)
+        .read_to_end(&mut buf)
+        .ok()?;
+    #[cfg(test)]
+    {
+        TRANSCRIPT_FILE_READS.with(|c| c.set(c.get() + 1));
+        TRANSCRIPT_BYTES_READ.with(|c| c.set(c.get() + buf.len()));
+    }
+    let raw = String::from_utf8_lossy(&buf);
+    let text = if drop_partial_first {
+        raw.split_once('\n').map_or("", |(_, rest)| rest)
+    } else {
+        &raw
+    };
+    let mut titles = initial;
+    parse_transcript_lines(text, &mut titles);
+    let next_offset = if let Some(pos) = buf.iter().rposition(|&b| b == b'\n') {
+        actual_start + (pos as u64) + 1
+    } else if (buf.len() as u64) >= TRANSCRIPT_TAIL_CAP_BYTES {
+        actual_start + buf.len() as u64
+    } else {
+        actual_start
+    };
+    Some((next_offset, titles))
+}
+
+fn claude_transcript_titles_inner(
+    keep: &Path,
+    session: &str,
+    allow_walk: bool,
+) -> (Option<String>, Option<String>) {
+    if !crate::companion::paths::valid_id(session) {
+        return (None, None);
+    }
+    let key = (keep.to_path_buf(), session.to_owned());
+    let cached = {
+        let cache = transcript_titles_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        cache.get(&key).cloned()
+    };
+    if let Some(entry) = cached {
+        if let Some(now) = transcript_stamp(&entry.path) {
+            if now == entry.stamp {
+                return entry.titles;
+            }
+            let same_file = now.file_id == entry.stamp.file_id;
+            let (start, base_titles) =
+                if same_file && now.len > entry.stamp.len && entry.offset <= now.len {
+                    (entry.offset, entry.titles.clone())
+                } else {
+                    (0, (None, None))
+                };
+            if let Some((offset, titles)) =
+                read_transcript_tail(&entry.path, start, now.len, base_titles)
+            {
+                let updated = TranscriptTitleEntry {
+                    path: entry.path,
+                    stamp: now,
+                    offset,
+                    titles: titles.clone(),
+                };
+                transcript_titles_cache()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(key, updated);
+                return titles;
+            }
+        }
+        transcript_titles_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&key);
+    }
+    if !allow_walk {
+        return (None, None);
+    }
+    let Some(path) = find_claude_transcript(keep, session) else {
+        return (None, None);
+    };
+    let Some(now) = transcript_stamp(&path) else {
+        return (None, None);
+    };
+    let Some((offset, titles)) = read_transcript_tail(&path, 0, now.len, (None, None)) else {
+        return (None, None);
+    };
+    let entry = TranscriptTitleEntry {
+        path,
+        stamp: now,
+        offset,
+        titles: titles.clone(),
+    };
+    transcript_titles_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(key, entry);
+    titles
+}
+
+#[cfg(test)]
+pub(crate) fn claude_transcript_titles(
+    keep: &Path,
+    session: &str,
+) -> (Option<String>, Option<String>) {
+    claude_transcript_titles_inner(keep, session, true)
+}
+
+fn name_of_in_keep_inner(
+    keep: &Path,
+    provider: Provider,
+    session: &str,
+    titles: Titles<'_>,
+    allow_walk: bool,
+) -> (String, &'static str) {
+    let home = home_of(keep);
+    if provider == Provider::Claude
+        && titles.rename.is_none()
+        && titles.ai_title.is_none()
+        && claude_registry_name(&home, session).is_none()
+    {
+        let (rename, ai_title) = claude_transcript_titles_inner(keep, session, allow_walk);
+        return name_of(
+            &home,
+            provider,
+            session,
+            Titles {
+                rename: rename.as_deref(),
+                ai_title: ai_title.as_deref(),
+            },
+        );
+    }
+    name_of(&home, provider, session, titles)
+}
+
+/// Like [`name_of`], falling back to the session's Claude transcript `/rename` / `ai-title`
+/// when `titles` is empty and no session registry file exists. Never fails.
+pub(crate) fn name_of_in_keep(
+    keep: &Path,
+    provider: Provider,
+    session: &str,
+    titles: Titles<'_>,
+) -> (String, &'static str) {
+    name_of_in_keep_inner(keep, provider, session, titles, true)
+}
+
+/// Cache-only variant of [`name_of_in_keep`] for hot hook paths: never walks transcript dirs.
+pub(crate) fn name_of_in_keep_cached(
+    keep: &Path,
+    provider: Provider,
+    session: &str,
+    titles: Titles<'_>,
+) -> (String, &'static str) {
+    name_of_in_keep_inner(keep, provider, session, titles, false)
 }
 
 /// A session's name and where it came from. Never fails.
@@ -175,7 +650,9 @@ pub fn name_of(
         Provider::Codex => codex_thread_name(home, session).map(|n| (n, "thread_name")),
         Provider::Agy => agy_title(home, session),
     };
-    found.unwrap_or_else(|| (fallback_name(provider, session), "fallback"))
+    found
+        .or_else(|| dream_session_name(home, session).map(|n| (n, "dream")))
+        .unwrap_or_else(|| (fallback_name(provider, session), "fallback"))
 }
 
 /// One file's modified time and length: what a cached read is keyed by.
@@ -184,8 +661,10 @@ fn stamp(path: &Path) -> Option<(SystemTime, u64)> {
     Some((meta.modified().ok()?, meta.len()))
 }
 
-/// What one Claude Code session file says: `(sessionId, name)`, or `None` for a miss.
-type ClaudeEntry = Option<(String, String)>;
+/// What one Claude Code session file says: `(sessionId, name, derived)`, or `None` for a miss.
+/// `derived` is `nameSource == "derived"` exactly (Claude Code's own name); a missing or other
+/// value is a name the user set.
+type ClaudeEntry = Option<(String, String, bool)>;
 
 #[derive(Default)]
 struct ClaudeCache {
@@ -201,7 +680,7 @@ fn parse_claude_session(raw: &[u8]) -> ClaudeEntry {
     let v: serde_json::Value = serde_json::from_slice(raw).ok()?;
     let sid = v["sessionId"].as_str().filter(|s| !s.is_empty())?;
     let name = v["name"].as_str().and_then(clean_name)?;
-    Some((sid.to_owned(), name))
+    Some((sid.to_owned(), name, v["nameSource"] == "derived"))
 }
 
 /// Every `<pid>.json` in `<home>/.claude/sessions`, read again only when it changed:
@@ -243,8 +722,17 @@ pub fn claude_registry_name(home: &Path, session: &str) -> Option<String> {
     claude_entries(home)
         .into_iter()
         .filter_map(|(_, _, e)| e)
-        .find(|(sid, _)| sid == session)
-        .map(|(_, name)| name)
+        .find(|(sid, _, _)| sid == session)
+        .map(|(_, name, _)| name)
+}
+
+/// The Claude Code registry names `session` with `nameSource: "derived"` (its own name, which a
+/// held dream name may show over on the masthead).
+pub fn claude_name_derived(home: &Path, session: &str) -> bool {
+    claude_entries(home)
+        .into_iter()
+        .filter_map(|(_, _, e)| e)
+        .any(|(sid, _, derived)| sid == session && derived)
 }
 
 /// Session files under `<claude_dir>/sessions` that do not parse or carry no `sessionId` and
@@ -436,20 +924,7 @@ fn codex_ctx(db: &BridgeStore, room: &str, now: f64) -> HashMap<String, (f64, f6
     .unwrap_or_default()
 }
 
-/// Sessions with an open turn in the room: they are mid-turn.
-fn busy_sessions(db: &BridgeStore, room: &str) -> HashSet<String> {
-    db.with_conn(|c| {
-        let mut stmt = c.prepare(
-            "SELECT DISTINCT session FROM bridge_turns
-             WHERE room = ?1 AND started_at IS NOT NULL AND ended_at IS NULL",
-        )?;
-        let rows = stmt
-            .query_map([room], |r| r.get::<_, String>(0))?
-            .collect::<rusqlite::Result<HashSet<_>>>()?;
-        Ok(rows)
-    })
-    .unwrap_or_default()
-}
+// `standing::active_turns` owns the shared open-turn definition for `team` and `election`.
 
 /// Two spellings of one folder (`/var/...` and `/private/var/...`) are the same worktree.
 fn same_dir(a: &str, b: &str) -> bool {
@@ -537,7 +1012,28 @@ pub fn roster(
     viewer: Viewer<'_>,
     now: f64,
 ) -> Result<Vec<TeamMember>> {
-    let home = home_of(keep);
+    roster_with_walk(keep, db, room, viewer, now, true)
+}
+
+/// Cache-only variant of [`roster`] for hot hook paths: never walks transcript dirs.
+pub(crate) fn roster_cached(
+    keep: &Path,
+    db: &BridgeStore,
+    room: &str,
+    viewer: Viewer<'_>,
+    now: f64,
+) -> Result<Vec<TeamMember>> {
+    roster_with_walk(keep, db, room, viewer, now, false)
+}
+
+fn roster_with_walk(
+    keep: &Path,
+    db: &BridgeStore,
+    room: &str,
+    viewer: Viewer<'_>,
+    now: f64,
+    allow_walk: bool,
+) -> Result<Vec<TeamMember>> {
     let me = bare(viewer.session);
     let peers = db
         .with_conn(|c| store::room_peers(c, room, now))?
@@ -548,9 +1044,23 @@ pub fn roster(
                     .is_none_or(|pid| scope::is_agent_process_alive(pid, p.agent_started_at))
         })
         .collect();
-    let lead = lead::room_roles(keep, room)
-        .0
-        .map(|info| (info.origin, info.model));
+    let lead = if allow_walk {
+        lead::room_roles(keep, room)
+            .0
+            .map(|info| (info.origin, info.model))
+    } else if scope::is_enabled(keep) {
+        lead::record(keep, room).ok().flatten().map(|record| {
+            let origin = record.lead;
+            let model = (origin.provider == Provider::Claude)
+                .then(|| lead::identity::claude_model_from_usage_cache(keep, &origin.session))
+                .flatten()
+                .or_else(|| record.info.and_then(|info| info.model))
+                .or_else(|| lead::identity::load(db, &origin).ok()?.model);
+            (origin, model)
+        })
+    } else {
+        None
+    };
     let codex = codex_ctx(db, room, now);
     let runs = run_state::list(keep)
         .unwrap_or_default()
@@ -588,14 +1098,22 @@ pub fn roster(
         peers,
         lead,
         runs,
-        busy: busy_sessions(db, room),
+        busy: super::standing::active_turns(db, room, now).unwrap_or_default(),
     };
     let facts = |provider: Provider, session: &str, titles: Titles<'_>| {
-        let (name, source) = name_of(&home, provider, session, titles);
+        let (name, source) = name_of_in_keep_inner(keep, provider, session, titles, allow_walk);
         let (ctx_percent, model) = match provider {
             Provider::Claude => (
                 claude_ctx(keep, session, now),
-                lead::identity::recover_claude_from_usage(keep, session),
+                if allow_walk {
+                    lead::identity::current_claude_model(keep, session)
+                } else {
+                    lead::identity::claude_model(
+                        keep,
+                        session,
+                        lead::identity::TranscriptLookup::Cached,
+                    )
+                },
             ),
             Provider::Codex => (
                 codex
@@ -650,7 +1168,9 @@ pub fn build(
         } else {
             ctx_percent
         };
-        let model = model.map(str::to_owned).or(own_model);
+        let model = own_model
+            .filter(|m| !m.trim().is_empty())
+            .or_else(|| model.map(str::to_owned));
         TeamMember {
             send_name: (source == "registry").then(|| name.clone()),
             name,
@@ -673,6 +1193,7 @@ pub fn build(
                 worktree.to_owned()
             },
             run: None,
+            shown: None,
         }
     };
     let add = |out: &mut Vec<TeamMember>,
@@ -764,22 +1285,48 @@ pub fn solo(home: &Path, viewer: Viewer<'_>) -> TeamMember {
     }
 }
 
-/// The roster as plain text, one line per session:
-/// `name<TAB>vendor<TAB>role<TAB>session-id<TAB>SendMessage-name`.
+/// How a pasted row says to reach a session by its name: Claude Code's `SendMessage` tool.
+const REACH_SEND_MESSAGE: &str = "SendMessage";
+/// How a pasted row says to reach a session by its bridge address: the `to` field of
+/// `csr_bridge_publish`, which takes the exact session id.
+const REACH_BRIDGE: &str = "csr_bridge_publish to=<address>";
+/// A worker run that has no conversation yet is listed under its run id, which is no enrolled
+/// bridge session, so nothing can be delivered to it.
+const REACH_NONE: &str = "none yet (the run has no session id)";
+
+impl TeamMember {
+    /// What reaches this session, and the tool that takes it. A Claude session whose name came
+    /// from the registry is reached by that name (what `SendMessage` takes); every other session,
+    /// Claude without a registry name included, by its bridge address: the exact session id
+    /// `csr_bridge_publish` accepts as `to` (the bridge never resolves a name). A worker run
+    /// listed only by its run id has neither.
+    pub fn address(&self) -> (&str, &'static str) {
+        match self.send_name.as_deref() {
+            Some(name) if self.provider == "claude" => (name, REACH_SEND_MESSAGE),
+            _ if self.run.as_ref().is_some_and(|r| r.id == self.session) => ("", REACH_NONE),
+            _ => (&self.session, REACH_BRIDGE),
+        }
+    }
+}
+
+/// The roster as plain text for a sheet, a header line then one line per session, all
+/// tab-separated: `name vendor role session-id address reach-with`. The `address` column is the
+/// one to use to reach the session, with the tool named in `reach-with`.
 pub fn copy_text(members: &[TeamMember]) -> String {
-    members
-        .iter()
-        .map(|m| {
-            format!(
-                "{}\t{}\t{}\t{}\t{}\n",
-                m.name,
-                m.vendor(),
-                m.role_word(),
-                m.session,
-                m.send_name.as_deref().unwrap_or("")
-            )
-        })
-        .collect()
+    let mut out = String::from(
+        "name\tvendor\trole\tsession-id\taddress (use this column to reach the session)\treach-with\n",
+    );
+    for m in members {
+        let (address, reach) = m.address();
+        out.push_str(&format!(
+            "{}\t{}\t{}\t{}\t{address}\t{reach}\n",
+            m.name,
+            m.vendor(),
+            m.role_word(),
+            m.session,
+        ));
+    }
+    out
 }
 
 /// `csr-engine companion bridge team [--json]`: the room's team for `cwd`. Reads only.
@@ -800,7 +1347,7 @@ pub fn run_cli(keep: &Path, cwd: Option<&Path>, session: Option<&str>, json: boo
     let db_path = store::default_path(keep);
     let members = match &room {
         Some(room) if db_path.exists() => {
-            let db = BridgeStore::open_for_hook(&db_path)?;
+            let db = BridgeStore::open_read_only(&db_path)?;
             roster(keep, &db, room, viewer, now)?
         }
         _ if !viewer.session.is_empty() => vec![solo(&home_of(keep), viewer)],

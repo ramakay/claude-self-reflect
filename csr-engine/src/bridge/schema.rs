@@ -17,6 +17,30 @@ pub struct Config {
     pub lanes: Named<Lane>,
     #[serde(default)]
     pub recipes: Named<Recipe>,
+    /// Where an API lane finds its key when the Keychain has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api: Option<Api>,
+}
+#[derive(Debug, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Api {
+    pub api_key_env_file: Option<String>,
+    pub api_key_var: Option<String>,
+}
+/// Which meter a Claude lane bills: the subscription or the API key.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Billing {
+    #[default]
+    Plan,
+    Api,
+}
+fn plan(b: &Billing) -> bool {
+    *b == Billing::Plan
+}
+/// An unset `model`: a plan lane must name one; an API lane gets the default.
+fn no_model() -> Model {
+    Model::Literal(String::new())
 }
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -46,7 +70,7 @@ pub struct Safety {
     pub loop_guard: LoopLimits,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct LoopLimits {
     pub output_tokens: u64,
@@ -99,6 +123,14 @@ pub enum Gate {
         builder: String,
         min_free_gb: u64,
     },
+    /// The API credit left by the api-lanes ledger, less the caps of running API workers.
+    Credit {
+        #[serde(default = "five_usd")]
+        min_left_usd: f64,
+    },
+}
+fn five_usd() -> f64 {
+    5.
 }
 #[derive(Debug, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "lowercase")]
@@ -149,7 +181,20 @@ pub struct Lane {
     #[serde(default)]
     pub allow_unguarded: bool,
     pub binary: String,
+    #[serde(default = "no_model")]
     pub model: Model,
+    #[serde(default, skip_serializing_if = "plan")]
+    pub billing: Billing,
+    /// Most one run of an API lane may spend (`--max-budget-usd`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cap_usd: Option<f64>,
+    /// The advisor model of an API lane; `"none"` turns it off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub advisor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key_env_file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key_var: Option<String>,
     pub effort: Option<String>,
     pub sandbox: Option<String>,
     #[serde(default)]
@@ -163,6 +208,8 @@ pub struct Lane {
     pub builder: Option<String>,
     pub kit: String,
     pub max_live: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loop_guard: Option<LoopLimits>,
     #[serde(default)]
     pub grants: Grants,
 }

@@ -65,14 +65,15 @@ impl Series {
 
     /// The words the legend gives this vendor.
     fn legend(&self) -> String {
-        let one = if self.seen <= 1 { ", 1 reading" } else { "" };
+        // A figure that is an estimate carries the card's one `*` (its footnote says so).
+        let one = if self.seen <= 1 {
+            " \u{b7} 1 reading"
+        } else {
+            ""
+        };
         match (self.runs_out, self.at_reset) {
-            (Some(_), _) => format!("{} runs out before reset (est.{one})", self.vendor),
-            (None, Some(at)) => format!(
-                "{} → ~{}% (est.{one})",
-                self.vendor,
-                at.min(100.).round() as i64
-            ),
+            (Some(_), _) => format!("{} runs out before reset*{one}", self.vendor),
+            (None, Some(at)) => format!("{} → {}%*{one}", self.vendor, at.min(100.).round() as i64),
             (None, None) => format!("{} {}%, no pace yet", self.vendor, self.used.round() as i64),
         }
     }
@@ -147,7 +148,7 @@ pub(crate) fn plot(
     );
     c.text(
         f,
-        "after now: est.",
+        "after now: * estimate",
         IX + IW,
         y + f.cap(caption),
         caption,
@@ -238,18 +239,18 @@ pub(crate) fn plot(
 }
 
 /// The plot in words, a vendor a line, for the text pane and the Codex or agy session's page:
-/// "Forecast · Codex 44% now, runs out around Wed 6:40 am (est.)".
+/// "Forecast · Codex 44% now, runs out around Wed 6:40 am*" (the `*` is the card's estimate mark).
 pub(crate) fn text_lines(figure: &Value, now: f64) -> Vec<String> {
     use crate::companion::forecast::clock;
     Series::all(&figure["series"])
         .iter()
         .map(|s| {
-            let one = if s.seen <= 1 { ", 1 reading" } else { "" };
+            let one = if s.seen <= 1 { " \u{b7} 1 reading" } else { "" };
             let head = format!("Forecast · {} {}% now", s.vendor, s.used.round() as i64);
             match (s.runs_out, s.at_reset) {
-                (Some(at), _) => format!("{head}, runs out around {} (est.{one})", clock(at, now)),
+                (Some(at), _) => format!("{head}, runs out around {}*{one}", clock(at, now)),
                 (None, Some(at)) => format!(
-                    "{head} → ~{}% at its reset {} (est.{one})",
+                    "{head} → {}%* at its reset {}{one}",
                     at.min(100.).round() as i64,
                     clock(s.resets, now)
                 ),

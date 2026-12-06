@@ -229,7 +229,13 @@ fn the_usage_files_model_and_the_transcript_beat_a_stale_stored_row() {
     )
     .unwrap();
     assert_eq!(label_of(&room, sid), "Claude Code (Fable)", "the row alone");
-    append(&transcript(&room, sid), &[assistant("claude-opus-5-5")]);
+    let ts_older = chrono::DateTime::from_timestamp((NOW - 10.) as i64, 0)
+        .unwrap()
+        .to_rfc3339();
+    append(
+        &transcript(&room, sid),
+        &[json!({"type":"assistant","timestamp":ts_older,"message":{"role":"assistant","model":"claude-opus-5-5","content":[]}}).to_string() + "\n"],
+    );
     assert_eq!(
         label_of(&room, sid),
         "Claude Code (Opus)",

@@ -769,8 +769,8 @@ pub struct DreamStatus {
     pub dreams_recent: DreamRecent,
     pub corrections_7d: i64,
     pub demoted_symbols: i64,
-    /// Total durable witnesses available for a first dream cycle.
-    pub witnesses_ledgered: i64,
+    /// Durable witnesses for a first dream cycle; `null` when not counted (after the first run).
+    pub witnesses_ledgered: Option<i64>,
     /// Evidence-backed conversations carrying a release-ancestry cache row.
     pub ancestry_cached_conversations: i64,
     /// RFC3339 timestamp of the daemon's last COMPLETED dream cycle. `None`
@@ -922,7 +922,7 @@ impl Default for DreamStatus {
             dreams_recent: DreamRecent::default(),
             corrections_7d: 0,
             demoted_symbols: 0,
-            witnesses_ledgered: 0,
+            witnesses_ledgered: None,
             ancestry_cached_conversations: 0,
             last_daemon_run: None,
             next_due: None,
@@ -1972,13 +1972,13 @@ fn gather_dream_with(
         && !crate::daemon::dream_cadence::consent_declined(storage);
     // The TUI only renders this count for the enabled/never-run state, so keep
     // the extra COUNT query off the steady-state refresh path.
-    let witnesses_ledgered = if daemon_enabled && last_daemon_run_dt.is_none() {
-        storage
-            .with_connection(crate::storage::witness_ledger::count_all)
-            .unwrap_or(0)
-    } else {
-        0
-    };
+    let witnesses_ledgered = (daemon_enabled && last_daemon_run_dt.is_none())
+        .then(|| {
+            storage
+                .with_connection(crate::storage::witness_ledger::count_all)
+                .ok()
+        })
+        .flatten();
     let next_due = daemon_enabled
         .then(|| {
             crate::daemon::dream_cadence::next_due(
@@ -3449,7 +3449,6 @@ mod tests {
                 ..DreamRecent::default()
             },
             demoted_symbols: 3,
-            witnesses_ledgered: 0,
             ancestry_cached_conversations: 0,
             last_daemon_run: None,
             next_due: None,
@@ -4027,6 +4026,7 @@ mod tests {
         // assert its contract separately, so the rest of the block is still
         // compared exactly.
         let expected = DreamStatus {
+            witnesses_ledgered: Some(0),
             server: DreamServerStatus {
                 url: report.dream.server.url.clone(),
                 port_reachable: report.dream.server.port_reachable,
@@ -4500,8 +4500,8 @@ mod tests {
             "forgotten-symbol count is Full-channel only and must stay 0 under the default"
         );
         // Daemon/ledger bookkeeping stays visible in every mode.
-        assert_eq!(
-            report.dream.witnesses_ledgered, 1,
+        assert!(
+            report.dream.witnesses_ledgered == Some(1),
             "raw ledger stamp count is not verdict content and must stay visible"
         );
         assert!(report.dream.last_run.is_some());
@@ -4515,8 +4515,8 @@ mod tests {
             "verdict totals must be suppressed when consumption is Off"
         );
         assert_eq!(report_off.dream.by_verdict.obsolete, 0);
-        assert_eq!(
-            report_off.dream.witnesses_ledgered, 1,
+        assert!(
+            report_off.dream.witnesses_ledgered == Some(1),
             "ledger bookkeeping stays visible even when Off"
         );
     }

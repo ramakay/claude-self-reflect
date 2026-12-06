@@ -20,6 +20,12 @@ pub struct Story {
     pub by_csr: usize,
     pub by_you: usize,
     pub payback: i64,
+    /// The compactions' gross saving and their own cost, in the tally's unit: `payback` is
+    /// their difference. The tally carries them (`infinite.rs`); the plan's JSON keeps its shape.
+    #[serde(default, skip_serializing)]
+    pub gross: i64,
+    #[serde(default, skip_serializing)]
+    pub cost: i64,
 }
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Usual {
@@ -147,20 +153,25 @@ pub fn compact_story(
         return None;
     }
     let floor = masthead::floor_of(sizes).0;
-    let net: f64 = done
+    // (gross saving, own cost) of each compaction: a compaction with no requests after it saved
+    // nothing yet and still cost its own request.
+    let (gross, cost) = done
         .iter()
         .map(|record| {
             compaction_realized(record, main, compacts, summaries)
-                .map(|p| p.net)
+                .map(|p| (p.requests as f64 * p.saving, p.cost))
                 .unwrap_or_else(|| {
                     let summary = record["ctx_after"]
                         .as_f64()
                         .filter(|n| *n > 0.)
                         .unwrap_or_else(|| masthead::summary_of(summaries).0);
-                    -masthead::compaction_cost(floor, num(&record["ctx_before"]), summary)
+                    let cost =
+                        masthead::compaction_cost(floor, num(&record["ctx_before"]), summary);
+                    (0., cost)
                 })
         })
-        .sum();
+        .fold((0., 0.), |(g, c), (dg, dc)| (g + dg, c + dc));
+    let net = gross - cost;
     let by_csr = done.len();
     let by_you = array(compacts).len().saturating_sub(by_csr);
     let mut pieces = vec![
@@ -194,6 +205,8 @@ pub fn compact_story(
         by_csr,
         by_you,
         payback: net as i64,
+        gross: gross as i64,
+        cost: cost as i64,
     })
 }
 pub fn compact_plan_json(paths: &Paths, sid: &str, context: usize) -> Plan {
@@ -375,6 +388,14 @@ mod tests {
         )
         .unwrap();
         assert_eq!((story.by_csr, story.by_you), (1, 0));
+        assert_eq!(
+            (story.gross, story.cost),
+            (
+                (3. * masthead::request_saving(66000., 214000.)) as i64,
+                masthead::compaction_cost(66000., 214000., 21700.) as i64
+            )
+        );
+        assert!((story.gross - story.cost - story.payback).abs() <= 1);
         assert_eq!(
             story.payback,
             (3. * masthead::request_saving(66000., 214000.)

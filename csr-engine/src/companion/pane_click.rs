@@ -118,7 +118,9 @@ impl Pane {
                 "agents" => "a",
                 "bridge" => "g",
                 "handoff" => "h",
-                "team" => "T",
+                // The header: its name rows open the sheet, its team row the Team sheet.
+                "team" => "N",
+                "roster" => "T",
                 _ => "escape",
             });
         }
@@ -275,9 +277,40 @@ pub(super) fn register_bridge_node_hits(
     }
 }
 
-/// A tap on the header opens the Team sheet. Registered after the cards under it: a terminal row
-/// the header covers at least half of is the header's. A short pane's one-line header covers
-/// less than a row and leaves it to the card under it; `T` still opens the sheet.
+/// The name row's share of a two-row header (`header.rs`: `ROW1 / (ROW1 + ROW2)`).
+const NAME_SHARE: f32 = 30. / 54.;
+/// The act of a header row on the name: it opens "Where the work stands".
+pub(super) const NAME_ACT: &str = "instrument:team";
+
+pub(super) fn register_text_masthead(
+    acts: &mut BTreeMap<usize, Value>,
+    composition: &crate::companion::render::instrument::Composition,
+    open: crate::companion::render::instrument::Open,
+    cols: usize,
+    rows: usize,
+) {
+    use crate::companion::render::{header, instrument::Batch, text};
+    let has_name = open.popup.is_none() && header::text_row(composition, cols).is_some();
+    let start = usize::from(has_name);
+    if has_name {
+        acts.insert(0, json!({"key": NAME_ACT}));
+    }
+    if composition.dream.state == Batch::Ready {
+        let question_rows =
+            text::wrap(&format!("☾ {}", composition.question()), cols.max(1), 1000).len();
+        for row in start..(start + question_rows).min(rows) {
+            acts.entry(row)
+                .or_insert_with(|| json!({"key":"instrument:dreams"}));
+        }
+    }
+}
+
+/// The header's taps: a row on the name opens "Where the work stands", a row on the team row
+/// (`instrument:roster`) the Team sheet. The name rows keep the act name the header always had,
+/// `instrument:team`, which the instrument fixtures pin. Registered after the cards under it: a
+/// terminal row the header covers at least half of is the header's, and it goes to the header
+/// row it covers more of. A short pane's one-line header covers less than a row and leaves it to
+/// the card under it; `N` and `T` still open the sheets.
 pub(super) fn register_header_taps(
     acts: &mut BTreeMap<usize, Value>,
     metrics: &crate::companion::render::instrument::Metrics,
@@ -288,18 +321,40 @@ pub(super) fn register_header_taps(
         return;
     };
     let row_pt = cell_h as f32 * metrics.height / picture_h.max(1) as f32;
-    if row_pt <= 0. {
-        return;
+    for (row, key) in header_rows(head.top, head.height, head.body_rows, row_pt) {
+        acts.insert(row, json!({ "key": key }));
     }
-    let (top, bottom) = (head.top, head.top + head.height);
+}
+
+/// The terminal rows `row_pt` tall that a header at `top`, `height` tall with `body_rows` rows
+/// owns, each with the act it opens.
+pub(super) fn header_rows(
+    top: f32,
+    height: f32,
+    body_rows: usize,
+    row_pt: f32,
+) -> Vec<(usize, &'static str)> {
+    if row_pt <= 0. {
+        return vec![];
+    }
+    let bottom = top + height;
+    let name_end = if body_rows >= 2 {
+        top + height * NAME_SHARE
+    } else {
+        bottom
+    };
     let first = (top / row_pt).floor().max(0.) as usize;
     let last = (bottom / row_pt).floor().max(0.) as usize;
+    let mut rows = vec![];
     for row in first..=last {
         let (from, to) = (row as f32 * row_pt, (row + 1) as f32 * row_pt);
-        if bottom.min(to) - top.max(from) >= row_pt / 2. {
-            acts.insert(row, json!({"key": "instrument:team"}));
+        let cover = |a: f32, b: f32| (b.min(to) - a.max(from)).max(0.);
+        if cover(top, bottom) >= row_pt / 2. {
+            let name = cover(top, name_end) >= cover(name_end, bottom);
+            rows.push((row, if name { NAME_ACT } else { "instrument:roster" }));
         }
     }
+    rows
 }
 
 pub(super) fn register_gauge_taps(
