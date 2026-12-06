@@ -63,6 +63,7 @@ pub mod retire;
 pub mod same_page;
 pub mod send;
 pub mod session;
+pub mod session_value;
 pub mod shiftmap;
 pub mod sleep_log;
 pub mod sources;
