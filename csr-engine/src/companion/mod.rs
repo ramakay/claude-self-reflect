@@ -26,6 +26,7 @@ pub mod dream_verdict;
 pub mod dream_verdict_queue;
 pub mod dreams;
 mod envelopes;
+pub mod faults;
 pub mod feed;
 pub mod flight;
 pub mod forecast;
