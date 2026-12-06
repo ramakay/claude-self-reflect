@@ -138,7 +138,12 @@ fn waterfall(
     row_h: f32,
     t: &Tokens,
 ) -> f32 {
-    let (x0, x1) = (TEXT_X + LABEL_W, TEXT_X + TEXT_W - NUM_W - S2);
+    let unknown_st = sans(POP_BODY_SIZE, t.medium);
+    let number_width = bars
+        .iter()
+        .filter(|b| b.value.is_none() && b.text != "unknown")
+        .fold(NUM_W, |width, b| width.max(f.width(&b.text, unknown_st)));
+    let (x0, x1) = (TEXT_X + LABEL_W, TEXT_X + TEXT_W - number_width - S2);
     let scale = {
         let mut level = 0f64;
         let mut most = 1f64;
@@ -158,7 +163,6 @@ fn waterfall(
     let label_st = sans(POP_BODY_SIZE, t.regular);
     let strong = sans(POP_BODY_SIZE, t.bold);
     let num_st = sans(POP_BODY_SIZE, t.bold);
-    let unknown_st = sans(POP_BODY_SIZE, t.medium);
     let bar_h = (row_h * 0.62).min(30.);
     let mut level: Option<f64> = Some(0.);
     let mut y = top;

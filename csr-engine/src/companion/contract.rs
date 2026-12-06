@@ -447,15 +447,23 @@ pub fn codex(c: &Composition) -> Option<(f64, String)> {
 
 /// What Self-Reflect did for this session, one part a measured value: (number, label, fill).
 pub fn csr_parts(c: &Composition) -> Vec<(String, String, Option<f64>)> {
+    csr_parts_for_session(c, true)
+}
+
+/// The session rings shared with the work sheet. Its non-Claude sessions can still use recalls.
+pub(super) fn csr_parts_for_session(
+    c: &Composition,
+    claude: bool,
+) -> Vec<(String, String, Option<f64>)> {
     let mut out = vec![];
-    if let Some(n) = c.tally["by_csr"].as_u64().filter(|n| *n > 0) {
+    if let Some(n) = c.tally["by_csr"].as_u64().filter(|n| claude && *n > 0) {
         out.push((
             n.to_string(),
             format!("{n} compaction{}", if n == 1 { "" } else { "s" }),
             None,
         ));
     }
-    if let Some(n) = c.tally["payback"].as_f64().filter(|n| *n > 0.) {
+    if let Some(n) = c.tally["payback"].as_f64().filter(|n| claude && *n > 0.) {
         // The tally is requests saved times the per-request saving, minus the compaction's own
         // cost (compact_story). It models the cache; it is not a count, so it says est.
         out.push((
@@ -471,7 +479,7 @@ pub fn csr_parts(c: &Composition) -> Vec<(String, String, Option<f64>)> {
             None,
         ));
     }
-    if let Some(share) = c.csr_cost.share.filter(|s| *s > 0.) {
+    if let Some(share) = c.csr_cost.share.filter(|s| claude && *s > 0.) {
         // The share of Claude's weekly limit is a real fraction of a real ring. It is the week's,
         // not this session's, so its words name their own scope; never "pts" (10.1.3 T3.2).
         out.push((
@@ -481,7 +489,7 @@ pub fn csr_parts(c: &Composition) -> Vec<(String, String, Option<f64>)> {
             Some(share / 100.),
         ));
     }
-    if out.is_empty() && c.csr_cost.uses.is_object() {
+    if claude && out.is_empty() && c.csr_cost.uses.is_object() {
         // Nothing measured for the session yet: the row still opens what Self-Reflect used.
         out.push(("→".into(), "What it used, by role".into(), None));
     }

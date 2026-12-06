@@ -642,10 +642,7 @@ impl Pane {
         self.last_picture = s["last_session"]
             .is_object()
             .then(|| super::render::raster::LastFacts::from_value(&s["last_session"]));
-        // the mod's plan and what CSR's compactions did: the main page's card and masthead rows,
-        // the single instrument's tally
         data["infinite"] = infinite::infinite_info(&self.paths, &self.sid, now, s);
-        // the marker went: draw at once, not from what the page last held
         let running = data["compacting"].is_object();
         if self.compacting && !running {
             self.hold = None;
@@ -661,10 +658,13 @@ impl Pane {
         };
         data["can_refresh"] = json!(can_refresh);
         if self.view == "main" {
-            // In flight (agents, Codex runs) and How Claude read you
             data["agents"] = json!(super::agents::agents_of(&self.paths, &self.sid));
             data["codex"] = if self.codex.present() {
-                self.codex.refresh(now)
+                let codex = self.codex.refresh(now);
+                if let Some(cwd) = self.codex.session_cwd(&self.sid) {
+                    s["cwd"] = json!(cwd);
+                }
+                codex
             } else {
                 Value::Null
             };

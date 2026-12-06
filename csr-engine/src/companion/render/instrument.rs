@@ -761,15 +761,15 @@ impl Composition {
         self.time_labels(open).hash(&mut sink.0);
         sink.0.finish()
     }
-    /// The first moment after `now` that something drawn changes with no new data: a minute
-    /// edge of an age on screen, the cache ring's minute, the compaction's ten seconds, an agent
-    /// turning stalled, a notice leaving, a quota passing its reset or its pace, midnight.
+    /// The next time a visible fact needs a redraw, including an open sheet's Git read.
     pub fn next_change_at(&self, open: Open) -> Option<f64> {
         /// A deadline lands a hair after the edge so the label has changed when it is checked.
         const EDGE: f64 = 0.01;
         let now = self.now;
         let minute = |at: f64| at + 60. * (((now - at).max(0.) / 60.).floor() + 1.);
-        let mut due: Vec<f64> = vec![];
+        let mut due: Vec<f64> = crate::companion::stands::commit_deadline(self, open)
+            .into_iter()
+            .collect();
         super::bridge_card::deadlines(
             &self.bridge,
             self.figure["ctx"]["observed_at"].as_f64(),
