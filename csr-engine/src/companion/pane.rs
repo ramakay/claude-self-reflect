@@ -9,6 +9,9 @@ use super::{
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
+#[path = "pane_usage.rs"]
+mod pane_usage;
+
 /// What the last instrument frame drew, kept under the key of everything it drew from. The same
 /// key means the same pixels, placements, hit rows and metrics, so none is rebuilt.
 struct Instrument {
@@ -131,8 +134,8 @@ pub struct Pane {
     /// The trial on show and when its files were read: they are re-read every 15 s, and the card
     /// is worked out afresh each frame.
     soak: Option<(f64, super::live_eval::Shown)>,
-    /// The API usage and when the local sources were read.
-    credit: Option<(f64, super::api_credit::Usage)>,
+    /// The Usage card's API readings and local fault scan.
+    usage: pane_usage::Usage,
     popup: Option<Popup>,
     /// The lines of each observation card at the last frame.
     obs_lines: [Vec<String>; 6],
@@ -286,7 +289,7 @@ impl Pane {
             compacting: false,
             offer_notice: None,
             soak: None,
-            credit: None,
+            usage: Default::default(),
             popup: None,
             obs_lines: Default::default(),
             more: vec![],
@@ -405,6 +408,9 @@ impl Pane {
     fn deadline(&self) -> Option<f64> {
         [
             self.next_change,
+            self.usage
+                .next_fault_refresh()
+                .filter(|_| self.view == "main"),
             self.sent[2].as_f64().map(|at| at + 6.),
             self.answered.as_ref().map(|a| a.2 + 6.),
             self.map.due,
@@ -686,8 +692,7 @@ impl Pane {
             if let Some(notice) = &self.offer_notice {
                 data["offer_notice"] = json!(notice);
             }
-            // The live eval of a running trial, and the API credit: both read off the draw path's
-            // hot loop, and neither can stop a frame: what cannot be read is a line saying so.
+            // These slow inputs are cached before either renderer builds the frame.
             if self
                 .soak
                 .as_ref()
@@ -700,21 +705,7 @@ impl Pane {
             if let Some((_, loaded)) = &self.soak {
                 data["soak"] = json!(super::live_eval::card_at(loaded, now));
             }
-            if self
-                .credit
-                .as_ref()
-                .is_none_or(|(at, _)| now - at >= 30. || now < *at)
-            {
-                let dir =
-                    super::api_credit::dir(&self.paths.home, std::env::var_os("API_LANES_HOME"));
-                self.credit = Some((
-                    now,
-                    super::api_credit::read_live(&dir, &self.paths.home, now),
-                ));
-            }
-            if let Some((_, usage)) = &self.credit {
-                usage.write_into(&mut data);
-            }
+            let fault_lines = self.usage.refresh(&self.paths, &mut data, now).to_vec();
             if array(&s["main"]).is_empty()
                 && array(&s["prompts"]).is_empty()
                 && masthead::ctx_now(&data["claude_fields"], data["claude_at"].as_f64(), s)
@@ -732,6 +723,7 @@ impl Pane {
                     .and_then(|db| db.repo_recap(project, &self.sid, now)));
             }
             let mut composition = super::render::instrument::Composition::build(&data, s, now);
+            composition.fault_lines = fault_lines;
             let mut bridge =
                 super::bridge_view::load_snapshot(&self.paths.keep, &self.root, &self.sid, now);
             let offer = if bridge.enabled {

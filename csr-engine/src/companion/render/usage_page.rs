@@ -603,6 +603,7 @@ pub(super) fn rows(c: &Composition, cols: usize, open: Open, show_figure: bool) 
     let items = super::dashboard::needs_you::items(
         c.credit.as_ref(),
         status.as_ref().map(|s| s.0.as_str()),
+        &c.fault_lines,
     );
     if !items.is_empty() {
         lines.push("Needs you:".to_owned());

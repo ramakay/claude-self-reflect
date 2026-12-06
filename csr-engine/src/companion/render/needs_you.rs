@@ -1,6 +1,6 @@
 //! The Usage card's "Needs you" strip, at the card's foot: at most three items, the most urgent
 //! first, each the condition and the one action that clears it. An item with no action is not
-//! here (the figure rows say "by ledger" or "unknown" instead). Fixed order:
+//! here (the figure rows say "by ledger" or "unknown" instead). Silent faults go first, then:
 //! 1. the API credit is used up or runs out in 3 days or less,
 //! 2. the API lanes have no key,
 //! 3. the Console reading needs the user (expired session, no billing role, organization not
@@ -17,13 +17,22 @@ pub(super) const MAX_ITEMS: usize = 3;
 /// The most lines one item wraps to.
 const ITEM_LINES: usize = 2;
 const ICON_W: f32 = 18.;
+const DAEMON_DOWN: &str = "The CSR daemon is down. Tell Claude: start the CSR daemon.";
+
+pub(super) fn covers_daemon_down(line: &str) -> bool {
+    line == DAEMON_DOWN || line.starts_with("Daemon failing ")
+}
 
 /// The strip's items, most urgent first. `status` is the CSR status line (`csr_status`).
 pub(in crate::companion::render) fn items(
     credit: Option<&Credit>,
     status: Option<&str>,
+    fault_lines: &[String],
 ) -> Vec<String> {
-    let mut out = vec![];
+    let mut out: Vec<_> = fault_lines.iter().take(MAX_ITEMS).cloned().collect();
+    if out.len() == MAX_ITEMS {
+        return out;
+    }
     if let Some(credit) = credit.filter(|c| !c.unconfigured) {
         let days = credit.days();
         if credit.left <= 0. || days.is_some_and(|d| d <= WARN_DAYS) {
@@ -49,8 +58,10 @@ pub(in crate::companion::render) fn items(
     if credit.is_some_and(|c| matches!(c.key, KeyNote::Rejected(_))) {
         out.push("Anthropic rejected the admin key. Tell Claude: fix my admin key.".into());
     }
-    if status.is_some_and(|s| s.contains("daemon down")) {
-        out.push("The CSR daemon is down. Tell Claude: start the CSR daemon.".into());
+    if status.is_some_and(|s| s.contains("daemon down"))
+        && !fault_lines.iter().any(|line| covers_daemon_down(line))
+    {
+        out.push(DAEMON_DOWN.into());
     }
     out.truncate(MAX_ITEMS);
     out
@@ -144,7 +155,7 @@ mod tests {
         // Two days of credit, a rejected admin key and the daemon down: the credit first.
         let mut c = credit(10., 35.);
         c.key = KeyNote::Rejected("usr".into());
-        let got = items(Some(&c), Some("CSR: daemon down"));
+        let got = items(Some(&c), Some("CSR: daemon down"), &[]);
         assert_eq!(got.len(), 3);
         assert_eq!(
             got[0],
@@ -182,7 +193,7 @@ mod tests {
             needs: Some(format!("Console session expired. Run: {CONSOLE_SETUP}")),
             ..Default::default()
         };
-        let got = items(Some(&c), None);
+        let got = items(Some(&c), None, &[]);
         assert_eq!(
             got,
             vec![format!("Console session expired. Run: {CONSOLE_SETUP}")]
@@ -190,7 +201,7 @@ mod tests {
         assert!(got[0].ends_with("api setup --console"));
         // No need, no item.
         c.console.needs = None;
-        assert!(items(Some(&c), None).is_empty());
+        assert!(items(Some(&c), None, &[]).is_empty());
     }
 
     #[test]
@@ -200,15 +211,43 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            items(Some(&off), None),
+            items(Some(&off), None, &[]),
             vec![format!("API lanes have no key. Run: {SETUP}")]
         );
         // 56 days of credit, a missing admin key (ledger spend is a valid source): nothing.
         let mut c = credit(180.72, 19.28);
         c.key = KeyNote::Missing;
-        assert!(items(Some(&c), Some("CSR check amber")).is_empty());
-        assert!(items(None, None).is_empty());
+        assert!(items(Some(&c), Some("CSR check amber"), &[]).is_empty());
+        assert!(items(None, None, &[]).is_empty());
         // Used up.
-        assert!(items(Some(&credit(0., 10.)), None)[0].starts_with("API credit is used up."));
+        assert!(items(Some(&credit(0., 10.)), None, &[])[0].starts_with("API credit is used up."));
+    }
+
+    #[test]
+    fn a_daemon_fault_leads_the_strip_and_replaces_the_daemon_down_item() {
+        let faults = ["Daemon failing 2 m (no access). Run: csr-engine status --deep".into()];
+        let got = items(Some(&credit(0., 10.)), Some("CSR: daemon down"), &faults);
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0], faults[0]);
+        assert!(got[1].starts_with("API credit is used up."));
+    }
+
+    #[test]
+    fn fault_lines_use_the_same_three_slots_as_existing_items() {
+        let faults = ["Bridge failing".into(), "Claude 7d stale".into()];
+        let mut c = credit(0., 10.);
+        c.key = KeyNote::Rejected("usr".into());
+        let got = items(Some(&c), Some("CSR: daemon down"), &faults);
+        assert_eq!(got.len(), 3);
+        assert_eq!(got[..2], faults);
+        assert!(got[2].starts_with("API credit is used up."));
+
+        let faults = [
+            "First".into(),
+            "Second".into(),
+            "Third".into(),
+            "Fourth".into(),
+        ];
+        assert_eq!(items(None, None, &faults), faults[..3]);
     }
 }

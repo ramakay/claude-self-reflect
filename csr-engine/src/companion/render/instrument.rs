@@ -197,6 +197,7 @@ pub struct Composition {
     /// The API credit left by the api-lanes ledger, when it keeps one.
     pub credit: Option<crate::companion::api_credit::Credit>,
     pub monthly_api: Option<crate::companion::api_credit::Monthly>,
+    pub fault_lines: Vec<String>,
     /// Live bridge snapshot for this repo (empty/disabled when bridge is off).
     pub bridge: crate::companion::bridge_view::BridgeSnapshot,
     /// Lightweight JSON items backing `ObsCard::Bridge` popups.
@@ -656,6 +657,7 @@ impl Composition {
             soak: serde_json::from_value(data["soak"].clone()).ok(),
             credit: serde_json::from_value(data["api_credit"].clone()).ok(),
             monthly_api: serde_json::from_value(data["monthly_api"].clone()).ok(),
+            fault_lines: vec![],
             bridge: Default::default(),
             bridge_items: vec![],
             now,
@@ -1702,11 +1704,6 @@ pub fn figure_text_rows(
             .collect()
     }
 }
-/// The text pane's page: the Changes or the Monologue and nothing of the dashboard, scrolled by
-/// `open.scroll`, with a footer when it holds more rows than fit.
-fn page_text_rows(c: &Composition, cols: usize, rows: usize, open: Open) -> Vec<String> {
-    page_text_rows_tagged(c, cols, rows, open).0
-}
 /// For each row of the open Monologue's text page, which river row (an index of `c.river`) it
 /// belongs to, or none for a heading, the footer or any other page. The same rows the text pane
 /// draws, wrapping and scrolling included.
@@ -1720,7 +1717,7 @@ pub fn river_row_tags(c: &Composition, cols: usize, rows: usize, open: Open) -> 
     tags.splice(..0, head.map(|_| None));
     tags
 }
-/// [`page_text_rows`] and, row by row, the river row each belongs to.
+/// The Changes or Monologue page at `open.scroll`, alongside each row's river index.
 fn page_text_rows_tagged(
     c: &Composition,
     cols: usize,
@@ -1812,7 +1809,7 @@ fn assemble(
         );
     }
     if open.threads || open.changes {
-        return (page_text_rows(c, cols, rows, open), false);
+        return (page_text_rows_tagged(c, cols, rows, open).0, false);
     }
     let mut collapsed_hero = false;
     let mut hero = wrap(&format!("☾ {}", c.question()));

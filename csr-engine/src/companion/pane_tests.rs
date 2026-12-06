@@ -88,6 +88,33 @@ fn quiet_pane() -> (tempfile::TempDir, Pane) {
     (home, pane)
 }
 
+#[test]
+fn the_usage_pane_refreshes_silent_faults_once_a_minute() {
+    const NOW: f64 = 1_796_526_000.;
+    let (_home, mut pane) = quiet_pane();
+    let logs = pane.paths.home.join(".claude-self-reflect/logs");
+    std::fs::create_dir_all(&logs).unwrap();
+    drop(crate::storage::Storage::open(&pane.paths.db).unwrap());
+    pane.pixels = false;
+    pane.key("v");
+    let shows_fault = |p: &mut Pane, now| {
+        p.frame(76, 67, now)
+            .iter()
+            .any(|line| line.contains("Daemon failing 1 m (no access)."))
+    };
+    assert!(!shows_fault(&mut pane, NOW));
+    let at = chrono::DateTime::from_timestamp(NOW as i64, 0)
+        .unwrap()
+        .to_rfc3339();
+    let warning = format!("{at} WARN csr_engine::daemon: worker failed error=permission denied\n");
+    std::fs::write(logs.join("daemon.err.log"), warning.repeat(5)).unwrap();
+    assert!(!shows_fault(&mut pane, NOW + 59.));
+    assert!(shows_fault(&mut pane, NOW + 60.));
+    std::fs::remove_file(logs.join("daemon.err.log")).unwrap();
+    assert!(shows_fault(&mut pane, NOW + 119.));
+    assert!(!shows_fault(&mut pane, NOW + 120.));
+}
+
 fn lost_popup(key: &str) -> Popup {
     Popup {
         card: ObsCard::Lost,

@@ -240,7 +240,8 @@ fn agent_timeline_rows(status: &str, quiet: f64, done: bool) -> Vec<String> {
         threads: true,
         ..Open::default()
     };
-    page_text_rows(&c, 100, 40, open)
+    page_text_rows_tagged(&c, 100, 40, open)
+        .0
         .into_iter()
         .filter(|l| l.contains("Scan the repo"))
         .collect()

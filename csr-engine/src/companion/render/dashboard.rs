@@ -209,9 +209,15 @@ pub(super) fn dash_plan(f: &Fonts, c: &Composition, t: &Tokens) -> Option<DashPl
         .max()
         .unwrap_or(0);
     let status = csr_status(g).map(|(line, sev)| (line, sev == "red"));
-    let items = needs_you::items(c.credit.as_ref(), status.as_ref().map(|s| s.0.as_str()));
+    let items = needs_you::items(
+        c.credit.as_ref(),
+        status.as_ref().map(|s| s.0.as_str()),
+        &c.fault_lines,
+    );
     // The daemon's item in the strip says it with its action: the status row does not repeat it.
-    let status = status.filter(|_| !items.iter().any(|i| i.contains("CSR daemon")));
+    let status = status.filter(|(line, _)| {
+        !line.contains("daemon down") || !items.iter().any(|i| needs_you::covers_daemon_down(i))
+    });
     let needs = needs_you::lines(f, &items, t);
     let legend = legend_lines(f, &parts, t);
     Some(DashPlan {
