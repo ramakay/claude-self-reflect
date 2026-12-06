@@ -7,8 +7,8 @@
 
 use std::{collections::HashMap, path::Path};
 
-use anyhow::{bail, Context};
-use rusqlite::{params, OpenFlags, OptionalExtension};
+use anyhow::bail;
+use rusqlite::{params, OptionalExtension};
 
 use super::{scope, BridgeStore, Connection, Result, HOOK_BUSY};
 use crate::bridge::agents::{
@@ -193,16 +193,7 @@ pub(crate) fn read_room_agents(db: &Path, room: &str, now: f64) -> Result<Vec<Ag
     if !db.exists() {
         return Ok(Vec::new());
     }
-    // Canonicalize the parent so macOS's /var alias does not trip SQLITE_OPEN_NOFOLLOW.
-    let parent = db
-        .parent()
-        .context("bridge.db has no parent")?
-        .canonicalize()?;
-    let name = db.file_name().context("bridge.db has no file name")?;
-    let conn = Connection::open_with_flags(
-        parent.join(name),
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    )?;
+    let conn = crate::bridge::reader::Reader::open(db)?;
     conn.busy_timeout(HOOK_BUSY)?;
     let has_table: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'bridge_agents')",

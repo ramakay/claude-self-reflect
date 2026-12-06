@@ -2,6 +2,7 @@ use super::*;
 use crate::bridge::item::room_id;
 use crate::redact::DisabledForTest;
 use serde_json::json;
+use std::os::unix::fs::PermissionsExt;
 
 fn test_store() -> (tempfile::TempDir, PathBuf, BridgeStore) {
     let dir = tempfile::tempdir().unwrap();
@@ -9,6 +10,42 @@ fn test_store() -> (tempfile::TempDir, PathBuf, BridgeStore) {
     let db = default_path(&keep);
     let store = BridgeStore::open(&db).unwrap();
     (dir, keep, store)
+}
+
+#[test]
+fn sqlite_io_error_retires_handle_without_checkpoint_and_reopens_on_next_call() {
+    let (_dir, _keep, store) = test_store();
+    let wal_path = store.path().with_file_name("bridge.db-wal");
+    let before = std::fs::read(&wal_path).expect("WAL from schema writes");
+    store
+        .with_conn(|conn| {
+            conn.execute_batch("CREATE TEMP TABLE connection_marker (value)")
+                .map_err(Into::into)
+        })
+        .unwrap();
+    let error = store
+        .with_conn(|_| -> Result<()> {
+            Err(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_IOERR),
+                None,
+            )
+            .into())
+        })
+        .expect_err("injected SQLite I/O failure");
+
+    assert!(is_bridge_io_error(&error));
+    assert_eq!(std::fs::read(&wal_path).unwrap(), before);
+    let marker_survived = store
+        .with_conn(|conn| {
+            conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_temp_master WHERE name = 'connection_marker')",
+                [],
+                |row| row.get::<_, bool>(0),
+            )
+            .map_err(Into::into)
+        })
+        .expect("next operation opens a fresh bridge connection");
+    assert!(!marker_survived);
 }
 
 fn enroll(store: &BridgeStore, provider: Provider, session: &str, room: &str, now: f64) {

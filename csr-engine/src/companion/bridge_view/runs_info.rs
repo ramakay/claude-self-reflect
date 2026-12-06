@@ -6,7 +6,7 @@ use std::fs;
 use std::path::Path;
 use std::time::UNIX_EPOCH;
 
-use rusqlite::{params, Connection, OpenFlags};
+use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -419,10 +419,7 @@ pub(super) fn load_room_context(
 
     let db_path = store::default_path(keep);
     if db_path.exists() {
-        if let Ok(conn) = Connection::open_with_flags(
-            db_path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-        ) {
+        if let Ok(conn) = crate::bridge::reader::Reader::open(&db_path) {
             if let Ok(mut stmt) = conn.prepare(
                 "SELECT DISTINCT sub.subscriber_session
                  FROM bridge_subscriptions sub

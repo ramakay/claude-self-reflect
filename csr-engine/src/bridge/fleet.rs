@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension};
 
 use super::{
     config, gates,
@@ -176,31 +176,8 @@ fn scrub_text(raw: &str) -> Option<String> {
         .map(|(cleaned, _)| cleaned)
 }
 
-pub(super) fn open_bridge_db_readonly(keep: &Path) -> Option<Connection> {
-    let db_path = store::default_path(keep);
-    if !std::fs::symlink_metadata(&db_path)
-        .ok()?
-        .file_type()
-        .is_file()
-    {
-        return None;
-    }
-    let parent = db_path.parent()?.canonicalize().ok()?;
-    let canonical = parent.join(store::DB_FILE);
-    if !std::fs::symlink_metadata(&canonical)
-        .ok()?
-        .file_type()
-        .is_file()
-    {
-        return None;
-    }
-    // Always open with normal SQLite read locking so concurrent writers and
-    // WAL checkpoints stay consistent (never use `immutable=1`).
-    Connection::open_with_flags(
-        &canonical,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    )
-    .ok()
+pub(super) fn open_bridge_db_readonly(keep: &Path) -> Option<crate::bridge::reader::Reader> {
+    crate::bridge::reader::Reader::open(&store::default_path(keep)).ok()
 }
 
 pub(super) struct DbBudget<'a> {

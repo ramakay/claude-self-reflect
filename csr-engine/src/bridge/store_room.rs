@@ -3,8 +3,7 @@ use super::{
     row_to_session, scope, BridgeStore, Connection, ItemView, OptionalExtension, PaneTurn, Result,
     RoomSnapshot, SessionRecord, TurnActivity, HOOK_BUSY, PIDLESS_IDLE_SECS, PUSH_WINDOW_SECS,
 };
-use anyhow::Context;
-use rusqlite::{params, OpenFlags};
+use rusqlite::params;
 use std::{
     collections::{HashMap, HashSet},
     path::Path,
@@ -32,16 +31,7 @@ pub(crate) struct PaneRoomItems {
 /// The off card still shows live enrolled peers. Read only the session table, without
 /// running migrations, reaping sessions, or querying items and inboxes.
 pub(crate) fn read_room_peers(path: &Path, room: &str, now: f64) -> Result<Vec<SessionRecord>> {
-    // Canonicalize the parent so macOS's /var alias does not trip SQLITE_OPEN_NOFOLLOW.
-    let parent = path
-        .parent()
-        .context("bridge.db has no parent")?
-        .canonicalize()?;
-    let path = parent.join(super::DB_FILE);
-    let conn = Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    )?;
+    let conn = crate::bridge::reader::Reader::open(path)?;
     conn.busy_timeout(HOOK_BUSY)?;
     let mut peers = room_peers(&conn, room, now)?;
     peers.retain(|p| {

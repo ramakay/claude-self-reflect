@@ -6,7 +6,6 @@
 //! `0600`. Page cache is capped at 2 MiB (`PRAGMA cache_size = -2048`).
 
 use std::collections::HashMap;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -116,21 +115,11 @@ pub fn clear_enrolled_marker(keep: &Path, session: &str) {
     let _ = std::fs::remove_file(enrolled_marker_path(keep, session));
 }
 
-/// True when `err` is SQLite lock contention (`SQLITE_BUSY` / `SQLITE_LOCKED`).
-pub fn is_busy_error(err: &anyhow::Error) -> bool {
-    err.chain().any(|cause| {
-        cause.downcast_ref::<rusqlite::Error>().is_some_and(|e| {
-            matches!(
-                e,
-                rusqlite::Error::SqliteFailure(f, _)
-                    if matches!(
-                        f.code,
-                        rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
-                    )
-            )
-        })
-    })
-}
+#[path = "store/connection_health.rs"]
+mod connection_health;
+pub(crate) use connection_health::clear_bridge_failures;
+use connection_health::{blocker_path, bridge_is_blocked, canonical_database_path};
+pub use connection_health::{is_bridge_io_error, is_busy_error};
 
 /// One enrolled session row in `bridge_sessions`.
 #[derive(Debug, Clone, PartialEq)]
@@ -294,7 +283,9 @@ pub struct RoomSnapshot {
 /// Thread-safe handle to `<keep>/bridge.db`.
 pub struct BridgeStore {
     path: PathBuf,
-    conn: Mutex<read_only::OwnedConn>,
+    busy: Duration,
+    read_only: bool,
+    conn: Mutex<Option<read_only::OwnedConn>>,
 }
 
 fn enable_wal(conn: &Connection, busy: Duration) -> Result<()> {
@@ -428,8 +419,7 @@ fn tighten_db_files(path: &Path) {
     for suffix in ["", "-wal", "-shm"] {
         let mut name = path.as_os_str().to_os_string();
         name.push(suffix);
-        let _ =
-            std::fs::set_permissions(PathBuf::from(name), std::fs::Permissions::from_mode(0o600));
+        let _ = private::set_mode_nofollow(Path::new(&name), 0o600);
     }
 }
 
@@ -445,13 +435,58 @@ impl BridgeStore {
     }
 
     pub fn open_with_busy(path: &Path, busy: Duration) -> Result<Self> {
+        let result = Self::open_writable(path, busy);
+        connection_health::record_open_error(path, &result);
+        result
+    }
+
+    fn open_writable(path: &Path, busy: Duration) -> Result<Self> {
         let folder = path
             .parent()
             .context("bridge.db path has no parent folder")?;
-        private::open_private(path, true, folder)
+        private::ensure_dir(folder, folder)
+            .with_context(|| format!("preparing {}", folder.display()))?;
+        let path = canonical_database_path(path)?;
+        if bridge_is_blocked(&path) || blocker_path(&path).try_exists()? {
+            bail!("bridge blocked after repeated SQLite I/O or integrity failures");
+        }
+        if path
+            .with_file_name("bridge-integrity-pending")
+            .try_exists()?
+        {
+            bail!("bridge integrity recovery is pending");
+        }
+        let gate = super::integrity::lock_shared(&path)?;
+        if path.ends_with(DB_FILE)
+            && !path.try_exists()?
+            && super::integrity::previous_database(folder)?
+        {
+            bail!("bridge database is missing and recovery is required before writing");
+        }
+        if blocker_path(&path).try_exists()? {
+            bail!("bridge blocked after repeated SQLite I/O or integrity failures");
+        }
+        if path
+            .with_file_name("bridge-integrity-pending")
+            .try_exists()?
+        {
+            bail!("bridge integrity recovery is pending");
+        }
+        private::prepare_private_file(&path, folder)
             .with_context(|| format!("preparing {}", path.display()))?;
-        let mut conn =
-            Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
+        let mut conn = Connection::open_with_flags(
+            &path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
+                | rusqlite::OpenFlags::SQLITE_OPEN_CREATE
+                | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )
+        .with_context(|| format!("opening {}", path.display()))?;
+        private::prepare_private_file(&path, folder)
+            .with_context(|| format!("securing {}", path.display()))?;
+        conn.set_db_config(
+            rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+            true,
+        )?;
         conn.busy_timeout(busy)?;
         enable_wal(&conn, busy)?;
         conn.execute_batch(SCHEMA_SQL)?;
@@ -474,34 +509,36 @@ impl BridgeStore {
             }
             tx.commit()?;
         }
-        let has_wt_col: bool = conn
-            .prepare("PRAGMA table_info(bridge_items)")?
-            .query_map([], |r| r.get::<_, String>(1))?
-            .filter_map(|r| r.ok())
-            .any(|name| name == "origin_worktree");
-        if !has_wt_col {
-            let _ = conn.execute(
-                "ALTER TABLE bridge_items ADD COLUMN origin_worktree TEXT NOT NULL DEFAULT ''",
-                [],
-            );
+        const HAS_WORKTREE: &str =
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('bridge_items') WHERE name='origin_worktree')";
+        if !conn.query_row(HAS_WORKTREE, [], |r| r.get::<_, bool>(0))? {
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            if !tx.query_row(HAS_WORKTREE, [], |r| r.get::<_, bool>(0))? {
+                tx.execute(
+                    "ALTER TABLE bridge_items ADD COLUMN origin_worktree TEXT NOT NULL DEFAULT ''",
+                    [],
+                )?;
+            }
+            tx.commit()?;
         }
         enrollment::migrate(&mut conn)?;
         offsets::migrate(&mut conn)?;
         retention::migrate(&mut conn)?;
-        tighten_db_files(path);
+        conn.set_db_config(
+            rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+            false,
+        )?;
+        tighten_db_files(&path);
         Ok(Self {
-            path: path.to_path_buf(),
-            conn: Mutex::new(read_only::OwnedConn::live(conn)),
+            path,
+            busy,
+            read_only: false,
+            conn: Mutex::new(Some(read_only::OwnedConn::live(conn, Some(gate)))),
         })
     }
 
     pub fn path(&self) -> &Path {
         &self.path
-    }
-
-    pub(super) fn with_conn<T>(&self, f: impl FnOnce(&mut Connection) -> Result<T>) -> Result<T> {
-        let mut guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        f(&mut guard.conn)
     }
 
     pub fn touch_session(
@@ -1943,6 +1980,7 @@ pub use presence::Mode;
 #[allow(unused_imports)] // For S2's "you are here" and the CLI; no engine reader yet.
 pub(crate) use presence::{read_presence, read_presence_conn, Presence};
 mod read_only;
+pub(crate) use read_only::read_database_header;
 #[path = "store_retention.rs"]
 pub(super) mod retention;
 #[path = "store_room.rs"]
