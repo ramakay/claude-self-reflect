@@ -418,6 +418,21 @@ html[data-nav-stuck] .nav-glow { opacity: .62; }
 /* One step per screen: blurb beside the sticky machine. */
 .tl-ch[data-step] { min-height: 100vh; min-height: 100svh; scroll-margin-top: 0; }
 .tl-ch.tl-next { min-height: 50vh; min-height: 50svh; }
+/* Recall's subject flips Claude, Codex, agy: it is the same for each. Static "Your agent" without JS or with reduced motion. */
+.vflip { --lh: 1.58em; display: inline-block; }
+.vflip-win { display: none; }
+@media (prefers-reduced-motion: no-preference) {
+  .js .vflip-static { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+  .js .vflip-win { display: inline-block; vertical-align: top; width: 3.35em; height: var(--lh); line-height: var(--lh); overflow: hidden; }
+  .js .vflip-col { display: block; animation: vflip 6.6s cubic-bezier(.6,0,.2,1) infinite; }
+  .js .vflip-col > span { display: block; height: var(--lh); }
+}
+@keyframes vflip {
+  0%, 28% { transform: translateY(0); }
+  33.33%, 61.33% { transform: translateY(calc(-1 * var(--lh))); }
+  66.67%, 94.67% { transform: translateY(calc(-2 * var(--lh))); }
+  100% { transform: translateY(calc(-3 * var(--lh))); }
+}
 .chapter-receipt { margin: 20px 0 0; display: grid; gap: 4px; font-size: 14px; }
 .chapter-receipt span { color: var(--paper-muted); }
 .chapter-receipt code { font: 500 13px/1.5 var(--anatomy-mono); overflow-wrap: anywhere; }
@@ -442,6 +457,7 @@ html[data-nav-stuck] .nav-glow { opacity: .62; }
   section.machine { padding-top: 64px; }
   .chapter-text h2 { font-size: clamp(30px, 8.4vw, 36px); }
   .chapter-body { margin-top: 14px; font-size: 15.5px; line-height: 1.5; }
+  .vflip { --lh: 1.5em; }
   .chapter-kicker { margin-bottom: 8px; }
   .chapter-receipt, .chapter-links, .chapter-shot { margin-top: 12px; }
   .tl-ch.tl-next { min-height: 40svh; }
@@ -1315,7 +1331,7 @@ html.js .nav-links > a.nav-feat-fallback { display: none; }
       <div class="chapter-text">
         <p class="chapter-kicker">Recall</p>
         <h2 id="ch-label-recall">The real turns, not a summary.</h2>
-        <p class="chapter-body">Every session is shelved on your machine. <mark class="sr-hl">Claude can ask for one and read the real turns back.</mark> That works after a compaction. It also works after Claude Code deletes the transcript, because Self-Reflect keeps a copy.</p>
+        <p class="chapter-body">Every session is shelved on your machine. <mark class="sr-hl"><span class="vflip"><span class="vflip-static">Your agent</span><span class="vflip-win" aria-hidden="true"><span class="vflip-col"><span>Claude</span><span>Codex</span><span>agy</span><span>Claude</span></span></span></span> can ask for one and read the real turns back.</mark> That works after a compaction. It also works after the agent&#x27;s own app deletes the transcript, because Self-Reflect keeps a copy.</p>
         <p class="chapter-receipt"><span>Receipt</span> <code>csr_transcript(session="&lt;id&gt;", view="slice", turns="&lt;a&gt;..&lt;b&gt;")</code></p>
         <p class="chapter-links"><a href="docs/#/docs/search">Search and retrieval</a> <a href="docs/#/docs/transcripts">Read back</a></p>
         <p class="chapter-hosts">Works in: Claude Code · Codex · agy</p>

@@ -6,7 +6,7 @@ title: Read back
 
 ## The real turns, not a summary.
 
-Every session is shelved on your machine. Claude can ask for one and read the real turns back. That works after a compaction. It also works after Claude Code deletes the transcript, because Self-Reflect keeps a copy.
+Every session is shelved on your machine. Claude, Codex or agy can ask for one and read the real turns back. That works after a compaction. It also works after the agent's own app deletes the transcript, because Self-Reflect keeps a copy.
 
 ## After a compaction
 
