@@ -213,6 +213,8 @@ pub struct Detail {
     pub lost: Option<crate::companion::handoff::View>,
     /// What CSR told Claude, sectioned, and the row it is scrolled to.
     pub handed: Option<(crate::companion::handed::View, usize)>,
+    /// "Where the work stands" (`stands.rs`): the picture draws it as its own sheet.
+    pub stands: Option<crate::companion::stands::Sheet>,
 }
 
 /// The turn numbers an evidence string cites, or `None` when it only quotes.
@@ -416,6 +418,7 @@ pub fn detail(items: &[Value], at: PopupAt) -> Option<Detail> {
         ObsCard::Lost => ObsCard::Lost.title().to_owned(),
         // The Team sheet rides the Bridge popup: its own title, and `c` copies the roster.
         ObsCard::Bridge if item["kind"] == "team" => "Team".to_owned(),
+        ObsCard::Bridge if item["kind"] == "stands" => crate::companion::stands::TITLE.to_owned(),
         card => card.title().to_owned(),
     };
     let copy = match item["copy"].as_str() {
@@ -454,6 +457,9 @@ pub fn detail(items: &[Value], at: PopupAt) -> Option<Detail> {
         bridge_recipient,
         lost: lost_view,
         handed,
+        stands: (at.card == ObsCard::Bridge && item["kind"] == "stands")
+            .then(|| serde_json::from_value(item["stands"].clone()).ok())
+            .flatten(),
     })
 }
 
@@ -549,6 +555,9 @@ pub fn footer_keys(d: Option<&Detail>) -> Vec<(&'static str, &'static str)> {
             ("esc", "close"),
         ];
     }
+    if d.is_some_and(|d| d.stands.is_some()) {
+        return vec![("esc", "back"), ("T", "team"), ("c", "copy")];
+    }
     if let Some(bridge) = d.filter(|d| d.card == ObsCard::Bridge) {
         let mut keys = bridge
             .bridge_recipient
@@ -638,8 +647,8 @@ const CTA_PAD: f32 = 9.;
 const CTA_INNER: f32 = 6.;
 const CTA_GAP: f32 = 8.;
 /// The popup panel's left edge, and its text column, in layout pt.
-const PANEL_X: f32 = M + 8.;
-const TEXT_X: f32 = PANEL_X + P;
+pub(super) const PANEL_X: f32 = M + 8.;
+pub(super) const TEXT_X: f32 = PANEL_X + P;
 pub const TEXT_W: f32 = CW - 16. - 2. * P;
 
 /// One line of `s` in `st`: whole when it fits. A path too wide for the line is cut in its middle
@@ -753,6 +762,9 @@ fn items(f: &Fonts, text: &str, st: St, w: f32, max: usize) -> Vec<String> {
 /// The keys the picture's popup shows as buttons, in the short words that fit the popup's width
 /// at the action size. The text popup's footer keeps `footer_keys`.
 pub fn cta_keys(d: Option<&Detail>) -> Vec<(&'static str, &'static str)> {
+    if d.is_some_and(|d| d.stands.is_some()) {
+        return vec![("esc", "back"), ("T", "team"), ("c", "copy")];
+    }
     match d.map(|d| d.card) {
         Some(ObsCard::Handed) => vec![("r", "Resume"), ("c", "copy"), ("esc", "close")],
         Some(ObsCard::Bridge) => {
@@ -823,13 +835,13 @@ fn note_h(d: &Detail) -> f32 {
 }
 
 /// The footer: a hairline, the action keys as pills, and the last note under them.
-fn foot_h(d: &Detail) -> f32 {
+pub(super) fn foot_h(d: &Detail) -> f32 {
     1. + S3 + CTA_H + note_h(d)
 }
 
 /// Dim the pane and float a panel `h` points tall over the first `shown` points of the picture.
 /// Returns the panel's top.
-fn float_panel(canvas: &mut Canvas, h: f32, height: f32, shown: f32, t: &Tokens) -> f32 {
+pub(super) fn float_panel(canvas: &mut Canvas, h: f32, height: f32, shown: f32, t: &Tokens) -> f32 {
     let panel_w = CW - 16.;
     let y = ((shown - h) / 2.).clamp(M, (height - h - M).max(M));
     canvas.rect(0., 0., W, height, al(t.ground, 0.66));
@@ -858,7 +870,7 @@ pub type KeyBox = (&'static str, f32, f32, f32, f32);
 
 /// The popup's footer at `cursor`: its hairline, the action keys as pills and the last note.
 /// Returns where each key sits, so a click on it can answer as the key.
-fn popup_footer(
+pub(super) fn popup_footer(
     canvas: &mut Canvas,
     f: &Fonts,
     d: &Detail,
@@ -960,7 +972,7 @@ fn row_h(row: &Row) -> f32 {
 }
 
 /// A caption's baseline in a band `line` tall that starts at `top`: the cap height centred.
-fn centred(f: &Fonts, st: St, top: f32, line: f32) -> f32 {
+pub(super) fn centred(f: &Fonts, st: St, top: f32, line: f32) -> f32 {
     top + (line + f.cap(st)) / 2.
 }
 
@@ -1294,6 +1306,10 @@ fn handed_plan(rows: &[HRow], d: &Detail, height: f32, scroll: usize) -> HandedP
 /// The most the "What CSR told Claude" popup can be scrolled at this pane height: the pane keeps
 /// its scroll inside it.
 pub fn handed_scroll_max(f: &Fonts, d: &Detail, height: f32, t: &Tokens) -> usize {
+    // "Where the work stands" fits its page by folding, never by scrolling.
+    if d.stands.is_some() {
+        return 0;
+    }
     d.handed.as_ref().map_or(0, |(v, _)| {
         handed_plan(&handed_rows(f, v, t), d, height, 0).max_scroll
     })
@@ -1431,6 +1447,9 @@ pub fn overlay(
     shown: f32,
     t: &Tokens,
 ) -> Vec<KeyBox> {
+    if let Some(sheet) = &d.stands {
+        return super::stands_sheet::overlay(canvas, f, d, sheet, height, t);
+    }
     // A sectioned view first: "What Self-Reflect used" rides the More card (csr_use.rs).
     if d.handed.is_some() {
         return overlay_handed(canvas, f, d, height, t).0;

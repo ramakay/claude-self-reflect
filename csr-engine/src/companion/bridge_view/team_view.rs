@@ -52,12 +52,16 @@ pub fn attach_team(c: &mut Composition, paths: &Paths, sid: &str, s: &Value) {
         None => {}
     }
     team::sort(&mut members);
+    crate::companion::work_name::attach(&paths.keep, &mut members, c.now);
     let item = team_item(&members);
     c.bridge.team = members;
     match c.bridge_items.iter_mut().find(|i| i["id"] == TEAM_ID) {
         Some(slot) => *slot = item,
         None => c.bridge_items.push(item),
     }
+    // "Where the work stands" rides the Bridge popup after the Team sheet: it reads the team's
+    // name for this session.
+    crate::companion::stands::attach(c, paths, sid, s);
 }
 
 /// The Team sheet: one section per session, lead first, `you` marked, the full id and the

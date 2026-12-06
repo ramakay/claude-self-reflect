@@ -57,14 +57,14 @@ impl Pane {
                 self.bridge_action(key, false);
                 return true;
             }
-            // T (or a tap on the header): the Team sheet, every session in the room.
-            "T" if self.view == "main" => {
-                let team = bridge_view::TEAM_ID;
-                if let Some(at) =
-                    (self.obs_lines[ObsCard::Bridge as usize].iter()).position(|id| id == team)
-                {
-                    self.open_observation(ObsCard::Bridge, at);
-                }
+            // T (or a tap on the header's team row): the Team sheet, every session in the room.
+            // N (or a tap on the name): "Where the work stands".
+            "T" | "N" if self.view == "main" => {
+                self.open_sheet(if key == "T" {
+                    bridge_view::TEAM_ID
+                } else {
+                    crate::companion::stands::ID
+                });
                 return true;
             }
             "o" if self.view == "main" => {
@@ -375,6 +375,13 @@ impl Pane {
         true
     }
 
+    /// Open the Bridge popup item `id` (the Team sheet, "Where the work stands") when it is there.
+    fn open_sheet(&mut self, id: &str) {
+        if let Some(at) = (self.obs_lines[ObsCard::Bridge as usize].iter()).position(|i| i == id) {
+            self.open_observation(ObsCard::Bridge, at);
+        }
+    }
+
     fn first_visible_bridge_block(&self) -> Option<usize> {
         match &self.instrument_metrics {
             Some(metrics) => metrics
@@ -467,7 +474,17 @@ impl Pane {
             walk.get((here as isize + by).rem_euclid(walk.len().max(1) as isize) as usize)
                 .copied()
         };
+        let stands = card == ObsCard::Bridge
+            && self.obs_lines[ObsCard::Bridge as usize]
+                .get(at)
+                .is_some_and(|id| id == crate::companion::stands::ID);
         match key {
+            // From "Where the work stands": T goes to the Team sheet, N closes it as it opened.
+            "T" if stands => {
+                self.close_popup();
+                self.open_sheet(bridge_view::TEAM_ID);
+            }
+            "N" if stands => self.close_popup(),
             "s" | "x" if card == ObsCard::Bridge => self.bridge_action(key, true),
             "g" if card == ObsCard::Bridge => self.close_popup(),
             "escape" | "esc" | "q" => self.close_popup(),

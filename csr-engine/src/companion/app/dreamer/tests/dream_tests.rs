@@ -816,7 +816,8 @@ async fn each_chapter_s_first_look_is_taken_even_when_csr_s_notes_hold_nothing_n
 
 #[tokio::test]
 async fn a_look_still_running_when_a_compaction_starts_the_next_chapter_leaves_that() {
-    let r = rig(replies(&[dream_reply()]));
+    let named = format!("{}\nsession name: chapter work", dream_reply());
+    let r = rig(replies(&[named]));
     let (cx, gate) = r.gated();
     r.steps(&cx, 12, None, None).await;
     assert!(until(|| gate.arrived() >= 1).await);
@@ -838,6 +839,8 @@ async fn a_look_still_running_when_a_compaction_starts_the_next_chapter_leaves_t
     assert!(!r.band().await.drew, "the stale look shows nothing");
     let stale = r.find(|record| record["outcome"] == "stale").unwrap();
     assert!(stale["tokens"].is_number());
+    // The answer still names the session: the record carries it for `work_name::offer`.
+    assert_eq!(stale["session_name"], "chapter work");
 }
 
 /// A CRLF reply with a non-ASCII line before the session name parsed with a +1 per line and

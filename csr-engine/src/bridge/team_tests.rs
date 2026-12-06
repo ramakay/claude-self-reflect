@@ -448,19 +448,29 @@ fn dream_name_round_trip_and_sanitizes_on_store_and_read() {
         Some("Masthead name work")
     );
 
-    // Updating via a dream record refreshes the cached read.
-    crate::companion::dreams::keep(
-        &paths,
-        &json!({
-            "kind": "dream",
-            "id": "dream:1",
-            "line": "What if?",
-            "session": sid,
-            "at": 1_700_000_456.,
-            "session_name": "Bridge team display",
-        }),
-    )
-    .unwrap();
+    // A new name is held (`work_name::offer`): one record 5 minutes on keeps the old name; a
+    // second record that agrees 30 minutes after the first replaces it, and the cached read
+    // follows.
+    let dream = |at: f64| {
+        crate::companion::dreams::keep(
+            &paths,
+            &json!({
+                "kind": "dream",
+                "id": "dream:1",
+                "line": "What if?",
+                "session": sid,
+                "at": at,
+                "session_name": "Bridge team display",
+            }),
+        )
+        .unwrap();
+    };
+    dream(1_700_000_456.);
+    assert_eq!(
+        dream_session_name(home, sid).as_deref(),
+        Some("Masthead name work")
+    );
+    dream(1_700_002_300.);
     assert_eq!(
         dream_session_name(home, sid).as_deref(),
         Some("Bridge team display")

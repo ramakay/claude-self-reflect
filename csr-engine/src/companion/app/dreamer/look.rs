@@ -703,13 +703,22 @@ async fn look(
                 .set(&session, "lastNeonLookAt", &json!(int(began)))?;
         }
     }
+    let dream_reply = if neon_writes { reply } else { &dream_reply };
+    let dream_text = (dream_reply["isAnswered"] == true)
+        .then(|| dream_reply["text"].as_str())
+        .flatten();
+    // Every answered look names the session (`work_name::offer` holds it).
+    let session_name = dream_text.and_then(parse_session_name);
     // A compaction that started a new chapter while the fork ran: this answer was about the old
     // one, whose context is gone. Its tokens count; the new chapter is left as the compaction
-    // made it.
+    // made it. The session's name still holds.
     if !same(&chapter_of(cx).await?, &opening) {
         let chapter = chapter_of(cx).await?;
         let mut extra = more(cx, &pace, last_step, began, &reason, trigger);
         extra.extend(thread_fields(asked_threads, 0, &retire::Retired::default()));
+        if let Some(name) = &session_name {
+            extra.insert("session_name".into(), json!(name));
+        }
         return look_came_to(
             cx,
             tenure,
@@ -736,11 +745,6 @@ async fn look(
     if let Some(block) = ysk.block {
         thread_record.insert("ysk_block".into(), json!(block));
     }
-    let dream_reply = if neon_writes { reply } else { &dream_reply };
-    let dream_text = (dream_reply["isAnswered"] == true)
-        .then(|| dream_reply["text"].as_str())
-        .flatten();
-    let session_name = dream_text.and_then(parse_session_name);
     let found = dream_text.and_then(parse_dream);
     let repeat = found.as_ref().is_some_and(|found| {
         seen.iter()

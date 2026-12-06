@@ -80,6 +80,9 @@ pub struct TeamMember {
     /// The name the SendMessage tool reaches this session by (Claude Code only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub send_name: Option<String>,
+    /// What the masthead and the sheet show (`work_name::attach`); never in the JSON.
+    #[serde(skip)]
+    pub shown: Option<crate::companion::work_name::Shown>,
 }
 
 impl TeamMember {
@@ -658,8 +661,10 @@ fn stamp(path: &Path) -> Option<(SystemTime, u64)> {
     Some((meta.modified().ok()?, meta.len()))
 }
 
-/// What one Claude Code session file says: `(sessionId, name)`, or `None` for a miss.
-type ClaudeEntry = Option<(String, String)>;
+/// What one Claude Code session file says: `(sessionId, name, derived)`, or `None` for a miss.
+/// `derived` is `nameSource == "derived"` exactly (Claude Code's own name); a missing or other
+/// value is a name the user set.
+type ClaudeEntry = Option<(String, String, bool)>;
 
 #[derive(Default)]
 struct ClaudeCache {
@@ -675,7 +680,7 @@ fn parse_claude_session(raw: &[u8]) -> ClaudeEntry {
     let v: serde_json::Value = serde_json::from_slice(raw).ok()?;
     let sid = v["sessionId"].as_str().filter(|s| !s.is_empty())?;
     let name = v["name"].as_str().and_then(clean_name)?;
-    Some((sid.to_owned(), name))
+    Some((sid.to_owned(), name, v["nameSource"] == "derived"))
 }
 
 /// Every `<pid>.json` in `<home>/.claude/sessions`, read again only when it changed:
@@ -717,8 +722,17 @@ pub fn claude_registry_name(home: &Path, session: &str) -> Option<String> {
     claude_entries(home)
         .into_iter()
         .filter_map(|(_, _, e)| e)
-        .find(|(sid, _)| sid == session)
-        .map(|(_, name)| name)
+        .find(|(sid, _, _)| sid == session)
+        .map(|(_, name, _)| name)
+}
+
+/// The Claude Code registry names `session` with `nameSource: "derived"` (its own name, which a
+/// held dream name may show over on the masthead).
+pub fn claude_name_derived(home: &Path, session: &str) -> bool {
+    claude_entries(home)
+        .into_iter()
+        .filter_map(|(_, _, e)| e)
+        .any(|(sid, _, derived)| sid == session && derived)
 }
 
 /// Session files under `<claude_dir>/sessions` that do not parse or carry no `sessionId` and
@@ -1179,6 +1193,7 @@ pub fn build(
                 worktree.to_owned()
             },
             run: None,
+            shown: None,
         }
     };
     let add = |out: &mut Vec<TeamMember>,

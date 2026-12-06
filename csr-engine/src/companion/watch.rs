@@ -1171,6 +1171,8 @@ pub fn watch(paths: Paths, args: &PaneArgs) -> anyhow::Result<()> {
                         let key = match k.code {
                             // Shift+T is its own key (the Team sheet); `t` is Monologue.
                             KeyCode::Char('T') => "T".into(),
+                            // Shift+N: "Where the work stands"; `n` is the next folded card.
+                            KeyCode::Char('N') => "N".into(),
                             KeyCode::Char(c) => c.to_lowercase().to_string(),
                             KeyCode::Esc => "escape".into(),
                             KeyCode::Tab if k.modifiers.contains(KeyModifiers::SHIFT) => {

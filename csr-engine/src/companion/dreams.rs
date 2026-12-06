@@ -36,7 +36,7 @@ pub fn keep(paths: &Paths, record: &Value) -> std::io::Result<()> {
             (record["session"].as_str(), record["session_name"].as_str())
         {
             let at = record["at"].as_f64().unwrap_or_else(super::paths::now);
-            let _ = crate::bridge::team::write_dream_name(&paths.keep, sid, name, at);
+            let _ = super::work_name::offer(&paths.keep, sid, name, at);
         }
     }
     if record["reader"] == "neon" && matches!(record["kind"].as_str(), Some("look" | "dream")) {
