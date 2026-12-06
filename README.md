@@ -30,6 +30,8 @@ Without a record, Claude starts each session not knowing what it finished, what 
 | **Bridge** | Shares typed notes and managed worker runs between Claude Code, Codex, and `agy` sessions in one repo via local `bridge.db`. On by default; turn off anytime. |
 | **Dreams** | Checks past conclusions against your git history and marks stale items with the commit that changed them. No LLM runs in that check. |
 
+The pane's cards: Where the work stands, This session, Context, Agents, Bridge overview, Bridge, Monologue, Changes, What confused the agent (Same page? takes its place when the dreamer has a reading), Should be a skill / memory / tool, and CSR performance. The [Companion pane guide](https://ramakay.github.io/claude-self-reflect/docs/#/docs/companion) shows how to read them; the [archive](docs/README-archive.md#the-companion-pane-cards) describes each one.
+
 > **[Explore the full documentation](https://ramakay.github.io/claude-self-reflect/docs/)**
 
 ---
