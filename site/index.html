@@ -451,6 +451,20 @@ html[data-nav-stuck] .nav-glow { opacity: .62; }
 .trust-links { display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px 22px; margin-top: 22px; }
 .sr-trust .story-lead { margin: 0; }
 .sr-built { margin: 18px 0 0; font-size: 15px; }
+.sr-headless { display: grid; grid-template-columns: 5fr 7fr; gap: clamp(28px, 4vw, 64px); align-items: start; }
+.sr-headless .story-lead { margin: 0; }
+.sr-headless > * { min-width: 0; }
+.ww-h { margin: 0 0 12px; font-size: 15px; font-weight: 640; color: var(--paper-muted); }
+.ww-scroll { overflow-x: auto; }
+.ww-table { width: 100%; border-collapse: collapse; font-size: 14.5px; line-height: 1.45; }
+.ww-table th, .ww-table td { text-align: left; vertical-align: top; padding: 10px 12px 10px 0; border-top: 1px solid var(--paper-rule); }
+.ww-table thead th { font-weight: 680; color: var(--tl-ink); border-top: 0; }
+.ww-table tbody th { font-weight: 600; color: var(--paper-muted); width: 24%; }
+.ww-line { margin: 18px 0 0; font-size: 17px; font-weight: 600; color: var(--tl-ink); }
+.ww-src { margin: 8px 0 0; font-size: 13px; color: var(--paper-muted); }
+.vh { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+@media (max-width: 900px) { .sr-headless { grid-template-columns: 1fr; } }
+@media (max-width: 600px) { .ww-table { font-size: 13px; } .ww-table tbody th { width: auto; min-width: 88px; } .ww-table td { min-width: 96px; } }
 @media (max-width: 760px) {
   .tl-ch[data-step] { min-height: calc(100svh - 262px); align-items: start; padding: 16px 0 28px; scroll-margin-top: 232px; /* + the 92px scroll-padding = the sticky figure under the nav */ }
   .machine .machine-visual { top: 62px; box-shadow: 0 -62px 0 0 rgb(245, 242, 235); }
@@ -1385,6 +1399,29 @@ html.js .nav-links > a.nav-feat-fallback { display: none; }
   </section>
 <div class="sr">
 
+<section class="sr-sec sr-headless" id="headless" aria-labelledby="hl-h">
+  <div class="sr-copy">
+    <p class="story-kicker">Headless</p>
+    <h2 id="hl-h" class="rv">No app to download.</h2>
+    <p class="story-lead rv">Self-Reflect has no window of its own. <mark class="sr-hl">It is one local binary: hooks, an MCP server and an optional pane.</mark> It runs beside the agents you already use: Claude Code, Codex and agy, in any terminal. Any MCP client can start its server.</p>
+  </div>
+  <div class="ww">
+    <h3 class="ww-h">Works with</h3>
+    <div class="ww-scroll"><table class="ww-table">
+      <thead><tr><th scope="col"><span class="vh">Question</span></th><th scope="col">Self-Reflect</th><th scope="col">herdr</th><th scope="col">T3 Code</th></tr></thead>
+      <tbody>
+        <tr><th scope="row">What it is</th><td>A local record of your agent sessions, and a room for them</td><td>A terminal workspace your agents run in</td><td>An app that hosts and controls your agents</td></tr>
+        <tr><th scope="row">Runs your sessions</th><td>It works beside them. Bridge lanes can also start headless workers</td><td>Yes. It owns their terminals</td><td>Yes. It hosts the agent runtime</td></tr>
+        <tr><th scope="row">Recall of past sessions, by meaning</th><td>Yes. Search and read back every session on your machine</td><td>Not documented</td><td>Text search over threads. Imports the last 30 days</td></tr>
+        <tr><th scope="row">A room with a lead</th><td>Yes. The Bridge</td><td>Not documented</td><td>Not documented</td></tr>
+        <tr><th scope="row">Needs an app</th><td>No. One binary, no window</td><td>One binary that runs in your terminal</td><td>Desktop, web or mobile app</td></tr>
+      </tbody>
+    </table></div>
+    <p class="ww-line">Self-Reflect complements herdr and T3 Code. Use them together. In herdr, the Self-Reflect pane opens beside your session.</p>
+    <p class="ww-src">herdr from its README; T3 Code from its docs; both read 6 December 2026. <a class="sr-link" href="docs/#/docs/works-with">Works with, in the docs</a></p>
+  </div>
+</section>
+
 <section class="sr-sec sr-trust" id="trust" aria-labelledby="tr-h">
   <div class="sr-copy">
     <h2 id="tr-h" class="rv">What stays yours.</h2>
@@ -1461,6 +1498,7 @@ html.js .nav-links > a.nav-feat-fallback { display: none; }
         <li><a href="#ch-dream">Dreams</a></li>
         <li><a href="#ch-pane">The pane</a></li>
         <li><a href="#trust">All local</a></li>
+        <li><a href="#headless">Headless, works with</a></li>
       </ul>
     </div>
     <div class="fg">

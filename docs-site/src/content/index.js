@@ -9,6 +9,7 @@ export const navigation = [
       { label: 'Installation', href: '/docs/installation' },
       { label: 'Quick Start', href: '/docs/quickstart' },
       { label: 'Choose your view', href: '/docs/companion-views' },
+      { label: 'Works with', href: '/docs/works-with' },
       { label: 'What\'s new in 10.1', href: '/docs/whats-new' },
       { label: 'Changelog', href: '/docs/changelog' },
     ],
@@ -102,6 +103,7 @@ import changelog from './changelog.md?raw'
 import transcripts from './transcripts.md?raw'
 import recap from './recap.md?raw'
 import dreams from './dreams.md?raw'
+import worksWith from './works-with.md?raw'
 
 export const pages = {
   '/docs/why-csr': { title: 'Why Self-Reflect?', description: 'Claude reflecting on its own work, on top of a local index of your sessions.', content: stripFrontmatter(whyCsr), path: '/docs/why-csr' },
@@ -118,6 +120,7 @@ export const pages = {
   '/docs/transcripts': { title: 'Read back', description: 'Read the real turns of a past session: after a compaction, after Claude Code deletes the transcript, and for Codex and agy sessions.', content: stripFrontmatter(transcripts), path: '/docs/transcripts' },
   '/docs/recap': { title: 'Recap', description: 'One paragraph at session start: what got done, what was settled, what is open. No model writes it.', content: stripFrontmatter(recap), path: '/docs/recap' },
   '/docs/dreams': { title: 'Dreams', description: 'The daemon checks old conclusions against git with no model; the companion\'s looks are a separate, model-run feature.', content: stripFrontmatter(dreams), path: '/docs/dreams' },
+  '/docs/works-with': { title: 'Works with', description: 'No app to download: one binary beside Claude Code, Codex and agy. How Self-Reflect complements herdr and T3 Code.', content: stripFrontmatter(worksWith), path: '/docs/works-with' },
   '/docs/bridge': { title: 'The Bridge', description: 'Pass short notes between Claude Code, Codex and Antigravity through one local store. On by default; you can turn it off.', content: stripFrontmatter(bridge), path: '/docs/bridge' },
   '/docs/hooks': { title: 'Session hooks', description: 'Eight hooks on seven events: they inject context when Claude needs it and capture the rest.', content: stripFrontmatter(hooks), path: '/docs/hooks' },
   '/docs/search': { title: 'Recall: search and retrieval', description: 'How CSR finds relevant context: hybrid search, cross-encoder re-ranking, project scope.', content: stripFrontmatter(search), path: '/docs/search' },
