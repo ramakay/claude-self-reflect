@@ -52,7 +52,7 @@ fn check_env(w: &Path, root: &Path) -> Result<()> {
     }
     Ok(())
 }
-fn model(l: &Lane) -> Result<String> {
+pub(super) fn model(l: &Lane) -> Result<String> {
     let m = match &l.model {
         Model::Literal(s) => super::api_lane::literal_model(l, s),
         Model::Resolve { resolve } => {

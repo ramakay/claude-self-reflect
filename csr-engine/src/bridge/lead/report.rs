@@ -78,6 +78,56 @@ fn agy_group_from_label(label_text: &str) -> Option<&'static str> {
     }
 }
 
+/// The meter a worker on `lane` draws on: the API credit for a `billing = "api"` lane, else the
+/// provider's own group.
+pub(super) fn quota_group_for_lane(
+    lane: &crate::bridge::schema::Lane,
+    provider: Provider,
+    model: Option<&str>,
+) -> &'static str {
+    if crate::bridge::api_lane::is_api(lane) {
+        crate::bridge::capacity::API_GROUP
+    } else {
+        quota_group(provider, model)
+    }
+}
+
+/// The reading a worker on `lane` is held to. A `billing = "api"` lane reads the credit gate (the
+/// credit on record, less the ledger and running caps, as a percent of that credit), never the
+/// plan meter: with no credit on record its reading is unknown.
+pub(super) fn reading_for_lane(
+    cfg: Option<&Config>,
+    keep: &Path,
+    lane: &crate::bridge::schema::Lane,
+    provider: Provider,
+    model: Option<&str>,
+    now: f64,
+) -> QuotaReading {
+    let dir = crate::bridge::api_ledger::dir();
+    reading_for_lane_in(cfg, keep, lane, provider, model, dir.as_deref(), now)
+}
+
+pub(super) fn reading_for_lane_in(
+    cfg: Option<&Config>,
+    keep: &Path,
+    lane: &crate::bridge::schema::Lane,
+    provider: Provider,
+    model: Option<&str>,
+    api_dir: Option<&Path>,
+    now: f64,
+) -> QuotaReading {
+    if quota_group_for_lane(lane, provider, model) != crate::bridge::capacity::API_GROUP {
+        return reading_for_model(cfg, keep, provider, model, now);
+    }
+    let read = api_dir
+        .and_then(|dir| crate::bridge::capacity::api_percent_in(cfg.map(|c| &c.gates), dir, now));
+    QuotaReading {
+        weekly_left_pct: read.map(|(left, _)| left),
+        weekly_floor_pct: read.map_or(0., |(_, floor)| floor),
+        five_hour_left_pct: None,
+    }
+}
+
 pub(super) fn reading_for_model(
     cfg: Option<&Config>,
     keep: &Path,
@@ -461,6 +511,7 @@ pub(crate) fn render(
         }
     };
     let mut lines = vec![heading, format!("Weekly gates: {quota}"), sources];
+    lines.extend(crate::bridge::capacity::read(None, keep, store::now_secs()).words());
     if provider == Provider::Agy {
         lines.push("AGY lead duties in default review mode require owner approval for verify, recipe install-csr-engine, steer, answer, grant and stop. Command rules match the executable and arguments, for example command(csr-engine companion bridge verify). Use the actual executable path and the specific duty arguments. AGY may also ask for unsandboxed execution.".into());
     }

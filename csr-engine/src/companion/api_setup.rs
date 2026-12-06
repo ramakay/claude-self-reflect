@@ -31,6 +31,16 @@ pub struct SetupArgs {
     /// Keep the key where it is: record the env file and variable, not a Keychain item.
     #[arg(long, requires = "key_from_env_file")]
     pub no_keychain: bool,
+    /// Set up the Console balance instead: paste a Console sessionKey (a member with the Billing
+    /// role), pick the organization, and keep the key in the Keychain item `csr-anthropic-console`.
+    #[arg(
+        long,
+        conflicts_with_all = ["key_from_env_file", "var", "credit", "since", "no_keychain"]
+    )]
+    pub console: bool,
+    /// With --console: the organization to pin, by UUID or exact name (no prompt).
+    #[arg(long, value_name = "UUID_OR_NAME", requires = "console")]
+    pub org: Option<String>,
 }
 
 /// The programs the step runs: `curl` and `security`. Tests pass stubs.
@@ -275,6 +285,16 @@ pub fn setup(
         store_key(t, key)?;
         writeln!(out, "Stored the key in the Keychain (service {SERVICE}).")?;
     }
+    // One 1-token call on the cheapest model records the account's limits (figures and a time).
+    let now = crate::bridge::store::now_secs();
+    match crate::bridge::api_limits::refresh(t, key, keep, now) {
+        Ok(limits) => {
+            for row in limits.rows(now) {
+                writeln!(out, "{row}")?;
+            }
+        }
+        Err(why) => writeln!(out, "Could not read the account limits ({why}); skipped.")?,
+    }
     if let Some(amount) = args.credit {
         let since = match &args.since {
             Some(s) => NaiveDate::parse_from_str(s, "%Y-%m-%d").context("--since is YYYY-MM-DD")?,
@@ -290,7 +310,7 @@ pub fn setup(
 }
 
 /// A line of input with the terminal's echo off when stdin is a terminal.
-fn read_secret(prompt: &str) -> Result<String> {
+pub fn read_secret(prompt: &str) -> Result<String> {
     eprint!("{prompt}");
     let _ = std::io::stderr().flush();
     // SAFETY: termios calls on stdin with a zeroed struct that tcgetattr fills.
@@ -316,6 +336,9 @@ fn read_secret(prompt: &str) -> Result<String> {
 }
 
 pub fn run(args: &SetupArgs) -> Result<()> {
+    if args.console {
+        return super::console_setup::run(args);
+    }
     let key = match &args.key_from_env_file {
         Some(file) => {
             let var = args.var.as_deref().unwrap_or("ANTHROPIC_API_KEY");

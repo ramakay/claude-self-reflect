@@ -234,6 +234,22 @@ max_live = 1
 - The room names the worker with its lane and "API", for example `api-sonnet (API)`. An API worker is headless and never holds the lead; a lane with `job = "lead"` is refused.
 - The Usage card shows credit left (by ledger), what the lane spent today and in 7 days, and the workers running with their caps. With no key, credit or admin key it shows one line pointing to the setup step.
 
+#### Size before spend
+
+`csr-engine companion bridge run <api-lane> --brief FILE --dry` counts the kickoff and the brief with the free `count_tokens` call, prints the input tokens, the first turn's input cost from the price table in `src/bridge/api_price.rs` (dated; it names the pricing page), the lane's cap as the ceiling and the credit left, and starts nothing. `csr-engine companion api setup` also makes one 1-token call on the cheapest current model and keeps the account's limits (input, output, requests, tokens a minute) as figures and a time in `~/.claude-self-reflect/csr-companion/api-limits.json`, for the API detail page.
+
+#### Claude models in three places
+
+Claude models are billed on the plan, in agy's Claude/GPT pool and on the API credit. `bridge status`, the room brief and the hand-off text show them together: `Claude models: plan 16% · agy 82% · API $200` (the API figure is the Console balance when it is connected, else the ledger). When the plan is under its floor the advice names the next Claude source with room first: agy Opus for a lead or interactive work, an API lane for headless workers; only when neither has room does it name Codex or Gemini. A worker on a `billing = "api"` lane is held to the `credit` gate, never to the plan meter, and `bridge ps` shows its cost as a change in the credit left.
+
+#### Console balance
+
+The ledger only counts what the lanes spent. To see the real prepaid wallet, run `csr-engine companion api setup --console`. It asks for the `sessionKey` cookie of a Claude Console session (hidden input), lists the organizations with API access by name, and pins the one you pick (`--org <uuid-or-name>` skips the question). The key is kept in the Keychain (service `csr-anthropic-console`) and is given to `curl` on stdin only.
+
+Use a separate Console member with the **Billing** role for this cookie, never your Admin login: the Billing role can see billing but cannot manage API keys or users (the Console has no read-only billing role). A member without it gets "this Console member cannot see billing (needs the Billing role)".
+
+The daemon reads the wallet at most every 10 minutes and caches figures and times only (`~/.claude-self-reflect/console-balance.json`). States: Connected; Expired (the Console refused the session: "Console session expired, run `csr-engine companion api setup --console`"); Offline (the last figure stays, marked old); Unchecked. If the pinned organization is no longer listed, the answer is "Console org not found", never another organization's money. The API block is labelled "Console balance" when it shows this figure and "by ledger" otherwise. When the wallet includes promotional credit it says "incl. promo $X". The route is the Console's own, not a documented API; `CSR_CONSOLE_BALANCE=off` stops the poll.
+
 ## Status
 
 ```bash

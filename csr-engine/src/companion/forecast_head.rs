@@ -381,12 +381,66 @@ pub(super) fn build(claude: &[Row], vendors: &[Meter], now: f64) -> Option<Value
     }))
 }
 
+/// Add the Claude-models view to the head: `claude_models` is the line (`Claude models: plan 16%
+/// · agy 82% · API $200`), and when the plan is under its floor `direction` names the next
+/// Claude source with room (agy, an API lane) before any other vendor.
+pub(super) fn with_claude_models(
+    head: Option<Value>,
+    cap: &crate::bridge::capacity::Capacity,
+) -> Option<Value> {
+    let mut head = head?;
+    let obj = head.as_object_mut()?;
+    if let Some(line) = cap.line() {
+        obj.insert("claude_models".into(), json!(line));
+    }
+    if let Some(advice) = cap.advice() {
+        obj.insert("direction".into(), json!(advice));
+        obj.insert("direction_sev".into(), json!("amber"));
+    }
+    Some(head)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     const NOW: f64 = 1_800_000_000.;
     const DAY: f64 = 86400.;
+
+    #[test]
+    fn the_head_names_claude_models_in_all_three_places_and_a_low_plan_names_the_next_source() {
+        use crate::bridge::capacity::{Capacity, Pct, Usd};
+        let cap = |plan: f64| Capacity {
+            plan: Pct {
+                left: Some(plan),
+                floor: 10.,
+            },
+            agy: Pct {
+                left: Some(82.),
+                floor: 10.,
+            },
+            api: Usd {
+                left: Some(200.),
+                floor: 5.,
+                console: false,
+            },
+        };
+        let head = json!({"lines": [], "direction": "Send the bulk to agy (Gemini 90% 7D left).", "direction_sev": "ok"});
+        let ok = with_claude_models(Some(head.clone()), &cap(16.)).unwrap();
+        assert_eq!(
+            ok["claude_models"],
+            "Claude models: plan 16% · agy 82% · API $200"
+        );
+        assert!(ok["direction"]
+            .as_str()
+            .unwrap()
+            .starts_with("Send the bulk"));
+        let low = with_claude_models(Some(head), &cap(5.)).unwrap();
+        let said = low["direction"].as_str().unwrap();
+        assert!(said.contains("agy Opus (82% left)") && said.contains("API lane ($200 left)"));
+        assert_eq!(low["direction_sev"], "amber");
+        assert_eq!(with_claude_models(None, &cap(5.)), None);
+    }
 
     fn claude_row(code: &str, name: &str, len: f64, used: f64, at_reset: f64) -> Row {
         let elapsed = (used / at_reset).clamp(0.15, 0.95);

@@ -274,7 +274,19 @@ pub fn readings(
                 )
             }
             Gate::Credit { min_left_usd } => {
-                super::api_lane::credit_reading(*min_left_usd, super::store::now_secs(), 0.)
+                let now = super::store::now_secs();
+                // The credit left, as a percent of the credit on record, so a run's cost shows
+                // in `gate_delta` like a plan run's does.
+                observed = super::api_ledger::dir()
+                    .and_then(|dir| super::capacity::api_percent_in(Some(&c.gates), &dir, now))
+                    .map(|(left, _)| Observed {
+                        group: super::capacity::API_GROUP.into(),
+                        left_pct: left,
+                        observed_at: now,
+                        age_s: 0.,
+                        resets: None,
+                    });
+                super::api_lane::credit_reading(*min_left_usd, now, 0.)
             }
             Gate::Reading {
                 group,

@@ -306,6 +306,8 @@ pub(crate) struct BriefView {
     pub pane: Option<String>,
     /// Every session in the room, lead first (`team::roster`): data only, not in the block.
     pub team: Vec<super::team::TeamMember>,
+    /// `Claude models: plan 16% · agy 82% · API $200` (`capacity`); none when nothing is read.
+    pub claude_models: Option<String>,
 }
 
 /// A full brief view with fixed values: the contamination canary renders it, and the import
@@ -346,6 +348,7 @@ pub(crate) fn sample_view() -> BriefView {
         next: "Next: follow the lead.".into(),
         pane: None,
         team: Vec::new(),
+        claude_models: None,
     }
 }
 
@@ -441,6 +444,7 @@ pub(crate) fn render(v: &BriefView) -> String {
         ),
         None => "Owner's window: not seen yet.".into(),
     });
+    head.extend(v.claude_models.clone());
     // The block ends with the pane command (design section 5): it closes the next line, after
     // the take tool and the take command, so the next line stays the block's last line.
     let next = match &v.pane {
@@ -683,6 +687,7 @@ pub(crate) fn view(
             now,
         )
         .unwrap_or_default(),
+        claude_models: super::capacity::read(None, keep, now).words(),
     }))
 }
 

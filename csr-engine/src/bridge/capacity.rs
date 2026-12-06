@@ -1,0 +1,265 @@
+//! The one "Claude models" capacity view. Claude models are billed in three places, and each has
+//! its own meter: the Claude plan (weekly % left), the agy Claude/GPT pool (weekly % left), and
+//! the API credit ($ left). `Claude models: plan 16% · agy 82% · API $200` says all three, and
+//! `advice` names the next Claude source with room before any other vendor when the plan is low.
+//!
+//! The room brief, `bridge status`, the lead hand-off and blocker text, and the Usage head's
+//! "where work should go" all read this module, so they cannot disagree.
+use super::{
+    gates,
+    schema::{Config, Gate, Named},
+};
+use serde::Serialize;
+use std::path::Path;
+
+const DEFAULT_PCT_FLOOR: f64 = 10.;
+const DEFAULT_CREDIT_FLOOR: f64 = 5.;
+/// How old a plan or agy reading may be and still count.
+const MAX_AGE_SECS: u64 = 3_600;
+
+/// A meter in percent left and the floor under which it is out.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub struct Pct {
+    pub left: Option<f64>,
+    pub floor: f64,
+}
+
+/// The API credit in dollars left and the floor of the `credit` gate. `console` is true when the
+/// figure is the Console wallet, false when it is the ledger.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub struct Usd {
+    pub left: Option<f64>,
+    pub floor: f64,
+    pub console: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub struct Capacity {
+    pub plan: Pct,
+    pub agy: Pct,
+    pub api: Usd,
+}
+
+impl Pct {
+    /// `Some(true)` with room, `Some(false)` at or under the floor, `None` when unread.
+    pub fn has_room(&self) -> Option<bool> {
+        self.left.map(|l| l > self.floor)
+    }
+    fn word(&self) -> String {
+        self.left
+            .map_or_else(|| "?".into(), |l| format!("{:.0}%", l.max(0.)))
+    }
+}
+
+impl Usd {
+    pub fn has_room(&self) -> Option<bool> {
+        self.left.map(|l| l >= self.floor)
+    }
+    fn word(&self) -> String {
+        self.left.map_or_else(|| "?".into(), dollars)
+    }
+}
+
+/// `$200`, `$18.42`, `-$3.20`.
+pub fn dollars(v: f64) -> String {
+    let text = format!("{:.2}", v.abs());
+    let text = text.strip_suffix(".00").unwrap_or(&text);
+    format!("{}${text}", if v < 0. { "-" } else { "" })
+}
+
+/// The gates of a bridge config, by name.
+pub type Gates = Named<Gate>;
+
+/// The plan's floor in a command gate: `min_left_pct`, else `--cap N` of `claude-usage.sh` (the
+/// owner's cap on the plan's use, so 80 means a floor of 20% left). The same rule as
+/// `lead::report::command_floor`.
+fn claude_command_floor(argv: &[String], min_left_pct: Option<f64>) -> Option<f64> {
+    min_left_pct.or_else(|| {
+        let name = Path::new(argv.first()?).file_name()?.to_str()?;
+        if name != "claude-usage.sh" {
+            return None;
+        }
+        let cap: f64 = argv.windows(2).find(|a| a[0] == "--cap")?[1].parse().ok()?;
+        (0.0..=100.0).contains(&cap).then_some(100. - cap)
+    })
+}
+
+/// The strictest floor any gate sets for `group`'s weekly meter; the default when none does.
+/// For the plan ("Claude") a command gate counts too, as the lead report counts it.
+fn pct_floor(gates: Option<&Gates>, group: &str) -> f64 {
+    gates
+        .and_then(|gates| {
+            gates
+                .values()
+                .filter_map(|g| match g {
+                    Gate::Reading {
+                        group: grp,
+                        window,
+                        min_left_pct,
+                        ..
+                    } if grp == group && window == "weekly" => Some(*min_left_pct),
+                    Gate::Command {
+                        argv, min_left_pct, ..
+                    } if group == "Claude" => claude_command_floor(argv, *min_left_pct),
+                    _ => None,
+                })
+                .reduce(f64::max)
+        })
+        .unwrap_or(DEFAULT_PCT_FLOOR)
+}
+
+/// The gates of the owner's `bridge.toml` in the companion folder, read leniently (only the
+/// `gates` table, so a lane the full loader would refuse does not hide the floors). None when the
+/// file is missing or its gates do not parse.
+pub fn owner_gates(keep: &Path) -> Option<Gates> {
+    #[derive(serde::Deserialize)]
+    struct Owner {
+        #[serde(default)]
+        gates: Gates,
+    }
+    let text = std::fs::read_to_string(keep.join("bridge.toml")).ok()?;
+    toml::from_str::<Owner>(&text).ok().map(|o| o.gates)
+}
+
+fn credit_floor(gates: Option<&Gates>) -> f64 {
+    gates
+        .and_then(|gates| {
+            gates.values().find_map(|g| match g {
+                Gate::Credit { min_left_usd } => Some(*min_left_usd),
+                _ => None,
+            })
+        })
+        .unwrap_or(DEFAULT_CREDIT_FLOOR)
+}
+
+/// Where the API dollars come from: the api-lanes folder (ledger) and the home folder (the
+/// Console wallet cache). Either may be absent.
+#[derive(Clone, Copy, Default)]
+pub struct ApiSources<'a> {
+    pub lanes_dir: Option<&'a Path>,
+    pub home: Option<&'a Path>,
+}
+
+/// The three meters at `now`. The API figure is the Console wallet when it is connected and
+/// recent, else the ledger's credit less the caps of running workers.
+pub fn read_in(gates: Option<&Gates>, keep: &Path, api: ApiSources, now: f64) -> Capacity {
+    let pct = |group: &str| Pct {
+        left: gates::local_reading(keep, group, "weekly", MAX_AGE_SECS, now)
+            .filter(|r| r.resets.is_none_or(|reset| reset > now))
+            .map(|r| r.left),
+        floor: pct_floor(gates, group),
+    };
+    let console = api
+        .home
+        .and_then(|h| crate::companion::console_balance::read(h, now).dollars());
+    let ledger = api
+        .lanes_dir
+        .and_then(|d| super::api_lane::credit_floor_in(d, now));
+    Capacity {
+        plan: pct("Claude"),
+        agy: pct(gates::AGY_CLAUDE_GPT),
+        api: Usd {
+            left: console.or(ledger),
+            floor: credit_floor(gates),
+            console: console.is_some(),
+        },
+    }
+}
+
+/// The quota group name an API worker's reading carries, beside "Claude" and the agy groups.
+pub const API_GROUP: &str = "API credit";
+
+/// The credit gate as percentages of the credit on record: (left, floor). What an API worker
+/// reads where a plan worker reads the plan meter. None when no credit is on record.
+pub fn api_percent_in(gates: Option<&Gates>, dir: &Path, now: f64) -> Option<(f64, f64)> {
+    let total = crate::companion::paths::read_json(&dir.join("credit.json"))["amount"].as_f64()?;
+    let left = super::api_lane::credit_floor_in(dir, now)?;
+    (total > 0.).then(|| {
+        (
+            (100. * left / total).clamp(0., 100.),
+            (100. * credit_floor(gates) / total).clamp(0., 100.),
+        )
+    })
+}
+
+/// [`read_in`] with this machine's api-lanes folder and home. Under `cargo test` the API source
+/// is left out, so a developer's own credit never reaches an assertion.
+pub fn read(cfg: Option<&Config>, keep: &Path, now: f64) -> Capacity {
+    let (lanes, home) = if cfg!(test) {
+        (None, None)
+    } else {
+        (super::api_ledger::dir(), dirs::home_dir())
+    };
+    // With no loaded config the owner's file sets the floors, so the owner's cap is the cap here.
+    let owned = cfg.is_none().then(|| owner_gates(keep)).flatten();
+    read_in(
+        cfg.map(|c| &c.gates).or(owned.as_ref()),
+        keep,
+        ApiSources {
+            lanes_dir: lanes.as_deref(),
+            home: home.as_deref(),
+        },
+        now,
+    )
+}
+
+impl Capacity {
+    /// `Claude models: plan 16% · agy 82% · API $200`; none when nothing is read.
+    pub fn line(&self) -> Option<String> {
+        if self.plan.left.is_none() && self.agy.left.is_none() && self.api.left.is_none() {
+            return None;
+        }
+        Some(format!(
+            "Claude models: plan {} · agy {} · API {}",
+            self.plan.word(),
+            self.agy.word(),
+            self.api.word()
+        ))
+    }
+
+    /// When the plan is at or under its floor: the next Claude source with room, named before
+    /// any other vendor. None while the plan has room or is unread.
+    pub fn advice(&self) -> Option<String> {
+        if self.plan.has_room() != Some(false) {
+            return None;
+        }
+        let plan = format!(
+            "Claude plan is low ({} left, floor {:.0}%).",
+            self.plan.word(),
+            self.plan.floor
+        );
+        let agy = self.agy.has_room() == Some(true);
+        let api = self.api.has_room() == Some(true);
+        let agy_words = format!("agy Opus ({} left)", self.agy.word());
+        let api_words = format!("an API lane ({} left)", self.api.word());
+        Some(match (agy, api) {
+            (true, true) => format!(
+                "{plan} Next Claude source with room: {agy_words} for a lead or interactive \
+                 work, {api_words} for headless workers."
+            ),
+            (true, false) => format!(
+                "{plan} Next Claude source with room: {agy_words} for a lead or interactive work."
+            ),
+            (false, true) => {
+                format!("{plan} Next Claude source with room: {api_words} for headless workers.")
+            }
+            (false, false) => format!(
+                "{plan} agy Claude/GPT and the API credit have no room either: move work to \
+                 Codex or Gemini."
+            ),
+        })
+    }
+
+    /// The line and the advice, as one block of words for a blocker or a hand-off reason.
+    pub fn words(&self) -> Option<String> {
+        match (self.line(), self.advice()) {
+            (Some(line), Some(advice)) => Some(format!("{line}. {advice}")),
+            (Some(line), None) => Some(line),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "capacity_tests.rs"]
+mod tests;

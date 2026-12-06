@@ -42,6 +42,13 @@ pub fn label(l: &Lane, lane: &str, label: Option<&str>) -> String {
     }
 }
 
+/// Whether a run's label is one [`label`] made for an API worker (`lane (API)` or
+/// `name (lane, API)`). A run record does not carry its lane's billing, so `gate_delta` reads it
+/// from the label.
+pub fn is_api_label(label: &str) -> bool {
+    label.ends_with(" (API)") || label.ends_with(", API)")
+}
+
 fn word(v: &str) -> bool {
     !v.is_empty() && !v.starts_with('-') && !v.contains(char::is_whitespace)
 }

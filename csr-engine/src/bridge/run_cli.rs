@@ -22,10 +22,13 @@ pub struct Start {
     pub brief: PathBuf,
     #[arg(
         long,
-        required_unless_present = "new_worktree",
+        required_unless_present_any = ["new_worktree", "dry"],
         conflicts_with = "new_worktree"
     )]
     pub worktree: Option<PathBuf>,
+    /// Size an API lane's first prompt (free token count, the price, the cap) and start nothing.
+    #[arg(long, conflicts_with_all = ["new_worktree", "from", "budget", "lead", "label"])]
+    pub dry: bool,
     #[arg(long, requires = "from")]
     pub new_worktree: Option<String>,
     #[arg(long, requires = "new_worktree")]
@@ -338,6 +341,7 @@ pub(super) fn run_with_message_io(
             let r = state::read(keep, run)?;
             super::lead::require_run_control(keep, &r)?.term
         }
+        Commands::Run(s) if s.dry => 0,
         Commands::Run(_) => super::lead::require_cwd(keep, &std::env::current_dir()?)?.term,
         _ => 0,
     };
@@ -454,6 +458,7 @@ pub(super) fn run_with_message_io(
             Ok(())
         }
         Commands::Brief { json, session } => brief_cmd(keep, session.as_deref(), *json),
+        Commands::Run(s) if s.dry => super::dry_run::run(keep, s),
         Commands::Run(s) => {
             let (w, new_tree) = if let Some(w) = &s.worktree {
                 (w.canonicalize()?, None)

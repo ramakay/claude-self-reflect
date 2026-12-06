@@ -728,7 +728,10 @@ pub(super) fn outlook_with(keep: &Path, rate_limits: &Value, account: &Value, no
     let vendors = super::vendor_meter::meters(&rows, account, now);
     let read: Vec<Row> = vendors.iter().filter_map(|m| m.row.clone()).collect();
     let head = headline(&windows, &read, now);
-    let multi_head = super::forecast_head::build(&windows, &vendors, now);
+    let multi_head = super::forecast_head::with_claude_models(
+        super::forecast_head::build(&windows, &vendors, now),
+        &crate::bridge::capacity::read(None, keep, now),
+    );
     json!({
         "headline": head.map(|(text, sev)| json!({"text": text, "sev": sev})),
         "head": multi_head,

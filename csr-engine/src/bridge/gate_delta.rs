@@ -98,6 +98,9 @@ fn secs(age: f64) -> u64 {
 
 /// The meter a run draws on, by gate group name.
 fn group_of(run: &Run) -> Option<&'static str> {
+    if super::api_lane::is_api_label(&run.label) {
+        return Some(super::capacity::API_GROUP);
+    }
     match run.provider {
         Provider::Agy => budget::agy_group(&run.model),
         Provider::Claude => Some("Claude"),
@@ -109,6 +112,7 @@ fn provider_word(group: &str) -> &'static str {
     match group {
         "Claude" => "claude",
         "Codex" => "codex",
+        super::capacity::API_GROUP => "api",
         _ => "agy",
     }
 }
@@ -435,6 +439,27 @@ pub(super) fn settle(keep: &Path, c: &Config, id: &str) -> Result<()> {
         })
         .map(|b| b.name.clone())
         .collect();
+    // The worker's ledger row is written after the exit-time reading, so the credit reading taken
+    // at exit does not include its cost: read the credit gates again now that the row exists.
+    let credit: Vec<String> = first
+        .before
+        .iter()
+        .filter(|b| {
+            b.observed.as_ref().is_some_and(|o| own_meter(&first, o))
+                && matches!(c.gates.get(&b.name), Some(Gate::Credit { .. }))
+        })
+        .map(|b| b.name.clone())
+        .collect();
+    if !credit.is_empty() {
+        if let Ok(fresh) = gates::readings(c, keep, &credit, &first.label, "after") {
+            state::update(keep, id, |r| {
+                if still_ours(r, attempt) {
+                    merge(&mut r.after, fresh);
+                }
+                Ok(())
+            })?;
+        }
+    }
     let polled = poll(keep, c, id, attempt, ended, &names);
     let ours = state::update(keep, id, |r| {
         let ours = still_ours(r, attempt);

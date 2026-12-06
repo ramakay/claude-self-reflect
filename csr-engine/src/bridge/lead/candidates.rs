@@ -472,8 +472,14 @@ pub(in crate::bridge) fn gather_with_lookup(
             let judgment = eligible::judge(policy, &facts);
             let model_filter = judgment.as_result().map(|_| ()).map_err(str::to_owned);
 
-            let quota =
-                report::reading_for_model(cfg, keep, provider, facts.model.as_deref(), opts.now);
+            let quota = report::reading_for_lane(
+                cfg,
+                keep,
+                lane,
+                provider,
+                facts.model.as_deref(),
+                opts.now,
+            );
 
             let conv_session = matching_conv
                 .as_deref()

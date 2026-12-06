@@ -15,6 +15,8 @@ pub mod coach;
 pub mod codex_runs;
 pub mod compact;
 mod compaction_scan;
+pub mod console_balance;
+pub mod console_setup;
 pub mod contract;
 pub mod csr_use;
 pub mod db;

@@ -580,8 +580,8 @@ impl Daemon {
         };
         tracing::info!("plans loop started (~/.claude/plans → source='plan' chunks)");
 
-        // Assertions loop: S8 assertions are derived; keep them current with
-        // the ledgers and the decisions file without a manual build step.
+        // Console wallet poll (every 10 min), then the assertions loop (derived S8 assertions).
+        crate::companion::console_balance::spawn_poller();
         let assertions_handle = tokio::spawn(assertions_refresh_loop(
             self.storage.clone(),
             db_path.clone(),

@@ -314,3 +314,80 @@ fn gate_delta_merge_keeps_the_newer_sample_and_waits_for_every_gate() {
     assert!(!all_fresh(&after, &["codex".to_owned()], 1100.));
     assert!(all_fresh(&after, &[], 1100.));
 }
+
+fn credit_observed(left_pct: f64, observed_at: f64) -> Observed {
+    Observed {
+        group: crate::bridge::capacity::API_GROUP.into(),
+        left_pct,
+        observed_at,
+        age_s: 0.,
+        resets: None,
+    }
+}
+
+/// A Claude run on an API lane (its label says so) from 1000 to 1100, with the credit gate and
+/// the plan's weekly gate both read before it.
+fn api_run(after: Option<Observed>) -> Run {
+    let mut me = run(
+        "api1",
+        Provider::Claude,
+        "claude-sonnet-5-5",
+        Some(window(1000., Some(1100.))),
+    );
+    me.label = "api-sonnet (API)".into();
+    me.before
+        .push(reading("api-credit", credit_observed(90., 990.)));
+    let mut plan = observed(70., 990., 10.);
+    plan.group = "Claude".into();
+    me.before.push(reading("claude-week", plan));
+    me.after.extend(after.map(|a| reading("api-credit", a)));
+    me
+}
+
+#[test]
+fn an_api_worker_draws_on_the_api_credit_and_not_on_the_plan_meter() {
+    let me = api_run(Some(credit_observed(89.5, 1110.)));
+    assert_eq!(group_of(&me), Some("API credit"));
+    let got = compute(&me, &[], 1200., &none_alive);
+    let credit = got.iter().find(|d| d.gate == "api-credit").unwrap();
+    assert_eq!(credit.status, Status::Ok);
+    assert!(credit.own_meter);
+    assert!((credit.delta_pts.unwrap() + 0.5).abs() < 1e-9);
+    assert!(credit
+        .line
+        .starts_with("api-credit: 90.0% -> 89.5% left (-0.5 pts)"));
+    assert!(credit.line.contains("no other bridge api runs"));
+    // The plan's gate is not this worker's meter.
+    let plan = got.iter().find(|d| d.gate == "claude-week").unwrap();
+    assert!(!plan.own_meter);
+}
+
+#[test]
+fn two_api_workers_share_the_credit_meter_and_a_plan_worker_does_not() {
+    let me = api_run(Some(credit_observed(89., 1110.)));
+    let mut other = api_run(None);
+    other.id = "api2".into();
+    other.window = Some(window(1050., Some(1150.)));
+    let mut plan_run = run(
+        "plan",
+        Provider::Claude,
+        "claude-opus-5-5",
+        Some(window(1000., Some(1100.))),
+    );
+    plan_run.label = "plan-worker".into();
+    let all = [other, plan_run];
+    let credit = compute(&me, &all, 1200., &none_alive)
+        .into_iter()
+        .find(|d| d.gate == "api-credit")
+        .unwrap();
+    assert_eq!(credit.shared_runs, 1);
+    assert!(api_lane_label_cases());
+}
+
+fn api_lane_label_cases() -> bool {
+    use crate::bridge::api_lane::is_api_label;
+    is_api_label("api-sonnet (API)")
+        && is_api_label("my label (api-sonnet, API)")
+        && !is_api_label("api-sonnet")
+        && !is_api_label("API")
+}

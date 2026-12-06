@@ -293,6 +293,7 @@ fn run_status(keep: &std::path::Path, cwd: Option<&std::path::Path>, as_json: bo
         .and_then(|d| scope::resolve_room(d, Instant::now() + crate::process::GIT_TIMEOUT));
     let now = store::now_secs();
     let db_path = store::default_path(keep);
+    let capacity = super::capacity::read(None, keep, now);
     let agy = if crate::companion::agy::enabled() {
         crate::companion::paths::read_json(&keep.join(crate::companion::agy::FILE))
     } else {
@@ -387,6 +388,7 @@ fn run_status(keep: &std::path::Path, cwd: Option<&std::path::Path>, as_json: bo
             "stop_blocks": stop_blocks,
             "db_bytes": db_bytes,
             "agy": agy,
+            "claude_models": capacity,
             "lead": lead_json,
             "seat": seat_json,
         });
@@ -405,6 +407,12 @@ fn run_status(keep: &std::path::Path, cwd: Option<&std::path::Path>, as_json: bo
             _ => println!("Auto lead hand-off: off (setup can turn it on)"),
         }
         println!("  vendors: {}", scope::vendor_disclosure(&vendors));
+        if let Some(line) = capacity.line() {
+            println!("  {line}");
+        }
+        if let Some(advice) = capacity.advice() {
+            println!("  {advice}");
+        }
         if let Some((r, w)) = &room {
             println!("  room: {r} ({w}) — {room_peers} active peer(s)");
         } else {

@@ -365,6 +365,15 @@ fn refresh(keep: &Path, projects: &Path, room: &str, now: f64) -> Result<()> {
                     winner,
                     &outcome,
                 );
+                // A low plan names the next Claude source with room (agy, an API lane) first.
+                let advice = (matches!(kind, TriggerKind::T2QuotaOrSeatFailed)
+                    && !(seat_gate_refused || seat_failed))
+                    .then(|| crate::bridge::capacity::read(Some(&cfg), keep, now).advice())
+                    .flatten();
+                let reason = match advice {
+                    Some(a) => format!("{reason}. {}", a.trim_end_matches('.')),
+                    None => reason,
+                };
                 if !cfg.defaults.auto_handoff {
                     let recipient = winner
                         .origin
@@ -607,7 +616,10 @@ fn post_blocker(
             origin: state.lead.clone(),
             to: None,
             kind: ItemKind::Blocker,
-            summary: format!("No live lead candidate. {}", details.join(", ")),
+            summary: match crate::bridge::capacity::read(None, keep, now).words() {
+                Some(c) => format!("No live lead candidate. {}. {c}", details.join(", ")),
+                None => format!("No live lead candidate. {}", details.join(", ")),
+            },
             data: serde_json::json!({"auto_handoff": true, "monitor": true}),
             trust: Trust::Observed,
             body: None,
