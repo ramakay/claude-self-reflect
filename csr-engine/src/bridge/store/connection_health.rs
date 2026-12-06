@@ -113,8 +113,11 @@ pub fn clear_bridge_failures(path: &Path) -> std::io::Result<()> {
 }
 
 pub fn record_open_error(path: &Path, result: &anyhow::Result<super::BridgeStore>) {
+    if !result.as_ref().is_err_and(is_bridge_io_error) {
+        return;
+    }
     let identity = canonical_database_path(path).unwrap_or_else(|_| path.to_path_buf());
-    if result.as_ref().is_err_and(is_bridge_io_error) && record_bridge_failure(&identity) {
+    if record_bridge_failure(&identity) {
         tracing::error!(path = %identity.display(), "bridge writes blocked after repeated SQLite I/O or integrity errors");
     }
 }

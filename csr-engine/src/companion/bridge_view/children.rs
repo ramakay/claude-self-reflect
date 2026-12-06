@@ -448,6 +448,18 @@ pub(crate) fn ps_rows(keep: &Path, now: f64) -> anyhow::Result<Vec<Value>> {
     if !db.try_exists()? {
         return Ok(Vec::new());
     }
+    // Without a scan source this command only lists existing rows. Opening a
+    // writer would run all schema migrations before every listing.
+    if agents::claude_scan_projects(keep).is_none() {
+        match store::BridgeStore::open_read_only(&db) {
+            Ok(store) => {
+                let records = store.room_agents(None, now)?;
+                return Ok(records.iter().map(|rec| ps_row(rec, now)).collect());
+            }
+            Err(err) if store::is_bridge_io_error(&err) => return Err(err),
+            Err(_) => {} // A writable open can upgrade an older schema.
+        }
+    }
     // A CLI, not a hook: wait the normal 500 ms for a busy lock rather than print no children.
     if let Ok(store) = store::BridgeStore::open(&db) {
         if !store.is_read_only() && agents::scan_claude_for_ps(keep, &store, now)? {

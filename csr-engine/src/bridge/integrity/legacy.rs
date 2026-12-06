@@ -56,25 +56,86 @@ pub(super) fn reserve_family(database: &Path) -> Result<LegacyReservation> {
     }
     #[cfg(target_os = "macos")]
     if !paths.is_empty() {
-        use crate::process::CommandDeadline;
+        confirm_ownership(&paths)?;
+    }
+    Ok(LegacyReservation { _files: files })
+}
+
+#[cfg(target_os = "macos")]
+fn confirm_ownership(paths: &[std::path::PathBuf]) -> Result<()> {
+    use crate::process::CommandDeadline;
+    use std::time::{Duration, Instant};
+
+    let own = std::process::id();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut retries = 2;
+    loop {
         // A legacy client affected by the cancelled-fcntl-lock defect can
         // still have the inode open without owning the expected kernel locks.
         let handles = std::process::Command::new("/usr/sbin/lsof")
             .args(["-nP", "-t", "--"])
-            .args(&paths)
-            .output_with_deadline(std::time::Duration::from_secs(10))?;
+            .args(paths)
+            .output_with_deadline(deadline.saturating_duration_since(Instant::now()))?;
         ensure!(
             handles.status.success() && handles.stderr.is_empty(),
             "bridge recovery could not confirm open-file ownership"
         );
-        let own = std::process::id();
-        for line in std::str::from_utf8(&handles.stdout)?.lines() {
-            let pid = line.parse::<u32>()?;
-            ensure!(
-                pid == own,
-                "bridge recovery waiting for pid {pid} to close the old database"
-            );
-        }
+        let holders = std::str::from_utf8(&handles.stdout)?
+            .lines()
+            .map(str::parse::<u32>)
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        ensure!(
+            holders.contains(&own),
+            "bridge reservation missing from open-file list"
+        );
+        let Some(pid) = holders.iter().find(|&&pid| pid != own) else {
+            return Ok(());
+        };
+        // Another thread can fork while our reservation is open. Keep the
+        // locks and require a new clean census after the child execs or exits.
+        ensure!(
+            retries > 0,
+            "bridge recovery waiting for pid {pid} to close the old database"
+        );
+        retries -= 1;
+        std::thread::sleep(
+            Duration::from_millis(20).min(deadline.saturating_duration_since(Instant::now())),
+        );
     }
-    Ok(LegacyReservation { _files: files })
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn a_foreign_open_without_a_record_lock_still_blocks_recovery() {
+    use std::io::{BufRead, BufReader};
+    use std::process::{Command, Stdio};
+
+    let dir = tempfile::tempdir().unwrap();
+    let database = dir.path().join("bridge.db");
+    File::create(&database).unwrap();
+    let mut child = Command::new("/bin/sh")
+        .args([
+            "-c",
+            "exec 3<\"$1\" && echo ready && { read -r done || :; }",
+            "sh",
+        ])
+        .arg(&database)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut ready = String::new();
+    BufReader::new(child.stdout.take().unwrap())
+        .read_line(&mut ready)
+        .unwrap();
+    assert_eq!(ready.trim(), "ready");
+    let result = reserve_family(&database);
+    drop(child.stdin.take());
+    assert!(child.wait().unwrap().success());
+    assert!(result
+        .err()
+        .unwrap()
+        .to_string()
+        .contains("waiting for pid"));
+    reserve_family(&database).unwrap();
 }

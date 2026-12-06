@@ -1212,10 +1212,10 @@ fn failed_flush_consumes_winner_claim_and_retries_loser_notice_on_next_prompt() 
         assert_eq!(room.state().demoted_notices.len(), 1);
     };
     try_locked();
-    fs2::FileExt::unlock(&recipient).unwrap();
+    recipient.unlock().unwrap();
     let guard = room_lock(&room.keep, &room.key, false).unwrap();
     try_locked();
-    fs2::FileExt::unlock(&guard).unwrap();
+    guard.unlock().unwrap();
 
     // Loser failed flush must not consume its demotion notice or mark briefed.
     let loser_ok = crate::bridge::brief::deliver_once(

@@ -14,6 +14,8 @@ use rusqlite::{Connection, OpenFlags};
 use super::item::{ItemKind, Origin, Provider, Trust};
 use super::store::{BridgeStore, PublishRequest, DB_FILE};
 
+#[cfg(target_os = "macos")]
+mod fileport;
 mod legacy;
 mod restore_source;
 
@@ -22,8 +24,14 @@ const CHECK_INTERVAL: Duration = Duration::from_secs(60 * 60);
 const LOCK_WAIT: Duration = Duration::from_secs(5);
 
 /// Process lock held for the full lifetime of a bridge connection.
-pub(crate) struct BridgeFileLock {
-    _file: File,
+pub(crate) enum BridgeFileLock {
+    Descriptor {
+        _lock: super::HeldFlock,
+    },
+    #[cfg(target_os = "macos")]
+    FilePort {
+        _port: fileport::FilePort,
+    },
 }
 
 pub(crate) struct PurgeGuard {
@@ -61,7 +69,15 @@ pub(crate) fn lock_shared(database: &Path) -> Result<BridgeFileLock> {
         }
         return Err(error).context("locking bridge database readers");
     }
-    Ok(BridgeFileLock { _file: file })
+    // A Darwin fileport retains the locked open file description without
+    // charging a descriptor slot to every live SQLite connection.
+    #[cfg(target_os = "macos")]
+    if let Some(port) = fileport::FilePort::new(&file) {
+        return Ok(BridgeFileLock::FilePort { _port: port });
+    }
+    Ok(BridgeFileLock::Descriptor {
+        _lock: super::HeldFlock(file),
+    })
 }
 
 pub(crate) fn lock_exclusive(database: &Path) -> Result<BridgeFileLock> {
@@ -72,7 +88,11 @@ pub(crate) fn lock_exclusive(database: &Path) -> Result<BridgeFileLock> {
     loop {
         let result = FileExt::try_lock_exclusive(&file);
         match result {
-            Ok(()) => return Ok(BridgeFileLock { _file: file }),
+            Ok(()) => {
+                return Ok(BridgeFileLock::Descriptor {
+                    _lock: super::HeldFlock(file),
+                })
+            }
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                 ensure!(
                     started.elapsed() < LOCK_WAIT,

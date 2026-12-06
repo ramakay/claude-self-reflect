@@ -465,7 +465,7 @@ pub fn load_snapshot(keep: &Path, repo: &Path, viewer_sid: &str, now: f64) -> Br
     if !scope::is_enabled(keep) {
         return BridgeSnapshot::default();
     }
-    let Some((room, _)) = scope::resolve_room(repo, Instant::now() + ROOM_BUDGET) else {
+    let Some((room, _)) = scope::resolve_room_in(keep, repo, Instant::now() + ROOM_BUDGET) else {
         return BridgeSnapshot {
             enabled: true,
             ..Default::default()

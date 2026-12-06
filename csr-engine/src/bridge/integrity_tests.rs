@@ -1,5 +1,40 @@
 use super::*;
 
+#[test]
+fn recovery_unlocks_before_notifying_even_with_a_duplicated_descriptor() {
+    let temp = tempfile::tempdir().unwrap();
+    let database = temp.path().join(DB_FILE);
+    let guard = lock_exclusive(&database).unwrap();
+    let duplicate = match &guard {
+        BridgeFileLock::Descriptor { _lock } => _lock.0.try_clone().unwrap(),
+        #[cfg(target_os = "macos")]
+        BridgeFileLock::FilePort { .. } => unreachable!(),
+    };
+    assert!(lock_shared(&database).is_err());
+    drop(guard);
+    let reader = lock_shared(&database).unwrap();
+    drop(duplicate);
+    drop(reader);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn fileport_keeps_directory_locked_until_the_last_reader_closes() {
+    let temp = tempfile::tempdir().unwrap();
+    let database = temp.path().join(DB_FILE);
+    let first = lock_shared(&database).unwrap();
+    let second = lock_shared(&database).unwrap();
+    assert!(matches!(second, BridgeFileLock::FilePort { .. }));
+    drop(first);
+    let probe = File::open(temp.path()).unwrap();
+    assert_eq!(
+        FileExt::try_lock_exclusive(&probe).unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    drop(second);
+    lock_exclusive(&database).unwrap();
+}
+
 fn create_database(path: &Path) {
     let connection = Connection::open(path).unwrap();
     connection

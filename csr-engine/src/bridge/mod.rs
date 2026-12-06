@@ -61,6 +61,22 @@ pub(crate) mod store_lead; // S12 WP2: bridge_lead_terms (declared here, not in 
 pub mod team;
 mod verify;
 
+/// Explicitly unlock at the end of the operation. A helper forked by another
+/// thread can still hold a duplicate of this open file description until exec.
+pub(crate) struct HeldFlock(std::fs::File);
+
+impl HeldFlock {
+    fn unlock(&self) -> std::io::Result<()> {
+        fs2::FileExt::unlock(&self.0)
+    }
+}
+
+impl Drop for HeldFlock {
+    fn drop(&mut self) {
+        let _ = self.unlock();
+    }
+}
+
 pub fn poll_lead_monitor(keep: &std::path::Path, projects: &std::path::Path, now: f64) {
     lead::poll_once(keep, projects, now);
 }

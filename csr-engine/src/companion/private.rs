@@ -56,22 +56,29 @@ pub(crate) fn set_mode_nofollow(path: &Path, mode: u32) -> io::Result<()> {
     }
 }
 
-/// Prepare a private database path without opening and closing an existing
-/// database file descriptor. On POSIX, closing any descriptor for a file can
-/// release advisory locks held by every SQLite connection in this process.
 pub fn prepare_private_file(path: &Path, root: &Path) -> io::Result<()> {
     let path = absolute(path)?;
     ensure_dir(path.parent().unwrap(), root)?;
-    match fs::symlink_metadata(&path) {
+    secure_database_file(&path)
+}
+
+/// Secure a file in an already prepared private directory without closing a
+/// database file descriptor. On POSIX, closing any descriptor for a file can
+/// release advisory locks held by every SQLite connection in this process.
+pub(crate) fn secure_database_file(path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
         Ok(metadata) => {
             if !metadata.is_file() || metadata.file_type().is_symlink() {
                 return Err(io::Error::from_raw_os_error(libc::ELOOP));
+            }
+            if metadata.permissions().mode() & 0o7777 == 0o600 {
+                return Ok(());
             }
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error),
     }
-    set_mode_nofollow(&path, 0o600)
+    set_mode_nofollow(path, 0o600)
 }
 
 pub fn ensure_dir(path: &Path, root: &Path) -> io::Result<()> {

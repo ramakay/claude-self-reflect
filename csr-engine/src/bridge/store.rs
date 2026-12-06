@@ -447,6 +447,13 @@ impl BridgeStore {
         private::ensure_dir(folder, folder)
             .with_context(|| format!("preparing {}", folder.display()))?;
         let path = canonical_database_path(path)?;
+        let gate = super::integrity::lock_shared(&path)?;
+        if path.ends_with(DB_FILE)
+            && !path.try_exists()?
+            && super::integrity::previous_database(folder)?
+        {
+            bail!("bridge database is missing and recovery is required before writing");
+        }
         if bridge_is_blocked(&path) || blocker_path(&path).try_exists()? {
             bail!("bridge blocked after repeated SQLite I/O or integrity failures");
         }
@@ -456,23 +463,7 @@ impl BridgeStore {
         {
             bail!("bridge integrity recovery is pending");
         }
-        let gate = super::integrity::lock_shared(&path)?;
-        if path.ends_with(DB_FILE)
-            && !path.try_exists()?
-            && super::integrity::previous_database(folder)?
-        {
-            bail!("bridge database is missing and recovery is required before writing");
-        }
-        if blocker_path(&path).try_exists()? {
-            bail!("bridge blocked after repeated SQLite I/O or integrity failures");
-        }
-        if path
-            .with_file_name("bridge-integrity-pending")
-            .try_exists()?
-        {
-            bail!("bridge integrity recovery is pending");
-        }
-        private::prepare_private_file(&path, folder)
+        private::secure_database_file(&path)
             .with_context(|| format!("preparing {}", path.display()))?;
         let mut conn = Connection::open_with_flags(
             &path,
@@ -481,7 +472,7 @@ impl BridgeStore {
                 | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )
         .with_context(|| format!("opening {}", path.display()))?;
-        private::prepare_private_file(&path, folder)
+        private::secure_database_file(&path)
             .with_context(|| format!("securing {}", path.display()))?;
         conn.set_db_config(
             rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
