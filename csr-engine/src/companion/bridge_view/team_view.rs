@@ -52,6 +52,7 @@ pub fn attach_team(c: &mut Composition, paths: &Paths, sid: &str, s: &Value) {
         None => {}
     }
     team::sort(&mut members);
+    crate::companion::work_name::attach(&paths.keep, &mut members, c.now);
     let item = team_item(&members);
     c.bridge.team = members;
     match c.bridge_items.iter_mut().find(|i| i["id"] == TEAM_ID) {

@@ -456,12 +456,18 @@ pub fn ring(number: &str, label: &str) -> Ring {
 }
 
 /// The name line's parts for this pane's session: the shown name, the address when the name is
-/// not it, and the name's age.
+/// not it, and the name's age when no look answered for a day (`work_name`).
 fn name_of(c: &Composition) -> (String, String, String) {
     let Some(me) = c.bridge.team.iter().find(|m| m.you) else {
         return Default::default();
     };
-    (me.name.clone(), String::new(), String::new())
+    let (name, address) = super::work_name::display_name(me);
+    let named = me
+        .shown
+        .as_ref()
+        .map(|s| s.named.clone())
+        .unwrap_or_default();
+    (name, address, named)
 }
 
 /// The sheet for this pane's session.

@@ -218,6 +218,34 @@ fn a_short_page_folds_the_rings_into_words_before_the_rows_shrink_past_their_lea
 }
 
 #[test]
+fn the_name_line_shows_the_held_work_name_its_address_and_its_age() {
+    use crate::companion::work_name;
+    let d = tempfile::tempdir().unwrap();
+    let paths = Paths::new(d.path().join("home"));
+    std::fs::create_dir_all(&paths.keep).unwrap();
+    let named_at = NOW - 2. * 86400.;
+    let name = "10.1.4 release coordination";
+    assert!(work_name::offer(&paths.keep, SID, name, named_at).unwrap());
+    let c = composition(&paths);
+    let detail = c.detail(sheet_at(&c).popup.unwrap()).unwrap();
+    let sheet = detail.stands.clone().unwrap();
+    assert_eq!(sheet.name, name);
+    assert_eq!(sheet.address, "claude-4c1d");
+    let when = work_name::when(named_at);
+    assert_eq!(sheet.named, format!("named {when}"));
+    let m = frame(&c, 30);
+    assert!(has(&m, name));
+    let rest = format!("\u{b7} claude-4c1d \u{b7} named {when}");
+    assert!(words(&m).iter().any(|w| w.trim() == rest));
+    // The masthead's call gives the same name and address.
+    let me = c.bridge.team.iter().find(|m| m.you).unwrap();
+    assert_eq!(
+        work_name::display_name(me),
+        (name.to_owned(), "claude-4c1d".to_owned())
+    );
+}
+
+#[test]
 fn the_text_pane_reads_the_same_sheet_with_each_source_in_the_copy() {
     let d = tempfile::tempdir().unwrap();
     let paths = Paths::new(d.path().into());

@@ -79,6 +79,7 @@ pub mod vendor_meter;
 pub mod wake;
 pub mod wake_input;
 pub mod watch;
+pub mod work_name;
 pub mod ysk;
 /// Borrow an array, treating missing or differently typed values as empty.
 fn array(v: &serde_json::Value) -> &[serde_json::Value] {
