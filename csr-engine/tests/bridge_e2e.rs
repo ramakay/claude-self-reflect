@@ -27,6 +27,7 @@ use serde_json::{json, Value};
 use csr_engine::bridge::agy::{self, AgyHookInput, AgyToolCall};
 use csr_engine::bridge::claude::{
     deliver_mid_turn_at, deliver_on_prompt_at, deliver_stop_urgent_at, on_post_tool_use_at,
+    write_turn_key,
 };
 use csr_engine::bridge::codex::{self, CodexHookInput};
 use csr_engine::bridge::item::{BodyKind, ItemKind, Origin, Provider, Trust};
@@ -677,6 +678,10 @@ fn l006_mid_turn_delivery_and_urgent_stop_guards_on_all_three_providers() {
             )
             .unwrap();
     }
+
+    // The agy session has no saved turn key here, so the cap key would be the 300-second
+    // clock bucket; a boundary inside the four steps gave 4 deliveries (CI, 2026-12-07).
+    write_turn_key(&keep, "agy-m", "turn-a");
 
     let mut claude_hits = 0i64;
     let mut codex_hits = 0i64;
