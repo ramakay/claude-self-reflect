@@ -9,7 +9,7 @@ use super::{parse_keep_images, strip_line, KeepImagesForTest};
 
 const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 const PNG_HEADER: &str = "iVBORw0KGgoAAAANSUhEUgAA";
-const JPEG_HEADER: &str = "/9j/4AAQ";
+const JPEG_HEADER: &str = "/9j/4AAQSkZJRgAB";
 const GIF_HEADER: &str = "R0lGODlh";
 
 fn pad_b64(prefix: &str, total_len: usize, suffix: &str) -> String {
@@ -541,8 +541,12 @@ fn long_base64_with_invalid_image_headers_is_preserved() {
 fn padded_one_pixel_images_use_the_existing_marker() {
     // Complete 1x1 images. Pad after the image so the encoded run crosses
     // the threshold without changing the header or pixel data.
+    let jfif = STANDARD.encode(one_pixel_jpeg_with_segment(
+        0xe0,
+        b"JFIF\0\x01\x01\0\0\x01\0\x01\0\0",
+    ));
     for (format, encoded) in [
-        ("jpeg", "/9j/2wBDAAEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQH/wAALCAABAAEBAREA/8QAJgABAAAAAAAAAAAAAAAAAAAAABABAAAAAAAAAAAAAAAAAAAAAP/aAAgBAQAAPwA//9k="),
+        ("jpeg", jfif.as_str()),
         ("png", "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAADUlEQVR4AQECAP3/AAAAAgABfgUN0gAAAABJRU5ErkJggg=="),
         ("gif", "R0lGODdhAQABAIAAAAAAAP///ywAAAAAAQABAAACAkQBADs="),
         ("gif", "R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAkQBADs="),
@@ -553,5 +557,76 @@ fn padded_one_pixel_images_use_the_existing_marker() {
         let payload = STANDARD.encode(bytes);
         let marker = expected_marker(format, &payload);
         assert_eq!(strip_line(payload.as_bytes()).as_ref(), marker.as_bytes());
+    }
+}
+
+const ONE_PIXEL_DQT_JPEG: &str = "/9j/2wBDAAEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQH/wAALCAABAAEBAREA/8QAJgABAAAAAAAAAAAAAAAAAAAAABABAAAAAAAAAAAAAAAAAAAAAP/aAAgBAQAAPwA//9k=";
+
+fn one_pixel_jpeg_with_segment(marker: u8, payload: &[u8]) -> Vec<u8> {
+    let base = STANDARD.decode(ONE_PIXEL_DQT_JPEG).unwrap();
+    let mut jpeg = vec![0xff, 0xd8, 0xff, marker];
+    jpeg.extend_from_slice(&u16::try_from(payload.len() + 2).unwrap().to_be_bytes());
+    jpeg.extend_from_slice(payload);
+    jpeg.extend_from_slice(&base[2..]);
+    jpeg
+}
+
+fn padded_payload(mut bytes: Vec<u8>) -> String {
+    bytes.resize(900, 0);
+    STANDARD.encode(bytes)
+}
+
+fn assert_borrowed_run(run: &str) {
+    assert!(run.len() >= 1024);
+    assert!(matches!(strip_line(run.as_bytes()), Cow::Borrowed(bytes) if bytes == run.as_bytes()));
+}
+
+#[test]
+fn jpeg_prefix_paths_remain_byte_identical() {
+    let rest = "archive/".repeat(170);
+    for next in "wxyz0123456789+/".chars() {
+        assert_borrowed_run(&format!("/9j/{next}/{rest}"));
+    }
+    assert_borrowed_run(&"/9j/zeta/".repeat(170));
+    assert_borrowed_run(&"/9j//home/".repeat(170));
+    assert_borrowed_run(&format!("/9j/4Archive/{rest}"));
+    assert_borrowed_run(&format!("/9j/2wBDAarchive/{rest}"));
+}
+
+#[test]
+fn unrecognized_first_jpeg_segments_remain_byte_identical() {
+    assert_borrowed_run(&padded_payload(
+        STANDARD.decode(ONE_PIXEL_DQT_JPEG).unwrap(),
+    ));
+    for (marker, payload) in [
+        (0xfe, b"a comment".as_slice()),
+        (0xdd, b"\0\x01"),
+        (0xe1, b"http://ns.adobe.com/xap/1.0/\0"),
+        (0xe2, b"ICC_PROFILE\0\x01\x01"),
+        (0xee, b"Adobe\0\x64\0\0\0\0\0"),
+    ] {
+        assert_borrowed_run(&padded_payload(one_pixel_jpeg_with_segment(
+            marker, payload,
+        )));
+    }
+}
+
+#[test]
+fn jpeg_tags_must_fit_the_declared_first_segment() {
+    // Exif TIFF with one IFD0 entry, Orientation = 1.
+    let exif = b"Exif\0\0II\x2a\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x01\0\0\0\0\0\0\0";
+    for (marker, data, min_len) in [
+        (0xe1, exif.as_slice(), 8u16),
+        (0xe0, b"JFXX\0\x13\x01\x01\0\0\0", 7),
+        (0xe0, b"JFIF\0\x01\x01\0\0\x01\0\x01\0\0", 7),
+    ] {
+        let mut bytes = one_pixel_jpeg_with_segment(marker, data);
+        let payload = padded_payload(bytes.clone());
+        assert_eq!(
+            strip_line(payload.as_bytes()).as_ref(),
+            expected_marker("jpeg", &payload).as_bytes()
+        );
+        bytes[4..6].copy_from_slice(&(min_len - 1).to_be_bytes());
+        assert_borrowed_run(&padded_payload(bytes));
     }
 }

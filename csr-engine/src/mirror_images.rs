@@ -6,6 +6,7 @@
 //! outputs are handled uniformly without parsing or allocating on clean lines.
 //! An image pasted into code by a user and one returned by a tool have the
 //! same header. Both are replaced.
+//! JPEGs require JFIF/JFXX APP0 or Exif APP1 first. Every other JPEG stays because a false match loses transcript text and a missed image costs disk.
 
 use std::borrow::Cow;
 use std::io::Write as _;
@@ -68,14 +69,21 @@ fn keep_images() -> bool {
 }
 
 fn detect_format(run: &[u8]) -> Option<&'static str> {
-    // 24 unpadded characters cover the PNG chunk type, the longest header.
-    let mut header = [0u8; 18];
-    STANDARD.decode_slice(run.get(..24)?, &mut header).ok()?;
+    let mut header = [0u8; 24];
+    STANDARD.decode_slice(run.get(..32)?, &mut header).ok()?;
     if header.starts_with(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR") {
         return Some("png");
     }
-    if header.starts_with(&[0xff, 0xd8, 0xff]) && (0xc0..=0xfe).contains(&header[3]) {
-        return Some("jpeg");
+    if header.starts_with(&[0xff, 0xd8, 0xff]) {
+        let length = u16::from_be_bytes([header[4], header[5]]);
+        let tag = &header[6..];
+        return match header[3] {
+            0xe0 if length >= 7 && (tag.starts_with(b"JFIF\0") || tag.starts_with(b"JFXX\0")) => {
+                Some("jpeg")
+            }
+            0xe1 if length >= 8 && tag.starts_with(b"Exif\0\0") => Some("jpeg"),
+            _ => None,
+        };
     }
     if header.starts_with(b"GIF87a") || header.starts_with(b"GIF89a") {
         return Some("gif");
