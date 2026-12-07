@@ -112,6 +112,8 @@ pub enum Gate {
         when: Vec<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         min_left_pct: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        group: Option<String>,
     },
     Reading {
         group: String,
