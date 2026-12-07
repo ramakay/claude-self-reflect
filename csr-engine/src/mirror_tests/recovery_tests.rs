@@ -330,3 +330,85 @@ fn projects_files_in_agent_namespaces_leave_vendor_snapshots_untouched() {
         );
     }
 }
+
+#[test]
+fn mixed_case_agent_folders_are_reserved_for_sync_and_seal() {
+    let rig = Rig::new();
+    let mirror = rig.mirror();
+    let snapshot = "agent-codex/snapshot.jsonl";
+    install_snapshot(&mirror, snapshot, b"vendor snapshot\n");
+    let row = rig.storage.mirror_row(snapshot).unwrap().unwrap();
+    let zst = mirror.zst_path(snapshot);
+    let before = fs::read(&zst).unwrap();
+    let rels = ["Agent-Codex/snapshot.jsonl", "AGENT-AGY/snapshot.jsonl"];
+    for rel in rels {
+        let source = rig.projects.join(rel);
+        fs::create_dir_all(source.parent().unwrap()).unwrap();
+        fs::write(source, b"projects transcript\n").unwrap();
+    }
+
+    assert_eq!(mirror.sync_pass(None), PassStats::default());
+    for rel in rels {
+        assert_eq!(
+            mirror.sync_file(&rig.projects.join(rel)),
+            SyncOutcome::NotMirrored
+        );
+        assert!(rig.storage.mirror_row(rel).unwrap().is_none());
+        assert_eq!(
+            mirror.rebuild_source(rel).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        assert!(!mirror.seal_file(rel).unwrap());
+        assert_eq!(fs::read(&zst).unwrap(), before);
+        let current_row = rig.storage.mirror_row(snapshot).unwrap();
+        assert_eq!(current_row.as_ref(), Some(&row));
+    }
+}
+
+#[test]
+fn direct_seal_keeps_unindexed_mirror_in_mixed_case_agent_folder() {
+    let rig = Rig::new();
+    let mirror = rig.mirror();
+    let rel = "AGENT-AGY/snapshot.jsonl";
+    let source = rig.projects.join(rel);
+    fs::create_dir_all(source.parent().unwrap()).unwrap();
+    fs::write(source, b"projects transcript\n").unwrap();
+
+    // Put the orphan at the exact spelling passed to seal on any filesystem.
+    let zst = mirror.zst_path(rel);
+    fs::create_dir_all(zst.parent().unwrap()).unwrap();
+    let snapshot = compress_frame(b"vendor snapshot\n").unwrap();
+    fs::write(&zst, &snapshot).unwrap();
+    assert!(!mirror.seal_file(rel).unwrap());
+    assert_eq!(fs::read(zst).unwrap(), snapshot);
+    assert!(rig.storage.mirror_row(rel).unwrap().is_none());
+}
+
+#[test]
+fn vendor_install_rejects_invalid_paths_before_writing() {
+    for rel in [
+        "Agent-Codex/x.jsonl",
+        "agent-codex/../x.jsonl",
+        "agent-codex/a/b.jsonl",
+        "other/x.jsonl",
+        "agent-agy/.",
+        "agent-agy/",
+        "agent-agy/a\\b.jsonl",
+    ] {
+        let rig = Rig::new();
+        let mirror = rig.mirror();
+        let mut frame = tempfile::NamedTempFile::new_in(&rig.data_dir).unwrap();
+        let bytes = b"snapshot\n";
+        frame.write_all(&compress_frame(bytes).unwrap()).unwrap();
+        let result = mirror.install_agent(
+            rel,
+            frame,
+            bytes.len() as u64,
+            blake3::hash(bytes).to_hex().to_string(),
+        );
+        assert!(result.is_err(), "accepted {rel}");
+        assert!(!mirror_root(&rig.data_dir).exists(), "wrote for {rel}");
+        let rows = rig.storage.mirror_rows().unwrap();
+        assert!(rows.is_empty(), "row for {rel}");
+    }
+}

@@ -11,7 +11,7 @@
 //!
 //! The `agent-codex/` and `agent-agy/` folders under `mirror/transcripts`
 //! are reserved for vendor snapshots. Transcripts from the projects directory
-//! are skipped in both folders.
+//! are skipped in both folders regardless of ASCII letter case.
 //!
 //! Each line goes through the same two scrubs import uses: secrets are
 //! redacted ([`crate::redact`]), then `<private>` spans are stripped. Lines the
@@ -464,8 +464,13 @@ fn empty_row(rel_path: &str) -> MirrorRow {
     }
 }
 
+const AGENT_MIRROR_DIRS: [&str; 2] = ["agent-codex", "agent-agy"];
+
 fn is_agent_mirror_rel(rel: &str) -> bool {
-    rel.starts_with("agent-codex/") || rel.starts_with("agent-agy/")
+    let dir = rel.split('/').next().unwrap_or_default();
+    AGENT_MIRROR_DIRS
+        .iter()
+        .any(|name| dir.eq_ignore_ascii_case(name))
 }
 
 fn mirror_len(zst: &Path) -> io::Result<Option<u64>> {
@@ -597,6 +602,17 @@ impl<'a> Mirror<'a> {
         bytes: u64,
         hash: String,
     ) -> Result<()> {
+        let valid_rel = rel.split_once('/').is_some_and(|(dir, file)| {
+            AGENT_MIRROR_DIRS.contains(&dir)
+                && !file.contains(['/', '\\', '\0'])
+                && matches!(
+                    Path::new(file).components().next(),
+                    Some(std::path::Component::Normal(_))
+                )
+        });
+        if !valid_rel {
+            bail!("invalid agent mirror path: {rel:?}");
+        }
         self.check_layout()?;
         let root = mirror_root(&self.data_dir);
         ensure_private_dir(&root)?;
@@ -1170,7 +1186,7 @@ impl<'a> Mirror<'a> {
                 Some(row) => {
                     row.source_bytes != meta.len()
                         || row.source_gone_at.is_some()
-                        || !self.matches_disk(&rel, row, source, meta.len())
+                        || !self.matches_disk(&rel, row, meta.len())
                 }
                 None => meta.len() > 0,
             };
@@ -1240,9 +1256,9 @@ impl<'a> Mirror<'a> {
     }
 
     /// [`row_intact`](Self::row_intact) for the pass: any error reads as "no".
-    fn matches_disk(&self, rel: &str, row: &MirrorRow, source: &Path, size: u64) -> bool {
-        File::open(source)
-            .and_then(|mut file| self.row_intact(rel, row, &mut file, size))
+    fn matches_disk(&self, rel: &str, row: &MirrorRow, size: u64) -> bool {
+        self.rebuild_source(rel)
+            .and_then(|(mut file, _)| self.row_intact(rel, row, &mut file, size))
             .unwrap_or(false)
     }
 
