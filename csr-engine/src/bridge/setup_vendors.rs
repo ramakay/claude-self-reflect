@@ -6,7 +6,7 @@ use std::{
 
 use crate::{companion::private, hooks::install_codex};
 
-use super::{item::Provider, scope, setup_agy};
+use super::{item::Provider, scope, setup_agy, setup_codex_approvals};
 
 pub(crate) const DISCLOSURE: &str = "The live bridge shares summaries, edit diffs, written file contents, transcript excerpts and tool output between agent sessions in the same git repository.";
 pub(crate) const SCRUB_NOTICE: &str =
@@ -41,10 +41,10 @@ pub(crate) fn hook_files(home: &Path, codex_dir: &Path, vendors: &[Provider]) ->
     files
 }
 
-/// The MCP server files [`install_with_notice`] writes for `vendors` (agy only).
+/// The MCP server and permissions files [`install_with_notice`] writes for `vendors` (agy only).
 pub(crate) fn mcp_files(home: &Path, vendors: &[Provider]) -> Vec<PathBuf> {
     if vendors.contains(&Provider::Agy) {
-        vec![setup_agy::mcp_file(home)]
+        vec![setup_agy::mcp_file(home), setup_agy::settings_file(home)]
     } else {
         Vec::new()
     }
@@ -63,6 +63,13 @@ pub(crate) fn install_with_notice(
             Ok(false) => {}
             Err(error) => notice(&warning(&error)),
         }
+        if !scope::kill_switched() {
+            setup_codex_approvals::ensure_with_notice(
+                &codex_dir.join("config.toml"),
+                binary,
+                &mut notice,
+            );
+        }
     }
     if vendors.contains(&Provider::Agy) {
         match setup_agy::install_into(home, binary) {
@@ -74,7 +81,7 @@ pub(crate) fn install_with_notice(
 
 fn warning(error: &anyhow::Error) -> String {
     let line = format!("{error:#}").replace(['\n', '\r'], " ");
-    format!("Warning: bridge hook setup failed. {line}")
+    format!("Warning: bridge vendor setup failed. {line}")
 }
 
 pub(crate) fn pending_notice(vendors: &[Provider]) -> String {
@@ -130,6 +137,61 @@ pub(crate) fn take_notice(keep: &Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn agy_settings_backup_failure_preserves_original_and_reports_once() {
+        use std::os::unix::fs::symlink;
+
+        let home = tempfile::tempdir().unwrap();
+        let settings = setup_agy::settings_file(home.path());
+        fs::create_dir_all(settings.parent().unwrap()).unwrap();
+        // The target fits, but adding the backup suffix exceeds the filename limit.
+        let target = home.path().join("a".repeat(250));
+        let original = r#"{"theme":"dark"}"#;
+        fs::write(&target, original).unwrap();
+        symlink(&target, &settings).unwrap();
+
+        let mut notices = Vec::new();
+        install_with_notice(
+            home.path(),
+            &home.path().join(".codex"),
+            Path::new("/fixture/csr-engine"),
+            &[Provider::Agy],
+            |notice| {
+                notices.push(notice.to_owned());
+            },
+        );
+        assert_eq!(notices.len(), 1);
+        assert!(notices[0].contains("could not back up"));
+        assert_eq!(fs::read_link(&settings).unwrap(), target);
+        assert_eq!(fs::read_to_string(&target).unwrap(), original);
+    }
+
+    #[test]
+    fn agy_invalid_settings_are_untouched_and_reported_once() {
+        let home = tempfile::tempdir().unwrap();
+        let settings = setup_agy::settings_file(home.path());
+        let parent = settings.parent().unwrap();
+        fs::create_dir_all(parent).unwrap();
+        for original in [r#"{ /* dotfiles comment */ }"#, ""] {
+            fs::write(&settings, original).unwrap();
+            let mut notices = Vec::new();
+            install_with_notice(
+                home.path(),
+                &home.path().join(".codex"),
+                Path::new("/fixture/csr-engine"),
+                &[Provider::Agy],
+                |notice| {
+                    notices.push(notice.to_owned());
+                },
+            );
+            assert_eq!(notices.len(), 1);
+            assert!(notices[0].contains("is not valid JSON"));
+            assert!(notices[0].contains(&settings.display().to_string()));
+            assert_eq!(fs::read_to_string(&settings).unwrap(), original);
+            assert_eq!(fs::read_dir(parent).unwrap().count(), 1);
+        }
+    }
 
     #[test]
     fn bridge_vendor_hook_failure_warns_once_and_other_vendor_still_installs() {

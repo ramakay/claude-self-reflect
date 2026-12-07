@@ -122,6 +122,7 @@ pub fn run(args: &UninstallArgs, db_path: &Path) -> i32 {
     ok &= mcp_step(&home, apply, &mut out);
     ok &= residue::local_mcp_step(&home, apply, &mut out);
     ok &= codex_step(&home, apply, &mut out);
+    ok &= bridge_clean::codex_bridge_approvals_step(&home, apply, &mut out);
     ok &= bridge_clean::codex_bridge_hooks_step(&home, apply, &mut out);
     ok &= bridge_clean::agy_step(&home, apply, &mut out);
     ok &= bridge_clean::instructions_step(&home, apply, &mut out);

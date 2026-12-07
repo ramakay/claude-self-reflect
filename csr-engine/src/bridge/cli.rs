@@ -568,15 +568,27 @@ fn run_toggle(keep: &std::path::Path, on: bool) -> Result<()> {
         .as_deref()
         .map(scope::installed_vendors)
         .unwrap_or_default();
-    toggle_with_vendors(keep, on, &vendors)?;
-    if on {
-        let _ = super::kits::ensure_plain(keep);
+    toggle_and_install(keep, on, &vendors, || {
         if let (Some(h), Ok(exe)) = (home.as_deref(), std::env::current_exe()) {
             super::setup_vendors::install(h, &exe, &vendors);
         }
-    }
+    })?;
     if let Some(h) = home.as_deref() {
         super::instructions::sync(keep, h, |notice| println!("{notice}"));
+    }
+    Ok(())
+}
+
+fn toggle_and_install(
+    keep: &std::path::Path,
+    on: bool,
+    vendors: &[Provider],
+    install: impl FnOnce(),
+) -> Result<()> {
+    toggle_with_vendors(keep, on, vendors)?;
+    if on {
+        let _ = super::kits::ensure_plain(keep);
+        install();
     }
     Ok(())
 }
@@ -706,4 +718,75 @@ fn run_tail(keep: &std::path::Path, codex_home: Option<&std::path::Path>) -> Res
     let n = super::codex::tail_once(keep, &dir, store::now_secs())?;
     println!("{}", json!({ "published": n }));
     Ok(())
+}
+
+#[cfg(test)]
+mod toggle_tests {
+    use super::*;
+    use crate::bridge::{setup_codex_approvals::BRIDGE_APPROVED_TOOLS, setup_vendors};
+    use std::{fs, path::Path};
+
+    #[test]
+    fn bridge_on_installs_exactly_three_codex_approvals_and_reports_backup() {
+        let _kill = scope::KillSwitchForTest::set(false);
+        let home = tempfile::tempdir().unwrap();
+        let keep = home.path().join("keep");
+        let codex_dir = home.path().join(".codex");
+        fs::create_dir(&codex_dir).unwrap();
+        let config = codex_dir.join("config.toml");
+        let binary = Path::new("/fixture/csr-engine");
+        let original = "[mcp_servers.claude-self-reflect]\ncommand = \"/fixture/csr-engine\"\n";
+        fs::write(&config, original).unwrap();
+        let vendors = [Provider::Codex];
+        let install = || {
+            assert!(scope::is_provider_enabled(&keep, Provider::Codex));
+            let mut notices = Vec::new();
+            setup_vendors::install_with_notice(
+                home.path(),
+                &codex_dir,
+                binary,
+                &vendors,
+                |notice| {
+                    notices.push(notice.to_owned());
+                },
+            );
+            notices
+        };
+        let mut notices = Vec::new();
+        toggle_and_install(&keep, true, &vendors, || notices = install()).unwrap();
+
+        let updated = fs::read_to_string(&config).unwrap();
+        assert!(updated.starts_with(original));
+        let parsed: toml::Value = toml::from_str(&updated).unwrap();
+        let approvals = parsed["mcp_servers"]["claude-self-reflect"]["tools"]
+            .as_table()
+            .unwrap();
+        assert_eq!(approvals.len(), 3);
+        for tool in BRIDGE_APPROVED_TOOLS {
+            assert_eq!(approvals[tool]["approval_mode"].as_str(), Some("approve"));
+        }
+        let receipt = notices
+            .iter()
+            .find(|line| line.starts_with("Added Codex bridge tool approvals"))
+            .unwrap();
+        assert!(receipt.contains(&config.display().to_string()));
+        assert!(BRIDGE_APPROVED_TOOLS
+            .iter()
+            .all(|tool| receipt.contains(*tool)));
+        let backup = receipt
+            .split_once("(backup ")
+            .unwrap()
+            .1
+            .strip_suffix(')')
+            .unwrap();
+        assert_eq!(fs::read_to_string(backup).unwrap(), original);
+
+        let custom = format!("{original}default_tools_approval_mode = \"prompt\"\n");
+        fs::write(&config, &custom).unwrap();
+        toggle_and_install(&keep, true, &vendors, || notices = install()).unwrap();
+        assert_eq!(fs::read_to_string(config).unwrap(), custom);
+        assert!(notices
+            .iter()
+            .any(|line| line.contains("default_tools_approval_mode")));
+    }
 }

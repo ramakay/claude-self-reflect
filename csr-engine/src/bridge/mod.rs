@@ -54,6 +54,7 @@ pub mod sanitize;
 pub mod schema;
 pub mod scope;
 pub mod setup_agy;
+pub mod setup_codex_approvals;
 pub(crate) mod setup_vendors;
 pub(crate) mod standing;
 pub mod store;
