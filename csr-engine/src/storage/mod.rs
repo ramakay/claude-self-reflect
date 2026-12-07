@@ -3,6 +3,7 @@ pub mod artifact_backfill;
 pub mod artifact_provenance;
 pub mod assertions;
 pub mod chunk_binding;
+pub(crate) mod chunk_keyword;
 pub mod codegraph;
 pub mod dream_attribution;
 pub mod dream_backfill;
@@ -95,6 +96,7 @@ fn read_path_pragmas_for(cache_kib: i64) -> String {
 /// Thread-safe via Mutex around the Connection.
 pub struct Storage {
     conn: GuardedConnection,
+    keyword_cache: chunk_keyword::KeywordCache,
     /// Frame terms measured over this store's reflections (see
     /// `injection::specificity`), with when they were measured.
     common_terms: std::sync::Arc<vocabulary::CommonTermsCache>,
@@ -449,6 +451,7 @@ impl Storage {
                 data_dir: Some(data_dir.to_path_buf()),
                 maintenance: maintenance.cloned(),
             },
+            keyword_cache: Default::default(),
             common_terms: Default::default(),
             vocabulary_writes: true,
         })
@@ -479,7 +482,7 @@ impl Storage {
     /// No migrations run here: the connection opened from `self` already did.
     /// `None` for an in-memory store, which has no file to open a second time.
     pub(crate) fn open_prompt_lane(&self) -> Result<Option<Self>> {
-        self.open_lane(OpenFlags::SQLITE_OPEN_READ_WRITE)
+        self.open_lane(OpenFlags::SQLITE_OPEN_READ_WRITE, false)
     }
 
     /// [`Self::open_prompt_lane`] for a reader that never writes: the recall
@@ -487,29 +490,33 @@ impl Storage {
     /// `SQLITE_OPEN_READ_ONLY`, so a stray write fails instead of queueing
     /// behind the daemon; the WAL file is read the same way.
     pub(crate) fn open_read_lane(&self) -> Result<Option<Self>> {
-        self.open_lane(OpenFlags::SQLITE_OPEN_READ_ONLY)
+        self.open_lane(OpenFlags::SQLITE_OPEN_READ_ONLY, false)
     }
 
-    fn open_lane(&self, access: OpenFlags) -> Result<Option<Self>> {
+    fn open_lane(&self, access: OpenFlags, share_keywords: bool) -> Result<Option<Self>> {
+        let data_dir = self.conn.data_dir.clone();
+        if data_dir.is_none() && !share_keywords {
+            return Ok(None);
+        }
         let path = {
-            let conn = self
+            let owner = self
                 .conn
                 .inner
                 .lock()
                 .map_err(|e| anyhow::anyhow!("lock: {e}"))?;
-            match conn.path() {
+            match owner.path() {
                 Some(path) if !path.is_empty() => PathBuf::from(path),
                 _ => return Ok(None),
             }
         };
-        let Some(data_dir) = self.conn.data_dir.clone() else {
-            return Ok(None);
-        };
         let conn = Connection::open_with_flags(
-            &path,
+            path,
             access | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_URI,
         )?;
         conn.busy_timeout(Self::PROMPT_LANE_BUSY_TIMEOUT)?;
+        let Some(keyword_cache) = self.lane_keyword_cache(&conn, share_keywords)? else {
+            return Ok(None);
+        };
         conn.execute_batch(
             "PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON; PRAGMA recursive_triggers=ON;",
         )?;
@@ -517,9 +524,10 @@ impl Storage {
         Ok(Some(Self {
             conn: GuardedConnection {
                 inner: Mutex::new(conn),
-                data_dir: Some(data_dir),
+                data_dir,
                 maintenance: self.conn.maintenance.clone(),
             },
+            keyword_cache,
             // One cache for both connections: the daemon's refresh publishes
             // here and a render only ever reads it.
             common_terms: self.common_terms.clone(),
@@ -537,6 +545,7 @@ impl Storage {
                 data_dir: None,
                 maintenance: None,
             },
+            keyword_cache: Default::default(),
             common_terms: Default::default(),
             vocabulary_writes: true,
         })
@@ -553,6 +562,7 @@ impl Storage {
                 data_dir: None,
                 maintenance: None,
             },
+            keyword_cache: Default::default(),
             common_terms: Default::default(),
             vocabulary_writes: true,
         })
@@ -982,18 +992,6 @@ impl Storage {
         queries::get_chunk_ids_in_timerange(&conn, start, end, project)
     }
 
-    // ─── FTS5 search ───
-
-    pub fn fts5_search(
-        &self,
-        query: &str,
-        limit: usize,
-        project: Option<&str>,
-    ) -> Result<Vec<(ConversationChunk, usize, f64)>> {
-        let conn = self.conn.lock().map_err(|e| anyhow::anyhow!("lock: {e}"))?;
-        queries::fts5_search(&conn, query, limit, project)
-    }
-
     /// The newest row ids of the two verdict tables, `(resolution_ledger,
     /// witness_verdicts)`: both are append-only, so the pair changes when a
     /// verdict is recorded, by this process or another. Two cheap index reads.
@@ -1017,18 +1015,6 @@ impl Storage {
         })
     }
 
-    /// [`Self::fts5_search`] for several projects with ONE ranking pass; see
-    /// `queries::fts5_search_projects`.
-    pub fn fts5_search_projects(
-        &self,
-        query: &str,
-        limit: usize,
-        projects: &[&str],
-    ) -> Result<Vec<Vec<(ConversationChunk, usize, f64)>>> {
-        let conn = self.conn.lock().map_err(|e| anyhow::anyhow!("lock: {e}"))?;
-        queries::fts5_search_projects(&conn, query, limit, projects)
-    }
-
     /// [`Self::fts5_search`] for a ready-made FTS5 match expression.
     pub fn fts5_search_expr(
         &self,
@@ -1045,17 +1031,6 @@ impl Storage {
     pub fn fts5_chunk_doc_count(&self, word: &str, cap: usize) -> Result<usize> {
         let conn = self.conn.lock().map_err(|e| anyhow::anyhow!("lock: {e}"))?;
         queries::fts5_chunk_doc_count(&conn, word, cap)
-    }
-
-    pub fn fts5_search_in_window(
-        &self,
-        query: &str,
-        limit: usize,
-        project: Option<&str>,
-        window: Option<(&str, &str)>,
-    ) -> Result<Vec<(ConversationChunk, usize, f64)>> {
-        let conn = self.conn.lock().map_err(|e| anyhow::anyhow!("lock: {e}"))?;
-        queries::fts5_search_in_window(&conn, query, limit, project, window)
     }
 
     /// Keyword hits over reflections, `(id, ordinal, bm25)` in bm25 order.

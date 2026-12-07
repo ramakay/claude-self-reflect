@@ -78,9 +78,9 @@ pub fn channel_active(storage: &Storage) -> bool {
             .unwrap_or(false)
 }
 
-/// Episode FTS hits for `query`, best bm25 first, at most `limit`. The match
-/// expression is the one `keyword_chunk_hits` uses, so a query sanitizes the
-/// same way in both channels. `family` restricts to those projects.
+/// Episode FTS hits for `query`, best bm25 first, at most `limit`. Episodes
+/// use the same sanitizer as chunks and OR every surviving word. `family`
+/// restricts to those projects.
 pub fn episode_hits(
     conn: &Connection,
     query: &str,

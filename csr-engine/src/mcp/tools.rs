@@ -2979,38 +2979,21 @@ struct KeywordLegs {
 
 /// Run the keyword reads of a recall pass on `storage`: the identifier
 /// postings (hybrid only), the chunk and reflection bm25 rankings and the
-/// exact-prefix reflections. Each read fails open to an empty result.
+/// exact-prefix reflections. Ordinary errors fail open. Interrupts end the pass.
 fn keyword_legs(
     storage: &Storage,
     query: &str,
     fetch: usize,
     search_mode: SearchMode,
     family: Option<&[&str]>,
-) -> KeywordLegs {
+) -> Result<KeywordLegs> {
     read_keyword_legs(storage, query, fetch, search_mode, family, false)
-        .expect("a fail-open read always answers")
 }
 
-/// [`keyword_legs`] on a lane connection: `None` when any read failed, so the
-/// caller reruns the legs on the main connection instead of taking a lane's
-/// transient error for "no keyword matches".
-fn keyword_legs_strict(
-    storage: &Storage,
-    query: &str,
-    fetch: usize,
-    search_mode: SearchMode,
-    family: Option<&[&str]>,
-) -> Option<KeywordLegs> {
-    read_keyword_legs(storage, query, fetch, search_mode, family, true)
-}
-
-/// One read of a leg: its rows, an empty result when a failure is tolerated, or
-/// `None` when it is not (`strict`).
-fn leg_rows<T: Default>(read: anyhow::Result<T>, strict: bool) -> Option<T> {
+fn leg_rows<T: Default>(read: Result<T>, strict: bool) -> Result<T> {
     match read {
-        Ok(rows) => Some(rows),
-        Err(_) if !strict => Some(T::default()),
-        Err(_) => None,
+        Err(e) if !strict && !crate::storage::chunk_keyword::is_interrupt(&e) => Ok(T::default()),
+        result => result,
     }
 }
 
@@ -3021,7 +3004,7 @@ fn read_keyword_legs(
     search_mode: SearchMode,
     family: Option<&[&str]>,
     strict: bool,
-) -> Option<KeywordLegs> {
+) -> Result<KeywordLegs> {
     let mut postings_hits: Vec<(String, f64)> = Vec::new();
     let mut postings_weight = 0.0_f64;
     // Empty (no allocation) unless stage timing is on.
@@ -3045,7 +3028,7 @@ fn read_keyword_legs(
     let keyword = if strict {
         crate::search::hybrid::keyword_chunk_hits_strict(storage, query, fetch, family_vec)?
     } else {
-        keyword_chunk_hits(storage, query, fetch, family_vec)
+        keyword_chunk_hits(storage, query, fetch, family_vec)?
     };
     if timing {
         leg_ms.push(("f_chunks_fts", sub_start.elapsed().as_secs_f64() * 1000.0));
@@ -3061,7 +3044,7 @@ fn read_keyword_legs(
     if timing {
         leg_ms.push(("f_refl_prefix", sub_start.elapsed().as_secs_f64() * 1000.0));
     }
-    Some(KeywordLegs {
+    Ok(KeywordLegs {
         postings_hits,
         postings_weight,
         keyword,
@@ -3072,17 +3055,15 @@ fn read_keyword_legs(
 }
 
 /// Start [`keyword_legs`] on the blocking pool over a lane connection of its
-/// own (a WAL reader, so it never waits on the main connection). `None` when
-/// the pass has no keyword channel, lanes are off, or the store has no file; the
-/// pass then runs the legs inline, which returns the same rows. The task yields
-/// `None` when the lane would not open or any of its reads failed.
+/// own. Vector passes and disabled lanes skip spawning. A missing reader or
+/// ordinary SQL error retries inline. An interrupted lane ends the pass.
 fn spawn_keyword_lane(
     storage: &Arc<Storage>,
     query: &str,
     fetch: usize,
     scope: &SearchProjectScope,
     search_mode: SearchMode,
-) -> Option<tokio::task::JoinHandle<Option<KeywordLegs>>> {
+) -> Option<tokio::task::JoinHandle<Result<KeywordLegs>>> {
     spawn_keyword_lane_with(storage, query, fetch, scope, search_mode, |_| {})
 }
 
@@ -3095,7 +3076,7 @@ fn spawn_keyword_lane_with(
     scope: &SearchProjectScope,
     search_mode: SearchMode,
     prepare: impl FnOnce(&Storage) + Send + 'static,
-) -> Option<tokio::task::JoinHandle<Option<KeywordLegs>>> {
+) -> Option<tokio::task::JoinHandle<Result<KeywordLegs>>> {
     if search_mode == SearchMode::Vector || !recall_lanes_enabled() {
         return None;
     }
@@ -3106,30 +3087,35 @@ fn spawn_keyword_lane_with(
         .is_some()
         .then(|| scope.family_projects.iter().cloned().collect());
     Some(tokio::task::spawn_blocking(move || {
-        let lane = storage.open_read_lane().ok().flatten()?;
+        let lane = storage
+            .open_keyword_lane()?
+            .ok_or_else(|| anyhow::anyhow!("no keyword lane"))?;
         prepare(&lane);
         let family: Option<Vec<&str>> = family
             .as_ref()
             .map(|projects| projects.iter().map(String::as_str).collect());
-        keyword_legs_strict(&lane, &query, fetch, search_mode, family.as_deref())
+        read_keyword_legs(&lane, &query, fetch, search_mode, family.as_deref(), true)
     }))
 }
 
 /// The keyword legs of a pass: the lane's when it answered whole, otherwise the
 /// same reads inline on the main connection.
 async fn collect_keyword_legs(
-    lane: Option<tokio::task::JoinHandle<Option<KeywordLegs>>>,
+    lane: Option<tokio::task::JoinHandle<Result<KeywordLegs>>>,
     storage: &Storage,
     query: &str,
     fetch: usize,
     search_mode: SearchMode,
     family: Option<&[&str]>,
-) -> KeywordLegs {
-    match lane {
-        Some(handle) => handle.await.ok().flatten(),
-        None => None,
+) -> Result<KeywordLegs> {
+    if let Some(handle) = lane {
+        match handle.await {
+            Ok(Ok(legs)) => return Ok(legs),
+            Ok(Err(e)) if crate::storage::chunk_keyword::is_interrupt(&e) => return Err(e),
+            _ => (),
+        }
     }
-    .unwrap_or_else(|| keyword_legs(storage, query, fetch, search_mode, family))
+    keyword_legs(storage, query, fetch, search_mode, family)
 }
 
 /// Judge, on a lane connection of its own, the sessions of the semantic
@@ -3638,7 +3624,7 @@ async fn reflect_gather_pass(
             search_mode,
             family.as_deref(),
         )
-        .await;
+        .await?;
         super::stage_timing::stage("f_keyword_wait", sub_start);
         for (name, ms) in &legs.leg_ms {
             super::stage_timing::add_ms(name, *ms);
