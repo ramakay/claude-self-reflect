@@ -76,26 +76,45 @@ fn read(keep: &Path, group: &str, max_age_secs: u64, now: f64) -> Option<Sample>
     })
 }
 
-fn command_gate_passed(config: &Config, lane: &Lane, before: &[gates::Reading]) -> bool {
-    let mut saw_command = false;
+pub(super) const METER_GROUPS: [&str; 4] = ["Claude", "Codex", AGY_GEMINI, AGY_CLAUDE_GPT];
+
+pub(super) fn is_meter_group(group: &str) -> bool {
+    METER_GROUPS.contains(&group)
+}
+
+fn command_gate_passed(
+    config: &Config,
+    lane: &Lane,
+    budget_group: &str,
+    before: &[gates::Reading],
+) -> bool {
+    let mut saw_group_gate = false;
     for reading in before {
         if !lane.gates.iter().any(|name| name == &reading.name) {
             continue;
         }
-        if !matches!(config.gates.get(&reading.name), Some(Gate::Command { .. })) {
+        let Some(Gate::Command {
+            group: Some(gate_group),
+            ..
+        }) = config.gates.get(&reading.name)
+        else {
+            continue;
+        };
+        if gate_group != budget_group {
             continue;
         }
         if reading.blocked || reading.message == "gate unknown" {
             return false;
         }
-        saw_command = true;
+        saw_group_gate = true;
     }
-    saw_command
+    saw_group_gate
 }
 
 /// The launch baseline: a fresh reading (which may omit `resets`, as in 10.1.4), else the newest
 /// reading within `WEEK_SECS` that has a known future reset time (`resets > now`) and only when a
-/// command gate on the lane confirmed the meter in this launch's `before` readings.
+/// command gate on the lane for this budget group confirmed the meter in this launch's `before`
+/// readings.
 /// Codex writes a reading only when it takes a turn, so after an hour idle no fresh reading
 /// exists, which is exactly when Codex is free to use. Within one window the percent left only
 /// falls, so a stale baseline can stop a run early, never late. `read` accepts `resets: None`, so
@@ -188,7 +207,7 @@ impl Budget {
             })
             .min()
             .unwrap_or(DEFAULT_MAX_AGE_SECS);
-        let meter_confirmed = command_gate_passed(config, lane, before);
+        let meter_confirmed = command_gate_passed(config, lane, group, before);
         let (before, stale) = baseline_reading(keep, group, max_age_secs, now, meter_confirmed)?;
         if stale {
             tracing::info!(
@@ -443,14 +462,15 @@ argv = ["/bin/true"]
 block_exit = 75
 unknown_exit = 69
 on_unknown = "warn"
-when = ["before"]"#,
+when = ["before"]
+group = "Gemini Models""#,
             "agy",
             &["codex-quota"],
         );
         let lane = &config.lanes["test"];
         let keep = keep_with_reading(NOW - 7200., 0.6, NOW + 86_400.);
         let before = vec![cmd_reading("codex-quota", false, "40% used")];
-        assert!(command_gate_passed(&config, lane, &before));
+        assert!(command_gate_passed(&config, lane, AGY_GEMINI, &before));
 
         let (sample, stale) =
             baseline_reading(keep.path(), AGY_GEMINI, DEFAULT_MAX_AGE_SECS, NOW, true).unwrap();
@@ -483,7 +503,8 @@ argv = ["/bin/true"]
 block_exit = 75
 unknown_exit = 69
 on_unknown = "warn"
-when = ["before"]"#,
+when = ["before"]
+group = "Gemini Models""#,
             "agy",
             &["codex-quota"],
         );
@@ -519,7 +540,8 @@ argv = ["/bin/true"]
 block_exit = 75
 unknown_exit = 69
 on_unknown = "warn"
-when = ["before"]"#,
+when = ["before"]
+group = "Gemini Models""#,
             "agy",
             &[],
         );
@@ -559,7 +581,8 @@ argv = ["/bin/true"]
 block_exit = 75
 unknown_exit = 69
 on_unknown = "warn"
-when = ["before"]"#,
+when = ["before"]
+group = "Gemini Models""#,
             "agy",
             &["codex-quota"],
         );
@@ -638,7 +661,8 @@ argv = ["/bin/true"]
 block_exit = 75
 unknown_exit = 69
 on_unknown = "warn"
-when = ["before"]"#,
+when = ["before"]
+group = "Codex""#,
             "codex",
             &["codex-quota"],
         );
@@ -660,7 +684,10 @@ when = ["before"]"#,
         assert_eq!(baseline.group, "Codex");
         assert!((baseline.before.left - 60.).abs() < 1e-6);
         assert!((baseline.before.at - at).abs() < 1e-6);
-        assert_eq!(baseline.before.resets, Some(reset));
+        assert!(baseline
+            .before
+            .resets
+            .is_some_and(|got| (got - reset).abs() < 1e-6));
 
         let mut unknown_budget = Budget::new(10.);
         let err = unknown_budget
@@ -691,5 +718,201 @@ when = ["before"]"#,
             )
             .unwrap_err();
         assert_eq!(err.to_string(), "budget baseline unavailable for Codex");
+    }
+
+    #[test]
+    fn budget4_passing_non_usage_command_gate_with_no_usage_gate_is_refused() {
+        let config = test_config(
+            r#"[gates.disk-check]
+kind = "command"
+argv = ["/bin/true"]
+block_exit = 75
+unknown_exit = 69
+on_unknown = "warn"
+when = ["before"]"#,
+            "agy",
+            &["disk-check"],
+        );
+        let lane = &config.lanes["test"];
+        let keep = keep_with_reading(NOW - 7200., 0.6, NOW + 86_400.);
+        let before = vec![cmd_reading("disk-check", false, "40 GB free")];
+
+        let mut budget = Budget::new(10.);
+        let err = budget
+            .prepare_at(
+                keep.path(),
+                &config,
+                lane,
+                (Provider::Agy, "gemini-4-neon-high"),
+                &before,
+                NOW,
+            )
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "budget baseline unavailable for {AGY_GEMINI}: the newest reading is 120 min old and no usage gate confirmed the meter"
+            )
+        );
+    }
+
+    #[test]
+    fn budget4_after_only_usage_gate_with_other_passing_before_command_gate_is_refused() {
+        let config = test_config(
+            r#"[gates.usage-gate]
+kind = "command"
+argv = ["/bin/true"]
+block_exit = 75
+unknown_exit = 69
+on_unknown = "warn"
+when = ["after"]
+group = "Gemini Models"
+[gates.disk-check]
+kind = "command"
+argv = ["/bin/true"]
+block_exit = 75
+unknown_exit = 69
+on_unknown = "warn"
+when = ["before"]"#,
+            "agy",
+            &["usage-gate", "disk-check"],
+        );
+        let lane = &config.lanes["test"];
+        let keep = keep_with_reading(NOW - 7200., 0.6, NOW + 86_400.);
+        let before = vec![cmd_reading("disk-check", false, "40 GB free")];
+
+        let mut budget = Budget::new(10.);
+        let err = budget
+            .prepare_at(
+                keep.path(),
+                &config,
+                lane,
+                (Provider::Agy, "gemini-4-neon-high"),
+                &before,
+                NOW,
+            )
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "budget baseline unavailable for {AGY_GEMINI}: the newest reading is 120 min old and no usage gate confirmed the meter"
+            )
+        );
+    }
+
+    #[test]
+    fn budget4_command_gate_group_config_validation() {
+        let keep = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        let write_bridge = |group_line: &str| {
+            let body = format!(
+                r#"schema = 1
+lanes = {{}}
+[defaults]
+timezone = "Etc/UTC"
+watch_poll_secs = 30
+[safety]
+forbid_args = []
+forbid_grants = []
+deny = []
+agy_workdir_without_env = true
+one_implementer_per_worktree = true
+stop_only_own_pid = true
+max_live_runs = 3
+[gates.codex-quota]
+kind = "command"
+argv = ["/usr/bin/true"]
+block_exit = 75
+unknown_exit = 69
+on_unknown = "warn"
+when = ["before"]
+{group_line}
+"#
+            );
+            std::fs::write(keep.path().join("bridge.toml"), body).unwrap();
+        };
+
+        for expected in METER_GROUPS {
+            write_bridge(&format!("group = \"{expected}\""));
+            let resolved = super::super::config::load(keep.path(), repo.path()).unwrap();
+            match &resolved.config.gates["codex-quota"] {
+                Gate::Command { group, .. } => assert_eq!(group.as_deref(), Some(expected)),
+                other => panic!("expected command gate, got {other:?}"),
+            }
+        }
+
+        write_bridge("");
+        let resolved = super::super::config::load(keep.path(), repo.path()).unwrap();
+        match &resolved.config.gates["codex-quota"] {
+            Gate::Command { group, .. } => assert_eq!(*group, None),
+            other => panic!("expected command gate, got {other:?}"),
+        }
+
+        for bad in ["bogus", "codex"] {
+            write_bridge(&format!("group = \"{bad}\""));
+            let err = super::super::config::load(keep.path(), repo.path())
+                .err()
+                .unwrap_or_else(|| panic!("expected invalid group {bad} to fail"))
+                .to_string();
+            assert!(
+                err.contains("gates.codex-quota.group") && err.contains("expected one of"),
+                "unexpected error for {bad}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn budget4_two_usage_gates_for_group_one_passed_one_unknown_is_refused() {
+        let config = test_config(
+            r#"[gates.usage-a]
+kind = "command"
+argv = ["/bin/true"]
+block_exit = 75
+unknown_exit = 69
+on_unknown = "warn"
+when = ["before"]
+group = "Gemini Models"
+[gates.usage-b]
+kind = "command"
+argv = ["/bin/true"]
+block_exit = 75
+unknown_exit = 69
+on_unknown = "warn"
+when = ["before"]
+group = "Gemini Models""#,
+            "agy",
+            &["usage-a", "usage-b"],
+        );
+        let lane = &config.lanes["test"];
+        let keep = keep_with_reading(NOW - 7200., 0.6, NOW + 86_400.);
+
+        for before in [
+            vec![
+                cmd_reading("usage-a", false, "40% used"),
+                cmd_reading("usage-b", false, "gate unknown"),
+            ],
+            vec![
+                cmd_reading("usage-a", false, "gate unknown"),
+                cmd_reading("usage-b", false, "40% used"),
+            ],
+        ] {
+            let mut budget = Budget::new(10.);
+            let err = budget
+                .prepare_at(
+                    keep.path(),
+                    &config,
+                    lane,
+                    (Provider::Agy, "gemini-4-neon-high"),
+                    &before,
+                    NOW,
+                )
+                .unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                format!(
+                    "budget baseline unavailable for {AGY_GEMINI}: the newest reading is 120 min old and no usage gate confirmed the meter"
+                )
+            );
+        }
     }
 }
