@@ -90,9 +90,14 @@ pub(super) fn scan(file: &File, stop: &AtomicBool, read: bool) -> io::Result<u64
         return Err(io::Error::other("unsupported page size"));
     }
     let map = Mapping::new(file, len)?;
-    visit_ranges(file, len, page as usize, stop, read, |off, size, flags| {
-        map.resident(off, size, flags)
-    })
+    visit_ranges(
+        len,
+        page as usize,
+        stop,
+        read,
+        |off, size, flags| map.resident(off, size, flags),
+        |buf, offset| file.read_at(buf, offset),
+    )
 }
 
 #[cfg(test)]
@@ -103,16 +108,18 @@ pub(super) fn ranges(
     stop: &AtomicBool,
     query: impl FnMut(usize, usize, &mut [u8]) -> io::Result<()>,
 ) -> io::Result<u64> {
-    visit_ranges(file, len, page, stop, true, query)
+    visit_ranges(len, page, stop, true, query, |buf, offset| {
+        file.read_at(buf, offset)
+    })
 }
 
 fn visit_ranges(
-    file: &File,
     len: usize,
     page: usize,
     stop: &AtomicBool,
     read: bool,
     mut query: impl FnMut(usize, usize, &mut [u8]) -> io::Result<()>,
+    mut read_at: impl FnMut(&mut [u8], u64) -> io::Result<usize>,
 ) -> io::Result<u64> {
     let mut flags = buffer(CHUNK / 4096)?;
     let mut buf = Vec::new();
@@ -155,15 +162,69 @@ fn visit_ranges(
             if buf.len() < count {
                 buf = buffer(count)?;
             }
-            if file.read_at(&mut buf[..count], (off + start) as u64)? != count {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "short index read",
-                ));
+            let mut remaining = &mut buf[..count];
+            let mut offset = (off + start) as u64;
+            while !remaining.is_empty() {
+                match read_at(remaining, offset) {
+                    Ok(0) => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "short index read",
+                        ));
+                    }
+                    Ok(n) => {
+                        offset += n as u64;
+                        remaining = &mut remaining[n..];
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                    Err(error) => return Err(error),
+                }
             }
             std::thread::yield_now();
         }
         std::thread::yield_now();
     }
     Ok(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cold_range_retries_an_interrupted_read() {
+        check_cold_range(Err(io::ErrorKind::Interrupted.into()));
+    }
+
+    #[test]
+    fn cold_range_reads_the_rest_after_a_short_read() {
+        check_cold_range(Ok(19));
+    }
+
+    fn check_cold_range(first_read: io::Result<usize>) {
+        let contents: Vec<u8> = (0..4107).map(|i| (i % 251) as u8).collect();
+        let mut first_read = Some(first_read);
+        let mut loaded = Vec::new();
+        let bytes = visit_ranges(
+            contents.len(),
+            4096,
+            &AtomicBool::new(false),
+            true,
+            |_, _, flags| {
+                flags.fill(0);
+                Ok(())
+            },
+            |buf, offset| {
+                assert_eq!(offset as usize, loaded.len());
+                let count = first_read.take().unwrap_or(Ok(buf.len()))?;
+                let start = offset as usize;
+                buf[..count].copy_from_slice(&contents[start..start + count]);
+                loaded.extend_from_slice(&buf[..count]);
+                Ok(count)
+            },
+        )
+        .unwrap();
+        assert_eq!(bytes, contents.len() as u64);
+        assert_eq!(loaded, contents);
+    }
 }
