@@ -445,9 +445,12 @@ fn unread_or_unknown_vendor_gets_no_head_line() {
         .unwrap();
     // DESIGN §5 A: the headline holds no vendor line; Claude and Codex are columns of the chart.
     let head2 = dash2.headline.as_ref().unwrap().0.clone();
-    assert!(!head2.contains("agy Gemini"));
-    assert!(!head2.contains("agy Claude/GPT"));
-    assert!(!head2.contains("bulk to agy"));
+    let dir2 = head2.lines().next().unwrap_or("");
+    assert!(!dir2.contains("agy Gemini"));
+    assert!(!dir2.contains("agy Claude/GPT"));
+    assert!(!dir2.contains("bulk to agy"));
+    assert!(head2.contains("agy Gemini ?") && head2.contains("agy Claude/GPT ?"));
+    assert!(!head2.contains("50%"));
     assert!(dash2.limits.iter().any(|l| l.code == "5H"));
     assert!(dash2.limits.iter().any(|l| l.name.starts_with("Codex")));
 }
@@ -483,13 +486,13 @@ fn a_plan_under_its_floor_puts_the_next_claude_source_in_the_headline_and_the_mo
         "the headline names the low plan first"
     );
     assert!(head.contains("Next Claude source with room:") || head.contains("move work to"));
-    assert!(head.contains("Claude models: plan 5%"));
+    assert!(head.contains("Left: Claude plan 5%"));
     // The text rows say the same two things.
     pane.pixels = false;
     let text = pane.frame(35, 30, now).join("\n");
     set_cell_override(None);
     assert!(text.contains("Claude plan is low"));
-    assert!(text.contains("Claude models: plan 5%"));
+    assert!(text.contains("Left: Claude plan 5%"));
 }
 
 #[test]

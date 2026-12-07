@@ -1,7 +1,8 @@
-//! The one "Claude models" capacity view. Claude models are billed in three places, and each has
-//! its own meter: the Claude plan (weekly % left), the agy Claude/GPT pool (weekly % left), and
-//! the API credit ($ left). `Claude models: plan 16% · agy 82% · API $200` says all three, and
-//! `advice` names the next Claude source with room before any other vendor when the plan is low.
+//! The one capacity view across pools: Claude plan (weekly % left), agy Claude/GPT (weekly %
+//! left), agy Gemini (weekly % left), Codex (weekly % left), and the API credit ($ left).
+//! `Left: Claude plan 92% · agy Claude/GPT 82% · agy Gemini 88% · Codex 31% · API $23.80` says
+//! all five (with `?` for an unread meter), and `advice` names the next Claude source with room
+//! before any other vendor when the plan is low.
 //!
 //! The room brief, `bridge status`, the lead hand-off and blocker text, and the Usage head's
 //! "where work should go" all read this module, so they cannot disagree.
@@ -37,6 +38,10 @@ pub struct Usd {
 pub struct Capacity {
     pub plan: Pct,
     pub agy: Pct,
+    #[serde(skip)]
+    pub agy_gemini: Pct,
+    #[serde(skip)]
+    pub codex: Pct,
     pub api: Usd,
 }
 
@@ -140,7 +145,35 @@ pub struct ApiSources<'a> {
     pub home: Option<&'a Path>,
 }
 
-/// The three meters at `now`. The API figure is the Console wallet when it is connected and
+fn codex_weekly_left(keep: &Path, home: Option<&Path>, now: f64) -> Option<f64> {
+    let from_history = crate::companion::forecast::last_of(
+        &keep.join(crate::companion::forecast::FILE),
+        crate::companion::vendor_meter::CODEX_KIND,
+    )
+    .and_then(|s| gates::checked_reading(now, MAX_AGE_SECS, s.at, 100. - s.used, Some(s.resets)))
+    .filter(|r| r.resets.is_none_or(|reset| reset > now))
+    .map(|r| r.left);
+    if from_history.is_some() {
+        return from_history;
+    }
+    let home = home?;
+    let mut index = crate::companion::codex_runs::CodexRolloutIndex::from_codex_home(
+        crate::hooks::install_codex::codex_home(home),
+    );
+    let quotas = index.refresh(now);
+    let week = &quotas["week"];
+    gates::checked_reading(
+        now,
+        MAX_AGE_SECS,
+        week["at"].as_f64()?,
+        100. - week["percent"].as_f64()?,
+        week["resets_at"].as_f64(),
+    )
+    .filter(|r| r.resets.is_none_or(|reset| reset > now))
+    .map(|r| r.left)
+}
+
+/// The five meters at `now`. The API figure is the Console wallet when it is connected and
 /// recent, else the ledger's credit less the caps of running workers.
 pub fn read_in(gates: Option<&Gates>, keep: &Path, api: ApiSources, now: f64) -> Capacity {
     let pct = |group: &str| Pct {
@@ -158,6 +191,11 @@ pub fn read_in(gates: Option<&Gates>, keep: &Path, api: ApiSources, now: f64) ->
     Capacity {
         plan: pct("Claude"),
         agy: pct(gates::AGY_CLAUDE_GPT),
+        agy_gemini: pct(gates::AGY_GEMINI),
+        codex: Pct {
+            left: codex_weekly_left(keep, api.home, now),
+            floor: pct_floor(gates, "Codex"),
+        },
         api: Usd {
             left: console.or(ledger),
             floor: credit_floor(gates),
@@ -204,15 +242,23 @@ pub fn read(cfg: Option<&Config>, keep: &Path, now: f64) -> Capacity {
 }
 
 impl Capacity {
-    /// `Claude models: plan 16% · agy 82% · API $200`; none when nothing is read.
+    /// `Left: Claude plan 16% · agy Claude/GPT 82% · agy Gemini 88% · Codex 31% · API $200`;
+    /// none when nothing is read. Unknown meters print `?`.
     pub fn line(&self) -> Option<String> {
-        if self.plan.left.is_none() && self.agy.left.is_none() && self.api.left.is_none() {
+        if self.plan.left.is_none()
+            && self.agy.left.is_none()
+            && self.agy_gemini.left.is_none()
+            && self.codex.left.is_none()
+            && self.api.left.is_none()
+        {
             return None;
         }
         Some(format!(
-            "Claude models: plan {} · agy {} · API {}",
+            "Left: Claude plan {} · agy Claude/GPT {} · agy Gemini {} · Codex {} · API {}",
             self.plan.word(),
             self.agy.word(),
+            self.agy_gemini.word(),
+            self.codex.word(),
             self.api.word()
         ))
     }

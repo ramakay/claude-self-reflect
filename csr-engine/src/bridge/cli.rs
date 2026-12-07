@@ -71,6 +71,22 @@ pub enum BridgeCmd {
         #[arg(long)]
         json: bool,
     },
+    /// Show a newest-first room signal feed: header (team, runs, meters), events, folded edits,
+    /// and ask-to-answer stats. Read-only; no enroll, no stamp.
+    Feed {
+        /// Folder inside the repository (default: current directory).
+        #[arg(long)]
+        cwd: Option<PathBuf>,
+        /// Maximum number of feed rows to show.
+        #[arg(long, default_value_t = 30)]
+        limit: usize,
+        /// Only include activity from the last N minutes.
+        #[arg(long)]
+        since: Option<f64>,
+        /// Print rows as a JSON array with stable keys.
+        #[arg(long)]
+        json: bool,
+    },
     /// Name a folder that is not a git repository so it gets its own room.
     Room {
         #[command(subcommand)]
@@ -196,6 +212,12 @@ pub fn run(args: &BridgeArgs) -> Result<()> {
             session,
             json: as_json,
         } => super::team::run_cli(&keep, cwd.as_deref(), session.as_deref(), *as_json),
+        BridgeCmd::Feed {
+            cwd,
+            limit,
+            since,
+            json: as_json,
+        } => super::feed::run_cli(&keep, cwd.as_deref(), *limit, *since, *as_json),
         BridgeCmd::Room { command } => run_room(&keep, command),
         BridgeCmd::SetupHandoffState { enabling_bridge } => {
             if scope::consent_state(&keep).unwrap_or(*enabling_bridge) {

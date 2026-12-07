@@ -126,6 +126,7 @@ struct Parts {
     runs: Vec<String>,
     runs_more: usize,
     tasks: Vec<String>,
+    tasks_older_hidden: usize,
     asks: Vec<String>,
     next: String,
 }
@@ -149,9 +150,15 @@ impl Parts {
             }
             out.push('\n');
         }
-        if !self.tasks.is_empty() {
+        if !self.tasks.is_empty() || self.tasks_older_hidden > 0 {
             out.push_str("Open tasks: ");
             out.push_str(&self.tasks.join("; "));
+            if self.tasks_older_hidden > 0 {
+                if !self.tasks.is_empty() {
+                    out.push_str("; ");
+                }
+                out.push_str(&format!("{} older tasks hidden", self.tasks_older_hidden));
+            }
             out.push('\n');
         }
         if !self.asks.is_empty() {
@@ -173,6 +180,10 @@ impl Parts {
                 return out;
             }
             if self.tasks.pop().is_some() {
+                continue;
+            }
+            if self.tasks_older_hidden > 0 {
+                self.tasks_older_hidden = 0;
                 continue;
             }
             if self.asks.pop().is_some() {
@@ -298,6 +309,8 @@ pub(crate) struct BriefView {
     /// Every live run in the room, shown or not.
     pub runs_live: usize,
     pub tasks: Vec<TaskPart>,
+    #[serde(skip)]
+    pub tasks_older_hidden: usize,
     pub asks: Vec<String>,
     pub verdict: Verdict,
     pub next: String,
@@ -306,7 +319,8 @@ pub(crate) struct BriefView {
     pub pane: Option<String>,
     /// Every session in the room, lead first (`team::roster`): data only, not in the block.
     pub team: Vec<super::team::TeamMember>,
-    /// `Claude models: plan 16% · agy 82% · API $200` (`capacity`); none when nothing is read.
+    /// `Left: Claude plan 16% · agy Claude/GPT 82% · agy Gemini 88% · Codex 31% · API $200`
+    /// (`capacity`); none when nothing is read.
     pub claude_models: Option<String>,
 }
 
@@ -343,6 +357,7 @@ pub(crate) fn sample_view() -> BriefView {
             task: "b1_0123456789abcdef".into(),
             status: "open".into(),
         }],
+        tasks_older_hidden: 0,
         asks: vec!["Ship the scrub, then `stop` after \"one\" commit".into()],
         verdict: Verdict::Follow,
         next: "Next: follow the lead.".into(),
@@ -468,6 +483,7 @@ pub(crate) fn render(v: &BriefView) -> String {
             .iter()
             .map(|t| format!("{} ({})", t.task, t.status))
             .collect(),
+        tasks_older_hidden: v.tasks_older_hidden,
         asks: v.asks.iter().map(|a| format!("\"{a}\"")).collect(),
         next,
     }
@@ -547,7 +563,8 @@ pub(crate) fn view(
             standing::of_record_with_lookup(keep, db, room, rec, now, TranscriptLookup::Cached)
         })
         .transpose()?;
-    let tasks = db.with_conn(|c| routing::open_tasks(c, room, now))?;
+    let open_tasks = db.with_conn(|c| routing::open_tasks(c, room, now))?;
+    let tasks = open_tasks.open;
     let peers = live_peers(db, room, &me.session, now)?;
     let all_runs = run_state::list(keep).unwrap_or_default();
     let workers: Vec<String> = all_runs
@@ -674,6 +691,7 @@ pub(crate) fn view(
                 status: clean(status),
             })
             .collect(),
+        tasks_older_hidden: open_tasks.older_hidden,
         asks: owner_asks(db, room, &workers, MAX_ASKS)?,
         team: super::team::roster_cached(
             keep,

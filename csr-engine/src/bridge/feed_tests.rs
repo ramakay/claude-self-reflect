@@ -1,0 +1,730 @@
+use super::*;
+use crate::bridge::{
+    item::{ItemKind, Origin, Provider, Trust},
+    run_state::Run,
+    scope,
+    store::{BridgeStore, Mode, PublishRequest},
+    store_lead::LeadTermRow,
+};
+use serde_json::json;
+use std::path::PathBuf;
+
+// 2026-12-06 17:20:00 PST (UTC-8) = 2026-12-07 01:20:00 UTC = 1796606400.0
+const NOW: f64 = 1_796_606_400.0;
+const ROOM: &str = "r_feedtest0001";
+
+struct Fixture {
+    _tmp: tempfile::TempDir,
+    keep: PathBuf,
+    repo: PathBuf,
+    db: BridgeStore,
+    room: String,
+}
+
+fn setup_room() -> Fixture {
+    let tmp = tempfile::tempdir().unwrap();
+    let keep = tmp.path().join("keep");
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let git = std::process::Command::new("git")
+        .arg("init")
+        .arg(&repo)
+        .output()
+        .unwrap();
+    assert!(git.status.success(), "git init failed");
+    scope::set_enabled(
+        &keep,
+        true,
+        "test",
+        &[Provider::Claude, Provider::Codex, Provider::Agy],
+    )
+    .unwrap();
+    let (room, _) = scope::resolve_room_in(
+        &keep,
+        &repo,
+        Instant::now() + std::time::Duration::from_secs(5),
+    )
+    .unwrap();
+    let db = BridgeStore::open(&store::default_path(&keep)).unwrap();
+    Fixture {
+        _tmp: tmp,
+        keep,
+        repo,
+        db,
+        room,
+    }
+}
+
+fn origin(provider: Provider, session: &str, repo: &Path) -> Origin {
+    Origin {
+        provider,
+        session: session.into(),
+        worktree: repo.to_string_lossy().into_owned(),
+    }
+}
+
+fn join_session(fx: &Fixture, who: &Origin, mode: Mode, model: Option<&str>) {
+    store::explicit_join(&fx.db, &fx.room, who, None, NOW - 5.).unwrap();
+    fx.db
+        .note_presence(&who.session, mode, false, NOW - 5.)
+        .unwrap();
+    if let Some(m) = model {
+        lead::observe_model(&fx.db, who, Some(m)).unwrap();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn publish_item(
+    fx: &Fixture,
+    who: &Origin,
+    kind: ItemKind,
+    summary: &str,
+    data: Value,
+    caused_by: Option<String>,
+    observed_at: f64,
+    key: &str,
+) -> String {
+    fx.db
+        .publish(
+            PublishRequest {
+                room: fx.room.clone(),
+                origin: who.clone(),
+                kind,
+                summary: summary.into(),
+                data,
+                to: None,
+                body: None,
+                enforce_body_cap: true,
+                trust: Trust::Observed,
+                event_key: key.into(),
+                caused_by,
+                observed_at,
+                ttl_secs: None,
+            },
+            Some(&fx.keep),
+        )
+        .unwrap()
+        .item
+        .id
+}
+
+#[allow(clippy::too_many_arguments)]
+fn save_run(
+    fx: &Fixture,
+    id: &str,
+    label: &str,
+    provider: Provider,
+    model: &str,
+    conv: &str,
+    lead_orig: &Origin,
+    created: f64,
+    state: &str,
+    detail: &str,
+    ready: bool,
+) {
+    let dir = fx.keep.join("run-work").join(id);
+    std::fs::create_dir_all(dir.join("outbox")).unwrap();
+    let run_ctl = fx.keep.join("bridge-control").join(id);
+    std::fs::create_dir_all(&run_ctl).unwrap();
+    let (pid, start) = if state == "running" {
+        let p = scope::proc_info(std::process::id()).unwrap();
+        (p.pid, p.started_at_us)
+    } else {
+        (0, 0)
+    };
+    let run = Run {
+        supervisor: None,
+        id: id.into(),
+        lane: label.into(),
+        worktree: fx.repo.clone(),
+        directory: dir.clone(),
+        label: label.into(),
+        room: fx.room.clone(),
+        lead: lead_orig.clone(),
+        task_key: format!("task-{label}"),
+        conversation: Some(conv.into()),
+        provider,
+        model: model.into(),
+        created,
+        pid,
+        start,
+        argv: String::new(),
+        state: state.into(),
+        detail: detail.into(),
+        stopped_by: None,
+        sandbox_bypasses: Default::default(),
+        last_item: String::new(),
+        grants: vec![],
+        unguarded: false,
+        guard_incident: None,
+        budget: None,
+        before: vec![],
+        after: vec![],
+        window: Some(super::super::gate_delta::RunWindow {
+            started_at: created,
+            ended_at: (state != "running").then_some(created + 90.),
+            settled: state != "running",
+            ..Default::default()
+        }),
+        attempt: 1,
+        seat: false,
+        lead_term: 1,
+    };
+    run_state::save(&fx.keep, &run).unwrap();
+    if ready {
+        std::fs::write(dir.join("outbox/ready-for-review.md"), "ready").unwrap();
+    }
+}
+
+#[test]
+fn feed_order_is_newest_first_and_file_changed_folds_per_session() {
+    let fx = setup_room();
+    let lead = origin(Provider::Claude, "lead-sess-0001", &fx.repo);
+    let worker = origin(Provider::Agy, "work-sess-0002", &fx.repo);
+    join_session(&fx, &lead, Mode::Interactive, Some("claude-opus-5-5"));
+    join_session(&fx, &worker, Mode::Headless, Some("gemini-4-neon-high"));
+    save_run(
+        &fx,
+        &uuid::Uuid::new_v4().to_string(),
+        "tool-approvals",
+        Provider::Agy,
+        "gemini-4-neon-high",
+        &worker.session,
+        &lead,
+        NOW - 1200.,
+        "running",
+        "",
+        false,
+    );
+
+    publish_item(
+        &fx,
+        &lead,
+        ItemKind::Decision,
+        "First decision",
+        json!({}),
+        None,
+        NOW - 900.,
+        "d1",
+    );
+    // 14 file_changed items from 17:02 to 17:20 PST
+    for i in 0..14 {
+        let at = NOW - 1080. + (i as f64) * (1080. / 13.);
+        publish_item(
+            &fx,
+            &worker,
+            ItemKind::FileChanged,
+            &format!("Edited file_{i}.rs"),
+            json!({"path": format!("src/file_{i}.rs")}),
+            None,
+            at,
+            &format!("fc-{i}"),
+        );
+    }
+    publish_item(
+        &fx,
+        &worker,
+        ItemKind::ContextState,
+        "agy context at 42%",
+        json!({}),
+        None,
+        NOW - 60.,
+        "ctx-1",
+    );
+    publish_item(
+        &fx,
+        &lead,
+        ItemKind::Blocker,
+        "Latest blocker",
+        json!({}),
+        None,
+        NOW - 30.,
+        "b1",
+    );
+
+    let feed = collect(
+        &fx.keep,
+        Some(&fx.db),
+        &fx.room,
+        FeedOptions::default(),
+        NOW,
+    )
+    .unwrap();
+    // file_changed and context_state never get their own row.
+    assert!(feed
+        .rows
+        .iter()
+        .all(|r| r.kind != "file_changed" && r.kind != "context_state"));
+    // Newest first: Latest blocker -> First decision -> run_state started.
+    let summaries: Vec<&str> = feed.rows.iter().map(|r| r.summary.as_str()).collect();
+    let blocker_pos = summaries
+        .iter()
+        .position(|s| *s == "Latest blocker")
+        .unwrap();
+    let dec_pos = summaries
+        .iter()
+        .position(|s| *s == "First decision")
+        .unwrap();
+    let start_pos = summaries
+        .iter()
+        .position(|s| s.contains("started"))
+        .unwrap();
+    assert!(
+        blocker_pos < dec_pos && dec_pos < start_pos,
+        "{summaries:?}"
+    );
+
+    let rendered = render_text(&feed);
+    assert!(
+        rendered.contains("tool-approvals (agy): 14 files edited, 1 ctx update, 17:02 to 17:20"),
+        "expected folded line in:\n{rendered}"
+    );
+    // Header names full session IDs and live runs.
+    assert!(rendered.contains("lead-sess-0001"));
+    assert!(rendered.contains("work-sess-0002"));
+    assert!(rendered.contains("Live runs (1): tool-approvals"));
+}
+
+#[test]
+fn asks_show_answered_latency_or_owed_age_and_footer_stats() {
+    let fx = setup_room();
+    let lead = origin(Provider::Claude, "lead-sess-0001", &fx.repo);
+    let worker = origin(Provider::Codex, "work-sess-0002", &fx.repo);
+    join_session(&fx, &lead, Mode::Interactive, Some("claude-opus-5-5"));
+    join_session(&fx, &worker, Mode::Headless, Some("gpt-5.3-astra"));
+
+    let a1 = publish_item(
+        &fx,
+        &worker,
+        ItemKind::Ask,
+        "Need schema decision",
+        json!({}),
+        None,
+        NOW - 400.,
+        "ask-1",
+    );
+    let ans1 = publish_item(
+        &fx,
+        &lead,
+        ItemKind::Answer,
+        "Keep schema v1",
+        json!({}),
+        Some(a1.clone()),
+        NOW - 370.,
+        "ans-1",
+    );
+    let a2 = publish_item(
+        &fx,
+        &worker,
+        ItemKind::Ask,
+        "Need port number",
+        json!({}),
+        None,
+        NOW - 300.,
+        "ask-2",
+    );
+    let ans2 = publish_item(
+        &fx,
+        &lead,
+        ItemKind::Answer,
+        "Use port 8080",
+        json!({}),
+        Some(a2.clone()),
+        NOW - 210.,
+        "ans-2",
+    );
+    let a3 = publish_item(
+        &fx,
+        &worker,
+        ItemKind::Ask,
+        "Unanswered question",
+        json!({}),
+        None,
+        NOW - 120.,
+        "ask-3",
+    );
+
+    let feed = collect(
+        &fx.keep,
+        Some(&fx.db),
+        &fx.room,
+        FeedOptions::default(),
+        NOW,
+    )
+    .unwrap();
+    let row1 = feed
+        .rows
+        .iter()
+        .find(|r| r.summary == "Need schema decision")
+        .unwrap();
+    assert_eq!(row1.state.as_deref(), Some("answered"));
+    assert_eq!(row1.proof.as_deref(), Some(ans1.as_str()));
+    assert_eq!(row1.latency_secs, Some(30.0));
+
+    let row2 = feed
+        .rows
+        .iter()
+        .find(|r| r.summary == "Need port number")
+        .unwrap();
+    assert_eq!(row2.state.as_deref(), Some("answered"));
+    assert_eq!(row2.proof.as_deref(), Some(ans2.as_str()));
+    assert_eq!(row2.latency_secs, Some(90.0));
+
+    let row3 = feed
+        .rows
+        .iter()
+        .find(|r| r.summary == "Unanswered question")
+        .unwrap();
+    assert_eq!(row3.state.as_deref(), Some("owed"));
+    assert_eq!(row3.proof.as_deref(), Some(a3.as_str()));
+    assert_eq!(row3.latency_secs, None);
+
+    assert_eq!(feed.ask_stats.answered_count, 2);
+    assert_eq!(feed.ask_stats.median_secs, Some(60.0));
+    assert_eq!(feed.ask_stats.worst_secs, Some(90.0));
+    assert_eq!(feed.ask_stats.owed_count, 1);
+
+    let text = render_text(&feed);
+    assert!(text.contains(&format!("answered {ans1} in 30s")), "{text}");
+    assert!(text.contains("owed 2m"), "{text}");
+    assert!(
+        text.contains("Asks: 2 answered (median 1m, worst 2m) · 1 owed"),
+        "{text}"
+    );
+}
+
+#[test]
+fn json_output_has_stable_keys_and_parses() {
+    let fx = setup_room();
+    let lead = origin(Provider::Claude, "lead-sess-0001", &fx.repo);
+    join_session(&fx, &lead, Mode::Interactive, Some("claude-opus-5-5"));
+    publish_item(
+        &fx,
+        &lead,
+        ItemKind::Task,
+        "SL-FEED implement feed",
+        json!({"task": "SL-FEED", "status": "open"}),
+        None,
+        NOW - 60.,
+        "task-1",
+    );
+    let json_str = run_output(
+        &fx.keep,
+        &fx.repo,
+        FeedOptions {
+            limit: 10,
+            since_mins: Some(60.0),
+        },
+        true,
+        NOW,
+    )
+    .unwrap();
+    let parsed: Vec<Value> = serde_json::from_str(&json_str).unwrap();
+    assert_eq!(parsed.len(), 1);
+    let mut keys: Vec<&str> = parsed[0]
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        [
+            "at",
+            "kind",
+            "latency_secs",
+            "model",
+            "proof",
+            "role",
+            "state",
+            "summary",
+            "thread",
+            "vendor",
+            "who",
+        ]
+    );
+    assert_eq!(parsed[0]["kind"], "task");
+    assert_eq!(parsed[0]["state"], "open");
+}
+
+#[test]
+fn empty_room_without_db_prints_header_and_no_items_without_creating_db() {
+    let tmp = tempfile::tempdir().unwrap();
+    let keep = tmp.path().join("keep");
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let git = std::process::Command::new("git")
+        .arg("init")
+        .arg(&repo)
+        .output()
+        .unwrap();
+    assert!(git.status.success());
+    scope::set_enabled(&keep, true, "test", &[Provider::Claude]).unwrap();
+    let db_path = store::default_path(&keep);
+    assert!(!db_path.exists());
+
+    let text = run_output(&keep, &repo, FeedOptions::default(), false, NOW).unwrap();
+    assert!(text.contains("Room feed:"), "{text}");
+    assert!(text.contains("Meters: Left:"), "{text}");
+    assert!(text.contains("Team (0): none"), "{text}");
+    assert!(text.contains("Live runs (0): none"), "{text}");
+    assert!(text.contains("\nno items\n"), "{text}");
+    assert!(
+        text.contains("Asks: 0 answered (median --, worst --) · 0 owed"),
+        "{text}"
+    );
+    assert!(!db_path.exists(), "feed must never create bridge.db");
+
+    let json_text = run_output(&keep, &repo, FeedOptions::default(), true, NOW).unwrap();
+    assert_eq!(json_text.trim(), "[]");
+    assert!(!db_path.exists(), "feed --json must never create bridge.db");
+}
+
+#[test]
+fn lead_changes_and_run_states_appear_and_since_limit_filter() {
+    let fx = setup_room();
+    let lead = origin(Provider::Claude, "lead-sess-0001", &fx.repo);
+    join_session(&fx, &lead, Mode::Interactive, Some("claude-opus-5-5"));
+    fx.db
+        .log_lead_term(&LeadTermRow {
+            room: fx.room.clone(),
+            term: 14,
+            session: lead.session.clone(),
+            provider: Provider::Claude,
+            model: Some("claude-opus-5-5".into()),
+            effort: None,
+            mode: Mode::Interactive,
+            seat_lane: None,
+            how: "take".into(),
+            reason: "Fable took lead".into(),
+            scores: None,
+            at: NOW - 300.,
+            gap_secs: None,
+            handoff_tokens: None,
+            handoff_cache_read_tokens: None,
+            runs_finished: 0,
+            accept_secs: vec![],
+        })
+        .unwrap();
+
+    save_run(
+        &fx,
+        &uuid::Uuid::new_v4().to_string(),
+        "parity",
+        Provider::Agy,
+        "gemini-4-neon-high",
+        "parity-sess",
+        &lead,
+        NOW - 250.,
+        "done",
+        "all tests green",
+        true,
+    );
+    save_run(
+        &fx,
+        &uuid::Uuid::new_v4().to_string(),
+        "denied-run",
+        Provider::Codex,
+        "gpt-5.3-astra",
+        "denied-sess",
+        &lead,
+        NOW - 200.,
+        "denied",
+        "permission check failed",
+        false,
+    );
+    save_run(
+        &fx,
+        &uuid::Uuid::new_v4().to_string(),
+        "stalled-run",
+        Provider::Agy,
+        "gemini-4-neon-high",
+        "stalled-sess",
+        &lead,
+        NOW - 150.,
+        "stalled-background",
+        "background wait",
+        false,
+    );
+
+    // Older item outside 10-minute window:
+    publish_item(
+        &fx,
+        &lead,
+        ItemKind::Decision,
+        "Old decision",
+        json!({}),
+        None,
+        NOW - 3600.,
+        "old-dec",
+    );
+
+    let feed = collect(
+        &fx.keep,
+        Some(&fx.db),
+        &fx.room,
+        FeedOptions {
+            limit: 20,
+            since_mins: Some(10.0),
+        },
+        NOW,
+    )
+    .unwrap();
+    assert!(!feed.rows.iter().any(|r| r.summary == "Old decision"));
+    assert!(feed
+        .rows
+        .iter()
+        .any(|r| r.kind == "lead_change" && r.summary.contains("term 14")));
+    let run_states: Vec<&str> = feed
+        .rows
+        .iter()
+        .filter(|r| r.kind == "run_state")
+        .filter_map(|r| r.state.as_deref())
+        .collect();
+    for expected in ["started", "ready-for-review", "done", "denied", "stalled"] {
+        assert!(
+            run_states.contains(&expected),
+            "missing {expected} in {run_states:?}"
+        );
+    }
+    let _ = ROOM;
+}
+
+#[test]
+fn sample_feed_output() {
+    let fx = setup_room();
+    let history = format!(
+        "{{\"kind\":\"seven_day\",\"at\":{},\"used\":8,\"resets\":{}}}\n\
+         {{\"kind\":\"codex:weekly\",\"at\":{},\"used\":69,\"resets\":{}}}\n",
+        NOW - 10.,
+        NOW + 86_400.,
+        NOW - 10.,
+        NOW + 86_400.,
+    );
+    std::fs::write(fx.keep.join("usage-history.jsonl"), history).unwrap();
+    let agy = json!({
+        "at": NOW - 10.,
+        "groups": [
+            {"name": "Claude and GPT models", "buckets": [{"window": "weekly", "left": 0.82, "resets": NOW + 86_400.}]},
+            {"name": "Gemini Models", "buckets": [{"window": "weekly", "left": 0.88, "resets": NOW + 86_400.}]}
+        ]
+    });
+    std::fs::write(fx.keep.join("agy-usage.json"), agy.to_string()).unwrap();
+
+    let lead = origin(
+        Provider::Claude,
+        "d61bbedb-5f65-4aa8-9d7b-2fec67886aa0",
+        &fx.repo,
+    );
+    let worker = origin(
+        Provider::Agy,
+        "e3524653-014a-478e-a179-f40bd5c3e287",
+        &fx.repo,
+    );
+    join_session(&fx, &lead, Mode::Interactive, Some("claude-opus-5-5"));
+    join_session(&fx, &worker, Mode::Headless, Some("gemini-4-neon-high"));
+    fx.db
+        .log_lead_term(&LeadTermRow {
+            room: fx.room.clone(),
+            term: 14,
+            session: lead.session.clone(),
+            provider: Provider::Claude,
+            model: Some("claude-opus-5-5".into()),
+            effort: None,
+            mode: Mode::Interactive,
+            seat_lane: None,
+            how: "take".into(),
+            reason: "Fable took lead for Steady Line".into(),
+            scores: None,
+            at: NOW - 1800.,
+            gap_secs: None,
+            handoff_tokens: None,
+            handoff_cache_read_tokens: None,
+            runs_finished: 0,
+            accept_secs: vec![],
+        })
+        .unwrap();
+    save_run(
+        &fx,
+        &uuid::Uuid::new_v4().to_string(),
+        "room-feed",
+        Provider::Agy,
+        "gemini-4-neon-high",
+        &worker.session,
+        &lead,
+        NOW - 1200.,
+        "running",
+        "",
+        false,
+    );
+    let task_id = publish_item(
+        &fx,
+        &lead,
+        ItemKind::Task,
+        "Brief SL-FEED: room feed, meter polarity, stale tasks",
+        json!({"task": "SL-FEED", "status": "open"}),
+        None,
+        NOW - 1100.,
+        "sl-feed-task",
+    );
+    let ask_id = publish_item(
+        &fx,
+        &worker,
+        ItemKind::Ask,
+        "Confirm meter format for Capacity::line",
+        json!({"thread": task_id}),
+        None,
+        NOW - 600.,
+        "sl-ask-1",
+    );
+    publish_item(
+        &fx,
+        &lead,
+        ItemKind::Answer,
+        "Use Left: Claude plan ... format",
+        json!({"thread": task_id}),
+        Some(ask_id),
+        NOW - 555.,
+        "sl-ans-1",
+    );
+    for i in 0..4 {
+        publish_item(
+            &fx,
+            &worker,
+            ItemKind::FileChanged,
+            &format!("Edited file_{i}.rs"),
+            json!({}),
+            None,
+            NOW - 400. + (i as f64) * 60.,
+            &format!("sample-fc-{i}"),
+        );
+    }
+    publish_item(
+        &fx,
+        &worker,
+        ItemKind::Ask,
+        "Ready to review SL-FEED?",
+        json!({"thread": task_id}),
+        None,
+        NOW - 45.,
+        "sl-ask-2",
+    );
+
+    let out = run_output(
+        &fx.keep,
+        &fx.repo,
+        FeedOptions {
+            limit: 10,
+            since_mins: None,
+        },
+        false,
+        NOW,
+    )
+    .unwrap();
+    assert!(out.contains("Room feed:"));
+    assert!(out.contains(
+        "Left: Claude plan 92% · agy Claude/GPT 82% · agy Gemini 88% · Codex 31% · API ?"
+    ));
+    println!("\n{out}");
+}
