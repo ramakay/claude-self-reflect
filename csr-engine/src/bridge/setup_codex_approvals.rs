@@ -15,6 +15,9 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 
+use super::{item::Provider, scope};
+use crate::setup::{self, CodexMcpOutcome};
+
 /// MCP server name CSR registers in Codex.
 pub const MCP_SERVER_NAME: &str = "claude-self-reflect";
 
@@ -30,36 +33,42 @@ pub const APPROVAL_MODE_APPROVE: &str = "approve";
 /// Outcome of [`ensure_approvals`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ApprovalsOutcome {
-    /// Appended one or more missing bridge tool tables after backing up first.
-    Added {
-        tools: Vec<&'static str>,
-        backup: Option<PathBuf>,
-    },
+    /// Appended all 3 bridge tool tables after backing up first.
+    Added { backup: PathBuf },
     /// All 3 tools already had entries in `config.toml`; nothing written.
     AlreadyPresent,
     /// Config missing, server missing, server disabled, or unappendable shape.
     Skipped { reason: String },
 }
 
-/// Copy `config` to a new `config.toml.csr-backup-<unix secs>[-n]` beside it, owner-only.
-/// The file is created exclusively, so an earlier backup is never overwritten and a link
-/// planted at the name is never followed. None when there is no file to copy.
+/// Copy the Codex config before asking the CLI to replace the entry.
 pub(crate) fn backup_codex_config(config: &Path) -> std::result::Result<Option<PathBuf>, String> {
-    if !config.is_file() {
-        return Ok(None);
-    }
+    let mut source = match std::fs::File::open(config) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("could not back up {}: {e}", config.display())),
+    };
+    backup_config(config, &mut source).map(Some)
+}
+
+/// Save a private, exclusively created backup beside the config.
+pub(super) fn backup_config(
+    config: &Path,
+    source: &mut impl std::io::Read,
+) -> std::result::Result<PathBuf, String> {
     let fail = |e: std::io::Error| format!("could not back up {}: {e}", config.display());
-    let mut source = std::fs::File::open(config).map_err(fail)?;
+    let name = config.file_name().unwrap_or_default().to_string_lossy();
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
     for n in 0..100 {
-        let name = match n {
-            0 => format!("config.toml.csr-backup-{secs}"),
-            n => format!("config.toml.csr-backup-{secs}-{n}"),
+        let backup_name = if n == 0 {
+            format!("{name}.csr-backup-{secs}")
+        } else {
+            format!("{name}.csr-backup-{secs}-{n}")
         };
-        let backup = config.with_file_name(name);
+        let backup = config.with_file_name(backup_name);
         match std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -67,9 +76,11 @@ pub(crate) fn backup_codex_config(config: &Path) -> std::result::Result<Option<P
             .open(&backup)
         {
             Ok(mut out) => {
-                std::io::copy(&mut source, &mut out).map_err(fail)?;
-                out.sync_all().map_err(fail)?;
-                return Ok(Some(backup));
+                if let Err(e) = std::io::copy(source, &mut out).and_then(|_| out.sync_all()) {
+                    let _ = std::fs::remove_file(&backup);
+                    return Err(fail(e));
+                }
+                return Ok(backup);
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(fail(e)),
@@ -81,9 +92,37 @@ pub(crate) fn backup_codex_config(config: &Path) -> std::result::Result<Option<P
     ))
 }
 
+/// True when the entry holds nothing but a stdio command, so `codex mcp add` loses nothing.
+pub(crate) fn codex_entry_is_bare(entry: &serde_json::Value) -> bool {
+    let empty = |v: Option<&serde_json::Value>| match v {
+        None | Some(serde_json::Value::Null) => true,
+        Some(serde_json::Value::Array(a)) => a.is_empty(),
+        Some(serde_json::Value::Object(o)) => o.is_empty(),
+        Some(serde_json::Value::String(s)) => s.is_empty(),
+        Some(_) => false,
+    };
+    let Some(transport) = entry.get("transport") else {
+        return false;
+    };
+    transport.get("type").and_then(|t| t.as_str()) == Some("stdio")
+        && ["args", "env", "env_vars", "cwd"]
+            .iter()
+            .all(|k| empty(transport.get(*k)))
+        // An allowlist, even an empty one, is a restriction; the add would drop it.
+        && entry.get("enabled_tools").is_none_or(|v| v.is_null())
+        && [
+            "disabled_tools",
+            "startup_timeout_sec",
+            "tool_timeout_sec",
+        ]
+        .iter()
+        .all(|k| empty(entry.get(*k)))
+        && tools_are_bare(entry)
+}
+
 /// True when a `codex mcp get --json` entry carries no tool settings other than
 /// CSR's own 3 bridge tool approvals (`approval_mode = "approve"`).
-pub(crate) fn tools_are_bare(entry: &serde_json::Value) -> bool {
+fn tools_are_bare(entry: &serde_json::Value) -> bool {
     let default_empty = match entry.get("default_tools_approval_mode") {
         None | Some(serde_json::Value::Null) => true,
         Some(serde_json::Value::String(s)) => s.is_empty(),
@@ -109,8 +148,7 @@ pub(crate) fn tools_are_bare(entry: &serde_json::Value) -> bool {
     }
 }
 
-fn write_atomic_preserving_mode(target: &Path, body: &str) -> Result<()> {
-    let real = std::fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf());
+pub(super) fn write_atomic_preserving_mode(real: &Path, body: &str) -> Result<()> {
     let name = real
         .file_name()
         .and_then(|n| n.to_str())
@@ -119,7 +157,11 @@ fn write_atomic_preserving_mode(target: &Path, body: &str) -> Result<()> {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.subsec_nanos())
         .unwrap_or(0);
-    let existing_perms = std::fs::metadata(&real).ok().map(|m| m.permissions());
+    let existing_perms = match std::fs::metadata(real) {
+        Ok(meta) => Some(meta.permissions()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e).with_context(|| format!("reading mode of {}", real.display())),
+    };
 
     for n in 0..100u32 {
         let tmp = real.with_file_name(format!(
@@ -148,10 +190,10 @@ fn write_atomic_preserving_mode(target: &Path, body: &str) -> Result<()> {
                     return Err(err)
                         .with_context(|| format!("writing temp config {}", tmp.display()));
                 }
-                if let Err(err) = std::fs::rename(&tmp, &real) {
+                if let Err(err) = std::fs::rename(&tmp, real) {
                     let _ = std::fs::remove_file(&tmp);
                     return Err(err)
-                        .with_context(|| format!("replacing Codex config {}", real.display()));
+                        .with_context(|| format!("replacing config {}", real.display()));
                 }
                 return Ok(());
             }
@@ -164,31 +206,95 @@ fn write_atomic_preserving_mode(target: &Path, body: &str) -> Result<()> {
     anyhow::bail!("could not pick a free temp name beside {}", real.display());
 }
 
-/// Append per-tool `approval_mode = "approve"` tables for any missing CSR
-/// bridge tools in `config` (`config.toml`).
-///
-/// - Text-append only: preserves all comments, whitespace, and foreign servers.
-/// - Idempotent: when all 3 tools already have a table, writes nothing and takes
-///   no backup.
-/// - Skips with a reason when `config` is missing, `[mcp_servers.claude-self-reflect]`
-///   is absent, or `enabled = false`.
-pub fn ensure_approvals(config: &Path) -> Result<ApprovalsOutcome> {
+fn server_entry(doc: &toml::Value) -> Option<&toml::Value> {
+    doc.get("mcp_servers")?.get(MCP_SERVER_NAME)
+}
+
+fn custom_approval_setting(server: &toml::Table) -> Option<String> {
+    if server.contains_key("default_tools_approval_mode") {
+        return Some("default_tools_approval_mode".into());
+    }
+    let tools = server.get("tools")?;
+    let Some(tools) = tools.as_table() else {
+        return Some("tools".into());
+    };
+    for (name, tool) in tools {
+        let is_csr_approval = BRIDGE_APPROVED_TOOLS.contains(&name.as_str())
+            && tool.as_table().is_some_and(|table| {
+                table.len() == 1
+                    && table.get("approval_mode").and_then(toml::Value::as_str)
+                        == Some(APPROVAL_MODE_APPROVE)
+            });
+        if !is_csr_approval {
+            return Some(format!("tools.{name}"));
+        }
+    }
+    // CSR appends the full set in one write. A partial set may be the user's policy.
+    if tools.len() != BRIDGE_APPROVED_TOOLS.len() {
+        return Some("tools".into());
+    }
+    None
+}
+
+/// The CLI's JSON omits approval settings and can normalize explicit defaults.
+pub(crate) fn repoint_blocker(
+    config: &Path,
+    can_restore_approvals: bool,
+) -> Result<Option<String>> {
+    let raw = match std::fs::read_to_string(config) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", config.display())),
+    };
+    let doc: toml::Value = toml::from_str(&raw)
+        .with_context(|| format!("{} is not valid TOML; left untouched", config.display()))?;
+    let Some(entry) = server_entry(&doc) else {
+        return Ok(None);
+    };
+    let Some(server) = entry.as_table() else {
+        return Ok(Some(format!(
+            "MCP server '{MCP_SERVER_NAME}' is not a table"
+        )));
+    };
+    let key = custom_approval_setting(server).or_else(|| {
+        server
+            .keys()
+            .find(|key| *key != "command" && (*key != "tools" || !can_restore_approvals))
+            .cloned()
+    });
+    Ok(key.map(|key| {
+        format!(
+            "{key} in {} would be dropped by `codex mcp add`",
+            config.display()
+        )
+    }))
+}
+
+fn command_matches_binary(command: &str, binary: &Path) -> bool {
+    let command = Path::new(command);
+    command == binary
+        || (command.is_absolute()
+            && std::fs::canonicalize(command)
+                .ok()
+                .zip(std::fs::canonicalize(binary).ok())
+                .is_some_and(|(command, binary)| command == binary))
+}
+
+/// Append the three approvals only to a CSR server with no user approval policy.
+pub fn ensure_approvals(config: &Path, binary: &Path) -> Result<ApprovalsOutcome> {
     if !config.is_file() {
         return Ok(ApprovalsOutcome::Skipped {
             reason: format!("{} does not exist", config.display()),
         });
     }
-    let raw = std::fs::read_to_string(config)
+    let real = std::fs::canonicalize(config)
+        .with_context(|| format!("resolving Codex config {}", config.display()))?;
+    let raw = std::fs::read_to_string(&real)
         .with_context(|| format!("reading Codex config {}", config.display()))?;
     let doc: toml::Value = toml::from_str(&raw)
         .with_context(|| format!("{} is not valid TOML; left untouched", config.display()))?;
 
-    let Some(server) = doc
-        .get("mcp_servers")
-        .and_then(toml::Value::as_table)
-        .and_then(|servers| servers.get(MCP_SERVER_NAME))
-        .and_then(toml::Value::as_table)
-    else {
+    let Some(server) = server_entry(&doc).and_then(toml::Value::as_table) else {
         return Ok(ApprovalsOutcome::Skipped {
             reason: format!(
                 "MCP server '{MCP_SERVER_NAME}' is not registered in {}",
@@ -196,7 +302,6 @@ pub fn ensure_approvals(config: &Path) -> Result<ApprovalsOutcome> {
             ),
         });
     };
-
     if server.get("enabled").and_then(toml::Value::as_bool) == Some(false) {
         return Ok(ApprovalsOutcome::Skipped {
             reason: format!(
@@ -205,41 +310,39 @@ pub fn ensure_approvals(config: &Path) -> Result<ApprovalsOutcome> {
             ),
         });
     }
-
-    let existing_tools = match server.get("tools") {
-        None => None,
-        Some(v) => match v.as_table() {
-            Some(t) => Some(t),
-            None => {
-                return Ok(ApprovalsOutcome::Skipped {
-                    reason: format!(
-                        "MCP server '{MCP_SERVER_NAME}' has a non-table tools field in {}",
-                        config.display()
-                    ),
-                });
-            }
-        },
-    };
-
-    let missing: Vec<&'static str> = BRIDGE_APPROVED_TOOLS
-        .iter()
-        .copied()
-        .filter(|tool| existing_tools.is_none_or(|t| !t.contains_key(*tool)))
-        .collect();
-    if missing.is_empty() {
+    if !server
+        .get("command")
+        .and_then(toml::Value::as_str)
+        .is_some_and(|command| command_matches_binary(command, binary))
+    {
+        return Ok(ApprovalsOutcome::Skipped {
+            reason: format!(
+                "MCP server '{MCP_SERVER_NAME}' in {} does not run this csr-engine binary",
+                config.display()
+            ),
+        });
+    }
+    if let Some(key) = custom_approval_setting(server) {
+        return Ok(ApprovalsOutcome::Skipped {
+            reason: format!("{key} is configured in {}", config.display()),
+        });
+    }
+    if server.contains_key("tools") {
         return Ok(ApprovalsOutcome::AlreadyPresent);
     }
 
-    let mut updated = raw;
+    let newline = if raw.contains("\r\n") { "\r\n" } else { "\n" };
+    let blank = format!("{newline}{newline}");
+    let mut updated = raw.clone();
     if !updated.is_empty() && !updated.ends_with('\n') {
-        updated.push('\n');
+        updated.push_str(newline);
     }
-    for tool in &missing {
-        if !updated.is_empty() && !updated.ends_with("\n\n") {
-            updated.push('\n');
+    for tool in BRIDGE_APPROVED_TOOLS {
+        if !updated.is_empty() && !updated.ends_with(&blank) {
+            updated.push_str(newline);
         }
         updated.push_str(&format!(
-            "[mcp_servers.{MCP_SERVER_NAME}.tools.{tool}]\napproval_mode = \"{APPROVAL_MODE_APPROVE}\"\n"
+            "[mcp_servers.{MCP_SERVER_NAME}.tools.{tool}]{newline}approval_mode = \"{APPROVAL_MODE_APPROVE}\"{newline}"
         ));
     }
 
@@ -252,28 +355,52 @@ pub fn ensure_approvals(config: &Path) -> Result<ApprovalsOutcome> {
         });
     }
 
-    let backup = backup_codex_config(config).map_err(anyhow::Error::msg)?;
-    write_atomic_preserving_mode(config, &updated)?;
-    Ok(ApprovalsOutcome::Added {
-        tools: missing,
-        backup,
-    })
+    let backup = backup_config(config, &mut raw.as_bytes()).map_err(anyhow::Error::msg)?;
+    write_atomic_preserving_mode(&real, &updated)?;
+    Ok(ApprovalsOutcome::Added { backup })
 }
 
-/// Best-effort helper for `register_codex_mcp`: logs skips/errors without failing setup.
-pub(crate) fn ensure_for_optional_config(config: Option<&Path>) {
-    let Some(path) = config else {
-        return;
-    };
-    match ensure_approvals(path) {
-        Ok(ApprovalsOutcome::Added { .. } | ApprovalsOutcome::AlreadyPresent) => {}
+/// Report approval changes and problems without failing vendor setup.
+pub(super) fn ensure_with_notice(config: &Path, binary: &Path, mut notice: impl FnMut(&str)) {
+    match ensure_approvals(config, binary) {
+        Ok(ApprovalsOutcome::Added { backup }) => notice(&format!(
+            "Added Codex bridge tool approvals for {} to {} (backup {})",
+            BRIDGE_APPROVED_TOOLS.join(", "),
+            config.display(),
+            backup.display()
+        )),
+        Ok(ApprovalsOutcome::AlreadyPresent) => {}
         Ok(ApprovalsOutcome::Skipped { reason }) => {
-            tracing::info!("codex bridge tool approvals skipped: {reason}");
+            if config.is_file() {
+                notice(&format!("Codex bridge tool approvals skipped: {reason}"));
+            }
         }
-        Err(err) => {
-            tracing::warn!("codex bridge tool approvals failed: {err:#}");
+        Err(err) => notice(&format!(
+            "Warning: Codex bridge tool approvals failed. {err:#}"
+        )),
+    }
+}
+
+pub(crate) fn register_for_setup(
+    codex: &Path,
+    config: Option<&Path>,
+    binary: &str,
+    timeout: std::time::Duration,
+    keep: &Path,
+) -> CodexMcpOutcome {
+    let allowed = scope::is_provider_enabled(keep, Provider::Codex);
+    let outcome = setup::register_codex_mcp(codex, config, binary, timeout, allowed);
+    if allowed
+        && matches!(
+            &outcome,
+            CodexMcpOutcome::Registered { .. } | CodexMcpOutcome::AlreadyCurrent
+        )
+    {
+        if let Some(path) = config {
+            ensure_with_notice(path, Path::new(binary), |notice| eprintln!("  {notice}"));
         }
     }
+    outcome
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -400,14 +527,16 @@ fn is_csr_approve_assignment(line: &str) -> bool {
         && table.get("approval_mode").and_then(toml::Value::as_str) == Some(APPROVAL_MODE_APPROVE)
 }
 
+pub(crate) enum StripApprovals {
+    Unchanged,
+    InvalidWithoutApprovals,
+    Removed { text: String, count: usize },
+}
+
 /// Remove ONLY CSR's `[mcp_servers.claude-self-reflect.tools.<tool>]` +
 /// `approval_mode = "approve"` sections from `raw`, keeping all comments,
 /// foreign servers, and custom/non-matching tool sections untouched.
-pub(crate) fn strip_approvals_text(raw: &str) -> std::result::Result<(String, usize), String> {
-    toml::from_str::<toml::Value>(raw).map_err(|e| e.to_string())?;
-    if raw.is_empty() {
-        return Ok((String::new(), 0));
-    }
+pub(crate) fn strip_approvals_text(raw: &str) -> std::result::Result<StripApprovals, String> {
     let lines: Vec<&str> = raw.split_inclusive('\n').collect();
     let mut in_multiline_at_start = vec![false; lines.len()];
     let mut state = MultilineState::None;
@@ -418,6 +547,7 @@ pub(crate) fn strip_approvals_text(raw: &str) -> std::result::Result<(String, us
 
     let mut drop = vec![false; lines.len()];
     let mut removed = 0usize;
+    let mut saw_approval = false;
     let mut i = 0usize;
     while i < lines.len() {
         if in_multiline_at_start[i] || csr_bridge_tool_header(lines[i]).is_none() {
@@ -441,6 +571,9 @@ pub(crate) fn strip_approvals_text(raw: &str) -> std::result::Result<(String, us
             })
             .collect();
 
+        saw_approval |= content_indices
+            .iter()
+            .any(|&idx| !in_multiline_at_start[idx] && is_csr_approve_assignment(lines[idx]));
         if content_indices.len() == 1 {
             let kv_idx = content_indices[0];
             if !in_multiline_at_start[kv_idx] && is_csr_approve_assignment(lines[kv_idx]) {
@@ -465,8 +598,15 @@ pub(crate) fn strip_approvals_text(raw: &str) -> std::result::Result<(String, us
         i = section_end;
     }
 
+    if let Err(error) = toml::from_str::<toml::Value>(raw) {
+        return if saw_approval {
+            Err(error.to_string())
+        } else {
+            Ok(StripApprovals::InvalidWithoutApprovals)
+        };
+    }
     if removed == 0 {
-        return Ok((raw.to_string(), 0));
+        return Ok(StripApprovals::Unchanged);
     }
 
     let out: String = lines
@@ -475,13 +615,18 @@ pub(crate) fn strip_approvals_text(raw: &str) -> std::result::Result<(String, us
         .filter_map(|(idx, line)| (!drop[idx]).then_some(*line))
         .collect();
     toml::from_str::<toml::Value>(&out).map_err(|e| e.to_string())?;
-    Ok((out, removed))
+    Ok(StripApprovals::Removed {
+        text: out,
+        count: removed,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    const BIN: &str = "/usr/local/bin/csr-engine";
 
     fn backup_count(dir: &Path) -> usize {
         std::fs::read_dir(dir)
@@ -515,12 +660,11 @@ command = \"/usr/local/bin/csr-engine\"
 ";
         std::fs::write(&config, original).unwrap();
 
-        let outcome = ensure_approvals(&config).unwrap();
-        let ApprovalsOutcome::Added { tools, backup } = outcome else {
+        let outcome = ensure_approvals(&config, Path::new(BIN)).unwrap();
+        let ApprovalsOutcome::Added { backup } = outcome else {
             panic!("expected Added, got {outcome:?}");
         };
-        assert_eq!(tools, BRIDGE_APPROVED_TOOLS);
-        assert!(backup.is_some());
+        assert_eq!(std::fs::read_to_string(backup).unwrap(), original);
         assert_eq!(backup_count(tmp.path()), 1);
 
         let after = std::fs::read_to_string(&config).unwrap();
@@ -551,13 +695,13 @@ command = \"/usr/local/bin/csr-engine\"
         .unwrap();
 
         assert!(matches!(
-            ensure_approvals(&config).unwrap(),
+            ensure_approvals(&config, Path::new(BIN)).unwrap(),
             ApprovalsOutcome::Added { .. }
         ));
         let after_first = std::fs::read_to_string(&config).unwrap();
         assert_eq!(backup_count(tmp.path()), 1);
 
-        let second = ensure_approvals(&config).unwrap();
+        let second = ensure_approvals(&config, Path::new(BIN)).unwrap();
         assert_eq!(second, ApprovalsOutcome::AlreadyPresent);
         assert_eq!(std::fs::read_to_string(&config).unwrap(), after_first);
         assert_eq!(backup_count(tmp.path()), 1);
@@ -567,7 +711,7 @@ command = \"/usr/local/bin/csr-engine\"
     fn disabled_or_missing_server_is_skipped_with_reason() {
         let tmp = tempfile::tempdir().unwrap();
         let missing_file = tmp.path().join("absent.toml");
-        let missing_outcome = ensure_approvals(&missing_file).unwrap();
+        let missing_outcome = ensure_approvals(&missing_file, Path::new(BIN)).unwrap();
         assert!(matches!(
             missing_outcome,
             ApprovalsOutcome::Skipped { ref reason } if reason.contains("does not exist")
@@ -576,7 +720,7 @@ command = \"/usr/local/bin/csr-engine\"
         let no_server = tmp.path().join("no_server.toml");
         let no_server_raw = "[mcp_servers.other]\ncommand = \"/bin/echo\"\n";
         std::fs::write(&no_server, no_server_raw).unwrap();
-        let no_server_outcome = ensure_approvals(&no_server).unwrap();
+        let no_server_outcome = ensure_approvals(&no_server, Path::new(BIN)).unwrap();
         assert!(matches!(
             no_server_outcome,
             ApprovalsOutcome::Skipped { ref reason } if reason.contains("not registered")
@@ -587,7 +731,7 @@ command = \"/usr/local/bin/csr-engine\"
         let disabled_raw =
             "[mcp_servers.claude-self-reflect]\ncommand = \"/usr/local/bin/csr-engine\"\nenabled = false\n";
         std::fs::write(&disabled, disabled_raw).unwrap();
-        let disabled_outcome = ensure_approvals(&disabled).unwrap();
+        let disabled_outcome = ensure_approvals(&disabled, Path::new(BIN)).unwrap();
         assert!(matches!(
             disabled_outcome,
             ApprovalsOutcome::Skipped { ref reason } if reason.contains("disabled")
@@ -597,10 +741,7 @@ command = \"/usr/local/bin/csr-engine\"
     }
 
     #[test]
-    fn binary_repoint_with_bridge_tables_succeeds_and_keeps_each_table_once() {
-        let tmp = tempfile::tempdir().unwrap();
-        let config = tmp.path().join("config.toml");
-        let entry_path = tmp.path().join("entry.json");
+    fn codex_json_checks_still_protect_tool_settings_if_exposed() {
         let initial_entry = serde_json::json!({
             "name": "claude-self-reflect",
             "enabled": true,
@@ -622,42 +763,42 @@ command = \"/usr/local/bin/csr-engine\"
                 "csr_bridge_ack": { "approval_mode": "approve" }
             }
         });
-        assert!(crate::setup::codex_entry_is_bare(&initial_entry));
+        assert!(codex_entry_is_bare(&initial_entry));
 
         let mut fourth_tool = initial_entry.clone();
         fourth_tool["tools"]["store_reflection"] =
             serde_json::json!({ "approval_mode": "approve" });
-        assert!(!crate::setup::codex_entry_is_bare(&fourth_tool));
+        assert!(!codex_entry_is_bare(&fourth_tool));
 
         let mut prompt_mode = initial_entry.clone();
         prompt_mode["tools"]["csr_bridge_pull"]["approval_mode"] = serde_json::json!("prompt");
-        assert!(!crate::setup::codex_entry_is_bare(&prompt_mode));
+        assert!(!codex_entry_is_bare(&prompt_mode));
 
         let mut default_mode = initial_entry.clone();
         default_mode["default_tools_approval_mode"] = serde_json::json!("approve");
-        assert!(!crate::setup::codex_entry_is_bare(&default_mode));
+        assert!(!codex_entry_is_bare(&default_mode));
+    }
 
-        std::fs::write(&entry_path, initial_entry.to_string()).unwrap();
-        std::fs::write(
-            &config,
-            "\
-# User comment
-[mcp_servers.claude-self-reflect]
-command = \"/old/csr-engine\"
-
-[mcp_servers.claude-self-reflect.tools.csr_bridge_pull]
-approval_mode = \"approve\"
-
-[mcp_servers.claude-self-reflect.tools.csr_bridge_publish]
-approval_mode = \"approve\"
-
-[mcp_servers.claude-self-reflect.tools.csr_bridge_ack]
-approval_mode = \"approve\"
-",
-        )
-        .unwrap();
-
-        let d = tmp.path().display();
+    fn fake_codex(dir: &Path, command: &str) -> PathBuf {
+        let entry = serde_json::json!({
+            "name": MCP_SERVER_NAME,
+            "enabled": true,
+            "disabled_reason": null,
+            "transport": {
+                "type": "stdio",
+                "command": command,
+                "args": [],
+                "env": null,
+                "env_vars": [],
+                "cwd": null
+            },
+            "enabled_tools": null,
+            "disabled_tools": null,
+            "startup_timeout_sec": null,
+            "tool_timeout_sec": null
+        });
+        std::fs::write(dir.join("entry.json"), entry.to_string()).unwrap();
+        let d = dir.display();
         let script = format!(
             r#"#!/bin/sh
 D='{d}'
@@ -665,105 +806,197 @@ case "$2" in
   get)
     cat "$D/entry.json" ;;
   add)
-    printf '{{"name":"%s","enabled":true,"transport":{{"type":"stdio","command":"%s","args":[],"env":null,"env_vars":[],"cwd":null}},"enabled_tools":null,"disabled_tools":null,"startup_timeout_sec":null,"tool_timeout_sec":null}}' "$3" "$5" > "$D/entry.json"
+    touch "$D/add.called"
+    printf '{{"name":"%s","enabled":true,"disabled_reason":null,"transport":{{"type":"stdio","command":"%s","args":[],"env":null,"env_vars":[],"cwd":null}},"enabled_tools":null,"disabled_tools":null,"startup_timeout_sec":null,"tool_timeout_sec":null}}' "$3" "$5" > "$D/entry.json"
     printf '[mcp_servers.%s]\ncommand = "%s"\n' "$3" "$5" > "$D/config.toml"
     echo "Added global MCP server '$3'." ;;
 esac
 "#
         );
-        let codex = tmp.path().join("codex");
+        let codex = dir.join("codex");
         crate::exec_script::write_executable(&codex, script);
+        codex
+    }
 
-        let outcome = crate::setup::register_codex_mcp(
-            &codex,
-            Some(&config),
-            "/new/csr-engine",
-            Duration::from_secs(10),
+    const CURRENT: &str =
+        "[mcp_servers.claude-self-reflect]\ncommand = \"/usr/local/bin/csr-engine\"\n";
+    const OLD: &str = "/old/path/csr-engine";
+
+    #[test]
+    fn binary_repoint_with_bridge_tables_succeeds_and_keeps_each_table_once() {
+        let _kill = scope::KillSwitchForTest::set(false);
+        let tmp = tempfile::tempdir().unwrap();
+        let keep = tmp.path().join("keep");
+        let config = tmp.path().join("config.toml");
+        let codex = fake_codex(tmp.path(), OLD);
+        std::fs::write(&config, CURRENT.replace(BIN, OLD)).unwrap();
+        ensure_approvals(&config, Path::new(OLD)).unwrap();
+        let original = std::fs::read_to_string(&config).unwrap();
+
+        scope::set_enabled(&keep, false, "test", &[Provider::Codex]).unwrap();
+        let outcome =
+            register_for_setup(&codex, Some(&config), BIN, Duration::from_secs(10), &keep);
+        assert!(
+            matches!(outcome, CodexMcpOutcome::LeftAlone { .. }),
+            "{outcome:?}"
         );
+        assert!(!tmp.path().join("add.called").exists());
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), original);
+
+        scope::set_enabled(&keep, true, "test", &[Provider::Codex]).unwrap();
+        let outcome =
+            register_for_setup(&codex, Some(&config), BIN, Duration::from_secs(10), &keep);
         assert!(
             matches!(
                 outcome,
-                crate::setup::CodexMcpOutcome::Registered {
+                CodexMcpOutcome::Registered {
                     repointed_from: Some(ref old),
                     backup: Some(_),
-                } if old == "/old/csr-engine"
+                } if old == OLD
             ),
             "{outcome:?}"
         );
+        assert!(tmp.path().join("add.called").is_file());
 
         let final_raw = std::fs::read_to_string(&config).unwrap();
         let parsed: toml::Value = toml::from_str(&final_raw).unwrap();
-        assert_eq!(
-            parsed["mcp_servers"]["claude-self-reflect"]["command"].as_str(),
-            Some("/new/csr-engine")
-        );
+        let server = &parsed["mcp_servers"][MCP_SERVER_NAME];
+        assert_eq!(server["command"].as_str(), Some(BIN));
+        assert_eq!(server["tools"].as_table().unwrap().len(), 3);
         for tool in BRIDGE_APPROVED_TOOLS {
-            let header = format!("[mcp_servers.claude-self-reflect.tools.{tool}]");
+            let header = format!("[mcp_servers.{MCP_SERVER_NAME}.tools.{tool}]");
             assert_eq!(final_raw.matches(&header).count(), 1, "{final_raw}");
             assert_eq!(
-                parsed["mcp_servers"]["claude-self-reflect"]["tools"][tool]["approval_mode"]
-                    .as_str(),
+                server["tools"][tool]["approval_mode"].as_str(),
                 Some("approve")
             );
         }
     }
 
     #[test]
+    fn repoint_preserves_toml_settings_absent_from_codex_get() {
+        let _kill = scope::KillSwitchForTest::set(false);
+        let tmp = tempfile::tempdir().unwrap();
+        let keep = tmp.path().join("keep");
+        scope::set_enabled(&keep, true, "test", &[Provider::Codex]).unwrap();
+        let config = tmp.path().join("config.toml");
+        let codex = fake_codex(tmp.path(), OLD);
+        let prompt = "\n[mcp_servers.claude-self-reflect.tools.csr_bridge_publish]\napproval_mode = \"prompt\"\n";
+        for (settings, key) in [
+            (
+                format!("default_tools_approval_mode = \"prompt\"\n{prompt}"),
+                "default_tools_approval_mode",
+            ),
+            (prompt.to_owned(), "tools.csr_bridge_publish"),
+            ("args = []\n".to_owned(), "args"),
+        ] {
+            let original = format!("{}{settings}", CURRENT.replace(BIN, OLD));
+            std::fs::write(&config, &original).unwrap();
+            let outcome =
+                register_for_setup(&codex, Some(&config), BIN, Duration::from_secs(10), &keep);
+            assert!(
+                matches!(&outcome, CodexMcpOutcome::LeftAlone { reason, .. } if reason.starts_with(key)),
+                "{outcome:?}"
+            );
+            assert!(!tmp.path().join("add.called").exists());
+            assert_eq!(std::fs::read_to_string(&config).unwrap(), original);
+            assert_eq!(backup_count(tmp.path()), 0);
+        }
+    }
+
+    #[test]
+    fn setup_preserves_current_entry_with_server_approval_default() {
+        let _kill = scope::KillSwitchForTest::set(false);
+        let tmp = tempfile::tempdir().unwrap();
+        let keep = tmp.path().join("keep");
+        scope::set_enabled(&keep, true, "test", &[Provider::Codex]).unwrap();
+        let config = tmp.path().join("config.toml");
+        let codex = fake_codex(tmp.path(), BIN);
+        let original = format!("{CURRENT}default_tools_approval_mode = \"prompt\"\n");
+        std::fs::write(&config, &original).unwrap();
+
+        assert_eq!(
+            register_for_setup(&codex, Some(&config), BIN, Duration::from_secs(10), &keep),
+            CodexMcpOutcome::AlreadyCurrent
+        );
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), original);
+        assert_eq!(backup_count(tmp.path()), 0);
+        assert!(!tmp.path().join("add.called").exists());
+    }
+
+    #[test]
+    fn setup_needs_active_codex_vendor_consent_to_write_approvals() {
+        let tmp = tempfile::tempdir().unwrap();
+        let keep = tmp.path().join("keep");
+        let config = tmp.path().join("config.toml");
+        let codex = fake_codex(tmp.path(), BIN);
+        std::fs::write(&config, CURRENT).unwrap();
+
+        for (on, vendor, killed) in [
+            (false, Provider::Codex, false),
+            (true, Provider::Claude, false),
+            (true, Provider::Codex, true),
+        ] {
+            let _kill = scope::KillSwitchForTest::set(killed);
+            scope::set_enabled(&keep, on, "test", &[vendor]).unwrap();
+            assert_eq!(
+                register_for_setup(&codex, Some(&config), BIN, Duration::from_secs(10), &keep),
+                CodexMcpOutcome::AlreadyCurrent
+            );
+            assert_eq!(std::fs::read_to_string(&config).unwrap(), CURRENT);
+            assert_eq!(backup_count(tmp.path()), 0);
+        }
+        assert!(!tmp.path().join("add.called").exists());
+    }
+
+    #[test]
     fn hand_approved_tool_is_not_duplicated() {
         let tmp = tempfile::tempdir().unwrap();
         let config = tmp.path().join("config.toml");
-        std::fs::write(
-            &config,
-            "\
-[mcp_servers.claude-self-reflect]
-command = \"/usr/local/bin/csr-engine\"
-
-[mcp_servers.claude-self-reflect.tools.csr_bridge_pull]
-approval_mode = \"approve\"
-",
-        )
-        .unwrap();
-
-        let outcome = ensure_approvals(&config).unwrap();
-        let ApprovalsOutcome::Added { tools, .. } = outcome else {
-            panic!("expected Added, got {outcome:?}");
-        };
-        assert_eq!(tools, vec!["csr_bridge_publish", "csr_bridge_ack"]);
-
-        let after = std::fs::read_to_string(&config).unwrap();
-        let parsed: toml::Value = toml::from_str(&after).unwrap();
-        for tool in BRIDGE_APPROVED_TOOLS {
-            let header = format!("[mcp_servers.claude-self-reflect.tools.{tool}]");
-            assert_eq!(after.matches(&header).count(), 1, "{after}");
-            assert_eq!(
-                parsed["mcp_servers"]["claude-self-reflect"]["tools"][tool]["approval_mode"]
-                    .as_str(),
-                Some("approve")
+        for approval_mode in ["approve", "prompt"] {
+            let original = format!(
+                "{CURRENT}\n[mcp_servers.{MCP_SERVER_NAME}.tools.csr_bridge_pull]\napproval_mode = \"{approval_mode}\"\n"
             );
+            std::fs::write(&config, &original).unwrap();
+            let outcome = ensure_approvals(&config, Path::new(BIN)).unwrap();
+            assert!(
+                matches!(outcome, ApprovalsOutcome::Skipped { .. }),
+                "{outcome:?}"
+            );
+            assert_eq!(std::fs::read_to_string(&config).unwrap(), original);
+            assert_eq!(backup_count(tmp.path()), 0);
         }
+    }
 
-        // User who explicitly chose "prompt" for one tool keeps their choice without duplication.
-        let custom = tmp.path().join("custom.toml");
-        std::fs::write(
-            &custom,
-            "\
-[mcp_servers.claude-self-reflect]
-command = \"/usr/local/bin/csr-engine\"
+    #[test]
+    fn foreign_server_command_is_skipped() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = tmp.path().join("config.toml");
+        for command in ["/tmp/other", "/tmp/other/csr-engine"] {
+            let original = CURRENT.replace(BIN, command);
+            std::fs::write(&config, &original).unwrap();
+            let outcome = ensure_approvals(&config, Path::new(BIN)).unwrap();
+            assert!(
+                matches!(outcome, ApprovalsOutcome::Skipped { ref reason } if reason.contains("this csr-engine binary")),
+                "{outcome:?}"
+            );
+            assert_eq!(std::fs::read_to_string(&config).unwrap(), original);
+            assert_eq!(backup_count(tmp.path()), 0);
+        }
+    }
 
-[mcp_servers.claude-self-reflect.tools.csr_bridge_pull]
-approval_mode = \"prompt\"
-",
-        )
-        .unwrap();
-        let custom_outcome = ensure_approvals(&custom).unwrap();
-        assert!(matches!(custom_outcome, ApprovalsOutcome::Added { .. }));
-        let custom_parsed: toml::Value =
-            toml::from_str(&std::fs::read_to_string(&custom).unwrap()).unwrap();
-        assert_eq!(
-            custom_parsed["mcp_servers"]["claude-self-reflect"]["tools"]["csr_bridge_pull"]
-                ["approval_mode"]
-                .as_str(),
-            Some("prompt")
-        );
+    #[test]
+    fn appended_approvals_preserve_crlf() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = tmp.path().join("config.toml");
+        let original = CURRENT.replace('\n', "\r\n");
+        std::fs::write(&config, &original).unwrap();
+        assert!(matches!(
+            ensure_approvals(&config, Path::new(BIN)).unwrap(),
+            ApprovalsOutcome::Added { .. }
+        ));
+        let after = std::fs::read_to_string(config).unwrap();
+        assert!(after.starts_with(&original));
+        assert!(!after.replace("\r\n", "").contains('\n'));
     }
 }

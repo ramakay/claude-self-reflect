@@ -2702,34 +2702,6 @@ fn codex_entry_command(entry: &serde_json::Value) -> Option<String> {
         .map(str::to_string)
 }
 
-/// True when the entry holds nothing but a stdio command, so `codex mcp add` loses nothing.
-pub(crate) fn codex_entry_is_bare(entry: &serde_json::Value) -> bool {
-    let empty = |v: Option<&serde_json::Value>| match v {
-        None | Some(serde_json::Value::Null) => true,
-        Some(serde_json::Value::Array(a)) => a.is_empty(),
-        Some(serde_json::Value::Object(o)) => o.is_empty(),
-        Some(serde_json::Value::String(s)) => s.is_empty(),
-        Some(_) => false,
-    };
-    let Some(transport) = entry.get("transport") else {
-        return false;
-    };
-    transport.get("type").and_then(|t| t.as_str()) == Some("stdio")
-        && ["args", "env", "env_vars", "cwd"]
-            .iter()
-            .all(|k| empty(transport.get(*k)))
-        // An allowlist, even an empty one, is a restriction; the add would drop it.
-        && entry.get("enabled_tools").is_none_or(|v| v.is_null())
-        && [
-            "disabled_tools",
-            "startup_timeout_sec",
-            "tool_timeout_sec",
-        ]
-        .iter()
-        .all(|k| empty(entry.get(*k)))
-        && setup_codex_approvals::tools_are_bare(entry)
-}
-
 /// First non-empty line of a `codex` call's output, for an error message.
 fn codex_detail(run: &ClaudeRun) -> String {
     let text = if run.stderr.trim().is_empty() {
@@ -2754,7 +2726,7 @@ fn codex_config_path() -> Option<std::path::PathBuf> {
     }
 }
 
-use crate::bridge::setup_codex_approvals::{self, backup_codex_config};
+use crate::bridge::setup_codex_approvals::{self, backup_codex_config, codex_entry_is_bare};
 
 /// Register `binary` as the `claude-self-reflect` MCP server with the Codex CLI at `codex`.
 /// `config` is Codex's config file, copied aside before the add.
@@ -2763,6 +2735,7 @@ pub(crate) fn register_codex_mcp(
     config: Option<&Path>,
     binary: &str,
     timeout: Duration,
+    can_restore_approvals: bool,
 ) -> CodexMcpOutcome {
     let command = codex_add_command(binary);
     let failed = |reason: String| CodexMcpOutcome::Failed {
@@ -2775,8 +2748,7 @@ pub(crate) fn register_codex_mcp(
         Ok(run) => run,
         Err(reason) => return failed(reason),
     };
-    let mut repointed_from = None;
-    if get.success {
+    let (entry, repointed_from) = if get.success {
         let Some(entry) = first_json(&get.stdout, |v| v.is_object()) else {
             return failed("`codex mcp get` returned no JSON entry".to_string());
         };
@@ -2788,26 +2760,37 @@ pub(crate) fn register_codex_mcp(
             };
         }
         if current.as_deref() == Some(binary) {
-            setup_codex_approvals::ensure_for_optional_config(config);
             return CodexMcpOutcome::AlreadyCurrent;
         }
-        if !codex_entry_is_bare(&entry) {
-            let at = current
-                .map(|c| format!(" points at {c} and"))
-                .unwrap_or_default();
-            return CodexMcpOutcome::LeftAlone {
-                reason: format!("it{at} has settings that `codex mcp add` would drop"),
-                command,
-            };
-        }
-        repointed_from = current;
+        (Some(entry), current)
     } else {
         let detail = format!("{}\n{}", get.stderr, get.stdout);
         if !detail.contains("No MCP server named") {
             return failed(format!("`codex mcp get` failed: {}", codex_detail(&get)));
         }
-    }
+        (None, None)
+    };
 
+    if let Some(config) = config {
+        match setup_codex_approvals::repoint_blocker(config, can_restore_approvals) {
+            Ok(Some(reason)) => return CodexMcpOutcome::LeftAlone { reason, command },
+            Ok(None) => {}
+            Err(error) => return failed(format!("{error:#}")),
+        }
+    }
+    if entry
+        .as_ref()
+        .is_some_and(|entry| !codex_entry_is_bare(entry))
+    {
+        let at = repointed_from
+            .as_ref()
+            .map(|c| format!(" points at {c} and"))
+            .unwrap_or_default();
+        return CodexMcpOutcome::LeftAlone {
+            reason: format!("it{at} has settings that `codex mcp add` would drop"),
+            command,
+        };
+    }
     // No backup, no write: the add can drop the user's comments.
     let backup = match config.map(backup_codex_config).transpose() {
         Ok(backup) => backup.flatten(),
@@ -2848,7 +2831,6 @@ pub(crate) fn register_codex_mcp(
             kept.unwrap_or_else(|| "no command".to_string())
         ));
     }
-    setup_codex_approvals::ensure_for_optional_config(config);
     CodexMcpOutcome::Registered {
         repointed_from,
         backup,
@@ -2942,8 +2924,13 @@ fn codex_step_checked() -> (String, bool) {
             )
         }
     };
-    let config = codex_config_path();
-    let outcome = register_codex_mcp(&codex, config.as_deref(), &binary, CODEX_TIMEOUT);
+    let outcome = setup_codex_approvals::register_for_setup(
+        &codex,
+        codex_config_path().as_deref(),
+        &binary,
+        CODEX_TIMEOUT,
+        &crate::companion::private::default_root(),
+    );
     let ok = matches!(
         outcome,
         CodexMcpOutcome::Registered { .. } | CodexMcpOutcome::AlreadyCurrent
@@ -2960,6 +2947,15 @@ mod tests {
     use super::*;
 
     // ---- Codex registration, against a fake `codex` that keeps its entry in a file ----
+
+    fn register_codex_mcp(
+        codex: &Path,
+        config: Option<&Path>,
+        binary: &str,
+        timeout: Duration,
+    ) -> CodexMcpOutcome {
+        super::register_codex_mcp(codex, config, binary, timeout, false)
+    }
 
     fn fake_codex(dir: &Path) -> std::path::PathBuf {
         let d = dir.display();

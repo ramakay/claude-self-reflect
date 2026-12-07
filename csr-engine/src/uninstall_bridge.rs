@@ -296,6 +296,8 @@ pub(super) fn codex_bridge_approvals_step_at(
     apply: bool,
     out: &mut Vec<String>,
 ) -> bool {
+    use crate::bridge::setup_codex_approvals::{self, StripApprovals};
+
     let real = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let meta = match std::fs::metadata(&real) {
         Ok(m) => m,
@@ -325,9 +327,16 @@ pub(super) fn codex_bridge_approvals_step_at(
             return false;
         }
     };
-    let (updated, removed) = match crate::bridge::setup_codex_approvals::strip_approvals_text(&text)
-    {
-        Ok(res) => res,
+    let (updated, removed) = match setup_codex_approvals::strip_approvals_text(&text) {
+        Ok(StripApprovals::Unchanged) => return true,
+        Ok(StripApprovals::InvalidWithoutApprovals) => {
+            out.push(format!(
+                "codex approvals: skipped {} (invalid TOML, no CSR approval sections)",
+                path.display()
+            ));
+            return true;
+        }
+        Ok(StripApprovals::Removed { text, count }) => (text, count),
         Err(e) => {
             out.push(format!(
                 "codex approvals: {} is not valid TOML ({e}); left untouched",
@@ -336,9 +345,6 @@ pub(super) fn codex_bridge_approvals_step_at(
             return false;
         }
     };
-    if removed == 0 {
-        return true;
-    }
     if !apply {
         out.push(format!(
             "codex approvals: would remove {removed} CSR bridge tool approval(s) from {} (backup first)",
@@ -643,7 +649,7 @@ mod instructions_tests {
 #[cfg(test)]
 mod tool_approval_cleanup_tests {
     use super::*;
-    use crate::bridge::{setup_agy, setup_codex_approvals};
+    use crate::bridge::setup_agy;
     use serde_json::json;
 
     #[test]
@@ -663,11 +669,14 @@ command = \"/usr/local/bin/csr-engine\"
 [mcp_servers.claude-self-reflect.tools.store_reflection]
 approval_mode = \"prompt\"
 ";
-        std::fs::write(&config, base).unwrap();
-        assert!(matches!(
-            setup_codex_approvals::ensure_approvals(&config).unwrap(),
-            setup_codex_approvals::ApprovalsOutcome::Added { .. }
-        ));
+        // Model approvals from an earlier install followed by a user tool setting.
+        let mut fixture = base.to_owned();
+        for tool in crate::bridge::setup_codex_approvals::BRIDGE_APPROVED_TOOLS {
+            fixture.push_str(&format!(
+                "\n[mcp_servers.claude-self-reflect.tools.{tool}]\napproval_mode = \"approve\"\n"
+            ));
+        }
+        std::fs::write(&config, fixture).unwrap();
 
         // Dry-run leaves the file untouched.
         let before_dry = std::fs::read_to_string(&config).unwrap();
@@ -710,6 +719,22 @@ approval_mode = \"prompt\"
         ));
         assert!(second_out.is_empty());
         assert_eq!(backup_count(), 1);
+    }
+
+    #[test]
+    fn uninstall_skips_invalid_codex_config_without_approval_sections() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = tmp.path().join("config.toml");
+        let invalid = "[mcp_servers.foreign\ncommand = \"/tmp/other\"\n";
+        std::fs::write(&config, invalid).unwrap();
+        for apply in [false, true] {
+            let mut out = Vec::new();
+            assert!(codex_bridge_approvals_step_at(&config, apply, &mut out));
+            assert_eq!(out.len(), 1);
+            assert!(out[0].contains("skipped"));
+            assert_eq!(std::fs::read_to_string(&config).unwrap(), invalid);
+        }
+        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 1);
     }
 
     #[test]
