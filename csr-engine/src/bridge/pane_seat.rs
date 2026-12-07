@@ -98,9 +98,9 @@ fn panes(herdr: &dyn Herdr, socket: &Path) -> Option<Vec<Pane>> {
     )
 }
 
-/// Whether herdr's agent name is this vendor's. herdr names Claude `claude` and Codex `codex`
-/// (herdr 0.9.5 `agent list`); agy's name is unverified (design A7), so the Antigravity forms
-/// are accepted.
+/// Whether herdr's agent name is this vendor's. Claude (`claude`), Codex (`codex`), and agy
+/// (`agy`) were measured on 2026-12-07 with herdr 0.9.5 (`antigravity-cli` integration v4); the
+/// Antigravity prefix form is kept for seat finding compatibility.
 fn vendor_agent(provider: Provider, agent: &str) -> bool {
     let agent = agent.to_ascii_lowercase();
     match provider {
@@ -110,11 +110,15 @@ fn vendor_agent(provider: Provider, agent: &str) -> bool {
     }
 }
 
+/// Verify herdr's reported native agent session identity. Agy values (`agent: "agy"`,
+/// `agent_session.agent: "agy"`, `agent_session.source: "herdr:antigravity_cli"`,
+/// `agent_session.kind: "id"`) were measured on 2026-12-07 with herdr 0.9.5, `antigravity-cli`
+/// integration v4.
 fn native_agent(agent: &Value, provider: Provider, session: &str) -> bool {
     let (vendor, source) = match provider {
         Provider::Claude => ("claude", "herdr:claude"),
         Provider::Codex => ("codex", "herdr:codex"),
-        Provider::Agy => return false,
+        Provider::Agy => ("agy", "herdr:antigravity_cli"),
     };
     let native = &agent["agent_session"];
     agent["agent"] == vendor

@@ -22,6 +22,7 @@ The Bridge lets the coding agents on your machine pass short notes to each other
 - **At the end of a turn.** An urgent note addressed to a Claude Code session can hold the turn open once, through the Stop hook, so Claude reads it before it stops.
 - **At a new session's first prompt.** A session of any vendor gets one room brief, once per session, in place of that prompt's note push. It is 2,048 bytes at most. It names the lead, the owner's window (the session where you last typed), the live runs (3, then a count), the open tasks (5) and your newest asks (3, quoted). It is a set of facts, not orders. A session alone in its room, a managed worker run and a subagent get no brief. Import removes the brief from the transcript, so it never appears in search as the session's own words.
 - **On request.** An agent reads the whole note, including any attached body, with the MCP tool `csr_bridge_pull`.
+- **Explicit wake (`--wake` / `wake: true`).** Only when requested on an addressed note, CSR sends a pull-by-ID pointer to the recipient's verified idle herdr pane; agy wake needs herdr's agy integration, installed with `herdr integration install antigravity-cli`.
 - Only notes from the last 24 hours are pushed.
 
 ## On by default

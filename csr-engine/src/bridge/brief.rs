@@ -776,6 +776,7 @@ fn next_line(
 /// id. When a block is written the 512 B push does not run on that prompt; its items stay
 /// pending. A busy lock skips the brief; the next prompt sends it. Answers true when one block
 /// was written.
+#[cfg(test)]
 pub(crate) fn deliver_once(
     keep: &Path,
     db: &BridgeStore,
