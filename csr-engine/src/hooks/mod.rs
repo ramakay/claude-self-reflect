@@ -34,6 +34,8 @@ mod scope_folder;
 pub mod session_briefing;
 pub mod session_end;
 pub mod session_start;
+#[cfg(unix)]
+mod session_start_contact;
 pub(crate) mod start_budget;
 pub mod statusline_retire;
 pub mod stop;
@@ -958,7 +960,11 @@ pub async fn dispatch_hook(
     let t_setup = elapsed();
 
     let result = match hook_name {
-        "session-start" => session_start::handle(&input, engine, &cwd).await,
+        "session-start" => {
+            #[cfg(unix)]
+            session_start_contact::notify(engine);
+            session_start::handle(&input, engine, &cwd).await
+        }
         "session-briefing" => session_briefing::handle(&input, engine, &cwd).await,
         "session-end" => session_end::handle(&input, engine, &cwd).await,
         "precompact" => precompact::handle(&input, engine, &cwd).await,

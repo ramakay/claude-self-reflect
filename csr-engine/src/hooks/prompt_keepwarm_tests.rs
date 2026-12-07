@@ -3,6 +3,9 @@ use crate::daemon::{Daemon, DaemonConfig};
 use crate::search::SearchEngine;
 use std::process::Command;
 
+#[path = "session_start_contact_tests.rs"]
+mod session_start;
+
 #[test]
 fn keepwarm_enabled_daemon_answers_and_joins() {
     check_mode("enabled");
@@ -19,17 +22,36 @@ fn keepwarm_read_only_server_skips_activity() {
 }
 
 fn check_mode(mode: &str) {
+    let log = run_daemon_child(
+        mode,
+        "hooks::prompt_transport::keepwarm_tests::process_child",
+    );
+    if mode == "enabled" {
+        assert!(log.matches("index keep-warm contact").count() >= 3, "{log}");
+    }
+    for mark in [
+        "index keep-warm worker started",
+        "index keep-warm worker stopped",
+        "index keep-warm contact",
+        "index keep-warm scan",
+    ] {
+        assert_eq!(
+            log.contains(mark),
+            mode == "enabled",
+            "{mode}: {mark}\n{log}"
+        );
+    }
+}
+
+fn run_daemon_child(mode: &str, test: &str) -> String {
     let dir = tempfile::tempdir_in("/tmp").unwrap();
     let path = dir.path().join("child.log");
     let log = std::fs::File::create(&path).unwrap();
     let mut child = Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "hooks::prompt_transport::keepwarm_tests::process_child",
-            "--ignored",
-            "--nocapture",
-        ])
+        .args(["--exact", test, "--ignored", "--nocapture"])
         .env("HOME", dir.path())
+        .env("XDG_CACHE_HOME", dir.path())
+        .env("CSR_TIMING_LOG", dir.path().join("hook-timing.log"))
         .env("CSR_KEEPWARM_TEST_MODE", mode)
         .env(
             "CSR_NO_INDEX_KEEPWARM",
@@ -64,21 +86,7 @@ fn check_mode(mode: &str) {
         status.success() && log.contains("1 passed"),
         "{mode}: {log}"
     );
-    if mode == "enabled" {
-        assert!(log.matches("index keep-warm contact").count() >= 3, "{log}");
-    }
-    for mark in [
-        "index keep-warm worker started",
-        "index keep-warm worker stopped",
-        "index keep-warm contact",
-        "index keep-warm scan",
-    ] {
-        assert_eq!(
-            log.contains(mark),
-            mode == "enabled",
-            "{mode}: {mark}\n{log}"
-        );
-    }
+    log
 }
 
 #[test]
@@ -107,26 +115,8 @@ async fn exercise_daemon() {
         .unwrap()
         .unwrap();
     assert_eq!(engine.search().read().await.serving_sources().len(), 1);
-    let serving = engine.clone();
     let readonly = mode == "read-only";
-    let service = tokio::spawn(async move {
-        if readonly {
-            crate::daemon::serve_only(serving).await.unwrap();
-        } else {
-            Daemon::new(
-                serving.storage().clone(),
-                serving.embeddings().clone(),
-                serving.search().clone(),
-                serving.projects_dir().to_owned(),
-                serving.index_dir().to_owned(),
-                DaemonConfig::default(),
-                false,
-            )
-            .run(None, None)
-            .await
-            .unwrap();
-        }
-    });
+    let service = start_service(engine, readonly);
     let mut answered = false;
     for _ in 0..200 {
         if service.is_finished() {
@@ -152,6 +142,34 @@ async fn exercise_daemon() {
             .ping()
             .unwrap();
     }
+    stop_service(service).await;
+}
+
+fn start_service(
+    engine: Arc<crate::engine::Engine>,
+    readonly: bool,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        if readonly {
+            crate::daemon::serve_only(engine).await.unwrap();
+        } else {
+            Daemon::new(
+                engine.storage().clone(),
+                engine.embeddings().clone(),
+                engine.search().clone(),
+                engine.projects_dir().to_owned(),
+                engine.index_dir().to_owned(),
+                DaemonConfig::default(),
+                false,
+            )
+            .run(None, None)
+            .await
+            .unwrap();
+        }
+    })
+}
+
+async fn stop_service(service: tokio::task::JoinHandle<()>) {
     // Exercise the normal joins. Aborting only the daemon task would leave
     // its background loops alive while the child runtime tries to shut down.
     assert!(Command::new("kill")
