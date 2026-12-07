@@ -50,7 +50,7 @@ tiny-skia = { version = "0.12", default-features = false, features = ["no-std-fl
 ab_glyph = "0.2.32"
 libm = "0.2"
 ttf-parser = "0.25.1"
-image = { version = "0.25", default-features = false, features = ["png"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 base64 = "0.22"
 ignore = "0.4"
 toml = "1.1"
