@@ -17,6 +17,8 @@ use super::{
 
 const POLL_INTERVAL: Duration = Duration::from_secs(180);
 const DEFAULT_MAX_AGE_SECS: u64 = 3600;
+/// Oldest reading the launch baseline may fall back to: one weekly window.
+const WEEK_SECS: u64 = 7 * 24 * 3600;
 
 pub(super) fn valid_points(points: f64) -> bool {
     (0.0..=100.0).contains(&points)
@@ -74,6 +76,22 @@ fn read(keep: &Path, group: &str, max_age_secs: u64, now: f64) -> Option<Sample>
     })
 }
 
+/// The launch baseline: a fresh reading, else the newest reading in the same weekly window.
+/// Codex writes a reading only when it takes a turn, so after an hour idle no fresh reading
+/// exists, which is exactly when Codex is free to use. Within one window the percent left
+/// only falls, so a stale baseline can stop a run early, never late. `read` already drops a
+/// reading whose reset has passed. The bool is true when the baseline is stale.
+fn baseline_reading(
+    keep: &Path,
+    group: &str,
+    max_age_secs: u64,
+    now: f64,
+) -> Option<(Sample, bool)> {
+    read(keep, group, max_age_secs, now)
+        .map(|sample| (sample, false))
+        .or_else(|| read(keep, group, WEEK_SECS, now).map(|sample| (sample, true)))
+}
+
 impl Budget {
     pub(super) fn new(points: f64) -> Self {
         Self {
@@ -119,8 +137,14 @@ impl Budget {
             })
             .min()
             .unwrap_or(DEFAULT_MAX_AGE_SECS);
-        let before = read(keep, group, max_age_secs, now)
+        let (before, stale) = baseline_reading(keep, group, max_age_secs, now)
             .with_context(|| format!("budget baseline unavailable for {group}"))?;
+        if stale {
+            tracing::info!(
+                "budget baseline for {group} is {:.0} min old (no fresh reading)",
+                (now - before.at) / 60.
+            );
+        }
         self.baseline = Some(Baseline {
             group: group.into(),
             max_age_secs,
@@ -225,5 +249,53 @@ mod tests {
         assert_eq!(baseline.observe(sample(14., 13., 20.)), 1.);
         assert_eq!(baseline.observe(sample(25., 20., 40.)), 1.);
         assert_eq!(baseline.observe(sample(35., 18.5, 40.)), 2.5);
+    }
+
+    // The baseline tests use an agy group, which reads only `<keep>/agy-usage.json`.
+    // The Codex group would also read the real `~/.codex` rollouts; the fallback is the
+    // same code for every group.
+    const NOW: f64 = 2_000_000_000.;
+
+    fn keep_with_reading(at: f64, left: f64, resets: f64) -> tempfile::TempDir {
+        let keep = tempfile::tempdir().unwrap();
+        let doc = serde_json::json!({
+            "at": at,
+            "groups": [{"name": AGY_GEMINI, "buckets": [
+                {"window": "weekly", "left": left, "resets": resets}
+            ]}]
+        });
+        std::fs::write(keep.path().join("agy-usage.json"), doc.to_string()).unwrap();
+        keep
+    }
+
+    #[test]
+    fn budget2_a_two_hour_old_reading_in_the_same_window_is_a_stale_baseline() {
+        let keep = keep_with_reading(NOW - 7200., 0.6, NOW + 86_400.);
+        let (sample, stale) =
+            baseline_reading(keep.path(), AGY_GEMINI, DEFAULT_MAX_AGE_SECS, NOW).unwrap();
+        assert!(stale);
+        assert_eq!(sample.at, NOW - 7200.);
+        assert_eq!(sample.left, 60.);
+    }
+
+    #[test]
+    fn budget2_a_reading_from_the_previous_window_gives_no_baseline() {
+        let keep = keep_with_reading(NOW - 7200., 0.6, NOW - 60.);
+        assert!(baseline_reading(keep.path(), AGY_GEMINI, DEFAULT_MAX_AGE_SECS, NOW).is_none());
+    }
+
+    #[test]
+    fn budget2_a_fresh_reading_is_used_as_is() {
+        let keep = keep_with_reading(NOW - 600., 0.6, NOW + 86_400.);
+        let (sample, stale) =
+            baseline_reading(keep.path(), AGY_GEMINI, DEFAULT_MAX_AGE_SECS, NOW).unwrap();
+        assert!(!stale);
+        assert_eq!(sample.at, NOW - 600.);
+    }
+
+    #[test]
+    fn budget2_no_reading_gives_no_baseline() {
+        let keep = tempfile::tempdir().unwrap();
+        assert!(baseline_reading(keep.path(), AGY_GEMINI, DEFAULT_MAX_AGE_SECS, NOW).is_none());
     }
 }
