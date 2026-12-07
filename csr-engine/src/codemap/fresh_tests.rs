@@ -585,7 +585,8 @@ fn watcher_batch_rescans_an_edited_file_and_ignores_build_output() {
     // A real edit.
     write(&repo, "a.py", &py(&["alpha", "gamma_dirty"]));
 
-    let ok = wait_until(15, || {
+    // File-event wait (55 s on a long-running build host, 2026-12-06); polls, returns on arrival.
+    let ok = wait_until(120, || {
         pump.tick(Instant::now());
         rig.hits("gamma_dirty") == 1
     });
@@ -1090,7 +1091,8 @@ fn the_loop_follows_a_dirty_edit_and_a_commit_and_stops_on_shutdown() {
     std::thread::sleep(Duration::from_millis(500));
     // Dirty edit, no commit: the watcher.
     write(&repo, "a.py", &py(&["alpha", "dirty_fn"]));
-    assert!(wait_until(20, || rig.hits("dirty_fn") == 1), "watcher");
+    // File-event wait (55 s on a long-running build host, 2026-12-06); polls, returns on arrival.
+    assert!(wait_until(120, || rig.hits("dirty_fn") == 1), "watcher");
     // Commit a new file: the poll (and the watcher).
     write(&repo, "c.py", &py(&["committed_fn"]));
     rig.fx.commit_all(&repo, "two");
