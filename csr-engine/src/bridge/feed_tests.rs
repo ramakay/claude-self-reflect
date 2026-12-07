@@ -928,3 +928,112 @@ fn live_room_scale_benchmark() {
     assert!(elapsed < 1.0, "feed took {elapsed:.3}s (>= 1.0s)");
     assert!(line_count <= 70, "expected compact feed, got {line_count}");
 }
+
+#[test]
+fn run_rows_keep_run_label_even_when_session_has_roster_name() {
+    let tmp = tempfile::tempdir().unwrap();
+    let keep = tmp.path().join(".claude-self-reflect/csr-companion");
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let git = std::process::Command::new("git")
+        .arg("init")
+        .arg(&repo)
+        .output()
+        .unwrap();
+    assert!(git.status.success(), "git init failed");
+    scope::set_enabled(
+        &keep,
+        true,
+        "test",
+        &[Provider::Claude, Provider::Codex, Provider::Agy],
+    )
+    .unwrap();
+    let (room, _) = scope::resolve_room_in(
+        &keep,
+        &repo,
+        Instant::now() + std::time::Duration::from_secs(5),
+    )
+    .unwrap();
+    let db = BridgeStore::open(&store::default_path(&keep)).unwrap();
+    let fx = Fixture {
+        _tmp: tmp,
+        keep,
+        repo,
+        db,
+        room,
+    };
+
+    let lead = origin(Provider::Claude, "lead-sess-0001", &fx.repo);
+    join_session(&fx, &lead, Mode::Interactive, Some("claude-opus-5-5"));
+    let worker = origin(Provider::Agy, "worker-roster-9999", &fx.repo);
+    join_session(&fx, &worker, Mode::Headless, Some("gemini-4-neon-high"));
+    assert!(team::write_dream_name(&fx.keep, &worker.session, "research", NOW).unwrap());
+
+    publish_item(
+        &fx,
+        &worker,
+        ItemKind::Decision,
+        "Shipped patch",
+        json!({"status": "done"}),
+        None,
+        NOW - 100.,
+        "dec-worker",
+    );
+    save_run(
+        &fx,
+        &uuid::Uuid::new_v4().to_string(),
+        "sl-feed-custom-label",
+        Provider::Agy,
+        "gemini-4-neon-high",
+        &worker.session,
+        &lead,
+        NOW - 120.,
+        "done",
+        "ok",
+        false,
+    );
+
+    let json_raw = run_output(
+        &fx.keep,
+        &fx.repo,
+        FeedOptions {
+            limit: 20,
+            since_mins: None,
+        },
+        true,
+        NOW,
+    )
+    .unwrap();
+    let rows: Vec<serde_json::Value> = serde_json::from_str(&json_raw).unwrap();
+    let run_rows: Vec<&serde_json::Value> =
+        rows.iter().filter(|r| r["kind"] == "run_state").collect();
+    assert!(run_rows.len() >= 2, "expected started + done run rows");
+    for row in &run_rows {
+        assert_eq!(row["who"], "sl-feed-custom-label");
+    }
+    let dec_row = rows.iter().find(|r| r["kind"] == "decision").unwrap();
+    assert_eq!(dec_row["who"], "research");
+
+    let text = run_output(
+        &fx.keep,
+        &fx.repo,
+        FeedOptions {
+            limit: 20,
+            since_mins: None,
+        },
+        false,
+        NOW,
+    )
+    .unwrap();
+    let run_lines: Vec<&str> = text
+        .lines()
+        .filter(|l| l.contains("run sl-feed-custom-label"))
+        .collect();
+    assert!(run_lines.len() >= 2);
+    for line in run_lines {
+        assert!(
+            line.contains("  sl-feed-custom-label ("),
+            "expected run label in who column, got: {line}"
+        );
+    }
+}

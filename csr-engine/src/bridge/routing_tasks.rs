@@ -72,6 +72,20 @@ fn completed(status: &str) -> bool {
     )
 }
 
+fn dependency_met(status: &str) -> bool {
+    matches!(
+        status,
+        "accept"
+            | "accepted"
+            | "complete"
+            | "completed"
+            | "done"
+            | "installed"
+            | "merged"
+            | "verified"
+    )
+}
+
 #[derive(Default)]
 struct Queue {
     tasks: Vec<Task>,
@@ -177,7 +191,7 @@ impl Queue {
                 && task.dependencies.iter().all(|dependency| {
                     self.by_ref
                         .get(dependency)
-                        .is_some_and(|&index| completed(&self.tasks[index].status))
+                        .is_some_and(|&index| dependency_met(&self.tasks[index].status))
                 })
         });
         (index.and_then(|i| self.tasks.into_iter().nth(i)), queued)
@@ -232,7 +246,7 @@ pub(crate) fn open_tasks(conn: &Connection, room: &str, now: f64) -> anyhow::Res
              kind = 'task'
              OR (
                kind IN ('decision', 'ask', 'answer', 'blocker', 'waiting_on')
-               AND (caused_by IS NOT NULL OR json_extract(data, '$.thread') IS NOT NULL)
+               AND (caused_by IS NOT NULL OR (json_valid(data) AND json_extract(data, '$.thread') IS NOT NULL))
              )
            )
          ORDER BY seq",
@@ -421,5 +435,86 @@ mod tests {
         assert_eq!(t.dependencies, vec!["dep-a"]);
         assert_eq!(t.target.as_deref(), Some("orig-target"));
         assert_eq!(t.last_at, 100.0);
+    }
+
+    #[test]
+    fn next_requires_10_1_4_done_status_for_dependencies() {
+        let make_queue = |status: &str| {
+            let mut queue = Queue::default();
+            queue.record(
+                "dep-root",
+                None,
+                None,
+                0.0,
+                json!({"task": "DEP1", "status": status}),
+            );
+            queue.record(
+                "wait-after",
+                None,
+                None,
+                0.0,
+                json!({"task": "WAIT1", "status": "queued", "after": "DEP1", "depends_on": ["dep-root"]}),
+            );
+            queue
+        };
+        for status in ["drop", "dropped", "shipped"] {
+            assert!(
+                matches!(make_queue(status).next(), (None, true)),
+                "status {status} must keep dependent task waiting"
+            );
+        }
+        for status in [
+            "accept",
+            "accepted",
+            "complete",
+            "completed",
+            "done",
+            "installed",
+            "merged",
+            "verified",
+        ] {
+            let (next, queued) = make_queue(status).next();
+            assert!(queued);
+            assert_eq!(
+                next.map(|t| t.label).as_deref(),
+                Some("WAIT1"),
+                "status {status} must satisfy dependency"
+            );
+        }
+    }
+
+    #[test]
+    fn open_tasks_skips_rows_with_malformed_json_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::bridge::store::BridgeStore::open(&dir.path().join("bridge.db")).unwrap();
+        store
+            .with_conn(|conn| {
+                for (id, kind, summary, data) in [
+                    (
+                        "ok-task",
+                        "task",
+                        "Valid open task",
+                        r#"{"task":"T-OK","status":"queued"}"#,
+                    ),
+                    ("bad-decision", "decision", "Broken JSON", "{not valid json"),
+                    ("bad-task", "task", "Broken task JSON", "{broken"),
+                ] {
+                    conn.execute(
+                        "INSERT INTO bridge_items
+                         (id, room, origin_session, origin_provider, kind, summary, data,
+                          to_session, trust, chain, caused_by, body_kind, body_bytes,
+                          observed_at, expires_at, origin_worktree)
+                         VALUES (?1, 'r_badjson', 'sess-1', 'claude', ?2, ?3, ?4,
+                                 NULL, 'observed', '[\"sess-1\"]', NULL, NULL, NULL,
+                                 1000.0, 2000.0, '/tmp/repo')",
+                        params![id, kind, summary, data],
+                    )?;
+                }
+                let res = open_tasks(conn, "r_badjson", 1000.0).unwrap();
+                assert_eq!(res.open, vec![("T-OK".to_owned(), "queued".to_owned())]);
+                assert_eq!(res.older_hidden, 0);
+                Ok(())
+            })
+            .unwrap();
     }
 }

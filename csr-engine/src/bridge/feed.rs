@@ -852,9 +852,9 @@ pub fn collect(
             .session
             .as_deref()
             .map(|s| resolve_session_meta(keep, &mut meta_map, &db_models, s, &p.provider_raw));
-        let who = match (&meta, &p.who_override) {
-            (Some(m), _) => m.who.clone(),
-            (None, Some(w)) => clean(w),
+        let who = match (&p.who_override, &meta) {
+            (Some(w), _) => clean(w),
+            (None, Some(m)) => m.who.clone(),
             (None, None) => String::new(),
         };
         let vendor = meta.as_ref().map_or(p.provider_raw, |m| m.vendor.clone());
