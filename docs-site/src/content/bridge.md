@@ -10,7 +10,7 @@ The Bridge lets the coding agents on your machine pass short notes to each other
 - The notes go into one local database, `~/.claude-self-reflect/csr-companion/bridge.db`.
 - Sessions in the same repository share one room. A main checkout and its linked worktrees are one room. Another repository, or a folder outside git, is not in the room. A folder outside git can get its own room with `csr-engine companion bridge room add <folder>`, and a headless Codex or `agy` worker launched from an enrolled session joins its parent's room even outside a repository.
 - The companion pane shows the notes and who is working.
-- A note never starts a turn. It never wakes an idle session and never presses Enter.
+- A note alone never starts a turn: it does not wake an idle session and does not press Enter. The one exception is an explicit wake, described below.
 
 ## How a note reaches an agent
 
