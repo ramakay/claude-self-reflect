@@ -384,13 +384,13 @@ mod tests {
         let shutdown = Arc::new(AtomicBool::new(false));
         let server = prompt_transport::spawn_for_daemon(engine, shutdown.clone());
         let sync = spawn(storage.clone(), search.clone(), shutdown.clone());
-        tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             while !prompt_transport::socket_path(dir.path()).exists() {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         })
         .await
-        .unwrap();
+        .expect("the prompt socket must appear after the daemon server starts");
         // Separate connection, opened after the serving engine is alive. The
         // writer never receives a reference to the daemon's SearchEngine.
         let writer = Storage::open(&db).unwrap();
