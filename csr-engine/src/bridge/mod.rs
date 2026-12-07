@@ -24,6 +24,7 @@ pub mod cli;
 pub mod codex;
 pub mod config;
 mod dry_run;
+pub mod feed;
 pub mod fleet;
 mod gate_delta;
 pub(crate) mod gates;

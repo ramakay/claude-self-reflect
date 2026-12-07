@@ -445,9 +445,12 @@ fn unread_or_unknown_vendor_gets_no_head_line() {
         .unwrap();
     // DESIGN §5 A: the headline holds no vendor line; Claude and Codex are columns of the chart.
     let head2 = dash2.headline.as_ref().unwrap().0.clone();
-    assert!(!head2.contains("agy Gemini"));
-    assert!(!head2.contains("agy Claude/GPT"));
-    assert!(!head2.contains("bulk to agy"));
+    let dir2 = head2.lines().next().unwrap_or("");
+    assert!(!dir2.contains("agy Gemini"));
+    assert!(!dir2.contains("agy Claude/GPT"));
+    assert!(!dir2.contains("bulk to agy"));
+    assert!(head2.contains("agyC ?") && head2.contains("agyG ?"));
+    assert!(!head2.contains("agyG 50"));
     assert!(dash2.limits.iter().any(|l| l.code == "5H"));
     assert!(dash2.limits.iter().any(|l| l.name.starts_with("Codex")));
 }
@@ -483,13 +486,13 @@ fn a_plan_under_its_floor_puts_the_next_claude_source_in_the_headline_and_the_mo
         "the headline names the low plan first"
     );
     assert!(head.contains("Next Claude source with room:") || head.contains("move work to"));
-    assert!(head.contains("Claude models: plan 5%"));
+    assert!(head.contains("Left: plan 5"));
     // The text rows say the same two things.
     pane.pixels = false;
     let text = pane.frame(35, 30, now).join("\n");
     set_cell_override(None);
     assert!(text.contains("Claude plan is low"));
-    assert!(text.contains("Claude models: plan 5%"));
+    assert!(text.contains("Left: plan 5"));
 }
 
 #[test]
@@ -587,4 +590,54 @@ fn s17_render_usage_head_shots() {
         fs::write(dir.join("head.txt"), format!("{}\n({})\n", head.0, head.1)).unwrap();
     }
     set_cell_override(None);
+}
+
+#[test]
+fn print_pane_frames_for_review() {
+    let (_home, paths, now) = screenshot_fixture();
+    let now = now + 120.;
+    seed_claude(&paths, now, 10., now + 3. * 3600., 95., now + 3.5 * DAY);
+    set_cell_override(Some((26, 58)));
+    let mut pane = Pane::new(paths, &pane_args("usage", 35, 30));
+    pane.theme = Theme::Dark;
+    pane.pixels = true;
+    pane.enable_cards();
+    let _ = pane.frame(35, 30, now);
+    let metrics = pane.instrument_metrics.as_ref().unwrap();
+    let dash = metrics.dash.as_ref().unwrap();
+    println!("=== PIXEL DASHBOARD 35x30 ===");
+    println!("headline:\n{}", dash.headline.as_ref().unwrap().0);
+    let mut left_runs = 0;
+    for run in &metrics.text_runs {
+        if run.4.contains("Left:") {
+            println!("drawn Left run: {:?}", run.4);
+            assert!(
+                !run.4.ends_with('…'),
+                "pixel Left run truncated: {:?}",
+                run.4
+            );
+            left_runs += 1;
+        }
+    }
+    assert!(left_runs >= 1);
+    pane.pixels = false;
+    let text_lines = pane.frame(35, 30, now);
+    set_cell_override(None);
+    println!("=== TEXT USAGE PAGE 35x30 ({} rows) ===", text_lines.len());
+    for (i, line) in text_lines.iter().enumerate() {
+        println!("{:>2}: {line}", i + 1);
+    }
+    let left_start = text_lines
+        .iter()
+        .position(|l| l.contains("Left:"))
+        .expect("Left line in text frame");
+    let ctx_start = text_lines
+        .iter()
+        .position(|l| l.contains("CTX "))
+        .expect("CTX line in text frame");
+    assert!(
+        ctx_start - left_start <= 2,
+        "Left line wrapped to {} rows (expected <= 2)",
+        ctx_start - left_start
+    );
 }
