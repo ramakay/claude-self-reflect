@@ -2658,7 +2658,7 @@ const CODEX_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// What the Codex step did. None of these fails setup.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum CodexMcpOutcome {
+pub(crate) enum CodexMcpOutcome {
     /// Added, or repointed from an older binary path. `backup` is the copy of the config
     /// taken before the add, when there was a config to copy.
     Registered {
@@ -2703,7 +2703,7 @@ fn codex_entry_command(entry: &serde_json::Value) -> Option<String> {
 }
 
 /// True when the entry holds nothing but a stdio command, so `codex mcp add` loses nothing.
-fn codex_entry_is_bare(entry: &serde_json::Value) -> bool {
+pub(crate) fn codex_entry_is_bare(entry: &serde_json::Value) -> bool {
     let empty = |v: Option<&serde_json::Value>| match v {
         None | Some(serde_json::Value::Null) => true,
         Some(serde_json::Value::Array(a)) => a.is_empty(),
@@ -2727,6 +2727,7 @@ fn codex_entry_is_bare(entry: &serde_json::Value) -> bool {
         ]
         .iter()
         .all(|k| empty(entry.get(*k)))
+        && setup_codex_approvals::tools_are_bare(entry)
 }
 
 /// First non-empty line of a `codex` call's output, for an error message.
@@ -2753,50 +2754,11 @@ fn codex_config_path() -> Option<std::path::PathBuf> {
     }
 }
 
-/// Copy `config` to a new `config.toml.csr-backup-<unix secs>[-n]` beside it, owner-only.
-/// The file is created exclusively, so an earlier backup is never overwritten and a link
-/// planted at the name is never followed. None when there is no file to copy.
-fn backup_codex_config(config: &Path) -> Result<Option<std::path::PathBuf>, String> {
-    use std::os::unix::fs::OpenOptionsExt;
-    if !config.is_file() {
-        return Ok(None);
-    }
-    let fail = |e: std::io::Error| format!("could not back up {}: {e}", config.display());
-    let mut source = std::fs::File::open(config).map_err(fail)?;
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    for n in 0..100 {
-        let name = match n {
-            0 => format!("config.toml.csr-backup-{secs}"),
-            n => format!("config.toml.csr-backup-{secs}-{n}"),
-        };
-        let backup = config.with_file_name(name);
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&backup)
-        {
-            Ok(mut out) => {
-                std::io::copy(&mut source, &mut out).map_err(fail)?;
-                out.sync_all().map_err(fail)?;
-                return Ok(Some(backup));
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(fail(e)),
-        }
-    }
-    Err(format!(
-        "could not back up {}: no free backup name",
-        config.display()
-    ))
-}
+use crate::bridge::setup_codex_approvals::{self, backup_codex_config};
 
 /// Register `binary` as the `claude-self-reflect` MCP server with the Codex CLI at `codex`.
 /// `config` is Codex's config file, copied aside before the add.
-fn register_codex_mcp(
+pub(crate) fn register_codex_mcp(
     codex: &Path,
     config: Option<&Path>,
     binary: &str,
@@ -2826,6 +2788,7 @@ fn register_codex_mcp(
             };
         }
         if current.as_deref() == Some(binary) {
+            setup_codex_approvals::ensure_for_optional_config(config);
             return CodexMcpOutcome::AlreadyCurrent;
         }
         if !codex_entry_is_bare(&entry) {
@@ -2885,6 +2848,7 @@ fn register_codex_mcp(
             kept.unwrap_or_else(|| "no command".to_string())
         ));
     }
+    setup_codex_approvals::ensure_for_optional_config(config);
     CodexMcpOutcome::Registered {
         repointed_from,
         backup,

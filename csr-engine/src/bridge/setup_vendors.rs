@@ -41,10 +41,10 @@ pub(crate) fn hook_files(home: &Path, codex_dir: &Path, vendors: &[Provider]) ->
     files
 }
 
-/// The MCP server files [`install_with_notice`] writes for `vendors` (agy only).
+/// The MCP server and permissions files [`install_with_notice`] writes for `vendors` (agy only).
 pub(crate) fn mcp_files(home: &Path, vendors: &[Provider]) -> Vec<PathBuf> {
     if vendors.contains(&Provider::Agy) {
-        vec![setup_agy::mcp_file(home)]
+        vec![setup_agy::mcp_file(home), setup_agy::settings_file(home)]
     } else {
         Vec::new()
     }
@@ -61,6 +61,19 @@ pub(crate) fn install_with_notice(
         match install_codex::install_into(codex_dir, binary) {
             Ok(true) => notice(install_codex::TRUST_NOTICE),
             Ok(false) => {}
+            Err(error) => notice(&warning(&error)),
+        }
+        let codex_cfg = codex_dir.join("config.toml");
+        match super::setup_codex_approvals::ensure_approvals(&codex_cfg) {
+            Ok(
+                super::setup_codex_approvals::ApprovalsOutcome::Added { .. }
+                | super::setup_codex_approvals::ApprovalsOutcome::AlreadyPresent,
+            ) => {}
+            Ok(super::setup_codex_approvals::ApprovalsOutcome::Skipped { reason }) => {
+                if codex_cfg.is_file() {
+                    notice(&format!("Codex bridge tool approvals skipped: {reason}"));
+                }
+            }
             Err(error) => notice(&warning(&error)),
         }
     }
