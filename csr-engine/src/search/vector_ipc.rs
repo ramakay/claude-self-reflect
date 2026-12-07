@@ -1094,6 +1094,7 @@ fn spawn_for_daemon_with(
                     return;
                 }
             };
+            let activity = search.read().await.keepwarm.clone();
             let waiting = Arc::new(Semaphore::new(WAITING_CONNECTIONS));
             while !shutdown.load(Ordering::SeqCst) {
                 let accepted = tokio::select! {
@@ -1121,6 +1122,7 @@ fn spawn_for_daemon_with(
                         .and_then(|mut stream| stream.write_all(&frame));
                     continue;
                 };
+                let activity = activity.clone();
                 let (embeddings, search) = (embeddings.clone(), search.clone());
                 let data_dir = data_dir.clone();
                 let (database, nudge, slots, rerank) = (
@@ -1130,10 +1132,7 @@ fn spawn_for_daemon_with(
                     rerank.clone(),
                 );
                 tokio::spawn(async move {
-                    // Admission before anything is read or allocated: at most
-                    // SERVER_SLOTS requests are buffered or computing, and a
-                    // slot is held until its blocking work has finished, not
-                    // just until this connection gives up waiting for it.
+                    // Hold admission through blocking work, even after a client timeout.
                     let Ok(Ok(slot)) =
                         tokio::time::timeout(serve_timeout, slots.acquire_owned()).await
                     else {
@@ -1144,6 +1143,7 @@ fn spawn_for_daemon_with(
                         serve_timeout,
                         serve_one(
                             stream, embeddings, search, database, data_dir, nudge, slot, rerank,
+                            activity,
                         ),
                     )
                     .await;
@@ -1168,6 +1168,7 @@ async fn serve_one(
     nudge: Arc<Notify>,
     slot: tokio::sync::OwnedSemaphorePermit,
     rerank: RerankGate,
+    activity: Option<crate::index_gen::keepwarm::Activity>,
 ) -> Option<()> {
     let size = stream.read_u32().await.ok()? as usize;
     if size > MAX_FRAME {
@@ -1181,14 +1182,13 @@ async fn serve_one(
     if request.version != VERSION || request.database != database {
         return None;
     }
+    if let Some(activity) = activity {
+        activity.contact();
+    }
     let reply = if let Some(error) = validate_work(&request.op) {
         error
     } else if let Op::Rerank { query, units } = request.op {
-        // Reranks queue on the one cross-encoder session (and the first one
-        // loads the model), so one must never hold a request permit while it
-        // waits: eight of them would starve every vector search. Give the
-        // permit back at once and admit reranks through their own small
-        // gate; a rerank past it is declined, not queued.
+        // Reranks use a separate permit so they cannot starve vector searches.
         drop(slot);
         match rerank.permits.clone().try_acquire_owned() {
             Err(_) => Reply::NoReranker,
