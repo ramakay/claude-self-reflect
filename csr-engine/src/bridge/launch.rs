@@ -1054,7 +1054,7 @@ pub fn supervise(keep: &Path, id: &str, message: Option<String>) -> Result<()> {
     gates::passed(&r.before)?;
     super::api_lane::room_for(&c, lane, &names, store::now_secs())?;
     if let Some(budget) = &mut r.budget {
-        budget.prepare(keep, &c, lane, r.provider, &r.model)?;
+        budget.prepare(keep, &c, lane, r.provider, &r.model, &r.before)?;
     }
     settings(&c, &r)?;
     let prompt = match message {

@@ -76,20 +76,52 @@ fn read(keep: &Path, group: &str, max_age_secs: u64, now: f64) -> Option<Sample>
     })
 }
 
-/// The launch baseline: a fresh reading, else the newest reading in the same weekly window.
+fn command_gate_passed(config: &Config, lane: &Lane, before: &[gates::Reading]) -> bool {
+    let mut saw_command = false;
+    for reading in before {
+        if !lane.gates.iter().any(|name| name == &reading.name) {
+            continue;
+        }
+        if !matches!(config.gates.get(&reading.name), Some(Gate::Command { .. })) {
+            continue;
+        }
+        if reading.blocked || reading.message == "gate unknown" {
+            return false;
+        }
+        saw_command = true;
+    }
+    saw_command
+}
+
+/// The launch baseline: a fresh reading (which may omit `resets`, as in 10.1.4), else the newest
+/// reading within `WEEK_SECS` that has a known future reset time (`resets > now`) and only when a
+/// command gate on the lane confirmed the meter in this launch's `before` readings.
 /// Codex writes a reading only when it takes a turn, so after an hour idle no fresh reading
-/// exists, which is exactly when Codex is free to use. Within one window the percent left
-/// only falls, so a stale baseline can stop a run early, never late. `read` already drops a
-/// reading whose reset has passed. The bool is true when the baseline is stale.
+/// exists, which is exactly when Codex is free to use. Within one window the percent left only
+/// falls, so a stale baseline can stop a run early, never late. `read` accepts `resets: None`, so
+/// the stale fallback explicitly requires `resets.is_some_and(|reset| reset > now)`.
+/// The bool is true when the baseline is stale.
 fn baseline_reading(
     keep: &Path,
     group: &str,
     max_age_secs: u64,
     now: f64,
-) -> Option<(Sample, bool)> {
-    read(keep, group, max_age_secs, now)
-        .map(|sample| (sample, false))
-        .or_else(|| read(keep, group, WEEK_SECS, now).map(|sample| (sample, true)))
+    meter_confirmed: bool,
+) -> Result<(Sample, bool)> {
+    if let Some(sample) = read(keep, group, max_age_secs, now) {
+        return Ok((sample, false));
+    }
+    if let Some(sample) = read(keep, group, WEEK_SECS, now)
+        .filter(|sample| sample.resets.is_some_and(|reset| reset > now))
+    {
+        anyhow::ensure!(
+            meter_confirmed,
+            "budget baseline unavailable for {group}: the newest reading is {:.0} min old and no usage gate confirmed the meter",
+            (now - sample.at) / 60.
+        );
+        return Ok((sample, true));
+    }
+    anyhow::bail!("budget baseline unavailable for {group}")
 }
 
 impl Budget {
@@ -107,8 +139,27 @@ impl Budget {
         lane: &Lane,
         provider: Provider,
         model: &str,
+        before: &[gates::Reading],
     ) -> Result<()> {
-        let now = store::now_secs();
+        self.prepare_at(
+            keep,
+            config,
+            lane,
+            (provider, model),
+            before,
+            store::now_secs(),
+        )
+    }
+
+    fn prepare_at(
+        &mut self,
+        keep: &Path,
+        config: &Config,
+        lane: &Lane,
+        (provider, model): (Provider, &str),
+        before: &[gates::Reading],
+        now: f64,
+    ) -> Result<()> {
         if let Some(baseline) = &mut self.baseline {
             if let Some(sample) = read(keep, &baseline.group, baseline.max_age_secs, now) {
                 baseline.observe(sample);
@@ -137,8 +188,8 @@ impl Budget {
             })
             .min()
             .unwrap_or(DEFAULT_MAX_AGE_SECS);
-        let (before, stale) = baseline_reading(keep, group, max_age_secs, now)
-            .with_context(|| format!("budget baseline unavailable for {group}"))?;
+        let meter_confirmed = command_gate_passed(config, lane, before);
+        let (before, stale) = baseline_reading(keep, group, max_age_secs, now, meter_confirmed)?;
         if stale {
             tracing::info!(
                 "budget baseline for {group} is {:.0} min old (no fresh reading)",
@@ -256,23 +307,73 @@ mod tests {
     // same code for every group.
     const NOW: f64 = 2_000_000_000.;
 
-    fn keep_with_reading(at: f64, left: f64, resets: f64) -> tempfile::TempDir {
+    fn keep_with_optional_reset(at: f64, left: f64, resets: Option<f64>) -> tempfile::TempDir {
         let keep = tempfile::tempdir().unwrap();
+        let mut bucket = serde_json::json!({
+            "window": "weekly",
+            "left": left,
+        });
+        if let Some(reset) = resets {
+            bucket["resets"] = serde_json::json!(reset);
+        }
         let doc = serde_json::json!({
             "at": at,
-            "groups": [{"name": AGY_GEMINI, "buckets": [
-                {"window": "weekly", "left": left, "resets": resets}
-            ]}]
+            "groups": [{"name": AGY_GEMINI, "buckets": [bucket]}]
         });
         std::fs::write(keep.path().join("agy-usage.json"), doc.to_string()).unwrap();
         keep
+    }
+
+    fn keep_with_reading(at: f64, left: f64, resets: f64) -> tempfile::TempDir {
+        keep_with_optional_reset(at, left, Some(resets))
+    }
+
+    fn test_config(gates_toml: &str, lane_provider: &str, lane_gates: &[&str]) -> Config {
+        let gates_list = lane_gates
+            .iter()
+            .map(|g| format!("\"{g}\""))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let raw = format!(
+            r#"schema = 1
+[defaults]
+timezone = "America/Los_Angeles"
+watch_poll_secs = 1
+[safety]
+forbid_args = []
+forbid_grants = []
+deny = []
+agy_workdir_without_env = false
+one_implementer_per_worktree = true
+stop_only_own_pid = true
+max_live_runs = 4
+{gates_toml}
+[lanes.test]
+provider = "{lane_provider}"
+binary = "/usr/bin/true"
+gates = [{gates_list}]
+kit = "test"
+max_live = 1
+"#
+        );
+        toml::from_str(&raw).unwrap()
+    }
+
+    fn cmd_reading(name: &str, blocked: bool, message: &str) -> gates::Reading {
+        gates::Reading {
+            name: name.into(),
+            at: "2026-12-06 10:00:00 PST".into(),
+            message: message.into(),
+            blocked,
+            observed: None,
+        }
     }
 
     #[test]
     fn budget2_a_two_hour_old_reading_in_the_same_window_is_a_stale_baseline() {
         let keep = keep_with_reading(NOW - 7200., 0.6, NOW + 86_400.);
         let (sample, stale) =
-            baseline_reading(keep.path(), AGY_GEMINI, DEFAULT_MAX_AGE_SECS, NOW).unwrap();
+            baseline_reading(keep.path(), AGY_GEMINI, DEFAULT_MAX_AGE_SECS, NOW, true).unwrap();
         assert!(stale);
         assert_eq!(sample.at, NOW - 7200.);
         assert_eq!(sample.left, 60.);
@@ -281,14 +382,19 @@ mod tests {
     #[test]
     fn budget2_a_reading_from_the_previous_window_gives_no_baseline() {
         let keep = keep_with_reading(NOW - 7200., 0.6, NOW - 60.);
-        assert!(baseline_reading(keep.path(), AGY_GEMINI, DEFAULT_MAX_AGE_SECS, NOW).is_none());
+        let err =
+            baseline_reading(keep.path(), AGY_GEMINI, DEFAULT_MAX_AGE_SECS, NOW, true).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!("budget baseline unavailable for {AGY_GEMINI}")
+        );
     }
 
     #[test]
     fn budget2_a_fresh_reading_is_used_as_is() {
         let keep = keep_with_reading(NOW - 600., 0.6, NOW + 86_400.);
         let (sample, stale) =
-            baseline_reading(keep.path(), AGY_GEMINI, DEFAULT_MAX_AGE_SECS, NOW).unwrap();
+            baseline_reading(keep.path(), AGY_GEMINI, DEFAULT_MAX_AGE_SECS, NOW, false).unwrap();
         assert!(!stale);
         assert_eq!(sample.at, NOW - 600.);
     }
@@ -296,6 +402,294 @@ mod tests {
     #[test]
     fn budget2_no_reading_gives_no_baseline() {
         let keep = tempfile::tempdir().unwrap();
-        assert!(baseline_reading(keep.path(), AGY_GEMINI, DEFAULT_MAX_AGE_SECS, NOW).is_none());
+        let err =
+            baseline_reading(keep.path(), AGY_GEMINI, DEFAULT_MAX_AGE_SECS, NOW, true).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!("budget baseline unavailable for {AGY_GEMINI}")
+        );
+    }
+
+    #[test]
+    fn budget3_old_reading_without_reset_gives_no_baseline() {
+        let old_keep = keep_with_optional_reset(NOW - 7200., 0.6, None);
+        let err = baseline_reading(old_keep.path(), AGY_GEMINI, DEFAULT_MAX_AGE_SECS, NOW, true)
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!("budget baseline unavailable for {AGY_GEMINI}")
+        );
+
+        let fresh_keep = keep_with_optional_reset(NOW - 600., 0.6, None);
+        let (sample, stale) = baseline_reading(
+            fresh_keep.path(),
+            AGY_GEMINI,
+            DEFAULT_MAX_AGE_SECS,
+            NOW,
+            false,
+        )
+        .unwrap();
+        assert!(!stale);
+        assert_eq!(sample.resets, None);
+        assert_eq!(sample.at, NOW - 600.);
+    }
+
+    #[test]
+    fn budget3_old_reading_with_future_reset_and_passing_command_gate_takes_stale_baseline() {
+        let config = test_config(
+            r#"[gates.codex-quota]
+kind = "command"
+argv = ["/bin/true"]
+block_exit = 75
+unknown_exit = 69
+on_unknown = "warn"
+when = ["before"]"#,
+            "agy",
+            &["codex-quota"],
+        );
+        let lane = &config.lanes["test"];
+        let keep = keep_with_reading(NOW - 7200., 0.6, NOW + 86_400.);
+        let before = vec![cmd_reading("codex-quota", false, "40% used")];
+        assert!(command_gate_passed(&config, lane, &before));
+
+        let (sample, stale) =
+            baseline_reading(keep.path(), AGY_GEMINI, DEFAULT_MAX_AGE_SECS, NOW, true).unwrap();
+        assert!(stale);
+        assert_eq!(sample.at, NOW - 7200.);
+        assert_eq!(sample.left, 60.);
+
+        let mut budget = Budget::new(10.);
+        budget
+            .prepare_at(
+                keep.path(),
+                &config,
+                lane,
+                (Provider::Agy, "gemini-4-neon-high"),
+                &before,
+                NOW,
+            )
+            .unwrap();
+        let baseline = budget.baseline.unwrap();
+        assert_eq!(baseline.before.at, NOW - 7200.);
+        assert_eq!(baseline.before.left, 60.);
+    }
+
+    #[test]
+    fn budget3_old_reading_with_unknown_command_gate_is_refused() {
+        let config = test_config(
+            r#"[gates.codex-quota]
+kind = "command"
+argv = ["/bin/true"]
+block_exit = 75
+unknown_exit = 69
+on_unknown = "warn"
+when = ["before"]"#,
+            "agy",
+            &["codex-quota"],
+        );
+        let lane = &config.lanes["test"];
+        let keep = keep_with_reading(NOW - 7200., 0.6, NOW + 86_400.);
+        let before = vec![cmd_reading("codex-quota", false, "gate unknown")];
+
+        let mut budget = Budget::new(10.);
+        let err = budget
+            .prepare_at(
+                keep.path(),
+                &config,
+                lane,
+                (Provider::Agy, "gemini-4-neon-high"),
+                &before,
+                NOW,
+            )
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "budget baseline unavailable for {AGY_GEMINI}: the newest reading is 120 min old and no usage gate confirmed the meter"
+            )
+        );
+    }
+
+    #[test]
+    fn budget3_old_reading_with_no_command_gate_on_lane_is_refused() {
+        let config = test_config(
+            r#"[gates.lead-quota]
+kind = "command"
+argv = ["/bin/true"]
+block_exit = 75
+unknown_exit = 69
+on_unknown = "warn"
+when = ["before"]"#,
+            "agy",
+            &[],
+        );
+        let lane = &config.lanes["test"];
+        let keep = keep_with_reading(NOW - 7200., 0.6, NOW + 86_400.);
+
+        for before in [
+            Vec::new(),
+            vec![cmd_reading("lead-quota", false, "40% used")],
+        ] {
+            let mut budget = Budget::new(10.);
+            let err = budget
+                .prepare_at(
+                    keep.path(),
+                    &config,
+                    lane,
+                    (Provider::Agy, "gemini-4-neon-high"),
+                    &before,
+                    NOW,
+                )
+                .unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                format!(
+                    "budget baseline unavailable for {AGY_GEMINI}: the newest reading is 120 min old and no usage gate confirmed the meter"
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn budget3_fresh_reading_with_unknown_command_gate_prepares_as_in_10_1_4() {
+        let config = test_config(
+            r#"[gates.codex-quota]
+kind = "command"
+argv = ["/bin/true"]
+block_exit = 75
+unknown_exit = 69
+on_unknown = "warn"
+when = ["before"]"#,
+            "agy",
+            &["codex-quota"],
+        );
+        let lane = &config.lanes["test"];
+        let keep = keep_with_reading(NOW - 600., 0.6, NOW + 86_400.);
+        let before = vec![cmd_reading("codex-quota", false, "gate unknown")];
+
+        let mut budget = Budget::new(10.);
+        budget
+            .prepare_at(
+                keep.path(),
+                &config,
+                lane,
+                (Provider::Agy, "gemini-4-neon-high"),
+                &before,
+                NOW,
+            )
+            .unwrap();
+        let baseline = budget.baseline.unwrap();
+        assert_eq!(baseline.before.at, NOW - 600.);
+        assert_eq!(baseline.before.left, 60.);
+    }
+
+    #[test]
+    fn budget3_codex_rollout_fixture_through_budget_prepare() {
+        static CODEX_HOME_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        struct CodexHomeGuard(Option<std::ffi::OsString>);
+        impl Drop for CodexHomeGuard {
+            fn drop(&mut self) {
+                match self.0.take() {
+                    Some(prev) => std::env::set_var("CODEX_HOME", prev),
+                    None => std::env::remove_var("CODEX_HOME"),
+                }
+            }
+        }
+
+        let _lock = CODEX_HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = CodexHomeGuard(std::env::var_os("CODEX_HOME"));
+
+        let codex_home = tempfile::tempdir().unwrap();
+        let sessions = codex_home.path().join("sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+        let rollout = sessions.join("rollout-budget.jsonl");
+        std::env::set_var("CODEX_HOME", codex_home.path());
+
+        let now = store::now_secs();
+        let at = now - 7200.;
+        let reset = now + 86_400.;
+        let write_rollout = |resets_at: Option<f64>| {
+            let mut secondary = serde_json::json!({
+                "window_minutes": 10080,
+                "used_percent": 40.0,
+            });
+            if let Some(r) = resets_at {
+                secondary["resets_at"] = serde_json::json!(r);
+            }
+            let event = serde_json::json!({
+                "type": "event_msg",
+                "timestamp": at,
+                "payload": {
+                    "type": "token_count",
+                    "rate_limits": {
+                        "limit_id": "codex",
+                        "secondary": secondary,
+                    }
+                }
+            });
+            std::fs::write(&rollout, format!("{event}\n")).unwrap();
+        };
+        write_rollout(Some(reset));
+
+        let config = test_config(
+            r#"[gates.codex-quota]
+kind = "command"
+argv = ["/bin/true"]
+block_exit = 75
+unknown_exit = 69
+on_unknown = "warn"
+when = ["before"]"#,
+            "codex",
+            &["codex-quota"],
+        );
+        let lane = &config.lanes["test"];
+        let keep = tempfile::tempdir().unwrap();
+
+        let mut ok_budget = Budget::new(10.);
+        ok_budget
+            .prepare(
+                keep.path(),
+                &config,
+                lane,
+                Provider::Codex,
+                "gpt-5.4",
+                &[cmd_reading("codex-quota", false, "40% used")],
+            )
+            .unwrap();
+        let baseline = ok_budget.baseline.unwrap();
+        assert_eq!(baseline.group, "Codex");
+        assert!((baseline.before.left - 60.).abs() < 1e-6);
+        assert!((baseline.before.at - at).abs() < 1e-6);
+        assert_eq!(baseline.before.resets, Some(reset));
+
+        let mut unknown_budget = Budget::new(10.);
+        let err = unknown_budget
+            .prepare(
+                keep.path(),
+                &config,
+                lane,
+                Provider::Codex,
+                "gpt-5.4",
+                &[cmd_reading("codex-quota", false, "gate unknown")],
+            )
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "budget baseline unavailable for Codex: the newest reading is 120 min old and no usage gate confirmed the meter"
+        );
+
+        write_rollout(None);
+        let mut missing_reset_budget = Budget::new(10.);
+        let err = missing_reset_budget
+            .prepare(
+                keep.path(),
+                &config,
+                lane,
+                Provider::Codex,
+                "gpt-5.4",
+                &[cmd_reading("codex-quota", false, "40% used")],
+            )
+            .unwrap_err();
+        assert_eq!(err.to_string(), "budget baseline unavailable for Codex");
     }
 }
