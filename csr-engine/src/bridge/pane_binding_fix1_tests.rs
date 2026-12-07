@@ -124,6 +124,7 @@ struct Fix1bHerdr {
     not_running: HashSet<PathBuf>,
     raw_agent_list: HashMap<PathBuf, String>,
     sleep_per_call: Option<Duration>,
+    sleep_by_socket: HashMap<PathBuf, Duration>,
     agent_get_override: Option<Value>,
     on_agent_list: Mutex<Option<Box<dyn FnMut() + Send>>>,
     on_agent_get: Mutex<Option<Box<dyn FnMut() + Send>>>,
@@ -171,6 +172,13 @@ impl Fix1bHerdr {
 
     fn with_sleep_per_call(mut self, delay: Duration) -> Self {
         self.sleep_per_call = Some(delay);
+        self
+    }
+
+    fn with_slow_socket(mut self, socket: &str, delay: Duration) -> Self {
+        let s = sock(socket);
+        self.sockets.push(s.clone());
+        self.sleep_by_socket.insert(s, delay);
         self
     }
 
@@ -261,15 +269,21 @@ impl Herdr for Fix1bHerdr {
     }
 
     fn run_checked(&self, socket: &Path, args: &[&str], timeout: Duration) -> HerdrOutput {
-        if let Some(delay) = self.sleep_per_call {
-            if delay > timeout {
-                std::thread::sleep(timeout);
+        let cap = timeout.min(HERDR_READ);
+        if cap.is_zero() {
+            return HerdrOutput::Failed;
+        }
+        if let Some(delay) = self
+            .sleep_by_socket
+            .get(socket)
+            .copied()
+            .or(self.sleep_per_call)
+        {
+            if delay > cap {
+                std::thread::sleep(cap);
                 return HerdrOutput::Failed;
             }
             std::thread::sleep(delay);
-        }
-        if timeout.is_zero() {
-            return HerdrOutput::Failed;
         }
         if self.not_running.contains(socket) {
             self.asked.lock().unwrap().push(args.join(" "));
@@ -1834,16 +1848,28 @@ fn test_fix2_6_bind_ignores_not_running_socket_and_fails_closed_on_timeout() {
     assert_eq!(bound.socket, sock("live"));
     assert_eq!(bound.pane_id, "w5:p1");
 
-    let rig2 = Rig::new(&["codex-t"]);
+    let rig2 = Rig::new(&["codex-t", "codex-existing"]);
+    let cwd2 = rig2.repo_str();
+    let existing = CodexPaneBinding {
+        session: "codex-existing".into(),
+        socket: sock("live"),
+        pane_id: "w5:p2".into(),
+        terminal_id: "term_w5_p2".into(),
+        terminal_title: "Work".into(),
+        cwd: cwd2.clone(),
+        bound_at: 90.,
+    };
+    pane_binding::bind(&rig2.db, &existing).unwrap();
+
     let timeout_herdr = Fix1bHerdr::default()
-        .with_sleep_per_call(Duration::from_millis(200))
+        .with_slow_socket("slow", Duration::from_secs(5))
         .with(
             "live",
             vec![codex_pane_with_id(
                 "w5:p2",
                 "w5:t2",
                 "term_w5_p2",
-                &rig2.repo_str(),
+                &cwd2,
                 Some("Work"),
                 "idle",
                 false,
@@ -1855,10 +1881,14 @@ fn test_fix2_6_bind_ignores_not_running_socket_and_fails_closed_on_timeout() {
         "codex-t",
         &timeout_herdr,
         102.,
-        Instant::now() + Duration::from_millis(40),
+        Instant::now() + HOOK_HERDR_BUDGET,
     );
     assert!(!ok);
     assert_eq!(pane_binding::get(&rig2.db, "codex-t").unwrap(), None);
+    assert_eq!(
+        pane_binding::get(&rig2.db, "codex-existing").unwrap(),
+        Some(existing)
+    );
 }
 
 /// Fix 2 Test 7: `classify_herdr_output` checks stderr then stdout on non-zero exit and
@@ -1892,7 +1922,20 @@ fn test_fix2_7_classify_herdr_output_requires_exact_server_not_running_json() {
         HerdrOutput::Failed
     );
     assert_eq!(
+        classify_herdr_output(&make_out(1, dead_json, other_code)),
+        HerdrOutput::Failed
+    );
+    assert_eq!(
         classify_herdr_output(&make_out(1, b"", b"error: server_not_running")),
+        HerdrOutput::Failed
+    );
+    assert_eq!(
+        classify_herdr_output(&make_out(1, b"", &[0xff, 0xfe, 0x80, b'{'])),
+        HerdrOutput::Failed
+    );
+    let big_stderr = vec![b'x'; 1024 * 1024];
+    assert_eq!(
+        classify_herdr_output(&make_out(1, b"", &big_stderr)),
         HerdrOutput::Failed
     );
     assert_eq!(
