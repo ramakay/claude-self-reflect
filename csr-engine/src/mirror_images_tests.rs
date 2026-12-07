@@ -5,6 +5,10 @@ use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
+use super::fixtures::{
+    fake_google_key, jpeg_with_comments, large_gif, make_jpeg, make_png, make_webp, GIF,
+    ONE_PIXEL_DQT_JPEG,
+};
 use super::{parse_keep_images, strip_line, KeepImagesForTest};
 
 const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -24,25 +28,6 @@ fn pad_b64(prefix: &str, total_len: usize, suffix: &str) -> String {
     out
 }
 
-fn make_png(total_len: usize) -> String {
-    pad_b64(PNG_HEADER, total_len, "")
-}
-
-fn make_jpeg(total_len: usize) -> String {
-    pad_b64(JPEG_HEADER, total_len, "")
-}
-
-fn make_gif(total_len: usize) -> String {
-    pad_b64(GIF_HEADER, total_len, "")
-}
-
-fn make_webp(total_len: usize) -> String {
-    let prefix = STANDARD.encode(b"RIFF\x24\x00\x00\x00WEBP");
-    assert!(prefix.starts_with("UklGR"));
-    assert_eq!(prefix.len(), 16);
-    pad_b64(&prefix, total_len, "")
-}
-
 fn make_riff_wave(total_len: usize) -> String {
     let prefix = STANDARD.encode(b"RIFF\x24\x00\x00\x00WAVE");
     assert!(prefix.starts_with("UklGR"));
@@ -56,10 +41,6 @@ fn expected_marker(format: &str, payload: &str) -> String {
         "[image omitted by Self-Reflect: {format} {} base64 chars sha256 {hex}]",
         payload.len()
     )
-}
-
-fn fake_google_key() -> String {
-    format!("{}{}", "AIza", "B".repeat(35))
 }
 
 fn fake_github_token() -> String {
@@ -99,7 +80,7 @@ fn test_1_claude_image_block_keeps_structure_and_replaces_data() {
     assert_eq!(block["source"]["data"], expected_marker("png", &png));
 
     // Additional supported formats: GIF and WebP, while RIFF+WAVE is ignored.
-    let gif = make_gif(1400);
+    let gif = large_gif(GIF, 1400);
     let webp = make_webp(1600);
     let wave = make_riff_wave(1600);
     let extra_line = json!({
@@ -171,13 +152,15 @@ fn test_3_line_without_image_returns_borrowed_byte_identical() {
 
 #[test]
 fn test_4_short_run_1023_and_prefix_mention_unchanged() {
-    let short_png = make_png(1023);
+    let short_png = make_png(1024)[..1023].to_owned();
     let line_1023 = json!({"data": short_png}).to_string();
     let out_1023 = strip_line(line_1023.as_bytes());
     assert!(matches!(out_1023, Cow::Borrowed(_)));
     assert_eq!(out_1023.as_ref(), line_1023.as_bytes());
 
-    let exact_padded = pad_b64(PNG_HEADER, 1024, "==");
+    let exact_padded = make_png(1024);
+    assert_eq!(exact_padded.len(), 1024);
+    assert!(exact_padded.ends_with("=="));
     let line_1024 = json!({"data": exact_padded}).to_string();
     let out_1024 = strip_line(line_1024.as_bytes());
     let parsed_1024: Value = serde_json::from_slice(&out_1024).unwrap();
@@ -209,9 +192,8 @@ fn test_5_idempotent() {
 #[test]
 fn test_6_google_api_key_pattern_in_image_not_redacted_through_scrub_lines() {
     let key_pattern = fake_google_key();
-    let mut payload = make_png(1200);
-    payload.push_str(&key_pattern);
-    payload.push_str(&pad_b64("AAAA", 1000, ""));
+    let payload = make_png(2200);
+    assert!(payload.contains(&key_pattern));
     let line = json!({
         "type": "user",
         "message": {
@@ -283,8 +265,8 @@ fn test_8_kill_switch_restores_10_1_4_behavior() {
     assert!(!parse_keep_images("false"));
     assert!(!parse_keep_images(""));
 
-    let mut payload = make_png(1200);
-    payload.push_str(&fake_google_key());
+    let payload = make_png(1200);
+    assert!(payload.contains(&fake_google_key()));
     let line = json!({
         "type": "user",
         "message": {
@@ -319,8 +301,8 @@ fn test_8_kill_switch_restores_10_1_4_behavior() {
 #[test]
 fn test_9_three_mixed_images_in_one_line() {
     let png1 = make_png(1500);
-    let jpeg = pad_b64(JPEG_HEADER, 2048, "=");
-    let png2 = pad_b64(PNG_HEADER, 3000, "==");
+    let jpeg = make_jpeg(2048);
+    let png2 = make_png(3000);
     let line = json!({
         "type": "user",
         "message": {
@@ -453,8 +435,8 @@ fn test_11_generated_valid_json_lines_stay_valid_json() {
 
 #[test]
 fn agent_transcripts_write_mirror_row_strips_codex_image_before_scrub() {
-    let mut payload = make_jpeg(1200);
-    payload.push_str(&fake_google_key());
+    let payload = super::fixtures::jpeg_with_key(1200);
+    assert!(payload.contains(&fake_google_key()));
     let inner = json!({
         "status": "ok",
         "image": format!("data:image/jpeg;base64,{payload}")
@@ -539,28 +521,20 @@ fn long_base64_with_invalid_image_headers_is_preserved() {
 
 #[test]
 fn padded_one_pixel_images_use_the_existing_marker() {
-    // Complete 1x1 images. Pad after the image so the encoded run crosses
-    // the threshold without changing the header or pixel data.
-    let jfif = STANDARD.encode(one_pixel_jpeg_with_segment(
-        0xe0,
-        b"JFIF\0\x01\x01\0\0\x01\0\x01\0\0",
-    ));
-    for (format, encoded) in [
-        ("jpeg", jfif.as_str()),
-        ("png", "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAADUlEQVR4AQECAP3/AAAAAgABfgUN0gAAAABJRU5ErkJggg=="),
-        ("gif", "R0lGODdhAQABAIAAAAAAAP///ywAAAAAAQABAAACAkQBADs="),
-        ("gif", "R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAkQBADs="),
-        ("webp", "UklGRiIAAABXRUJQVlA4IBYAAAAwAQCdASoBAAEADsD+JaQAA3AAAAAA"),
+    for (format, payload) in [
+        ("jpeg", make_jpeg(1200)),
+        ("png", make_png(1200)),
+        (
+            "gif",
+            large_gif("R0lGODdhAQABAIAAAAAAAP///ywAAAAAAQABAAACAkQBADs=", 1200),
+        ),
+        ("gif", large_gif(GIF, 1200)),
+        ("webp", make_webp(1200)),
     ] {
-        let mut bytes = STANDARD.decode(encoded).unwrap();
-        bytes.resize(900, 0);
-        let payload = STANDARD.encode(bytes);
         let marker = expected_marker(format, &payload);
         assert_eq!(strip_line(payload.as_bytes()).as_ref(), marker.as_bytes());
     }
 }
-
-const ONE_PIXEL_DQT_JPEG: &str = "/9j/2wBDAAEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQH/wAALCAABAAEBAREA/8QAJgABAAAAAAAAAAAAAAAAAAAAABABAAAAAAAAAAAAAAAAAAAAAP/aAAgBAQAAPwA//9k=";
 
 fn one_pixel_jpeg_with_segment(marker: u8, payload: &[u8]) -> Vec<u8> {
     let base = STANDARD.decode(ONE_PIXEL_DQT_JPEG).unwrap();
@@ -571,9 +545,8 @@ fn one_pixel_jpeg_with_segment(marker: u8, payload: &[u8]) -> Vec<u8> {
     jpeg
 }
 
-fn padded_payload(mut bytes: Vec<u8>) -> String {
-    bytes.resize(900, 0);
-    STANDARD.encode(bytes)
+fn padded_payload(bytes: Vec<u8>) -> String {
+    STANDARD.encode(jpeg_with_comments(&bytes, 900))
 }
 
 fn assert_borrowed_run(run: &str) {
@@ -620,13 +593,216 @@ fn jpeg_tags_must_fit_the_declared_first_segment() {
         (0xe0, b"JFXX\0\x13\x01\x01\0\0\0", 7),
         (0xe0, b"JFIF\0\x01\x01\0\0\x01\0\x01\0\0", 7),
     ] {
-        let mut bytes = one_pixel_jpeg_with_segment(marker, data);
-        let payload = padded_payload(bytes.clone());
+        let mut bytes = jpeg_with_comments(&one_pixel_jpeg_with_segment(marker, data), 900);
+        let payload = STANDARD.encode(&bytes);
         assert_eq!(
             strip_line(payload.as_bytes()).as_ref(),
             expected_marker("jpeg", &payload).as_bytes()
         );
         bytes[4..6].copy_from_slice(&(min_len - 1).to_be_bytes());
-        assert_borrowed_run(&padded_payload(bytes));
+        assert_borrowed_run(&STANDARD.encode(bytes));
     }
+}
+
+#[test]
+fn incomplete_runs_from_transcripts_stay_borrowed() {
+    let full = make_png(4000);
+    let mut nonimage = b"GIF89a".to_vec();
+    nonimage.resize(900, b'Q');
+    let samples = [
+        format!("{GIF_HEADER}{}", "A".repeat(1017)),
+        format!("{PNG_HEADER}{}", "A".repeat(1001)),
+        full[..2000].to_owned(),
+        STANDARD.encode(nonimage),
+    ];
+    let replaced: Vec<_> = samples
+        .iter()
+        .enumerate()
+        .filter_map(|(i, run)| {
+            (!matches!(strip_line(run.as_bytes()), Cow::Borrowed(b) if b == run.as_bytes()))
+                .then_some(i)
+        })
+        .collect();
+    assert!(replaced.is_empty(), "replaced examples {replaced:?}");
+}
+
+fn check_complete_and_damaged(format: &str, run: String, length_byte: usize) {
+    assert_eq!(
+        strip_line(run.as_bytes()).as_ref(),
+        expected_marker(format, &run).as_bytes()
+    );
+    let mut bytes = STANDARD.decode(&run).unwrap();
+    let truncated = STANDARD.encode(&bytes[..bytes.len() - 10]);
+    bytes[length_byte] ^= 0x80;
+    let corrupt = STANDARD.encode(&bytes);
+    let mut missing = run.clone();
+    missing.drain(500..503);
+    let trailing = format!("{run}AAA=");
+    let mut extra = STANDARD.decode(&run).unwrap();
+    extra.push(0);
+    let suffix = STANDARD.encode(extra);
+    let mut replaced = Vec::new();
+    for (case, value) in [
+        ("truncated", truncated),
+        ("length", corrupt),
+        ("base64 deletion", missing),
+        ("appended quartet", trailing),
+        ("trailing byte", suffix),
+    ] {
+        assert!(value.len() >= 1024);
+        if !matches!(strip_line(value.as_bytes()), Cow::Borrowed(b) if b == value.as_bytes()) {
+            replaced.push(case);
+        }
+    }
+    assert!(replaced.is_empty(), "{format} replaced {replaced:?}");
+}
+
+#[test]
+fn incomplete_png() {
+    check_complete_and_damaged("png", make_png(2400), 33);
+}
+
+#[test]
+fn incomplete_jpeg() {
+    check_complete_and_damaged("jpeg", make_jpeg(2400), 22);
+}
+
+#[test]
+fn incomplete_gif() {
+    let run = large_gif(GIF, 2400);
+    let first_comment_length = STANDARD.decode(GIF).unwrap().len() + 1;
+    check_complete_and_damaged("gif", run, first_comment_length);
+}
+
+#[test]
+fn incomplete_webp() {
+    check_complete_and_damaged("webp", make_webp(2400), 16);
+}
+
+#[test]
+fn incomplete_run_next_to_complete_image() {
+    let png = make_png(2400);
+    let bad = &png[..2000];
+    for (line, expected) in [
+        (
+            format!("{png},{bad}"),
+            format!("{},{bad}", expected_marker("png", &png)),
+        ),
+        (
+            format!("{bad},{png}"),
+            format!("{bad},{}", expected_marker("png", &png)),
+        ),
+    ] {
+        assert!(strip_line(line.as_bytes()).as_ref() == expected.as_bytes());
+    }
+}
+
+#[test]
+fn mispadded_candidates_stay_borrowed() {
+    let run = make_png(8192);
+    assert_borrowed_run(&format!("{run}="));
+    assert_borrowed_run(&format!("{run}AAAA"));
+    assert_borrowed_run(&format!("AAAA={run}"));
+    let mut alternate = run.into_bytes();
+    let i = alternate.len() - 3;
+    // Two '=' leave four unused bits in the preceding base64 character.
+    let value = ALPHABET.iter().position(|&b| b == alternate[i]).unwrap();
+    alternate[i] = ALPHABET[value | 1];
+    assert_borrowed_run(std::str::from_utf8(&alternate).unwrap());
+}
+
+#[test]
+fn complete_metadata_and_end_markers_still_require_image_data() {
+    let mut png = STANDARD.decode(make_png(2400)).unwrap();
+    let idat = png.len() - 12 - 25; // one 13-byte IDAT immediately before IEND
+    png.drain(idat..idat + 25);
+    assert_borrowed_run(&STANDARD.encode(png));
+
+    let mut jpeg = STANDARD.decode(make_jpeg(2400)).unwrap();
+    let comment_size = usize::from(u16::from_be_bytes([jpeg[22], jpeg[23]]));
+    jpeg.truncate(22 + comment_size);
+    jpeg.extend_from_slice(&[0xff, 0xd9]);
+    assert_borrowed_run(&STANDARD.encode(jpeg));
+
+    let mut gif = STANDARD.decode(large_gif(GIF, 2400)).unwrap();
+    let frame_end = STANDARD.decode(GIF).unwrap().len() - 1;
+    gif.drain(19..frame_end);
+    assert_borrowed_run(&STANDARD.encode(gif));
+
+    let mut webp = STANDARD.decode(make_webp(2400)).unwrap();
+    webp.drain(30..60); // VP8 chunk between VP8X and XMP
+    let riff_size = (webp.len() - 8) as u32;
+    webp[4..8].copy_from_slice(&riff_size.to_le_bytes());
+    assert_borrowed_run(&STANDARD.encode(webp));
+}
+
+#[test]
+fn bad_png_crc_and_webp_frame_signature_stay_borrowed() {
+    let mut png = STANDARD.decode(make_png(8192)).unwrap();
+    png[3072] ^= 1; // inside ancillary data, past the first decode block
+    assert_borrowed_run(&STANDARD.encode(png));
+
+    let mut webp = STANDARD.decode(make_webp(2400)).unwrap();
+    webp[41] ^= 1; // VP8 key-frame signature
+    assert_borrowed_run(&STANDARD.encode(webp));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "isolated Studio measurement, run with --ignored --nocapture"]
+fn twenty_mb_image_cost() {
+    use image::{codecs::png::PngEncoder, ExtendedColorType, ImageEncoder};
+    use std::io::{Read, Write};
+    use std::process::{Command, Stdio};
+
+    const CHILD: &str = "CSR_TEST_IMAGE_COST_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        let mut line = Vec::new();
+        std::io::stdin().read_to_end(&mut line).unwrap();
+        let before = crate::eval::probe::process_usage().unwrap().ru_maxrss;
+        let start = Instant::now();
+        let out = strip_line(&line);
+        let elapsed = start.elapsed();
+        let peak = crate::eval::probe::process_usage().unwrap().ru_maxrss;
+        assert!(matches!(out, Cow::Owned(_)));
+        eprintln!(
+            "{} base64 chars, {elapsed:?}, RSS before {before} bytes, peak {peak} bytes",
+            line.len()
+        );
+        return;
+    }
+
+    // High-entropy pixels give a ~20 MB PNG. A fresh test process measures
+    // strip_line so the encoder's allocations cannot distort the RSS reading.
+    let mut pixels = vec![0; 2500 * 2000 * 4];
+    let mut seed = 0x240b_a72du32;
+    for pixel in pixels.as_chunks_mut::<4>().0 {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        pixel.copy_from_slice(&seed.to_le_bytes());
+    }
+    let mut png = Vec::new();
+    PngEncoder::new(&mut png)
+        .write_image(&pixels, 2500, 2000, ExtendedColorType::Rgba8)
+        .unwrap();
+    eprintln!("PNG size {} bytes", png.len());
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--ignored",
+            "--exact",
+            "mirror_images::tests::twenty_mb_image_cost",
+            "--nocapture",
+        ])
+        .env(CHILD, "1")
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(STANDARD.encode(png).as_bytes())
+        .unwrap();
+    assert!(child.wait().unwrap().success());
 }
