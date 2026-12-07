@@ -50,6 +50,12 @@ pub(super) fn spawn(
     tokio::spawn(async move {
         #[cfg(unix)]
         {
+            let activity = if read_only {
+                None
+            } else {
+                engine.search().read().await.keepwarm.clone()
+            };
+            let startup = activity.as_ref().map(|a| a.after_bind());
             let data_dir = engine.index_dir().parent().unwrap_or(Path::new("."));
             let database = engine.storage().with_connection(|conn| {
                 Ok(conn
@@ -125,6 +131,7 @@ pub(super) fn spawn(
                     }
                 });
             }
+            drop(startup);
             let engine = render_engine;
             let slots = Arc::new(Semaphore::new(1));
             while !shutdown.load(Ordering::SeqCst) {
@@ -142,6 +149,7 @@ pub(super) fn spawn(
                     database.clone(),
                     slots.clone(),
                     read_only,
+                    activity.clone(),
                 ));
             }
         }
@@ -174,6 +182,7 @@ async fn answer(
     database: String,
     slots: Arc<Semaphore>,
     read_only: bool,
+    activity: Option<crate::index_gen::keepwarm::Activity>,
 ) {
     let accepted = tokio::time::Instant::now();
     let read = tokio::time::timeout_at(accepted + REQUEST_DEADLINE, async {
@@ -183,6 +192,9 @@ async fn answer(
     })
     .await;
     let Ok(Some(request)) = read else { return };
+    if let Some(activity) = activity {
+        activity.contact();
+    }
     let deadline = accepted + request_deadline(request.wait_ms);
     let mut times = AnswerTimes {
         deadline: deadline - accepted,

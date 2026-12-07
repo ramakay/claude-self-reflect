@@ -50,11 +50,42 @@ enum Outcome {
     TimedOut,
 }
 
-#[derive(Debug, Clone)]
-struct Run {
-    at: DateTime<Utc>,
-    project: String,
-    outcome: Outcome,
+/// Worst observed outcome per prompt within a single window. Windows may
+/// assign different outcomes to the same ID when a duplicate crosses a cutoff.
+#[derive(Default)]
+struct Window<'a> {
+    seen: HashMap<&'a str, (&'a str, Outcome)>,
+    projects: BTreeMap<&'a str, ProjectDelivery>,
+}
+
+impl<'a> Window<'a> {
+    fn record(&mut self, id: &'a str, project: &'a str, outcome: Outcome) {
+        if let Some(&(previous_project, previous)) = self.seen.get(id) {
+            if previous >= outcome {
+                return;
+            }
+            let counts = self
+                .projects
+                .get_mut(previous_project)
+                .expect("recorded project");
+            *counts.count(previous) -= 1;
+            counts.n -= 1;
+            if counts.n == 0 {
+                self.projects.remove(previous_project);
+            }
+        }
+        self.seen.insert(id, (project, outcome));
+        let counts = self.projects.entry(project).or_default();
+        *counts.count(outcome) += 1;
+        counts.n += 1;
+    }
+
+    fn finish(self) -> BTreeMap<String, ProjectDelivery> {
+        self.projects
+            .into_iter()
+            .map(|(name, counts)| (name.to_owned(), counts.finish()))
+            .collect()
+    }
 }
 
 /// Counts for one project in one window.
@@ -82,23 +113,41 @@ pub struct PromptDelivery {
     pub history: BTreeMap<String, ProjectDelivery>,
 }
 
+struct ObservedDelivery {
+    delivery: PromptDelivery,
+    observed: Option<DateTime<Utc>>,
+    incomplete: bool,
+    week: ProjectDelivery,
+}
+
 /// The value of `key=` among whitespace-separated tokens.
 fn token<'a>(rest: &'a str, key: &str) -> Option<&'a str> {
     rest.split_whitespace()
         .find_map(|t| t.strip_prefix(key).and_then(|v| v.strip_prefix('=')))
 }
 
-/// Runs in log order, synthetic and repeated prompt ids removed.
-fn parse_runs(text: &str, since: DateTime<Utc>, until: DateTime<Utc>) -> Vec<Run> {
-    let mut runs: Vec<Run> = Vec::new();
-    let mut seen: HashMap<String, usize> = HashMap::new();
+/// Visit each valid row once. Any dated log record provides retention evidence.
+fn visit<'a>(
+    text: &'a str,
+    coverage_from: usize,
+    now: DateTime<Utc>,
+    mut row: impl FnMut(DateTime<Utc>, &'a str, &'a str, Outcome),
+) -> Option<DateTime<Utc>> {
+    let mut oldest = None::<DateTime<Utc>>;
     let mut after_inject = false;
-    for line in text.lines() {
+    let mut offset = 0;
+    for record in text.split_inclusive('\n') {
+        let in_span = offset >= coverage_from;
+        offset += record.len();
+        let line = record.trim_end_matches(['\r', '\n']);
         let stamp = line
             .split_whitespace()
             .next()
             .and_then(|ts| DateTime::parse_from_rfc3339(ts).ok())
             .map(|t| t.with_timezone(&Utc));
+        if let Some(at) = stamp.filter(|&at| in_span && at <= now) {
+            oldest = Some(oldest.map_or(at, |old| old.min(at)));
+        }
         let Some(at_mark) = line.find(HOOK_MARK) else {
             // A line without a timestamp continues the one above (a query
             // preview that held a newline): it neither sets nor clears the mark.
@@ -111,7 +160,7 @@ fn parse_runs(text: &str, since: DateTime<Utc>, until: DateTime<Utc>) -> Vec<Run
         let Some(at) = stamp else {
             continue;
         };
-        if at < since || at > until {
+        if at > now {
             continue;
         }
         let after = &line[at_mark + HOOK_MARK.len()..];
@@ -144,49 +193,30 @@ fn parse_runs(text: &str, since: DateTime<Utc>, until: DateTime<Utc>) -> Vec<Run
             }
             _ => continue,
         };
-        if let Some(&index) = seen.get(prompt_id) {
-            if outcome > runs[index].outcome {
-                runs[index] = Run {
-                    at,
-                    project: project.to_owned(),
-                    outcome,
-                };
-            }
-            continue;
-        }
-        seen.insert(prompt_id.to_owned(), runs.len());
-        runs.push(Run {
-            at,
-            project: project.to_owned(),
-            outcome,
-        });
+        row(at, prompt_id, project, outcome);
     }
-    runs
+    oldest
 }
 
-fn tally(
-    runs: &[Run],
-    since: DateTime<Utc>,
-    until: DateTime<Utc>,
-) -> BTreeMap<String, ProjectDelivery> {
-    let mut out: BTreeMap<String, ProjectDelivery> = BTreeMap::new();
-    for run in runs.iter().filter(|r| r.at >= since && r.at <= until) {
-        let p = out.entry(run.project.clone()).or_default();
-        p.n += 1;
-        match run.outcome {
-            Outcome::Delivered => p.delivered += 1,
-            Outcome::Empty => p.empty += 1,
-            Outcome::Undecided => p.undecided += 1,
-            Outcome::Fallback => p.fallback += 1,
-            Outcome::TimedOut => p.timed_out += 1,
+impl ProjectDelivery {
+    fn count(&mut self, outcome: Outcome) -> &mut u64 {
+        match outcome {
+            Outcome::Delivered => &mut self.delivered,
+            Outcome::Empty => &mut self.empty,
+            Outcome::Undecided => &mut self.undecided,
+            Outcome::Fallback => &mut self.fallback,
+            Outcome::TimedOut => &mut self.timed_out,
         }
     }
-    for p in out.values_mut() {
-        p.share = p.delivered as f64 / p.n as f64;
-        p.answered = p.delivered + p.empty;
-        p.answered_share = p.answered as f64 / p.n as f64;
+
+    fn finish(mut self) -> Self {
+        self.answered = self.delivered + self.empty;
+        if self.n > 0 {
+            self.share = self.delivered as f64 / self.n as f64;
+            self.answered_share = self.answered as f64 / self.n as f64;
+        }
+        self
     }
-    out
 }
 
 /// The report for log `text` as of `now`.
@@ -199,45 +229,85 @@ fn report_since(
     now: DateTime<Utc>,
     installed_at: Option<DateTime<Utc>>,
 ) -> PromptDelivery {
-    let window = |hours| {
-        let since = installed_at
-            .unwrap_or(DateTime::<Utc>::MIN_UTC)
-            .max(now - Duration::hours(hours));
-        tally(&parse_runs(text, since, now), since, now)
-    };
-    let history_end = installed_at.and_then(|at| at.checked_sub_signed(Duration::nanoseconds(1)));
-    PromptDelivery {
-        installed_at,
-        last_24h: window(24),
-        last_72h: window(72),
-        history: history_end
-            .map(|end| {
-                tally(
-                    &parse_runs(text, DateTime::<Utc>::MIN_UTC, end.min(now)),
-                    DateTime::<Utc>::MIN_UTC,
-                    end.min(now),
-                )
-            })
-            .unwrap_or_default(),
+    report_span(text, now, installed_at, 0).delivery
+}
+
+fn report_span(
+    text: &str,
+    now: DateTime<Utc>,
+    installed_at: Option<DateTime<Utc>>,
+    coverage_from: usize,
+) -> ObservedDelivery {
+    let (mut day, mut three_days, mut history, mut week) = (
+        Window::default(),
+        Window::default(),
+        Window::default(),
+        Window::default(),
+    );
+    let week_start = now - Duration::days(7);
+    let day_start = now - Duration::days(1);
+    let three_start = now - Duration::days(3);
+    let observed = visit(text, coverage_from, now, |at, id, project, outcome| {
+        if at >= week_start {
+            week.record(id, "", outcome);
+        }
+        if installed_at.is_some_and(|install| at < install) {
+            history.record(id, project, outcome);
+        } else {
+            if at >= day_start {
+                day.record(id, project, outcome);
+            }
+            if at >= three_start {
+                three_days.record(id, project, outcome);
+            }
+        }
+    });
+    ObservedDelivery {
+        delivery: PromptDelivery {
+            installed_at,
+            last_24h: day.finish(),
+            last_72h: three_days.finish(),
+            history: history.finish(),
+        },
+        week: week.projects.remove("").unwrap_or_default().finish(),
+        observed,
+        incomplete: false,
     }
 }
 
-/// The rotated generation then the live log, as one text. Unreadable: empty.
-fn read_log() -> String {
-    let read = |p: Option<std::path::PathBuf>| {
-        p.and_then(|p| std::fs::read(p).ok())
-            .map(|b| String::from_utf8_lossy(&b).into_owned())
-            .unwrap_or_default()
-    };
-    let mut text = read(super::rotated_log_path());
-    text.push('\n');
-    text.push_str(&read(super::default_log_path()));
-    text
+impl ObservedDelivery {
+    fn recall_line(&self, now: DateTime<Utc>) -> String {
+        let p = &self.week;
+        let coverage = match self.observed {
+            None if p.n == 0 => {
+                return "automatic recall over 7 days: coverage unknown (no readable timestamps)"
+                    .into()
+            }
+            None => "coverage unknown over 7 days".into(),
+            Some(at) if at <= now - Duration::days(7) => "7 days".into(),
+            Some(at) => format!(
+                "{:.3} of 7 days observed",
+                (now - at).num_seconds() as f64 / 86400.0
+            ),
+        };
+        let partial = if self.incomplete {
+            ", partial log snapshot"
+        } else {
+            ""
+        };
+        format!("automatic recall ({coverage}{partial}): {} answered, {} fallback, {} undecided, {} timed out, of {} prompts",
+            p.answered, p.fallback, p.undecided, p.timed_out, p.n)
+    }
 }
+
+#[path = "prompt_log_snapshot.rs"]
+mod snapshot;
 
 /// The report for the installation's own log, now.
 pub fn report_now() -> PromptDelivery {
-    report_since(&read_log(), Utc::now(), running_binary_installed_at())
+    snapshot::read()
+        .report(Utc::now(), running_binary_installed_at())
+        .delivery
 }
 
 /// ctime follows the install/rename even when a copy preserves the build mtime.
@@ -260,6 +330,10 @@ pub(super) fn running_binary_installed_at() -> Option<DateTime<Utc>> {
 
 /// `status` JSON for `report` with the `prompt_delivery` block added.
 pub fn status_json<T: Serialize>(report: &T) -> anyhow::Result<String> {
+    Ok(status_with_line(report)?.0)
+}
+
+pub(crate) fn status_with_line<T: Serialize>(report: &T) -> anyhow::Result<(String, String)> {
     let mut value = serde_json::to_value(report)?;
     // Why `healthy` is false and what fixes it, next to the verdict.
     crate::storage::integrity::add_health_reason(&mut value);
@@ -267,15 +341,19 @@ pub fn status_json<T: Serialize>(report: &T) -> anyhow::Result<String> {
     // not part of `healthy`.
     let missing = crate::hooks::install::missing_csr_hook_events_now();
     crate::hooks::install::add_hooks_missing(&mut value, &missing);
-    let delivery = report_now();
+    let now = Utc::now();
+    let observed = snapshot::read().report(now, running_binary_installed_at());
+    let line = observed.recall_line(now);
+    let delivery = observed.delivery;
     // What `healthy` (database integrity only) does not say; see `degraded`.
     let mut signals = super::degraded::degraded_signals(&delivery, &missing, Utc::now());
     signals.extend(super::degraded::status_signals(&value));
     super::degraded::add_degraded(&mut value, &signals);
     if let Some(object) = value.as_object_mut() {
+        object.insert("recall_7d".into(), serde_json::Value::String(line.clone()));
         object.insert("prompt_delivery".into(), serde_json::to_value(delivery)?);
     }
-    Ok(serde_json::to_string_pretty(&value)?)
+    Ok((serde_json::to_string_pretty(&value)?, line))
 }
 
 /// The `eval --full` result for `report`'s 72 h window.
@@ -376,6 +454,62 @@ mod tests {
             hook("2026-11-08T07:00:00Z", "alpha", "transport=socket prompt_id=a6 injected=77"),
         ]
         .join("\n")
+    }
+
+    #[test]
+    fn weekly_line_keeps_fallback_and_undecided_separate_from_answers() {
+        for (fields, expected) in [
+            (
+                "transport=socket injected=0",
+                "0 answered, 0 fallback, 1 undecided, 0 timed out, of 1",
+            ),
+            (
+                "transport=fallback injected=100",
+                "0 answered, 1 fallback, 0 undecided, 0 timed out, of 1",
+            ),
+        ] {
+            let at = (now() - Duration::hours(12)).to_rfc3339();
+            let row = hook(&at, "alpha", &format!("{fields} prompt_id=real"));
+            let log = format!("{row}\n{row}");
+            let line = report_span(&log, now(), None, 0).recall_line(now());
+            assert!(
+                line.contains(expected) && line.contains("0.500 of 7 days"),
+                "{line}"
+            );
+        }
+        let week_start = now() - Duration::days(7);
+        let rows = [
+            hook(
+                &(week_start - Duration::seconds(1)).to_rfc3339(),
+                "alpha",
+                "transport=unavailable prompt_id=same",
+            ),
+            hook(
+                &week_start.to_rfc3339(),
+                "alpha",
+                "transport=socket prompt_id=same decided=abstain",
+            ),
+            hook(
+                &(now() - Duration::days(5)).to_rfc3339(),
+                "alpha",
+                "transport=socket prompt_id=late decided=block",
+            ),
+            hook(
+                &now().to_rfc3339(),
+                "alpha",
+                "transport=unavailable prompt_id=late",
+            ),
+        ]
+        .join("\n");
+        let week = report_span(&rows, now(), None, 0).recall_line(now());
+        assert_eq!(week, "automatic recall (7 days): 1 answered, 0 fallback, 0 undecided, 1 timed out, of 2 prompts");
+        let empty = report_span("", now(), None, 0).recall_line(now());
+        assert!(empty.contains("coverage unknown"));
+        let line = report_span(&twelve_rows(), now(), None, 0).recall_line(now());
+        assert!(
+            line.contains("2 answered, 1 fallback, 2 undecided, 2 timed out, of 7"),
+            "{line}"
+        );
     }
 
     #[test]
