@@ -11,6 +11,9 @@ use tokio::time::Instant;
 #[cfg(unix)]
 mod io;
 #[cfg(all(test, unix))]
+#[path = "../../benches/keepwarm/measure.rs"]
+mod measure;
+#[cfg(all(test, unix))]
 mod tests;
 
 const EVERY: Duration = Duration::from_secs(60);
