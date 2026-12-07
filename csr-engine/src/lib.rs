@@ -34,6 +34,7 @@ pub mod malloc_role;
 pub mod mcp;
 pub mod mirror;
 pub mod mirror_cli;
+pub mod mirror_images;
 pub mod narrative;
 pub(crate) mod nightly_backup;
 pub mod private_files;
