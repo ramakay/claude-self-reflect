@@ -3106,7 +3106,7 @@ fn spawn_keyword_lane_with(
         .is_some()
         .then(|| scope.family_projects.iter().cloned().collect());
     Some(tokio::task::spawn_blocking(move || {
-        let lane = storage.open_read_lane().ok().flatten()?;
+        let lane = storage.open_keyword_lane().ok().flatten()?;
         prepare(&lane);
         let family: Option<Vec<&str>> = family
             .as_ref()

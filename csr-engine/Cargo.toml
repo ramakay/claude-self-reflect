@@ -87,6 +87,7 @@ libc = "0.2"
 test-seams = []
 
 [dev-dependencies]
+rusqlite = { version = "0.41", features = ["trace"] }
 csr-engine = { path = ".", features = ["test-seams"] }
 tokio = { version = "1", features = ["full", "test-util"] }
 criterion = { version = "0.8", features = ["html_reports"] }

@@ -247,8 +247,7 @@ pub struct KeywordChunkHits {
 /// (sorted, so the result is deterministic), or one unscoped search when
 /// `family_projects` is `None`. Hits are ordered by bm25, then per-window
 /// ordinal, then id. A project whose search errors contributes nothing.
-/// Uses [`crate::storage::queries::fts5_match_expr`] through
-/// [`Storage::fts5_search`], the one FTS query builder.
+/// The storage searches share the corpus-aware chunk MATCH builder.
 pub fn keyword_chunk_hits(
     storage: &Storage,
     query: &str,
@@ -323,10 +322,9 @@ fn assemble_keyword_hits(
     KeywordChunkHits { hits, window_full }
 }
 
-/// Hook keyword channel bounds. The MCP channel ORs every word of the query and
-/// ranks every matching row, which on a long prompt means ranking most of the
-/// table (537-821 ms p95 against a 755k-chunk store). The hook runs on every
-/// prompt, so it asks for the few words that single out a chunk instead.
+/// Hook keyword channel bounds. Ranking a full OR on long prompts took
+/// 537-821 ms p95 against a 755k-chunk store. The per-prompt hook probes
+/// a fixed number of candidates and keeps only a few specific words.
 ///
 /// Words shorter than this are not candidates.
 pub const HOOK_MIN_TERM_CHARS: usize = 5;

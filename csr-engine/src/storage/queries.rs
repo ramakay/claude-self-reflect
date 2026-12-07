@@ -2277,7 +2277,7 @@ pub fn fts5_or_expr(words: &[String]) -> String {
 /// walked lazily and stops at `cap` rows, so a common word costs the same as a
 /// rare one instead of a scan of every match.
 pub fn fts5_chunk_doc_count(conn: &Connection, word: &str, cap: usize) -> Result<usize> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "SELECT count(*) FROM (SELECT 1 FROM chunks_fts WHERE chunks_fts MATCH ?1 LIMIT ?2)",
     )?;
     let n: i64 = stmt.query_row(
@@ -2427,28 +2427,7 @@ pub fn fts5_reflection_prefix_matches(
     Ok(matches.into_iter().take(limit).collect())
 }
 
-pub fn fts5_search(
-    conn: &Connection,
-    query: &str,
-    limit: usize,
-    project: Option<&str>,
-) -> Result<Vec<(ConversationChunk, usize, f64)>> {
-    fts5_search_in_window(conn, query, limit, project, None)
-}
-
-/// Apply the optional date window before ranking and limiting FTS candidates.
-pub fn fts5_search_in_window(
-    conn: &Connection,
-    query: &str,
-    limit: usize,
-    project: Option<&str>,
-    window: Option<(&str, &str)>,
-) -> Result<Vec<(ConversationChunk, usize, f64)>> {
-    let Some(fts_query) = fts5_match_expr(query) else {
-        return Ok(Vec::new());
-    };
-    fts5_search_matched(conn, &fts_query, limit, project, window)
-}
+pub use super::chunk_keyword::{fts5_search, fts5_search_in_window, fts5_search_projects};
 
 /// [`fts5_search`] for a ready-made FTS5 match expression (built from
 /// [`fts5_query_words`] / [`fts5_or_expr`]).
@@ -2470,14 +2449,14 @@ pub fn fts5_search_expr(
 /// search per project repeats that whole ranking once per project. This ranks
 /// once, walks the ranked rows keeping the first `limit` of each project, and
 /// stops when every project is full. Only the rows kept are read whole.
-pub fn fts5_search_projects(
+pub(super) fn search_projects_matched(
     conn: &Connection,
-    query: &str,
+    fts_query: Option<String>,
     limit: usize,
     projects: &[&str],
 ) -> Result<Vec<Vec<(ConversationChunk, usize, f64)>>> {
     let mut out: Vec<Vec<(ConversationChunk, usize, f64)>> = vec![Vec::new(); projects.len()];
-    let Some(fts_query) = fts5_match_expr(query) else {
+    let Some(fts_query) = fts_query else {
         return Ok(out);
     };
     if limit == 0 || projects.is_empty() {
@@ -2542,7 +2521,7 @@ pub fn fts5_search_projects(
     Ok(out)
 }
 
-fn fts5_search_matched(
+pub(super) fn fts5_search_matched(
     conn: &Connection,
     fts_query: &str,
     limit: usize,
