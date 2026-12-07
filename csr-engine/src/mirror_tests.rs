@@ -545,5 +545,8 @@ fn bench_corpus(target: usize, noisy_every: usize) -> Vec<u8> {
 #[path = "mirror_tests/mixed_tests.rs"]
 mod mixed_tests;
 
+#[path = "mirror_tests/recovery_tests.rs"]
+mod recovery_tests;
+
 #[path = "mirror_tests/legacy_conversation_tests.rs"]
 mod legacy_conversation_tests;
