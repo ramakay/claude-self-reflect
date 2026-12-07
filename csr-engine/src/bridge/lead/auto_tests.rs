@@ -245,6 +245,202 @@ fn addressed_work_triggers_one_successor_and_public_history_stays_available() {
     assert_eq!(room.items(ItemKind::Decision).len(), 1);
 }
 
+const FACTORY_CHALLENGE_AT: f64 = 45. * 60.;
+
+struct FactoryWorker(std::process::Child);
+
+impl FactoryWorker {
+    fn start(room: &Room) -> (Self, Run) {
+        let child = Self(
+            std::process::Command::new("/bin/sleep")
+                .arg("60")
+                .spawn()
+                .unwrap(),
+        );
+        let process = scope::proc_info(child.0.id()).unwrap();
+        let worker = room.peer(Provider::Agy, false);
+        let mut run = room.worker(&worker);
+        run.pid = process.pid;
+        run.start = process.started_at_us;
+        run.state = "running".into();
+        run_state::save(&room.keep, &run).unwrap();
+        assert!(run_state::alive(&run));
+        (child, run)
+    }
+}
+
+impl Drop for FactoryWorker {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn join_factory_incumbent(room: &Room, lead: &Origin) {
+    let process = scope::proc_info(std::process::id()).unwrap();
+    store::explicit_join(
+        &room.db,
+        &room.key,
+        lead,
+        Some((process.pid, process.started_at_us)),
+        room.now,
+    )
+    .unwrap();
+}
+
+fn challenge_unattended_factory(room: &Room, lead: &Origin) -> Origin {
+    join_factory_incumbent(room, lead);
+    room.budgets(85., 61., 49.);
+    let at = room.now + FACTORY_CHALLENGE_AT;
+    // A recent heartbeat isolates the unattended filter from the idle filter.
+    room.db
+        .touch_session(&lead.session, None, None, at - 60.)
+        .unwrap();
+    let peer = room.peer(Provider::Claude, true);
+    room.db
+        .touch_session(&peer.session, None, None, at)
+        .unwrap();
+    crate::bridge::brief::deliver_once(
+        &room.keep,
+        &room.db,
+        &room.key,
+        &peer,
+        store::Mode::Interactive,
+        at,
+        |_| true,
+    );
+    assert_eq!(
+        room.db.human_window(&room.key).unwrap(),
+        Some((peer.session.clone(), at))
+    );
+    room.tick(FACTORY_CHALLENGE_AT);
+    peer
+}
+
+#[test]
+fn factory_hold_keeps_live_launcher_when_owner_prompts_elsewhere() {
+    let room = Room::new();
+    let (_child, _run) = FactoryWorker::start(&room);
+    let term = room.state().term;
+    let peer = challenge_unattended_factory(&room, &room.lead);
+    let state = room.state();
+    assert_ne!(state.lead, peer);
+    assert_eq!(state.lead, room.lead);
+    assert_eq!(state.term, term);
+}
+
+#[test]
+fn factory_hold_yields_without_a_live_run() {
+    let room = Room::new();
+    let peer = challenge_unattended_factory(&room, &room.lead);
+    assert_eq!(room.state().lead, peer);
+    let transfer = crate::bridge::store_lead::latest(&room.db, &room.key)
+        .unwrap()
+        .unwrap();
+    assert!(transfer.reason.contains("unattended 45 min"));
+}
+
+#[test]
+fn factory_hold_ignores_exited_and_reused_run_pids() {
+    for reused in [false, true] {
+        let room = Room::new();
+        let (child, mut run) = FactoryWorker::start(&room);
+        let _live_process = if reused {
+            run.start += 1;
+            Some(child)
+        } else {
+            drop(child);
+            None
+        };
+        // Waiting runs can count as in progress without a matching process.
+        run.state = "waiting on lead".into();
+        run_state::save(&room.keep, &run).unwrap();
+        assert!(!run_state::alive(&run));
+        let peer = challenge_unattended_factory(&room, &room.lead);
+        assert_eq!(room.state().lead, peer, "reused PID: {reused}");
+    }
+}
+
+#[test]
+fn factory_hold_keeps_a_twenty_minute_idle_launcher_eligible() {
+    let room = Room::new();
+    let (_child, _run) = FactoryWorker::start(&room);
+    join_factory_incumbent(&room, &room.lead);
+    room.db
+        .begin_turn(&room.key, &room.lead, "last-turn", None, room.now - 5.)
+        .unwrap();
+    room.db
+        .finish_turn(&room.key, &room.lead, "last-turn", None, room.now)
+        .unwrap();
+    let candidates = candidates::gather(
+        &room.keep,
+        &room.db,
+        &room.key,
+        None,
+        &policy::Policy::default(),
+        &candidates::GatherOpts {
+            now: room.now + 20. * 60.,
+            automatic: true,
+            include_incumbent: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let lead = candidates
+        .iter()
+        .find(|c| c.origin.as_ref() == Some(&room.lead))
+        .unwrap();
+    assert_eq!(lead.filters, election::Filters::ok());
+}
+
+#[test]
+fn factory_hold_kill_switch_restores_the_transfer() {
+    const SWITCH: &str = "CSR_NO_FACTORY_LEAD_HOLD";
+    if std::env::var(SWITCH).as_deref() == Ok("1") {
+        let room = Room::new();
+        let (_child, _run) = FactoryWorker::start(&room);
+        let peer = challenge_unattended_factory(&room, &room.lead);
+        assert_eq!(room.state().lead, peer);
+        return;
+    }
+
+    // Exercise the real environment switch in isolation from parallel elections.
+    let test = concat!(
+        module_path!(),
+        "::factory_hold_kill_switch_restores_the_transfer"
+    );
+    let test = test.split_once("::").unwrap().1;
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test])
+        .env(SWITCH, "1")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn factory_hold_ignores_a_live_run_from_the_previous_lead() {
+    let room = Room::new();
+    let (_child, run) = FactoryWorker::start(&room);
+    let incumbent = room.peer(Provider::Claude, true);
+    let mut state = room.state();
+    state.launchers.insert(run.id.clone(), state.lead.clone());
+    state.previous.push(state.lead.session.clone());
+    state.lead = incumbent.clone();
+    save(&room.keep, &room.key, &state).unwrap();
+    let routed_run = run_state::read(&room.keep, &run.id).unwrap();
+    assert_eq!(routed_run.lead, incumbent);
+    assert_eq!(launcher(&room.keep, &routed_run), room.lead);
+
+    let peer = challenge_unattended_factory(&room, &incumbent);
+    assert_eq!(room.state().lead, peer);
+}
+
 #[test]
 fn resumed_interactive_lead_reopens_its_current_term() {
     let room = Room::new();
