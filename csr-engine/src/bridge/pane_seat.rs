@@ -43,6 +43,15 @@ pub(crate) struct Seat {
     pub pane: String,
 }
 
+/// Result of one herdr CLI invocation, separating a dead server (`server_not_running`)
+/// from timeouts, spawn errors, or any other herdr error.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum HerdrOutput {
+    Ok(String),
+    ServerNotRunning,
+    Failed,
+}
+
 /// What the seat finder needs from herdr and the hook's environment.
 pub(crate) trait Herdr {
     /// A variable of the hook process's own environment (`HERDR_PANE_ID`, `HERDR_SOCKET_PATH`).
@@ -58,6 +67,14 @@ pub(crate) trait Herdr {
             return None;
         }
         self.run(socket, args)
+    }
+    /// Run one herdr command bounded by `timeout`, distinguishing `server_not_running` from
+    /// other failures.
+    fn run_checked(&self, socket: &Path, args: &[&str], timeout: Duration) -> HerdrOutput {
+        match self.run_with_timeout(socket, args, timeout) {
+            Some(out) => HerdrOutput::Ok(out),
+            None => HerdrOutput::Failed,
+        }
     }
 }
 
@@ -152,6 +169,35 @@ fn agent_result_before(
     value.get_mut("result").map(Value::take)
 }
 
+enum AgentListRead {
+    Agents(Vec<Value>),
+    ServerNotRunning,
+    Failed,
+}
+
+fn agent_list_before(herdr: &dyn Herdr, socket: &Path, deadline: Instant) -> AgentListRead {
+    let Some(left) = remaining_budget(deadline) else {
+        return AgentListRead::Failed;
+    };
+    let raw = match herdr.run_checked(socket, &["agent", "list"], left) {
+        HerdrOutput::Ok(raw) => raw,
+        HerdrOutput::ServerNotRunning => return AgentListRead::ServerNotRunning,
+        HerdrOutput::Failed => return AgentListRead::Failed,
+    };
+    let Ok(mut value) = serde_json::from_str::<Value>(&raw) else {
+        return AgentListRead::Failed;
+    };
+    let Some(agents) = value
+        .get_mut("result")
+        .and_then(|r| r.get_mut("agents"))
+        .and_then(Value::as_array_mut)
+        .map(std::mem::take)
+    else {
+        return AgentListRead::Failed;
+    };
+    AgentListRead::Agents(agents)
+}
+
 /// Kill switch restoring 10.1.4 Codex wake behavior (no bind, no fallback, no delete).
 pub(crate) fn codex_pane_binding_disabled(herdr: &dyn Herdr) -> bool {
     herdr.env("CSR_NO_CODEX_PANE_BINDING").as_deref() == Some("1")
@@ -238,8 +284,8 @@ fn bound_codex_agent_matches(
 
 /// Bind `sid` only when herdr reports exactly one Codex pane across all sockets with
 /// `agent_session` `{agent: codex, source: "herdr:codex", kind: id, value: sid}`.
-/// Fails closed on any socket error or budget expiry, and writes/deletes nothing unless
-/// `matched.len() == 1`.
+/// A `server_not_running` socket counts as empty; any other socket error or budget expiry fails
+/// closed, and writes/deletes nothing unless `matched.len() == 1`.
 pub(crate) fn bind_codex_session_from_herdr(
     db: &BridgeStore,
     sid: &str,
@@ -256,12 +302,10 @@ pub(crate) fn bind_codex_session_from_herdr(
     }
     let mut matched: Vec<(PathBuf, Value)> = Vec::new();
     for socket in sockets {
-        let Some(mut result) = agent_result_before(herdr, &socket, &["agent", "list"], deadline)
-        else {
-            return false;
-        };
-        let Some(agents) = result.get_mut("agents").and_then(Value::as_array_mut) else {
-            return false;
+        let agents = match agent_list_before(herdr, &socket, deadline) {
+            AgentListRead::Agents(agents) => agents,
+            AgentListRead::ServerNotRunning => continue,
+            AgentListRead::Failed => return false,
         };
         for agent in agents.iter().filter(|a| codex_reported_session(a, sid)) {
             matched.push((socket.clone(), agent.clone()));
@@ -354,14 +398,18 @@ pub(crate) fn wake_addressed(
         if Instant::now() >= deadline {
             return "no_verified_target";
         }
-        let Some(mut result) = agent_result_before(herdr, &socket, &["agent", "list"], deadline)
-        else {
-            any_socket_failed = true;
-            continue;
-        };
-        let Some(agents) = result.get_mut("agents").and_then(Value::as_array_mut) else {
-            any_socket_failed = true;
-            continue;
+        let agents = match agent_list_before(herdr, &socket, deadline) {
+            AgentListRead::Agents(agents) => agents,
+            AgentListRead::ServerNotRunning => {
+                if provider == Provider::Codex {
+                    snapshots.push((socket, Vec::new()));
+                }
+                continue;
+            }
+            AgentListRead::Failed => {
+                any_socket_failed = true;
+                continue;
+            }
         };
         for agent in agents.iter().filter(|a| native_agent(a, provider, session)) {
             if found.is_some() {
@@ -370,7 +418,7 @@ pub(crate) fn wake_addressed(
             found = Some((socket.clone(), agent.clone()));
         }
         if provider == Provider::Codex {
-            snapshots.push((socket, std::mem::take(agents)));
+            snapshots.push((socket, agents));
         }
     }
     if provider == Provider::Codex && !codex_pane_binding_disabled(herdr) {
@@ -379,15 +427,10 @@ pub(crate) fn wake_addressed(
                 return "no_verified_target";
             }
             if !snapshots.iter().any(|(sock, _)| sock == &binding.socket) {
-                let Some(agents) =
-                    agent_result_before(herdr, &binding.socket, &["agent", "list"], deadline)
-                        .and_then(|mut r| {
-                            r.get_mut("agents")
-                                .and_then(Value::as_array_mut)
-                                .map(std::mem::take)
-                        })
-                else {
-                    return "no_verified_target";
+                let agents = match agent_list_before(herdr, &binding.socket, deadline) {
+                    AgentListRead::Agents(agents) => agents,
+                    AgentListRead::ServerNotRunning => return "target_changed",
+                    AgentListRead::Failed => return "no_verified_target",
                 };
                 snapshots.push((binding.socket.clone(), agents));
             }
@@ -584,6 +627,28 @@ fn herdr_bin() -> String {
         .unwrap_or_else(|| "herdr".into())
 }
 
+fn is_server_not_running_json(bytes: &[u8]) -> bool {
+    serde_json::from_slice::<Value>(bytes)
+        .ok()
+        .and_then(|v| {
+            v.get("error")?
+                .get("code")?
+                .as_str()
+                .map(|code| code == "server_not_running")
+        })
+        .unwrap_or(false)
+}
+
+fn classify_herdr_output(out: &std::process::Output) -> HerdrOutput {
+    if out.status.success() {
+        return HerdrOutput::Ok(String::from_utf8_lossy(&out.stdout).into_owned());
+    }
+    if is_server_not_running_json(&out.stderr) || is_server_not_running_json(&out.stdout) {
+        return HerdrOutput::ServerNotRunning;
+    }
+    HerdrOutput::Failed
+}
+
 impl Herdr for RealHerdr {
     fn env(&self, name: &str) -> Option<String> {
         std::env::var(name).ok().filter(|v| !v.is_empty())
@@ -611,19 +676,26 @@ impl Herdr for RealHerdr {
     }
 
     fn run_with_timeout(&self, socket: &Path, args: &[&str], timeout: Duration) -> Option<String> {
+        match self.run_checked(socket, args, timeout) {
+            HerdrOutput::Ok(stdout) => Some(stdout),
+            HerdrOutput::ServerNotRunning | HerdrOutput::Failed => None,
+        }
+    }
+
+    fn run_checked(&self, socket: &Path, args: &[&str], timeout: Duration) -> HerdrOutput {
         let cap = timeout.min(HERDR_READ);
         if cap.is_zero() {
-            return None;
+            return HerdrOutput::Failed;
         }
-        let out = std::process::Command::new(herdr_bin())
+        let Ok(out) = std::process::Command::new(herdr_bin())
             .args(args)
             .env("HERDR_SOCKET_PATH", socket)
             .stdin(std::process::Stdio::null())
             .output_with_deadline(cap)
-            .ok()?;
-        out.status
-            .success()
-            .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+        else {
+            return HerdrOutput::Failed;
+        };
+        classify_herdr_output(&out)
     }
 }
 

@@ -6,7 +6,10 @@ use crate::bridge::{
     store::{self, explicit_join, PublishRequest},
 };
 use serde_json::{json, Value};
-use std::{collections::HashMap, sync::Mutex};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Mutex,
+};
 
 fn sock(name: &str) -> PathBuf {
     PathBuf::from(format!("/herdr/sessions/{name}/herdr.sock"))
@@ -118,6 +121,8 @@ struct Fix1bHerdr {
     sockets: Vec<PathBuf>,
     panes: HashMap<PathBuf, Vec<Value>>,
     fail_agent_list: HashMap<PathBuf, bool>,
+    not_running: HashSet<PathBuf>,
+    raw_agent_list: HashMap<PathBuf, String>,
     sleep_per_call: Option<Duration>,
     agent_get_override: Option<Value>,
     on_agent_list: Mutex<Option<Box<dyn FnMut() + Send>>>,
@@ -137,6 +142,25 @@ impl Fix1bHerdr {
         let s = sock(socket);
         self.sockets.push(s.clone());
         self.fail_agent_list.insert(s, true);
+        self
+    }
+
+    fn with_server_not_running(mut self, socket: &str) -> Self {
+        let s = sock(socket);
+        self.sockets.push(s.clone());
+        self.not_running.insert(s);
+        self
+    }
+
+    fn with_unlisted_server_not_running(mut self, socket: &str) -> Self {
+        self.not_running.insert(sock(socket));
+        self
+    }
+
+    fn with_raw_agent_list(mut self, socket: &str, raw: impl Into<String>) -> Self {
+        let s = sock(socket);
+        self.sockets.push(s.clone());
+        self.raw_agent_list.insert(s, raw.into());
         self
     }
 
@@ -187,11 +211,13 @@ impl Herdr for Fix1bHerdr {
 
     fn run(&self, socket: &Path, args: &[&str]) -> Option<String> {
         self.asked.lock().unwrap().push(args.join(" "));
-        if args.first() == Some(&"agent")
-            && args.get(1) == Some(&"list")
-            && self.fail_agent_list.get(socket).copied().unwrap_or(false)
-        {
-            return None;
+        if args.first() == Some(&"agent") && args.get(1) == Some(&"list") {
+            if self.fail_agent_list.get(socket).copied().unwrap_or(false) {
+                return None;
+            }
+            if let Some(raw) = self.raw_agent_list.get(socket) {
+                return Some(raw.clone());
+            }
         }
         let panes = self.panes.get(socket)?;
         match args {
@@ -228,17 +254,31 @@ impl Herdr for Fix1bHerdr {
     }
 
     fn run_with_timeout(&self, socket: &Path, args: &[&str], timeout: Duration) -> Option<String> {
+        match self.run_checked(socket, args, timeout) {
+            HerdrOutput::Ok(out) => Some(out),
+            HerdrOutput::ServerNotRunning | HerdrOutput::Failed => None,
+        }
+    }
+
+    fn run_checked(&self, socket: &Path, args: &[&str], timeout: Duration) -> HerdrOutput {
         if let Some(delay) = self.sleep_per_call {
             if delay > timeout {
                 std::thread::sleep(timeout);
-                return None;
+                return HerdrOutput::Failed;
             }
             std::thread::sleep(delay);
         }
         if timeout.is_zero() {
-            return None;
+            return HerdrOutput::Failed;
         }
-        self.run(socket, args)
+        if self.not_running.contains(socket) {
+            self.asked.lock().unwrap().push(args.join(" "));
+            return HerdrOutput::ServerNotRunning;
+        }
+        match self.run(socket, args) {
+            Some(out) => HerdrOutput::Ok(out),
+            None => HerdrOutput::Failed,
+        }
     }
 }
 
@@ -1496,5 +1536,371 @@ fn test_fix1c_r5_stop_writes_urgent_output_before_herdr_bind() {
     assert!(
         pane_binding::get(&rig.db, "codex-s").unwrap().is_some(),
         "herdr bind still runs after stop-urgent output"
+    );
+}
+
+/// Fix 2 Test 1: Two sockets (one `server_not_running`, one live with an idle Codex pane
+/// reporting the session) and no binding -> `submitted`.
+#[test]
+fn test_fix2_1_dead_socket_plus_live_codex_no_binding_submits() {
+    let rig = Rig::new(&["codex-s"]);
+    let cwd = rig.repo_str();
+    let herdr = Fix1bHerdr::default().with_server_not_running("dead").with(
+        "live",
+        vec![codex_pane_with_id(
+            "w5:p1",
+            "w5:t1",
+            "term_w5_p1",
+            &cwd,
+            Some("Work"),
+            "idle",
+            false,
+            Some("codex-s"),
+        )],
+    );
+
+    assert_eq!(pane_binding::get(&rig.db, "codex-s").unwrap(), None);
+    let ask = rig.publish_ask("codex-s", "ask-fix2-1", 101.);
+    assert_eq!(
+        wake_addressed(&rig.keep, &rig.db, &ask, &herdr, 101.),
+        "submitted"
+    );
+    assert_eq!(
+        herdr.prompts_sent(),
+        vec![format!(
+            "agent prompt w5:p1 CSR bridge item {} is pending. Pull it by ID.",
+            ask.item.id
+        )]
+    );
+}
+
+/// Fix 2 Test 2: Bound Codex pane reported by herdr for the session, plus one
+/// `server_not_running` socket -> `submitted`.
+#[test]
+fn test_fix2_2_dead_socket_plus_live_codex_with_binding_submits() {
+    let rig = Rig::new(&["codex-s"]);
+    let cwd = rig.repo_str();
+    pane_binding::bind(
+        &rig.db,
+        &CodexPaneBinding {
+            session: "codex-s".into(),
+            socket: sock("live"),
+            pane_id: "w5:p1".into(),
+            terminal_id: "term_w5_p1".into(),
+            terminal_title: "Work".into(),
+            cwd: cwd.clone(),
+            bound_at: 100.,
+        },
+    )
+    .unwrap();
+
+    let herdr = Fix1bHerdr::default().with_server_not_running("dead").with(
+        "live",
+        vec![codex_pane_with_id(
+            "w5:p1",
+            "w5:t1",
+            "term_w5_p1",
+            &cwd,
+            Some("Work"),
+            "idle",
+            false,
+            Some("codex-s"),
+        )],
+    );
+    let ask = rig.publish_ask("codex-s", "ask-fix2-2", 101.);
+    assert_eq!(
+        wake_addressed(&rig.keep, &rig.db, &ask, &herdr, 101.),
+        "submitted"
+    );
+    assert_eq!(
+        herdr.prompts_sent(),
+        vec![format!(
+            "agent prompt w5:p1 CSR bridge item {} is pending. Pull it by ID.",
+            ask.item.id
+        )]
+    );
+}
+
+/// Fix 2 Test 3: Any other socket failure (timeout/failed read, bad JSON, missing `agents`
+/// array, or non-`server_not_running` error) stays fail-closed (`no_verified_target`) both
+/// without and with a binding.
+#[test]
+fn test_fix2_3_failed_or_bad_json_socket_stays_no_verified_target() {
+    let rig = Rig::new(&["codex-s"]);
+    let cwd = rig.repo_str();
+    let live_pane = codex_pane_with_id(
+        "w5:p1",
+        "w5:t1",
+        "term_w5_p1",
+        &cwd,
+        Some("Work"),
+        "idle",
+        false,
+        Some("codex-s"),
+    );
+
+    let cases = [
+        Fix1bHerdr::default()
+            .with_failed_agent_list("dead-fail")
+            .with("live", vec![live_pane.clone()]),
+        Fix1bHerdr::default()
+            .with_raw_agent_list("bad-json", "{not valid json")
+            .with("live", vec![live_pane.clone()]),
+        Fix1bHerdr::default()
+            .with_raw_agent_list("no-agents", r#"{"id":"cli:agent:list","result":{}}"#)
+            .with("live", vec![live_pane.clone()]),
+        Fix1bHerdr::default()
+            .with_raw_agent_list(
+                "other-err",
+                r#"{"id":"cli:agent:list","error":{"code":"protocol_mismatch","message":"restart"}}"#,
+            )
+            .with("live", vec![live_pane.clone()]),
+    ];
+
+    for (idx, herdr) in cases.iter().enumerate() {
+        let now = 101. + idx as f64;
+        let ask = rig.publish_ask("codex-s", &format!("ask-fix2-3a-{idx}"), now);
+        assert_eq!(
+            wake_addressed(&rig.keep, &rig.db, &ask, herdr, now),
+            "no_verified_target"
+        );
+        assert!(herdr.prompts_sent().is_empty());
+    }
+
+    pane_binding::bind(
+        &rig.db,
+        &CodexPaneBinding {
+            session: "codex-s".into(),
+            socket: sock("live"),
+            pane_id: "w5:p1".into(),
+            terminal_id: "term_w5_p1".into(),
+            terminal_title: "Work".into(),
+            cwd,
+            bound_at: 110.,
+        },
+    )
+    .unwrap();
+
+    for (idx, herdr) in cases.iter().enumerate() {
+        let now = 111. + idx as f64;
+        let ask = rig.publish_ask("codex-s", &format!("ask-fix2-3b-{idx}"), now);
+        assert_eq!(
+            wake_addressed(&rig.keep, &rig.db, &ask, herdr, now),
+            "no_verified_target"
+        );
+        assert!(herdr.prompts_sent().is_empty());
+    }
+}
+
+/// Fix 2 Test 4: When the binding's own socket is `server_not_running` (whether listed in
+/// `herdr.sockets()` or only reached via `binding.socket`), wake returns `target_changed`.
+#[test]
+fn test_fix2_4_binding_own_socket_not_running_returns_target_changed() {
+    let rig = Rig::new(&["codex-s"]);
+    let cwd = rig.repo_str();
+    pane_binding::bind(
+        &rig.db,
+        &CodexPaneBinding {
+            session: "codex-s".into(),
+            socket: sock("dead-own"),
+            pane_id: "w5:p1".into(),
+            terminal_id: "term_w5_p1".into(),
+            terminal_title: "Work".into(),
+            cwd: cwd.clone(),
+            bound_at: 100.,
+        },
+    )
+    .unwrap();
+
+    let unrelated = codex_pane_with_id(
+        "w9:p1",
+        "w9:t1",
+        "term_w9_p1",
+        &cwd,
+        Some("Other"),
+        "idle",
+        false,
+        Some("codex-other"),
+    );
+
+    let listed_dead = Fix1bHerdr::default()
+        .with_server_not_running("dead-own")
+        .with("live", vec![unrelated.clone()]);
+    let ask1 = rig.publish_ask("codex-s", "ask-fix2-4a", 101.);
+    assert_eq!(
+        wake_addressed(&rig.keep, &rig.db, &ask1, &listed_dead, 101.),
+        "target_changed"
+    );
+    assert!(listed_dead.prompts_sent().is_empty());
+
+    let unlisted_dead = Fix1bHerdr::default()
+        .with_unlisted_server_not_running("dead-own")
+        .with("live", vec![unrelated]);
+    let ask2 = rig.publish_ask("codex-s", "ask-fix2-4b", 102.);
+    assert_eq!(
+        wake_addressed(&rig.keep, &rig.db, &ask2, &unlisted_dead, 102.),
+        "target_changed"
+    );
+    assert!(unlisted_dead.prompts_sent().is_empty());
+}
+
+/// Fix 2 Test 5: A `server_not_running` socket plus two live sockets each reporting the
+/// session still returns `ambiguous_target` and sends nothing (without and with a binding).
+#[test]
+fn test_fix2_5_dead_socket_plus_two_live_matching_sockets_stays_ambiguous() {
+    let rig = Rig::new(&["codex-s"]);
+    let cwd = rig.repo_str();
+    let herdr = Fix1bHerdr::default()
+        .with_server_not_running("dead")
+        .with(
+            "one",
+            vec![codex_pane_with_id(
+                "w5:p1",
+                "w5:t1",
+                "term_w5_p1",
+                &cwd,
+                Some("A"),
+                "idle",
+                false,
+                Some("codex-s"),
+            )],
+        )
+        .with(
+            "two",
+            vec![codex_pane_with_id(
+                "w6:p1",
+                "w6:t1",
+                "term_w6_p1",
+                &cwd,
+                Some("B"),
+                "idle",
+                false,
+                Some("codex-s"),
+            )],
+        );
+
+    let ask1 = rig.publish_ask("codex-s", "ask-fix2-5a", 101.);
+    assert_eq!(
+        wake_addressed(&rig.keep, &rig.db, &ask1, &herdr, 101.),
+        "ambiguous_target"
+    );
+    assert!(herdr.prompts_sent().is_empty());
+
+    pane_binding::bind(
+        &rig.db,
+        &CodexPaneBinding {
+            session: "codex-s".into(),
+            socket: sock("one"),
+            pane_id: "w5:p1".into(),
+            terminal_id: "term_w5_p1".into(),
+            terminal_title: "A".into(),
+            cwd,
+            bound_at: 102.,
+        },
+    )
+    .unwrap();
+    let ask2 = rig.publish_ask("codex-s", "ask-fix2-5b", 103.);
+    assert_eq!(
+        wake_addressed(&rig.keep, &rig.db, &ask2, &herdr, 103.),
+        "ambiguous_target"
+    );
+    assert!(herdr.prompts_sent().is_empty());
+}
+
+/// Fix 2 Test 6: `bind_codex_session_from_herdr` treats `server_not_running` as an empty
+/// socket and binds the one matching live pane, while a timeout still fails closed.
+#[test]
+fn test_fix2_6_bind_ignores_not_running_socket_and_fails_closed_on_timeout() {
+    let rig = Rig::new(&["codex-s"]);
+    let cwd = rig.repo_str();
+    let dead_plus_live = Fix1bHerdr::default().with_server_not_running("dead").with(
+        "live",
+        vec![codex_pane_with_id(
+            "w5:p1",
+            "w5:t1",
+            "term_w5_p1",
+            &cwd,
+            Some("Work"),
+            "idle",
+            false,
+            Some("codex-s"),
+        )],
+    );
+
+    rig.stop("codex-s", &dead_plus_live, 101.);
+    let bound = pane_binding::get(&rig.db, "codex-s")
+        .unwrap()
+        .expect("dead socket must not block binding the live pane");
+    assert_eq!(bound.socket, sock("live"));
+    assert_eq!(bound.pane_id, "w5:p1");
+
+    let rig2 = Rig::new(&["codex-t"]);
+    let timeout_herdr = Fix1bHerdr::default()
+        .with_sleep_per_call(Duration::from_millis(200))
+        .with(
+            "live",
+            vec![codex_pane_with_id(
+                "w5:p2",
+                "w5:t2",
+                "term_w5_p2",
+                &rig2.repo_str(),
+                Some("Work"),
+                "idle",
+                false,
+                Some("codex-t"),
+            )],
+        );
+    let ok = bind_codex_session_from_herdr(
+        &rig2.db,
+        "codex-t",
+        &timeout_herdr,
+        102.,
+        Instant::now() + Duration::from_millis(40),
+    );
+    assert!(!ok);
+    assert_eq!(pane_binding::get(&rig2.db, "codex-t").unwrap(), None);
+}
+
+/// Fix 2 Test 7: `classify_herdr_output` checks stderr then stdout on non-zero exit and
+/// accepts only strict JSON with `error.code == "server_not_running"`.
+#[cfg(unix)]
+#[test]
+fn test_fix2_7_classify_herdr_output_requires_exact_server_not_running_json() {
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::Output;
+
+    let make_out = |code: i32, stdout: &[u8], stderr: &[u8]| Output {
+        status: std::process::ExitStatus::from_raw(code << 8),
+        stdout: stdout.to_vec(),
+        stderr: stderr.to_vec(),
+    };
+
+    let dead_json = br#"{"id":"cli:agent:list","error":{"code":"server_not_running","message":"no herdr server is running at /tmp/x/herdr.sock"}}"#;
+    assert_eq!(
+        classify_herdr_output(&make_out(1, b"", dead_json)),
+        HerdrOutput::ServerNotRunning
+    );
+    assert_eq!(
+        classify_herdr_output(&make_out(1, dead_json, b"")),
+        HerdrOutput::ServerNotRunning
+    );
+
+    let other_code =
+        br#"{"id":"cli:agent:list","error":{"code":"protocol_mismatch","message":"server_not_running"}}"#;
+    assert_eq!(
+        classify_herdr_output(&make_out(1, b"", other_code)),
+        HerdrOutput::Failed
+    );
+    assert_eq!(
+        classify_herdr_output(&make_out(1, b"", b"error: server_not_running")),
+        HerdrOutput::Failed
+    );
+    assert_eq!(
+        classify_herdr_output(&make_out(1, b"", b"")),
+        HerdrOutput::Failed
+    );
+    assert_eq!(
+        classify_herdr_output(&make_out(0, br#"{"result":{"agents":[]}}"#, b"")),
+        HerdrOutput::Ok(r#"{"result":{"agents":[]}}"#.to_owned())
     );
 }
