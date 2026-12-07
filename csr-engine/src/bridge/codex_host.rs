@@ -285,6 +285,17 @@ pub(in crate::bridge) fn end_session(
     sid: &str,
     now: f64,
 ) -> Result<()> {
+    end_session_with_unbind(db, keep, sid, now, true)
+}
+
+/// Like [`end_session`], optionally skipping pane unbinding (for `CSR_NO_CODEX_PANE_BINDING=1`).
+pub(in crate::bridge) fn end_session_with_unbind(
+    db: &BridgeStore,
+    keep: &Path,
+    sid: &str,
+    now: f64,
+    unbind: bool,
+) -> Result<()> {
     let changed = db.with_conn(|conn| {
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let changed = tx.execute(
@@ -295,7 +306,9 @@ pub(in crate::bridge) fn end_session(
         if changed {
             store::suspend_session_inbox(&tx, sid, now)?;
         }
-        crate::bridge::pane_binding::unbind_conn(&tx, sid)?;
+        if unbind {
+            crate::bridge::pane_binding::unbind_conn(&tx, sid)?;
+        }
         tx.commit()?;
         Ok(changed)
     })?;

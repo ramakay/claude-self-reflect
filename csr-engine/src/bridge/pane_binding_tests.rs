@@ -250,6 +250,38 @@ impl WakeRig {
         .unwrap();
     }
 
+    fn stop_codex_turn(&self, sid: &str, herdr: &FixtureHerdr, now: f64) {
+        let mut out = Vec::new();
+        handle_hook_with_chain_and_herdr(
+            &self.keep,
+            "stop",
+            &CodexHookInput {
+                session_id: Some(sid.into()),
+                cwd: Some(self.repo_str()),
+                turn_id: Some(format!("turn-{now}")),
+                stop_hook_active: Some(false),
+                ..Default::default()
+            },
+            &[],
+            Some(herdr),
+            &mut out,
+            now,
+        )
+        .unwrap();
+    }
+
+    fn bind_codex_turn(
+        &self,
+        sid: &str,
+        originator: &str,
+        start_herdr: &FixtureHerdr,
+        stop_herdr: &FixtureHerdr,
+        now: f64,
+    ) {
+        self.submit_codex_prompt(sid, originator, start_herdr, now);
+        self.stop_codex_turn(sid, stop_herdr, now + 0.5);
+    }
+
     fn end_codex_session(&self, sid: &str, now: f64) {
         let mut out = Vec::new();
         handle_hook_with_chain_and_herdr(
@@ -292,16 +324,16 @@ impl WakeRig {
     }
 }
 
-/// Test 1 (new behavior; fails as `no_verified_target` on `bc652a6e`):
-/// A Codex pane with no `agent_session`, a turn-time binding for S, all checks true:
-/// the wake is sent to that pane with the fixed pointer prompt.
+/// Test 1 (updated for fix 1b whitelist):
+/// A Codex pane with `agent_session` `{agent: codex, kind: id, value: S}`, a turn-time
+/// binding for S, all checks true: the wake is sent to that pane with the fixed pointer prompt.
 #[test]
-fn test_1_codex_pane_without_agent_session_wakes_via_turn_time_binding() {
+fn test_1_codex_pane_with_reported_session_wakes_via_turn_time_binding() {
     let rig = WakeRig::new(&["codex-s"]);
     let cwd = rig.repo_str();
 
-    // At prompt-submit time, the pane is active with a braille spinner in its title
-    // and sits in a tab that already has a CSR companion pane.
+    // At prompt-submit time on turn 1, agent_session may still be absent and the title has a
+    // braille spinner; at stop time, herdr reports agent_session and the spinner is gone.
     let bind_herdr = FixtureHerdr::default().with(
         "one",
         vec![
@@ -318,17 +350,6 @@ fn test_1_codex_pane_without_agent_session_wakes_via_turn_time_binding() {
             csr_pane("w5:p2", "w5:t1", &cwd),
         ],
     );
-    rig.submit_codex_prompt("codex-s", "codex-tui", &bind_herdr, 101.);
-
-    let stored = pane_binding::get(&rig.db, "codex-s")
-        .unwrap()
-        .expect("prompt-submit must record the pane binding");
-    assert_eq!(stored.socket, sock("one"));
-    assert_eq!(stored.pane_id, "w5:p1");
-    assert_eq!(stored.terminal_id, "term_w5_p1");
-    assert_eq!(stored.terminal_title, "Check room lead and open items");
-
-    // At wake time, the pane is idle, unfocused, and its braille spinner is gone.
     let wake_herdr = FixtureHerdr::default().with(
         "one",
         vec![
@@ -340,11 +361,21 @@ fn test_1_codex_pane_without_agent_session_wakes_via_turn_time_binding() {
                 Some("Check room lead and open items"),
                 "idle",
                 false,
-                None,
+                Some("codex-s"),
             ),
             csr_pane("w5:p2", "w5:t1", &cwd),
         ],
     );
+    rig.bind_codex_turn("codex-s", "codex-tui", &bind_herdr, &wake_herdr, 101.);
+
+    let stored = pane_binding::get(&rig.db, "codex-s")
+        .unwrap()
+        .expect("stop with herdr-reported session must record the pane binding");
+    assert_eq!(stored.socket, sock("one"));
+    assert_eq!(stored.pane_id, "w5:p1");
+    assert_eq!(stored.terminal_id, "term_w5_p1");
+    assert_eq!(stored.terminal_title, "Check room lead and open items");
+
     let sent = rig.publish_ask("codex-s", "ask-1", 102.);
     assert_eq!(
         wake_addressed(&rig.keep, &rig.db, &sent, &wake_herdr, 102.),
@@ -371,10 +402,9 @@ fn test_1_codex_pane_without_agent_session_wakes_via_turn_time_binding() {
             None,
             "working",
             true,
-            None,
+            Some("codex-empty"),
         )],
     );
-    rig_empty.submit_codex_prompt("codex-empty", "codex-tui", &empty_bind, 201.);
     let empty_wake = FixtureHerdr::default().with(
         "one",
         vec![codex_pane(
@@ -385,9 +415,10 @@ fn test_1_codex_pane_without_agent_session_wakes_via_turn_time_binding() {
             Some(""),
             "done",
             false,
-            None,
+            Some("codex-empty"),
         )],
     );
+    rig_empty.bind_codex_turn("codex-empty", "codex-tui", &empty_bind, &empty_wake, 201.);
     let sent_empty = rig_empty.publish_ask("codex-empty", "ask-empty", 202.);
     assert_eq!(
         wake_addressed(
@@ -444,7 +475,7 @@ fn test_3_pane_carrying_another_session_id_is_refused() {
             Some("Work"),
             "working",
             true,
-            None,
+            Some("codex-s"),
         )],
     );
     rig.submit_codex_prompt("codex-s", "codex-tui", &bind_herdr, 101.);
@@ -486,7 +517,7 @@ fn test_4_two_codex_panes_with_same_cwd_are_refused() {
             Some("Work"),
             "working",
             true,
-            None,
+            Some("codex-s"),
         )],
     );
     rig.submit_codex_prompt("codex-s", "codex-tui", &bind_herdr, 101.);
@@ -502,7 +533,7 @@ fn test_4_two_codex_panes_with_same_cwd_are_refused() {
                 Some("Work"),
                 "idle",
                 false,
-                None,
+                Some("codex-s"),
             ),
             codex_pane(
                 "w5:p9",
@@ -534,7 +565,7 @@ fn test_4_two_codex_panes_with_same_cwd_are_refused() {
                 Some("Work"),
                 "idle",
                 false,
-                None,
+                Some("codex-s"),
             )],
         )
         .with(
@@ -575,7 +606,7 @@ fn test_5_changed_terminal_id_title_cwd_or_second_read_is_refused() {
             Some("Check room lead"),
             "working",
             true,
-            None,
+            Some("codex-s"),
         )],
     );
     rig.submit_codex_prompt("codex-s", "codex-tui", &bind_herdr, 101.);
@@ -591,7 +622,7 @@ fn test_5_changed_terminal_id_title_cwd_or_second_read_is_refused() {
             Some("Check room lead"),
             "idle",
             false,
-            None,
+            Some("codex-s"),
         )],
     );
     let s1 = rig.publish_ask("codex-s", "ask-5a", 102.);
@@ -612,7 +643,7 @@ fn test_5_changed_terminal_id_title_cwd_or_second_read_is_refused() {
             Some("Different thread title"),
             "idle",
             false,
-            None,
+            Some("codex-s"),
         )],
     );
     let s2 = rig.publish_ask("codex-s", "ask-5b", 103.);
@@ -633,7 +664,7 @@ fn test_5_changed_terminal_id_title_cwd_or_second_read_is_refused() {
             Some("Check room lead"),
             "idle",
             false,
-            None,
+            Some("codex-s"),
         )],
     );
     let s3 = rig.publish_ask("codex-s", "ask-5c", 104.);
@@ -655,7 +686,7 @@ fn test_5_changed_terminal_id_title_cwd_or_second_read_is_refused() {
                 Some("Check room lead"),
                 "idle",
                 false,
-                None,
+                Some("codex-s"),
             )],
         )
         .with_agent_get_override(codex_pane(
@@ -666,7 +697,7 @@ fn test_5_changed_terminal_id_title_cwd_or_second_read_is_refused() {
             Some("Check room lead"),
             "idle",
             false,
-            None,
+            Some("codex-s"),
         ));
     let s4 = rig.publish_ask("codex-s", "ask-5d", 105.);
     assert_eq!(
@@ -692,7 +723,7 @@ fn test_6_focused_or_busy_codex_pane_is_refused() {
             Some("Check room lead"),
             "working",
             true,
-            None,
+            Some("codex-s"),
         )],
     );
     rig.submit_codex_prompt("codex-s", "codex-tui", &bind_herdr, 101.);
@@ -707,7 +738,7 @@ fn test_6_focused_or_busy_codex_pane_is_refused() {
             Some("Check room lead"),
             "idle",
             true,
-            None,
+            Some("codex-s"),
         )],
     );
     let sent = rig.publish_ask("codex-s", "ask-6a", 102.);
@@ -727,7 +758,7 @@ fn test_6_focused_or_busy_codex_pane_is_refused() {
             Some("Check room lead"),
             "working",
             false,
-            None,
+            Some("codex-s"),
         )],
     );
     let sent2 = rig.publish_ask("codex-s", "ask-6b", 103.);
@@ -753,9 +784,9 @@ fn test_7_newer_binding_to_session_t_evicts_session_s() {
             "term_w5_p1",
             &cwd,
             Some("Session S"),
-            "working",
-            true,
-            None,
+            "idle",
+            false,
+            Some("codex-s"),
         )],
     );
     rig.submit_codex_prompt("codex-s", "codex-tui", &herdr_s, 101.);
@@ -771,7 +802,7 @@ fn test_7_newer_binding_to_session_t_evicts_session_s() {
             Some("Session T"),
             "idle",
             false,
-            None,
+            Some("codex-t"),
         )],
     );
     rig.submit_codex_prompt("codex-t", "codex-tui", &herdr_t, 110.);
@@ -927,7 +958,7 @@ fn lifecycle_session_end_leave_headless_and_title_stripping() {
 
     let rig = WakeRig::new(&["codex-s", "codex-s2", "codex-exec"]);
     let cwd = rig.repo_str();
-    let herdr = FixtureHerdr::default().with(
+    let start_herdr = FixtureHerdr::default().with(
         "one",
         vec![codex_pane(
             "w5:p1",
@@ -935,24 +966,42 @@ fn lifecycle_session_end_leave_headless_and_title_stripping() {
             "term_w5_p1",
             &cwd,
             Some("⠙ Active task"),
-            "idle",
-            false,
+            "working",
+            true,
             None,
         )],
     );
+    let stop_herdr_for = |sid: &str| {
+        FixtureHerdr::default().with(
+            "one",
+            vec![codex_pane(
+                "w5:p1",
+                "w5:t1",
+                "term_w5_p1",
+                &cwd,
+                Some("Active task"),
+                "idle",
+                false,
+                Some(sid),
+            )],
+        )
+    };
 
     // Headless `codex exec` must not bind the interactive Codex TUI pane.
-    rig.submit_codex_prompt("codex-exec", "codex_exec", &herdr, 100.);
+    let exec_herdr = stop_herdr_for("codex-exec");
+    rig.bind_codex_turn("codex-exec", "codex_exec", &exec_herdr, &exec_herdr, 100.);
     assert_eq!(pane_binding::get(&rig.db, "codex-exec").unwrap(), None);
 
     // Interactive `codex-tui` binds and unbinds cleanly on SessionEnd.
-    rig.submit_codex_prompt("codex-s", "codex-tui", &herdr, 101.);
+    let s_stop = stop_herdr_for("codex-s");
+    rig.bind_codex_turn("codex-s", "codex-tui", &start_herdr, &s_stop, 101.);
     assert!(pane_binding::get(&rig.db, "codex-s").unwrap().is_some());
     rig.end_codex_session("codex-s", 102.);
     assert_eq!(pane_binding::get(&rig.db, "codex-s").unwrap(), None);
 
     // Explicit room leave also clears the binding.
-    rig.submit_codex_prompt("codex-s2", "codex-tui", &herdr, 103.);
+    let s2_stop = stop_herdr_for("codex-s2");
+    rig.bind_codex_turn("codex-s2", "codex-tui", &start_herdr, &s2_stop, 103.);
     assert!(pane_binding::get(&rig.db, "codex-s2").unwrap().is_some());
     rig.db.mark_session_left("codex-s2", 104.).unwrap();
     assert_eq!(pane_binding::get(&rig.db, "codex-s2").unwrap(), None);

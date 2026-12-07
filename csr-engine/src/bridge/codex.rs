@@ -936,25 +936,57 @@ pub fn handle_hook_with_chain(
     handle_hook_with_chain_and_herdr(keep, event, input, chain, None, writer, now)
 }
 
-fn agent_owns_tty(
-    agent: Option<(u32, i64)>,
-    chain: &[scope::ProcInfo],
-    herdr: &dyn super::pane_seat::Herdr,
-) -> bool {
-    if herdr.env("HERDR_PANE_ID").is_none() || herdr.env("HERDR_SOCKET_PATH").is_none() {
-        return false;
-    }
-    let Some((pid, _)) = agent else {
-        return false;
+fn is_known_headless(db: &BridgeStore, sid: &str) -> bool {
+    use rusqlite::OptionalExtension;
+    db.with_conn(|conn| {
+        let has_table: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'bridge_presence')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_table {
+            return Ok(false);
+        }
+        let mode: Option<String> = conn
+            .query_row(
+                "SELECT mode FROM bridge_presence WHERE session = ?1",
+                [sid],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(mode.as_deref() == Some("headless"))
+    })
+    .unwrap_or(false)
+}
+
+fn try_bind_codex_pane(
+    keep: &Path,
+    store: Option<&BridgeStore>,
+    sid: &str,
+    check_presence_headless: bool,
+    herdr: Option<&dyn super::pane_seat::Herdr>,
+    now: f64,
+) {
+    let Some(herdr) = herdr.filter(|h| !super::pane_seat::codex_pane_binding_disabled(*h)) else {
+        return;
     };
-    if chain
-        .iter()
-        .find(|proc| proc.pid == pid)
-        .is_some_and(host::is_shared_host_proc)
-    {
-        return false;
+    let deadline = Instant::now() + super::pane_seat::HOOK_HERDR_BUDGET;
+    if let Some(db) = store {
+        if check_presence_headless && is_known_headless(db, sid) {
+            return;
+        }
+        super::pane_seat::bind_codex_session_from_herdr(db, sid, herdr, now, deadline);
+        return;
     }
-    super::pane_start::owns_tty(pid).unwrap_or(false)
+    let db_path = store::default_path(keep);
+    if db_path.is_file() {
+        if let Ok(db) = BridgeStore::open_for_hook(&db_path) {
+            if check_presence_headless && is_known_headless(&db, sid) {
+                return;
+            }
+            super::pane_seat::bind_codex_session_from_herdr(&db, sid, herdr, now, deadline);
+        }
+    }
 }
 
 pub(crate) fn handle_hook_with_chain_and_herdr(
@@ -1006,7 +1038,9 @@ pub(crate) fn handle_hook_with_chain_and_herdr(
                 .filter(|row| row.provider == Provider::Codex)
                 .map(|row| row.room);
             if let Some(ref db) = store {
-                host::end_session(db, keep, sid, now)?;
+                let allow_unbind =
+                    !herdr.is_some_and(super::pane_seat::codex_pane_binding_disabled);
+                host::end_session_with_unbind(db, keep, sid, now, allow_unbind)?;
             }
             let room = recorded_room.or_else(|| {
                 cwd.filter(|cwd| !scope::is_neon_workspace(keep, Path::new(cwd)))
@@ -1073,12 +1107,7 @@ pub(crate) fn handle_hook_with_chain_and_herdr(
                     let mut flushed = None;
                     let mode = host::mode(input);
                     if mode == store::Mode::Interactive {
-                        if let (Some(herdr), Some(hook_cwd)) = (herdr, cwd) {
-                            let own_tty = agent_owns_tty(agent, chain, herdr);
-                            super::pane_seat::bind_codex_session(
-                                &store, sid, hook_cwd, own_tty, herdr, now,
-                            );
-                        }
+                        try_bind_codex_pane(keep, Some(&store), sid, false, herdr, now);
                     }
                     let automated = super::herdr_wake::matches_turn(
                         &store,
@@ -1160,6 +1189,9 @@ pub(crate) fn handle_hook_with_chain_and_herdr(
         "stop" => {
             if input.stop_hook_active == Some(true) {
                 return Ok(false);
+            }
+            if input.transcript_path.is_none() || host::mode(input) == store::Mode::Interactive {
+                try_bind_codex_pane(keep, None, sid, input.transcript_path.is_none(), herdr, now);
             }
             let res = store::with_addressed_signal(keep, sid, || {
                 let store = BridgeStore::open_for_hook(&store::default_path(keep))?;

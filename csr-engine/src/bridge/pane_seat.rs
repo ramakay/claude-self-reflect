@@ -33,6 +33,8 @@ use std::{
 const CSR_LABEL: &str = "CSR";
 /// What one herdr read may take inside a hook.
 const HERDR_READ: Duration = Duration::from_millis(800);
+/// Total herdr budget across all sockets for one Codex hook invocation (N1).
+pub(crate) const HOOK_HERDR_BUDGET: Duration = Duration::from_millis(1500);
 
 /// A herdr pane an agent sits in, and the herdr server socket that owns it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,6 +52,13 @@ pub(crate) trait Herdr {
     /// Run one herdr command against `socket` (for example `["pane", "list"]`); the stdout of
     /// a zero exit, or `None`.
     fn run(&self, socket: &Path, args: &[&str]) -> Option<String>;
+    /// Run one herdr command bounded by `timeout`.
+    fn run_with_timeout(&self, socket: &Path, args: &[&str], timeout: Duration) -> Option<String> {
+        if timeout.is_zero() {
+            return None;
+        }
+        self.run(socket, args)
+    }
 }
 
 /// One pane of `herdr pane list`, as far as seating needs it.
@@ -60,6 +69,11 @@ struct Pane {
     session: Option<String>,
     cwds: [Option<String>; 2],
     label: Option<String>,
+}
+
+fn remaining_budget(deadline: Instant) -> Option<Duration> {
+    let now = Instant::now();
+    (deadline > now).then(|| deadline.duration_since(now))
 }
 
 fn panes(herdr: &dyn Herdr, socket: &Path) -> Option<Vec<Pane>> {
@@ -122,7 +136,19 @@ fn agent_result(herdr: &dyn Herdr, socket: &Path, args: &[&str]) -> Option<Value
     value.get_mut("result").map(Value::take)
 }
 
-/// Kill switch restoring 10.1.4 Codex wake behavior (no turn-time bind, no fallback).
+fn agent_result_before(
+    herdr: &dyn Herdr,
+    socket: &Path,
+    args: &[&str],
+    deadline: Instant,
+) -> Option<Value> {
+    let left = remaining_budget(deadline)?;
+    let raw = herdr.run_with_timeout(socket, args, left)?;
+    let mut value: Value = serde_json::from_str(&raw).ok()?;
+    value.get_mut("result").map(Value::take)
+}
+
+/// Kill switch restoring 10.1.4 Codex wake behavior (no bind, no fallback, no delete).
 pub(crate) fn codex_pane_binding_disabled(herdr: &dyn Herdr) -> bool {
     herdr.env("CSR_NO_CODEX_PANE_BINDING").as_deref() == Some("1")
 }
@@ -143,33 +169,61 @@ fn pane_cwd(agent: &Value) -> Option<&str> {
         .map(normalize_cwd)
 }
 
+fn pane_matches_cwd(agent: &Value, expected_cwd: &str) -> bool {
+    let expected = normalize_cwd(expected_cwd);
+    ["cwd", "foreground_cwd"].into_iter().any(|key| {
+        agent[key]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .is_some_and(|c| normalize_cwd(c) == expected)
+    })
+}
+
 fn stripped_pane_title(agent: &Value) -> String {
-    agent["terminal_title"]
+    agent["terminal_title_stripped"]
         .as_str()
+        .or_else(|| agent["terminal_title"].as_str())
         .map(pane_binding::strip_terminal_title)
         .unwrap_or_default()
 }
 
-fn agent_session_allows(agent: &Value, session: &str) -> bool {
-    match agent.get("agent_session") {
-        None | Some(Value::Null) => true,
-        Some(Value::String(s)) => s.is_empty() || s == session,
-        Some(Value::Object(map)) => {
-            if map
-                .get("agent")
-                .and_then(Value::as_str)
-                .is_some_and(|a| !vendor_agent(Provider::Codex, a))
-            {
-                return false;
-            }
-            match map.get("value") {
-                None | Some(Value::Null) => true,
-                Some(Value::String(s)) => s.is_empty() || s == session,
-                _ => false,
-            }
+fn all_herdr_sockets(herdr: &dyn Herdr, extra: Option<&Path>) -> Vec<PathBuf> {
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    let mut out = Vec::new();
+    for socket in herdr.sockets() {
+        if seen.insert(socket.clone()) {
+            out.push(socket);
         }
-        _ => false,
     }
+    if let Some(socket) = herdr
+        .env("HERDR_SOCKET_PATH")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+    {
+        if seen.insert(socket.clone()) {
+            out.push(socket);
+        }
+    }
+    if let Some(socket) = extra {
+        let p = socket.to_path_buf();
+        if seen.insert(p.clone()) {
+            out.push(p);
+        }
+    }
+    out
+}
+
+/// Whitelist: herdr explicitly reports `agent` codex and `agent_session` `{agent: codex, kind: id, value: session}`.
+fn codex_reported_session(agent: &Value, session: &str) -> bool {
+    let reported = &agent["agent_session"];
+    agent["agent"]
+        .as_str()
+        .is_some_and(|a| vendor_agent(Provider::Codex, a))
+        && reported["agent"]
+            .as_str()
+            .is_some_and(|a| vendor_agent(Provider::Codex, a))
+        && reported["kind"] == "id"
+        && reported["value"] == session
 }
 
 fn bound_codex_agent_matches(
@@ -179,10 +233,7 @@ fn bound_codex_agent_matches(
 ) -> Result<(), &'static str> {
     if agent["pane_id"].as_str() != Some(binding.pane_id.as_str())
         || agent["terminal_id"].as_str() != Some(binding.terminal_id.as_str())
-        || !agent["agent"]
-            .as_str()
-            .is_some_and(|a| vendor_agent(Provider::Codex, a))
-        || !agent_session_allows(agent, session)
+        || !codex_reported_session(agent, session)
         || pane_cwd(agent) != Some(normalize_cwd(&binding.cwd))
         || stripped_pane_title(agent) != binding.terminal_title
     {
@@ -191,45 +242,55 @@ fn bound_codex_agent_matches(
     Ok(())
 }
 
-/// Bind `sid` at turn time using [`find`]'s single-candidate seat lookup.
-pub(crate) fn bind_codex_session(
+/// Bind `sid` only when herdr reports exactly one Codex pane across all sockets with
+/// `agent_session` `{agent: codex, kind: id, value: sid}`. Fails closed on any socket error
+/// or budget expiry, and writes/deletes nothing unless `matched.len() == 1`.
+pub(crate) fn bind_codex_session_from_herdr(
     db: &BridgeStore,
     sid: &str,
-    cwd: &str,
-    own_tty: bool,
     herdr: &dyn Herdr,
     now: f64,
+    deadline: Instant,
 ) -> bool {
     if codex_pane_binding_disabled(herdr) {
         return false;
     }
-    let Some(seat) = find_seat(Provider::Codex, sid, cwd, own_tty, false, herdr) else {
-        return false;
-    };
-    let Some(result) = agent_result(herdr, &seat.socket, &["agent", "get", &seat.pane]) else {
-        return false;
-    };
-    let agent = &result["agent"];
-    if agent["pane_id"].as_str() != Some(seat.pane.as_str())
-        || !agent["agent"]
-            .as_str()
-            .is_some_and(|a| vendor_agent(Provider::Codex, a))
-        || !agent_session_allows(agent, sid)
-    {
+    let sockets = all_herdr_sockets(herdr, None);
+    if sockets.is_empty() {
         return false;
     }
+    let mut matched: Vec<(PathBuf, Value)> = Vec::new();
+    for socket in sockets {
+        let Some(mut result) = agent_result_before(herdr, &socket, &["agent", "list"], deadline)
+        else {
+            return false;
+        };
+        let Some(agents) = result.get_mut("agents").and_then(Value::as_array_mut) else {
+            return false;
+        };
+        for agent in agents.iter().filter(|a| codex_reported_session(a, sid)) {
+            matched.push((socket.clone(), agent.clone()));
+        }
+    }
+    if Instant::now() >= deadline || matched.len() != 1 {
+        return false;
+    }
+    let (socket, agent) = matched.pop().expect("matched has len 1");
+    let Some(pane_id) = agent["pane_id"].as_str().filter(|s| !s.is_empty()) else {
+        return false;
+    };
     let Some(terminal_id) = agent["terminal_id"].as_str().filter(|s| !s.is_empty()) else {
         return false;
     };
-    let Some(bound_cwd) = pane_cwd(agent) else {
+    let Some(bound_cwd) = pane_cwd(&agent) else {
         return false;
     };
     let binding = CodexPaneBinding {
         session: sid.to_owned(),
-        socket: seat.socket,
-        pane_id: seat.pane,
+        socket,
+        pane_id: pane_id.to_owned(),
         terminal_id: terminal_id.to_owned(),
-        terminal_title: stripped_pane_title(agent),
+        terminal_title: stripped_pane_title(&agent),
         cwd: bound_cwd.to_owned(),
         bound_at: now,
     };
@@ -289,166 +350,175 @@ pub(crate) fn wake_addressed(
         return "wake_unavailable";
     }
 
-    let mut sockets: HashSet<PathBuf> = herdr.sockets().into_iter().collect();
-    if let Some(socket) = herdr
-        .env("HERDR_SOCKET_PATH")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-    {
-        sockets.insert(socket);
-    }
+    let sockets = all_herdr_sockets(herdr, None);
     let mut found = None;
     let mut snapshots: Vec<(PathBuf, Vec<Value>)> = Vec::new();
+    let mut any_socket_failed = false;
     let deadline = Instant::now() + Duration::from_secs(3);
     for socket in sockets {
         if Instant::now() >= deadline {
             return "no_verified_target";
         }
-        let Some(mut result) = agent_result(herdr, &socket, &["agent", "list"]) else {
+        let Some(mut result) = agent_result_before(herdr, &socket, &["agent", "list"], deadline)
+        else {
+            any_socket_failed = true;
             continue;
         };
         let Some(agents) = result.get_mut("agents").and_then(Value::as_array_mut) else {
+            any_socket_failed = true;
             continue;
         };
-        for agent in agents
-            .iter_mut()
-            .filter(|a| native_agent(a, provider, session))
-        {
+        for agent in agents.iter().filter(|a| native_agent(a, provider, session)) {
             if found.is_some() {
                 return "ambiguous_target";
             }
-            found = Some((socket.clone(), agent.take()));
+            found = Some((socket.clone(), agent.clone()));
         }
-        if found.is_none() && provider == Provider::Codex {
+        if provider == Provider::Codex {
             snapshots.push((socket, std::mem::take(agents)));
         }
     }
-    if let Some((socket, agent)) = found {
-        let (Some(pane), Some(terminal)) =
-            (agent["pane_id"].as_str(), agent["terminal_id"].as_str())
-        else {
-            return "no_verified_target";
-        };
-        if !idle_agent(&agent) {
-            return "target_not_idle";
-        }
-        let same_target = |a: &Value| {
-            native_agent(a, provider, session)
-                && a["pane_id"] == pane
-                && a["terminal_id"] == terminal
-        };
-        if !agent_result(herdr, &socket, &["agent", "get", pane])
-            .is_some_and(|r| same_target(&r["agent"]) && idle_agent(&r["agent"]))
-        {
-            return "no_verified_target";
-        }
-        if pending_provider() != Some(provider) {
-            return "no_pending_delivery";
-        }
-        let Ok(Some(prompt)) = super::herdr_wake::register(db, sent, session, provider, now) else {
-            return "wake_provenance_unavailable";
-        };
-        return if agent_result(herdr, &socket, &["agent", "prompt", pane, &prompt])
-            .is_some_and(|r| r["type"] == "agent_prompted" && same_target(&r["agent"]))
-        {
-            "submitted"
-        } else {
-            "submission_unconfirmed"
-        };
-    }
-
-    if provider != Provider::Codex || codex_pane_binding_disabled(herdr) {
-        return "no_verified_target";
-    }
-    let Some(binding) = pane_binding::get(db, session).ok().flatten() else {
-        return "no_verified_target";
-    };
-    if !snapshots.iter().any(|(sock, _)| sock == &binding.socket) {
-        if Instant::now() >= deadline {
-            return "no_verified_target";
-        }
-        if let Some(agents) =
-            agent_result(herdr, &binding.socket, &["agent", "list"]).and_then(|mut r| {
-                r.get_mut("agents")
-                    .and_then(Value::as_array_mut)
-                    .map(std::mem::take)
-            })
-        {
-            snapshots.push((binding.socket.clone(), agents));
-        }
-    }
-    let Some(target) = snapshots
-        .iter()
-        .find(|(sock, _)| sock == &binding.socket)
-        .and_then(|(_, agents)| {
-            agents
+    if provider == Provider::Codex && !codex_pane_binding_disabled(herdr) {
+        if let Some(binding) = pane_binding::get(db, session).ok().flatten() {
+            if any_socket_failed {
+                return "no_verified_target";
+            }
+            if !snapshots.iter().any(|(sock, _)| sock == &binding.socket) {
+                let Some(agents) =
+                    agent_result_before(herdr, &binding.socket, &["agent", "list"], deadline)
+                        .and_then(|mut r| {
+                            r.get_mut("agents")
+                                .and_then(Value::as_array_mut)
+                                .map(std::mem::take)
+                        })
+                else {
+                    return "no_verified_target";
+                };
+                snapshots.push((binding.socket.clone(), agents));
+            }
+            let Some(target) = snapshots
                 .iter()
-                .find(|a| a["pane_id"].as_str() == Some(binding.pane_id.as_str()))
-        })
-    else {
-        return "target_changed";
-    };
-    if let Err(reason) = bound_codex_agent_matches(target, &binding, session) {
-        return reason;
+                .find(|(sock, _)| sock == &binding.socket)
+                .and_then(|(_, agents)| {
+                    agents
+                        .iter()
+                        .find(|a| a["pane_id"].as_str() == Some(binding.pane_id.as_str()))
+                })
+            else {
+                return "target_changed";
+            };
+            if let Err(reason) = bound_codex_agent_matches(target, &binding, session) {
+                return reason;
+            }
+            let reported_matches = snapshots
+                .iter()
+                .flat_map(|(_, agents)| agents.iter())
+                .filter(|a| codex_reported_session(a, session))
+                .count();
+            if reported_matches > 1 {
+                return "ambiguous_target";
+            }
+            let cwd_matches = snapshots
+                .iter()
+                .flat_map(|(_, agents)| agents.iter())
+                .filter(|a| {
+                    a["agent"]
+                        .as_str()
+                        .is_some_and(|ag| vendor_agent(Provider::Codex, ag))
+                        && pane_matches_cwd(a, &binding.cwd)
+                })
+                .count();
+            if cwd_matches > 1 {
+                return "ambiguous_target";
+            }
+            if cwd_matches != 1 {
+                return "target_changed";
+            }
+            if target["focused"] == true {
+                return "target_focused";
+            }
+            if !idle_agent(target) {
+                return "target_not_idle";
+            }
+            let Some(second) = agent_result_before(
+                herdr,
+                &binding.socket,
+                &["agent", "get", &binding.pane_id],
+                deadline,
+            ) else {
+                return "target_changed";
+            };
+            let fresh = &second["agent"];
+            if let Err(reason) = bound_codex_agent_matches(fresh, &binding, session) {
+                return reason;
+            }
+            if fresh["focused"] == true {
+                return "target_focused";
+            }
+            if !idle_agent(fresh) {
+                return "target_not_idle";
+            }
+            if pending_provider() != Some(provider) {
+                return "no_pending_delivery";
+            }
+            match pane_binding::get(db, session) {
+                Ok(Some(current)) if current == binding => {}
+                Ok(Some(_)) => return "target_changed",
+                Ok(None) | Err(_) => return "no_verified_target",
+            }
+            if Instant::now() >= deadline {
+                return "no_verified_target";
+            }
+            let Ok(Some(prompt)) = super::herdr_wake::register(db, sent, session, provider, now)
+            else {
+                return "wake_provenance_unavailable";
+            };
+            return if agent_result_before(
+                herdr,
+                &binding.socket,
+                &["agent", "prompt", &binding.pane_id, &prompt],
+                deadline,
+            )
+            .is_some_and(|r| {
+                r["type"] == "agent_prompted"
+                    && bound_codex_agent_matches(&r["agent"], &binding, session).is_ok()
+            }) {
+                "submitted"
+            } else {
+                "submission_unconfirmed"
+            };
+        }
+        if any_socket_failed {
+            return "no_verified_target";
+        }
     }
-    let bound_cwd = normalize_cwd(&binding.cwd);
-    let cwd_matches = snapshots
-        .iter()
-        .flat_map(|(_, agents)| agents.iter())
-        .filter(|a| {
-            a["agent"]
-                .as_str()
-                .is_some_and(|ag| vendor_agent(Provider::Codex, ag))
-                && pane_cwd(a) == Some(bound_cwd)
-        })
-        .count();
-    if cwd_matches > 1 {
-        return "ambiguous_target";
-    }
-    if cwd_matches != 1 {
-        return "target_changed";
-    }
-    if target["focused"] == true {
-        return "target_focused";
-    }
-    if !idle_agent(target) {
-        return "target_not_idle";
-    }
-    if Instant::now() >= deadline {
+    let Some((socket, agent)) = found else {
         return "no_verified_target";
-    }
-    let Some(second) = agent_result(herdr, &binding.socket, &["agent", "get", &binding.pane_id])
-    else {
-        return "target_changed";
     };
-    let fresh = &second["agent"];
-    if let Err(reason) = bound_codex_agent_matches(fresh, &binding, session) {
-        return reason;
-    }
-    if fresh["focused"] == true {
-        return "target_focused";
-    }
-    if !idle_agent(fresh) {
+    let (Some(pane), Some(terminal)) = (agent["pane_id"].as_str(), agent["terminal_id"].as_str())
+    else {
+        return "no_verified_target";
+    };
+    if !idle_agent(&agent) {
         return "target_not_idle";
+    }
+    let same_target = |a: &Value| {
+        native_agent(a, provider, session) && a["pane_id"] == pane && a["terminal_id"] == terminal
+    };
+    if !agent_result(herdr, &socket, &["agent", "get", pane])
+        .is_some_and(|r| same_target(&r["agent"]) && idle_agent(&r["agent"]))
+    {
+        return "no_verified_target";
     }
     if pending_provider() != Some(provider) {
         return "no_pending_delivery";
     }
-    if Instant::now() >= deadline {
-        return "no_verified_target";
-    }
     let Ok(Some(prompt)) = super::herdr_wake::register(db, sent, session, provider, now) else {
         return "wake_provenance_unavailable";
     };
-    if agent_result(
-        herdr,
-        &binding.socket,
-        &["agent", "prompt", &binding.pane_id, &prompt],
-    )
-    .is_some_and(|r| {
-        r["type"] == "agent_prompted"
-            && bound_codex_agent_matches(&r["agent"], &binding, session).is_ok()
-    }) {
+    if agent_result(herdr, &socket, &["agent", "prompt", pane, &prompt])
+        .is_some_and(|r| r["type"] == "agent_prompted" && same_target(&r["agent"]))
+    {
         "submitted"
     } else {
         "submission_unconfirmed"
@@ -461,17 +531,6 @@ pub(crate) fn find(
     sid: &str,
     cwd: &str,
     own_tty: bool,
-    herdr: &dyn Herdr,
-) -> Option<Seat> {
-    find_seat(provider, sid, cwd, own_tty, true, herdr)
-}
-
-fn find_seat(
-    provider: Provider,
-    sid: &str,
-    cwd: &str,
-    own_tty: bool,
-    skip_csr_tabs: bool,
     herdr: &dyn Herdr,
 ) -> Option<Seat> {
     let theirs = |p: &Pane| p.session.as_deref().is_some_and(|s| s != sid);
@@ -491,7 +550,6 @@ fn find_seat(
     // (b) and (c), across every herdr server.
     let mut by_session = Vec::new();
     let mut by_cwd = Vec::new();
-    let target_cwd = normalize_cwd(cwd);
     for socket in herdr.sockets() {
         let Some(list) = panes(herdr, &socket) else {
             continue;
@@ -514,11 +572,8 @@ fn find_seat(
                 by_session.push(seat());
             } else if vendor
                 && !theirs(p)
-                && p.cwds
-                    .iter()
-                    .flatten()
-                    .any(|c| normalize_cwd(c) == target_cwd)
-                && (!skip_csr_tabs || !csr_tabs.contains(p.tab.as_str()))
+                && p.cwds.iter().flatten().any(|c| c == cwd)
+                && !csr_tabs.contains(p.tab.as_str())
             {
                 by_cwd.push(seat());
             }
@@ -573,11 +628,19 @@ impl Herdr for RealHerdr {
     }
 
     fn run(&self, socket: &Path, args: &[&str]) -> Option<String> {
+        self.run_with_timeout(socket, args, HERDR_READ)
+    }
+
+    fn run_with_timeout(&self, socket: &Path, args: &[&str], timeout: Duration) -> Option<String> {
+        let cap = timeout.min(HERDR_READ);
+        if cap.is_zero() {
+            return None;
+        }
         let out = std::process::Command::new(herdr_bin())
             .args(args)
             .env("HERDR_SOCKET_PATH", socket)
             .stdin(std::process::Stdio::null())
-            .output_with_deadline(HERDR_READ)
+            .output_with_deadline(cap)
             .ok()?;
         out.status
             .success()
@@ -635,6 +698,10 @@ mod tests;
 #[cfg(test)]
 #[path = "pane_binding_tests.rs"]
 mod binding_tests;
+
+#[cfg(test)]
+#[path = "pane_binding_fix1_tests.rs"]
+mod binding_fix1_tests;
 
 /// E's milestone (design T19): a Codex or agy pane splits in a 108-column herdr tab.
 #[cfg(test)]

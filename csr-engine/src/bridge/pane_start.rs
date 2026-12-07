@@ -30,7 +30,7 @@ fn headless(provider: Provider, pid: u32) -> Option<bool> {
 /// Whether the agent process holds a terminal on stdin. A Codex 0.172.0 TUI on the shared
 /// app-server daemon does not: the daemon runs its hooks (CODEX-FACTS C1). That is no longer a
 /// stop; the seat finder then asks herdr instead of trusting the inherited `HERDR_*`.
-pub(super) fn owns_tty(pid: u32) -> Option<bool> {
+fn owns_tty(pid: u32) -> Option<bool> {
     #[cfg(target_os = "macos")]
     let path = {
         let out = Command::new("/usr/sbin/lsof")

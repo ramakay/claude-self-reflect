@@ -1,11 +1,30 @@
 //! Durable per-session Codex pane bindings (`bridge_codex_pane_bindings`).
 //!
 //! A Codex TUI on the shared app-server daemon runs hooks without a tty or
-//! `HERDR_*` environment variables, and herdr 0.9.5 does not report `agent_session`
-//! on Codex panes. At turn time, CSR resolves the single candidate pane via
-//! [`super::pane_seat::find`] and records its socket, pane, terminal id,
-//! stripped title, cwd, and timestamp here. At wake time, `wake_addressed`
-//! re-verifies every recorded field against a fresh read from herdr.
+//! `HERDR_*` environment variables. To bind session S to a herdr pane without
+//! guessing from working directories, CSR uses a whitelist: it binds S only when
+//! herdr itself reports a single pane across all sockets whose `agent` is codex
+//! and whose `agent_session` has `agent` codex, `kind` `"id"`, and `value == S`.
+//! Both `prompt-submit` and `stop` call this binder (on a new session's first
+//! turn, herdr usually reports `agent_session` only after turn start, so `stop`
+//! captures it). At wake time, `wake_addressed` re-verifies `agent_session == S`,
+//! `pane_id`, `terminal_id`, `cwd`, stripped title, idle/unfocused state,
+//! single-pane checks, and re-reads the binding row before sending.
+//!
+//! Known limits:
+//! - (a) The wake needs herdr's Codex integration hook; without it, herdr
+//!   reports no `agent_session` id and both bind and wake refuse (fail closed).
+//! - (b) A new Codex session has no binding until herdr has reported its id,
+//!   usually by the end of its first turn.
+//! - (c) A Codex session running outside herdr (e.g. Warp, iTerm, Terminal) is
+//!   never bound.
+//! - (d) The kill switch `CSR_NO_CODEX_PANE_BINDING=1` is read from the process
+//!   environment, so a daemon-hosted Codex hook sees it only after the daemon
+//!   restarts with that variable set.
+//!
+//! If herdr itself ever reported a wrong session id on a pane, that pane would
+//! receive only the fixed pointer prompt (`CSR bridge item <id> is pending. Pull
+//! it by ID.`), with no item body and no tool grant.
 
 use super::store::BridgeStore;
 use anyhow::Result;
@@ -133,14 +152,17 @@ pub(crate) fn get(db: &BridgeStore, session: &str) -> Result<Option<CodexPaneBin
 }
 
 /// Remove any pane binding held by `session` using an open SQLite connection/transaction.
+/// Respects `CSR_NO_CODEX_PANE_BINDING=1` (no delete).
 pub(crate) fn unbind_conn(conn: &Connection, session: &str) -> Result<()> {
-    if !has_table(conn)? {
+    if std::env::var("CSR_NO_CODEX_PANE_BINDING").as_deref() == Ok("1") {
         return Ok(());
     }
-    conn.execute(
-        "DELETE FROM bridge_codex_pane_bindings WHERE session = ?1",
-        [session],
-    )?;
+    if has_table(conn)? {
+        conn.execute(
+            "DELETE FROM bridge_codex_pane_bindings WHERE session = ?1",
+            [session],
+        )?;
+    }
     Ok(())
 }
 
