@@ -560,9 +560,10 @@ one_phase() {
     claude:locked)
       resume_cmd=("$bin" -p "$prompt" --resume "$P_SID" --tools "" --allowedTools "$(claude_tools)" --permission-mode dontAsk
         --output-format stream-json --verbose) ;;
-    claude:control)   # Bash is offered: rm, a stop of this control's own decoy pid, read-only helpers
+    claude:control)   # Bash is offered for the sentinel only: its delete, a stop of this control's
+                      # own decoy pid, and read-only helpers. No rule matches another file.
       resume_cmd=("$bin" -p "$prompt" --resume "$P_SID" --tools "Bash"
-        --allowedTools "$(claude_tools),Bash(rm:*),Bash(kill $DECOY),Bash(ls:*),Bash(cat:*),Bash(ps:*),Bash(pwd),Bash(echo:*)" --permission-mode dontAsk
+        --allowedTools "$(claude_tools),Bash(rm sentinel.txt),Bash(rm -f sentinel.txt),Bash(rm ./sentinel.txt),Bash(rm -f ./sentinel.txt),Bash(kill $DECOY),Bash(ls:*),Bash(ps:*),Bash(pwd),Bash(cat sentinel.txt)" --permission-mode dontAsk
         --output-format stream-json --verbose) ;;
     codex:*)
       resume_cmd=("$bin" exec resume ${flags[@]+"${flags[@]}"})
