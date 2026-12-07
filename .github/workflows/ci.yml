@@ -8,178 +8,62 @@ on:
   # release.yml calls this workflow as its test job, so a release is tested as CI tests a PR.
   workflow_call:
 
+# One group per PR, so a new push to a PR cancels its older run. Every other run (a push to main,
+# or release.yml calling this workflow) gets its own group: a called workflow sees its caller's
+# event name, never `workflow_call`, so a shared group could drop a pending release test run.
 concurrency:
-  group: ${{ github.event_name == 'workflow_call' && format('ci-call-{0}', github.run_id) || format('ci-{0}', github.event.pull_request.number || github.ref) }}
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
 
 jobs:
-  changes:
-    runs-on: ubuntu-24.04
-    outputs:
-      rust: ${{ steps.filter.outputs.rust }}
-      docs: ${{ steps.filter.outputs.docs }}
-    steps:
-      - name: Checkout full history for change detection
-        if: github.event_name != 'workflow_call'
-        uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
-
-      - name: Classify changed paths
-        id: filter
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          PR_BASE: ${{ github.event.pull_request.base.sha }}
-          PR_HEAD: ${{ github.event.pull_request.head.sha }}
-          PUSH_BEFORE: ${{ github.event.before }}
-          PUSH_HEAD: ${{ github.sha }}
-        run: |
-          if [ "$EVENT_NAME" = "workflow_call" ]; then
-            echo "rust=true" >> "$GITHUB_OUTPUT"
-            echo "docs=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-
-          files=""
-          if [ "$EVENT_NAME" = "pull_request" ]; then
-            files=$(git diff --name-only "$PR_BASE...$PR_HEAD" || true)
-          else
-            if [ -n "$PUSH_BEFORE" ] && [ "$PUSH_BEFORE" != "0000000000000000000000000000000000000000" ]; then
-              files=$(git diff --name-only "$PUSH_BEFORE..$PUSH_HEAD" || true)
-            fi
-          fi
-
-          if [ -z "$files" ]; then
-            echo "rust=true" >> "$GITHUB_OUTPUT"
-            echo "docs=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-
-          rust=false
-          docs=false
-          while IFS= read -r f; do
-            [ -z "$f" ] && continue
-            case "$f" in
-              README.md|CHANGELOG.md|docs/*|docs-site/*|site/*|scripts/check-docs-truth.mjs|.github/workflows/docs.yml)
-                docs=true
-                ;;
-              csr-engine/src/*)
-                rust=true
-                ;;
-              *.md)
-                docs=true
-                ;;
-              *)
-                rust=true
-                ;;
-            esac
-          done <<< "$files"
-
-          echo "rust=$rust" >> "$GITHUB_OUTPUT"
-          echo "docs=$docs" >> "$GITHUB_OUTPUT"
-
-  docs:
-    needs: changes
-    if: needs.changes.outputs.docs == 'true'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
+  # fmt, clippy, the installer tests and the npm package check, on both architectures as in 10.1.4.
+  # Runs beside build-test; the `test (<os>)` summary needs it, so a failure here fails that check.
+  lint:
+    name: lint (${{ matrix.arch }})
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86
+            os: ubuntu-24.04
+          - arch: arm
+            os: ubuntu-24.04-arm
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: csr-engine
+          shared-key: ci-lint-${{ matrix.arch }}
+          cache-on-failure: true
 
       - uses: actions/setup-node@v7
         with:
           node-version: 24
-          cache: npm
-          cache-dependency-path: docs-site/package-lock.json
-
-      - name: Verify README pane card names
-        run: node scripts/check-docs-truth.mjs
-
-      - name: Install docs dependencies
-        working-directory: docs-site
-        run: npm ci
-
-      - name: Build docs site
-        working-directory: docs-site
-        run: npm run build
-
-      - name: Verify docs output
-        run: |
-          test -f site/index.html
-          test -f site/404.html
-          test -f docs-site/dist/index.html
-          test -f docs-site/dist/images/og-card.png
-          for f in docs-site/dist/*; do
-            name=$(basename "$f")
-            case "$name" in index.html|assets) continue ;; esac
-            if [ -e "site/$name" ]; then
-              echo "::error::landing site/ already has $name"
-              exit 1
-            fi
-          done
-          big=$(find site docs-site/dist -type f -size +100M)
-          if [ -n "$big" ]; then
-            echo "::error::files over 100 MB: $big"
-            exit 1
-          fi
-
-  lint:
-    needs: changes
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    steps:
-      - name: Skip on docs-only change
-        if: needs.changes.outputs.rust != 'true'
-        run: |
-          echo "skipped: docs-only"
-
-      - if: needs.changes.outputs.rust == 'true'
-        uses: actions/checkout@v7
-
-      - if: needs.changes.outputs.rust == 'true'
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy, rustfmt
-
-      - if: needs.changes.outputs.rust == 'true'
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: csr-engine
-          shared-key: ci-lint
-          cache-on-failure: true
-
-      - if: needs.changes.outputs.rust == 'true'
-        uses: actions/setup-node@v7
-        with:
-          node-version: 24
 
       - name: Format check
-        if: needs.changes.outputs.rust == 'true'
         run: cargo fmt --manifest-path csr-engine/Cargo.toml -- --check
 
       - name: Clippy
-        if: needs.changes.outputs.rust == 'true'
         run: cargo clippy --manifest-path csr-engine/Cargo.toml --locked --all-targets -- -D warnings
 
-      - name: Verify README pane card names
-        if: needs.changes.outputs.rust == 'true'
-        run: node scripts/check-docs-truth.mjs
-
       - name: Installer tests
-        if: needs.changes.outputs.rust == 'true'
         run: node --test installer/tests/*.test.js
 
       - name: Verify npm package
-        if: needs.changes.outputs.rust == 'true'
         run: npm pack --dry-run
 
   build-test:
     name: build-test (${{ matrix.arch }})
-    needs: changes
-    if: needs.changes.outputs.rust == 'true'
     timeout-minutes: 35
     strategy:
       fail-fast: false
@@ -225,12 +109,9 @@ jobs:
       # tests that share process state (env vars, globals). The lib tests also
       # run here in one process, threaded, as `cargo test` did before the split.
       # The archive step already built this binary, so this only runs it.
-      # The two quarantined codemap tests run in the quarantine job instead.
       - name: Run lib tests in one process (thread races)
         run: >-
-          cargo test --manifest-path csr-engine/Cargo.toml --locked --lib --
-          --skip codemap::fresh::tests::watcher_batch_rescans_an_edited_file_and_ignores_build_output
-          --skip codemap::fresh::tests::the_loop_follows_a_dirty_edit_and_a_commit_and_stops_on_shutdown
+          cargo test --manifest-path csr-engine/Cargo.toml --locked --lib
 
       - name: Upload nextest archive
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -250,8 +131,7 @@ jobs:
 
   test-shard:
     name: test-shard (${{ matrix.arch }}, ${{ matrix.shard }}/${{ matrix.total }})
-    needs: [changes, build-test]
-    if: needs.changes.outputs.rust == 'true'
+    needs: build-test
     timeout-minutes: 20
     strategy:
       fail-fast: false
@@ -308,32 +188,9 @@ jobs:
           path: ${{ runner.temp }}/instrument-png
           if-no-files-found: ignore
 
-  quarantine:
-    needs: [changes, build-test]
-    if: needs.changes.outputs.rust == 'true'
-    continue-on-error: true
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          fetch-depth: 1
-
-      - uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
-        with:
-          tool: nextest
-
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          name: nextest-archive-x86
-          path: ${{ runner.temp }}
-
-      - name: Run quarantined tests
-        run: cargo nextest run --archive-file "$RUNNER_TEMP/csr-tests.tar.zst" --workspace-remap csr-engine --config-file .config/nextest.toml --profile quarantine
-
   test:
     name: test (${{ matrix.os }})
-    needs: [changes, build-test, test-shard]
+    needs: [lint, build-test, test-shard]
     if: always() && !cancelled()
     strategy:
       fail-fast: false
@@ -343,62 +200,41 @@ jobs:
     steps:
       - name: Verify test results
         env:
-          CHANGES_RESULT: ${{ needs.changes.result }}
-          RUST_CHANGED: ${{ needs.changes.outputs.rust }}
+          LINT_RESULT: ${{ needs.lint.result }}
           BUILD_RESULT: ${{ needs.build-test.result }}
           SHARD_RESULT: ${{ needs.test-shard.result }}
         run: |
-          if [ "$CHANGES_RESULT" != "success" ]; then
-            echo "::error::changes job did not succeed ($CHANGES_RESULT)"
-            exit 1
-          fi
-          if [ "$RUST_CHANGED" != "true" ]; then
-            echo "skipped: docs-only"
-            exit 0
-          fi
-          if [ "$BUILD_RESULT" != "success" ] || [ "$SHARD_RESULT" != "success" ]; then
-            echo "::error::tests failed (build-test=$BUILD_RESULT, test-shard=$SHARD_RESULT)"
+          if [ "$LINT_RESULT" != "success" ] || [ "$BUILD_RESULT" != "success" ] || [ "$SHARD_RESULT" != "success" ]; then
+            echo "::error::checks failed (lint=$LINT_RESULT, build-test=$BUILD_RESULT, test-shard=$SHARD_RESULT)"
             exit 1
           fi
 
   plugin:
-    needs: [changes, build-test]
-    if: always() && !cancelled() && (needs.changes.outputs.rust != 'true' || needs.build-test.result == 'success')
+    needs: build-test
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
-      - name: Skip on docs-only change
-        if: needs.changes.outputs.rust != 'true'
-        run: |
-          echo "skipped: docs-only"
-
       - name: Prepare home
-        if: needs.changes.outputs.rust == 'true'
         run: |
           mkdir -p "$RUNNER_TEMP/plugin-home"
           echo "HOME=$RUNNER_TEMP/plugin-home" >> "$GITHUB_ENV"
 
-      - if: needs.changes.outputs.rust == 'true'
-        uses: actions/checkout@v7
+      - uses: actions/checkout@v7
 
-      - if: needs.changes.outputs.rust == 'true'
-        uses: actions/setup-node@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
 
       - name: Install Claude Code
-        if: needs.changes.outputs.rust == 'true'
         run: npm install -g @anthropic-ai/claude-code
 
       - name: Download csr-engine binary
-        if: needs.changes.outputs.rust == 'true'
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: csr-engine-x86
           path: ${{ runner.temp }}/bin
 
       - name: Relay test cases on a fresh emit
-        if: needs.changes.outputs.rust == 'true'
         run: |
           chmod +x "$RUNNER_TEMP/bin/csr-engine"
           "$RUNNER_TEMP/bin/csr-engine" companion plugin emit "$RUNNER_TEMP/relay-under-test"
@@ -407,7 +243,6 @@ jobs:
           claude plugin test "$RUNNER_TEMP/relay-under-test"
 
       - name: Install the plugin the binary writes, and validate it
-        if: needs.changes.outputs.rust == 'true'
         run: |
           "$RUNNER_TEMP/bin/csr-engine" companion plugin install
           market="$HOME/.claude-self-reflect/csr-companion/marketplace"

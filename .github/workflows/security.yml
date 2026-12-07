@@ -31,39 +31,10 @@ jobs:
   cargo-audit:
     runs-on: ubuntu-latest
     steps:
-      - if: github.event_name == 'pull_request'
-        uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
-      - if: github.event_name != 'pull_request'
-        uses: actions/checkout@v7
-        with:
-          fetch-depth: 1
-      - name: Check if Rust dependencies changed
-        id: deps
-        if: github.event_name == 'pull_request'
-        env:
-          BASE: ${{ github.event.pull_request.base.sha }}
-          HEAD: ${{ github.event.pull_request.head.sha }}
-        run: |
-          if ! changed=$(git diff --name-only "$BASE...$HEAD" -- \
-            csr-engine/Cargo.lock \
-            csr-engine/Cargo.toml \
-            codewitness/Cargo.toml \
-            .cargo/audit.toml \
-            .github/workflows/security.yml); then
-            echo "run=true" >> "$GITHUB_OUTPUT"
-          elif [ -n "$changed" ]; then
-            echo "run=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "skipped: Rust dependencies unchanged (full audit runs on main push and weekly schedule)"
-            echo "run=false" >> "$GITHUB_OUTPUT"
-          fi
+      - uses: actions/checkout@v7
+      # Prebuilt binary, pinned by commit SHA. Base built it with `cargo install cargo-audit`.
       - name: Install cargo-audit
-        if: github.event_name != 'pull_request' || steps.deps.outputs.run == 'true'
         uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
         with:
           tool: cargo-audit
-      - name: Audit Cargo.lock
-        if: github.event_name != 'pull_request' || steps.deps.outputs.run == 'true'
-        run: cargo audit --file csr-engine/Cargo.lock
+      - run: cargo audit --file csr-engine/Cargo.lock

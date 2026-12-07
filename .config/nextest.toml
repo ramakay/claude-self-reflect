@@ -2,40 +2,35 @@
 status-level = "retry"
 final-status-level = "flaky"
 
+# The four tests that timing-sensitive CI runs flaked on. They run in the enforcing `ci`
+# profile, one at a time among themselves. Receipts that the two latency tests fail under
+# load from other binaries: csr-engine/.config/nextest.toml lines 28-34.
+[test-groups]
+serial-timing = { max-threads = 1 }
+
 [profile.ci]
 fail-fast = false
-# No retries: a retry turns a flaky test green and hides it. Known flakes run
-# in the non-blocking quarantine profile below; a new flake fails CI.
+# No retries: a retry turns a flaky test green and hides it. A new flake fails CI.
 retries = 0
 slow-timeout = { period = "60s", terminate-after = 3 }
 status-level = "retry"
 final-status-level = "flaky"
-default-filter = """
-not (
-  binary(companion)
-  | binary(companion_mapzoom)
-  | test(=codemap::fresh::tests::watcher_batch_rescans_an_edited_file_and_ignores_build_output)
-  | test(=codemap::fresh::tests::the_loop_follows_a_dirty_edit_and_a_commit_and_stops_on_shutdown)
-  | test(=thousand_event_latency_source_to_pane_and_hook_budget)
-  | test(=retained_latency::thousand_event_latency_with_retained_history_decisions)
-)
-"""
+# The Pacific-time golden binaries run in the ci-pacific profile instead.
+default-filter = "not (binary(companion) | binary(companion_mapzoom))"
 
 [[profile.ci.overrides]]
 filter = 'binary(pane_contract) | binary(companion_instrument)'
 slow-timeout = { period = "120s", terminate-after = 5 }
 
-[profile.ci-pacific]
-inherits = "ci"
-default-filter = "binary(companion) | binary(companion_mapzoom)"
-
-[profile.quarantine]
-fail-fast = false
-retries = 0
-slow-timeout = { period = "60s", terminate-after = 3 }
-default-filter = """
+[[profile.ci.overrides]]
+filter = """
 test(=codemap::fresh::tests::watcher_batch_rescans_an_edited_file_and_ignores_build_output)
 | test(=codemap::fresh::tests::the_loop_follows_a_dirty_edit_and_a_commit_and_stops_on_shutdown)
 | test(=thousand_event_latency_source_to_pane_and_hook_budget)
 | test(=retained_latency::thousand_event_latency_with_retained_history_decisions)
 """
+test-group = "serial-timing"
+
+[profile.ci-pacific]
+inherits = "ci"
+default-filter = "binary(companion) | binary(companion_mapzoom)"

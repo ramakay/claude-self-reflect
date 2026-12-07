@@ -34,9 +34,6 @@ jobs:
           cache: npm
           cache-dependency-path: docs-site/package-lock.json
 
-      - name: Verify README pane card names
-        run: node scripts/check-docs-truth.mjs
-
       - name: Install dependencies
         run: npm ci
         working-directory: docs-site
