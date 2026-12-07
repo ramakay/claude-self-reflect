@@ -64,7 +64,7 @@ jobs:
 
   build-test:
     name: build-test (${{ matrix.arch }})
-    timeout-minutes: 35
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -76,8 +76,6 @@ jobs:
     runs-on: ${{ matrix.os }}
     env:
       CARGO_INCREMENTAL: "0"
-      CARGO_PROFILE_DEV_OPT_LEVEL: "1"
-      CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
       CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: clang
       RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
@@ -99,11 +97,14 @@ jobs:
           shared-key: ci-test-${{ matrix.arch }}
           cache-on-failure: true
 
+      # Tests build in the `gate` profile (release speed, debug assertions and overflow checks on),
+      # as CI did before the split and as the pre-commit hook does. A slower build makes tests that
+      # wait a fixed time for the daemon fail: daemon::index_sync timed out at opt-level 1 on ARM.
       - name: Build nextest archive
-        run: cargo nextest archive --manifest-path csr-engine/Cargo.toml --locked --archive-file "$RUNNER_TEMP/csr-tests.tar.zst"
+        run: cargo nextest archive --manifest-path csr-engine/Cargo.toml --locked --cargo-profile gate --archive-file "$RUNNER_TEMP/csr-tests.tar.zst"
 
       - name: Run doctests
-        run: cargo test --manifest-path csr-engine/Cargo.toml --locked --doc
+        run: cargo test --manifest-path csr-engine/Cargo.toml --locked --profile gate --doc
 
       # nextest runs each test in its own process, which hides races between
       # tests that share process state (env vars, globals). The lib tests also
@@ -111,7 +112,7 @@ jobs:
       # The archive step already built this binary, so this only runs it.
       - name: Run lib tests in one process (thread races)
         run: >-
-          cargo test --manifest-path csr-engine/Cargo.toml --locked --lib
+          cargo test --manifest-path csr-engine/Cargo.toml --locked --profile gate --lib
 
       - name: Upload nextest archive
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -126,7 +127,7 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: csr-engine-x86
-          path: csr-engine/target/debug/csr-engine
+          path: csr-engine/target/gate/csr-engine
           retention-days: 1
 
   test-shard:
@@ -170,7 +171,7 @@ jobs:
           path: ${{ runner.temp }}
 
       # Integration tests find the binary with env!("CARGO_BIN_EXE_csr-engine"), a path fixed when the
-      # build leg compiled them: <checkout>/csr-engine/target/debug/csr-engine. The archive must unpack
+      # build leg compiled them: <checkout>/csr-engine/target/gate/csr-engine. The archive must unpack
       # into the same place here, or every test that starts the binary fails with "No such file".
       - name: Run test shard
         env:
