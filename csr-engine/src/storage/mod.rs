@@ -494,29 +494,28 @@ impl Storage {
     }
 
     fn open_lane(&self, access: OpenFlags, share_keywords: bool) -> Result<Option<Self>> {
-        let Some(data_dir) = self.conn.data_dir.clone() else {
+        let data_dir = self.conn.data_dir.clone();
+        if data_dir.is_none() && !share_keywords {
             return Ok(None);
-        };
-        let (conn, keyword_cache) = {
+        }
+        let path = {
             let owner = self
                 .conn
                 .inner
                 .lock()
                 .map_err(|e| anyhow::anyhow!("lock: {e}"))?;
-            let Some(path) = owner.path().filter(|p| !p.is_empty()).map(PathBuf::from) else {
-                return Ok(None);
-            };
-            // Only the keyword lane needs to sample both connections together.
-            let owner = share_keywords.then_some(owner);
-            let conn = Connection::open_with_flags(
-                path,
-                access | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_URI,
-            )?;
-            conn.busy_timeout(Self::PROMPT_LANE_BUSY_TIMEOUT)?;
-            let cache = owner
-                .map(|mut owner| self.keyword_cache.read_lane(&mut owner, &conn))
-                .unwrap_or_default();
-            (conn, cache)
+            match owner.path() {
+                Some(path) if !path.is_empty() => PathBuf::from(path),
+                _ => return Ok(None),
+            }
+        };
+        let conn = Connection::open_with_flags(
+            path,
+            access | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_URI,
+        )?;
+        conn.busy_timeout(Self::PROMPT_LANE_BUSY_TIMEOUT)?;
+        let Some(keyword_cache) = self.lane_keyword_cache(&conn, share_keywords)? else {
+            return Ok(None);
         };
         conn.execute_batch(
             "PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON; PRAGMA recursive_triggers=ON;",
@@ -525,7 +524,7 @@ impl Storage {
         Ok(Some(Self {
             conn: GuardedConnection {
                 inner: Mutex::new(conn),
-                data_dir: Some(data_dir),
+                data_dir,
                 maintenance: self.conn.maintenance.clone(),
             },
             keyword_cache,

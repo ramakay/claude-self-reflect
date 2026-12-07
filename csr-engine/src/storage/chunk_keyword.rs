@@ -1,7 +1,5 @@
-//! At 20,000 chunks, exclude quoted phrases found in more than 5% of rows.
-//! Keep the two rarest if all are common. CSR_KEYWORD_ALL_TERMS=1 selects
-//! the original full OR. The index supplies its own stemming and phrase rules.
-use std::collections::HashMap;
+//! Bounded document-frequency selection for recall's chunk keyword windows.
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -13,9 +11,14 @@ use crate::import::ConversationChunk;
 
 const LARGE_CORPUS: usize = 20_000;
 const MAX_CACHED_TERMS: usize = 4096;
+const TERM_BUDGET: usize = 32;
+// Per recall storage call, including opening a private reader, transaction,
+// metadata and both rankings (two SELECTs each for a project family).
+#[cfg(test)]
+const MAX_KEYWORD_STATEMENTS: usize = 2 * TERM_BUDGET + 18;
 
-// External commits, schema changes, and writes to chunk data on the owner.
 type Generation = (i64, i64, u64);
+type Hit = (ConversationChunk, usize, f64);
 
 #[derive(Default)]
 pub(super) struct KeywordCache {
@@ -28,7 +31,6 @@ pub(super) struct KeywordCache {
 enum Clock {
     #[default]
     Owner,
-    // data_version values are comparable only on the same connection.
     ReadLane {
         lane_version: i64,
         owner: Generation,
@@ -40,7 +42,6 @@ enum Clock {
 struct Counts {
     generation: Option<Generation>,
     chunks: Option<usize>,
-    // (count, limit used). A saturated probe proves only a lower bound.
     terms: HashMap<String, (usize, usize)>,
 }
 
@@ -52,67 +53,106 @@ impl Counts {
                 return Ok(count.min(cap));
             }
         }
-        let n = queries::fts5_chunk_doc_count(conn, word, cap)?;
-        if key.len() <= 256 {
-            if self.terms.len() >= MAX_CACHED_TERMS {
-                self.terms.clear();
-            }
-            self.terms.insert(key, (n, cap));
-        }
-        Ok(n)
+        let count = queries::fts5_chunk_doc_count(conn, word, cap)?;
+        self.terms.insert(key, (count, cap));
+        Ok(count)
     }
 
-    fn select(&mut self, conn: &Connection, words: &[String], floor: usize) -> Result<String> {
+    fn select(
+        &mut self,
+        conn: &Connection,
+        words: &[String],
+        floor: usize,
+    ) -> Result<Option<String>> {
         let total = match self.chunks {
             Some(n) => n,
-            None => {
-                let n: i64 = conn.query_row("SELECT count(*) FROM chunks", [], |row| row.get(0))?;
-                let n = usize::try_from(n)?;
-                self.chunks = Some(n);
-                n
-            }
+            None => *self.chunks.insert(indexed_chunks(conn)?),
         };
         if total < floor {
-            return Ok(queries::fts5_or_expr(words));
+            return Ok(None);
         }
-        let threshold = total / 20;
-        let mut kept = Vec::new();
+        let cutoff = total / 20;
+        let mut positive = Vec::new();
+        let mut rare = Vec::new();
         for word in words {
-            if self.frequency(conn, word, threshold + 1)? <= threshold {
-                kept.push(word.clone());
-            }
-        }
-        if kept.is_empty() {
-            // The capped counts tied. Rank distinct words by their full phrase
-            // counts only on this path, breaking ties by original position.
-            let mut seen = std::collections::HashSet::new();
-            let distinct: Vec<_> = words
-                .iter()
-                .filter(|word| seen.insert(word.to_ascii_lowercase()))
-                .collect();
-            if distinct.len() <= 2 {
-                kept.extend(distinct.into_iter().cloned());
-            } else {
-                let mut best: Vec<(usize, &String)> = Vec::with_capacity(3);
-                for word in distinct {
-                    // A later tie loses, so stop counting at the runner-up.
-                    let cap = best.get(1).map_or(i64::MAX as usize, |&(n, _)| n);
-                    let n = self.frequency(conn, word, cap)?;
-                    if best.len() < 2 || n < cap {
-                        best.push((n, word));
-                        best.sort_by_key(|&(count, _)| count);
-                        best.truncate(2);
-                    }
+            let count = self.frequency(conn, word, cutoff + 1)?;
+            if count > 0 {
+                positive.push(word.clone());
+                if count <= cutoff {
+                    rare.push(word.clone());
                 }
-                kept.extend(best.into_iter().map(|(_, word)| word.clone()));
             }
         }
-        Ok(queries::fts5_or_expr(&kept))
+        if !rare.is_empty() {
+            return Ok(Some(queries::fts5_or_expr(&rare)));
+        }
+        if positive.is_empty() {
+            return Ok(None);
+        }
+        let mut seen = HashSet::new();
+        let distinct: Vec<_> = positive
+            .iter()
+            .filter(|w| seen.insert(w.to_ascii_lowercase()))
+            .collect();
+        if distinct.len() <= 2 {
+            return Ok(Some(queries::fts5_or_expr(&positive)));
+        }
+        let cap = cutoff * 2 + 1;
+        let mut exact = Vec::new();
+        for word in distinct {
+            let n = self.frequency(conn, word, cap)?;
+            if n < cap {
+                exact.push((n, word));
+            }
+        }
+        // Saturated counts give no order among those words. Keep the full
+        // positive OR when the second-smallest count is still unknown.
+        if exact.len() < 2 {
+            return Ok(Some(queries::fts5_or_expr(&positive)));
+        }
+        exact.sort_by_key(|&(count, _)| count);
+        // Different frequencies prove these phrases have different postings.
+        // Equal counts cannot distinguish two words from two spellings of
+        // one Porter/unicode61 term. In that case retain every positive word.
+        if exact[0].0 == exact[1].0 || exact.get(2).is_some_and(|third| third.0 == exact[1].0) {
+            return Ok(Some(queries::fts5_or_expr(&positive)));
+        }
+        Ok(Some(queries::fts5_or_expr(&[
+            exact[0].1.clone(),
+            exact[1].1.clone(),
+        ])))
     }
 }
 
-fn data_version(conn: &Connection) -> rusqlite::Result<i64> {
+// SQLite FTS5 §9.2.3: the averages record starts with the number of indexed
+// documents, encoded as a SQLite varint. This primary-key lookup reads one row.
+fn indexed_chunks(conn: &Connection) -> Result<usize> {
+    let bytes: Vec<u8> = conn.query_row(
+        "SELECT block FROM chunks_fts_data WHERE id=1 LIMIT 1",
+        [],
+        |r| r.get(0),
+    )?;
+    let mut value = 0u64;
+    for (i, b) in bytes.into_iter().take(9).enumerate() {
+        if i == 8 {
+            return Ok(usize::try_from((value << 8) | u64::from(b))?);
+        }
+        value = (value << 7) | u64::from(b & 127);
+        if b < 128 {
+            return Ok(usize::try_from(value)?);
+        }
+    }
+    anyhow::bail!("missing document count in FTS averages record")
+}
+
+pub(super) fn data_version(conn: &Connection) -> rusqlite::Result<i64> {
     conn.query_row("PRAGMA main.data_version", [], |row| row.get(0))
+}
+
+pub(crate) fn is_interrupt(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<rusqlite::Error>()
+        .and_then(|e| e.sqlite_error_code())
+        == Some(rusqlite::ErrorCode::OperationInterrupted)
 }
 
 impl KeywordCache {
@@ -152,86 +192,78 @@ impl KeywordCache {
         }
     }
 
-    /// A read-only lane may share the owner's counts while its own snapshot
-    /// still matches. Read its version BEFORE sampling the owner, then compare
-    /// it again in the transaction that counts. Any intervening commit forces
-    /// a fresh count. Writable lanes have their own cache.
-    pub(super) fn read_lane(&self, owner: &mut Connection, lane: &Connection) -> Self {
-        let mut sample = || -> Result<Clock> {
-            if !owner.is_autocommit() || all_terms() {
-                return Ok(Clock::Uncached);
-            }
+    pub(super) fn fork(&self, owner: &mut Connection, lane_version: i64) -> Result<Self> {
+        let clock = if owner.is_autocommit() && !all_terms() {
             self.watch(owner)?;
-            let lane_version = data_version(lane)?;
-            Ok(match self.generation(owner)? {
-                Some(owner) => Clock::ReadLane {
+            self.generation(owner)?
+                .map_or(Clock::Uncached, |owner| Clock::ReadLane {
                     lane_version,
                     owner,
-                },
-                None => Clock::Uncached,
-            })
+                })
+        } else {
+            Clock::Uncached
         };
-        Self {
+        Ok(Self {
             counts: self.counts.clone(),
-            clock: sample().unwrap_or(Clock::Uncached),
+            clock,
             local_writes: OnceLock::new(),
-        }
+        })
     }
 
-    fn select(&self, conn: &mut Connection, words: &[String], floor: usize) -> Result<String> {
-        if !conn.is_autocommit() {
-            return Counts::default().select(conn, words, floor);
+    fn select(&self, conn: &Connection, query: &str) -> Result<Option<String>> {
+        let words = queries::fts5_query_words(query);
+        let keys: HashSet<_> = words.iter().map(|w| w.to_ascii_lowercase()).collect();
+        if all_terms() || keys.len() <= 1 || keys.len() > TERM_BUDGET {
+            return Ok(None);
         }
-        self.watch(conn)?;
-        let tx = conn.transaction()?;
-        let expr = if let Some(generation) = self.generation(&tx)? {
-            let mut counts = self
+        let generation = self.generation(conn)?;
+        let mut local = Counts {
+            generation,
+            ..Counts::default()
+        };
+        if generation.is_some() {
+            let shared = self
                 .counts
                 .lock()
                 .map_err(|e| anyhow::anyhow!("lock: {e}"))?;
-            if Some(generation) != counts.generation {
-                counts.chunks = None;
-                counts.terms.clear();
-                counts.generation = Some(generation);
+            if shared.generation == generation {
+                local.chunks = shared.chunks;
+                for key in keys {
+                    if let Some(value) = shared.terms.get(&key) {
+                        local.terms.insert(key, *value);
+                    }
+                }
             }
-            counts.select(&tx, words, floor)?
-        } else {
-            Counts::default().select(&tx, words, floor)?
-        };
-        tx.commit()?;
+        }
+        let floor = LARGE_CORPUS;
+        #[cfg(test)]
+        let floor = tests::FLOOR.get().unwrap_or(floor);
+        // All SQLite reads happen outside the shared cache mutex.
+        let expr = local.select(conn, &words, floor)?;
+        if generation.is_some() {
+            let mut shared = self
+                .counts
+                .lock()
+                .map_err(|e| anyhow::anyhow!("lock: {e}"))?;
+            if generation >= shared.generation {
+                if generation != shared.generation
+                    || shared.terms.len() + local.terms.len() > MAX_CACHED_TERMS
+                {
+                    shared.terms.clear();
+                }
+                shared.generation = generation;
+                shared.chunks = local.chunks;
+                shared
+                    .terms
+                    .extend(local.terms.into_iter().filter(|(key, _)| key.len() <= 256));
+            }
+        }
         Ok(expr)
-    }
-
-    fn match_expr(&self, conn: &mut Connection, query: &str) -> Option<String> {
-        expression(query, |words, floor| self.select(conn, words, floor))
     }
 }
 
 fn all_terms() -> bool {
     std::env::var_os("CSR_KEYWORD_ALL_TERMS").as_deref() == Some("1".as_ref())
-}
-
-pub(crate) fn match_expr(conn: &Connection, query: &str) -> Option<String> {
-    expression(query, |words, floor| {
-        Counts::default().select(conn, words, floor)
-    })
-}
-
-fn expression(
-    query: &str,
-    select: impl FnOnce(&[String], usize) -> Result<String>,
-) -> Option<String> {
-    let words = queries::fts5_query_words(query);
-    if words.is_empty() {
-        return None;
-    }
-    if all_terms() || words.len() == 1 {
-        return Some(queries::fts5_or_expr(&words));
-    }
-    let floor = LARGE_CORPUS;
-    #[cfg(test)]
-    let floor = tests::FLOOR.get().unwrap_or(floor);
-    Some(select(&words, floor).unwrap_or_else(|_| queries::fts5_or_expr(&words)))
 }
 
 pub fn fts5_search(
@@ -251,7 +283,7 @@ pub fn fts5_search_in_window(
     project: Option<&str>,
     window: Option<(&str, &str)>,
 ) -> Result<Vec<(ConversationChunk, usize, f64)>> {
-    let Some(fts_query) = match_expr(conn, query) else {
+    let Some(fts_query) = queries::fts5_match_expr(query) else {
         return Ok(Vec::new());
     };
     queries::fts5_search_matched(conn, &fts_query, limit, project, window)
@@ -263,14 +295,32 @@ pub fn fts5_search_projects(
     limit: usize,
     projects: &[&str],
 ) -> Result<Vec<Vec<(ConversationChunk, usize, f64)>>> {
-    queries::search_projects_matched(conn, match_expr(conn, query), limit, projects)
+    queries::search_projects_matched(conn, queries::fts5_match_expr(query), limit, projects)
 }
 
 impl Storage {
     /// Share the document-frequency cache only with the reader that ranks
     /// chunk keywords. Other read lanes have no need to sample either version.
     pub(crate) fn open_keyword_lane(&self) -> Result<Option<Self>> {
-        self.open_lane(rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY, true)
+        self.open_lane(rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY, !all_terms())
+    }
+
+    pub(super) fn lane_keyword_cache(
+        &self,
+        lane: &Connection,
+        share: bool,
+    ) -> Result<Option<KeywordCache>> {
+        if !share {
+            return Ok(Some(KeywordCache::default()));
+        }
+        // Sample the lane first. An intervening commit changes its version
+        // before the ranking transaction. Only owner PRAGMAs take its guard.
+        let lane_version = data_version(lane)?;
+        let mut owner = self.conn.lock()?;
+        if !owner.is_autocommit() {
+            return Ok(None);
+        }
+        self.keyword_cache.fork(&mut owner, lane_version).map(Some)
     }
 
     pub fn fts5_search(
@@ -282,17 +332,13 @@ impl Storage {
         self.fts5_search_in_window(query, limit, project, None)
     }
 
-    /// [`Self::fts5_search`] for several projects with ONE ranking pass; see
-    /// `queries::fts5_search_projects`.
     pub fn fts5_search_projects(
         &self,
         query: &str,
         limit: usize,
         projects: &[&str],
-    ) -> Result<Vec<Vec<(ConversationChunk, usize, f64)>>> {
-        let mut conn = self.conn.lock().map_err(|e| anyhow::anyhow!("lock: {e}"))?;
-        let expr = self.keyword_cache.match_expr(&mut conn, query);
-        queries::search_projects_matched(&conn, expr, limit, projects)
+    ) -> Result<Vec<Vec<Hit>>> {
+        self.with_connection(|conn| fts5_search_projects(conn, query, limit, projects))
     }
 
     pub fn fts5_search_in_window(
@@ -301,12 +347,82 @@ impl Storage {
         limit: usize,
         project: Option<&str>,
         window: Option<(&str, &str)>,
-    ) -> Result<Vec<(ConversationChunk, usize, f64)>> {
-        let mut conn = self.conn.lock().map_err(|e| anyhow::anyhow!("lock: {e}"))?;
-        let Some(expr) = self.keyword_cache.match_expr(&mut conn, query) else {
-            return Ok(Vec::new());
+    ) -> Result<Vec<Hit>> {
+        self.with_connection(|conn| fts5_search_in_window(conn, query, limit, project, window))
+    }
+
+    fn recall_window<T>(
+        &self,
+        query: &str,
+        rank: impl Fn(&Connection, Option<String>) -> Result<T>,
+        short: impl Fn(&T) -> bool,
+    ) -> Result<T> {
+        let full = queries::fts5_match_expr(query);
+        if all_terms() || full.is_none() {
+            return self.with_connection(|conn| rank(conn, full));
+        }
+        let lane = if matches!(self.keyword_cache.clock, Clock::Owner) {
+            match self.open_keyword_lane() {
+                Ok(Some(lane)) => Some(lane),
+                Err(e) if is_interrupt(&e) => return Err(e),
+                _ => return self.with_connection(|conn| rank(conn, full)),
+            }
+        } else {
+            None
         };
-        queries::fts5_search_matched(&conn, &expr, limit, project, window)
+        let reader = lane.as_ref().unwrap_or(self);
+        let mut conn = reader.conn.lock()?;
+        if !conn.is_autocommit() {
+            return rank(&conn, full);
+        }
+        let tx = conn.transaction()?;
+        let reduced = match reader.keyword_cache.select(&tx, query) {
+            Ok(expr) => expr,
+            Err(e) if is_interrupt(&e) => return Err(e),
+            Err(_) => None,
+        };
+        let rows = if reduced.is_some() && reduced != full {
+            let rows = rank(&tx, reduced)?;
+            if short(&rows) {
+                rank(&tx, full)?
+            } else {
+                rows
+            }
+        } else {
+            rank(&tx, full)?
+        };
+        tx.commit()?;
+        Ok(rows)
+    }
+
+    pub(crate) fn recall_fts_window(
+        &self,
+        query: &str,
+        limit: usize,
+        project: Option<&str>,
+        window: Option<(&str, &str)>,
+    ) -> Result<Vec<Hit>> {
+        self.recall_window(
+            query,
+            |conn, expr| match expr {
+                Some(expr) => queries::fts5_search_matched(conn, &expr, limit, project, window),
+                None => Ok(Vec::new()),
+            },
+            |rows| rows.len() < limit,
+        )
+    }
+
+    pub(crate) fn recall_fts_projects(
+        &self,
+        query: &str,
+        limit: usize,
+        projects: &[&str],
+    ) -> Result<Vec<Vec<Hit>>> {
+        self.recall_window(
+            query,
+            |conn, expr| queries::search_projects_matched(conn, expr, limit, projects),
+            |windows| windows.iter().any(|rows| rows.len() < limit),
+        )
     }
 }
 

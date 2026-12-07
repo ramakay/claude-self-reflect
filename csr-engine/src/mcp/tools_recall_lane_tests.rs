@@ -70,7 +70,8 @@ async fn lane_keyword_legs_equal_the_inline_legs() {
         30,
         SearchMode::Hybrid,
         None,
-    );
+    )
+    .unwrap();
     assert!(!inline.keyword.hits.is_empty());
     let lane = spawn_keyword_lane(
         &storage,
@@ -112,7 +113,7 @@ async fn a_failed_lane_read_reruns_the_legs_on_the_main_connection() {
     let (_dir, storage) = file_store(&refs);
     let scope = unscoped();
     let query = "zirconfault retries notes";
-    let inline = keyword_legs(&storage, query, 30, SearchMode::Hybrid, None);
+    let inline = keyword_legs(&storage, query, 30, SearchMode::Hybrid, None).unwrap();
     assert!(!inline.keyword.hits.is_empty());
     // A temp table shadows `chunks_fts` on the lane connection only: its
     // chunk read errors while the main connection stays healthy.
@@ -124,10 +125,32 @@ async fn a_failed_lane_read_reruns_the_legs_on_the_main_connection() {
         .unwrap();
     })
     .expect("a file store has a lane");
-    let legs =
-        collect_keyword_legs(Some(lane), &storage, query, 30, SearchMode::Hybrid, None).await;
+    let legs = collect_keyword_legs(Some(lane), &storage, query, 30, SearchMode::Hybrid, None)
+        .await
+        .unwrap();
     assert_eq!(rows_of(&inline), rows_of(&legs));
     assert_eq!(inline.keyword.window_full, legs.keyword.window_full);
+}
+
+#[tokio::test]
+async fn interrupted_keyword_lane_does_not_retry_inline() {
+    let storage = Storage::open_memory().unwrap();
+    let lane = tokio::spawn(async {
+        let code = rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_INTERRUPT);
+        Err(rusqlite::Error::SqliteFailure(code, None).into())
+    });
+    let result = collect_keyword_legs(
+        Some(lane),
+        &storage,
+        "common needle",
+        10,
+        SearchMode::Fts,
+        None,
+    )
+    .await;
+    assert!(crate::storage::chunk_keyword::is_interrupt(
+        &result.err().expect("interrupt")
+    ));
 }
 
 #[tokio::test]
@@ -138,7 +161,7 @@ async fn no_lane_for_a_memory_store_or_a_vector_pass() {
         .expect("hybrid spawns")
         .await
         .unwrap();
-    assert!(lane.is_none(), "a memory store has no file to open twice");
+    assert!(lane.is_err(), "a memory store has no file to open twice");
     assert!(spawn_keyword_lane(&storage, "anything", 10, &scope, SearchMode::Vector).is_none());
 }
 

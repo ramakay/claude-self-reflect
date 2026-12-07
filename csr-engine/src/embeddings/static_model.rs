@@ -252,7 +252,7 @@ pub fn cosine(a: &[f32], b: &[f32]) -> f32 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     const TOKENIZER: &str = r#"{"version":"1.0","truncation":null,"padding":null,"added_tokens":[],
@@ -290,11 +290,15 @@ mod tests {
             .collect()
     }
 
+    pub(crate) fn fixture(dir: &Path) -> StaticModel {
+        write_model(dir, "F32", &f32_body());
+        StaticModel::load(dir).unwrap()
+    }
+
     #[test]
     fn static_model_fixture_loads_and_embeds_deterministically() {
         let dir = tempfile::tempdir().unwrap();
-        write_model(dir.path(), "F32", &f32_body());
-        let model = StaticModel::load(dir.path()).unwrap();
+        let model = fixture(dir.path());
         assert_eq!(model.dim(), 3);
 
         // One known token: its row, normalized.

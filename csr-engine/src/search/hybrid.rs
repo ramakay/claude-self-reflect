@@ -243,39 +243,24 @@ pub struct KeywordChunkHits {
     pub window_full: bool,
 }
 
-/// FTS5 chunk hits for `query`: one search per project in `family_projects`
-/// (sorted, so the result is deterministic), or one unscoped search when
-/// `family_projects` is `None`. Hits are ordered by bm25, then per-window
-/// ordinal, then id. A project whose search errors contributes nothing.
-/// The storage searches share the corpus-aware chunk MATCH builder.
+/// Recall's chunk keyword windows. A failed project contributes no rows.
 pub fn keyword_chunk_hits(
     storage: &Storage,
     query: &str,
     fetch: usize,
     family_projects: Option<Vec<&str>>,
-) -> KeywordChunkHits {
-    assemble_keyword_hits(
-        keyword_windows(storage, query, fetch, family_projects)
-            .into_iter()
-            .flatten()
-            .collect(),
-        fetch,
-    )
+) -> anyhow::Result<KeywordChunkHits> {
+    keyword_windows(storage, query, fetch, family_projects, false)
 }
 
-/// [`keyword_chunk_hits`] that reports a failed read instead of dropping it:
-/// `None` when any window errored, so the caller can ask a healthier connection.
+/// The worker lane reports ordinary read failures so the owner can retry.
 pub fn keyword_chunk_hits_strict(
     storage: &Storage,
     query: &str,
     fetch: usize,
     family_projects: Option<Vec<&str>>,
-) -> Option<KeywordChunkHits> {
-    let windows = keyword_windows(storage, query, fetch, family_projects)
-        .into_iter()
-        .collect::<anyhow::Result<Vec<_>>>()
-        .ok()?;
-    Some(assemble_keyword_hits(windows, fetch))
+) -> anyhow::Result<KeywordChunkHits> {
+    keyword_windows(storage, query, fetch, family_projects, true)
 }
 
 fn keyword_windows(
@@ -283,24 +268,34 @@ fn keyword_windows(
     query: &str,
     fetch: usize,
     family_projects: Option<Vec<&str>>,
-) -> Vec<anyhow::Result<Vec<(ConversationChunk, usize, f64)>>> {
-    match family_projects {
-        Some(mut projects) => {
-            projects.sort_unstable();
-            projects.dedup();
-            // One ranking pass for the whole family; a failure falls back to
-            // the search per project, where a failing project contributes
-            // nothing and the others still answer.
-            match storage.fts5_search_projects(query, fetch, &projects) {
-                Ok(windows) => windows.into_iter().map(Ok).collect::<Vec<_>>(),
-                Err(_) => projects
-                    .into_iter()
-                    .map(|project| storage.fts5_search(query, fetch, Some(project)))
-                    .collect::<Vec<_>>(),
+    strict: bool,
+) -> anyhow::Result<KeywordChunkHits> {
+    use crate::storage::chunk_keyword::is_interrupt;
+    let mut windows = Vec::new();
+    if let Some(mut projects) = family_projects {
+        projects.sort_unstable();
+        projects.dedup();
+        match storage.recall_fts_projects(query, fetch, &projects) {
+            Ok(rows) => windows = rows,
+            Err(e) if is_interrupt(&e) => return Err(e),
+            Err(_) => {
+                for project in projects {
+                    match storage.fts5_search(query, fetch, Some(project)) {
+                        Ok(rows) => windows.push(rows),
+                        Err(e) if strict || is_interrupt(&e) => return Err(e),
+                        Err(_) => (),
+                    }
+                }
             }
         }
-        None => vec![storage.fts5_search(query, fetch, None)],
+    } else {
+        match storage.recall_fts_window(query, fetch, None, None) {
+            Ok(rows) => windows.push(rows),
+            Err(e) if strict || is_interrupt(&e) => return Err(e),
+            Err(_) => (),
+        }
     }
+    Ok(assemble_keyword_hits(windows, fetch))
 }
 
 fn assemble_keyword_hits(

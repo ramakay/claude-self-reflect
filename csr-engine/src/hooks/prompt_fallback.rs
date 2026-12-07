@@ -253,7 +253,7 @@ fn head_chars(text: &str, max: usize) -> &str {
 
 /// Chunk ids of the best FTS5 matches, best first.
 fn fts_candidates(conn: &Connection, prompt: &str) -> rusqlite::Result<Vec<String>> {
-    let Some(expr) = crate::storage::chunk_keyword::match_expr(conn, prompt) else {
+    let Some(expr) = crate::storage::queries::fts5_match_expr(prompt) else {
         return Ok(Vec::new());
     };
     let mut stmt = conn.prepare(
