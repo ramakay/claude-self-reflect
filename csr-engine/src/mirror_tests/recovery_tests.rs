@@ -98,6 +98,38 @@ fn direct_seal_preserves_short_mirror_without_projects_directory() {
     assert_preserved(&rig, &row, &first);
 }
 
+#[test]
+fn direct_seal_with_source_resets_short_file_and_seals_committed_prefix_of_long_file() {
+    let rig = Rig::new();
+    let (_, first) = two_frames(&rig);
+    let mirror = rig.mirror();
+    let source = fs::read(rig.source(NAME)).unwrap();
+    fs::write(rig.zst(NAME), first).unwrap();
+    assert!(!mirror.seal_file(REL).unwrap());
+    let reset = rig.storage.mirror_row(REL).unwrap().unwrap();
+    assert_eq!(
+        (reset.frames, reset.source_bytes, reset.zst_bytes),
+        (0, 0, 0)
+    );
+    assert!(fs::read(rig.zst(NAME)).unwrap().is_empty());
+    assert_eq!(fs::read(rig.source(NAME)).unwrap(), source);
+    assert_eq!(mirror.error_count(), 0);
+
+    let rig = Rig::new();
+    let (committed, _) = two_frames(&rig);
+    let mirror = rig.mirror();
+    append(&rig.zst(NAME), &compress_frame(b"unrecorded\n").unwrap());
+    assert!(mirror.seal_file(REL).unwrap());
+    let sealed = rig.storage.mirror_row(REL).unwrap().unwrap();
+    assert!(sealed.sealed);
+    assert_eq!(sealed.frames, 1);
+    assert_eq!(sealed.source_bytes, committed.source_bytes);
+    assert_eq!(sealed.tail_hash, committed.tail_hash);
+    assert_eq!(sealed.zst_bytes, fs::metadata(rig.zst(NAME)).unwrap().len());
+    assert_eq!(rig.decoded(NAME), source);
+    assert_eq!(mirror.error_count(), 0);
+}
+
 #[cfg(unix)]
 #[test]
 fn direct_seal_preserves_unreadable_source_and_pending_part() {
@@ -127,7 +159,9 @@ fn direct_seal_preserves_unreadable_source_and_pending_part() {
     // A socket occupies the name but cannot be opened as a transcript, even as root.
     let _socket = std::os::unix::net::UnixListener::bind(&src).unwrap();
     assert!(src.exists() && File::open(&src).is_err());
+    let errors = mirror.error_count();
     assert!(!mirror.seal_file(REL).unwrap());
+    assert_eq!(mirror.error_count(), errors + 1);
     assert_preserved(&rig, &row, &before);
     assert_eq!(fs::read(part).unwrap(), staged);
 }
