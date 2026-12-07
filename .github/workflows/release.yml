@@ -45,6 +45,10 @@ on:
         description: Rehearse only. Test, build and package every target, then stop before any release or publish.
         type: boolean
         default: true
+      force_tests:
+        description: Run the full test suite even when a matching green CI run exists for this tree.
+        type: boolean
+        default: false
 
 # Serialize releases so two runs for the same tag cannot interleave around the
 # tag claim. This is defence in depth only — the atomic ref POST in the
@@ -68,6 +72,7 @@ jobs:
       prerelease: ${{ steps.plan.outputs.prerelease }}
       npm_tag: ${{ steps.plan.outputs.npm_tag }}
       rehearsal_run: ${{ steps.plan.outputs.rehearsal_run }}
+      reuse_tests_run: ${{ steps.plan.outputs.reuse_tests_run }}
     steps:
       - uses: actions/checkout@v7
       - name: Decide what this run may do
@@ -77,6 +82,7 @@ jobs:
           REF: ${{ github.ref }}
           REF_NAME: ${{ github.ref_name }}
           DRY_RUN: ${{ inputs.dry_run }}
+          FORCE_TESTS: ${{ inputs.force_tests }}
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
@@ -141,18 +147,93 @@ jobs:
             return 0
           }
 
+          find_green_ci() {
+            local cutoff now candidates run_id attempt sha candidate_tree ok
+            cutoff=$(date -u -d '7 days ago' +%FT%TZ) || return 1
+            now=$(date -u +%FT%TZ) || return 1
+            candidates=$(gh api --method GET \
+              "repos/${GITHUB_REPOSITORY}/actions/workflows/ci.yml/runs?status=success&per_page=100" |
+              jq -r --arg repo "$GITHUB_REPOSITORY" --arg cutoff "$cutoff" '
+                .workflow_runs[]
+                | select(.conclusion == "success"
+                    and .head_repository.full_name == $repo and .updated_at >= $cutoff)
+                | [.id, .run_attempt, .head_sha] | @tsv
+              ') || return 1
+            while IFS=$'\t' read -r run_id attempt sha; do
+              [ -n "$run_id" ] || continue
+              candidate_tree=$(gh api "repos/${GITHUB_REPOSITORY}/git/commits/${sha}" \
+                --jq '.tree.sha') || return 1
+              [ "$tree" = "$candidate_tree" ] || continue
+              ok=$(gh api --paginate \
+                "repos/${GITHUB_REPOSITORY}/actions/runs/${run_id}/attempts/${attempt}/jobs?per_page=100" |
+                jq -s -r --arg cutoff "$cutoff" --arg now "$now" '
+                  ([.[].jobs[]
+                    | select(.conclusion == "success"
+                        and .completed_at != null
+                        and .completed_at >= $cutoff
+                        and .completed_at <= $now)
+                    | .name]) as $ok
+                  | if ([
+                        "test (ubuntu-latest)",
+                        "test (ubuntu-24.04-arm)",
+                        "plugin",
+                        "lint",
+                        "build-test (x86)",
+                        "build-test (arm)",
+                        "test-shard (x86, 1/2)",
+                        "test-shard (x86, 2/2)",
+                        "test-shard (arm, 1/2)",
+                        "test-shard (arm, 2/2)"
+                      ] | all(.[]; . as $name | any($ok[]; . == $name)))
+                    then "ok" else empty end
+                ') || return 1
+              if [ -n "$ok" ]; then
+                printf '%s\n' "$run_id"
+                return 0
+              fi
+            done <<< "$candidates"
+            return 0
+          }
+
           rehearsal_run=
+          reuse_tests_run=
           if [[ "$EVENT" == push && "$REF" == refs/tags/v* ]]; then
             if ! rehearsal_run=$(find_rehearsal); then
-              echo "::warning::Rehearsal lookup failed. Running the full tests."
+              echo "::warning::Rehearsal lookup failed. Falling back to green CI check."
               rehearsal_run=
             fi
-            test_plan="run (no qualifying rehearsal found)"
             if [ -n "$rehearsal_run" ]; then
+              reuse_tests_run="$rehearsal_run"
               test_plan="reuse rehearsal #${rehearsal_run}"
+            elif [ "$FORCE_TESTS" != true ]; then
+              if ! reuse_tests_run=$(find_green_ci); then
+                echo "::warning::Green CI lookup failed. Running the full tests."
+                reuse_tests_run=
+              fi
+              if [ -n "$reuse_tests_run" ]; then
+                test_plan="reuse green CI #${reuse_tests_run}"
+              else
+                test_plan="run (no qualifying rehearsal or green CI found)"
+              fi
+            else
+              test_plan="run (force_tests=true)"
+            fi
+          elif [[ "$EVENT" == workflow_dispatch && "$DRY_RUN" != false && "$FORCE_TESTS" != true ]]; then
+            if ! reuse_tests_run=$(find_green_ci); then
+              echo "::warning::Green CI lookup failed. Running the full tests."
+              reuse_tests_run=
+            fi
+            if [ -n "$reuse_tests_run" ]; then
+              test_plan="reuse green CI #${reuse_tests_run}"
+            else
+              test_plan="run (no qualifying green CI found)"
             fi
           else
-            test_plan="run (reuse applies only to v* tag pushes)"
+            if [ "$FORCE_TESTS" = true ]; then
+              test_plan="run (force_tests=true)"
+            else
+              test_plan="run (dry_run=false)"
+            fi
           fi
           {
             echo "publish=${publish}"
@@ -160,6 +241,7 @@ jobs:
             echo "prerelease=${prerelease}"
             echo "npm_tag=${npm_tag}"
             echo "rehearsal_run=${rehearsal_run}"
+            echo "reuse_tests_run=${reuse_tests_run}"
           } >> "$GITHUB_OUTPUT"
           {
             echo "### Release plan"
@@ -175,7 +257,7 @@ jobs:
   # and npm pack, the plugin job), called rather than copied so the two cannot drift.
   test:
     needs: plan
-    if: needs.plan.outputs.rehearsal_run == ''
+    if: needs.plan.outputs.reuse_tests_run == ''
     uses: ./.github/workflows/ci.yml
     permissions:
       contents: read
@@ -185,7 +267,7 @@ jobs:
     if: >-
       ${{ !cancelled() && needs.plan.result == 'success' &&
           (needs.test.result == 'success' ||
-           (needs.test.result == 'skipped' && needs.plan.outputs.rehearsal_run != '')) }}
+           (needs.test.result == 'skipped' && needs.plan.outputs.reuse_tests_run != '')) }}
     name: Build ${{ matrix.target }}
     runs-on: ${{ matrix.os }}
     strategy:
@@ -216,8 +298,17 @@ jobs:
         with:
           shared-key: release-${{ matrix.target }}
           workspaces: csr-engine
+          cache-on-failure: true
+
+      - name: Install fast linker (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends clang lld
 
       - name: Build release binary
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: clang
+          RUSTFLAGS: ${{ runner.os == 'Linux' && '-C link-arg=-fuse-ld=lld' || '' }}
         run: cargo build --release --locked --manifest-path csr-engine/Cargo.toml
 
       # Every leg runs on its own architecture, so the binary can run here. The
@@ -257,7 +348,7 @@ jobs:
     if: >-
       ${{ !cancelled() && needs.plan.result == 'success' &&
           (needs.test.result == 'success' ||
-           (needs.test.result == 'skipped' && needs.plan.outputs.rehearsal_run != '')) }}
+           (needs.test.result == 'skipped' && needs.plan.outputs.reuse_tests_run != '')) }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7

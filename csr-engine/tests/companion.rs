@@ -2,6 +2,11 @@ use csr_engine::companion::{cli::PaneArgs, pane::Pane, paths::Paths};
 use std::{fs, path::PathBuf, process::Command};
 #[path = "support/brief_fixture.rs"]
 mod brief_fixture;
+#[path = "support/companion_golden.rs"]
+mod companion_golden;
+use companion_golden::golden;
+#[path = "support/exec_script.rs"]
+mod exec_script;
 #[path = "support/spawn_retry.rs"]
 mod spawn_retry;
 fn fixture() -> PathBuf {
@@ -103,12 +108,6 @@ fn args(page: &str, cols: usize, rows: usize) -> PaneArgs {
         "sess-now",
     ])
     .pane
-}
-fn golden(path: PathBuf, actual: &str) -> String {
-    if std::env::var_os("CSR_COMPANION_UPDATE").is_some() {
-        fs::write(&path, actual).unwrap();
-    }
-    fs::read_to_string(path).unwrap()
 }
 
 #[test]
@@ -318,7 +317,7 @@ fn terminal_session(reload: bool) {
     let before = unsafe { before.assume_init() };
     let binary = paths.home.join("test-engine");
     let executable = if reload {
-        fs::copy(env!("CARGO_BIN_EXE_csr-engine"), &binary).unwrap();
+        exec_script::copy_executable(env!("CARGO_BIN_EXE_csr-engine").as_ref(), &binary);
         binary.as_path()
     } else {
         std::path::Path::new(env!("CARGO_BIN_EXE_csr-engine"))
@@ -502,7 +501,7 @@ fn terminal_session(reload: bool) {
         fs::write(&bad, "broken binary").unwrap();
         fs::rename(&bad, &binary).unwrap();
         let start = Instant::now();
-        while start.elapsed() < Duration::from_secs(7) {
+        while start.elapsed() < Duration::from_secs(20) {
             let _ = master.read_to_end(&mut output);
             assert!(
                 child_guard.0.try_wait().unwrap().is_none(),

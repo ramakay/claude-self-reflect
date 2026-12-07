@@ -87,6 +87,8 @@ fn help_holds_no_internal_label() {
     );
 }
 
+/// Mirrors `scripts/check-docs-truth.mjs`, which runs this check without Cargo in docs-only CI
+/// runs; keep both lists and exclusions in sync.
 #[test]
 fn readme_names_every_card_the_pane_draws() {
     let readme = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../README.md"))

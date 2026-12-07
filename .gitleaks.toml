@@ -96,6 +96,10 @@ regexes = [
     '''^sk-0123456789abcdefghij$''',
     '''^eyJhbGciOiJIUzI1NiJ9\.eyJzdWIiOiIxMjM0NTY3ODkwIn0\.''',
     '''^-----BEGIN (RSA )?PRIVATE KEY-----\\n(abc|MIIEow\\nabc|\{body\})\\n-----END ''',
+    # The bridge redaction test (csr-engine/src/mcp/bridge.rs) builds a PEM-shaped
+    # field from 128 "x" characters. Matched by content, not line number, so it
+    # keeps working when the test moves; .gitleaksignore only pins old lines.
+    '''^-----BEGIN PRIVATE KEY-----\{\}-----END PRIVATE KEY-----",\s+"x"\.repeat\(128\)''',
     # Claude session UUIDs used as eval-data keys are ids, not credentials.
     '''^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'''
 ]
