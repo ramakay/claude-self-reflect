@@ -169,16 +169,19 @@ jobs:
           name: nextest-archive-${{ matrix.arch }}
           path: ${{ runner.temp }}
 
+      # Integration tests find the binary with env!("CARGO_BIN_EXE_csr-engine"), a path fixed when the
+      # build leg compiled them: <checkout>/csr-engine/target/debug/csr-engine. The archive must unpack
+      # into the same place here, or every test that starts the binary fails with "No such file".
       - name: Run test shard
         env:
           CSR_INSTRUMENT_PNG: ${{ runner.temp }}/instrument-png
-        run: cargo nextest run --archive-file "$RUNNER_TEMP/csr-tests.tar.zst" --workspace-remap csr-engine --config-file .config/nextest.toml --profile ci --partition "count:${{ matrix.shard }}/${{ matrix.total }}"
+        run: cargo nextest run --archive-file "$RUNNER_TEMP/csr-tests.tar.zst" --extract-to "$GITHUB_WORKSPACE/csr-engine" --extract-overwrite --workspace-remap csr-engine --config-file .config/nextest.toml --profile ci --partition "count:${{ matrix.shard }}/${{ matrix.total }}"
 
       - name: Run Pacific timezone tests
         if: matrix.shard == 1
         env:
           TZ: America/Los_Angeles
-        run: cargo nextest run --archive-file "$RUNNER_TEMP/csr-tests.tar.zst" --workspace-remap csr-engine --config-file .config/nextest.toml --profile ci-pacific
+        run: cargo nextest run --archive-file "$RUNNER_TEMP/csr-tests.tar.zst" --extract-to "$GITHUB_WORKSPACE/csr-engine" --extract-overwrite --workspace-remap csr-engine --config-file .config/nextest.toml --profile ci-pacific
 
       - name: Upload instrument pictures
         if: failure()
