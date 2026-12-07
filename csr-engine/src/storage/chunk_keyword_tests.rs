@@ -246,16 +246,22 @@ fn hook_prompt_keeps_both_sides_of_the_full_or() {
 }
 
 #[test]
-fn plan_correlation_sends_all_twelve_common_tokens_and_finds_eight() {
+fn plan_correlation_ranks_all_twelve_tokens_without_count_probes() {
     use crate::import::plans::{correlate_project, PlanDoc};
     let mut c = fixture(Connection::open_in_memory().unwrap(), LARGE_CORPUS);
     let words: Vec<_> = (0..12).map(|i| format!("lexeme{i:02}")).collect();
-    add_large_corpus(&c, &words.iter().map(String::as_str).collect::<Vec<_>>());
+    // Only the first two words are below the cutoff. Their five matching
+    // chunks fill the cut's ranking window without a full-OR retry.
+    add_large_corpus(
+        &c,
+        &words[2..].iter().map(String::as_str).collect::<Vec<_>>(),
+    );
     for i in 0..40 {
         let content = match i {
             0 => words[..8].join(" "),
-            1..=27 => words[(i - 1) % 8].clone(),
-            _ => words[8 + (i - 28) % 4].clone(),
+            1 => words[0].clone(),
+            2..=4 => words[1].clone(),
+            _ => words[2 + (i - 5) % 10].clone(),
         };
         c.execute(
             "UPDATE chunks SET content=?1 WHERE id=?2",
@@ -277,10 +283,19 @@ fn plan_correlation_sends_all_twelve_common_tokens_and_finds_eight() {
         Some(("project".into(), Some("session".into())))
     );
     EXECUTED.with_borrow(|seen| {
-        assert!(seen
+        let full_match = format!("WHERE chunks_fts MATCH '{}'", queries::fts5_or_expr(&words));
+        let ranked_with_all_tokens = seen
             .iter()
-            .any(|sql| sql.contains("ORDER BY fts.rank")
-                && sql.contains(&queries::fts5_or_expr(&words))))
+            .any(|sql| sql.contains("ORDER BY fts.rank") && sql.contains(&full_match));
+        let count_probes = seen
+            .iter()
+            .filter(|sql| sql.starts_with("SELECT count(*) FROM (SELECT 1 FROM chunks_fts "))
+            .count();
+        assert_eq!(
+            (ranked_with_all_tokens, count_probes),
+            (true, 0),
+            "expected full-OR ranking and zero posting-count probes: {seen:?}"
+        );
     });
 }
 
