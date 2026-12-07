@@ -5,125 +5,250 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
-  # release.yml calls this workflow as its test job, so a release is tested exactly as CI tests a PR.
+  # release.yml calls this workflow as its test job, so a release is tested as CI tests a PR.
   workflow_call:
+
+# One group per PR, so a new push to a PR cancels its older run. Every other run (a push to main,
+# or release.yml calling this workflow) gets its own group: a called workflow sees its caller's
+# event name, never `workflow_call`, so a shared group could drop a pending release test run.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
 
 jobs:
-  test:
-    # The instrument goldens were rendered on arm64, which is also what the macOS build ships. The x86
-    # leg keeps the rest of the suite covered on the other Linux release target.
+  # fmt, clippy, the installer tests and the npm package check, on both architectures as in 10.1.4.
+  # Runs beside build-test; the `test (<os>)` summary needs it, so a failure here fails that check.
+  lint:
+    name: lint (${{ matrix.arch }})
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, ubuntu-24.04-arm]
+        include:
+          - arch: x86
+            os: ubuntu-24.04
+          - arch: arm
+            os: ubuntu-24.04-arm
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: csr-engine
+          shared-key: ci-lint-${{ matrix.arch }}
+          cache-on-failure: true
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+
+      - name: Format check
+        run: cargo fmt --manifest-path csr-engine/Cargo.toml -- --check
+
+      - name: Clippy
+        run: cargo clippy --manifest-path csr-engine/Cargo.toml --locked --all-targets -- -D warnings
+
+      - name: Installer tests
+        run: node --test installer/tests/*.test.js
+
+      - name: Verify npm package
+        run: npm pack --dry-run
+
+  build-test:
+    name: build-test (${{ matrix.arch }})
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86
+            os: ubuntu-24.04
+          - arch: arm
+            os: ubuntu-24.04-arm
+    runs-on: ${{ matrix.os }}
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
+      CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: clang
+      RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install fast linker
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends clang lld
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
+        with:
+          tool: nextest
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: csr-engine
+          shared-key: ci-test-${{ matrix.arch }}
+          cache-on-failure: true
+
+      # Tests build in the `gate` profile (release speed, debug assertions and overflow checks on),
+      # as CI did before the split and as the pre-commit hook does. A slower build makes tests that
+      # wait a fixed time for the daemon fail: daemon::index_sync timed out at opt-level 1 on ARM.
+      - name: Build nextest archive
+        run: cargo nextest archive --manifest-path csr-engine/Cargo.toml --locked --cargo-profile gate --archive-file "$RUNNER_TEMP/csr-tests.tar.zst"
+
+      - name: Run doctests
+        run: cargo test --manifest-path csr-engine/Cargo.toml --locked --profile gate --doc
+
+      # nextest runs each test in its own process, which hides races between
+      # tests that share process state (env vars, globals). The lib tests also
+      # run here in one process, threaded, as `cargo test` did before the split.
+      # The archive step already built this binary, so this only runs it.
+      - name: Run lib tests in one process (thread races)
+        run: >-
+          cargo test --manifest-path csr-engine/Cargo.toml --locked --profile gate --lib
+
+      - name: Upload nextest archive
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: nextest-archive-${{ matrix.arch }}
+          path: ${{ runner.temp }}/csr-tests.tar.zst
+          retention-days: 1
+          compression-level: 0
+
+      - name: Upload csr-engine binary
+        if: matrix.arch == 'x86'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: csr-engine-x86
+          path: csr-engine/target/gate/csr-engine
+          retention-days: 1
+
+  test-shard:
+    name: test-shard (${{ matrix.arch }}, ${{ matrix.shard }}/${{ matrix.total }})
+    needs: build-test
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86
+            os: ubuntu-24.04
+            shard: 1
+            total: 2
+          - arch: x86
+            os: ubuntu-24.04
+            shard: 2
+            total: 2
+          - arch: arm
+            os: ubuntu-24.04-arm
+            shard: 1
+            total: 2
+          - arch: arm
+            os: ubuntu-24.04-arm
+            shard: 2
+            total: 2
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
         with:
-          # The companion pane goldens (tests/companion.rs, companion_cards_json.rs) render the
-          # subject of commit 8e4e3f27 from this repo's git history. That commit is on a public
-          # branch, not in the squashed release history, so a depth-1 checkout cannot show it.
+          # The companion pane goldens render the subject of commit 8e4e3f27 from git history.
           fetch-depth: 0
-      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
         with:
-          components: clippy, rustfmt
-      - uses: Swatinem/rust-cache@v2
+          tool: nextest
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          workspaces: csr-engine
-      - name: Format check
-        run: cargo fmt --manifest-path csr-engine/Cargo.toml -- --check
-      - name: Clippy
-        run: cargo clippy --manifest-path csr-engine/Cargo.toml --locked --all-targets -- -D warnings
-      - name: Test
-        # Use the pre-commit profile for release-speed tests with debug assertions and overflow checks.
-        # Time out each target separately so a hang still leaves results for the others.
-        run: |
-          cargo_test=(cargo test --manifest-path csr-engine/Cargo.toml --locked --profile gate --no-fail-fast)
-          failed=()
-          if ! "${cargo_test[@]}" --no-run; then
-            failed+=(build)
-          fi
-          run_target() {
-            local status=0
-            # These golden fixtures captured Pacific wall-clock labels.
-            case "$1" in
-              companion|companion_mapzoom) local -x TZ=America/Los_Angeles ;;
-              # Keep the rendered pictures so a hash mismatch can be inspected.
-              companion_instrument) local -x CSR_INSTRUMENT_PNG="$RUNNER_TEMP/instrument-png" ;;
-            esac
-            echo "::group::$1"
-            # GNU timeout signals the entire command group, including the test binary.
-            timeout --signal=KILL "$2" "${cargo_test[@]}" "${@:3}" || status=$?
-            echo "::endgroup::"
-            if [ "$status" -ne 0 ]; then
-              echo "::error::target $1 exited $status (137 = killed)"
-              failed+=("$1")
-            fi
-          }
-          run_target lib 40m --lib
-          run_target bin 5m --bins
-          run_target doc 10m --doc
-          for f in csr-engine/tests/*.rs; do
-            t=$(basename "$f" .rs)
-            limit=20m
-            if [ "$t" = pane_contract ]; then limit=60m; fi
-            run_target "$t" "$limit" --test "$t"
-          done
-          if [ "${#failed[@]}" -ne 0 ]; then
-            echo "::error::failed targets: ${failed[*]}"
-            exit 1
-          fi
+          name: nextest-archive-${{ matrix.arch }}
+          path: ${{ runner.temp }}
+
+      # Integration tests find the binary with env!("CARGO_BIN_EXE_csr-engine"), a path fixed when the
+      # build leg compiled them: <checkout>/csr-engine/target/gate/csr-engine. The archive must unpack
+      # into the same place here, or every test that starts the binary fails with "No such file".
+      - name: Run test shard
+        env:
+          CSR_INSTRUMENT_PNG: ${{ runner.temp }}/instrument-png
+        run: cargo nextest run --archive-file "$RUNNER_TEMP/csr-tests.tar.zst" --extract-to "$GITHUB_WORKSPACE/csr-engine" --extract-overwrite --workspace-remap csr-engine --config-file .config/nextest.toml --profile ci --partition "count:${{ matrix.shard }}/${{ matrix.total }}"
+
+      - name: Run Pacific timezone tests
+        if: matrix.shard == 1
+        env:
+          TZ: America/Los_Angeles
+        run: cargo nextest run --archive-file "$RUNNER_TEMP/csr-tests.tar.zst" --extract-to "$GITHUB_WORKSPACE/csr-engine" --extract-overwrite --workspace-remap csr-engine --config-file .config/nextest.toml --profile ci-pacific
+
       - name: Upload instrument pictures
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: instrument-png-${{ matrix.os }}
+          name: instrument-png-${{ matrix.arch }}-shard-${{ matrix.shard }}
           path: ${{ runner.temp }}/instrument-png
           if-no-files-found: ignore
-      - name: Installer tests
-        run: node --test installer/tests/*.test.js
-      - name: Verify npm package
-        run: npm pack --dry-run
+
+  test:
+    name: test (${{ matrix.os }})
+    needs: [lint, build-test, test-shard]
+    if: always() && !cancelled()
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Verify test results
+        env:
+          LINT_RESULT: ${{ needs.lint.result }}
+          BUILD_RESULT: ${{ needs.build-test.result }}
+          SHARD_RESULT: ${{ needs.test-shard.result }}
+        run: |
+          if [ "$LINT_RESULT" != "success" ] || [ "$BUILD_RESULT" != "success" ] || [ "$SHARD_RESULT" != "success" ]; then
+            echo "::error::checks failed (lint=$LINT_RESULT, build-test=$BUILD_RESULT, test-shard=$SHARD_RESULT)"
+            exit 1
+          fi
 
   plugin:
-    runs-on: ubuntu-latest
+    needs: build-test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
       - name: Prepare home
-        # Everything below runs under a throwaway HOME: the install writes under
-        # $HOME/.claude-self-reflect and `claude plugin` under $HOME/.claude. The `runner` context is not
-        # available in a job-level `env:`, so HOME is set for the steps below from here. cargo resolves under it too.
         run: |
           mkdir -p "$RUNNER_TEMP/plugin-home"
           echo "HOME=$RUNNER_TEMP/plugin-home" >> "$GITHUB_ENV"
+
       - uses: actions/checkout@v7
+
       - uses: actions/setup-node@v7
         with:
           node-version: 22
+
       - name: Install Claude Code
-        # Claude Code is the host the generated plugin runs in, so it is the thing that tests and validates it.
         run: npm install -g @anthropic-ai/claude-code
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+
+      - name: Download csr-engine binary
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          workspaces: csr-engine
-      - name: Build the binary
-        run: cargo build --manifest-path "$GITHUB_WORKSPACE/csr-engine/Cargo.toml" --locked --bin csr-engine
+          name: csr-engine-x86
+          path: ${{ runner.temp }}/bin
+
       - name: Relay test cases on a fresh emit
-        # The binary writes the relay plugin (plugin.json, hooks.json, register.js); the fixture's cases run
-        # against it under `claude plugin test`, with the engine scripted behind it.
         run: |
-          "$GITHUB_WORKSPACE/csr-engine/target/debug/csr-engine" companion plugin emit "$RUNNER_TEMP/relay-under-test"
+          chmod +x "$RUNNER_TEMP/bin/csr-engine"
+          "$RUNNER_TEMP/bin/csr-engine" companion plugin emit "$RUNNER_TEMP/relay-under-test"
           mkdir "$RUNNER_TEMP/relay-under-test/tests"
           cp "$GITHUB_WORKSPACE/csr-engine/tests/fixtures/relay/relay.test.ts" "$RUNNER_TEMP/relay-under-test/tests/"
           claude plugin test "$RUNNER_TEMP/relay-under-test"
+
       - name: Install the plugin the binary writes, and validate it
-        # `companion plugin install` is what `csr-engine setup` runs: it writes the local marketplace and has
-        # Claude Code install the plugin from it.
         run: |
-          "$GITHUB_WORKSPACE/csr-engine/target/debug/csr-engine" companion plugin install
+          "$RUNNER_TEMP/bin/csr-engine" companion plugin install
           market="$HOME/.claude-self-reflect/csr-companion/marketplace"
           claude plugin validate "$market/plugins/csr-companion"
           claude plugin validate "$market/.claude-plugin/marketplace.json"

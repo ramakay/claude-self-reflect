@@ -149,7 +149,7 @@ fn supervisor_stops_a_loop_and_posts_one_blocker() {
         };
         script(
             &f.root.join(provider),
-            &format!("printf '%s\\n' '{init}' '{events}' '{events}'\n{rollout}\nfor i in 1 2 3 4; do /bin/sleep 1; done\ntouch \"$HOME/natural-exit\""),
+            &format!("printf '%s\\n' '{init}' '{events}' '{events}'\n{rollout}\nfor i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do /bin/sleep 1; done\ntouch \"$HOME/natural-exit\""),
         );
         let run = f.id(lane, &f.repo);
         let state = f.wait(&run);
