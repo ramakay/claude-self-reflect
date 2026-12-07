@@ -214,7 +214,6 @@ fn refresh(keep: &Path, projects: &Path, room: &str, now: f64) -> Result<()> {
     let cfg = config::load(keep, &root)?.config;
     let policy = policy::Policy::load(keep)?;
     let quota = report::quotas_at(&cfg, keep, None, &labels, now)?;
-    let runs = run_state::list(keep)?;
     let at_str = gates::short_clock_at(&cfg.defaults.timezone, now);
 
     let take_guard = take_lock(keep, room, false)?;
@@ -230,6 +229,8 @@ fn refresh(keep: &Path, projects: &Path, room: &str, now: f64) -> Result<()> {
     }) else {
         return Ok(());
     };
+    // Run registration takes the same room lock.
+    let runs = run_state::list(keep)?;
     state.labels = labels;
     state.info = Some(info.clone());
     if !state.announced && !state.handoff.is_empty() {
@@ -299,6 +300,8 @@ fn refresh(keep: &Path, projects: &Path, room: &str, now: f64) -> Result<()> {
         && !state.force_hold
         && policy.election.challenge
         && (now - state.since >= policy.election.min_term_secs as f64)
+        && !(view.mode == store::Mode::Interactive
+            && candidates::factory_lead_can_turn(Some(&state), &runs, room, &state.lead.session))
     {
         Some(TriggerKind::T4Challenge)
     } else {

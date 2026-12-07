@@ -132,14 +132,33 @@ fn last_turn_times(db: &BridgeStore, room: &str) -> Result<HashMap<String, f64>>
     })
 }
 
+fn launched_by(run: &Run, lead_rec: Option<&super::RoomLead>, session: &str) -> bool {
+    // A handoff can reroute run.lead while preserving the original launcher.
+    lead_rec
+        .and_then(|rec| rec.launchers.get(&run.id))
+        .map_or(run.lead.session == session, |o| o.session == session)
+}
+
 fn launched_by_session(runs: &[&Run], lead_rec: Option<&super::RoomLead>, session: &str) -> u32 {
     runs.iter()
-        .filter(|r| {
-            lead_rec
-                .and_then(|rec| rec.launchers.get(&r.id))
-                .map_or(r.lead.session == session, |o| o.session == session)
-        })
+        .filter(|r| launched_by(r, lead_rec, session))
         .count() as u32
+}
+
+pub(super) fn factory_lead_can_turn(
+    lead_rec: Option<&super::RoomLead>,
+    runs: &[Run],
+    room: &str,
+    session: &str,
+) -> bool {
+    lead_rec.is_some_and(|rec| {
+        !rec.ended
+            && rec.lead.session == session
+            && std::env::var("CSR_NO_FACTORY_LEAD_HOLD").as_deref() != Ok("1")
+            && runs.iter().any(|run| {
+                run.room == room && launched_by(run, Some(rec), session) && run_state::alive(run)
+            })
+    })
 }
 
 pub(crate) fn gather(
@@ -288,7 +307,10 @@ pub(in crate::bridge) fn gather_with_lookup(
 
         let can_turn = match mode {
             Mode::Interactive => {
-                if !opts.automatic || active.contains(&row.session) {
+                if !opts.automatic
+                    || active.contains(&row.session)
+                    || factory_lead_can_turn(lead_rec.as_ref(), &all_runs, room, &row.session)
+                {
                     Ok(())
                 } else if standing::session_idle_gone(last_active, opts.now) {
                     Err(format!(
