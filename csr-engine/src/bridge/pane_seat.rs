@@ -627,26 +627,38 @@ fn herdr_bin() -> String {
         .unwrap_or_else(|| "herdr".into())
 }
 
-fn is_server_not_running_json(bytes: &[u8]) -> bool {
-    serde_json::from_slice::<Value>(bytes)
-        .ok()
-        .and_then(|v| {
-            v.get("error")?
-                .get("code")?
-                .as_str()
-                .map(|code| code == "server_not_running")
-        })
-        .unwrap_or(false)
+enum ErrorJson {
+    ServerNotRunning,
+    OtherJson,
+    NotJson,
+}
+
+fn inspect_error_json(bytes: &[u8]) -> ErrorJson {
+    let Ok(v) = serde_json::from_slice::<Value>(bytes) else {
+        return ErrorJson::NotJson;
+    };
+    match v
+        .get("error")
+        .and_then(|e| e.get("code"))
+        .and_then(Value::as_str)
+    {
+        Some("server_not_running") => ErrorJson::ServerNotRunning,
+        _ => ErrorJson::OtherJson,
+    }
 }
 
 fn classify_herdr_output(out: &std::process::Output) -> HerdrOutput {
     if out.status.success() {
         return HerdrOutput::Ok(String::from_utf8_lossy(&out.stdout).into_owned());
     }
-    if is_server_not_running_json(&out.stderr) || is_server_not_running_json(&out.stdout) {
-        return HerdrOutput::ServerNotRunning;
+    match inspect_error_json(&out.stderr) {
+        ErrorJson::ServerNotRunning => HerdrOutput::ServerNotRunning,
+        ErrorJson::OtherJson => HerdrOutput::Failed,
+        ErrorJson::NotJson => match inspect_error_json(&out.stdout) {
+            ErrorJson::ServerNotRunning => HerdrOutput::ServerNotRunning,
+            ErrorJson::OtherJson | ErrorJson::NotJson => HerdrOutput::Failed,
+        },
     }
-    HerdrOutput::Failed
 }
 
 impl Herdr for RealHerdr {
