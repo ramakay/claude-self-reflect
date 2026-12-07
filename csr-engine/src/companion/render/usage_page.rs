@@ -282,7 +282,11 @@ pub(super) fn csr_tap(label_lines: usize) -> f32 {
 }
 
 pub(super) fn api_rows(c: &Composition) -> Vec<String> {
-    crate::companion::api_credit::rows(c.credit.as_ref(), c.monthly_api.as_ref())
+    crate::companion::api_credit::rows_for(
+        c.credit.as_ref(),
+        c.monthly_api.as_ref(),
+        crate::companion::vendor_copy::composition_provider(c),
+    )
 }
 
 /// The API lanes' words on every Usage page, in the API block's words: its title, legend and
@@ -385,7 +389,10 @@ pub(super) fn cache_reuse(c: &Composition) -> Option<String> {
     let cache = &c.figure["cache"];
     let tokens = cache["reuse_tokens"].as_u64()?;
     let percent = cache["reuse_percent"].as_f64();
-    let mut row = format!("Latest Claude reply · {tokens} tokens reused");
+    let who = crate::companion::vendor_copy::vendor_name(
+        crate::companion::vendor_copy::composition_provider(c),
+    );
+    let mut row = format!("Latest {who} reply · {tokens} tokens reused");
     if let Some(percent) = percent {
         row.push_str(&format!(" ({percent:.0}%)"));
     }
@@ -510,7 +517,14 @@ pub(super) fn draw_vendor(
         cap_y += rest;
     }
     let meters_y = cap_y;
-    let avail = (y + h - P - meters_y).max(home_meters::min_height(None));
+    let need_foot = vendor_rows(data).is_some_and(|rows| rows.iter().any(|l| l.contains('*')));
+    let foot_h =
+        if need_foot && (y + h - P - meters_y) >= home_meters::min_height(None) + super::drow() {
+            super::drow()
+        } else {
+            0.
+        };
+    let avail = (y + h - P - foot_h - meters_y).max(home_meters::min_height(None));
     // With every vendor's week to plot, the meters give up the lower part of the card to it, but
     // only when the plot fits there: else the meters keep the card (no blank tail).
     let n = crate::companion::array(&data.figure["series"]).len();
@@ -540,8 +554,21 @@ pub(super) fn draw_vendor(
             f,
             t,
             &limits,
-            (meters_y + meters_h + S2, y + h - P),
+            (meters_y + meters_h + S2, y + h - P - foot_h),
             &mut drawn,
+        );
+    }
+    if foot_h > 0. {
+        single(
+            c,
+            f,
+            super::dashboard::FOOTNOTE,
+            IX,
+            y + h - P - foot_h + 1. + f.cap(cap_st),
+            IW,
+            theme::row_caption_size(),
+            t.quiet,
+            t,
         );
     }
     true
@@ -600,10 +627,11 @@ pub(super) fn rows(c: &Composition, cols: usize, open: Open, show_figure: bool) 
         )));
     }
     let status = super::csr_status(&c.figure);
-    let items = super::dashboard::needs_you::items(
+    let items = super::dashboard::needs_you::items_for(
         c.credit.as_ref(),
         status.as_ref().map(|s| s.0.as_str()),
         &c.fault_lines,
+        crate::companion::vendor_copy::composition_provider(c),
     );
     if !items.is_empty() {
         lines.push("Needs you:".to_owned());
@@ -615,4 +643,28 @@ pub(super) fn rows(c: &Composition, cols: usize, open: Open, show_figure: bool) 
         lines.extend(wrap(super::dashboard::FOOTNOTE));
     }
     lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bridge::item::Provider;
+
+    #[test]
+    fn cache_reuse_names_session_vendor() {
+        for (p, who) in [
+            (Provider::Claude, "Claude"),
+            (Provider::Codex, "Codex"),
+            (Provider::Agy, "agy"),
+        ] {
+            let mut c = Composition::build(&json!({}), &json!({"id": "s"}), 1_792_320_000.);
+            c.bridge.card.viewer_provider = Some(p);
+            c.figure["cache"] = json!({"reuse_tokens": 1200, "reuse_percent": 75.0});
+            let got = cache_reuse(&c).unwrap();
+            assert_eq!(
+                got,
+                format!("Latest {who} reply · 1200 tokens reused (75%)")
+            );
+        }
+    }
 }

@@ -10,25 +10,38 @@
 //! 5. the CSR daemon is down.
 use super::*;
 use crate::bridge::api_source::SETUP;
+use crate::bridge::item::Provider;
 use crate::companion::api_credit::{Credit, KeyNote, WARN_DAYS};
+use crate::companion::vendor_copy;
 
 /// The most items the strip holds.
 pub(super) const MAX_ITEMS: usize = 3;
 /// The most lines one item wraps to.
 const ITEM_LINES: usize = 2;
 const ICON_W: f32 = 18.;
-const DAEMON_DOWN: &str = "The CSR daemon is down. Tell Claude: start the CSR daemon.";
 
 pub(super) fn covers_daemon_down(line: &str) -> bool {
-    line == DAEMON_DOWN || line.starts_with("Daemon failing ")
+    line.starts_with("The CSR daemon is down.") || line.starts_with("Daemon failing ")
 }
 
 /// The strip's items, most urgent first. `status` is the CSR status line (`csr_status`).
+#[cfg(test)]
 pub(in crate::companion::render) fn items(
     credit: Option<&Credit>,
     status: Option<&str>,
     fault_lines: &[String],
 ) -> Vec<String> {
+    items_for(credit, status, fault_lines, Provider::Claude)
+}
+
+/// Vendor-aware strip items, naming the active session's vendor in actions.
+pub(in crate::companion::render) fn items_for(
+    credit: Option<&Credit>,
+    status: Option<&str>,
+    fault_lines: &[String],
+    provider: Provider,
+) -> Vec<String> {
+    let who = vendor_copy::vendor_name(provider);
     let mut out: Vec<_> = fault_lines.iter().take(MAX_ITEMS).cloned().collect();
     if out.len() == MAX_ITEMS {
         return out;
@@ -56,12 +69,16 @@ pub(in crate::companion::render) fn items(
     // answer and no young figure): each with the setup step that clears it.
     out.extend(credit.and_then(|c| c.console.needs.clone()));
     if credit.is_some_and(|c| matches!(c.key, KeyNote::Rejected(_))) {
-        out.push("Anthropic rejected the admin key. Tell Claude: fix my admin key.".into());
+        out.push(format!(
+            "Anthropic rejected the admin key. Tell {who}: fix my admin key."
+        ));
     }
     if status.is_some_and(|s| s.contains("daemon down"))
         && !fault_lines.iter().any(|line| covers_daemon_down(line))
     {
-        out.push(DAEMON_DOWN.into());
+        out.push(format!(
+            "The CSR daemon is down. Tell {who}: start the CSR daemon."
+        ));
     }
     out.truncate(MAX_ITEMS);
     out
@@ -249,5 +266,18 @@ mod tests {
             "Fourth".into(),
         ];
         assert_eq!(items(None, None, &faults), faults[..3]);
+    }
+
+    #[test]
+    fn vendor_actions_name_codex_and_agy() {
+        let mut c = credit(180.72, 19.28);
+        c.key = KeyNote::Rejected("usr".into());
+        for (p, who) in [(Provider::Codex, "Codex"), (Provider::Agy, "agy")] {
+            let got = items_for(Some(&c), Some("CSR: daemon down"), &[], p);
+            assert!(got[0].contains(&format!("Tell {who}: fix my admin key.")));
+            assert!(got[1].contains(&format!("Tell {who}: start the CSR daemon.")));
+            assert!(!got.iter().any(|l| l.contains("Claude")));
+            assert!(covers_daemon_down(&got[1]));
+        }
     }
 }

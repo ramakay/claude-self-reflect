@@ -61,6 +61,8 @@ pub(super) fn fit_instrument_keys<'a>(
                 ("close", ""),
                 ("next", ""),
                 ("enter in Claude", "enter"),
+                ("enter in Codex", "enter"),
+                ("enter in agy", "enter"),
                 ("copy draft", "copy"),
             ]
         } else {

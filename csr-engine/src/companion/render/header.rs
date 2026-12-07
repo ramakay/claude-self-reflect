@@ -184,7 +184,10 @@ fn ctx_words(c: &Composition, me: Option<&TeamMember>, t: &Tokens) -> (String, R
     let colour = match tokens {
         Some(n) if n >= crate::companion::masthead::ctx_red() => t.risk,
         Some(n) if n >= crate::companion::masthead::ctx_amber() => t.amber,
-        _ => t.quiet,
+        Some(_) => t.quiet,
+        None => percent.map_or(t.quiet, |p| {
+            crate::companion::vendor_copy::ctx_percent_color(p, t)
+        }),
     };
     (team::ctx_label(percent), colour)
 }

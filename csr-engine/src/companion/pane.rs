@@ -525,8 +525,9 @@ impl Pane {
             Value::Null
         };
         let (limits, limits_at) = super::sources::account_limits_with_age(&self.paths, now);
-        let forecast =
-            super::forecast::pane_outlook(&self.paths.keep, &kept, &limits, now, self.persist);
+        let vp = super::vendor_copy::session_provider(&self.sid);
+        let kp = &self.paths.keep;
+        let forecast = super::forecast::pane_outlook(kp, &kept, &limits, now, self.persist, vp);
         let reader = super::neon::pane_reader(&self.paths, &self.sid, records);
         let story =
             super::story::pane_story(self.db.as_ref(), &self.paths, &self.sid, records, &reader);
@@ -642,10 +643,7 @@ impl Pane {
         self.last_picture = s["last_session"]
             .is_object()
             .then(|| super::render::raster::LastFacts::from_value(&s["last_session"]));
-        // the mod's plan and what CSR's compactions did: the main page's card and masthead rows,
-        // the single instrument's tally
         data["infinite"] = infinite::infinite_info(&self.paths, &self.sid, now, s);
-        // the marker went: draw at once, not from what the page last held
         let running = data["compacting"].is_object();
         if self.compacting && !running {
             self.hold = None;
@@ -661,10 +659,13 @@ impl Pane {
         };
         data["can_refresh"] = json!(can_refresh);
         if self.view == "main" {
-            // In flight (agents, Codex runs) and How Claude read you
             data["agents"] = json!(super::agents::agents_of(&self.paths, &self.sid));
             data["codex"] = if self.codex.present() {
-                self.codex.refresh(now)
+                let codex = self.codex.refresh(now);
+                if let Some(cwd) = self.codex.session_cwd(&self.sid) {
+                    s["cwd"] = json!(cwd);
+                }
+                codex
             } else {
                 Value::Null
             };
@@ -726,7 +727,7 @@ impl Pane {
             composition.fault_lines = fault_lines;
             let mut bridge =
                 super::bridge_view::load_snapshot(&self.paths.keep, &self.root, &self.sid, now);
-            let offer = if bridge.enabled {
+            let offer = if bridge.enabled && super::vendor_copy::is_claude_sid(&self.sid) {
                 super::bridge_view::evaluate_pane_offer(&composition, now)
             } else {
                 None
@@ -749,14 +750,7 @@ impl Pane {
                 &composition.figure,
                 now,
             );
-            if let Some(at) = composition.figure["ctx"]["observed_at"].as_f64() {
-                if let Some(node) = bridge.card.nodes.iter_mut().find(|n| {
-                    n.lane == super::bridge_view::BridgeLane::Claude && !n.state.is_empty()
-                }) {
-                    node.state
-                        .push_str(&super::render::bridge_card::reading_age(at, now));
-                }
-            }
+            super::vendor_copy::attach_observed_age(&mut bridge, &composition, now);
             attach_running_tool(&mut bridge, &self.sid, &s["active_tool"]);
             self.waiting = bridge
                 .card
@@ -765,6 +759,7 @@ impl Pane {
             self.bridge_turn_keys = bridge.turns.iter().map(|turn| turn.popup_index).collect();
             composition.bridge_items = super::bridge_view::popup_items_stub_for(&bridge);
             composition.bridge = bridge;
+            super::vendor_copy::apply_bridge_activity(&mut composition, &self.sid);
             super::bridge_view::attach_team(&mut composition, &self.paths, &self.sid, s);
             if self.composing {
                 self.composition = Some(composition);
@@ -815,7 +810,7 @@ impl Pane {
         let page = if extra {
             Value::Null
         } else if self.view == "log" {
-            pages::page_log(&data)
+            pages::page_log_for(&data, super::vendor_copy::session_provider(&self.sid))
         } else {
             let page = pages::page_main(&data, s, now, &ui, self.db.as_ref());
             if self.exporting || column {
@@ -860,7 +855,7 @@ impl Pane {
                 lines
             }
             "threads" => {
-                let (lines, top) = threads::draw_threads(
+                let (lines, top) = threads::draw_threads_for(
                     &every,
                     body_cols,
                     rows,
@@ -868,6 +863,7 @@ impl Pane {
                     &self.sent,
                     self.threads_top,
                     false,
+                    super::vendor_copy::session_provider(&self.sid),
                 );
                 self.threads_top = top;
                 lines
@@ -1251,7 +1247,7 @@ impl Pane {
                 }
             }
             for (index, item) in items.iter().enumerate() {
-                let text = instrument::observation_text(item, should);
+                let text = super::vendor_copy::obs_text(composition, item, should);
                 let wrapped = text::wrap(&text, cols.max(1), 1000);
                 if let Some(row) = wrapped
                     .first()
@@ -1724,7 +1720,7 @@ impl Pane {
         }
         let bridge_label = format!("bridge ({})", composition.bridge.card.waiting_rows.len());
         if open.usage {
-            keys.extend([("v", "back"), ("i", "figure")]);
+            keys.extend(super::vendor_copy::usage_keys(composition).iter().copied());
         } else if open.bridge {
             keys.push(("g", "back"));
             if !composition.bridge.enabled {
@@ -1840,6 +1836,9 @@ impl Pane {
     /// session's project, for its threads.
     fn carry_step(&mut self) -> Option<String> {
         let session = self.session.as_ref()?;
+        if session.path.is_none() && super::paths::vendor_session(&self.sid).is_some() {
+            return None;
+        }
         let mine = session.path.clone().or_else(|| {
             session.data["cwd"].as_str().map(|cwd| {
                 self.paths
@@ -2183,28 +2182,25 @@ impl Pane {
             popup.scroll = (popup.scroll as isize + 3 * by).clamp(0, max as isize) as usize;
         }
     }
-    /// `s`: type the popup's message into Claude's prompt, never pressing Enter, and say how it went.
+    /// `s`: type the popup's message into the agent's prompt, never pressing Enter, and say how it went.
     fn send_popup(&mut self) {
         let Some(text) = self.popup_send.clone().filter(|_| self.popup_drawn()) else {
             return;
         };
-        let note = match send::agent_pane(self.agent.as_deref()) {
-            None => ("No Claude pane to type into.", false),
-            Some(agent) => {
-                if send::send_draft(Some(&agent), &text, self.agent.as_deref()) {
-                    send::focus_back();
-                    (
-                        "Typed into Claude's prompt. Press Enter there to send.",
-                        true,
-                    )
-                } else {
-                    ("Claude is not at its prompt. Nothing was typed.", false)
-                }
+        let provider = super::vendor_copy::session_provider(&self.sid);
+        let outcome = match send::agent_pane(self.agent.as_deref()) {
+            None => super::vendor_copy::SendOutcome::NoPane,
+            Some(agent)
+                if send::send_draft_for(Some(&agent), &text, self.agent.as_deref(), provider) =>
+            {
+                send::focus_back();
+                super::vendor_copy::SendOutcome::Typed
             }
+            Some(_) => super::vendor_copy::SendOutcome::NotAtPrompt,
         };
         if let Some(popup) = self.popup.as_mut() {
             popup.copied = false;
-            popup.note = Some(note);
+            popup.note = Some(super::vendor_copy::send_popup_note(provider, outcome));
         }
     }
     /// `x`: hide the popup's item for this session, record it as a no in the likes log, close.
@@ -2296,16 +2292,15 @@ impl Pane {
             Some(pick @ ("side" | "sub")) => {
                 let agent = send::agent_pane(self.agent.as_deref());
                 let ask = string(&act["asks"][pick]).to_owned();
-                let handoff = if pick == "sub" {
-                    threads::new_handoff(&self.paths, &self.sid, string(&act["lost"]))
-                } else {
-                    None
-                };
+                let handoff = (pick == "sub")
+                    .then(|| threads::new_handoff(&self.paths, &self.sid, string(&act["lost"])))
+                    .flatten();
                 let went = match &handoff {
-                    Some((_, envelope)) => send::send_draft(
+                    Some((_, envelope)) => send::send_draft_for(
                         agent.as_deref(),
                         &format!("{ask}\n{envelope}"),
                         self.agent.as_deref(),
+                        super::vendor_copy::session_provider(&self.sid),
                     ),
                     None => send::send_text(agent.as_deref(), &ask),
                 };

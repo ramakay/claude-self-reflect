@@ -130,14 +130,20 @@ fn reading_items(readings: &[Reading]) -> Vec<Value> {
 }
 /// The section: None-valued `at` while no reading has a time.
 pub fn coach_section(readings: &[Reading]) -> Value {
+    coach_section_for(readings, crate::bridge::item::Provider::Claude)
+}
+
+/// Vendor-aware coach section ("How <vendor> read you").
+pub fn coach_section_for(readings: &[Reading], provider: crate::bridge::item::Provider) -> Value {
     let at = readings
         .iter()
         .map(|r| r.when)
         .filter(|w| *w != 0.)
         .fold(None, |m: Option<f64>, w| Some(m.map_or(w, |m| m.max(w))));
+    let who = super::vendor_copy::vendor_name(provider);
     json!({
         "name": "coach",
-        "title": "How Claude read you",
+        "title": format!("How {who} read you"),
         "right": "",
         "items": reading_items(readings),
         "empty": "",

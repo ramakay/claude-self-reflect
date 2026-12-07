@@ -17,6 +17,7 @@
 //!   (`narrative_usage` has no session column), so `None`, drawn as "unknown", never 0.
 use super::csr_use::{tokens, Shape, Tokens};
 use super::paths::Paths;
+use crate::bridge::item::Provider;
 use serde_json::Value;
 
 /// What cached input costs against fresh input in the tally's unit.
@@ -46,6 +47,7 @@ pub struct Log {
     pub neon_looks: usize,
     /// Their Gemini tokens, raw.
     pub gemini: i64,
+    gemini_measured: bool,
     /// Summarizer requests CSR started for this session that report their use, and their raw
     /// tokens: the measured check of the compaction cost, never a second subtraction.
     pub compact_requests: usize,
@@ -75,6 +77,14 @@ impl Log {
             "look" | "dream" if r["reader"] == "neon" => {
                 self.neon_looks += 1;
                 self.gemini += tokens(Shape::Claude, &r["usage"]).map_or(0, raw);
+                self.gemini_measured |= [
+                    "input_tokens",
+                    "output_tokens",
+                    "cache_read_input_tokens",
+                    "cache_creation_input_tokens",
+                ]
+                .iter()
+                .any(|key| r["usage"][*key].is_number());
                 // A Claude what-if after Neon's reading is Claude's.
                 if let Some(t) = tokens(Shape::Claude, &r["dreamer_usage"]) {
                     self.claude_looks += 1;
@@ -163,6 +173,7 @@ impl Figure {
 /// The sheet's chart for one session.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SessionValue {
+    pub provider: Option<Provider>,
     pub saved: Figure,
     pub compaction_cost: Figure,
     pub net_compaction: Figure,
@@ -177,7 +188,15 @@ pub struct SessionValue {
 impl SessionValue {
     /// From the infinite-session tally (`{by_csr, payback, gross, cost}`, null with no compaction
     /// of CSR's) and the session's log.
-    pub fn of(tally: &Value, log: Log) -> Self {
+    pub fn of(tally: &Value, log: Log, provider: Option<Provider>) -> Self {
+        if provider != Some(Provider::Claude) {
+            return Self {
+                provider,
+                gemini: log.gemini_measured.then_some(log.gemini),
+                log,
+                ..Self::default()
+            };
+        }
         let (saved, compaction_cost, net_compaction) = if tally.is_object() {
             let modelled = |key: &str| {
                 tally[key]
@@ -194,6 +213,7 @@ impl SessionValue {
             )
         };
         SessionValue {
+            provider,
             saved,
             compaction_cost,
             net_compaction,
@@ -228,6 +248,13 @@ impl SessionValue {
     }
     /// The chart's one sentence: what CSR saved after its known costs, and how many are unknown.
     pub fn headline(&self) -> String {
+        if self.provider != Some(Provider::Claude) {
+            return if self.gemini.is_some() {
+                "CSR measured only Neon looks in Gemini tokens.".into()
+            } else {
+                "CSR measured no token costs or savings for this session.".into()
+            };
+        }
         let n = self.unknown_costs();
         let unknown = match n {
             0 => String::new(),

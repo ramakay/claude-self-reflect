@@ -408,11 +408,12 @@ pub fn lost_done(paths: &Paths) -> HashMap<(String, String), (f64, String)> {
     });
     done
 }
-fn handed_why(at: f64, how: &str) -> String {
+fn handed_why(at: f64, how: &str, provider: crate::bridge::item::Provider) -> String {
+    let who = super::vendor_copy::vendor_name(provider);
     let how = match how {
-        "sub" => "to a subagent",
-        "side" => "as a side task",
-        _ => "to Claude",
+        "sub" => "to a subagent".to_owned(),
+        "side" => "as a side task".to_owned(),
+        _ => format!("to {who}"),
     };
     format!("handed {how} {}", recall::date(at, "%H:%M"))
 }
@@ -470,6 +471,7 @@ pub fn lost_found(
         }
     }
     let newest = summaries.iter().map(|r| r.0).fold(0., f64::max);
+    let provider = super::vendor_copy::session_provider(sid);
     for (i, t) in threads.iter_mut().enumerate() {
         let (answer, at) = said
             .get(&t.key)
@@ -490,7 +492,7 @@ pub fn lost_found(
                     t.hidden = Some("handed".into());
                     t.state = "handed".into();
                     t.why = Some(
-                        handed_why(at, "sub")
+                        handed_why(at, "sub", provider)
                             + if h.outcome == "succeeded" {
                                 " · it reported"
                             } else {
@@ -507,7 +509,7 @@ pub fn lost_found(
                     t.failed_at = h.ended_at;
                     t.why = Some(format!(
                         "{}, which failed {}: {}",
-                        handed_why(at, "sub"),
+                        handed_why(at, "sub", provider),
                         h.ended_at
                             .map(|t| recall::date(t, "%m-%d %H:%M"))
                             .unwrap_or_default(),
@@ -529,7 +531,7 @@ pub fn lost_found(
             if let Some((at, how)) = handed.get(&i) {
                 t.hidden = Some("handed".into());
                 t.state = "handed".into();
-                t.why = Some(handed_why(*at, how));
+                t.why = Some(handed_why(*at, how, provider));
             }
         }
     }
@@ -623,6 +625,8 @@ pub fn quotes_a_paste(thread: &Thread) -> bool {
     let quoted = [
         "Last asked before it ended: “",
         "Cut off before Claude finished answering: “",
+        "Cut off before Codex finished answering: “",
+        "Cut off before agy finished answering: “",
     ]
     .iter()
     .find_map(|lead| thread.text.strip_prefix(lead));
@@ -630,6 +634,7 @@ pub fn quotes_a_paste(thread: &Thread) -> bool {
 }
 pub fn stopped_at(prev: &Session) -> Option<Thread> {
     let p = &prev.data;
+    let who = super::vendor_copy::vendor_name(super::vendor_copy::session_provider(&prev.id));
     let since = array(&p["summaries"])
         .last()
         .map(|r| num(&r[0]))
@@ -659,7 +664,7 @@ pub fn stopped_at(prev: &Session) -> Option<Thread> {
             let _ = at;
             (
                 format!(
-                    "Cut off before Claude finished answering: “{}”",
+                    "Cut off before {who} finished answering: “{}”",
                     text::fit(&text::one_line(s, 700), 200)
                 ),
                 true,
@@ -670,7 +675,7 @@ pub fn stopped_at(prev: &Session) -> Option<Thread> {
         {
             (
                 format!(
-                    "Claude asked last, no answer came: “{}”",
+                    "{who} asked last, no answer came: “{}”",
                     text::fit(&ask, 200)
                 ),
                 true,
@@ -701,7 +706,7 @@ pub fn stopped_at(prev: &Session) -> Option<Thread> {
         .collect();
     if let Some((t, s)) = said {
         detail.push(format!(
-            "{} Claude: {}",
+            "{} {who}: {}",
             recall::date(t, "%m-%d %H:%M"),
             text::fit(&text::one_line(s, 700), 200)
         ));

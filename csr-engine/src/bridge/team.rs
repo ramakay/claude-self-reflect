@@ -92,9 +92,10 @@ impl TeamMember {
     /// The vendor's display name.
     pub fn vendor(&self) -> &'static str {
         match self.provider.as_str() {
+            "claude" => "Claude",
             "codex" => "Codex",
             "agy" => "agy",
-            _ => "Claude",
+            _ => "unknown",
         }
     }
     /// `ctx 62%`, or `ctx --` with no reading (never 0%).
@@ -1336,7 +1337,7 @@ pub fn run_cli(keep: &Path, cwd: Option<&Path>, session: Option<&str>, json: boo
         .map(Path::to_path_buf)
         .or_else(|| std::env::current_dir().ok())
         .unwrap_or_default();
-    let viewer = Viewer {
+    let mut viewer = Viewer {
         session: session.unwrap_or(""),
         ..Viewer::default()
     };
@@ -1345,11 +1346,23 @@ pub fn run_cli(keep: &Path, cwd: Option<&Path>, session: Option<&str>, json: boo
         .flatten()
         .map(|(room, _)| room);
     let db_path = store::default_path(keep);
-    let members = match &room {
-        Some(room) if db_path.exists() => {
-            let db = BridgeStore::open_read_only(&db_path)?;
-            roster(keep, &db, room, viewer, now)?
+    let db = db_path
+        .exists()
+        .then(|| BridgeStore::open_read_only(&db_path))
+        .transpose()?;
+    if viewer.provider.is_none()
+        && crate::companion::paths::vendor_session(viewer.session).is_none()
+        && !viewer.session.is_empty()
+    {
+        if let Some(rec) = db
+            .as_ref()
+            .and_then(|d| d.session_by_id(bare(viewer.session)).ok().flatten())
+        {
+            viewer.provider = Some(rec.provider);
         }
+    }
+    let members = match (&room, &db) {
+        (Some(room), Some(db)) => roster(keep, db, room, viewer, now)?,
         _ if !viewer.session.is_empty() => vec![solo(&home_of(keep), viewer)],
         _ => vec![],
     };

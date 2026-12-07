@@ -217,7 +217,7 @@ pub fn lost_pointer(sid: &str) -> String {
 pub fn lost_asks(thread: &Value) -> Value {
     let pointer = thread["origin_sid"]
         .as_str()
-        .filter(|sid| super::paths::valid_id(sid))
+        .filter(|sid| super::paths::valid_id(sid) || super::paths::vendor_session(sid).is_some())
         .map(|sid| format!(" {}", lost_pointer(sid)))
         .unwrap_or_default();
     let quiet = format!(
@@ -243,22 +243,38 @@ type Block = (String, Option<Value>);
 /// A thread's answers under its row, two to a row; each row is its own block, so a click knows
 /// the thread and, by its column, the answer.
 pub fn lost_rows(item: &Value, width: usize, at: usize, sent: &Value) -> Vec<Block> {
+    lost_rows_for(item, width, at, sent, crate::bridge::item::Provider::Claude)
+}
+
+/// Vendor-aware thread answers under its row.
+pub fn lost_rows_for(
+    item: &Value,
+    width: usize,
+    at: usize,
+    sent: &Value,
+    provider: crate::bridge::item::Provider,
+) -> Vec<Block> {
     let half = width.saturating_sub(at) / 2;
     let mut rows: Vec<Block> = vec![];
-    let open_row = [LOST_OPEN];
+    let open_label = format!(
+        "↗ handoff: copy draft · {}",
+        super::vendor_copy::enter_in_label(provider)
+    );
+    let open_row = [(LOST_OPEN.0, open_label.as_str())];
     let mut pairs: Vec<&[(&str, &str)]> = vec![&open_row, &LOST_ASKS[..2], &LOST_ASKS[2..]];
     if sent[0] == item["key"] && !sent[0].is_null() {
+        let who = super::vendor_copy::vendor_name(provider);
         let said = if truthy(&sent[1]) {
-            "✓ now in Claude's prompt"
+            format!("✓ now in {who}'s prompt")
         } else {
-            "✗ couldn't reach Claude's pane"
+            format!("✗ couldn't reach {who}'s pane")
         };
         rows.push((
             format!(
                 "{}{}{}{OFF}",
                 " ".repeat(at),
                 ink("faint"),
-                fit(said, width.saturating_sub(at))
+                fit(&said, width.saturating_sub(at))
             ),
             None,
         ));
@@ -314,6 +330,29 @@ pub fn draw_threads(
     sent: &Value,
     top: usize,
     phone: bool,
+) -> (Lines, usize) {
+    draw_threads_for(
+        every,
+        cols,
+        rows,
+        open,
+        sent,
+        top,
+        phone,
+        crate::bridge::item::Provider::Claude,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn draw_threads_for(
+    every: &[Value],
+    cols: usize,
+    rows: usize,
+    open: &Value,
+    sent: &Value,
+    top: usize,
+    phone: bool,
+    provider: crate::bridge::item::Provider,
 ) -> (Lines, usize) {
     let width = cols.saturating_sub(1).max(24);
     let at = if phone { PHONE_GUTTER } else { ITEM };
@@ -404,7 +443,7 @@ pub fn draw_threads(
                         Some(act.clone()),
                     ));
                 }
-                body.extend(lost_rows(&item, width, at, sent));
+                body.extend(lost_rows_for(&item, width, at, sent, provider));
             }
         }
     }

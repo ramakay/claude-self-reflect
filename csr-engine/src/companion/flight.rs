@@ -41,7 +41,13 @@ fn flight_minutes(row: &Agent, now: f64) -> i64 {
 /// passing never changes; minutes, tools and its last words under it; a flag when it stalled,
 /// failed, was killed, said nothing, or wrote a file Claude also wrote. A finished one opens to
 /// its report, the agent's words, which is never put in Claude's prompt.
-fn flight_item(row: &Agent, depth: usize, unknown: bool, now: f64) -> Value {
+fn flight_item(
+    row: &Agent,
+    depth: usize,
+    unknown: bool,
+    now: f64,
+    provider: crate::bridge::item::Provider,
+) -> Value {
     let status = row.status.as_str();
     let done = match status {
         "completed" => "done",
@@ -82,8 +88,9 @@ fn flight_item(row: &Agent, depth: usize, unknown: bool, now: f64) -> Value {
     .join(" · ");
     let report = agents::reported(row);
     let more_overlaps = row.overlaps.len() as i64 - 1 + row.overlaps_omitted as i64;
+    let who = super::vendor_copy::vendor_name(provider);
     let overlap = format!(
-        "also edited by Claude this session{}{}",
+        "also edited by {who} this session{}{}",
         row.overlaps
             .first()
             .map(|p| format!(": {}", short_path(p, 2)))
@@ -249,6 +256,23 @@ pub fn flight_section(
     now: f64,
     folds: &[Value],
 ) -> Option<Value> {
+    flight_section_for(
+        agents_value,
+        codex,
+        now,
+        folds,
+        crate::bridge::item::Provider::Claude,
+    )
+}
+
+/// Vendor-aware In flight section.
+pub fn flight_section_for(
+    agents_value: &Value,
+    codex: &Value,
+    now: f64,
+    folds: &[Value],
+    provider: crate::bridge::item::Provider,
+) -> Option<Value> {
     let projection: Projection = serde_json::from_value(agents_value.clone()).unwrap_or_default();
     let rows = &projection.agents;
     let elsewhere = codex_items(codex);
@@ -320,7 +344,7 @@ pub fn flight_section(
         items.extend(
             tree[..shown]
                 .iter()
-                .map(|(row, depth, unknown)| flight_item(row, *depth, *unknown, now)),
+                .map(|(row, depth, unknown)| flight_item(row, *depth, *unknown, now, provider)),
         );
         if is_open && tree.len() > FLIGHT_SHOWN {
             let hidden = tree.len() - FLIGHT_SHOWN;

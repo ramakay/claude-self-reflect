@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::bridge::{
-    item::ItemKind,
+    item::{ItemKind, Provider},
     store::{InboxState, ItemView, PaneAttention, PaneTurn, SessionRecord},
 };
 
@@ -49,6 +49,7 @@ pub struct BridgeContextWindow {
     pub observed_at: f64,
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn build(
     turns: &[PaneTurn],
     attention: &PaneAttention,
@@ -57,6 +58,29 @@ pub(super) fn build(
     peers: &HashMap<&str, &SessionRecord>,
     row_count: usize,
     now: f64,
+) -> Vec<BridgeTurnView> {
+    build_for(
+        turns,
+        attention,
+        items,
+        viewer,
+        peers,
+        row_count,
+        now,
+        Provider::Claude,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_for(
+    turns: &[PaneTurn],
+    attention: &PaneAttention,
+    items: &[ItemView],
+    viewer: &str,
+    peers: &HashMap<&str, &SessionRecord>,
+    row_count: usize,
+    now: f64,
+    viewer_provider: Provider,
 ) -> Vec<BridgeTurnView> {
     let mut covered = HashSet::new();
     let mut out = Vec::new();
@@ -87,7 +111,7 @@ pub(super) fn build(
             &mut view,
             &turn.items,
             attention,
-            viewer,
+            (viewer, viewer_provider),
             peers,
             turn.running_tool.as_deref(),
             now,
@@ -130,7 +154,15 @@ pub(super) fn build(
             started_at: item.item.observed_at,
             ..BridgeTurnView::default()
         };
-        fill_steps(&mut turn, &group, attention, viewer, peers, None, now);
+        fill_steps(
+            &mut turn,
+            &group,
+            attention,
+            (viewer, viewer_provider),
+            peers,
+            None,
+            now,
+        );
         out.push(turn);
     }
     out.sort_by(|a, b| {
@@ -211,11 +243,12 @@ fn fill_steps(
     turn: &mut BridgeTurnView,
     items: &[ItemView],
     attention: &PaneAttention,
-    viewer: &str,
+    viewer_info: (&str, Provider),
     peers: &HashMap<&str, &SessionRecord>,
     running_tool: Option<&str>,
     now: f64,
 ) {
+    let (viewer, viewer_provider) = viewer_info;
     let own_asks: Vec<_> = items
         .iter()
         .filter(|v| v.item.kind == ItemKind::Ask && v.item.origin.session == viewer)
@@ -264,7 +297,7 @@ fn fill_steps(
     });
     turn.prompt_item = rows
         .iter()
-        .find_map(|v| super::prompt_item(v, viewer, peers));
+        .find_map(|v| super::prompt_item(v, viewer, peers, viewer_provider));
     let mut seen = HashSet::new();
     let mut all_steps = Vec::new();
     if let Some(tool) = running_tool.filter(|_| turn.open) {

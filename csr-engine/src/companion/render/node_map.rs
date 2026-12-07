@@ -92,9 +92,8 @@ fn column_name(f: &Fonts, name: &str, st: St, max_w: f32) -> String {
 /// The first 8 characters of a Claude peer's session id, so a second `Claude Code` row says
 /// whose it is. Not for this session, and not for a row that already folds several sessions.
 fn whose(node: &BridgeNode) -> Option<String> {
-    let sid = match node.sessions.as_slice() {
-        [sid] if node.lane == crate::companion::bridge_view::BridgeLane::Claude => sid,
-        _ => return None,
+    let [sid] = node.sessions.as_slice() else {
+        return None;
     };
     (!node.is_self && node.more_count == 0).then(|| sid.chars().take(8).collect())
 }

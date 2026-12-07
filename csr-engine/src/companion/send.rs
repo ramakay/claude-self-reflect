@@ -144,7 +144,20 @@ fn agent_in_front(agent: &str, matches_executable: impl Fn(&str) -> bool) -> boo
         })
 }
 pub fn send_draft(agent: Option<&str>, text: &str, named: Option<&str>) -> bool {
-    send_draft_to(agent, text, named, claude_in_front)
+    send_draft_for(agent, text, named, crate::bridge::item::Provider::Claude)
+}
+
+pub(crate) fn send_draft_for(
+    agent: Option<&str>,
+    text: &str,
+    named: Option<&str>,
+    provider: crate::bridge::item::Provider,
+) -> bool {
+    send_draft_to(agent, text, named, |agent| {
+        agent_in_front(agent, |exe| {
+            crate::bridge::scope::provider_of_comm(exe) == Some(provider)
+        })
+    })
 }
 
 pub(super) fn send_bridge_draft(

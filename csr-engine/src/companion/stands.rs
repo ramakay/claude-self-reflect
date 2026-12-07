@@ -11,8 +11,10 @@
 //!
 //! The commit count comes from `git log`, run on a thread with a [`GIT_TIMEOUT`] limit and kept
 //! for [`GIT_EVERY`] seconds: a frame only reads what the last run found.
-use super::render::instrument::Composition;
+use super::render::instrument::{Composition, Open};
+use super::render::observation::ObsCard;
 use super::{array, string};
+use crate::bridge::item::Provider;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -54,11 +56,13 @@ pub struct Facts {
     /// The story's newest entry: its claim, and whether a receipt grounds it.
     pub story: Option<(String, bool)>,
     pub commits: Option<Commits>,
+    pub commits_pending: bool,
     /// Live bridge worker runs: (vendor, run label).
     pub runs: Vec<(String, String)>,
     /// API-lane workers running on this Mac.
     pub api: usize,
     pub busy: bool,
+    pub provider: Option<Provider>,
     pub next_task: Option<String>,
     pub next_step: Option<String>,
     pub asks: usize,
@@ -67,7 +71,7 @@ pub struct Facts {
 impl Facts {
     /// From the composition, the session's data `s`, and the commit count the last `git log`
     /// found.
-    pub fn of(c: &Composition, s: &Value, commits: Option<Commits>) -> Facts {
+    pub fn of(c: &Composition, s: &Value, sid: &str, commits: Option<Commits>) -> Facts {
         let story = c.shifts.iter().find_map(|e| {
             let claim = string(&e["claim"]).trim();
             (!claim.is_empty()).then(|| (claim.to_owned(), e["grounded"] == true))
@@ -88,12 +92,28 @@ impl Facts {
             .iter()
             .find_map(|i| i["next"].as_str().map(str::trim).filter(|t| !t.is_empty()))
             .map(str::to_owned);
+        let id = crate::bridge::team::bare(sid);
+        let enrolled = c.bridge.peers.iter().find(|p| p.session == id);
+        let provider = super::paths::vendor_session(sid)
+            .map(|(provider, _)| provider)
+            .or_else(|| enrolled.and_then(|p| Provider::parse(&p.provider)))
+            .or_else(|| {
+                // An unqualified ID alone does not identify a Claude session.
+                (super::paths::valid_id(sid) && (s["transcript"] == true || s["cwd"].is_string()))
+                    .then_some(Provider::Claude)
+            });
+        let peer_busy = enrolled.is_some()
+            && c.bridge.team.iter().any(|m| {
+                m.you && m.session == id && matches!(m.state.as_str(), "busy" | "running")
+            });
         Facts {
             story,
             commits,
+            commits_pending: false,
             runs,
             api: c.credit.as_ref().map_or(0, |cr| cr.active),
-            busy: s["busy"] == true,
+            busy: s["busy"] == true || (provider != Some(Provider::Claude) && peer_busy),
+            provider,
             next_task: c
                 .bridge
                 .card
@@ -162,6 +182,12 @@ pub fn lines(f: &Facts) -> Vec<Line> {
             note: String::new(),
             source: "git log in the session's folder".into(),
         },
+        (None, None) if f.commits_pending => Line {
+            label: "Done".into(),
+            text: "Checking commits.".into(),
+            note: String::new(),
+            source: "git log in the session's folder".into(),
+        },
         (None, None) => Line {
             label: "Done".into(),
             text: "Unknown.".into(),
@@ -186,12 +212,15 @@ pub fn lines(f: &Facts) -> Vec<Line> {
         ));
     }
     let now = if now.is_empty() {
+        let who = f
+            .provider
+            .map_or("The session", super::bridge_view::provider_display);
         Line {
             label: "Now".into(),
             text: if f.busy {
-                "Claude works on your prompt.".into()
+                format!("{who} works on your prompt.")
             } else {
-                "Claude waits for your prompt.".into()
+                format!("{who} waits for your prompt.")
             },
             note: String::new(),
             source: "the session's turn state".into(),
@@ -289,44 +318,56 @@ pub fn git_times(cwd: &Path, timeout: Duration) -> Option<String> {
     Some(out)
 }
 
-/// What the last `git log` of a folder found: when it was asked, and its output.
-type GitKept = HashMap<PathBuf, (f64, Option<String>)>;
+/// A refresh can keep the last successful output while the new one runs.
+struct GitRead {
+    at: f64,
+    pending: bool,
+    output: Option<String>,
+}
+
+type GitKept = HashMap<PathBuf, GitRead>;
 
 fn git_kept() -> &'static Mutex<GitKept> {
     static KEPT: OnceLock<Mutex<GitKept>> = OnceLock::new();
     KEPT.get_or_init(Default::default)
 }
 
-/// The commits in `cwd` since `since`, as the last `git log` found them. A count older than
-/// [`GIT_EVERY`] asks a thread for a new one; this call never waits for git.
-pub fn commits(cwd: &Path, since: f64, now: f64) -> Option<Commits> {
+/// The last count and whether the sheet is waiting for its first answer. This never waits for Git.
+fn commits(cwd: &Path, since: f64, now: f64) -> (Option<Commits>, bool) {
     if cwd.as_os_str().is_empty() || !cwd.is_dir() {
-        return None;
+        return (None, false);
     }
     let mut kept = git_kept().lock().unwrap_or_else(|e| e.into_inner());
-    let entry = kept.get(cwd).cloned();
-    if entry
-        .as_ref()
-        .is_none_or(|(at, _)| now - at >= GIT_EVERY || now < *at)
-    {
-        // Asked now, so the next frames do not start a second run while this one works.
-        let out = entry.as_ref().and_then(|(_, out)| out.clone());
-        kept.insert(cwd.to_path_buf(), (now, out));
+    let entry = kept.entry(cwd.to_path_buf()).or_insert(GitRead {
+        at: f64::NEG_INFINITY,
+        pending: false,
+        output: None,
+    });
+    let start = !entry.pending && !(0. ..GIT_EVERY).contains(&(now - entry.at));
+    if start {
+        entry.at = now;
+        entry.pending = true;
+    }
+    let count = entry.output.as_ref().map(|out| Commits {
+        count: count_since(out, since),
+        since,
+    });
+    let waiting = count.is_none() && entry.pending;
+    if start {
         if kept.len() > 64 {
-            kept.retain(|_, (at, _)| now - *at < GIT_EVERY);
+            kept.retain(|_, read| read.pending || now - read.at < GIT_EVERY);
         }
         let cwd = cwd.to_path_buf();
         std::thread::spawn(move || {
-            let out = git_times(&cwd, GIT_TIMEOUT);
+            let output = git_times(&cwd, GIT_TIMEOUT);
             let mut kept = git_kept().lock().unwrap_or_else(|e| e.into_inner());
-            kept.insert(cwd, (now, out));
+            if let Some(read) = kept.get_mut(&cwd) {
+                read.output = output;
+                read.pending = false;
+            }
         });
     }
-    let out = entry.and_then(|(_, out)| out)?;
-    Some(Commits {
-        count: count_since(&out, since),
-        since,
-    })
+    (count, waiting)
 }
 
 /// The sheet's popup item id (an `ObsCard::Bridge` item, as the Team sheet is).
@@ -343,7 +384,7 @@ pub struct Bar {
     pub label: String,
     /// `gain` (adds), `cost` (takes away), `total` (a running total), `net` (the last total).
     pub kind: String,
-    /// `None`: not measured, drawn hatched with "unknown".
+    /// `None`: not measured, drawn hatched.
     pub value: Option<f64>,
     pub text: String,
     pub source: String,
@@ -376,38 +417,67 @@ pub struct Sheet {
     pub rings: Vec<Ring>,
     /// What the Compaction cost row's detail holds: the summarizer's measured requests.
     pub check: String,
+    /// Keep the open sheet on the draw schedule while its first Git read runs.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub commits_pending: bool,
+}
+
+pub(super) fn commit_deadline(c: &Composition, open: Open) -> Option<f64> {
+    let popup = open.popup.filter(|p| p.card == ObsCard::Bridge)?;
+    let item = c.bridge_items.get(popup.index)?;
+    (item["id"] == ID && item["stands"]["commits_pending"] == true)
+        .then_some(c.now + GIT_TIMEOUT.as_secs_f64())
 }
 
 /// The waterfall's rows from a session's value, in the chart's order.
 pub fn bars(v: &super::session_value::SessionValue) -> Vec<Bar> {
-    let bar = |label: &str, kind: &str, f: super::session_value::Figure, source: &str| Bar {
-        label: label.into(),
-        kind: kind.into(),
-        value: f.value,
-        text: f.text(),
-        source: source.into(),
+    let claude = v.provider == Some(Provider::Claude);
+    let unmeasured = match v.provider {
+        Some(Provider::Claude) => None,
+        Some(provider) => Some(format!(
+            "not measured for {}",
+            super::bridge_view::provider_display(provider)
+        )),
+        None => Some("not measured".into()),
+    };
+    let bar = |label: &str, kind: &str, f: super::session_value::Figure, source: &str| -> Bar {
+        Bar {
+            label: label.into(),
+            kind: kind.into(),
+            value: f.value,
+            text: f.text(),
+            source: source.into(),
+        }
+    };
+    let claude_bar = |label, kind, f, source| {
+        let mut row = bar(label, kind, f, source);
+        if let Some(text) = &unmeasured {
+            row.text.clone_from(text);
+            row.source = "no token tally for this session".into();
+        }
+        row
     };
     vec![
-        bar(
+        claude_bar(
             "Saved by compaction",
             "gain",
             v.saved,
             "the payback tally's cache model: requests after each compaction × the saving per request",
         ),
-        bar(
+        claude_bar(
             "\u{2212} Compaction cost",
             "cost",
             v.compaction_cost,
             "the payback tally's cache model: each compaction's own request",
         ),
-        bar(
+        claude_bar(
             "= Net from compaction",
             "total",
             v.net_compaction,
             "the tally: the tokens saved ring",
         ),
-        bar(
-            "\u{2212} Claude looks",
+        claude_bar(
+            if claude { "\u{2212} Claude looks" } else { "\u{2212} Dreamer looks" },
             "cost",
             v.claude_looks,
             "dreams.jsonl: this session's looks Claude read, their usage",
@@ -455,6 +525,55 @@ pub fn ring(number: &str, label: &str) -> Ring {
     }
 }
 
+fn rings(c: &Composition, provider: Option<Provider>) -> Vec<Ring> {
+    let mut rings: Vec<_> =
+        super::contract::csr_parts_for_session(c, provider == Some(Provider::Claude))
+            .into_iter()
+            .map(|(number, label, fill)| Ring {
+                fill,
+                ..ring(&number, &label)
+            })
+            .collect();
+    let week_ring = |used: f64, label: &str| Ring {
+        number: format!("{used}%"),
+        label: label.into(),
+        fill: Some((used / 100.).min(1.)),
+    };
+    match provider {
+        Some(Provider::Codex) => {
+            let week = &c.codex_week;
+            if let Some(used) = week["percent"]
+                .as_f64()
+                .filter(|n| *n >= 0. && week["resets_at"].as_f64().is_none_or(|at| at > c.now))
+            {
+                rings.push(week_ring(used, "Codex weekly quota used"));
+            }
+        }
+        Some(Provider::Agy) => {
+            for group in array(&c.figure["agy"]["groups"]) {
+                let label = match string(&group["name"]) {
+                    "Gemini Models" => "agy Gemini weekly quota used",
+                    "Claude and GPT models" => "agy Claude/GPT weekly quota used",
+                    _ => continue,
+                };
+                let bucket = array(&group["buckets"])
+                    .iter()
+                    .find(|b| b["window"] == "weekly");
+                if let Some(left) = bucket
+                    .filter(|b| b["resets"].as_f64().is_none_or(|at| at > c.now))
+                    .and_then(|b| b["left"].as_f64())
+                    .filter(|n| (0. ..=1.).contains(n))
+                {
+                    let used = ((1. - left) * 1000.).round() / 10.;
+                    rings.push(week_ring(used, label));
+                }
+            }
+        }
+        _ => {}
+    }
+    rings
+}
+
 /// The name line's parts for this pane's session: the shown name, the address when the name is
 /// not it, and the name's age when no look answered for a day (`work_name`).
 fn name_of(c: &Composition) -> (String, String, String) {
@@ -472,18 +591,28 @@ fn name_of(c: &Composition) -> (String, String, String) {
 
 /// The sheet for this pane's session.
 pub fn sheet(c: &Composition, s: &Value, paths: &super::paths::Paths, sid: &str) -> Sheet {
-    let since = window_start(s, c.now);
-    let commits = s["cwd"]
-        .as_str()
-        .and_then(|cwd| commits(Path::new(cwd), since, c.now));
-    let facts = Facts::of(c, s, commits);
+    let mut facts = Facts::of(c, s, sid, None);
+    if facts.story.is_none() {
+        let cwd = s["cwd"].as_str().filter(|cwd| !cwd.is_empty()).or_else(|| {
+            c.bridge
+                .team
+                .iter()
+                .find(|m| m.you)
+                .map(|m| m.worktree.as_str())
+        });
+        if let Some(cwd) = cwd {
+            (facts.commits, facts.commits_pending) =
+                commits(Path::new(cwd), window_start(s, c.now), c.now);
+        }
+    }
     // Under the "Compacted." notice (2 minutes) the composition holds no tally, so the ring does
     // not say the notice twice: the sheet reads the tally itself then.
     let compacted = c
         .notice
         .as_deref()
         .is_some_and(|n| n.starts_with("Compacted."));
-    let tally = if c.tally.is_null() && compacted {
+    let claude = facts.provider == Some(Provider::Claude);
+    let tally = if claude && c.tally.is_null() && compacted {
         let tally = super::infinite::infinite_info(paths, sid, c.now, s)["tally"].clone();
         if tally.is_null() {
             serde_json::json!({})
@@ -494,7 +623,7 @@ pub fn sheet(c: &Composition, s: &Value, paths: &super::paths::Paths, sid: &str)
         c.tally.clone()
     };
     let log = super::session_value::log_of(paths, sid);
-    let value = super::session_value::SessionValue::of(&tally, log);
+    let value = super::session_value::SessionValue::of(&tally, log, facts.provider);
     let (name, address, named) = name_of(c);
     let asks = c.figure["asks"].as_u64().unwrap_or(0);
     Sheet {
@@ -513,14 +642,8 @@ pub fn sheet(c: &Composition, s: &Value, paths: &super::paths::Paths, sid: &str)
         } else {
             String::new()
         },
-        rings: super::contract::csr_parts(c)
-            .into_iter()
-            .map(|(number, label, fill)| Ring {
-                fill,
-                ..ring(&number, &label)
-            })
-            .collect(),
-        check: if value.log.compact_requests > 0 {
+        rings: rings(c, facts.provider),
+        check: if claude && value.log.compact_requests > 0 {
             format!(
                 "Measured: {} summarizer requests, {} raw tokens.",
                 value.log.compact_requests,
@@ -529,6 +652,7 @@ pub fn sheet(c: &Composition, s: &Value, paths: &super::paths::Paths, sid: &str)
         } else {
             String::new()
         },
+        commits_pending: facts.commits_pending,
     }
 }
 
@@ -653,7 +777,7 @@ pub fn view(item: &Value) -> super::handed::View {
     }
     View {
         kicker: name_line(&sheet),
-        caption: FOOTNOTE,
+        caption: FOOTNOTE.into(),
         sections,
     }
 }

@@ -78,6 +78,7 @@ mod tail;
 pub mod threads;
 pub mod usage;
 pub mod value;
+pub mod vendor_copy;
 pub mod vendor_meter;
 pub mod wake;
 pub mod wake_input;
