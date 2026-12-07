@@ -625,4 +625,63 @@ max_live = 1
         assert!(!run.unguarded);
         assert!(run.guard_incident.is_none());
     }
+
+    #[test]
+    fn replay_observations_preserves_published_after_stale_save_wipes_sent_incident() {
+        use super::super::{item, store};
+
+        let (_tmp, keep, run) = agy_fixture();
+        state::update(&keep, &run.id, |r| {
+            r.conversation = Some("agy-worker".into());
+            r.last_item = state::emit(&keep, r, item::ItemKind::Task, "brief", false)?;
+            Ok(())
+        })
+        .unwrap();
+        let stale = state::read(&keep, &run.id).unwrap();
+        assert!(!stale.unguarded);
+        assert!(stale.guard_incident.is_none());
+
+        observe_agy(&keep, &run.id, "zsh x.sh").unwrap();
+        let sent = state::read(&keep, &run.id).unwrap();
+        assert!(sent.unguarded);
+        let sent_incident = sent.guard_incident.as_ref().unwrap();
+        assert_eq!(
+            sent_incident.reason,
+            "unguarded: unsupported shell invocation"
+        );
+        assert!(sent_incident.published);
+
+        let db = rusqlite::Connection::open(store::default_path(&keep)).unwrap();
+        let count_blockers = || -> i64 {
+            db.query_row(
+                "select count(*) from bridge_run_items where run=?1 and kind='blocker'",
+                [&run.id],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(count_blockers(), 1);
+
+        // Stale save wipes the sent incident from state.json.
+        state::save(&keep, &stale).unwrap();
+        let wiped = state::read(&keep, &run.id).unwrap();
+        assert!(!wiped.unguarded);
+        assert!(wiped.guard_incident.is_none());
+
+        state::update(&keep, &run.id, |r| {
+            replay_observations(&keep, r);
+            Ok(())
+        })
+        .unwrap();
+
+        let replayed = state::read(&keep, &run.id).unwrap();
+        assert!(replayed.unguarded);
+        let replayed_incident = replayed.guard_incident.as_ref().unwrap();
+        assert_eq!(
+            replayed_incident.reason,
+            "unguarded: unsupported shell invocation"
+        );
+        assert!(replayed_incident.published);
+        assert_eq!(count_blockers(), 1);
+    }
 }
