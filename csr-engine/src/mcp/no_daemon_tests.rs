@@ -59,6 +59,7 @@ async fn installed_agent(
 fn reflect() -> ReflectOnPastParams {
     ReflectOnPastParams {
         query: "socket handshake".into(),
+        queries: None,
         limit: Some(5),
         min_score: Some(0.0),
         project: Some("all".into()),

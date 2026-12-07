@@ -462,35 +462,6 @@ fn reflection_result(
     }
 }
 
-/// Extract a conversation UUID from a query that is (or contains) a
-/// `conv_<uuid>` retrieval handle, or that is a bare UUID. Injection blocks
-/// hand out `csr_reflect_on_past("conv_<id>")` handles — those must resolve
-/// by exact tag, never by embedding (a UUID embeds as noise and returns
-/// unrelated cross-project hits; measured live 2026-07-08).
-fn extract_conv_id(query: &str) -> Option<&str> {
-    if let Some(pos) = query.find("conv_") {
-        if let Some(candidate) = query.get(pos + 5..pos + 5 + 36) {
-            if is_uuid(candidate) {
-                return Some(candidate);
-            }
-        }
-    }
-    let trimmed = query.trim();
-    if is_uuid(trimmed) {
-        return Some(trimmed);
-    }
-    None
-}
-
-/// Strict 8-4-4-4-12 hex UUID shape check.
-fn is_uuid(s: &str) -> bool {
-    s.len() == 36
-        && s.char_indices().all(|(i, c)| match i {
-            8 | 13 | 18 | 23 => c == '-',
-            _ => c.is_ascii_hexdigit(),
-        })
-}
-
 /// Exact-tag lookup for a `conv_<uuid>` retrieval handle: every reflection
 /// tagged to that conversation (episode, learnings, narratives), newest
 /// first, score pinned to 1.0 — an exact handle is not a similarity guess.
@@ -506,14 +477,13 @@ fn is_uuid(s: &str) -> bool {
 /// fast path previously bypassed validity entirely. All rows share one
 /// conversation id, so the partition never reorders here; it only annotates
 /// and flags.
-fn lookup_by_conv_tag(
+fn lookup_conv_tag_rows(
     storage: &Arc<Storage>,
     conv_id: &str,
-    query: &str,
     limit: usize,
     consumption_mode: ConsumptionMode,
     active_forgetting: bool,
-) -> Result<Option<String>> {
+) -> Result<Option<(Vec<EnrichedResult>, u64)>> {
     let start = Instant::now();
     let rows = storage.get_reflections_by_tag(&format!("conv_{}", conv_id), limit)?;
     if rows.is_empty() {
@@ -564,17 +534,10 @@ fn lookup_by_conv_tag(
     let validity = resolve_validity_with(storage, &chunks, consumption_mode);
     apply_validity_partition(&mut enriched, &validity, active_forgetting);
     let search_ms = start.elapsed().as_millis() as u64;
-    Ok(Some(format::format_linked_search(
-        Some(storage),
-        &enriched,
-        query,
-        "conv-tag exact",
-        search_ms,
-        0,
-        &[],
-        None,
-    )))
+    Ok(Some((enriched, search_ms)))
 }
+#[cfg(test)]
+use recall_page::{extract_conv_id, lookup_by_conv_tag};
 
 /// The trained re-ranker's intent for an embedded query, or "other" when the
 /// trained re-ranker is not requested. The single place `reflect_on_past` and
@@ -623,12 +586,13 @@ pub async fn reflect_on_past(
     super::stage_timing::scope(
         query,
         reflect_on_past_untimed(
-            storage, embeddings, search, query, limit, min_score, project,
+            storage, embeddings, search, query, limit, min_score, project, None,
         ),
     )
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn reflect_on_past_untimed(
     storage: &Arc<Storage>,
     embeddings: &Arc<EmbeddingEngine>,
@@ -637,33 +601,16 @@ async fn reflect_on_past_untimed(
     limit: usize,
     min_score: f32,
     project: Option<&str>,
+    caller_queries: Option<&CallerQueries>,
 ) -> Result<String> {
     validate_page(0, limit)?;
     let search_mode = search_mode_from(std::env::var("CSR_SEARCH_MODE").ok().as_deref());
-    // `partition_enabled` (the pre-existing `CSR_NO_VALIDITY_PARTITION` kill
-    // switch) gates ancestry availability too, so it must NOT be folded with
-    // `CSR_DREAM_CONSUMPTION` — that fold is exactly the regression the
-    // rejected first T2 attempt shipped (it killed release-ancestry ranking
-    // whenever dream consumption defaulted off). `consumption_enabled` gates
-    // ONLY whether the resolved verdict map is populated; ancestry loads
-    // independently of it — see `CandidateSignals`'s doc.
-    let partition_enabled = validity_partition_enabled();
-    let consumption_mode = consumption_mode_for_partition(partition_enabled);
-    let active_forgetting = active_forgetting_enabled();
+    let filters = RecallFilters::runtime();
     // Retrieval-handle fast path: `conv_<uuid>` (or a bare UUID) resolves by
     // exact tag. Falls through to semantic search only when the tag matches
     // nothing, so a stale handle still gets a best-effort answer.
-    if let Some(conv_id) = extract_conv_id(query) {
-        if let Some(result) = lookup_by_conv_tag(
-            storage,
-            conv_id,
-            query,
-            limit.max(5),
-            consumption_mode,
-            active_forgetting,
-        )? {
-            return Ok(result);
-        }
+    if let Some(page) = recall_page::reflect_conv_tag(storage, query, limit, filters)? {
+        return Ok(page);
     }
 
     let embed_start = Instant::now();
@@ -674,7 +621,7 @@ async fn reflect_on_past_untimed(
     let rerank_intent = resolve_rerank_intent(embeddings, &query_vec).await;
     super::stage_timing::stage("intent", intent_start);
 
-    reflect_on_past_with_vec_intent(
+    recall_page::reflect_main_query(
         storage,
         search,
         &query_vec,
@@ -683,11 +630,10 @@ async fn reflect_on_past_untimed(
         min_score,
         project,
         embed_ms,
-        partition_enabled,
-        consumption_mode,
-        active_forgetting,
+        filters,
         rerank_intent,
         search_mode,
+        caller_queries,
     )
     .await
 }
@@ -863,15 +809,8 @@ pub(crate) async fn keyword_fallback(
         KeywordTool::Concept => {
             results.truncate(limit);
             let (_, label) = cross_project::normalize_project_scope(storage, project)?;
-            Ok(format::format_linked_search(
-                Some(storage),
-                &results,
-                query,
-                &label,
-                0,
-                0,
-                &[],
-                None,
+            Ok(format::format_linked_concept_search(
+                storage, &results, query, &label, 0, 0,
             ))
         }
         KeywordTool::More { offset } => {
@@ -1048,13 +987,7 @@ fn sink_session_hits(
 /// session id (the transcript's file stem; the `conv_` form counts too), or
 /// provenance ties it to that conversation ([`session_key_of`]).
 fn is_session_hit(storage: &Storage, chunk: &crate::import::ConversationChunk, live: &str) -> bool {
-    let key = session_key_of(storage, chunk);
-    // A row derived from the live chat (`conv_`, `v3_`, `extracted_v3_`,
-    // `story_`, ...) names it as the id's last `_` segment.
-    key == live
-        || key
-            .strip_suffix(live)
-            .is_some_and(|prefix| prefix.ends_with('_'))
+    caller_queries::matches_session_key(&session_key_of(storage, chunk), live)
 }
 
 /// [`sink_session_hits`] for bare chunks (the file search holds no scores).
@@ -1374,6 +1307,7 @@ pub(crate) async fn reflect_for_bench_with_vec(
             RecallRerankMode::Baseline,
             0,
             &CallMemo::default(),
+            None,
         )
         .await?;
         apply_resolutions_before_limit(
@@ -1447,77 +1381,15 @@ async fn reflect_on_past_with_vec_in_scope(
     )
     .await
 }
-
-#[allow(clippy::too_many_arguments)]
-async fn reflect_on_past_with_vec_in_scope_mode(
-    storage: &Arc<Storage>,
-    search: &Arc<RwLock<SearchEngine>>,
-    query_vec: &[f32],
-    query: &str,
-    limit: usize,
-    min_score: f32,
-    scope: &SearchProjectScope,
-    embed_ms: u64,
-    partition_enabled: bool,
-    consumption_mode: ConsumptionMode,
-    active_forgetting: bool,
-    rerank_intent: &str,
-    search_mode: SearchMode,
-    rerank_mode: RecallRerankMode<'_>,
-    record_retrievals: bool,
-) -> Result<String> {
-    let page = reflect_final_page(
-        storage,
-        search,
-        query_vec,
-        query,
-        limit,
-        min_score,
-        scope,
-        partition_enabled,
-        consumption_mode,
-        active_forgetting,
-        rerank_intent,
-        search_mode,
-        rerank_mode,
-        record_retrievals,
-    )
-    .await?;
-    let format_start = Instant::now();
-    let xml = format::format_linked_search(
-        Some(storage),
-        &page.enriched,
-        query,
-        &scope.scope_label,
-        page.search_ms,
-        embed_ms,
-        &page.display_rank_scores,
-        page.ce.as_ref(),
-    );
-    let xml = annotate_collapsed(xml, page.cross_source_collapsed);
-    let xml = annotate_short_page(xml, limit, &page);
-    super::stage_timing::stage("format", format_start);
-    // Session attributes appear only while the episode channel runs; with it
-    // off the page is the chunk-only page, byte for byte.
-    if search_mode == SearchMode::Hybrid && crate::search::episodes::channel_active(storage) {
-        return Ok(annotate_sessions(xml, &page.enriched));
-    }
-    Ok(xml)
-}
-
-/// The final result page of the production recall pipeline, before it is
-/// formatted: what `reflect_on_past` returns and what the health probe reads.
-struct FinalPage {
-    enriched: Vec<EnrichedResult>,
-    display_rank_scores: Vec<DisplayRankScore>,
-    search_ms: u64,
-    /// Cross-encoder summary of the recall; `None` off the CE path.
-    ce: Option<format::CeSummary>,
-    /// Rows left out because another row carries the same text.
-    cross_source_collapsed: Collapsed,
-    /// The last candidate window came back short: no candidate lies beyond it.
-    exhausted: bool,
-}
+#[path = "tools_caller_queries.rs"]
+pub(super) mod caller_queries;
+#[path = "tools_recall_page.rs"]
+mod recall_page;
+use caller_queries::{CallerQueries, ExtraFilter, PreparedKeywordPass, RecallFilters};
+use recall_page::{
+    drop_synthetic_rows, is_uuid, reflect_final_page, reflect_on_past_with_vec_in_scope_mode,
+    sink_rig_rows, FinalPage,
+};
 
 /// Candidates fetched from each keyword lane to fill a page of `n` rows: four
 /// times the page, at least [`RECALL_POOL_MIN`]. The sinks (non-answers,
@@ -1759,94 +1631,6 @@ fn clear_pool_cache(storage: &Arc<Storage>) {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn reflect_final_page(
-    storage: &Arc<Storage>,
-    search: &Arc<RwLock<SearchEngine>>,
-    query_vec: &[f32],
-    query: &str,
-    limit: usize,
-    min_score: f32,
-    scope: &SearchProjectScope,
-    partition_enabled: bool,
-    consumption_mode: ConsumptionMode,
-    active_forgetting: bool,
-    rerank_intent: &str,
-    search_mode: SearchMode,
-    rerank_mode: RecallRerankMode<'_>,
-    record_retrievals: bool,
-) -> Result<FinalPage> {
-    // Read before the pool is built: a verdict that lands while it is built
-    // leaves the pool keyed to the older generation, i.e. stale, never fresh.
-    let gen_start = Instant::now();
-    let verdict_generation = storage.verdict_generation();
-    super::stage_timing::stage("p_verdict_gen", gen_start);
-    let mut pool = settled_pool(
-        storage,
-        search,
-        query_vec,
-        query,
-        limit,
-        min_score,
-        scope,
-        partition_enabled,
-        consumption_mode,
-        active_forgetting,
-        rerank_intent,
-        search_mode,
-        rerank_mode,
-    )
-    .await?;
-    // Only the runtime ranking is paged later; an offline eval run under
-    // another reranker must not stand in for it.
-    pool.published = limit.min(pool.enriched.len());
-    if matches!(rerank_mode, RecallRerankMode::Runtime) {
-        cache_pool(
-            storage,
-            PoolKey::new(
-                query,
-                scope,
-                min_score,
-                search_mode,
-                partition_enabled,
-                consumption_mode,
-                active_forgetting,
-                verdict_generation,
-            ),
-            pool.clone(),
-        );
-    }
-    let mut enriched = pool.enriched;
-    enriched.truncate(limit);
-
-    if crate::mcp::stage_probe::is_active() {
-        let ranked: Vec<(String, String, f32)> = enriched
-            .iter()
-            .map(|e| (e.chunk.id.clone(), e.chunk.conversation_id.clone(), e.score))
-            .collect();
-        crate::mcp::stage_probe::record_stage("final_page", &ranked);
-    }
-
-    // TAD: log each RETURNED memory as an MCP-search retrieval event — after the
-    // limit cut, so telemetry agrees with what the caller actually saw.
-    // session_id="mcp" is a fixed label for the retrieval log, not the Claude Code
-    // session (that one is `live_session_id`, used by the sink). Non-fatal.
-    if record_retrievals {
-        for e in &enriched {
-            let _ = storage.log_retrieval_event(&e.chunk.id, "chunk", "mcp_search", "mcp");
-        }
-    }
-
-    Ok(FinalPage {
-        enriched,
-        display_rank_scores: pool.display_rank_scores,
-        search_ms: pool.search_ms,
-        ce: pool.ce,
-        cross_source_collapsed: pool.cross_source_collapsed,
-        exhausted: pool.exhausted,
-    })
-}
-
 /// Gather, fuse, sink and settle a pool wide enough for the first `need`
 /// rows. Sinking happens over the whole pool BEFORE any cut, so the rows that
 /// carry no answer give their slots to rows that do.
@@ -1865,13 +1649,18 @@ async fn settled_pool(
     rerank_intent: &str,
     search_mode: SearchMode,
     rerank_mode: RecallRerankMode<'_>,
+    extra_filter: Option<&ExtraFilter>,
+    prepared: Option<PreparedKeywordPass<'_>>,
 ) -> Result<SettledPool> {
     // OVERFETCH (validity partition, issue 2; non-answer sinks): fetching
     // exactly `need` candidates lets one demoted or sunk top-N hit permanently
     // displace the valid N+1 candidate — it was never fetched, so the sink has
     // nothing to promote. Fetch extra, sink over the full set, cut at the end.
     let first = recall_pool(need);
-    let memo = CallMemo::default();
+    let memo = CallMemo {
+        extra_filter: extra_filter.cloned(),
+        ..CallMemo::default()
+    };
     let mut pass = reflect_gather_pass(
         storage,
         search,
@@ -1889,6 +1678,7 @@ async fn settled_pool(
         rerank_mode,
         need,
         &memo,
+        prepared,
     )
     .await?;
     let mut search_ms = pass.search_ms;
@@ -1901,6 +1691,11 @@ async fn settled_pool(
         .iter()
         .filter(|e| !is_demote_channel(&pass.validity, &e.chunk.id));
     let (rows, distinct) = (valid.clone().count(), page::distinct_rows(valid));
+    let distinct = if extra_filter.is_some() {
+        distinct.min(caller_queries::valid_session_count(storage, &pass))
+    } else {
+        distinct
+    };
     if distinct < need && pass.window_full {
         // Echoes left out of the first window, or copies the page shows once, took
         // places the page needs: read wider than the first window, not the 10x floor.
@@ -1928,6 +1723,7 @@ async fn settled_pool(
                 rerank_mode,
                 need,
                 &memo,
+                None,
             )
             .await?;
             search_ms += pass.search_ms;
@@ -1947,6 +1743,9 @@ async fn settled_pool(
     // down (the live chat, a resolved or demoted row) must not have given the
     // places of the copies above it away.
     let same_text = collapse_same_text(&mut enriched);
+    if extra_filter.is_some() {
+        caller_queries::keep_first_session(storage, &mut enriched);
+    }
     // The label reads the order the caller gets, not the one before the sinks.
     let ce = refresh_ce(pass.ce, pass.ce_inputs.as_ref(), &ids_before, &enriched);
     Ok(SettledPool {
@@ -1970,6 +1769,7 @@ async fn settled_pool(
 #[derive(Default)]
 struct CallMemo {
     ce: std::sync::Mutex<HashMap<String, f32>>,
+    extra_filter: Option<ExtraFilter>,
 }
 
 impl CallMemo {
@@ -3108,14 +2908,18 @@ async fn collect_keyword_legs(
     search_mode: SearchMode,
     family: Option<&[&str]>,
 ) -> Result<KeywordLegs> {
-    if let Some(handle) = lane {
-        match handle.await {
-            Ok(Ok(legs)) => return Ok(legs),
-            Ok(Err(e)) if crate::storage::chunk_keyword::is_interrupt(&e) => return Err(e),
-            _ => (),
-        }
-    }
-    keyword_legs(storage, query, fetch, search_mode, family)
+    let started = Instant::now();
+    let lane_result = match lane {
+        Some(handle) => handle.await.ok(),
+        None => None,
+    };
+    let legs = match lane_result {
+        Some(Ok(legs)) => Ok(legs),
+        Some(Err(e)) if crate::storage::chunk_keyword::is_interrupt(&e) => Err(e),
+        _ => keyword_legs(storage, query, fetch, search_mode, family),
+    };
+    super::stage_timing::stage("f_keyword_wait", started);
+    legs
 }
 
 /// Judge, on a lane connection of its own, the sessions of the semantic
@@ -3137,74 +2941,6 @@ fn spawn_verdict_prefetch(
             super::synthetic::prefetch_verdicts(&lane, &refs);
         }
     }))
-}
-
-/// Leave out of `enriched` the transcript rows that are eval or synthetic
-/// content by provenance ([`super::synthetic`]): rows of a bench/eval session
-/// and the tool output of a bench/eval call. Returns their ids. Runs at the
-/// echo filter's point, before any ranking. Stored reflections are never
-/// judged here.
-fn drop_synthetic_rows(
-    storage: &Storage,
-    enriched: &mut Vec<EnrichedResult>,
-    provenance: &HashMap<String, Option<crate::provenance::ChunkProvenance>>,
-    reflection_tags: &HashMap<String, Vec<String>>,
-) -> HashSet<String> {
-    if !super::synthetic::filter_enabled() {
-        return HashSet::new();
-    }
-    let candidates: Vec<super::synthetic::ChunkRef> = enriched
-        .iter()
-        .filter(|e| !reflection_tags.contains_key(&e.chunk.id))
-        .map(|e| super::synthetic::ChunkRef {
-            id: e.chunk.id.clone(),
-            conversation_id: e.chunk.conversation_id.clone(),
-            author: provenance
-                .get(&e.chunk.id)
-                .and_then(|row| row.as_ref())
-                .map(|row| row.author),
-        })
-        .collect();
-    let synthetic_start = Instant::now();
-    let dropped = super::synthetic::synthetic_ids(storage, &candidates);
-    super::stage_timing::stage("synthetic_filter", synthetic_start);
-    if !dropped.is_empty() {
-        enriched.retain(|e| !dropped.contains(&e.chunk.id));
-    }
-    dropped
-}
-
-/// Sink below every other row the transcript rows that are eval-rig material
-/// by provenance ([`super::synthetic::rig_sunk_ids`]): a marked row of a
-/// session that ran the bench/eval rig, or a row of such a session that
-/// quotes the query. Stable, never dropping: a sunk row still answers when
-/// nothing else matches. Stored reflections are never judged here.
-fn sink_rig_rows(
-    storage: &Storage,
-    enriched: &mut [EnrichedResult],
-    reflection_tags: &HashMap<String, Vec<String>>,
-    query: &str,
-) {
-    if !super::synthetic::filter_enabled() {
-        return;
-    }
-    let sink_start = Instant::now();
-    let sunk = {
-        let candidates: Vec<super::synthetic::SinkRef<'_>> = enriched
-            .iter()
-            .filter(|e| !reflection_tags.contains_key(&e.chunk.id))
-            .map(|e| super::synthetic::SinkRef {
-                id: &e.chunk.id,
-                conversation_id: &e.chunk.conversation_id,
-                content: &e.chunk.content,
-            })
-            .collect();
-        super::synthetic::rig_sunk_ids(storage, &candidates, query)
-    };
-    super::stage_timing::stage("synthetic_sink", sink_start);
-    if !sunk.is_empty() {
-        enriched.sort_by_key(|e| sunk.contains(&e.chunk.id));
-    }
 }
 
 /// The cross-encoder stage of hybrid recall: score the pool (first
@@ -3402,6 +3138,7 @@ async fn reflect_gather_pass(
     rerank_mode: RecallRerankMode<'_>,
     page: usize,
     memo: &CallMemo,
+    prepared: Option<PreparedKeywordPass<'_>>,
 ) -> Result<GatherPass> {
     // The one read of CSR_RETRIEVAL_LEGACY for this call; everything below
     // takes the policy as a parameter.
@@ -3418,7 +3155,12 @@ async fn reflect_gather_pass(
     // The keyword legs read the query alone, so they start now on their own
     // connection and are collected where their rows are first needed.
     let lane_start = Instant::now();
-    let mut keyword_lane = spawn_keyword_lane(storage, query, fetch, scope, search_mode);
+    let (legs, batch) = prepared.map_or((None, None), |pass| (Some(pass.legs), Some(pass.batch)));
+    let mut keyword_lane = if legs.is_none() {
+        spawn_keyword_lane(storage, query, fetch, scope, search_mode)
+    } else {
+        None
+    };
     super::stage_timing::stage("p_lane_spawn", lane_start);
     let search_start = Instant::now();
 
@@ -3615,24 +3357,30 @@ async fn reflect_gather_pass(
         // The legs that read the query alone ran on a lane connection while the
         // semantic candidates were enriched; the same function runs inline when
         // no lane was available.
-        let sub_start = Instant::now();
-        let legs = collect_keyword_legs(
-            keyword_lane.take(),
-            storage,
-            query,
-            fetch,
-            search_mode,
-            family.as_deref(),
-        )
-        .await?;
-        super::stage_timing::stage("f_keyword_wait", sub_start);
+        let legs = match legs {
+            Some(legs) => legs,
+            None => {
+                collect_keyword_legs(
+                    keyword_lane.take(),
+                    storage,
+                    query,
+                    fetch,
+                    search_mode,
+                    family.as_deref(),
+                )
+                .await?
+            }
+        };
         for (name, ms) in &legs.leg_ms {
             super::stage_timing::add_ms(name, *ms);
         }
         postings_hits = legs.postings_hits;
         postings_weight = legs.postings_weight;
         let mut fts_window_full = legs.keyword.window_full;
-        let fts_hits = legs.keyword.hits;
+        let mut fts_hits = legs.keyword.hits;
+        if let Some(filter) = memo.extra_filter.as_ref().filter(|_| batch.is_none()) {
+            fts_hits.retain(|(chunk, _, _)| filter.allows(storage, chunk));
+        }
         // Reflections have their own keyword index (`reflections_fts`). Merge
         // both families by bm25 into ONE keyword ranking, so a stored memory can
         // earn a keyword rank in the RRF fusion below instead of always arriving
@@ -3643,6 +3391,9 @@ async fn reflect_gather_pass(
         // not dropped here — `sink_out_of_family_under_explicit_scope`
         // decides (strong or keyword-top-K rows keep their rank, weak ones sink).
         fts_window_full |= reflection_fts_hits.len() == fetch;
+        if memo.extra_filter.is_some() {
+            window_full |= fts_window_full;
+        }
         // Exact-prefix reflections: a memory whose content starts with the
         // query verbatim is a stronger keyword signal than anything the
         // OR-of-terms bm25 ranking can express (bm25 compares corpus stats
@@ -3725,9 +3476,15 @@ async fn reflect_gather_pass(
                 .cloned()
                 .collect();
             let sub_start = Instant::now();
-            let ancestry_revoked =
-                signals.extend(storage, &extra_chunks, partition_enabled, consumption_mode);
-            super::stage_timing::stage("f_signals_extend", sub_start);
+            let ancestry_revoked = if let Some(batch) = batch {
+                signals = batch.signals_for(&extra_chunks);
+                false
+            } else {
+                let revoked =
+                    signals.extend(storage, &extra_chunks, partition_enabled, consumption_mode);
+                super::stage_timing::stage("f_signals_extend", sub_start);
+                revoked
+            };
             if ancestry_revoked {
                 // Semantic scores were computed before the FTS-only validity
                 // batch existed. Replay exactly those candidates without
@@ -3804,6 +3561,11 @@ async fn reflect_gather_pass(
                 continue;
             }
             if let Ok(Some((content, tags, timestamp))) = storage.get_reflection_by_id(id) {
+                if memo.extra_filter.as_ref().is_some_and(|filter| {
+                    !filter.allows_reflection(id, &content) || !reflection_in_family(&tags, scope)
+                }) {
+                    continue;
+                }
                 enriched.push(reflection_result(
                     id,
                     FTS_REFLECTION_SCORE,
@@ -3836,17 +3598,8 @@ async fn reflect_gather_pass(
     // behind take the freed places, and the adaptive refetch in `settled_pool`
     // counts what is left.
     let echo_start = Instant::now();
-    let chunk_provenance: HashMap<String, Option<crate::provenance::ChunkProvenance>> = {
-        let ids: Vec<&str> = enriched
-            .iter()
-            .filter(|e| !reflection_tags.contains_key(&e.chunk.id))
-            .map(|e| e.chunk.id.as_str())
-            .collect();
-        let found = storage.get_chunk_provenance_many(&ids).unwrap_or_default();
-        ids.iter()
-            .map(|id| (id.to_string(), found.get(*id).cloned()))
-            .collect()
-    };
+    let chunk_provenance =
+        recall_page::chunk_provenance(storage, &enriched, &reflection_tags, batch);
     let mut echo_dropped =
         drop_echo_rows(&mut enriched, &chunk_provenance, &reflection_tags, query);
     super::stage_timing::stage("echo_filter", echo_start);
@@ -3856,12 +3609,14 @@ async fn reflect_gather_pass(
     if let Some(handle) = verdict_lane.take() {
         let _ = handle.await;
     }
-    echo_dropped.extend(drop_synthetic_rows(
+    recall_page::filter_synthetic_rows(
         storage,
         &mut enriched,
         &chunk_provenance,
         &reflection_tags,
-    ));
+        batch,
+        &mut echo_dropped,
+    );
     let postings_order: Vec<String> = postings_order
         .into_iter()
         .filter(|id| !echo_dropped.contains(id))
@@ -4205,7 +3960,7 @@ async fn reflect_gather_pass(
             let fts_order = assertions_partition::without_sunk(&fts_order, &sunk);
             let postings_order = assertions_partition::without_sunk(&postings_order, &sunk);
             let episode_order = assertions_partition::without_sunk(&episode_order, &sunk);
-            let mut collapsed = collapse_to_sessions_by(
+            let mut collapsed = recall_page::collapse_sessions_timed(
                 &[
                     (&semantic_order, 1.0),
                     (&fts_order, 1.0),
@@ -4448,7 +4203,7 @@ async fn reflect_gather_pass(
     // out-of-family sink so that sink, which is the stronger statement about
     // where a row belongs, keeps the last word on order.
     sink_non_answers(&mut enriched, query);
-    sink_rig_rows(storage, &mut enriched, &reflection_tags, query);
+    recall_page::sink_rig_rows_with_batch(storage, &mut enriched, &reflection_tags, query, batch);
     // Under an explicit project filter, chunk search is already restricted to
     // the project family, but reflections and stories are not: RRF places them
     // by rank, so a cosine-0.12 story from another project could sit above
@@ -5657,15 +5412,13 @@ async fn search_by_concept_at_root(
     };
     // The page reports the time the call took; it used to print 0 for both.
     let search_ms = search_started.elapsed().as_millis() as u64;
-    Ok(format::format_linked_search(
-        Some(storage),
+    Ok(format::format_linked_concept_search(
+        storage,
         &enriched,
         concept,
         &scope_label,
         search_ms,
         embed_ms,
-        &[],
-        None,
     ))
 }
 
@@ -5850,6 +5603,8 @@ async fn get_more_results_in_scope(
                 "other",
                 search_mode,
                 RecallRerankMode::Runtime,
+                None,
+                None,
             )
             .await?;
             // What earlier pages showed stays where it was shown.

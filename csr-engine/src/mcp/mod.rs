@@ -37,8 +37,10 @@ use crate::storage::Storage;
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct ReflectOnPastParams {
-    /// The search query to find semantically similar conversations
+    /// The natural question to find relevant past conversations
     pub query: String,
+    /// Additional keyword wordings for the same question
+    pub queries: Option<Vec<String>>,
     /// Maximum number of results to return (default: 5)
     pub limit: Option<usize>,
     /// Minimum similarity score 0-1 (default: 0.3)
@@ -420,7 +422,7 @@ impl CsrServer {
 
     #[tool(
         name = "csr_reflect_on_past",
-        description = "Search past Claude conversations semantically to find relevant context. Use this tool when you need to recall previous discussions, find solutions to problems encountered before, or understand project history.",
+        description = "Search past conversations for previous decisions, solutions, and project history. Pass your natural question as query. Also pass queries: 4 to 8 distinct keyword queries of 2 to 6 words each. Mix plain words with likely identifiers such as file names, function names, commands, or tool names. Include synonyms and older names because the conversation may be weeks old and use different terms. Omit filler words. The last query may be one sentence the stored conversation probably contains.",
         annotations(
             title = "Reflect on Past",
             read_only_hint = true,
@@ -432,39 +434,7 @@ impl CsrServer {
         &self,
         params: Parameters<ReflectOnPastParams>,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
-        let started = std::time::Instant::now();
-        let p = params.0;
-        query_validation::validate(&p.query, "query")?;
-        let limit = p.limit.unwrap_or(5);
-        tools::validate_page(0, limit)
-            .map_err(|e| rmcp::ErrorData::invalid_params(e.to_string(), None))?;
-        let min_score = p.min_score.unwrap_or(0.3);
-
-        // The header's PERFORMANCE is the whole call, from entry to the built page.
-        let run = tools::stamp_whole_call(
-            started,
-            tools::reflect_on_past(
-                &self.storage,
-                &self.embeddings,
-                &self.search,
-                &p.query,
-                limit,
-                min_score,
-                p.project.as_deref(),
-            ),
-        );
-        self.vector_backed(
-            run,
-            tools::keyword_fallback(
-                &self.storage,
-                &self.search,
-                &p.query,
-                limit,
-                p.project.as_deref(),
-                tools::KeywordTool::Recall,
-            ),
-        )
-        .await
+        tools::caller_queries::reflect(self, params.0).await
     }
 
     #[tool(
@@ -1334,11 +1304,12 @@ impl ServerHandler for CsrServer {
                 .with_status_message(format!("Running {}", request.name));
             let task = self.task_manager.spawn(task_options, move |task_context| {
                 Box::pin(async move {
+                    let meta = context.meta.clone();
                     let tool_call = ToolCallContext::new(&server, request, context);
                     let tool_router = server.active_tool_router();
                     tokio::select! {
                         _ = task_context.cancelled() => Err(TaskExit::Cancelled),
-                        result = tool_router.call(tool_call) => match result {
+                        result = crate::bridge::codex::host::with_request_meta(&meta, tool_router.call(tool_call)) => match result {
                             Ok(CallToolResponse::Complete(result)) => Ok(
                                 crate::binary_identity::append_binary_replaced_notice(result, notice),
                             ),
@@ -1489,6 +1460,7 @@ mod tests {
         );
         let reflect = |query: &str| ReflectOnPastParams {
             query: query.into(),
+            queries: None,
             limit: Some(5),
             min_score: Some(0.0),
             project: Some("all".into()),
@@ -1827,6 +1799,7 @@ mod tests {
             let reply = server
                 .reflect_on_past(Parameters(ReflectOnPastParams {
                     query: "needle".into(),
+                    queries: None,
                     limit: Some(usize::MAX),
                     min_score: None,
                     project: Some("all".into()),
@@ -1955,6 +1928,7 @@ mod tests {
             server
                 .reflect_on_past(Parameters(ReflectOnPastParams {
                     query: "needle dashboard".into(),
+                    queries: None,
                     limit: Some(5),
                     min_score: Some(0.0),
                     project: Some("all".into()),

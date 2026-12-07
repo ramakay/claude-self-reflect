@@ -259,10 +259,16 @@ pub(crate) fn synthetic_ids(storage: &Storage, candidates: &[ChunkRef]) -> HashS
 }
 
 fn synthetic_ids_if(enabled: bool, storage: &Storage, candidates: &[ChunkRef]) -> HashSet<String> {
-    let mut dropped = HashSet::new();
     if !enabled {
-        return dropped;
+        return HashSet::new();
     }
+    dropped_ids(candidates, &candidate_verdicts(storage, candidates))
+}
+
+fn candidate_verdicts<'a>(
+    storage: &Storage,
+    candidates: &'a [ChunkRef],
+) -> HashMap<&'a str, Arc<SessionVerdict>> {
     // Distinct conversations, first-seen order. The ones the process cache
     // cannot answer are read in one query, not one query each.
     let mut seen: HashSet<&str> = HashSet::new();
@@ -272,7 +278,14 @@ fn synthetic_ids_if(enabled: bool, storage: &Storage, candidates: &[ChunkRef]) -
         .filter(|conversation| seen.insert(*conversation))
         .collect();
     crate::mcp::stage_timing::count("synthetic_conversations", conversations.len() as u64);
-    let verdicts = session_verdicts(storage, &conversations);
+    session_verdicts(storage, &conversations)
+}
+
+fn dropped_ids(
+    candidates: &[ChunkRef],
+    verdicts: &HashMap<&str, Arc<SessionVerdict>>,
+) -> HashSet<String> {
+    let mut dropped = HashSet::new();
     for chunk in candidates {
         if let Some(verdict) = verdicts.get(chunk.conversation_id.as_str()) {
             if dropped_by(verdict, chunk) {
@@ -281,6 +294,41 @@ fn synthetic_ids_if(enabled: bool, storage: &Storage, candidates: &[ChunkRef]) -
         }
     }
     dropped
+}
+
+/// Per-call decisions shared by the first windows of the caller's keyword
+/// queries. Dropping is query-independent. Rig sinking still uses the wording
+/// of each ranking, but can read the same session and parent verdicts.
+#[derive(Default)]
+pub(crate) struct SyntheticBatch {
+    pub(crate) dropped: HashSet<String>,
+    rig_verdicts: HashMap<String, Arc<SessionVerdict>>,
+}
+
+pub(crate) fn prepare_batch(storage: &Storage, candidates: &[ChunkRef]) -> SyntheticBatch {
+    if !filter_enabled() {
+        return SyntheticBatch::default();
+    }
+    let verdicts = candidate_verdicts(storage, candidates);
+    let dropped = dropped_ids(candidates, &verdicts);
+    let parents = rig_parent_verdicts(storage, &verdicts);
+    let rig_verdicts = verdicts
+        .iter()
+        .chain(&parents)
+        .map(|(&id, verdict)| (id.to_string(), Arc::clone(verdict)))
+        .collect();
+    SyntheticBatch {
+        dropped,
+        rig_verdicts,
+    }
+}
+
+impl SyntheticBatch {
+    pub(crate) fn rig_sunk_ids(&self, candidates: &[SinkRef<'_>], query: &str) -> HashSet<String> {
+        rig_sunk_ids_from(candidates, query, |id| {
+            self.rig_verdicts.get(id).map(Arc::as_ref)
+        })
+    }
 }
 
 /// Judge `conversations` into the process cache ahead of the filter that will
@@ -479,9 +527,8 @@ fn rig_sunk_ids_if(
     candidates: &[SinkRef<'_>],
     query: &str,
 ) -> HashSet<String> {
-    let mut sunk = HashSet::new();
     if !enabled || candidates.is_empty() {
-        return sunk;
+        return HashSet::new();
     }
     let mut seen: HashSet<&str> = HashSet::new();
     let conversations: Vec<&str> = candidates
@@ -490,6 +537,19 @@ fn rig_sunk_ids_if(
         .filter(|conversation| seen.insert(*conversation))
         .collect();
     let verdicts = session_verdicts(storage, &conversations);
+    let parents = rig_parent_verdicts(storage, &verdicts);
+    rig_sunk_ids_from(candidates, query, |id| {
+        verdicts
+            .get(id)
+            .or_else(|| parents.get(id))
+            .map(Arc::as_ref)
+    })
+}
+
+fn rig_parent_verdicts<'a>(
+    storage: &Storage,
+    verdicts: &'a HashMap<&str, Arc<SessionVerdict>>,
+) -> HashMap<&'a str, Arc<SessionVerdict>> {
     // Sub-agents whose own session is not an eval session: read their parents.
     // Ran-the-rig standing is weaker than a parent's eval verdict, so it does
     // not stand in for it.
@@ -505,15 +565,20 @@ fn rig_sunk_ids_if(
         }
     }
     crate::mcp::stage_timing::count("synthetic_lineage_parents", parents.len() as u64);
-    let parent_verdicts = session_verdicts(storage, &parents);
+    session_verdicts(storage, &parents)
+}
+
+fn rig_sunk_ids_from<'a>(
+    candidates: &[SinkRef<'_>],
+    query: &str,
+    verdict_for: impl Fn(&str) -> Option<&'a SessionVerdict>,
+) -> HashSet<String> {
+    let mut sunk = HashSet::new();
     for chunk in candidates {
-        let Some(verdict) = verdicts.get(chunk.conversation_id) else {
+        let Some(verdict) = verdict_for(chunk.conversation_id) else {
             continue;
         };
-        let parent = verdict
-            .parent
-            .as_deref()
-            .and_then(|parent| parent_verdicts.get(parent).or_else(|| verdicts.get(parent)));
+        let parent = verdict.parent.as_deref().and_then(&verdict_for);
         let strong = verdict.eval_session || parent.is_some_and(|p| p.eval_session);
         let weak = strong || verdict.ran_rig || parent.is_some_and(|p| p.ran_rig);
         if (strong && verdict.rig_ids.contains(chunk.id))
@@ -1248,6 +1313,37 @@ mod tests {
             "unrelated question about sorting",
         );
         assert_eq!(sunk, HashSet::from([marked]));
+    }
+
+    #[test]
+    fn caller_batch_shares_drops_and_applies_rig_sinking_per_wording() {
+        let storage = Storage::open_memory().unwrap();
+        let parent = "caller-batch-rig";
+        let child = "caller-batch-child";
+        let eval = "caller-batch-eval";
+        ran_rig_session(&storage, parent);
+        for seq in 0..MIN_MARKED_CHUNKS {
+            put(
+                &storage,
+                eval,
+                seq,
+                Speaker::Assistant,
+                "ran in /tmp/.testbed/probe",
+            );
+        }
+        let quote = put_child(&storage, child, parent, 0, PLANTED);
+        let mut candidates = refs(&storage, child, 1);
+        candidates.extend(refs(&storage, eval, 1));
+        let batch = prepare_batch(&storage, &candidates);
+        assert_eq!(batch.dropped, HashSet::from([format!("{eval}-0")]));
+
+        let rows = [SinkRef {
+            id: &quote,
+            conversation_id: child,
+            content: PLANTED,
+        }];
+        assert!(batch.rig_sunk_ids(&rows, QUERY).contains(&quote));
+        assert!(batch.rig_sunk_ids(&rows, "unrelated question").is_empty());
     }
 
     #[test]

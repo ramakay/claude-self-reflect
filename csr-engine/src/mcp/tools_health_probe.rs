@@ -49,6 +49,7 @@ pub(crate) async fn health_probe_page_with_vec(
         search_mode,
         RecallRerankMode::Runtime,
         false,
+        false,
     )
     .await?;
     Ok(ProbePage {

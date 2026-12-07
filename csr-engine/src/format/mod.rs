@@ -739,6 +739,53 @@ pub(crate) fn format_linked_search(
     display_rank_scores: &[DisplayRankScore],
     ce: Option<&CeSummary>,
 ) -> String {
+    const BRIDGE_RUN_LIMIT: usize = 3;
+    format_linked_search_with_run_limit(
+        storage,
+        results,
+        query,
+        project_scope,
+        search_ms,
+        embed_ms,
+        display_rank_scores,
+        ce,
+        BRIDGE_RUN_LIMIT,
+    )
+}
+
+pub(crate) fn format_linked_concept_search(
+    storage: &crate::storage::Storage,
+    results: &[EnrichedResult],
+    query: &str,
+    project_scope: &str,
+    search_ms: u64,
+    embed_ms: u64,
+) -> String {
+    format_linked_search_with_run_limit(
+        Some(storage),
+        results,
+        query,
+        project_scope,
+        search_ms,
+        embed_ms,
+        &[],
+        None,
+        usize::MAX,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn format_linked_search_with_run_limit(
+    storage: Option<&crate::storage::Storage>,
+    results: &[EnrichedResult],
+    query: &str,
+    project_scope: &str,
+    search_ms: u64,
+    embed_ms: u64,
+    display_rank_scores: &[DisplayRankScore],
+    ce: Option<&CeSummary>,
+    bridge_run_limit: usize,
+) -> String {
     let links = crate::bridge::runs::search_links(storage, results);
     let mut out = String::new();
     let keyword_only = !results.is_empty()
@@ -978,8 +1025,16 @@ pub(crate) fn format_linked_search(
 
         // Conversation ID
         out.push_str(&format!("      <cid>{}</cid>\n", r.chunk.conversation_id));
-        for run in links.get(&r.chunk.conversation_id).into_iter().flatten() {
-            out.push_str(&format!("      <bridge_run>{run}</bridge_run>\n"));
+        if let Some(runs) = links.get(&r.chunk.conversation_id) {
+            for run in runs.iter().take(bridge_run_limit) {
+                out.push_str(&format!("      <bridge_run>{run}</bridge_run>\n"));
+            }
+            let omitted = runs.len().saturating_sub(bridge_run_limit);
+            if omitted > 0 {
+                out.push_str(&format!(
+                    "      <bridge_runs_omitted>{omitted}</bridge_runs_omitted>\n"
+                ));
+            }
         }
         out.push_str(&format!("      <id>{}</id>\n", r.chunk.id));
 

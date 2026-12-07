@@ -123,6 +123,24 @@ impl CsrServer {
             .unwrap_or_else(crate::companion::private::default_root)
     }
 
+    pub(super) fn recall_caller_session(&self) -> Option<String> {
+        let keep = self.bridge_keep_dir();
+        if !scope::is_enabled(&keep) {
+            return None;
+        }
+        let bridge = BridgeStore::open_read_only_for_hook(&store::default_path(&keep)).ok()?;
+        let caller = match self.bridge_test_chain.as_deref() {
+            Some(chain) => {
+                scope::lookup_mcp_with(&bridge, chain, None, None, None, store::now_secs())
+            }
+            None => scope::lookup_mcp(&bridge),
+        };
+        match caller {
+            BindResult::Bound(caller) => Some(caller.origin.session),
+            BindResult::Unbound { .. } => None,
+        }
+    }
+
     fn open_bound_bridge(
         &self,
     ) -> Result<(std::path::PathBuf, BridgeStore, BoundCaller), rmcp::ErrorData> {

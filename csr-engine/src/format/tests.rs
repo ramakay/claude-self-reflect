@@ -17,6 +17,50 @@ fn make_chunk(id: &str, conversation_id: &str, content: &str) -> ConversationChu
 }
 
 #[test]
+fn recall_shows_three_bridge_runs_per_hit_with_an_omitted_count() {
+    use crate::bridge::store::{default_path, BridgeStore};
+
+    let dir = tempfile::tempdir().unwrap();
+    let storage = crate::storage::Storage::open(&dir.path().join("csr-engine.db")).unwrap();
+    let path = default_path(&dir.path().join("csr-companion"));
+    let bridge = BridgeStore::open(&path).unwrap();
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    for (session, runs) in [("first-session", 5), ("second-session", 1)] {
+        for i in 1..=runs {
+            conn.execute(
+                "INSERT INTO bridge_participants VALUES (?1, 'claude', ?2, 'lead', 0, 0)",
+                rusqlite::params![format!("{session}-{i}"), session],
+            )
+            .unwrap();
+        }
+    }
+    drop(conn);
+    drop(bridge);
+
+    let row = |id| EnrichedResult {
+        score: 0.8,
+        chunk: make_chunk(id, id, "example ranked result"),
+        resolution: None,
+        trust: crate::provenance::TrustTier::Unknown,
+        validity_demoted: false,
+    };
+    let rows = [row("first-session"), row("second-session")];
+    let recall = format_linked_search(Some(&storage), &rows, "query", "all", 0, 0, &[], None);
+    let (first, second) = recall.split_once("<r rank=\"2\">").unwrap();
+    assert!(first.contains("<cid>first-session</cid>"));
+    assert!(second.contains("<cid>second-session</cid>"));
+    assert_eq!(first.matches("<bridge_run>").count(), 3);
+    assert!(first.contains("<bridge_run>first-session-3</bridge_run>"));
+    assert!(first.contains("<bridge_runs_omitted>2</bridge_runs_omitted>"));
+    assert_eq!(second.matches("<bridge_run>").count(), 1);
+    assert!(!second.contains("<bridge_runs_omitted>"));
+
+    let concept = format_linked_concept_search(&storage, &rows, "query", "all", 0, 0);
+    assert_eq!(concept.matches("<bridge_run>").count(), 6);
+    assert!(!concept.contains("<bridge_runs_omitted>"));
+}
+
+#[test]
 fn dedupe_plan_origins_drops_plan_when_origin_present() {
     use std::collections::HashMap;
     let mk = |id: &str, conv: &str| EnrichedResult {
