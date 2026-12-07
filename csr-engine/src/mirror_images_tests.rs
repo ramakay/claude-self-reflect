@@ -381,16 +381,31 @@ fn test_11_generated_valid_json_lines_stay_valid_json() {
             2 => "==",
             _ => "===",
         };
-        let payload = match case % 6 {
-            0 => pad_b64(PNG_HEADER, len, pad),
-            1 => pad_b64(JPEG_HEADER, len, pad),
-            2 => pad_b64(GIF_HEADER, len, pad),
-            3 => {
-                let prefix = STANDARD.encode(b"RIFF\x24\x00\x00\x00WEBP");
-                pad_b64(&prefix, len, pad)
+        // Each group has four complete images and six non-image runs.
+        let image_len = len.max(1024);
+        let (payload, format) = match case % 10 {
+            0 => (make_png(image_len), Some("png")),
+            1 => {
+                let jpeg = one_pixel_jpeg_with_segment(0xfe, b"a comment");
+                (
+                    STANDARD.encode(jpeg_with_comments(&jpeg, len)),
+                    Some("jpeg"),
+                )
             }
-            4 => format!("\\{}", pad_b64(JPEG_HEADER, len, pad)),
-            _ => format!("data:image/jpeg;base64,{}", pad_b64(JPEG_HEADER, len, pad)),
+            2 => (large_gif(GIF, image_len), Some("gif")),
+            3 => (make_webp(image_len), Some("webp")),
+            4 => (pad_b64(PNG_HEADER, len, pad), None),
+            5 => (pad_b64(JPEG_HEADER, len, pad), None),
+            6 => (pad_b64(GIF_HEADER, len, pad), None),
+            7 => {
+                let prefix = STANDARD.encode(b"RIFF\x24\x00\x00\x00WEBP");
+                (pad_b64(&prefix, len, pad), None)
+            }
+            8 => (format!("\\{}", pad_b64(JPEG_HEADER, len, pad)), None),
+            _ => (
+                format!("data:image/jpeg;base64,{}", pad_b64(JPEG_HEADER, len, pad)),
+                None,
+            ),
         };
 
         let nested = json!({
@@ -420,6 +435,16 @@ fn test_11_generated_valid_json_lines_stay_valid_json() {
         let parsed: Value = serde_json::from_slice(&stripped)
             .unwrap_or_else(|e| panic!("case {case} produced invalid JSON: {e}"));
         assert_eq!(parsed["case"], case);
+        if let Some(format) = format {
+            let expected = expected_marker(format, &payload);
+            let content = &parsed["message"]["content"];
+            assert_eq!(content[1]["source"]["data"], expected, "case {case}");
+            let inner: Value = serde_json::from_str(content[2]["content"].as_str().unwrap())
+                .expect("valid nested JSON after replacement");
+            assert_eq!(inner["img"], expected, "nested case {case}");
+        } else {
+            assert_eq!(stripped.as_ref(), raw.as_bytes(), "case {case}");
+        }
 
         let twice = strip_line(&stripped);
         assert_eq!(twice.as_ref(), stripped.as_ref());
@@ -545,10 +570,6 @@ fn one_pixel_jpeg_with_segment(marker: u8, payload: &[u8]) -> Vec<u8> {
     jpeg
 }
 
-fn padded_payload(bytes: Vec<u8>) -> String {
-    STANDARD.encode(jpeg_with_comments(&bytes, 900))
-}
-
 fn assert_borrowed_run(run: &str) {
     assert!(run.len() >= 1024);
     assert!(matches!(strip_line(run.as_bytes()), Cow::Borrowed(bytes) if bytes == run.as_bytes()));
@@ -567,25 +588,31 @@ fn jpeg_prefix_paths_remain_byte_identical() {
 }
 
 #[test]
-fn unrecognized_first_jpeg_segments_remain_byte_identical() {
-    assert_borrowed_run(&padded_payload(
+fn jpeg_first_segments_require_a_complete_image() {
+    for first in [
         STANDARD.decode(ONE_PIXEL_DQT_JPEG).unwrap(),
-    ));
-    for (marker, payload) in [
-        (0xfe, b"a comment".as_slice()),
-        (0xdd, b"\0\x01"),
-        (0xe1, b"http://ns.adobe.com/xap/1.0/\0"),
-        (0xe2, b"ICC_PROFILE\0\x01\x01"),
-        (0xee, b"Adobe\0\x64\0\0\0\0\0"),
+        one_pixel_jpeg_with_segment(0xfe, b"a comment"),
+        one_pixel_jpeg_with_segment(0xdd, b"\0\x01"),
+        one_pixel_jpeg_with_segment(0xe1, b"http://ns.adobe.com/xap/1.0/\0"),
+        one_pixel_jpeg_with_segment(0xe2, b"ICC_PROFILE\0\x01\x01"),
+        one_pixel_jpeg_with_segment(0xee, b"Adobe\0\x64\0\0\0\0\0"),
     ] {
-        assert_borrowed_run(&padded_payload(one_pixel_jpeg_with_segment(
-            marker, payload,
-        )));
+        let mut bytes = jpeg_with_comments(&first, 900);
+        let run = STANDARD.encode(&bytes);
+        assert_eq!(
+            strip_line(run.as_bytes()).as_ref(),
+            expected_marker("jpeg", &run).as_bytes(),
+            "first marker FF {:02X}",
+            first[3]
+        );
+        assert_borrowed_run(&STANDARD.encode(&bytes[..bytes.len() - 1]));
+        bytes.push(0);
+        assert_borrowed_run(&STANDARD.encode(&bytes));
     }
 }
 
 #[test]
-fn jpeg_tags_must_fit_the_declared_first_segment() {
+fn jpeg_app_length_must_land_on_the_next_marker() {
     // Exif TIFF with one IFD0 entry, Orientation = 1.
     let exif = b"Exif\0\0II\x2a\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x01\0\0\0\0\0\0\0";
     for (marker, data, min_len) in [
@@ -601,6 +628,15 @@ fn jpeg_tags_must_fit_the_declared_first_segment() {
         );
         bytes[4..6].copy_from_slice(&(min_len - 1).to_be_bytes());
         assert_borrowed_run(&STANDARD.encode(bytes));
+
+        // The same short length is valid when the next marker starts there.
+        let prefix = &data[..usize::from(min_len - 3)];
+        let short = one_pixel_jpeg_with_segment(marker, prefix);
+        let run = STANDARD.encode(jpeg_with_comments(&short, 900));
+        assert_eq!(
+            strip_line(run.as_bytes()).as_ref(),
+            expected_marker("jpeg", &run).as_bytes()
+        );
     }
 }
 
