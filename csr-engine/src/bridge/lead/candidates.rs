@@ -145,7 +145,7 @@ fn launched_by_session(runs: &[&Run], lead_rec: Option<&super::RoomLead>, sessio
         .count() as u32
 }
 
-fn factory_lead_can_turn(
+pub(super) fn factory_lead_can_turn(
     lead_rec: Option<&super::RoomLead>,
     runs: &[Run],
     room: &str,

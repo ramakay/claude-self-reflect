@@ -113,16 +113,19 @@ impl Room {
     }
 
     fn budgets(&self, claude: f64, codex: f64, agy: f64) {
-        let resets = self.now + 86400.;
+        self.budgets_at(claude, codex, agy, self.now);
+    }
+
+    fn budgets_at(&self, claude: f64, codex: f64, agy: f64, at: f64) {
+        let resets = at + 86400.;
         fs::write(
             self.keep.join("usage-history.jsonl"),
-            json!({"kind":"seven_day","at":self.now,"used":100.-claude,"resets":resets})
-                .to_string(),
+            json!({"kind":"seven_day","at":at,"used":100.-claude,"resets":resets}).to_string(),
         )
         .unwrap();
         fs::write(
             self.keep.join("agy-usage.json"),
-            json!({"at":self.now,"groups":[
+            json!({"at":at,"groups":[
                 {"name":"Gemini Models","buckets":[{"window":"weekly","left":agy/100.,"resets":resets}]},
                 {"name":"Codex","buckets":[{"window":"weekly","left":codex/100.,"resets":resets}]}
             ]})
@@ -288,15 +291,8 @@ fn join_factory_incumbent(room: &Room, lead: &Origin) {
     .unwrap();
 }
 
-fn challenge_unattended_factory(room: &Room, lead: &Origin) -> Origin {
-    join_factory_incumbent(room, lead);
-    room.budgets(85., 61., 49.);
-    let at = room.now + FACTORY_CHALLENGE_AT;
-    // A recent heartbeat isolates the unattended filter from the idle filter.
-    room.db
-        .touch_session(&lead.session, None, None, at - 60.)
-        .unwrap();
-    let peer = room.peer(Provider::Claude, true);
+fn typing_peer(room: &Room, provider: Provider, at: f64) -> Origin {
+    let peer = room.peer(provider, true);
     room.db
         .touch_session(&peer.session, None, None, at)
         .unwrap();
@@ -313,8 +309,110 @@ fn challenge_unattended_factory(room: &Room, lead: &Origin) -> Origin {
         room.db.human_window(&room.key).unwrap(),
         Some((peer.session.clone(), at))
     );
+    peer
+}
+
+fn challenge_unattended_factory(room: &Room, lead: &Origin) -> Origin {
+    join_factory_incumbent(room, lead);
+    room.budgets(85., 61., 49.);
+    let at = room.now + FACTORY_CHALLENGE_AT;
+    // A recent heartbeat isolates the unattended filter from the idle filter.
+    room.db
+        .touch_session(&lead.session, None, None, at - 60.)
+        .unwrap();
+    let peer = typing_peer(room, Provider::Claude, at);
     room.tick(FACTORY_CHALLENGE_AT);
     peer
+}
+
+fn set_factory_cache_class(room: &Room, field: &str, expected: lease::CacheClass) {
+    let project = room._home.path().join(".claude/projects/fixture");
+    fs::create_dir_all(&project).unwrap();
+    fs::write(
+        project.join(format!("{}.jsonl", room.lead.session)),
+        json!({
+            "type": "assistant",
+            "message": {"usage": {"cache_creation": {(field): 100}}}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    assert_eq!(
+        lease::claude_cache_class(&room.keep, &room.lead.session),
+        expected
+    );
+}
+
+const COLD_FACTORY_SECS: f64 = 3_660.;
+
+fn cold_factory_codex_challenge(room: &Room, claude_quota: f64) -> Origin {
+    join_factory_incumbent(room, &room.lead);
+    set_factory_cache_class(
+        room,
+        "ephemeral_1h_input_tokens",
+        lease::CacheClass::OneHour,
+    );
+    let at = room.now + COLD_FACTORY_SECS;
+    room.budgets_at(claude_quota, 95., 49., at);
+    let peer = typing_peer(room, Provider::Codex, at);
+    room.tick(COLD_FACTORY_SECS);
+    peer
+}
+
+#[test]
+fn factory_t4_does_not_challenge_an_idle_lead_when_a_claude_peer_types() {
+    let held = [
+        (
+            "ephemeral_5m_input_tokens",
+            lease::CacheClass::FiveMin,
+            1_200.,
+        ),
+        (
+            "ephemeral_1h_input_tokens",
+            lease::CacheClass::OneHour,
+            COLD_FACTORY_SECS,
+        ),
+    ]
+    .map(|(field, class, quiet_secs)| {
+        let room = Room::new();
+        let (_child, _run) = FactoryWorker::start(&room);
+        join_factory_incumbent(&room, &room.lead);
+        set_factory_cache_class(&room, field, class);
+        let at = room.now + quiet_secs;
+        room.budgets_at(85., 61., 49., at);
+        let peer = typing_peer(&room, Provider::Claude, at);
+        // A higher capability rung makes the peer win the old election on either cache class.
+        fs::write(
+            room.keep
+                .join("usage")
+                .join(format!("{}.json", peer.session)),
+            json!({"at": at, "model": {"id": "claude-fable-5-2"}}).to_string(),
+        )
+        .unwrap();
+        room.tick(quiet_secs);
+        room.state().lead == room.lead
+    });
+    assert_eq!(held, [true, true], "5-minute and 1-hour cache leases");
+}
+
+#[test]
+fn factory_t4_does_not_challenge_an_idle_lead_when_a_higher_quota_codex_peer_types() {
+    let room = Room::new();
+    let (_child, _run) = FactoryWorker::start(&room);
+    cold_factory_codex_challenge(&room, 40.);
+    assert_eq!(room.state().lead, room.lead);
+}
+
+#[test]
+fn factory_t4_hold_still_yields_when_lead_quota_is_under_the_margin() {
+    let room = Room::new();
+    let (_child, _run) = FactoryWorker::start(&room);
+    let peer = cold_factory_codex_challenge(&room, 18.);
+    assert_eq!(room.state().lead, peer);
+    let transfer = crate::bridge::store_lead::latest(&room.db, &room.key)
+        .unwrap()
+        .unwrap();
+    assert_eq!(transfer.how, "quota");
 }
 
 #[test]
@@ -401,6 +499,16 @@ fn factory_hold_kill_switch_restores_the_transfer() {
         let (_child, _run) = FactoryWorker::start(&room);
         let peer = challenge_unattended_factory(&room, &room.lead);
         assert_eq!(room.state().lead, peer);
+
+        let room = Room::new();
+        let (_child, _run) = FactoryWorker::start(&room);
+        let peer = cold_factory_codex_challenge(&room, 40.);
+        assert_eq!(room.state().lead, peer);
+        let transfer = crate::bridge::store_lead::latest(&room.db, &room.key)
+            .unwrap()
+            .unwrap();
+        assert_eq!(transfer.how, "election");
+        assert!(transfer.reason.contains("idle 61 min"));
         return;
     }
 
