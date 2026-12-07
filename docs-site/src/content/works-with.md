@@ -21,6 +21,7 @@ Self-Reflect complements herdr and T3 Code. Use them together.
 |---|---|---|---|
 | What it is | A local record of your agent sessions, and a room for them | A terminal workspace your agents run in | An app that hosts and controls your agents |
 | Runs your sessions | It works beside them. [Bridge lanes](#/docs/bridge) can also start headless workers | Yes. It owns their terminals | Yes. It hosts the agent runtime |
+| Native sessions talk to each other | Yes. Asks and linked answers between Claude Code, Codex and agy, each in its own app ([the Bridge](#/docs/bridge)) | Not documented | Outside agents can message T3 threads |
 | Recall of past sessions, by meaning | Yes. Search and read back every session on your machine | Not documented | Text search over threads. Imports the last 30 days |
 | A room with a lead | Yes. [The Bridge](#/docs/bridge) | Not documented | Not documented |
 | Needs an app | No. One binary, no window | One binary that runs in your terminal | Desktop, web or mobile app |

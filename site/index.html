@@ -464,7 +464,17 @@ html[data-nav-stuck] .nav-glow { opacity: .62; }
 .ww-src { margin: 8px 0 0; font-size: 13px; color: var(--paper-muted); }
 .vh { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 @media (max-width: 900px) { .sr-headless { grid-template-columns: 1fr; } }
-@media (max-width: 600px) { .ww-table { font-size: 13px; } .ww-table tbody th { width: auto; min-width: 88px; } .ww-table td { min-width: 96px; } }
+.sr-headless .ww-live { margin-top: 14px; }
+/* Phones: each row becomes a small card, so no column scrolls sideways. */
+@media (max-width: 600px) {
+  .ww-scroll { overflow-x: visible; }
+  .ww-table, .ww-table tbody, .ww-table tr, .ww-table th, .ww-table td { display: block; width: auto; }
+  .ww-table thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .ww-table tr { padding: 12px 0; border-top: 1px solid var(--paper-rule); }
+  .ww-table th, .ww-table td { border-top: 0; padding: 2px 0; font-size: 14px; }
+  .ww-table tbody th { width: auto; margin-bottom: 4px; color: var(--tl-ink); }
+  .ww-table td::before { content: attr(data-label) ": "; font-weight: 620; color: var(--paper-muted); }
+}
 @media (max-width: 760px) {
   .tl-ch[data-step] { min-height: calc(100svh - 262px); align-items: start; padding: 16px 0 28px; scroll-margin-top: 232px; /* + the 92px scroll-padding = the sticky figure under the nav */ }
   .machine .machine-visual { top: 62px; box-shadow: 0 -62px 0 0 rgb(245, 242, 235); }
@@ -1404,17 +1414,19 @@ html.js .nav-links > a.nav-feat-fallback { display: none; }
     <p class="story-kicker">Headless</p>
     <h2 id="hl-h" class="rv">No app to download.</h2>
     <p class="story-lead rv">Self-Reflect has no window of its own. <mark class="sr-hl">It is one local binary: hooks, an MCP server and an optional pane.</mark> It runs beside the agents you already use: Claude Code, Codex and agy, in any terminal. Any MCP client can start its server.</p>
+    <p class="story-lead rv ww-live">One line between them. Each agent stays in its own app, with its own plan and its own history. Ask your Claude Code session, even from the Claude app on your phone, and it asks your Codex session over the Bridge. The answer comes back linked to the question.</p>
   </div>
   <div class="ww">
     <h3 class="ww-h">Works with</h3>
     <div class="ww-scroll"><table class="ww-table">
       <thead><tr><th scope="col"><span class="vh">Question</span></th><th scope="col">Self-Reflect</th><th scope="col">herdr</th><th scope="col">T3 Code</th></tr></thead>
       <tbody>
-        <tr><th scope="row">What it is</th><td>A local record of your agent sessions, and a room for them</td><td>A terminal workspace your agents run in</td><td>An app that hosts and controls your agents</td></tr>
-        <tr><th scope="row">Runs your sessions</th><td>It works beside them. Bridge lanes can also start headless workers</td><td>Yes. It owns their terminals</td><td>Yes. It hosts the agent runtime</td></tr>
-        <tr><th scope="row">Recall of past sessions, by meaning</th><td>Yes. Search and read back every session on your machine</td><td>Not documented</td><td>Text search over threads. Imports the last 30 days</td></tr>
-        <tr><th scope="row">A room with a lead</th><td>Yes. The Bridge</td><td>Not documented</td><td>Not documented</td></tr>
-        <tr><th scope="row">Needs an app</th><td>No. One binary, no window</td><td>One binary that runs in your terminal</td><td>Desktop, web or mobile app</td></tr>
+        <tr><th scope="row">What it is</th><td data-label="Self-Reflect">A local record of your agent sessions, and a room for them</td><td data-label="herdr">A terminal workspace your agents run in</td><td data-label="T3 Code">An app that hosts and controls your agents</td></tr>
+        <tr><th scope="row">Runs your sessions</th><td data-label="Self-Reflect">It works beside them. Bridge lanes can also start headless workers</td><td data-label="herdr">Yes. It owns their terminals</td><td data-label="T3 Code">Yes. It hosts the agent runtime</td></tr>
+        <tr><th scope="row">Native sessions talk to each other</th><td data-label="Self-Reflect">Yes. Asks and linked answers between Claude Code, Codex and agy, each in its own app</td><td data-label="herdr">Not documented</td><td data-label="T3 Code">Outside agents can message T3 threads</td></tr>
+        <tr><th scope="row">Recall of past sessions, by meaning</th><td data-label="Self-Reflect">Yes. Search and read back every session on your machine</td><td data-label="herdr">Not documented</td><td data-label="T3 Code">Text search over threads. Imports the last 30 days</td></tr>
+        <tr><th scope="row">A room with a lead</th><td data-label="Self-Reflect">Yes. The Bridge</td><td data-label="herdr">Not documented</td><td data-label="T3 Code">Not documented</td></tr>
+        <tr><th scope="row">Needs an app</th><td data-label="Self-Reflect">No. One binary, no window</td><td data-label="herdr">One binary that runs in your terminal</td><td data-label="T3 Code">Desktop, web or mobile app</td></tr>
       </tbody>
     </table></div>
     <p class="ww-line">Self-Reflect complements herdr and T3 Code. Use them together. In herdr, the Self-Reflect pane opens beside your session.</p>
