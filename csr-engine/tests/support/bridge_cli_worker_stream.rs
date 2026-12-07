@@ -1,7 +1,7 @@
 use super::{script, Fixture};
 use serde_json::{json, Value};
 use std::{
-    fs,
+    fs::{self, OpenOptions},
     io::Read,
     path::Path,
     time::{Duration, Instant},
@@ -76,6 +76,53 @@ fn agy_worker_keeps_the_guard_matched_and_reports_a_missed_check_to_the_lead() {
         "select count(*) from bridge_run_items where run=?1 and kind='blocker' and recipient='test-lead' and summary=?2",
         [&run, reason], |row|row.get(0)
     ).unwrap();
+    assert_eq!(blockers, 1);
+}
+
+#[test]
+fn agy_guard_observations_survive_state_lock_contention() {
+    let f = Fixture::new();
+    let event = r#"{"conversationId":"agy-worker","toolCall":{"id":"call-1","name":"run_command","args":{"CommandLine":"zsh x.sh"}}}"#;
+    let executable = env!("CARGO_BIN_EXE_csr-engine");
+    script(
+        &f.root.join("agy"),
+        &format!(
+            "i=0\nwhile test ! -f \"$HOME/go\"; do\n  i=$((i + 1))\n  test \"$i\" -lt 450 || exit 1\n  sleep 0.1 2>/dev/null || sleep 1\ndone\nprintf '%s' '{event}' | '{executable}' companion bridge hook agy post-tool-use >/dev/null\nprintf '%s\\n' '{{\"conversation_id\":\"agy-worker\"}}'\nprintf '%s' '{event}' | '{executable}' companion bridge hook agy post-tool-use >/dev/null\ntouch \"$HOME/hooks-done\""
+        ),
+    );
+    let run = f.id("neon", &f.repo);
+    let lock_path = f.keep.join("bridge-control").join(&run).join("state.lock");
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .unwrap();
+    fs2::FileExt::lock_exclusive(&lock).unwrap();
+    fs::write(f.root.join("go"), "").unwrap();
+    let hooks_done = f.root.join("hooks-done");
+    let deadline = Instant::now() + Duration::from_secs(45);
+    while !hooks_done.exists() {
+        assert!(Instant::now() < deadline, "fake agy did not finish hooks");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    fs2::FileExt::unlock(&lock).unwrap();
+    drop(lock);
+    let s = f.wait(&run);
+    let reason = "unguarded: unsupported shell invocation";
+    assert_eq!(s["unguarded"], true, "{s}");
+    let ps: Value = serde_json::from_str(&f.call(&["ps", "--json"])).unwrap();
+    assert_eq!(ps[0]["reason"], reason, "{ps}");
+    assert_eq!(ps[0]["unguarded"], true, "{ps}");
+    let db = rusqlite::Connection::open(f.keep.join("bridge.db")).unwrap();
+    let blockers: i64 = db
+        .query_row(
+            "select count(*) from bridge_run_items where run=?1 and kind='blocker' and recipient='test-lead' and summary=?2",
+            [&run, reason],
+            |row| row.get(0),
+        )
+        .unwrap();
     assert_eq!(blockers, 1);
 }
 

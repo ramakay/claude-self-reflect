@@ -874,6 +874,7 @@ fn capture(
                     &fs::read_to_string(r.directory.join("brief.md"))?,
                     false,
                 )?;
+                super::guard::replay_observations(keep, r);
                 super::guard::publish_incident(keep, r);
                 Ok(())
             })?;
@@ -1035,7 +1036,6 @@ pub fn supervise(keep: &Path, id: &str, message: Option<String>) -> Result<()> {
     let c = config::load(keep, &root)?.config;
     let lane = c.lanes.get(&r.lane).context("lane removed")?;
     r.unguarded = unguarded(lane)?;
-    r.guard_incident = None;
     let mut holder = state::holder(&r.worktree)?;
     let global = state::lock(&state::registry(keep).join("start.lock"))?;
     fs2::FileExt::lock_exclusive(&global)?;
@@ -1073,6 +1073,8 @@ pub fn supervise(keep: &Path, id: &str, message: Option<String>) -> Result<()> {
     let mut err_file =
         private::open_private(&r.directory.join("log/agent.stderr"), true, &r.directory)?;
     let codex_usage = loop_guard::CodexUsage::before_start(&r);
+    r.guard_incident = None;
+    super::guard::clear_observations(keep, id)?;
     let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -1098,7 +1100,11 @@ pub fn supervise(keep: &Path, id: &str, message: Option<String>) -> Result<()> {
         r.stopped_by = None;
         r.after.clear();
         r.window = Some(super::gate_delta::RunWindow::start(store::now_secs()));
-        state::save(keep, &r)?;
+        {
+            let state_guard = state::lock(&state::control(keep, id)?.join("state.lock"))?;
+            fs2::FileExt::lock_exclusive(&state_guard)?;
+            state::save(keep, &r)?;
+        }
         state::mark_holder(&mut holder, &r)?;
         if r.seat {
             if let Some(sid) = r.conversation.as_deref() {
@@ -1173,6 +1179,7 @@ pub fn supervise(keep: &Path, id: &str, message: Option<String>) -> Result<()> {
                 .into();
                 r.detail = lost_line.unwrap_or_else(|| status.to_string());
             }
+            super::guard::replay_observations(keep, r);
             match after {
                 Ok(a) => r.after = a,
                 Err(e) => r.detail.push_str(&format!("; after gate: {e:#}")),
