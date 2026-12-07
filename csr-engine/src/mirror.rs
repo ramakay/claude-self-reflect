@@ -9,6 +9,10 @@
 //! the `.zst` covers, and every state update comes after the frame is fsynced,
 //! so a crash leaves at most one extra frame that the next pass trims back.
 //!
+//! The `agent-codex/` and `agent-agy/` folders under `mirror/transcripts`
+//! are reserved for vendor snapshots. Transcripts from the projects directory
+//! are skipped in both folders.
+//!
 //! Each line goes through the same two scrubs import uses: secrets are
 //! redacted ([`crate::redact`]), then `<private>` spans are stripped. Lines the
 //! scrubs do not touch stay byte-identical. `CSR_NO_MIRROR=1` turns the mirror off.
@@ -496,7 +500,7 @@ fn collect_transcripts(dir: &Path, out: &mut Vec<PathBuf>) {
 pub enum SyncOutcome {
     /// `CSR_NO_MIRROR=1`.
     Disabled,
-    /// Not a transcript under the projects dir.
+    /// Outside the projects dir or in a reserved agent snapshot folder.
     NotMirrored,
     /// The source file is gone; the existing mirror stays.
     SourceGone,
@@ -730,6 +734,9 @@ impl<'a> Mirror<'a> {
         let Some(rel) = self.rel_path(source) else {
             return Ok(SyncOutcome::NotMirrored);
         };
+        if is_agent_mirror_rel(&rel) {
+            return Ok(SyncOutcome::NotMirrored);
+        }
         let (mut source_file, size) = match self.rebuild_source(&rel) {
             Ok(source) => source,
             Err(error) => return self.unavailable_source(&rel, error),
@@ -907,12 +914,17 @@ impl<'a> Mirror<'a> {
     }
 
     fn unavailable_source(&self, rel: &str, error: io::Error) -> Result<SyncOutcome> {
+        let gone = error.kind() == io::ErrorKind::NotFound;
         let row = self.storage.mirror_row(rel)?;
-        if let Err(error) = self.check_preserved_length(rel, &self.zst_path(rel), row.as_ref()) {
-            self.note_error(&error);
-            return Ok(SyncOutcome::SourceGone);
+        if let Err(preservation_error) =
+            self.check_preserved_length(rel, &self.zst_path(rel), row.as_ref())
+        {
+            if !gone {
+                return Err(preservation_error);
+            }
+            self.note_error(&preservation_error);
         }
-        if error.kind() == io::ErrorKind::NotFound {
+        if gone {
             Ok(SyncOutcome::SourceGone)
         } else {
             Err(error.into())
@@ -1146,6 +1158,9 @@ impl<'a> Mirror<'a> {
             let Some(rel) = self.rel_path(source) else {
                 continue;
             };
+            if is_agent_mirror_rel(&rel) {
+                continue;
+            }
             let Ok(meta) = fs::metadata(source) else {
                 continue;
             };
@@ -1173,7 +1188,7 @@ impl<'a> Mirror<'a> {
                             .flatten()
                             .map_or(0, |row| row.frames);
                     }
-                    SyncOutcome::SourceGone => frames = 0,
+                    SyncOutcome::SourceGone | SyncOutcome::Failed => frames = 0,
                     _ => {}
                 }
             }

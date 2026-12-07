@@ -146,6 +146,65 @@ fn orphan_frame_is_kept_without_a_source_or_row() {
     assert_eq!(mirror.error_count(), 1);
 }
 
+#[cfg(unix)]
+#[test]
+fn direct_sync_distinguishes_unreadable_source_from_gone_source() {
+    let rig = Rig::new();
+    let (row, first) = two_frames(&rig);
+    let mirror = rig.mirror();
+    fs::write(rig.zst(NAME), &first).unwrap();
+    let source = rig.source(NAME);
+    fs::remove_file(&source).unwrap();
+    assert_eq!(mirror.sync_file(&source), SyncOutcome::SourceGone);
+    assert_eq!(mirror.error_count(), 1);
+    assert_preserved(&rig, &row, &first);
+
+    // A socket occupies the name but cannot be opened, even as root.
+    let _socket = std::os::unix::net::UnixListener::bind(&source).unwrap();
+    assert!(source.exists() && File::open(&source).is_err());
+    assert_eq!(mirror.sync_file(&source), SyncOutcome::Failed);
+    assert_eq!(mirror.error_count(), 2);
+    assert_preserved(&rig, &row, &first);
+}
+
+#[test]
+fn pass_counts_one_error_when_source_becomes_unreadable_before_recovery() {
+    let rig = Rig::new();
+    let (row, first) = two_frames(&rig);
+    fs::write(rig.zst(NAME), &first).unwrap();
+    let source = rig.source(NAME);
+    let mut mirror = rig.mirror();
+    mirror.seal_after = Duration::ZERO;
+    mirror.after_source_open.replace(Some(Box::new(move || {
+        fs::remove_file(&source).unwrap();
+        fs::create_dir(&source).unwrap();
+    })));
+
+    let stats = mirror.sync_pass(None);
+    assert_eq!(
+        stats,
+        PassStats {
+            files: 1,
+            errors: 1,
+            ..PassStats::default()
+        }
+    );
+    assert_preserved(&rig, &row, &first);
+}
+
+fn install_snapshot(mirror: &Mirror<'_>, rel: &str, bytes: &[u8]) {
+    let mut part = tempfile::NamedTempFile::new_in(&mirror.data_dir).unwrap();
+    part.write_all(&compress_frame(bytes).unwrap()).unwrap();
+    mirror
+        .install_agent(
+            rel,
+            part,
+            bytes.len() as u64,
+            blake3::hash(bytes).to_hex().to_string(),
+        )
+        .unwrap();
+}
+
 #[test]
 fn agent_snapshot_mismatch_survives_even_with_matching_projects_path() {
     let rig = Rig::new();
@@ -154,22 +213,86 @@ fn agent_snapshot_mismatch_survives_even_with_matching_projects_path() {
         fs::create_dir_all(rig.projects.join(vendor)).unwrap();
         fs::write(rig.projects.join(&rel), b"unrelated\n").unwrap();
         let mirror = rig.mirror();
-        let bytes = b"snapshot\n";
-        let mut part = tempfile::NamedTempFile::new_in(&rig.data_dir).unwrap();
-        part.write_all(&compress_frame(bytes).unwrap()).unwrap();
-        mirror
-            .install_agent(
-                &rel,
-                part,
-                bytes.len() as u64,
-                blake3::hash(bytes).to_hex().to_string(),
-            )
-            .unwrap();
+        install_snapshot(&mirror, &rel, b"snapshot\n");
         let row = rig.storage.mirror_row(&rel).unwrap().unwrap();
         let zst = mirror.zst_path(&rel);
         append(&zst, &compress_frame(b"extra\n").unwrap());
         let before = fs::read(zst).unwrap();
+        let errors = mirror.error_count();
         assert!(!mirror.seal_file(&rel).unwrap());
         assert_preserved(&rig, &row, &before);
+        assert_eq!(mirror.error_count(), errors + 1);
+    }
+}
+
+#[test]
+fn projects_files_in_agent_namespaces_are_skipped() {
+    for vendor in ["agent-agy", "agent-codex"] {
+        let rig = Rig::new();
+        let mirror = rig.mirror();
+        let rel = format!("{vendor}/ordinary.jsonl");
+        fs::create_dir_all(rig.projects.join(vendor)).unwrap();
+        let source = rig.projects.join(&rel);
+        fs::write(&source, line(1, "first")).unwrap();
+
+        let pass = mirror.sync_pass(None);
+        assert!(!mirror.zst_path(&rel).exists());
+        assert!(rig.storage.mirror_row(&rel).unwrap().is_none());
+        let outcome = mirror.sync_file(&source);
+        assert_eq!(outcome, SyncOutcome::NotMirrored);
+        assert_eq!(pass, PassStats::default());
+        assert!(!mirror.zst_path(&rel).exists());
+        assert!(rig.storage.mirror_row(&rel).unwrap().is_none());
+        assert_eq!(mirror.error_count(), 0);
+        assert!(rig
+            .storage
+            .get_meta(MIRROR_LAST_ERROR_KEY)
+            .unwrap()
+            .is_none());
+    }
+}
+
+#[test]
+fn projects_files_in_agent_namespaces_leave_vendor_snapshots_untouched() {
+    for vendor in ["agent-agy", "agent-codex"] {
+        let rig = Rig::new();
+        let mirror = rig.mirror();
+        let rel = format!("{vendor}/snapshot.jsonl");
+        install_snapshot(&mirror, &rel, b"snapshot\n");
+        let row = rig.storage.mirror_row(&rel).unwrap().unwrap();
+        let zst = mirror.zst_path(&rel);
+        let before = fs::read(&zst).unwrap();
+        fs::create_dir_all(rig.projects.join(vendor)).unwrap();
+        let source = rig.projects.join(&rel);
+        fs::write(&source, b"snapshot\nunrelated\n").unwrap();
+
+        assert_eq!(mirror.sync_pass(None), PassStats::default());
+        assert_eq!(fs::read(&zst).unwrap(), before);
+        assert_eq!(rig.storage.mirror_row(&rel).unwrap().as_ref(), Some(&row));
+        assert_eq!(mirror.sync_file(&source), SyncOutcome::NotMirrored);
+        assert_eq!(fs::read(&zst).unwrap(), before);
+        assert_eq!(rig.storage.mirror_row(&rel).unwrap().as_ref(), Some(&row));
+        assert_eq!(mirror.error_count(), 0);
+        assert!(rig
+            .storage
+            .get_meta(MIRROR_LAST_ERROR_KEY)
+            .unwrap()
+            .is_none());
+
+        let replacement = b"new vendor snapshot\n";
+        install_snapshot(&mirror, &rel, replacement);
+        let updated = rig.storage.mirror_row(&rel).unwrap().unwrap();
+        assert_eq!(updated.source_bytes, replacement.len() as u64);
+        assert_eq!(
+            updated.tail_hash,
+            blake3::hash(replacement).to_hex().as_str()
+        );
+        assert_eq!(updated.zst_bytes, fs::metadata(&zst).unwrap().len());
+        assert_eq!(updated.frames, 1);
+        assert!(updated.sealed);
+        assert_eq!(
+            zstd::stream::decode_all(File::open(zst).unwrap()).unwrap(),
+            replacement
+        );
     }
 }
