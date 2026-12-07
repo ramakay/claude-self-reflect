@@ -7,6 +7,9 @@ mod files;
 mod proof;
 #[path = "mirror_strip_scan.rs"]
 mod scan;
+#[cfg(test)]
+#[path = "mirror_strip_tests.rs"]
+mod tests;
 
 use super::{
     is_agent_mirror_rel, mirror_root, now_stamp, FileLock, LOCK_WAIT, MIRROR_LOCK_NAME,
