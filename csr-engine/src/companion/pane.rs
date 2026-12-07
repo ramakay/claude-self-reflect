@@ -815,7 +815,7 @@ impl Pane {
         let page = if extra {
             Value::Null
         } else if self.view == "log" {
-            pages::page_log(&data)
+            pages::page_log_for(&data, super::vendor_copy::session_provider(&self.sid))
         } else {
             let page = pages::page_main(&data, s, now, &ui, self.db.as_ref());
             if self.exporting || column {
@@ -860,7 +860,7 @@ impl Pane {
                 lines
             }
             "threads" => {
-                let (lines, top) = threads::draw_threads(
+                let (lines, top) = threads::draw_threads_for(
                     &every,
                     body_cols,
                     rows,
@@ -868,6 +868,7 @@ impl Pane {
                     &self.sent,
                     self.threads_top,
                     false,
+                    super::vendor_copy::session_provider(&self.sid),
                 );
                 self.threads_top = top;
                 lines
@@ -2293,11 +2294,9 @@ impl Pane {
             Some(pick @ ("side" | "sub")) => {
                 let agent = send::agent_pane(self.agent.as_deref());
                 let ask = string(&act["asks"][pick]).to_owned();
-                let handoff = if pick == "sub" {
-                    threads::new_handoff(&self.paths, &self.sid, string(&act["lost"]))
-                } else {
-                    None
-                };
+                let handoff = (pick == "sub")
+                    .then(|| threads::new_handoff(&self.paths, &self.sid, string(&act["lost"])))
+                    .flatten();
                 let went = match &handoff {
                     Some((_, envelope)) => send::send_draft_for(
                         agent.as_deref(),

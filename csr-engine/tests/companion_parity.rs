@@ -5,8 +5,12 @@ mod pane_home;
 use csr_engine::bridge::item::Provider;
 use csr_engine::bridge::team::TeamMember;
 use csr_engine::companion::{
-    breakdown, contract, handed, lost,
+    api_credit::{self, Credit, KeyNote},
+    breakdown,
+    coach::Reading,
+    contract, flight, handed, lost, pages,
     pane::Pane,
+    readings,
     render::{
         instrument::{draw, Composition, Open},
         observation::{self, ObsCard, PopupAt},
@@ -15,9 +19,10 @@ use csr_engine::companion::{
     },
     same_page,
     session::Session,
+    threads,
 };
 use pane_home::*;
-use serde_json::json;
+use serde_json::{json, Value};
 
 fn plain(pane: &mut Pane, cols: usize, rows: usize) -> String {
     pane.frame(cols, rows, NOW)
@@ -424,4 +429,188 @@ fn lost_and_same_page_text_and_sprite_adapt_to_vendor() {
         title_xs[1] < title_xs[0] && title_xs[2] == title_xs[1],
         "expected Codex/agy Same page? title without sprite offset: {title_xs:?}"
     );
+}
+
+#[test]
+fn usage_text_views_and_team_vendor_adapt_to_codex_and_agy() {
+    // Row 20: api_credit::row_for / rows_for
+    let mut missing = Credit {
+        left: 25.0,
+        amount: Some(100.0),
+        week: 10.0,
+        key: KeyNote::Missing,
+        ..Default::default()
+    };
+    let mut rejected = missing.clone();
+    rejected.key = KeyNote::Rejected("usr".into());
+    for (p, who) in [
+        (Provider::Claude, "Claude"),
+        (Provider::Codex, "Codex"),
+        (Provider::Agy, "agy"),
+    ] {
+        let r1 = missing.row_for(p);
+        let r2 = rejected.row_for(p);
+        assert!(r1.contains(&format!("tell {who}:")), "{p:?}: {r1}");
+        assert!(r2.contains(&format!("tell {who}:")), "{p:?}: {r2}");
+        if p != Provider::Claude {
+            assert!(!r1.contains("Claude"), "{p:?}: {r1}");
+            assert!(!r2.contains("Claude"), "{p:?}: {r2}");
+        }
+        let rows = api_credit::rows_for(Some(&rejected), None, p);
+        assert!(rows[0].contains(&format!("tell {who}:")));
+    }
+    missing.unconfigured = false;
+
+    // Row 21: cache reuse line in usage page (Claude draw path; Codex/agy tested in usage_page::tests)
+    {
+        let mut c = Composition::build(&json!({}), &json!({"id": "s"}), NOW);
+        c.bridge.card.viewer_provider = Some(Provider::Claude);
+        c.figure["cache"] = json!({"reuse_tokens": 1200, "reuse_percent": 75.0});
+        let (_pix, m) = draw(
+            &c,
+            35 * 16,
+            40 * 34,
+            Theme::Dark,
+            Open {
+                usage: true,
+                ..Open::default()
+            },
+            false,
+        )
+        .unwrap();
+        let reuse = m
+            .text_runs
+            .iter()
+            .find(|r| r.4.contains("1200 tokens reused"))
+            .map(|r| r.4.as_str())
+            .unwrap_or("");
+        assert!(reuse.contains("Latest Claude reply"), "{reuse}");
+    }
+
+    // Row 48: threads::lost_asks + lost_rows_for
+    let asks_cx = threads::lost_asks(&json!({
+        "text": "Check bridge rollout",
+        "origin_sid": "codex:019c0000-1111-7000-8000-000000000001",
+        "last_seen": NOW,
+    }));
+    assert!(
+        asks_cx["side"]
+            .as_str()
+            .unwrap()
+            .contains("codex:019c0000-1111-7000-8000-000000000001"),
+        "{asks_cx}"
+    );
+    let lost_item = json!({"key": "k1", "lost": "k1", "asks": asks_cx, "thread": {}});
+    for (p, label, msg) in [
+        (Provider::Claude, "Claude Code", "Claude's prompt"),
+        (Provider::Codex, "Codex", "Codex's prompt"),
+        (Provider::Agy, "agy", "agy's prompt"),
+    ] {
+        let rows = threads::lost_rows_for(&lost_item, 90, 4, &json!(["k1", true]), p);
+        let joined: String = rows.iter().map(|(r, _)| text::plain(r)).collect();
+        assert!(joined.contains(label), "{p:?}: {joined}");
+        assert!(joined.contains(msg), "{p:?}: {joined}");
+        if p != Provider::Claude {
+            assert!(!joined.contains("Claude"), "{p:?}: {joined}");
+        }
+    }
+
+    // Rows 49, 50, 51: pages, flight, readings
+    for (p, sid, who) in [
+        (Provider::Claude, "sess-1", "Claude"),
+        (Provider::Codex, "codex:cx-1", "Codex"),
+        (Provider::Agy, "agy:ag-1", "agy"),
+    ] {
+        let log = pages::page_log_for(&json!({"shifts": [], "total": 0}), p);
+        assert!(
+            log["head"]["facts"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("When {who} opens")),
+            "{log}"
+        );
+        let coach = readings::coach_section_for(
+            &[Reading {
+                words: "check".into(),
+                read: "checked".into(),
+                line: "check".into(),
+                when: NOW,
+                source: "dream".into(),
+            }],
+            p,
+        );
+        assert_eq!(coach["title"], format!("How {who} read you"));
+        let fl = flight::flight_section_for(
+            &json!({
+                "agents": [{
+                    "id": "a1",
+                    "parent": null,
+                    "description": "",
+                    "type": "research",
+                    "model": null,
+                    "status": "running",
+                    "started": NOW * 1000.,
+                    "first_seen": NOW * 1000.,
+                    "last_at": NOW * 1000.,
+                    "tools": 1,
+                    "tokens": 0,
+                    "edits": [],
+                    "edits_omitted": 0,
+                    "overlaps": ["src/lib.rs"],
+                    "overlaps_omitted": 0,
+                    "last": "done",
+                    "last_tool": null,
+                    "current_turn": null,
+                    "completion": null,
+                    "listed": true,
+                }],
+                "omitted_agents": 0,
+            }),
+            &Value::Null,
+            NOW,
+            &[],
+            p,
+        )
+        .unwrap();
+        assert!(fl["items"][0]["flag"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("also edited by {who}")));
+
+        let page = pages::page_main(
+            &json!({"dreams": [], "repo": "/r"}),
+            &json!({
+                "id": sid,
+                "told": {"at": NOW, "source": "startup", "text": "recap [1m ago]: fix it"},
+                "last_session": {"id": "prev", "said": [NOW, "done"]},
+                "lost": [],
+            }),
+            NOW,
+            &json!({}),
+            None,
+        );
+        let s_text = serde_json::to_string(&page).unwrap();
+        assert!(s_text.contains(&format!("CSR told {who}")), "{s_text}");
+        assert!(s_text.contains(&format!("{who} last:")), "{s_text}");
+        let legend = text::plain(&pages::lanes_legend(
+            &json!({"id": sid, "gave": {"recalls": [1.0]}}),
+            80,
+            false,
+        ));
+        assert!(legend.contains(&format!("handed to {who}")), "{legend}");
+    }
+
+    // Row 39: TeamMember::vendor
+    for (prov, expected) in [
+        ("claude", "Claude"),
+        ("codex", "Codex"),
+        ("agy", "agy"),
+        ("other", "unknown"),
+    ] {
+        let m = TeamMember {
+            provider: prov.into(),
+            ..TeamMember::default()
+        };
+        assert_eq!(m.vendor(), expected);
+    }
 }

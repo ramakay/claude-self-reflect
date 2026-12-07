@@ -201,6 +201,7 @@ pub fn rules(db: &Db, s: &Value, root: &str, most: usize) -> (Vec<Value>, f64) {
                 .single()
                 .map(|v| v.format("%m-%d").to_string())
                 .unwrap_or_default();
+            let who = super::vendor_copy::vendor_name(super::vendor_copy::session_provider(sid));
             rules.push(json!({
                 "key": format!(
                     "rule:{}:{}",
@@ -213,7 +214,7 @@ pub fn rules(db: &Db, s: &Value, root: &str, most: usize) -> (Vec<Value>, f64) {
                     if r[2] == sid { " · this session" } else { "" }
                 ),
                 "detail": [format!(
-                    "Your words, session {}. CSR hands them to Claude when the work \
+                    "Your words, session {}. CSR hands them to {who} when the work \
                         comes near.",
                     string(&r[2]).chars().take(8).collect::<String>()
                 )],

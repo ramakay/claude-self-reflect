@@ -164,6 +164,35 @@ pub(crate) fn enter_in_label(provider: Provider) -> &'static str {
     }
 }
 
+/// Active vendor encoded on `page["head"]["vendor"]`, defaulting to Claude.
+pub(crate) fn page_vendor(page: &Value) -> Provider {
+    page["head"]["vendor"]
+        .as_str()
+        .and_then(Provider::parse)
+        .unwrap_or(Provider::Claude)
+}
+
+/// Prompt-send hint line for a row in `pages::draw_page`.
+pub(crate) fn page_prompt_hint<'a>(
+    item: &'a Value,
+    sent: &Value,
+    provider: Provider,
+) -> Cow<'a, str> {
+    if let Some(h) = item["hint"].as_str() {
+        return Cow::Borrowed(h);
+    }
+    let who = vendor_name(provider);
+    Cow::Owned(if sent[0] == item["key"] {
+        if sent[1] == true {
+            format!("✓ now in {who}'s prompt")
+        } else {
+            format!("✗ couldn't reach {who}'s pane")
+        }
+    } else {
+        format!("↳ click again → {who}'s prompt")
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

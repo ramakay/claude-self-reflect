@@ -286,13 +286,18 @@ pub fn page_main(data: &Value, s: &Value, now: f64, ui: &Value, db: Option<&Db>)
     let readings: Vec<super::coach::Reading> =
         serde_json::from_value(data["readings"].clone()).unwrap_or_default();
     let coach_at = sections.iter().position(|s| s["name"] == "rules");
+    let provider = super::vendor_copy::session_provider(sid);
     sections.insert(
         coach_at.unwrap_or(sections.len()),
-        super::readings::coach_section(&readings),
+        super::readings::coach_section_for(&readings, provider),
     );
-    if let Some(flight) =
-        super::flight::flight_section(&data["agents"], &data["codex"], now, array(&ui["folds"]))
-    {
+    if let Some(flight) = super::flight::flight_section_for(
+        &data["agents"],
+        &data["codex"],
+        now,
+        array(&ui["folds"]),
+        provider,
+    ) {
         let story_at = sections.iter().position(|s| s["name"] == "story");
         sections.insert(story_at.map_or(0, |at| at + 1), flight);
     }
@@ -315,6 +320,7 @@ pub fn page_main(data: &Value, s: &Value, now: f64, ui: &Value, db: Option<&Db>)
     let mut page = json!({
         "head": {
             "gauges": g,
+            "vendor": provider.as_str(),
             // the mod's plan and what CSR's compactions did
             "infinite": data["infinite"],
         },
@@ -567,7 +573,9 @@ fn last_section(s: &Value, now: f64, rows: usize) -> Option<Value> {
         detail.push(format!("You last: {}", quoted(text)));
     }
     if let Some(text) = f["said"][1].as_str() {
-        detail.push(format!("Claude last: {}", quoted(text)));
+        let who =
+            super::vendor_copy::vendor_name(super::vendor_copy::session_provider(string(&s["id"])));
+        detail.push(format!("{who} last: {}", quoted(text)));
     }
     let last_row = super::recall::date(num(&f["last"]), "%m-%d %H:%M");
     let item = json!({
@@ -698,9 +706,11 @@ fn told_section(s: &Value) -> Option<Value> {
         .and_then(|t| Local.timestamp_opt(t as i64, 0).single())
         .map(|d| d.format("%H:%M").to_string())
         .unwrap_or_default();
+    let who =
+        super::vendor_copy::vendor_name(super::vendor_copy::session_provider(string(&s["id"])));
     Some(section_value(
         "told",
-        "CSR told Claude",
+        &format!("CSR told {who}"),
         format!("{said} {when}").trim(),
         vec![json!({
             "key": "told:recap",
@@ -745,6 +755,8 @@ fn from_when(at: f64, now: f64) -> String {
 }
 fn remembered_section(db: &Db, s: &Value, now: f64, most: usize) -> Option<Value> {
     let recalled = super::recall::remembered(db, s);
+    let who =
+        super::vendor_copy::vendor_name(super::vendor_copy::session_provider(string(&s["id"])));
     let at = recalled.iter().map(|r| num(&r["at"])).fold(0., f64::max);
     let items: Vec<_> = recalled
         .iter()
@@ -770,7 +782,7 @@ fn remembered_section(db: &Db, s: &Value, now: f64, most: usize) -> Option<Value
                 "title": title,
                 "meta": format!("opened · {where_}"),
                 "detail": [format!(
-                    "Session {} · {} · handed to Claude {times}× this session.",
+                    "Session {} · {} · handed to {who} {times}× this session.",
                     &id[..8],
                     [when.as_str(), project]
                         .into_iter()
@@ -798,7 +810,7 @@ fn remembered_section(db: &Db, s: &Value, now: f64, most: usize) -> Option<Value
     } else {
         Some(section_value(
             "remembered",
-            "Handed to Claude",
+            &format!("Handed to {who}"),
             "",
             items,
             json!(at),
@@ -807,6 +819,12 @@ fn remembered_section(db: &Db, s: &Value, now: f64, most: usize) -> Option<Value
     }
 }
 pub fn page_log(data: &Value) -> Value {
+    page_log_for(data, crate::bridge::item::Provider::Claude)
+}
+
+/// Vendor-aware commits page under past work.
+pub fn page_log_for(data: &Value, provider: crate::bridge::item::Provider) -> Value {
+    let who = super::vendor_copy::vendor_name(provider);
     let mut groups: Vec<((String, String), Vec<&Value>)> = vec![];
     for s in array(&data["shifts"]) {
         let key = (string(&s["date"]).into(), string(&s["oid"]).into());
@@ -909,7 +927,7 @@ pub fn page_log(data: &Value) -> Value {
     json!({
         "head": {
             "title": "Commits under your past work",
-            "facts": "When Claude opens one of these files, CSR gives it a Heads up.",
+            "facts": format!("When {who} opens one of these files, CSR gives it a Heads up."),
         },
         "quiet": "Nothing changed under past conversations here.",
         "sections": [{
@@ -968,7 +986,15 @@ pub fn item_rows(
     heart: Option<bool>,
     sent: &Value,
 ) -> Vec<String> {
-    item_rows_mode(item, name, width, is_open, at, heart, (sent, false))
+    item_rows_mode(
+        item,
+        name,
+        width,
+        is_open,
+        at,
+        heart,
+        (sent, false, crate::bridge::item::Provider::Claude),
+    )
 }
 fn item_rows_mode(
     item: &Value,
@@ -977,9 +1003,9 @@ fn item_rows_mode(
     is_open: bool,
     at: usize,
     heart: Option<bool>,
-    mode: (&Value, bool),
+    mode: (&Value, bool, crate::bridge::item::Provider),
 ) -> Vec<String> {
-    let (sent, pixels) = mode;
+    let (sent, pixels, provider) = mode;
     let room = width.saturating_sub(at);
     let flag = string(&item["flag"]);
     let meta = string(&item["meta"]);
@@ -1121,21 +1147,11 @@ fn item_rows_mode(
             more.truncate(4);
         }
         rows.extend(more);
-        let hint = if let Some(h) = item["hint"].as_str() {
-            h
-        } else if sent[0] == item["key"] {
-            if sent[1] == true {
-                "✓ now in Claude's prompt"
-            } else {
-                "✗ couldn't reach Claude's pane"
-            }
-        } else {
-            "↳ click again → Claude's prompt"
-        };
+        let hint = super::vendor_copy::page_prompt_hint(item, sent, provider);
         rows.push(format!(
             "{pad}{}{}{OFF}",
             ink(section(name)),
-            fit(hint, room)
+            fit(&hint, room)
         ));
         let n = rows.len();
         for (i, row) in rows.iter_mut().enumerate() {
@@ -1163,12 +1179,16 @@ fn closer(page: &Value, width: usize, at: usize, room: usize) -> Vec<String> {
             .iter()
             .any(|s| s["name"] == name && !array(&s["items"]).is_empty())
     };
+    let warn = format!(
+        "Code changed? CSR warns {}.",
+        super::vendor_copy::vendor_name(super::vendor_copy::page_vendor(page))
+    );
     let mut lines = vec![];
     if !shown("told") {
         lines.push("Ask about past work. CSR finds it.");
     }
     if !shown("changed") {
-        lines.push("Code changed? CSR warns Claude.");
+        lines.push(warn.as_str());
     }
     if !shown("lost") {
         lines.push("CSR keeps quiet threads. Press f.");
@@ -1299,6 +1319,7 @@ fn draw_sections(page: &Value, cols: usize, rows: usize, ui: &Value) -> Lines {
             out.acts.insert(row, json!({"key": "instrument:figure"}));
         }
     }
+    let page_provider = super::vendor_copy::page_vendor(page);
     let mut built = vec![];
     for s in array(&page["sections"]) {
         let name = string(&s["name"]);
@@ -1314,8 +1335,15 @@ fn draw_sections(page: &Value, cols: usize, rows: usize, ui: &Value) -> Lines {
                     && !string(&item["key"]).starts_with("fold:"))
                 .then(|| likes.get(key).and_then(Value::as_bool).unwrap_or(false))
             });
-            let item_rows =
-                item_rows_mode(item, name, width, is_open, at, heart, (&ui["sent"], pixels));
+            let item_rows = item_rows_mode(
+                item,
+                name,
+                width,
+                is_open,
+                at,
+                heart,
+                (&ui["sent"], pixels, page_provider),
+            );
             blocks.push((item_rows, item.clone()));
             if item["answers"] == true {
                 let half = width.saturating_sub(at) / 2;
@@ -1370,12 +1398,13 @@ fn draw_sections(page: &Value, cols: usize, rows: usize, ui: &Value) -> Lines {
                     ));
                 }
             }
-            blocks.extend(super::lostmain::answer_blocks(
+            blocks.extend(super::lostmain::answer_blocks_for(
                 item,
                 width,
                 at,
                 &ui["sent"],
                 is_open,
+                page_provider,
             ));
         }
         if !blocks.is_empty() {
@@ -1790,6 +1819,8 @@ pub fn lanes_legend(s: &Value, width: usize, dark: bool) -> String {
             ink(name)
         }
     };
+    let who =
+        super::vendor_copy::vendor_name(super::vendor_copy::session_provider(string(&s["id"])));
     let mut parts = vec![];
     for (i, (name, mark, said)) in [
         (
@@ -1797,7 +1828,7 @@ pub fn lanes_legend(s: &Value, width: usize, dark: bool) -> String {
             "▮",
             format!("{} learned", super::pyfmt::short(counts[0] as f64)),
         ),
-        ("recall", "↑", format!("{} handed to Claude", counts[1])),
+        ("recall", "↑", format!("{} handed to {who}", counts[1])),
         ("asked", "●", format!("{} asked", counts[2])),
     ]
     .into_iter()

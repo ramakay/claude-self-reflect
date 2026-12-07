@@ -209,10 +209,11 @@ pub(super) fn dash_plan(f: &Fonts, c: &Composition, t: &Tokens) -> Option<DashPl
         .max()
         .unwrap_or(0);
     let status = csr_status(g).map(|(line, sev)| (line, sev == "red"));
-    let items = needs_you::items(
+    let items = needs_you::items_for(
         c.credit.as_ref(),
         status.as_ref().map(|s| s.0.as_str()),
         &c.fault_lines,
+        crate::companion::vendor_copy::composition_provider(c),
     );
     // The daemon's item in the strip says it with its action: the status row does not repeat it.
     let status = status.filter(|(line, _)| {
