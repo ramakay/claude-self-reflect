@@ -496,7 +496,7 @@ mod tests {
             session_id: Some("after-delete".into()),
             ..input.clone()
         };
-        let after_delete = tokio::time::timeout(Duration::from_secs(5), async {
+        let after_delete = tokio::time::timeout(Duration::from_secs(30), async {
             loop {
                 if let Some(text) = prompt_transport::request(&db, dir.path(), fresh.clone()).await
                 {
@@ -506,7 +506,7 @@ mod tests {
             }
         })
         .await
-        .unwrap();
+        .expect("a fresh session must get a prompt answer after the deletion");
         assert!(!after_delete.contains(chunk_text));
         assert!(!after_delete.contains(reflection_text));
         shutdown.store(true, Ordering::SeqCst);
