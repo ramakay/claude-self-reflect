@@ -189,6 +189,8 @@ pub struct Detail {
     /// The "Same page?" card: its message is the primary action.
     pub same_page: bool,
     pub card: ObsCard,
+    /// Active session vendor rendering this popup.
+    pub viewer: Provider,
     /// The popup's heading: the card's title, or what a shortened row is called.
     pub heading: String,
     /// 1-based place on the card and the card's size.
@@ -243,7 +245,7 @@ fn slug(line: &str) -> String {
     }
 }
 
-fn explanation(card: ObsCard, item: &Value) -> String {
+fn explanation(card: ObsCard, item: &Value, viewer: Provider) -> String {
     if matches!(
         card,
         ObsCard::More | ObsCard::Lost | ObsCard::Handed | ObsCard::Bridge
@@ -254,19 +256,20 @@ fn explanation(card: ObsCard, item: &Value) -> String {
         return said;
     }
     let cite = cited(item).unwrap_or_else(|| "its quoted evidence".into());
+    let who = crate::companion::vendor_copy::vendor_name(viewer);
     match card {
         ObsCard::More | ObsCard::Lost | ObsCard::Handed | ObsCard::Bridge => String::new(),
         ObsCard::Confusing => format!(
-            "The dreamer flagged this as a place where Claude misread you, contradicted itself or repeated a mistake, citing {cite}."
+            "The dreamer flagged this as a place where {who} misread you, contradicted itself or repeated a mistake, citing {cite}."
         ),
         ObsCard::ShouldBe => format!(
             "You asked for this more than once, citing {cite}, so the dreamer thinks it belongs in a {} instead.",
-            should_be_kind(item)
+            crate::companion::vendor_copy::should_be_kind_for(should_be_kind(item), viewer)
         ),
     }
 }
 
-fn next_step(card: ObsCard, item: &Value) -> String {
+fn next_step(card: ObsCard, item: &Value, viewer: Provider) -> String {
     if matches!(
         card,
         ObsCard::More | ObsCard::Lost | ObsCard::Handed | ObsCard::Bridge
@@ -276,20 +279,35 @@ fn next_step(card: ObsCard, item: &Value) -> String {
     if let Some(said) = stated(item, "next") {
         return said;
     }
+    let who = crate::companion::vendor_copy::vendor_name(viewer);
     match card {
         ObsCard::More | ObsCard::Lost | ObsCard::Handed | ObsCard::Bridge => String::new(),
         ObsCard::Confusing => format!(
-            "Re-read {} in the transcript, and if Claude is still off, tell it the right reading in your next message.",
+            "Re-read {} in the transcript, and if {who} is still off, tell it the right reading in your next message.",
             cited(item).unwrap_or_else(|| "the quoted evidence".into())
         ),
         ObsCard::ShouldBe => match should_be_kind(item) {
-            "skill" => "Press c to copy a skill draft, then save it as .claude/skills/<name>/SKILL.md.",
-            "memory" => "Press c to copy a memory draft, then ask the agent to remember it.",
-            "hook" => "Press c to copy a hook sketch, then add the hook to your settings.",
-            "CLAUDE.md rule" => "Press c to copy the rule, then paste it into CLAUDE.md.",
-            _ => "Press c to copy a tool sketch, then turn it into a small script Claude can call.",
-        }
-        .into(),
+            "skill" => match viewer {
+                Provider::Claude => {
+                    "Press c to copy a skill draft, then save it as .claude/skills/<name>/SKILL.md."
+                        .into()
+                }
+                Provider::Codex | Provider::Agy => {
+                    "Press c to copy a skill draft, then save it as .agents/skills/<name>/SKILL.md."
+                        .into()
+                }
+            },
+            "memory" => "Press c to copy a memory draft, then ask the agent to remember it.".into(),
+            "hook" => "Press c to copy a hook sketch, then add the hook to your settings.".into(),
+            "CLAUDE.md rule" => match viewer {
+                Provider::Claude => "Press c to copy the rule, then paste it into CLAUDE.md.".into(),
+                Provider::Codex => "Press c to copy the rule, then paste it into AGENTS.md.".into(),
+                Provider::Agy => "Press c to copy the rule, then paste it into GEMINI.md.".into(),
+            },
+            _ => format!(
+                "Press c to copy a tool sketch, then turn it into a small script {who} can call."
+            ),
+        },
     }
 }
 
@@ -374,9 +392,13 @@ fn bridge_action_keys(provider: Provider) -> [(&'static str, &'static str); 2] {
 
 /// The popup's content for `items[at.index]` of `at.card`, or `None` when there is no such item.
 pub fn detail(items: &[Value], at: PopupAt) -> Option<Detail> {
+    detail_for(items, at, Provider::Claude)
+}
+
+pub fn detail_for(items: &[Value], at: PopupAt, viewer: Provider) -> Option<Detail> {
     let item = items.get(at.index)?;
-    let explain = explanation(at.card, item);
-    let next = next_step(at.card, item);
+    let explain = explanation(at.card, item, viewer);
+    let next = next_step(at.card, item, viewer);
     let (line, evidence) = (
         string(&item["line"]).to_owned(),
         string(&item["evidence"]).to_owned(),
@@ -387,7 +409,7 @@ pub fn detail(items: &[Value], at: PopupAt) -> Option<Detail> {
         .then(|| crate::companion::handoff::draft(item).unwrap_or_default());
     // What Resume types and `c` copies for the "What CSR told Claude" popup: one text.
     let resume = (at.card == ObsCard::Handed)
-        .then(|| crate::companion::handed::draft(item).unwrap_or_default());
+        .then(|| crate::companion::handed::draft_for(item, viewer).unwrap_or_default());
     let bridge_view =
         (at.card == ObsCard::Bridge).then(|| crate::companion::bridge_view::popup_view(item));
     let bridge = bridge_view
@@ -416,6 +438,7 @@ pub fn detail(items: &[Value], at: PopupAt) -> Option<Detail> {
         }
         ObsCard::More => string(&item["title"]).to_owned(),
         ObsCard::Lost => ObsCard::Lost.title().to_owned(),
+        ObsCard::Handed => crate::companion::handed::title_for(viewer),
         // The Team sheet rides the Bridge popup: its own title, and `c` copies the roster.
         ObsCard::Bridge if item["kind"] == "team" => "Team".to_owned(),
         ObsCard::Bridge if item["kind"] == "stands" => crate::companion::stands::TITLE.to_owned(),
@@ -430,7 +453,10 @@ pub fn detail(items: &[Value], at: PopupAt) -> Option<Detail> {
         .or(bridge.map(|(_, draft)| draft))
         .unwrap_or_else(|| send_text(at.card, item, &explain));
     let handed = if at.card == ObsCard::Handed {
-        Some((crate::companion::handed::view_of(item), at.scroll))
+        Some((
+            crate::companion::handed::view_of_for(item, viewer),
+            at.scroll,
+        ))
     } else {
         bridge_view.map(|v| (v, at.scroll))
     };
@@ -443,9 +469,12 @@ pub fn detail(items: &[Value], at: PopupAt) -> Option<Detail> {
     Some(Detail {
         same_page: item["same_page"] == true,
         card: at.card,
+        viewer,
         heading,
         place: (at.index + 1, items.len()),
-        kind: (at.card == ObsCard::ShouldBe).then(|| should_be_kind(item)),
+        kind: (at.card == ObsCard::ShouldBe).then(|| {
+            crate::companion::vendor_copy::should_be_kind_for(should_be_kind(item), viewer)
+        }),
         line,
         evidence,
         explain,
@@ -515,7 +544,7 @@ pub fn rows(d: &Detail, cols: usize) -> Vec<String> {
         for line in crate::companion::handoff::thread_lines(&v.title) {
             out.extend(wrap(&line));
         }
-        out.extend(wrap(crate::companion::handoff::HANDS_OVER));
+        out.extend(wrap(&crate::companion::handoff::hands_over_for(d.viewer)));
         if d.copied {
             out.extend(wrap("Copied."));
         }
@@ -574,9 +603,11 @@ pub fn footer_keys(d: Option<&Detail>) -> Vec<(&'static str, &'static str)> {
         ];
     }
     if d.is_some_and(|d| d.card == ObsCard::Lost) {
+        let label =
+            crate::companion::vendor_copy::enter_in_label(d.map_or(Provider::Claude, |d| d.viewer));
         return vec![
             ("c", "copy draft"),
-            ("s", "enter in Claude Code"),
+            ("s", label),
             ("tab", "next"),
             ("esc", "close"),
         ];
@@ -1160,8 +1191,9 @@ fn overlay_lost(
         }
         rows.push(Row::Gap(S2));
         rows.push(Row::Rule);
+        let hands_over = crate::companion::handoff::hands_over_for(d.viewer);
         rows.push(Row::Caption {
-            text: one_line(f, crate::companion::handoff::HANDS_OVER, caption, TEXT_W),
+            text: one_line(f, &hands_over, caption, TEXT_W),
             ink: t.quiet,
             medium: false,
             right: None,
@@ -1364,7 +1396,7 @@ fn overlay_handed(
         A::L,
     );
     cursor += POP_CAPTION_LINE;
-    let caption = one_line(f, view.caption, cap, TEXT_W);
+    let caption = one_line(f, &view.caption, cap, TEXT_W);
     canvas.text(
         f,
         &caption,
@@ -1499,9 +1531,15 @@ pub fn overlay(
         (2, 0, 2, 1),
     ];
     let (what_heading, next_heading) = if d.same_page {
-        ("Where Claude missed", "How to go on")
+        (
+            format!(
+                "Where {} missed",
+                crate::companion::vendor_copy::vendor_name(d.viewer)
+            ),
+            "How to go on",
+        )
     } else {
-        ("What happened", "Next step for you")
+        ("What happened".to_owned(), "Next step for you")
     };
     let build = |step: usize| {
         let (lead_n, evidence_n, what_n, next_n) = if d.same_page {
@@ -1547,7 +1585,7 @@ pub fn overlay(
             }),
         );
         for (heading, text, n) in [
-            (what_heading, &d.explain, what_n),
+            (what_heading.as_str(), &d.explain, what_n),
             (next_heading, &d.next, next_n),
         ] {
             if n == 0 {

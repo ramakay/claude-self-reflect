@@ -2183,28 +2183,25 @@ impl Pane {
             popup.scroll = (popup.scroll as isize + 3 * by).clamp(0, max as isize) as usize;
         }
     }
-    /// `s`: type the popup's message into Claude's prompt, never pressing Enter, and say how it went.
+    /// `s`: type the popup's message into the agent's prompt, never pressing Enter, and say how it went.
     fn send_popup(&mut self) {
         let Some(text) = self.popup_send.clone().filter(|_| self.popup_drawn()) else {
             return;
         };
-        let note = match send::agent_pane(self.agent.as_deref()) {
-            None => ("No Claude pane to type into.", false),
-            Some(agent) => {
-                if send::send_draft(Some(&agent), &text, self.agent.as_deref()) {
-                    send::focus_back();
-                    (
-                        "Typed into Claude's prompt. Press Enter there to send.",
-                        true,
-                    )
-                } else {
-                    ("Claude is not at its prompt. Nothing was typed.", false)
-                }
+        let provider = super::vendor_copy::session_provider(&self.sid);
+        let outcome = match send::agent_pane(self.agent.as_deref()) {
+            None => super::vendor_copy::SendOutcome::NoPane,
+            Some(agent)
+                if send::send_draft_for(Some(&agent), &text, self.agent.as_deref(), provider) =>
+            {
+                send::focus_back();
+                super::vendor_copy::SendOutcome::Typed
             }
+            Some(_) => super::vendor_copy::SendOutcome::NotAtPrompt,
         };
         if let Some(popup) = self.popup.as_mut() {
             popup.copied = false;
-            popup.note = Some(note);
+            popup.note = Some(super::vendor_copy::send_popup_note(provider, outcome));
         }
     }
     /// `x`: hide the popup's item for this session, record it as a no in the likes log, close.
@@ -2302,10 +2299,11 @@ impl Pane {
                     None
                 };
                 let went = match &handoff {
-                    Some((_, envelope)) => send::send_draft(
+                    Some((_, envelope)) => send::send_draft_for(
                         agent.as_deref(),
                         &format!("{ask}\n{envelope}"),
                         self.agent.as_deref(),
+                        super::vendor_copy::session_provider(&self.sid),
                     ),
                     None => send::send_text(agent.as_deref(), &ask),
                 };

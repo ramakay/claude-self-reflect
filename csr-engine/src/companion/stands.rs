@@ -777,7 +777,7 @@ pub fn view(item: &Value) -> super::handed::View {
     }
     View {
         kicker: name_line(&sheet),
-        caption: FOOTNOTE,
+        caption: FOOTNOTE.into(),
         sections,
     }
 }

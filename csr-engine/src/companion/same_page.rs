@@ -241,7 +241,10 @@ pub fn card(data: &Value, s: &Value, found: Vec<Value>) -> Vec<Value> {
                 misses.join("\n")
             },
             "next": if next.is_empty() {
-                "Press s to type a recap message into Claude's prompt.".to_owned()
+                format!(
+                    "Press s to type a recap message into {}'s prompt.",
+                    super::vendor_copy::vendor_name(super::vendor_copy::session_provider(session))
+                )
             } else {
                 next.to_owned()
             },

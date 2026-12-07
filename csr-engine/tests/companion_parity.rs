@@ -5,13 +5,16 @@ mod pane_home;
 use csr_engine::bridge::item::Provider;
 use csr_engine::bridge::team::TeamMember;
 use csr_engine::companion::{
-    breakdown, contract,
+    breakdown, contract, handed, lost,
     pane::Pane,
     render::{
         instrument::{draw, Composition, Open},
+        observation::{self, ObsCard, PopupAt},
         text,
         theme::Theme,
     },
+    same_page,
+    session::Session,
 };
 use pane_home::*;
 use serde_json::json;
@@ -163,5 +166,262 @@ fn breakdown_caption_names_session_vendor() {
             .as_str()
             .unwrap()
             .contains("agy ")
+    );
+}
+
+#[test]
+fn popups_name_session_vendor_for_codex_and_agy() {
+    let confusing = vec![json!({
+        "line": "Edited the wrong helper",
+        "evidence": "Turn 3: user corrected",
+    })];
+    for (provider, who) in [
+        (Provider::Claude, "Claude"),
+        (Provider::Codex, "Codex"),
+        (Provider::Agy, "agy"),
+    ] {
+        let d = observation::detail_for(
+            &confusing,
+            PopupAt {
+                card: ObsCard::Confusing,
+                index: 0,
+                copied: false,
+                note: None,
+                scroll: 0,
+            },
+            provider,
+        )
+        .unwrap();
+        let all = observation::rows(&d, 80).join("\n");
+        assert!(all.contains(who), "{provider:?}: {all}");
+        if provider != Provider::Claude {
+            assert!(!all.contains("Claude"), "{provider:?}: {all}");
+        }
+    }
+
+    let should_items = vec![
+        json!({"kind": "skill", "line": "Run studio checks", "evidence": "Turn 2: repeated"}),
+        json!({"kind": "rule", "line": "Keep under 2000 lines", "evidence": "Turn 4: repeated"}),
+        json!({"kind": "tool", "line": "Check bridge queue", "evidence": "Turn 5: repeated"}),
+    ];
+    for (provider, expected_skill, expected_rule, expected_tool) in [
+        (
+            Provider::Claude,
+            ".claude/skills/",
+            "CLAUDE.md",
+            "Claude can call",
+        ),
+        (
+            Provider::Codex,
+            ".agents/skills/",
+            "AGENTS.md",
+            "Codex can call",
+        ),
+        (
+            Provider::Agy,
+            ".agents/skills/",
+            "GEMINI.md",
+            "agy can call",
+        ),
+    ] {
+        for (idx, needle) in [expected_skill, expected_rule, expected_tool]
+            .into_iter()
+            .enumerate()
+        {
+            let d = observation::detail_for(
+                &should_items,
+                PopupAt {
+                    card: ObsCard::ShouldBe,
+                    index: idx,
+                    copied: false,
+                    note: None,
+                    scroll: 0,
+                },
+                provider,
+            )
+            .unwrap();
+            let all = observation::rows(&d, 80).join("\n");
+            assert!(all.contains(needle), "{provider:?} idx={idx}: {all}");
+            if provider != Provider::Claude {
+                assert!(!all.contains("Claude"), "{provider:?} idx={idx}: {all}");
+            }
+        }
+    }
+
+    let handed_told = "Before this compact: turns 1..4 of this session.\nEPISODE INDEX — earlier threads\n- [1d ago] Fix bridge — Done\n";
+    let handed_items = vec![json!({
+        "sid": "codex:cx-1",
+        "text": handed_told,
+        "source": "compact",
+        "at": 1_800_000_000.,
+        "threads": [{"text": "Open thread", "state": "open"}],
+        "told_log": [],
+    })];
+    for (provider, title, cap, earlier, receipt) in [
+        (
+            Provider::Claude,
+            "What CSR told Claude",
+            "Claude reads all of this as history, not as tasks.",
+            "Earlier threads Claude can look up",
+            "Claude can read them back.",
+        ),
+        (
+            Provider::Codex,
+            "What CSR told Codex",
+            "Codex reads all of this as history, not as tasks.",
+            "Earlier threads Codex can look up",
+            "Codex can read them back.",
+        ),
+        (
+            Provider::Agy,
+            "What CSR told agy",
+            "agy reads all of this as history, not as tasks.",
+            "Earlier threads agy can look up",
+            "agy can read them back.",
+        ),
+    ] {
+        let d = observation::detail_for(
+            &handed_items,
+            PopupAt {
+                card: ObsCard::Handed,
+                index: 0,
+                copied: false,
+                note: None,
+                scroll: 0,
+            },
+            provider,
+        )
+        .unwrap();
+        assert_eq!(d.heading, title);
+        let all = observation::rows(&d, 80).join("\n");
+        assert!(all.contains(cap), "{provider:?}: {all}");
+        assert!(all.contains(earlier), "{provider:?}: {all}");
+        assert!(all.contains(receipt), "{provider:?}: {all}");
+        let draft = handed::draft_for(&handed_items[0], provider).unwrap();
+        assert!(
+            draft.contains(&format!("- {earlier}: 1")),
+            "{provider:?}: {draft}"
+        );
+        if provider != Provider::Claude {
+            assert!(!all.contains("Claude"), "{provider:?}: {all}");
+        }
+    }
+
+    let lost_items = vec![json!({
+        "text": "Finish parity tests",
+        "origin_sid": "codex:cx-1",
+        "facts": {"conv": "cx-1", "asked": "Add parity tests", "stopped": "mid-run"}
+    })];
+    for (provider, hands_over, enter_label) in [
+        (
+            Provider::Claude,
+            "s types this into Claude, with CSR's notes on it.",
+            "enter in Claude Code",
+        ),
+        (
+            Provider::Codex,
+            "s types this into Codex, with CSR's notes on it.",
+            "enter in Codex",
+        ),
+        (
+            Provider::Agy,
+            "s types this into agy, with CSR's notes on it.",
+            "enter in agy",
+        ),
+    ] {
+        let d = observation::detail_for(
+            &lost_items,
+            PopupAt {
+                card: ObsCard::Lost,
+                index: 0,
+                copied: false,
+                note: None,
+                scroll: 0,
+            },
+            provider,
+        )
+        .unwrap();
+        let all = observation::rows(&d, 80).join("\n");
+        assert!(all.contains(hands_over), "{provider:?}: {all}");
+        let keys = observation::footer_keys(Some(&d));
+        assert!(keys.contains(&("s", enter_label)), "{provider:?}: {keys:?}");
+        if provider != Provider::Claude {
+            assert!(!all.contains("Claude"), "{provider:?}: {all}");
+        }
+    }
+}
+
+#[test]
+fn lost_and_same_page_text_and_sprite_adapt_to_vendor() {
+    for (sid, expected_stop, expected_next) in [
+        (
+            "codex:cx-9",
+            "Cut off before Codex finished answering:",
+            "Codex's prompt",
+        ),
+        (
+            "agy:ag-9",
+            "Cut off before agy finished answering:",
+            "agy's prompt",
+        ),
+    ] {
+        let mut prev = Session::new(sid);
+        prev.data = json!({
+            "id": sid,
+            "typed": [[200.0, "please finish this"]],
+            "turn_end": 100.0,
+        });
+        let th = lost::stopped_at(&prev).unwrap();
+        assert!(th.text.contains(expected_stop), "{sid}: {}", th.text);
+        assert!(!th.text.contains("Claude"), "{sid}: {}", th.text);
+
+        let cards = same_page::card(
+            &json!({
+                "dreams": [{
+                    "session": sid,
+                    "at": 100.0,
+                    "same_page": {
+                        "asks": 2,
+                        "missed": 1,
+                        "unclear": 0,
+                        "line": "Codex missed one check",
+                        "misses": [{"turn": 2, "ask": "Run tests", "miss": "Skipped one"}],
+                        "intents": ["Run tests"],
+                        "next": "",
+                    },
+                }]
+            }),
+            &json!({"id": sid}),
+            vec![],
+        );
+        let next = cards[0]["next"].as_str().unwrap();
+        assert!(next.contains(expected_next), "{sid}: {next}");
+        assert!(!next.contains("Claude"), "{sid}: {next}");
+    }
+
+    // Row 10: clay Claude sprite is drawn on Claude sessions, omitted on Codex and agy sessions.
+    let sp_item = json!({
+        "same_page": true,
+        "mood": "calm",
+        "numbers": "2 asks · 0 missed",
+        "words": "On the same page",
+        "line": "On the same page",
+    });
+    let mut title_xs = Vec::new();
+    for provider in [Provider::Claude, Provider::Codex, Provider::Agy] {
+        let mut c = Composition::build(&json!({}), &json!({"id": "s"}), NOW);
+        c.bridge.card.viewer_provider = Some(provider);
+        c.confusing = vec![sp_item.clone()];
+        let (_pix, m) = draw(&c, 35 * 16, 40 * 34, Theme::Dark, Open::default(), false).unwrap();
+        let sp_run = m
+            .text_runs
+            .iter()
+            .find(|r| r.4 == same_page::TITLE)
+            .unwrap_or_else(|| panic!("Same page? title missing for {provider:?}"));
+        title_xs.push(sp_run.0);
+    }
+    assert!(
+        title_xs[1] < title_xs[0] && title_xs[2] == title_xs[1],
+        "expected Codex/agy Same page? title without sprite offset: {title_xs:?}"
     );
 }

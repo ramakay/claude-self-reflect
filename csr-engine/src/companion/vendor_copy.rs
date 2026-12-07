@@ -16,6 +16,11 @@ use super::{
     string,
 };
 
+/// Whether the active composition viewer is Claude Code.
+pub(crate) fn is_claude(c: &Composition) -> bool {
+    composition_provider(c) == Provider::Claude
+}
+
 /// Human-facing vendor name (`Claude`, `Codex`, or `agy`).
 pub(crate) fn vendor_name(provider: Provider) -> &'static str {
     provider_display(provider)
@@ -110,6 +115,52 @@ pub(crate) fn ctx_percent_color(percent: u32, t: &Tokens) -> [u8; 4] {
         t.amber
     } else {
         t.quiet
+    }
+}
+
+/// Outcome of attempting to type a popup draft into the agent pane.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SendOutcome {
+    NoPane,
+    Typed,
+    NotAtPrompt,
+}
+
+/// Status note for `s` / `r` popup send attempts, naming the active session's vendor.
+pub(crate) fn send_popup_note(provider: Provider, outcome: SendOutcome) -> (&'static str, bool) {
+    match (provider, outcome) {
+        (Provider::Claude, SendOutcome::NoPane) => ("No Claude pane to type into.", false),
+        (Provider::Codex, SendOutcome::NoPane) => ("No Codex pane to type into.", false),
+        (Provider::Agy, SendOutcome::NoPane) => ("No agy pane to type into.", false),
+        (Provider::Claude, SendOutcome::Typed) => (
+            "Typed into Claude's prompt. Press Enter there to send.",
+            true,
+        ),
+        (Provider::Codex, SendOutcome::Typed) => (
+            "Typed into Codex's prompt. Press Enter there to send.",
+            true,
+        ),
+        (Provider::Agy, SendOutcome::Typed) => {
+            ("Typed into agy's prompt. Press Enter there to send.", true)
+        }
+        (Provider::Claude, SendOutcome::NotAtPrompt) => {
+            ("Claude is not at its prompt. Nothing was typed.", false)
+        }
+        (Provider::Codex, SendOutcome::NotAtPrompt) => {
+            ("Codex is not at its prompt. Nothing was typed.", false)
+        }
+        (Provider::Agy, SendOutcome::NotAtPrompt) => {
+            ("agy is not at its prompt. Nothing was typed.", false)
+        }
+    }
+}
+
+/// Footer key label for entering a Lost and found handoff into the active session's prompt.
+pub(crate) fn enter_in_label(provider: Provider) -> &'static str {
+    match provider {
+        Provider::Claude => "enter in Claude Code",
+        Provider::Codex => "enter in Codex",
+        Provider::Agy => "enter in agy",
     }
 }
 

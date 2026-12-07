@@ -816,7 +816,7 @@ pub fn popup_view(item: &Value) -> super::handed::View {
 
     View {
         kicker: format!("From {origin} · {kind}"),
-        caption: "Shared locally across sessions in this repository.",
+        caption: "Shared locally across sessions in this repository.".into(),
         sections,
     }
 }

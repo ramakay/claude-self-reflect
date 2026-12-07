@@ -4349,7 +4349,7 @@ pub fn draw(
         cards.push(CardRegion::new(title_text, y, h, shown));
         panel(&mut canvas, y, h, t);
         // The "Same page?" card's mark is its sprite, a little taller than its title.
-        let title_x = if same_page {
+        let title_x = if same_page && vendor_copy::is_claude(c) {
             let tall = f.cap(row_title) * 1.5;
             let center = y + P + f.cap(row_title) / 2.;
             let mood = crate::companion::same_page::mood_of(&items[0]);
