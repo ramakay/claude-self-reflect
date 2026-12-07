@@ -1251,7 +1251,7 @@ impl Pane {
                 }
             }
             for (index, item) in items.iter().enumerate() {
-                let text = instrument::observation_text(item, should);
+                let text = super::vendor_copy::obs_text(composition, item, should);
                 let wrapped = text::wrap(&text, cols.max(1), 1000);
                 if let Some(row) = wrapped
                     .first()

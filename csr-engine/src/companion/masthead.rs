@@ -450,7 +450,12 @@ pub fn gauges(
         median_of(&diffs[diffs.len().saturating_sub(5)..])
     };
     let breakdown = match (tokens, size) {
-        (Some(n), Some(size)) => super::breakdown::figure(&s["breakdown"], n, size),
+        (Some(n), Some(size)) => super::breakdown::figure_for(
+            &s["breakdown"],
+            n,
+            size,
+            super::vendor_copy::session_provider(string(&s["id"])),
+        ),
         _ => Value::Null,
     };
     let mut g = json!({

@@ -11,7 +11,7 @@ use super::{
     theme::{self, Theme, Tokens, ICON_GAP, S1, S2, S3, S4, S5},
 };
 use crate::companion::{
-    agents, array, dreams, masthead, num, pyfmt::short, string, value::InstrumentCost,
+    agents, array, dreams, masthead, num, pyfmt::short, string, value::InstrumentCost, vendor_copy,
 };
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -376,7 +376,7 @@ impl Composition {
                         string(&d["line"]),
                         d["answer"]
                             .as_str()
-                            .map(|a| format!(" · {}", dreams::answer_word(a)))
+                            .map(|a| format!(" · {}", vendor_copy::session_answer_word(s, a)))
                             .unwrap_or_default()
                     ),
                 )
@@ -873,14 +873,6 @@ fn next_midnight(now: f64) -> f64 {
         .map_or(now + 3600., |t| t.timestamp() as f64)
 }
 
-/// What CSR can do here: the sell lines under an empty session or the dreams-off offer.
-fn sells() -> [&'static str; 3] {
-    [
-        "Ask about past work. CSR finds it.",
-        "Code changed? CSR warns Claude.",
-        "CSR keeps the threads you dropped.",
-    ]
-}
 /// The colour a timeline kind wears: its icon, its band and its left rule.
 fn river_color(kind: RiverKind, t: &Tokens) -> Rgba {
     match kind {
@@ -1397,7 +1389,7 @@ pub const SHOULD_BE_KINDS: [(&str, &str); 9] = [
     ("", "tool"),
 ];
 /// The short label a should-be item carries on its row.
-pub(super) fn should_be_kind(item: &Value) -> &'static str {
+pub(crate) fn should_be_kind(item: &Value) -> &'static str {
     let kind = string(&item["kind"]);
     SHOULD_BE_KINDS
         .iter()
@@ -1406,24 +1398,11 @@ pub(super) fn should_be_kind(item: &Value) -> &'static str {
 }
 /// One observation row as the plain-text pane writes it.
 pub fn observation_text(item: &Value, should: bool) -> String {
-    // The "Same page?" card's words stand on their own: their turns are in its popup.
-    if item["same_page"] == true {
-        return string(&item["line"]).to_owned();
-    }
-    format!(
-        "{}{} · {}",
-        if should {
-            format!("{}: ", should_be_kind(item))
-        } else {
-            String::new()
-        },
-        string(&item["line"]),
-        evidence_receipt(item)
-    )
+    vendor_copy::observation_text_for(item, should, crate::bridge::item::Provider::Claude)
 }
 /// The label an observation row carries for its evidence: the turn numbers the dreamer cited
 /// ("Turn 12: ...", "Turns 4 and 12: ..."), or "evidence" when it only quoted.
-pub(super) fn evidence_receipt(item: &Value) -> String {
+pub(crate) fn evidence_receipt(item: &Value) -> String {
     let turns = cited_turns(string(&item["evidence"]));
     if turns.is_empty() {
         "evidence".into()
@@ -1869,7 +1848,7 @@ fn assemble(
             out.extend(wrap(&if title == LOST_TITLE {
                 string(&item["text"]).to_owned()
             } else {
-                observation_text(item, should)
+                vendor_copy::obs_text(c, item, should)
             }));
         }
     }
@@ -1906,8 +1885,8 @@ fn assemble(
         }
         history_insert = Some(out.len());
     } else if c.empty_session || c.offer {
-        for line in sells() {
-            out.extend(wrap(line));
+        for line in vendor_copy::composition_sells(c) {
+            out.extend(wrap(&line));
         }
         if c.empty_session {
             pitch_insert = Some(out.len());
@@ -4507,7 +4486,7 @@ pub fn draw(
                 .take(shown)
                 .map(|item| {
                     f.width(
-                        should_be_kind(item),
+                        vendor_copy::composition_should_be_kind(c, item),
                         sans(theme::row_caption_size(), t.medium),
                     )
                 })
@@ -4534,7 +4513,7 @@ pub fn draw(
                 label(
                     &mut canvas,
                     f,
-                    should_be_kind(item),
+                    vendor_copy::composition_should_be_kind(c, item),
                     IX,
                     base,
                     theme::row_caption_size(),
@@ -5201,7 +5180,8 @@ pub fn draw(
                 ),
             ];
             let sell_lines = if accordion { 1 } else { features.len() };
-            for (line, (icon, caption_text)) in sells().iter().zip(features).take(sell_lines) {
+            let sells = vendor_copy::composition_sells(c);
+            for (line, (icon, caption_text)) in sells.iter().zip(features).take(sell_lines) {
                 let base = cursor + f.cap(body);
                 canvas.icon(f, icon, IX, base, 14., theme::BODY_SIZE, t.mint);
                 let x = IX + 14. + ICON_GAP;

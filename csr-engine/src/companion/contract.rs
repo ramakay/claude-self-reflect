@@ -6,7 +6,7 @@
 //! herdr painter built a string inline, the string-building lives here now and the painter calls
 //! it, so the two panes cannot word a card differently.
 use super::render::instrument::{
-    self, observation_text, shift_row, story_title, Batch, Composition, SHOULD_BE_TITLE,
+    self, shift_row, story_title, Batch, Composition, SHOULD_BE_TITLE,
 };
 use super::{agents, array, num, pyfmt::short, string};
 use serde::Serialize;
@@ -447,7 +447,9 @@ pub fn codex(c: &Composition) -> Option<(f64, String)> {
 
 /// What Self-Reflect did for this session, one part a measured value: (number, label, fill).
 pub fn csr_parts(c: &Composition) -> Vec<(String, String, Option<f64>)> {
-    csr_parts_for_session(c, true)
+    let claude =
+        super::vendor_copy::composition_provider(c) == crate::bridge::item::Provider::Claude;
+    csr_parts_for_session(c, claude)
 }
 
 /// The session rings shared with the work sheet. Its non-Claude sessions can still use recalls.
@@ -593,7 +595,16 @@ fn should_be(c: &Composition) -> Option<Card> {
         lines: c
             .should_be
             .iter()
-            .map(|item| line(observation_text(item, true), "body"))
+            .map(|item| {
+                line(
+                    super::vendor_copy::observation_text_for(
+                        item,
+                        true,
+                        super::vendor_copy::composition_provider(c),
+                    ),
+                    "body",
+                )
+            })
             .collect(),
         rows: vec![],
         ring: None,
