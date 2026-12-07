@@ -295,6 +295,7 @@ pub(in crate::bridge) fn end_session(
         if changed {
             store::suspend_session_inbox(&tx, sid, now)?;
         }
+        crate::bridge::pane_binding::unbind_conn(&tx, sid)?;
         tx.commit()?;
         Ok(changed)
     })?;

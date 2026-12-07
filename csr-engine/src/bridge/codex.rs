@@ -852,7 +852,16 @@ pub fn handle_hook_stdio(keep: &Path, event: &str) -> Result<()> {
     }
     let stdout = std::io::stdout();
     let mut lock = stdout.lock();
-    let _ = handle_hook_at(keep, event, &input, &mut lock, store::now_secs());
+    let chain = scope::ancestor_chain(scope::current_ppid());
+    let _ = handle_hook_with_chain_and_herdr(
+        keep,
+        event,
+        &input,
+        &chain,
+        Some(&super::pane_seat::RealHerdr),
+        &mut lock,
+        store::now_secs(),
+    );
     Ok(())
 }
 
@@ -921,6 +930,39 @@ pub fn handle_hook_with_chain(
     event: &str,
     input: &CodexHookInput,
     chain: &[scope::ProcInfo],
+    writer: &mut impl Write,
+    now: f64,
+) -> Result<bool> {
+    handle_hook_with_chain_and_herdr(keep, event, input, chain, None, writer, now)
+}
+
+fn agent_owns_tty(
+    agent: Option<(u32, i64)>,
+    chain: &[scope::ProcInfo],
+    herdr: &dyn super::pane_seat::Herdr,
+) -> bool {
+    if herdr.env("HERDR_PANE_ID").is_none() || herdr.env("HERDR_SOCKET_PATH").is_none() {
+        return false;
+    }
+    let Some((pid, _)) = agent else {
+        return false;
+    };
+    if chain
+        .iter()
+        .find(|proc| proc.pid == pid)
+        .is_some_and(host::is_shared_host_proc)
+    {
+        return false;
+    }
+    super::pane_start::owns_tty(pid).unwrap_or(false)
+}
+
+pub(crate) fn handle_hook_with_chain_and_herdr(
+    keep: &Path,
+    event: &str,
+    input: &CodexHookInput,
+    chain: &[scope::ProcInfo],
+    herdr: Option<&dyn super::pane_seat::Herdr>,
     writer: &mut impl Write,
     now: f64,
 ) -> Result<bool> {
@@ -1030,6 +1072,14 @@ pub fn handle_hook_with_chain(
                 if host::enroll_hook(&store, &room, &origin, agent, now, parent_root.as_deref())? {
                     let mut flushed = None;
                     let mode = host::mode(input);
+                    if mode == store::Mode::Interactive {
+                        if let (Some(herdr), Some(hook_cwd)) = (herdr, cwd) {
+                            let own_tty = agent_owns_tty(agent, chain, herdr);
+                            super::pane_seat::bind_codex_session(
+                                &store, sid, hook_cwd, own_tty, herdr, now,
+                            );
+                        }
+                    }
                     let automated = super::herdr_wake::matches_turn(
                         &store,
                         &room,

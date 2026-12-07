@@ -40,6 +40,7 @@ mod loop_guard;
 pub(crate) mod loop_watch;
 mod message_cli;
 pub mod offer;
+pub(crate) mod pane_binding;
 pub(crate) mod pane_seat;
 mod pane_start;
 mod read_watch;

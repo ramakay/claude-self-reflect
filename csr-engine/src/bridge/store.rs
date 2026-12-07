@@ -486,6 +486,7 @@ impl BridgeStore {
         conn.execute_batch(agents::SCHEMA_SQL)?;
         conn.execute_batch(presence::SCHEMA_SQL)?;
         super::store_lead::ensure_table(&conn)?;
+        super::pane_binding::ensure_table(&conn)?;
         super::runs::initialize(&conn)?;
         // A legacy left_at could be a reap or an explicit leave. Keep it sticky
         // until an explicit join. Only a reap recorded from now on is revivable.
@@ -602,6 +603,7 @@ impl BridgeStore {
                    )",
                 params![session, now],
             )?;
+            super::pane_binding::unbind_conn(&tx, session)?;
             tx.commit()?;
             Ok(())
         })?;
@@ -1468,6 +1470,7 @@ fn mark_sessions_left_tx(tx: &Connection, sessions: &[String], now: f64) -> Resu
             params![session, now],
         )?;
         suspend_session_inbox(tx, session, now)?;
+        super::pane_binding::unbind_conn(tx, session)?;
     }
     Ok(())
 }

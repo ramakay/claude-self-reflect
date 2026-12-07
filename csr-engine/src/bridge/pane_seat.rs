@@ -17,6 +17,7 @@
 //! 2026-11-30 08:2x PT: `pane list` per socket under `~/.config/herdr/sessions/*/herdr.sock`
 //! answered each server's own panes).
 use super::item::Provider;
+use super::pane_binding::{self, CodexPaneBinding};
 use super::store::{BridgeStore, PublishOutcome};
 use crate::companion::app::pane_cmd::{Outside, Ran, Real as RealOutside};
 use crate::process::CommandDeadline;
@@ -121,6 +122,126 @@ fn agent_result(herdr: &dyn Herdr, socket: &Path, args: &[&str]) -> Option<Value
     value.get_mut("result").map(Value::take)
 }
 
+/// Kill switch restoring 10.1.4 Codex wake behavior (no turn-time bind, no fallback).
+pub(crate) fn codex_pane_binding_disabled(herdr: &dyn Herdr) -> bool {
+    herdr.env("CSR_NO_CODEX_PANE_BINDING").as_deref() == Some("1")
+}
+
+fn normalize_cwd(path: &str) -> &str {
+    if path == "/" {
+        path
+    } else {
+        path.trim_end_matches('/')
+    }
+}
+
+fn pane_cwd(agent: &Value) -> Option<&str> {
+    agent["cwd"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .or_else(|| agent["foreground_cwd"].as_str().filter(|s| !s.is_empty()))
+        .map(normalize_cwd)
+}
+
+fn stripped_pane_title(agent: &Value) -> String {
+    agent["terminal_title"]
+        .as_str()
+        .map(pane_binding::strip_terminal_title)
+        .unwrap_or_default()
+}
+
+fn agent_session_allows(agent: &Value, session: &str) -> bool {
+    match agent.get("agent_session") {
+        None | Some(Value::Null) => true,
+        Some(Value::String(s)) => s.is_empty() || s == session,
+        Some(Value::Object(map)) => {
+            if map
+                .get("agent")
+                .and_then(Value::as_str)
+                .is_some_and(|a| !vendor_agent(Provider::Codex, a))
+            {
+                return false;
+            }
+            match map.get("value") {
+                None | Some(Value::Null) => true,
+                Some(Value::String(s)) => s.is_empty() || s == session,
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+fn bound_codex_agent_matches(
+    agent: &Value,
+    binding: &CodexPaneBinding,
+    session: &str,
+) -> Result<(), &'static str> {
+    if agent["pane_id"].as_str() != Some(binding.pane_id.as_str())
+        || agent["terminal_id"].as_str() != Some(binding.terminal_id.as_str())
+        || !agent["agent"]
+            .as_str()
+            .is_some_and(|a| vendor_agent(Provider::Codex, a))
+        || !agent_session_allows(agent, session)
+        || pane_cwd(agent) != Some(normalize_cwd(&binding.cwd))
+        || stripped_pane_title(agent) != binding.terminal_title
+    {
+        return Err("target_changed");
+    }
+    Ok(())
+}
+
+/// Bind `sid` at turn time using [`find`]'s single-candidate seat lookup.
+pub(crate) fn bind_codex_session(
+    db: &BridgeStore,
+    sid: &str,
+    cwd: &str,
+    own_tty: bool,
+    herdr: &dyn Herdr,
+    now: f64,
+) -> bool {
+    if codex_pane_binding_disabled(herdr) {
+        return false;
+    }
+    let Some(seat) = find_seat(Provider::Codex, sid, cwd, own_tty, false, herdr) else {
+        return false;
+    };
+    let Some(result) = agent_result(herdr, &seat.socket, &["agent", "get", &seat.pane]) else {
+        return false;
+    };
+    let agent = &result["agent"];
+    if agent["pane_id"].as_str() != Some(seat.pane.as_str())
+        || !agent["agent"]
+            .as_str()
+            .is_some_and(|a| vendor_agent(Provider::Codex, a))
+        || !agent_session_allows(agent, sid)
+    {
+        return false;
+    }
+    let Some(terminal_id) = agent["terminal_id"].as_str().filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let Some(bound_cwd) = pane_cwd(agent) else {
+        return false;
+    };
+    let binding = CodexPaneBinding {
+        session: sid.to_owned(),
+        socket: seat.socket,
+        pane_id: seat.pane,
+        terminal_id: terminal_id.to_owned(),
+        terminal_title: stripped_pane_title(agent),
+        cwd: bound_cwd.to_owned(),
+        bound_at: now,
+    };
+    match pane_binding::bind(db, &binding) {
+        Ok(bound) => bound,
+        Err(error) => {
+            tracing::debug!(error = %super::store::safe_err(&error), "codex pane bind failed");
+            false
+        }
+    }
+}
+
 /// The database is the mailbox. Herdr gets only a pointer, once, after confirming a unique
 /// native agent identity and rechecking the pane. Its submission result is not a CSR receipt.
 pub(crate) fn wake_addressed(
@@ -177,6 +298,7 @@ pub(crate) fn wake_addressed(
         sockets.insert(socket);
     }
     let mut found = None;
+    let mut snapshots: Vec<(PathBuf, Vec<Value>)> = Vec::new();
     let deadline = Instant::now() + Duration::from_secs(3);
     for socket in sockets {
         if Instant::now() >= deadline {
@@ -197,34 +319,136 @@ pub(crate) fn wake_addressed(
             }
             found = Some((socket.clone(), agent.take()));
         }
+        if found.is_none() && provider == Provider::Codex {
+            snapshots.push((socket, std::mem::take(agents)));
+        }
     }
-    let Some((socket, agent)) = found else {
+    if let Some((socket, agent)) = found {
+        let (Some(pane), Some(terminal)) =
+            (agent["pane_id"].as_str(), agent["terminal_id"].as_str())
+        else {
+            return "no_verified_target";
+        };
+        if !idle_agent(&agent) {
+            return "target_not_idle";
+        }
+        let same_target = |a: &Value| {
+            native_agent(a, provider, session)
+                && a["pane_id"] == pane
+                && a["terminal_id"] == terminal
+        };
+        if !agent_result(herdr, &socket, &["agent", "get", pane])
+            .is_some_and(|r| same_target(&r["agent"]) && idle_agent(&r["agent"]))
+        {
+            return "no_verified_target";
+        }
+        if pending_provider() != Some(provider) {
+            return "no_pending_delivery";
+        }
+        let Ok(Some(prompt)) = super::herdr_wake::register(db, sent, session, provider, now) else {
+            return "wake_provenance_unavailable";
+        };
+        return if agent_result(herdr, &socket, &["agent", "prompt", pane, &prompt])
+            .is_some_and(|r| r["type"] == "agent_prompted" && same_target(&r["agent"]))
+        {
+            "submitted"
+        } else {
+            "submission_unconfirmed"
+        };
+    }
+
+    if provider != Provider::Codex || codex_pane_binding_disabled(herdr) {
+        return "no_verified_target";
+    }
+    let Some(binding) = pane_binding::get(db, session).ok().flatten() else {
         return "no_verified_target";
     };
-    let (Some(pane), Some(terminal)) = (agent["pane_id"].as_str(), agent["terminal_id"].as_str())
+    if !snapshots.iter().any(|(sock, _)| sock == &binding.socket) {
+        if Instant::now() >= deadline {
+            return "no_verified_target";
+        }
+        if let Some(agents) =
+            agent_result(herdr, &binding.socket, &["agent", "list"]).and_then(|mut r| {
+                r.get_mut("agents")
+                    .and_then(Value::as_array_mut)
+                    .map(std::mem::take)
+            })
+        {
+            snapshots.push((binding.socket.clone(), agents));
+        }
+    }
+    let Some(target) = snapshots
+        .iter()
+        .find(|(sock, _)| sock == &binding.socket)
+        .and_then(|(_, agents)| {
+            agents
+                .iter()
+                .find(|a| a["pane_id"].as_str() == Some(binding.pane_id.as_str()))
+        })
     else {
-        return "no_verified_target";
+        return "target_changed";
     };
-    if !idle_agent(&agent) {
+    if let Err(reason) = bound_codex_agent_matches(target, &binding, session) {
+        return reason;
+    }
+    let bound_cwd = normalize_cwd(&binding.cwd);
+    let cwd_matches = snapshots
+        .iter()
+        .flat_map(|(_, agents)| agents.iter())
+        .filter(|a| {
+            a["agent"]
+                .as_str()
+                .is_some_and(|ag| vendor_agent(Provider::Codex, ag))
+                && pane_cwd(a) == Some(bound_cwd)
+        })
+        .count();
+    if cwd_matches > 1 {
+        return "ambiguous_target";
+    }
+    if cwd_matches != 1 {
+        return "target_changed";
+    }
+    if target["focused"] == true {
+        return "target_focused";
+    }
+    if !idle_agent(target) {
         return "target_not_idle";
     }
-    let same_target = |a: &Value| {
-        native_agent(a, provider, session) && a["pane_id"] == pane && a["terminal_id"] == terminal
-    };
-    if !agent_result(herdr, &socket, &["agent", "get", pane])
-        .is_some_and(|r| same_target(&r["agent"]) && idle_agent(&r["agent"]))
-    {
+    if Instant::now() >= deadline {
         return "no_verified_target";
+    }
+    let Some(second) = agent_result(herdr, &binding.socket, &["agent", "get", &binding.pane_id])
+    else {
+        return "target_changed";
+    };
+    let fresh = &second["agent"];
+    if let Err(reason) = bound_codex_agent_matches(fresh, &binding, session) {
+        return reason;
+    }
+    if fresh["focused"] == true {
+        return "target_focused";
+    }
+    if !idle_agent(fresh) {
+        return "target_not_idle";
     }
     if pending_provider() != Some(provider) {
         return "no_pending_delivery";
     }
+    if Instant::now() >= deadline {
+        return "no_verified_target";
+    }
     let Ok(Some(prompt)) = super::herdr_wake::register(db, sent, session, provider, now) else {
         return "wake_provenance_unavailable";
     };
-    if agent_result(herdr, &socket, &["agent", "prompt", pane, &prompt])
-        .is_some_and(|r| r["type"] == "agent_prompted" && same_target(&r["agent"]))
-    {
+    if agent_result(
+        herdr,
+        &binding.socket,
+        &["agent", "prompt", &binding.pane_id, &prompt],
+    )
+    .is_some_and(|r| {
+        r["type"] == "agent_prompted"
+            && bound_codex_agent_matches(&r["agent"], &binding, session).is_ok()
+    }) {
         "submitted"
     } else {
         "submission_unconfirmed"
@@ -237,6 +461,17 @@ pub(crate) fn find(
     sid: &str,
     cwd: &str,
     own_tty: bool,
+    herdr: &dyn Herdr,
+) -> Option<Seat> {
+    find_seat(provider, sid, cwd, own_tty, true, herdr)
+}
+
+fn find_seat(
+    provider: Provider,
+    sid: &str,
+    cwd: &str,
+    own_tty: bool,
+    skip_csr_tabs: bool,
     herdr: &dyn Herdr,
 ) -> Option<Seat> {
     let theirs = |p: &Pane| p.session.as_deref().is_some_and(|s| s != sid);
@@ -256,6 +491,7 @@ pub(crate) fn find(
     // (b) and (c), across every herdr server.
     let mut by_session = Vec::new();
     let mut by_cwd = Vec::new();
+    let target_cwd = normalize_cwd(cwd);
     for socket in herdr.sockets() {
         let Some(list) = panes(herdr, &socket) else {
             continue;
@@ -278,8 +514,11 @@ pub(crate) fn find(
                 by_session.push(seat());
             } else if vendor
                 && !theirs(p)
-                && p.cwds.iter().flatten().any(|c| c == cwd)
-                && !csr_tabs.contains(p.tab.as_str())
+                && p.cwds
+                    .iter()
+                    .flatten()
+                    .any(|c| normalize_cwd(c) == target_cwd)
+                && (!skip_csr_tabs || !csr_tabs.contains(p.tab.as_str()))
             {
                 by_cwd.push(seat());
             }
@@ -392,6 +631,10 @@ impl Outside for Seated {
 #[cfg(test)]
 #[path = "pane_seat_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "pane_binding_tests.rs"]
+mod binding_tests;
 
 /// E's milestone (design T19): a Codex or agy pane splits in a 108-column herdr tab.
 #[cfg(test)]
