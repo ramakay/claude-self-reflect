@@ -86,12 +86,121 @@ fn run(conn: &Storage, query: &str, expected: &str) -> Vec<(String, f64)> {
         .map(|(c, _, score)| (c.id, score))
         .collect()
 }
+
+fn run_combined(reader: &Storage, query: &str, kept: &str) -> Vec<(String, f64)> {
+    let full = queries::fts5_match_expr(query).unwrap();
+    run(reader, query, &format!("({kept}) AND ({full})"))
+}
+
+#[test]
+fn full_question_ranks_the_same_eligible_rows() {
+    let conn = fixture(Connection::open_in_memory().unwrap(), 40);
+    conn.execute(
+        "UPDATE chunks SET content='common shared ordinary background'",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE chunks SET content='needle padding filler text' WHERE id='0'",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE chunks SET content='needle common shared ordinary' WHERE id='1'",
+        [],
+    )
+    .unwrap();
+    let reader = test_reader(conn);
+    let query = "needle common shared ordinary";
+    let eligible = reader.fts5_search("needle", 40, None).unwrap();
+    assert_eq!(eligible[0].0.id, "0");
+    let all_word_ranking = reader.fts5_search(query, 40, None).unwrap();
+    assert_eq!(all_word_ranking[0].0.id, "1");
+    for limit in [0, 1, 2, 3, 40, 60] {
+        let rows = reader.recall_fts_window(query, limit, None, None).unwrap();
+        let baseline = if limit > eligible.len() {
+            &all_word_ranking
+        } else {
+            &eligible
+        };
+        assert_eq!(rows.len(), limit.min(baseline.len()));
+        if limit == 1 {
+            assert_eq!(rows[0].0.id, "1");
+        }
+        if limit == eligible.len() {
+            let ids = |rows: &[Hit]| rows.iter().map(|r| r.0.id.clone()).collect::<HashSet<_>>();
+            assert_eq!(ids(&rows), ids(&eligible));
+        }
+    }
+}
+
+#[test]
+fn density_boundary_counts_distinct_postings_and_preserves_full_or_above_it() {
+    let db = fixture(Connection::open_in_memory().unwrap(), 40);
+    db.execute_batch(
+        "UPDATE chunks SET content=content || CASE id
+        WHEN '0' THEN ' amber' WHEN '1' THEN ' amber'
+        WHEN '2' THEN ' umber' WHEN '3' THEN ' umber'
+        WHEN '4' THEN ' ochre' WHEN '5' THEN ' ochre'
+        WHEN '6' THEN ' jade' ELSE '' END",
+    )
+    .unwrap();
+    let reader = test_reader(db);
+    // Five postings fit below both 6 (T) and 5.25 (two dropped probes).
+    run_combined(
+        &reader,
+        "common red amber umber jade",
+        r#""amber" OR "umber" OR "jade""#,
+    );
+    let at = "common red fox amber umber ochre AMBER";
+    run_combined(&reader, at, r#""amber" OR "umber" OR "ochre" OR "AMBER""#);
+    let above = format!("{at} jade --");
+    run(&reader, &above, &queries::fts5_match_expr(&above).unwrap());
+    let above_dropped = "common amber umber --";
+    run(
+        &reader,
+        above_dropped,
+        &queries::fts5_match_expr(above_dropped).unwrap(),
+    );
+}
+
+#[test]
+fn a_cached_dropped_count_cannot_raise_the_first_pass_bound() {
+    let conn = fixture(Connection::open_in_memory().unwrap(), 40);
+    let mut counts = Counts::default();
+    counts.frequency(&conn, "common", 50).unwrap();
+    let words = queries::fts5_query_words("needle red-foxes common");
+    // Four kept postings exceed 7/8 of pass one's three, even though the cache knows 40.
+    assert!(counts.select(&conn, &words, 40).unwrap().is_none());
+}
+
+#[test]
+fn capped_kept_count_sends_the_original_expression() {
+    let conn = fixture(Connection::open_in_memory().unwrap(), 40);
+    let query = "needle common --";
+    let full = queries::fts5_match_expr(query).unwrap();
+    let counts = Counts {
+        terms: HashMap::from([("needle".into(), (1, 1)), ("common".into(), (3, 3))]),
+        ..Default::default()
+    };
+    let selected = counts.ranked_cut(&["needle".into()], &["needle".into(), "common".into()], 40);
+    let expr = selected.map_or_else(|| full.clone(), |s| s.ranked(&full));
+    EXECUTED.with_borrow_mut(Vec::clear);
+    queries::fts5_search_expr(&conn, &expr, 2, None).unwrap();
+    EXECUTED.with_borrow(|seen| {
+        assert!(seen
+            .iter()
+            .any(|sql| sql.contains(&format!("WHERE chunks_fts MATCH '{full}'\n"))));
+    });
+}
+
 #[test]
 fn drops_common_word_and_keeps_bm25_order_at_five_percent() {
     let conn = test_reader(fixture(Connection::open_in_memory().unwrap(), 40));
     let baseline = run(&conn, "needle", r#""needle""#);
     assert_eq!(baseline.len(), 2);
-    let original = queries::fts5_match_expr("common needle").unwrap();
+    let query = "common red fox needle";
+    let original = queries::fts5_match_expr(query).unwrap();
     let ranked =
         queries::fts5_search_expr(&conn.conn.lock().unwrap(), &original, 40, None).unwrap();
     let rare_ids: Vec<_> = ranked
@@ -99,17 +208,25 @@ fn drops_common_word_and_keeps_bm25_order_at_five_percent() {
         .filter(|(chunk, _, _)| chunk.content.contains("needle"))
         .map(|(chunk, _, _)| chunk.id)
         .collect();
-    let filtered = run(&conn, "common needle", r#""needle""#);
-    assert_eq!(filtered, baseline);
+    let filtered = run_combined(&conn, query, r#""needle""#);
+    assert_eq!(filtered.len(), baseline.len());
+    assert_ne!(filtered[0].1, baseline[0].1);
     assert!(filtered.iter().map(|(id, _)| id).eq(&rare_ids));
 }
 
 #[test]
 fn all_common_retains_two_rarest_distinct_terms() {
-    let conn = test_reader(fixture(Connection::open_in_memory().unwrap(), 40));
-    run(
+    let db = fixture(Connection::open_in_memory().unwrap(), 40);
+    db.execute_batch(
+        "WITH RECURSIVE n(i) AS (VALUES(40) UNION ALL SELECT i+1 FROM n WHERE i<49)
+        INSERT INTO chunks(id, conversation_id, project_name, timestamp, content, message_count)
+        SELECT CAST(i AS TEXT),'session','project','','common red',1 FROM n",
+    )
+    .unwrap();
+    let conn = test_reader(db);
+    run_combined(
         &conn,
-        "common fifth fifteenth third THIRD",
+        "common red fifth fifteenth third THIRD",
         r#""third" OR "fifth""#,
     );
 }
@@ -159,10 +276,10 @@ fn tied_runner_up_preserves_positive_terms_and_baseline_order() {
 #[test]
 fn small_store_executes_original_expression_byte_for_byte() {
     let conn = test_reader(fixture(Connection::open_in_memory().unwrap(), 41));
-    let query = "ComMon! x needle ComMon!";
+    let query = "ComMon! x red fox needle ComMon!";
     run(&conn, query, &queries::fts5_match_expr(query).unwrap());
     FLOOR.set(Some(40));
-    run(&conn, query, r#""needle""#);
+    run_combined(&conn, query, r#""needle""#);
 }
 
 #[test]
@@ -170,7 +287,7 @@ fn environment_switch_executes_original_above_floor() {
     // A child process exercises the real switch without changing sibling tests.
     if std::env::var_os("CSR_KEYWORD_ALL_TERMS").as_deref() != Some("1".as_ref()) {
         let conn = test_reader(fixture(Connection::open_in_memory().unwrap(), 40));
-        run(&conn, "ComMon! x needle ComMon!", r#""needle""#);
+        run_combined(&conn, "ComMon! x red fox needle ComMon!", r#""needle""#);
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
@@ -188,14 +305,14 @@ fn environment_switch_executes_original_above_floor() {
         return;
     }
     let conn = test_reader(fixture(Connection::open_in_memory().unwrap(), 40));
-    let query = "ComMon! x needle ComMon!";
+    let query = "ComMon! x red fox needle ComMon!";
     run(&conn, query, &queries::fts5_match_expr(query).unwrap());
 }
 
 #[test]
 fn counts_multi_token_term_as_exact_stemmed_phrase() {
     let conn = test_reader(fixture(Connection::open_in_memory().unwrap(), 40));
-    let hits = run(&conn, "common red-foxes", r#""red-foxes""#);
+    let hits = run_combined(&conn, "common red fox red-foxes", r#""red-foxes""#);
     assert_eq!(hits.len(), 2);
 }
 
@@ -291,6 +408,7 @@ fn chosen(store: &Storage, query: &str) -> String {
         .keyword_cache
         .select(&tx, query)
         .unwrap()
+        .map(Selection::kept)
         .unwrap_or_else(|| queries::fts5_match_expr(query).unwrap())
 }
 
@@ -567,7 +685,7 @@ fn cold_probe_does_not_block_warm_reader_or_owner() {
     let owner = Arc::new(Storage::open(&path).unwrap());
     let cold = owner.open_keyword_lane().unwrap().unwrap();
     let warm = owner.open_keyword_lane().unwrap().unwrap();
-    assert_eq!(chosen(&warm, "common needle"), r#""needle""#);
+    assert_eq!(chosen(&warm, "common red fox needle"), r#""needle""#);
     let (started, start) = mpsc::channel();
     let (release, resume) = mpsc::channel();
     let (answer, done) = mpsc::channel();
@@ -610,7 +728,7 @@ fn cold_probe_does_not_block_warm_reader_or_owner() {
             .with_connection(|c| Ok(c.query_row("SELECT 1", [], |r| r.get::<_, i64>(0))?))
             .unwrap();
         let hits = warm
-            .recall_fts_window("common needle", 2, None, None)
+            .recall_fts_window("common red fox needle", 2, None, None)
             .unwrap();
         answer.send(hits.len()).unwrap();
     });
@@ -652,6 +770,7 @@ fn synthetic_frequency_latency() {
         let expr = lane_cache
             .select(&tx, query)
             .unwrap()
+            .map(Selection::kept)
             .unwrap_or_else(|| queries::fts5_match_expr(query).unwrap());
         tx.commit().unwrap();
         (start.elapsed().as_micros(), expr)
@@ -675,7 +794,7 @@ fn synthetic_frequency_latency() {
         let expr = counts
             .select(&tx, &queries::fts5_query_words(&query), LARGE_CORPUS)
             .unwrap();
-        assert_eq!(expr.as_deref(), Some(r#""boundary""#));
+        assert_eq!(expr.map(Selection::kept).as_deref(), Some(r#""boundary""#));
         tx.commit().unwrap();
         let ms = start.elapsed().as_secs_f64() * 1000.;
         println!("cold first pass {width} terms: {ms:.2} ms");
@@ -718,7 +837,7 @@ fn synthetic_frequency_latency() {
     cache.counts.lock().unwrap().terms.clear();
     let (cold, expr) = measure(&mut conn, "common always frequent third bucket0");
     assert_eq!(expr, r#""bucket0""#);
-    let (miss, expr) = measure(&mut conn, "common boundary");
+    let (miss, expr) = measure(&mut conn, "common always third frequent boundary");
     assert_eq!(expr, r#""boundary""#);
     // Each call introduces a rare bucket. The first 17 also introduce common
     // terms at about 6% and 8% prevalence.

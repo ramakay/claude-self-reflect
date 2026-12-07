@@ -12,6 +12,8 @@ use crate::import::ConversationChunk;
 const LARGE_CORPUS: usize = 20_000;
 const MAX_CACHED_TERMS: usize = 4096;
 const TERM_BUDGET: usize = 32;
+const MAX_KEPT_PERCENT: u128 = 15;
+const DROPPED_FACTOR_EIGHTHS: u128 = 7;
 // Per recall storage call, including opening a private reader, transaction,
 // metadata and both rankings (two SELECTs each for a project family).
 #[cfg(test)]
@@ -19,6 +21,27 @@ const MAX_KEYWORD_STATEMENTS: usize = 2 * TERM_BUDGET + 18;
 
 type Generation = (i64, i64, u64);
 type Hit = (ConversationChunk, usize, f64);
+
+enum Selection {
+    Positive(String),
+    Combined(String),
+}
+
+impl Selection {
+    fn ranked(self, full: &str) -> String {
+        match self {
+            Self::Positive(expr) => expr,
+            Self::Combined(kept) => format!("({kept}) AND ({full})"),
+        }
+    }
+
+    #[cfg(test)]
+    fn kept(self) -> String {
+        match self {
+            Self::Positive(expr) | Self::Combined(expr) => expr,
+        }
+    }
+}
 
 #[derive(Default)]
 pub(super) struct KeywordCache {
@@ -63,7 +86,7 @@ impl Counts {
         conn: &Connection,
         words: &[String],
         floor: usize,
-    ) -> Result<Option<String>> {
+    ) -> Result<Option<Selection>> {
         let total = match self.chunks {
             Some(n) => n,
             None => *self.chunks.insert(indexed_chunks(conn)?),
@@ -84,7 +107,11 @@ impl Counts {
             }
         }
         if !rare.is_empty() {
-            return Ok(Some(queries::fts5_or_expr(&rare)));
+            return Ok(if rare.len() == positive.len() {
+                Some(Selection::Positive(queries::fts5_or_expr(&rare)))
+            } else {
+                self.ranked_cut(&rare, &positive, total)
+            });
         }
         if positive.is_empty() {
             return Ok(None);
@@ -95,7 +122,7 @@ impl Counts {
             .filter(|w| seen.insert(w.to_ascii_lowercase()))
             .collect();
         if distinct.len() <= 2 {
-            return Ok(Some(queries::fts5_or_expr(&positive)));
+            return Ok(Some(Selection::Positive(queries::fts5_or_expr(&positive))));
         }
         let cap = cutoff * 2 + 1;
         let mut exact = Vec::new();
@@ -108,19 +135,47 @@ impl Counts {
         // Saturated counts give no order among those words. Keep the full
         // positive OR when the second-smallest count is still unknown.
         if exact.len() < 2 {
-            return Ok(Some(queries::fts5_or_expr(&positive)));
+            return Ok(Some(Selection::Positive(queries::fts5_or_expr(&positive))));
         }
         exact.sort_by_key(|&(count, _)| count);
         // Different frequencies prove these phrases have different postings.
         // Equal counts cannot distinguish two words from two spellings of
         // one Porter/unicode61 term. In that case retain every positive word.
         if exact[0].0 == exact[1].0 || exact.get(2).is_some_and(|third| third.0 == exact[1].0) {
-            return Ok(Some(queries::fts5_or_expr(&positive)));
+            return Ok(Some(Selection::Positive(queries::fts5_or_expr(&positive))));
         }
-        Ok(Some(queries::fts5_or_expr(&[
-            exact[0].1.clone(),
-            exact[1].1.clone(),
-        ])))
+        Ok(self.ranked_cut(&[exact[0].1.clone(), exact[1].1.clone()], &positive, total))
+    }
+
+    /// Rank the full question within the kept matches when their distinct exact
+    /// counts sum to at most 15% of chunks and at most seven eighths of the
+    /// dropped first-pass count sum. A saturated kept count selects full OR.
+    fn ranked_cut(&self, kept: &[String], positive: &[String], total: usize) -> Option<Selection> {
+        let keys: HashSet<_> = kept.iter().map(|word| word.to_ascii_lowercase()).collect();
+        let mut postings = 0u128;
+        for key in &keys {
+            let &(count, cap) = self.terms.get(key)?;
+            if count >= cap {
+                return None;
+            }
+            postings += count as u128;
+        }
+        let positive: HashSet<_> = positive
+            .iter()
+            .map(|word| word.to_ascii_lowercase())
+            .collect();
+        let first_cap = total / 20 + 1;
+        let mut dropped = 0u128;
+        for key in positive.difference(&keys) {
+            // A warm cache or the second pass can hold more than pass one read.
+            dropped += self.terms.get(key)?.0.min(first_cap) as u128;
+        }
+        if postings * 100 > total as u128 * MAX_KEPT_PERCENT
+            || postings * 8 > dropped * DROPPED_FACTOR_EIGHTHS
+        {
+            return None;
+        }
+        Some(Selection::Combined(queries::fts5_or_expr(kept)))
     }
 }
 
@@ -210,7 +265,7 @@ impl KeywordCache {
         })
     }
 
-    fn select(&self, conn: &Connection, query: &str) -> Result<Option<String>> {
+    fn select(&self, conn: &Connection, query: &str) -> Result<Option<Selection>> {
         let words = queries::fts5_query_words(query);
         let keys: HashSet<_> = words.iter().map(|w| w.to_ascii_lowercase()).collect();
         if all_terms() || keys.len() <= 1 || keys.len() > TERM_BUDGET {
@@ -377,7 +432,9 @@ impl Storage {
         }
         let tx = conn.transaction()?;
         let reduced = match reader.keyword_cache.select(&tx, query) {
-            Ok(expr) => expr,
+            Ok(expr) => expr
+                .zip(full.as_deref())
+                .map(|(selection, full)| selection.ranked(full)),
             Err(e) if is_interrupt(&e) => return Err(e),
             Err(_) => None,
         };
