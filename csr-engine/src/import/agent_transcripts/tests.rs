@@ -523,7 +523,7 @@ fn codex_snapshot_strips_image_and_second_capture_is_a_noop() {
     fs::create_dir_all(&vendor).unwrap();
     let path = vendor.join("rollout-sample-codex-img-digest.jsonl");
 
-    let jpeg_payload = format!("/9j/{}", "A".repeat(2048));
+    let jpeg_payload = format!("/9j/4AAQSkZJRgAB{}", "A".repeat(2048));
     let inner_output = json!({
         "status": "ok",
         "screenshot": format!("data:image/jpeg;base64,{jpeg_payload}")

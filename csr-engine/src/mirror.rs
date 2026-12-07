@@ -9,6 +9,10 @@
 //! the `.zst` covers, and every state update comes after the frame is fsynced,
 //! so a crash leaves at most one extra frame that the next pass trims back.
 //!
+//! The `agent-codex/` and `agent-agy/` folders under `mirror/transcripts`
+//! are reserved for vendor snapshots. Transcripts from the projects directory
+//! are skipped in both folders regardless of ASCII letter case.
+//!
 //! Each line goes through the same two scrubs import uses: secrets are
 //! redacted ([`crate::redact`]), then `<private>` spans are stripped. Lines the
 //! scrubs do not touch stay byte-identical. `CSR_NO_MIRROR=1` turns the mirror off.
@@ -460,6 +464,23 @@ fn empty_row(rel_path: &str) -> MirrorRow {
     }
 }
 
+const AGENT_MIRROR_DIRS: [&str; 2] = ["agent-codex", "agent-agy"];
+
+fn is_agent_mirror_rel(rel: &str) -> bool {
+    let dir = rel.split('/').next().unwrap_or_default();
+    AGENT_MIRROR_DIRS
+        .iter()
+        .any(|name| dir.eq_ignore_ascii_case(name))
+}
+
+fn mirror_len(zst: &Path) -> io::Result<Option<u64>> {
+    match fs::metadata(zst) {
+        Ok(meta) => Ok(Some(meta.len())),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 fn collect_transcripts(dir: &Path, out: &mut Vec<PathBuf>) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
@@ -484,7 +505,7 @@ fn collect_transcripts(dir: &Path, out: &mut Vec<PathBuf>) {
 pub enum SyncOutcome {
     /// `CSR_NO_MIRROR=1`.
     Disabled,
-    /// Not a transcript under the projects dir.
+    /// Outside the projects dir or in a reserved agent snapshot folder.
     NotMirrored,
     /// The source file is gone; the existing mirror stays.
     SourceGone,
@@ -581,6 +602,17 @@ impl<'a> Mirror<'a> {
         bytes: u64,
         hash: String,
     ) -> Result<()> {
+        let valid_rel = rel.split_once('/').is_some_and(|(dir, file)| {
+            AGENT_MIRROR_DIRS.contains(&dir)
+                && !file.contains(['/', '\\', '\0'])
+                && matches!(
+                    Path::new(file).components().next(),
+                    Some(std::path::Component::Normal(_))
+                )
+        });
+        if !valid_rel {
+            bail!("invalid agent mirror path: {rel:?}");
+        }
         self.check_layout()?;
         let root = mirror_root(&self.data_dir);
         ensure_private_dir(&root)?;
@@ -704,11 +736,7 @@ impl<'a> Mirror<'a> {
         if size < row.source_bytes {
             return Ok(false);
         }
-        let on_disk = match fs::metadata(self.zst_path(rel)) {
-            Ok(meta) => meta.len(),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => 0,
-            Err(error) => return Err(error),
-        };
+        let on_disk = mirror_len(&self.zst_path(rel))?.unwrap_or(0);
         if on_disk != row.zst_bytes {
             return Ok(false);
         }
@@ -722,18 +750,17 @@ impl<'a> Mirror<'a> {
         let Some(rel) = self.rel_path(source) else {
             return Ok(SyncOutcome::NotMirrored);
         };
-        let mut source_file = match File::open(source) {
-            Ok(file) => file,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                return Ok(SyncOutcome::SourceGone)
-            }
-            Err(error) => return Err(error.into()),
+        if is_agent_mirror_rel(&rel) {
+            return Ok(SyncOutcome::NotMirrored);
+        }
+        let (mut source_file, size) = match self.rebuild_source(&rel) {
+            Ok(source) => source,
+            Err(error) => return self.unavailable_source(&rel, error),
         };
         #[cfg(test)]
         if let Some(hook) = self.after_source_open.borrow().as_ref() {
             hook();
         }
-        let size = source_file.metadata()?.len();
         // The common call: nothing new since the last pass. One stat of the
         // source and of the mirror file, a 4 KB read, one lookup.
         let row = self.storage.mirror_row(&rel)?;
@@ -780,19 +807,15 @@ impl<'a> Mirror<'a> {
         // replaced while this call waited, and another process may have
         // mirrored the replacement: compare the state row against what the
         // path holds now, not against the old inode.
-        let mut source_file = match File::open(source) {
-            Ok(file) => file,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                return Ok(SyncOutcome::SourceGone)
-            }
-            Err(error) => return Err(error.into()),
+        let (mut source_file, size) = match self.rebuild_source(&rel) {
+            Ok(source) => source,
+            Err(error) => return self.unavailable_source(&rel, error),
         };
-        let size = source_file.metadata()?.len();
         let had_row = self
             .storage
             .mirror_row(&rel)?
             .is_some_and(|row| row.source_bytes > 0);
-        let mut row = self.recover(&rel, &zst)?;
+        let mut row = self.recover(&rel, &zst, Some(&source_file))?;
         // A row that existed but could not be kept (the `.zst` lost bytes) is a
         // rebuild from scratch too.
         let mut rewrote = had_row && row.is_none();
@@ -800,7 +823,7 @@ impl<'a> Mirror<'a> {
             let intact = size >= existing.source_bytes
                 && tail_hash_at(&mut source_file, existing.source_bytes)? == existing.tail_hash;
             if !intact {
-                self.reset(&rel, &zst)?;
+                self.reset(&rel, &zst, &source_file)?;
                 row = None;
                 rewrote = true;
             }
@@ -888,18 +911,75 @@ impl<'a> Mirror<'a> {
         Ok(())
     }
 
-    /// Bring the `.zst` and its state row back in step after a crash. Returns
-    /// the row to continue from, or `None` for "start this transcript over".
-    /// Caller holds the transcript's lock.
-    fn recover(&self, rel: &str, zst: &Path) -> Result<Option<MirrorRow>> {
+    /// Keep the readable transcript open throughout any destructive recovery.
+    fn rebuild_source(&self, rel: &str) -> io::Result<(File, u64)> {
+        if is_agent_mirror_rel(rel) {
+            return Err(io::ErrorKind::NotFound.into());
+        }
+        let mut options = OpenOptions::new();
+        options.read(true);
+        // A FIFO at an expired transcript's name must not stall the daemon.
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NONBLOCK);
+        let source = options.open(self.projects_dir.join(rel))?;
+        let meta = source.metadata()?;
+        if !meta.is_file() {
+            return Err(io::Error::other("source is not a regular transcript"));
+        }
+        Ok((source, meta.len()))
+    }
+
+    fn unavailable_source(&self, rel: &str, error: io::Error) -> Result<SyncOutcome> {
+        let gone = error.kind() == io::ErrorKind::NotFound;
         let row = self.storage.mirror_row(rel)?;
-        self.settle_seal(zst, row.as_ref())?;
-        let on_disk = match fs::metadata(zst) {
-            Ok(meta) => Some(meta.len()),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-            Err(error) => return Err(error.into()),
+        if let Err(preservation_error) =
+            self.check_preserved_length(rel, &self.zst_path(rel), row.as_ref())
+        {
+            if !gone {
+                return Err(preservation_error);
+            }
+            self.note_error(&preservation_error);
+        }
+        if gone {
+            Ok(SyncOutcome::SourceGone)
+        } else {
+            Err(error.into())
+        }
+    }
+
+    fn check_preserved_length(&self, rel: &str, zst: &Path, row: Option<&MirrorRow>) -> Result<()> {
+        let actual = mirror_len(zst)?;
+        let recorded = row.map(|row| row.zst_bytes);
+        if actual.unwrap_or(0) != recorded.unwrap_or(0) || (actual.is_some() && row.is_none()) {
+            let describe =
+                |len: Option<u64>| len.map_or_else(|| "absent".into(), |n| n.to_string());
+            bail!(
+                "{rel}: source unavailable, preserving mirror (recorded {}, actual {})",
+                describe(recorded),
+                describe(actual)
+            );
+        }
+        Ok(())
+    }
+
+    /// Bring the `.zst` and its state row back in step after a crash. Returns
+    /// the row to continue from. With a source, `None` means start over.
+    /// Without one, `None` means leave the surviving files in place.
+    /// Caller holds the transcript's lock.
+    fn recover(&self, rel: &str, zst: &Path, source: Option<&File>) -> Result<Option<MirrorRow>> {
+        let row = self.storage.mirror_row(rel)?;
+        let Some(source) = source else {
+            if let Err(error) = self.check_preserved_length(rel, zst, row.as_ref()) {
+                self.note_error(&error);
+                return Ok(None);
+            }
+            if row.is_some() {
+                self.settle_seal(zst, row.as_ref())?;
+            }
+            return Ok(row);
         };
-        let (row, len) = match (row, on_disk) {
+        self.settle_seal(zst, row.as_ref())?;
+        let (row, len) = match (row, mirror_len(zst)?) {
             (None, None) => return Ok(None),
             (None, Some(_)) => {
                 // A first append that died before its state row: start over.
@@ -908,7 +988,7 @@ impl<'a> Mirror<'a> {
             }
             (Some(row), None) if row.zst_bytes == 0 => return Ok(Some(row)),
             (Some(_), None) => {
-                self.reset(rel, zst)?;
+                self.reset(rel, zst, source)?;
                 return Ok(None);
             }
             (Some(row), Some(len)) => (row, len),
@@ -927,7 +1007,7 @@ impl<'a> Mirror<'a> {
                 .set_len(row.zst_bytes)?;
             return Ok(Some(row));
         }
-        self.reset(rel, zst)?;
+        self.reset(rel, zst, source)?;
         Ok(None)
     }
 
@@ -958,7 +1038,7 @@ impl<'a> Mirror<'a> {
 
     /// Forget what was mirrored of one transcript. State first: a crash after
     /// it leaves a longer file that `recover` trims to zero.
-    fn reset(&self, rel: &str, zst: &Path) -> Result<()> {
+    fn reset(&self, rel: &str, zst: &Path, _source: &File) -> Result<()> {
         self.storage.mirror_upsert(&empty_row(rel))?;
         match OpenOptions::new().write(true).open(zst) {
             Ok(file) => {
@@ -998,6 +1078,8 @@ impl<'a> Mirror<'a> {
         let Some(_guards) = self.lock_transcript(rel, LOCK_WAIT)? else {
             return Ok(false);
         };
+        let row = self.storage.mirror_row(rel)?;
+        self.check_preserved_length(rel, &self.zst_path(rel), row.as_ref())?;
         self.storage.mirror_mark_gone(rel, &now_stamp())
     }
 
@@ -1012,7 +1094,8 @@ impl<'a> Mirror<'a> {
             return Ok(false);
         };
         let zst = self.zst_path(rel);
-        let Some(row) = self.recover(rel, &zst)? else {
+        let source = self.rebuild_source(rel).ok().map(|(file, _)| file);
+        let Some(row) = self.recover(rel, &zst, source.as_ref())? else {
             return Ok(false);
         };
         if row.frames <= 1 {
@@ -1091,6 +1174,9 @@ impl<'a> Mirror<'a> {
             let Some(rel) = self.rel_path(source) else {
                 continue;
             };
+            if is_agent_mirror_rel(&rel) {
+                continue;
+            }
             let Ok(meta) = fs::metadata(source) else {
                 continue;
             };
@@ -1100,7 +1186,7 @@ impl<'a> Mirror<'a> {
                 Some(row) => {
                     row.source_bytes != meta.len()
                         || row.source_gone_at.is_some()
-                        || !self.matches_disk(&rel, row, source, meta.len())
+                        || !self.matches_disk(&rel, row, meta.len())
                 }
                 None => meta.len() > 0,
             };
@@ -1118,6 +1204,7 @@ impl<'a> Mirror<'a> {
                             .flatten()
                             .map_or(0, |row| row.frames);
                     }
+                    SyncOutcome::SourceGone | SyncOutcome::Failed => frames = 0,
                     _ => {}
                 }
             }
@@ -1145,16 +1232,16 @@ impl<'a> Mirror<'a> {
                 if stopping() {
                     break;
                 }
-                if rel.starts_with("agent-codex/")
-                    || rel.starts_with("agent-agy/")
-                    || self.projects_dir.join(rel).exists()
-                {
+                if is_agent_mirror_rel(rel) || self.projects_dir.join(rel).exists() {
                     continue;
                 }
                 match self.mark_source_gone(rel) {
                     Ok(true) => stats.sources_gone += 1,
                     Ok(false) => {}
-                    Err(error) => self.note_error(&error),
+                    Err(error) => {
+                        self.note_error(&error);
+                        continue;
+                    }
                 }
                 if row.frames > 1 {
                     match self.seal_file(rel) {
@@ -1169,9 +1256,9 @@ impl<'a> Mirror<'a> {
     }
 
     /// [`row_intact`](Self::row_intact) for the pass: any error reads as "no".
-    fn matches_disk(&self, rel: &str, row: &MirrorRow, source: &Path, size: u64) -> bool {
-        File::open(source)
-            .and_then(|mut file| self.row_intact(rel, row, &mut file, size))
+    fn matches_disk(&self, rel: &str, row: &MirrorRow, size: u64) -> bool {
+        self.rebuild_source(rel)
+            .and_then(|(mut file, _)| self.row_intact(rel, row, &mut file, size))
             .unwrap_or(false)
     }
 

@@ -8,6 +8,9 @@ use sha2::{Digest, Sha256};
 use super::{parse_keep_images, strip_line, KeepImagesForTest};
 
 const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+const PNG_HEADER: &str = "iVBORw0KGgoAAAANSUhEUgAA";
+const JPEG_HEADER: &str = "/9j/4AAQSkZJRgAB";
+const GIF_HEADER: &str = "R0lGODlh";
 
 fn pad_b64(prefix: &str, total_len: usize, suffix: &str) -> String {
     assert!(total_len >= prefix.len() + suffix.len());
@@ -22,15 +25,15 @@ fn pad_b64(prefix: &str, total_len: usize, suffix: &str) -> String {
 }
 
 fn make_png(total_len: usize) -> String {
-    pad_b64("iVBORw0KGgo", total_len, "")
+    pad_b64(PNG_HEADER, total_len, "")
 }
 
 fn make_jpeg(total_len: usize) -> String {
-    pad_b64("/9j/", total_len, "")
+    pad_b64(JPEG_HEADER, total_len, "")
 }
 
 fn make_gif(total_len: usize) -> String {
-    pad_b64("R0lGOD", total_len, "")
+    pad_b64(GIF_HEADER, total_len, "")
 }
 
 fn make_webp(total_len: usize) -> String {
@@ -174,7 +177,7 @@ fn test_4_short_run_1023_and_prefix_mention_unchanged() {
     assert!(matches!(out_1023, Cow::Borrowed(_)));
     assert_eq!(out_1023.as_ref(), line_1023.as_bytes());
 
-    let exact_padded = pad_b64("iVBORw0KGgo", 1024, "==");
+    let exact_padded = pad_b64(PNG_HEADER, 1024, "==");
     let line_1024 = json!({"data": exact_padded}).to_string();
     let out_1024 = strip_line(line_1024.as_bytes());
     let parsed_1024: Value = serde_json::from_slice(&out_1024).unwrap();
@@ -316,8 +319,8 @@ fn test_8_kill_switch_restores_10_1_4_behavior() {
 #[test]
 fn test_9_three_mixed_images_in_one_line() {
     let png1 = make_png(1500);
-    let jpeg = pad_b64("/9j/", 2048, "=");
-    let png2 = pad_b64("iVBORw0KGgo", 3000, "==");
+    let jpeg = pad_b64(JPEG_HEADER, 2048, "=");
+    let png2 = pad_b64(PNG_HEADER, 3000, "==");
     let line = json!({
         "type": "user",
         "message": {
@@ -397,15 +400,15 @@ fn test_11_generated_valid_json_lines_stay_valid_json() {
             _ => "===",
         };
         let payload = match case % 6 {
-            0 => pad_b64("iVBORw0KGgo", len, pad),
-            1 => pad_b64("/9j/", len, pad),
-            2 => pad_b64("R0lGOD", len, pad),
+            0 => pad_b64(PNG_HEADER, len, pad),
+            1 => pad_b64(JPEG_HEADER, len, pad),
+            2 => pad_b64(GIF_HEADER, len, pad),
             3 => {
                 let prefix = STANDARD.encode(b"RIFF\x24\x00\x00\x00WEBP");
                 pad_b64(&prefix, len, pad)
             }
-            4 => format!("\\/9j/{}", pad_b64("AAAA", len, pad)),
-            _ => format!("data:image/jpeg;base64,{}", pad_b64("/9j/", len, pad)),
+            4 => format!("\\{}", pad_b64(JPEG_HEADER, len, pad)),
+            _ => format!("data:image/jpeg;base64,{}", pad_b64(JPEG_HEADER, len, pad)),
         };
 
         let nested = json!({
@@ -442,7 +445,7 @@ fn test_11_generated_valid_json_lines_stay_valid_json() {
 
     // Raw JSON with an escaped forward slash `\/9j/...` (odd backslash count)
     // must remain valid JSON rather than turning into `\[image omitted...]`.
-    let raw_escaped_slash = format!(r#"{{"img":"\/9j/{}"}}"#, pad_b64("AAAA", 1200, ""));
+    let raw_escaped_slash = format!(r#"{{"img":"\{}"}}"#, make_jpeg(1200));
     assert!(serde_json::from_str::<Value>(&raw_escaped_slash).is_ok());
     let out_escaped = strip_line(raw_escaped_slash.as_bytes());
     assert!(serde_json::from_slice::<Value>(&out_escaped).is_ok());
@@ -492,13 +495,13 @@ fn agent_transcripts_write_mirror_row_strips_codex_image_before_scrub() {
 
 #[test]
 fn backslash_preceded_image_run_comes_back_unchanged_and_borrowed() {
-    let single_slash = format!(r#"{{"img":"\/9j/{}"}}"#, pad_b64("AAAA", 1200, ""));
+    let single_slash = format!(r#"{{"img":"\{}"}}"#, make_jpeg(1200));
     let out_single = strip_line(single_slash.as_bytes());
     assert!(matches!(out_single, Cow::Borrowed(_)));
     assert_eq!(out_single.as_ref(), single_slash.as_bytes());
     assert!(serde_json::from_slice::<Value>(&out_single).is_ok());
 
-    let inner = format!(r#"{{"img":"\/9j/{}"}}"#, pad_b64("AAAA", 1200, ""));
+    let inner = format!(r#"{{"img":"\{}"}}"#, make_jpeg(1200));
     let double_escaped_nested = json!({"inner": inner}).to_string();
     let out_nested = strip_line(double_escaped_nested.as_bytes());
     assert!(matches!(out_nested, Cow::Borrowed(_)));
@@ -507,9 +510,123 @@ fn backslash_preceded_image_run_comes_back_unchanged_and_borrowed() {
     let inner_str = outer_parsed["inner"].as_str().expect("inner JSON string");
     assert!(serde_json::from_str::<Value>(inner_str).is_ok());
 
-    let double_backslash = format!(r#"{{"img":"\\iVBORw0KGgo{}"}}"#, pad_b64("AAAA", 1200, ""));
+    let double_backslash = format!(r#"{{"img":"\\{}"}}"#, make_png(1200));
     let out_double = strip_line(double_backslash.as_bytes());
     assert!(matches!(out_double, Cow::Borrowed(_)));
     assert_eq!(out_double.as_ref(), double_backslash.as_bytes());
     assert!(serde_json::from_slice::<Value>(&out_double).is_ok());
+}
+
+#[test]
+fn quoted_archive_path_in_user_message_is_preserved() {
+    let path = format!("/9j/{}", "archive/".repeat(170));
+    let line = json!({"role": "user", "message": path}).to_string();
+    assert!(
+        matches!(strip_line(line.as_bytes()), Cow::Borrowed(bytes) if bytes == line.as_bytes())
+    );
+}
+
+#[test]
+fn long_base64_with_invalid_image_headers_is_preserved() {
+    let wrong_chunk = STANDARD.encode(b"\x89PNG\r\n\x1a\n\0\0\0\rIDAT\0\0");
+    for prefix in ["/9j/a", "R0lGODxx", &wrong_chunk] {
+        let run = pad_b64(prefix, 2000, "");
+        assert!(
+            matches!(strip_line(run.as_bytes()), Cow::Borrowed(bytes) if bytes == run.as_bytes())
+        );
+    }
+}
+
+#[test]
+fn padded_one_pixel_images_use_the_existing_marker() {
+    // Complete 1x1 images. Pad after the image so the encoded run crosses
+    // the threshold without changing the header or pixel data.
+    let jfif = STANDARD.encode(one_pixel_jpeg_with_segment(
+        0xe0,
+        b"JFIF\0\x01\x01\0\0\x01\0\x01\0\0",
+    ));
+    for (format, encoded) in [
+        ("jpeg", jfif.as_str()),
+        ("png", "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAADUlEQVR4AQECAP3/AAAAAgABfgUN0gAAAABJRU5ErkJggg=="),
+        ("gif", "R0lGODdhAQABAIAAAAAAAP///ywAAAAAAQABAAACAkQBADs="),
+        ("gif", "R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAkQBADs="),
+        ("webp", "UklGRiIAAABXRUJQVlA4IBYAAAAwAQCdASoBAAEADsD+JaQAA3AAAAAA"),
+    ] {
+        let mut bytes = STANDARD.decode(encoded).unwrap();
+        bytes.resize(900, 0);
+        let payload = STANDARD.encode(bytes);
+        let marker = expected_marker(format, &payload);
+        assert_eq!(strip_line(payload.as_bytes()).as_ref(), marker.as_bytes());
+    }
+}
+
+const ONE_PIXEL_DQT_JPEG: &str = "/9j/2wBDAAEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQH/wAALCAABAAEBAREA/8QAJgABAAAAAAAAAAAAAAAAAAAAABABAAAAAAAAAAAAAAAAAAAAAP/aAAgBAQAAPwA//9k=";
+
+fn one_pixel_jpeg_with_segment(marker: u8, payload: &[u8]) -> Vec<u8> {
+    let base = STANDARD.decode(ONE_PIXEL_DQT_JPEG).unwrap();
+    let mut jpeg = vec![0xff, 0xd8, 0xff, marker];
+    jpeg.extend_from_slice(&u16::try_from(payload.len() + 2).unwrap().to_be_bytes());
+    jpeg.extend_from_slice(payload);
+    jpeg.extend_from_slice(&base[2..]);
+    jpeg
+}
+
+fn padded_payload(mut bytes: Vec<u8>) -> String {
+    bytes.resize(900, 0);
+    STANDARD.encode(bytes)
+}
+
+fn assert_borrowed_run(run: &str) {
+    assert!(run.len() >= 1024);
+    assert!(matches!(strip_line(run.as_bytes()), Cow::Borrowed(bytes) if bytes == run.as_bytes()));
+}
+
+#[test]
+fn jpeg_prefix_paths_remain_byte_identical() {
+    let rest = "archive/".repeat(170);
+    for next in "wxyz0123456789+/".chars() {
+        assert_borrowed_run(&format!("/9j/{next}/{rest}"));
+    }
+    assert_borrowed_run(&"/9j/zeta/".repeat(170));
+    assert_borrowed_run(&"/9j//home/".repeat(170));
+    assert_borrowed_run(&format!("/9j/4Archive/{rest}"));
+    assert_borrowed_run(&format!("/9j/2wBDAarchive/{rest}"));
+}
+
+#[test]
+fn unrecognized_first_jpeg_segments_remain_byte_identical() {
+    assert_borrowed_run(&padded_payload(
+        STANDARD.decode(ONE_PIXEL_DQT_JPEG).unwrap(),
+    ));
+    for (marker, payload) in [
+        (0xfe, b"a comment".as_slice()),
+        (0xdd, b"\0\x01"),
+        (0xe1, b"http://ns.adobe.com/xap/1.0/\0"),
+        (0xe2, b"ICC_PROFILE\0\x01\x01"),
+        (0xee, b"Adobe\0\x64\0\0\0\0\0"),
+    ] {
+        assert_borrowed_run(&padded_payload(one_pixel_jpeg_with_segment(
+            marker, payload,
+        )));
+    }
+}
+
+#[test]
+fn jpeg_tags_must_fit_the_declared_first_segment() {
+    // Exif TIFF with one IFD0 entry, Orientation = 1.
+    let exif = b"Exif\0\0II\x2a\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x01\0\0\0\0\0\0\0";
+    for (marker, data, min_len) in [
+        (0xe1, exif.as_slice(), 8u16),
+        (0xe0, b"JFXX\0\x13\x01\x01\0\0\0", 7),
+        (0xe0, b"JFIF\0\x01\x01\0\0\x01\0\x01\0\0", 7),
+    ] {
+        let mut bytes = one_pixel_jpeg_with_segment(marker, data);
+        let payload = padded_payload(bytes.clone());
+        assert_eq!(
+            strip_line(payload.as_bytes()).as_ref(),
+            expected_marker("jpeg", &payload).as_bytes()
+        );
+        bytes[4..6].copy_from_slice(&(min_len - 1).to_be_bytes());
+        assert_borrowed_run(&padded_payload(bytes));
+    }
 }

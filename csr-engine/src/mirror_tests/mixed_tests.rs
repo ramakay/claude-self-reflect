@@ -828,7 +828,7 @@ fn sync_file_strips_image_payload_and_second_sync_is_up_to_date() {
     let rig = Rig::new();
     let src = rig.source("img-sync.jsonl");
     let key_pattern = format!("{}{}", "AIza", "C".repeat(35));
-    let payload = format!("iVBORw0KGgo{key_pattern}{}", "A".repeat(2048));
+    let payload = format!("iVBORw0KGgoAAAANSUhEUgAA{key_pattern}{}", "A".repeat(2048));
     let prompt_line = serde_json::json!({
         "type": "user",
         "uuid": "u-1",
