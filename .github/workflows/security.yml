@@ -10,8 +10,11 @@ on:
   # differ, so a fix for the scheduled one could not be checked before Monday.
   workflow_dispatch:
 
+# One group per PR, so a new push to a PR cancels its older scan. Every other run (a push to main,
+# the weekly schedule, a dispatch) gets its own group: a shared group keeps one pending run and
+# drops the rest, so an audit or a secret scan on main could be replaced before it starts.
 concurrency:
-  group: security-${{ github.event.pull_request.number || github.ref }}
+  group: security-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
