@@ -6,7 +6,7 @@
 //! outputs are handled uniformly without parsing or allocating on clean lines.
 //! A matching header starts a streaming container walk. Replace the run
 //! only if the complete image occupies every decoded byte.
-//! JPEGs require JFIF/JFXX APP0 or Exif APP1 first. Every other JPEG stays because a false match loses transcript text and a missed image costs disk.
+//! For JPEG, FF D8 FF starts the walk regardless of the first segment type.
 
 use std::borrow::Cow;
 use std::io::Write as _;
@@ -78,15 +78,7 @@ fn header_format(run: &[u8]) -> Option<&'static str> {
         return Some("png");
     }
     if header.starts_with(&[0xff, 0xd8, 0xff]) {
-        let length = u16::from_be_bytes([header[4], header[5]]);
-        let tag = &header[6..];
-        return match header[3] {
-            0xe0 if length >= 7 && (tag.starts_with(b"JFIF\0") || tag.starts_with(b"JFXX\0")) => {
-                Some("jpeg")
-            }
-            0xe1 if length >= 8 && tag.starts_with(b"Exif\0\0") => Some("jpeg"),
-            _ => None,
-        };
+        return Some("jpeg");
     }
     if header.starts_with(b"GIF87a") || header.starts_with(b"GIF89a") {
         return Some("gif");
