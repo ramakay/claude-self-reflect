@@ -684,7 +684,10 @@ group = "Codex""#,
         assert_eq!(baseline.group, "Codex");
         assert!((baseline.before.left - 60.).abs() < 1e-6);
         assert!((baseline.before.at - at).abs() < 1e-6);
-        assert_eq!(baseline.before.resets, Some(reset));
+        assert!(baseline
+            .before
+            .resets
+            .is_some_and(|got| (got - reset).abs() < 1e-6));
 
         let mut unknown_budget = Budget::new(10.);
         let err = unknown_budget
