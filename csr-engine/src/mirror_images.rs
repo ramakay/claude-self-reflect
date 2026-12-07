@@ -4,6 +4,8 @@
 //! Detection sniffs raw base64 runs in a single linear pass rather than walking
 //! JSON structure, so both Claude image blocks and Codex stringified tool
 //! outputs are handled uniformly without parsing or allocating on clean lines.
+//! An image pasted into code by a user and one returned by a tool have the
+//! same header. Both are replaced.
 
 use std::borrow::Cow;
 use std::io::Write as _;
@@ -66,23 +68,20 @@ fn keep_images() -> bool {
 }
 
 fn detect_format(run: &[u8]) -> Option<&'static str> {
-    if run.starts_with(b"iVBORw0KGgo") {
+    // 24 unpadded characters cover the PNG chunk type, the longest header.
+    let mut header = [0u8; 18];
+    STANDARD.decode_slice(run.get(..24)?, &mut header).ok()?;
+    if header.starts_with(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR") {
         return Some("png");
     }
-    if run.starts_with(b"/9j/") {
+    if header.starts_with(&[0xff, 0xd8, 0xff]) && (0xc0..=0xfe).contains(&header[3]) {
         return Some("jpeg");
     }
-    if run.starts_with(b"R0lGOD") {
+    if header.starts_with(b"GIF87a") || header.starts_with(b"GIF89a") {
         return Some("gif");
     }
-    if run.starts_with(b"UklGR") && run.len() >= 16 {
-        let mut header = [0u8; 16];
-        if matches!(
-            STANDARD.decode_slice(&run[..16], &mut header),
-            Ok(12) if &header[..4] == b"RIFF" && &header[8..12] == b"WEBP"
-        ) {
-            return Some("webp");
-        }
+    if header.starts_with(b"RIFF") && &header[8..12] == b"WEBP" {
+        return Some("webp");
     }
     None
 }
