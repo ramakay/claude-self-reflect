@@ -4,8 +4,8 @@
 //! Detection sniffs raw base64 runs in a single linear pass rather than walking
 //! JSON structure, so both Claude image blocks and Codex stringified tool
 //! outputs are handled uniformly without parsing or allocating on clean lines.
-//! An image pasted into code by a user and one returned by a tool have the
-//! same header. Both are replaced.
+//! A matching header starts a streaming container walk. Replace the run
+//! only if the complete image occupies every decoded byte.
 //! JPEGs require JFIF/JFXX APP0 or Exif APP1 first. Every other JPEG stays because a false match loses transcript text and a missed image costs disk.
 
 use std::borrow::Cow;
@@ -14,6 +14,9 @@ use std::sync::LazyLock;
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use sha2::{Digest, Sha256};
+
+#[path = "mirror_image_container.rs"]
+mod container;
 
 const MIN_BASE64_LEN: usize = 1024;
 
@@ -68,7 +71,7 @@ fn keep_images() -> bool {
     *KEEP_IMAGES
 }
 
-fn detect_format(run: &[u8]) -> Option<&'static str> {
+fn header_format(run: &[u8]) -> Option<&'static str> {
     let mut header = [0u8; 24];
     STANDARD.decode_slice(run.get(..32)?, &mut header).ok()?;
     if header.starts_with(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR") {
@@ -92,6 +95,11 @@ fn detect_format(run: &[u8]) -> Option<&'static str> {
         return Some("webp");
     }
     None
+}
+
+fn detect_format(run: &[u8]) -> Option<&'static str> {
+    let format = header_format(run)?;
+    container::complete(format, run).then_some(format)
 }
 
 fn write_marker(out: &mut Vec<u8>, format: &str, payload: &[u8]) {
@@ -147,7 +155,14 @@ pub fn strip_line(line: &[u8]) -> Cow<'_, [u8]> {
         }
         // Any backslash right before a run can be a JSON escape (`\/` or a
         // double-escaped `\\/` inside a nested JSON string); abstaining is a safe miss.
-        if start > 0 && line[start - 1] == b'\\' {
+        if start > 0 && matches!(line[start - 1], b'\\' | b'=') {
+            continue;
+        }
+        // Never strip a valid-looking prefix or suffix of a mispadded run.
+        if pad_end > body_end
+            && pad_end < n
+            && (line[pad_end] == b'=' || B64_CHAR[line[pad_end] as usize])
+        {
             continue;
         }
         let Some(format) = detect_format(&line[start..pad_end]) else {
@@ -169,6 +184,10 @@ pub fn strip_line(line: &[u8]) -> Cow<'_, [u8]> {
         None => Cow::Borrowed(line),
     }
 }
+
+#[cfg(test)]
+#[path = "mirror_image_fixtures.rs"]
+pub(crate) mod fixtures;
 
 #[cfg(test)]
 #[path = "mirror_images_tests.rs"]

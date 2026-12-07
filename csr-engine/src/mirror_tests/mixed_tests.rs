@@ -827,8 +827,8 @@ async fn an_unwritable_mirror_does_not_fail_the_import() {
 fn sync_file_strips_image_payload_and_second_sync_is_up_to_date() {
     let rig = Rig::new();
     let src = rig.source("img-sync.jsonl");
-    let key_pattern = format!("{}{}", "AIza", "C".repeat(35));
-    let payload = format!("iVBORw0KGgoAAAANSUhEUgAA{key_pattern}{}", "A".repeat(2048));
+    let payload = crate::mirror_images::fixtures::make_png(2048);
+    assert!(payload.contains(&crate::mirror_images::fixtures::fake_google_key()));
     let prompt_line = serde_json::json!({
         "type": "user",
         "uuid": "u-1",
@@ -886,5 +886,32 @@ fn sync_file_strips_image_payload_and_second_sync_is_up_to_date() {
     assert_eq!(
         fs::metadata(rig.zst("img-sync.jsonl")).unwrap().len(),
         zst_len_before
+    );
+}
+
+#[test]
+fn sync_file_keeps_incomplete_image_and_scrubs_its_key() {
+    let rig = Rig::new();
+    let src = rig.source("incomplete-image.jsonl");
+    let key = format!("{}{}", "AIza", "C".repeat(35));
+    let payload = format!("iVBORw0KGgoAAAANSUhEUgAA{key}{}", "A".repeat(2048));
+    let row = serde_json::json!({"data": payload}).to_string();
+    assert_eq!(
+        crate::mirror_images::strip_line(row.as_bytes()).as_ref(),
+        row.as_bytes()
+    );
+    let line = format!("{row}\n");
+    fs::write(&src, &line).unwrap();
+    assert_eq!(
+        rig.mirror().sync_file(&src),
+        SyncOutcome::Appended {
+            source_bytes: line.len() as u64
+        }
+    );
+    let stored: serde_json::Value =
+        serde_json::from_slice(&rig.decoded("incomplete-image.jsonl")).unwrap();
+    assert_eq!(
+        stored["data"],
+        payload.replace(&key, "[secret redacted: google_api_key]")
     );
 }
