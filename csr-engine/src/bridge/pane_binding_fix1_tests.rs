@@ -13,7 +13,7 @@ fn sock(name: &str) -> PathBuf {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn pane_json(
+fn pane_json_with_source(
     agent: &str,
     id: &str,
     tab: &str,
@@ -22,7 +22,7 @@ fn pane_json(
     title: Option<&str>,
     status: &str,
     focused: bool,
-    session: Option<(&str, &str, &str)>,
+    session: Option<(&str, &str, Option<&str>, &str)>,
 ) -> Value {
     let workspace = id.split(':').next().unwrap();
     let mut p = json!({
@@ -41,15 +41,51 @@ fn pane_json(
     if let Some(title) = title {
         p["terminal_title"] = json!(title);
     }
-    if let Some((sess_agent, kind, sid)) = session {
-        p["agent_session"] = json!({
+    if let Some((sess_agent, kind, source, sid)) = session {
+        let mut obj = json!({
             "agent": sess_agent,
             "kind": kind,
-            "source": format!("herdr:{sess_agent}"),
             "value": sid,
         });
+        if let Some(source) = source {
+            obj["source"] = json!(source);
+        }
+        p["agent_session"] = obj;
     }
     p
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pane_json(
+    agent: &str,
+    id: &str,
+    tab: &str,
+    terminal_id: &str,
+    cwd: &str,
+    title: Option<&str>,
+    status: &str,
+    focused: bool,
+    session: Option<(&str, &str, &str)>,
+) -> Value {
+    let default_source;
+    let mapped = match session {
+        Some((sess_agent, kind, sid)) => {
+            default_source = format!("herdr:{sess_agent}");
+            Some((sess_agent, kind, Some(default_source.as_str()), sid))
+        }
+        None => None,
+    };
+    pane_json_with_source(
+        agent,
+        id,
+        tab,
+        terminal_id,
+        cwd,
+        title,
+        status,
+        focused,
+        mapped,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -83,6 +119,8 @@ struct Fix1bHerdr {
     panes: HashMap<PathBuf, Vec<Value>>,
     fail_agent_list: HashMap<PathBuf, bool>,
     sleep_per_call: Option<Duration>,
+    agent_get_override: Option<Value>,
+    on_agent_list: Mutex<Option<Box<dyn FnMut() + Send>>>,
     on_agent_get: Mutex<Option<Box<dyn FnMut() + Send>>>,
     asked: Mutex<Vec<String>>,
 }
@@ -109,6 +147,16 @@ impl Fix1bHerdr {
 
     fn with_sleep_per_call(mut self, delay: Duration) -> Self {
         self.sleep_per_call = Some(delay);
+        self
+    }
+
+    fn with_agent_get_override(mut self, pane: Value) -> Self {
+        self.agent_get_override = Some(pane);
+        self
+    }
+
+    fn with_on_agent_list(self, hook: impl FnMut() + Send + 'static) -> Self {
+        *self.on_agent_list.lock().unwrap() = Some(Box::new(hook));
         self
     }
 
@@ -148,6 +196,9 @@ impl Herdr for Fix1bHerdr {
         let panes = self.panes.get(socket)?;
         match args {
             ["agent", "list", ..] => {
+                if let Some(cb) = self.on_agent_list.lock().unwrap().as_mut() {
+                    cb();
+                }
                 let agents: Vec<_> = panes.iter().filter(|p| p.get("agent").is_some()).collect();
                 Some(
                     json!({"id": "cli:agent:list", "result": {"agents": agents, "type": "agent_list"}})
@@ -158,7 +209,10 @@ impl Herdr for Fix1bHerdr {
                 if let Some(cb) = self.on_agent_get.lock().unwrap().as_mut() {
                     cb();
                 }
-                let found = panes.iter().find(|p| p["pane_id"] == *id)?;
+                let found = self
+                    .agent_get_override
+                    .as_ref()
+                    .or_else(|| panes.iter().find(|p| p["pane_id"] == *id))?;
                 Some(json!({"result": {"agent": found, "type": "agent_info"}}).to_string())
             }
             ["agent", "prompt", id, _] => {
@@ -1016,5 +1070,431 @@ fn test_fix1b_12_n5_find_restores_10_1_4_exact_cwd_for_claude_and_agy() {
             socket: sock("one"),
             pane: "w2:p1".into()
         })
+    );
+}
+
+/// Fix 1c Test 1 (R4): A pane reporting S with `source` other than `"herdr:codex"` (or absent)
+/// refuses both bind and wake.
+#[test]
+fn test_fix1c_1_wrong_source_refuses_bind_and_wake() {
+    let rig = Rig::new(&["codex-s"]);
+    let cwd = rig.repo_str();
+    let bad_sources = [
+        pane_json_with_source(
+            "codex",
+            "w5:p1",
+            "w5:t1",
+            "term_w5_p1",
+            &cwd,
+            Some("Wrong source"),
+            "idle",
+            false,
+            Some(("codex", "id", Some("other:codex"), "codex-s")),
+        ),
+        pane_json_with_source(
+            "codex",
+            "w5:p1",
+            "w5:t1",
+            "term_w5_p1",
+            &cwd,
+            Some("Missing source"),
+            "idle",
+            false,
+            Some(("codex", "id", None, "codex-s")),
+        ),
+    ];
+
+    for (idx, pane) in bad_sources.iter().enumerate() {
+        let herdr = Fix1bHerdr::default().with("one", vec![pane.clone()]);
+        let now = 100. + idx as f64 * 5.;
+        rig.prompt_submit("codex-s", "codex-tui", &herdr, now);
+        rig.stop("codex-s", &herdr, now + 1.);
+        assert_eq!(pane_binding::get(&rig.db, "codex-s").unwrap(), None);
+    }
+
+    pane_binding::bind(
+        &rig.db,
+        &CodexPaneBinding {
+            session: "codex-s".into(),
+            socket: sock("one"),
+            pane_id: "w5:p1".into(),
+            terminal_id: "term_w5_p1".into(),
+            terminal_title: "Work".into(),
+            cwd,
+            bound_at: 120.,
+        },
+    )
+    .unwrap();
+
+    for (idx, pane) in bad_sources.into_iter().enumerate() {
+        let herdr = Fix1bHerdr::default().with("one", vec![pane]);
+        let now = 130. + idx as f64;
+        let ask = rig.publish_ask("codex-s", &format!("ask-1c-1-{idx}"), now);
+        assert_eq!(
+            wake_addressed(&rig.keep, &rig.db, &ask, &herdr, now),
+            "target_changed"
+        );
+        assert!(herdr.prompts_sent().is_empty());
+    }
+}
+
+/// Fix 1c Test 2 (R2): Two Codex panes in the same cwd, one reporting S (bound) and the other
+/// reporting T (bound), both wake their own pane.
+#[test]
+fn test_fix1c_2_two_codex_panes_same_cwd_both_wake_own_pane() {
+    let rig = Rig::new(&["codex-s", "codex-t"]);
+    let cwd = rig.repo_str();
+    let herdr = Fix1bHerdr::default().with(
+        "one",
+        vec![
+            codex_pane_with_id(
+                "w5:p1",
+                "w5:t1",
+                "term_w5_p1",
+                &cwd,
+                Some("Session S"),
+                "idle",
+                false,
+                Some("codex-s"),
+            ),
+            codex_pane_with_id(
+                "w5:p2",
+                "w5:t2",
+                "term_w5_p2",
+                &cwd,
+                Some("Session T"),
+                "idle",
+                false,
+                Some("codex-t"),
+            ),
+        ],
+    );
+
+    rig.stop("codex-s", &herdr, 101.);
+    rig.stop("codex-t", &herdr, 102.);
+    assert_eq!(
+        pane_binding::get(&rig.db, "codex-s")
+            .unwrap()
+            .map(|b| b.pane_id),
+        Some("w5:p1".into())
+    );
+    assert_eq!(
+        pane_binding::get(&rig.db, "codex-t")
+            .unwrap()
+            .map(|b| b.pane_id),
+        Some("w5:p2".into())
+    );
+
+    let ask_s = rig.publish_ask("codex-s", "ask-1c-2s", 103.);
+    assert_eq!(
+        wake_addressed(&rig.keep, &rig.db, &ask_s, &herdr, 103.),
+        "submitted"
+    );
+    let ask_t = rig.publish_ask("codex-t", "ask-1c-2t", 104.);
+    assert_eq!(
+        wake_addressed(&rig.keep, &rig.db, &ask_t, &herdr, 104.),
+        "submitted"
+    );
+    assert_eq!(
+        herdr.prompts_sent(),
+        vec![
+            format!(
+                "agent prompt w5:p1 CSR bridge item {} is pending. Pull it by ID.",
+                ask_s.item.id
+            ),
+            format!(
+                "agent prompt w5:p2 CSR bridge item {} is pending. Pull it by ID.",
+                ask_t.item.id
+            ),
+        ]
+    );
+}
+
+/// Fix 1c Test 3 (R3): Wake still succeeds after the bound pane's title and cwd both change,
+/// provided `pane_id`, `terminal_id`, and reported S (`source == "herdr:codex"`) match.
+#[test]
+fn test_fix1c_3_title_and_cwd_change_still_wake_bound_pane() {
+    let rig = Rig::new(&["codex-s"]);
+    let cwd = rig.repo_str();
+    let at_bind = Fix1bHerdr::default().with(
+        "one",
+        vec![codex_pane_with_id(
+            "w5:p1",
+            "w5:t1",
+            "term_w5_p1",
+            &cwd,
+            Some("Original title"),
+            "working",
+            true,
+            Some("codex-s"),
+        )],
+    );
+    rig.prompt_submit("codex-s", "codex-tui", &at_bind, 101.);
+
+    let after_move = Fix1bHerdr::default().with(
+        "one",
+        vec![codex_pane_with_id(
+            "w5:p1",
+            "w5:t1",
+            "term_w5_p1",
+            "/tmp/completely-other-repo",
+            Some("Renamed thread title"),
+            "idle",
+            false,
+            Some("codex-s"),
+        )],
+    );
+    let ask = rig.publish_ask("codex-s", "ask-1c-3", 102.);
+    assert_eq!(
+        wake_addressed(&rig.keep, &rig.db, &ask, &after_move, 102.),
+        "submitted"
+    );
+    assert_eq!(
+        after_move.prompts_sent(),
+        vec![format!(
+            "agent prompt w5:p1 CSR bridge item {} is pending. Pull it by ID.",
+            ask.item.id
+        )]
+    );
+}
+
+/// Fix 1c Test 4: Wake when two panes report S returns `ambiguous_target` and sends nothing.
+#[test]
+fn test_fix1c_4_two_panes_reporting_same_session_returns_ambiguous_target() {
+    let rig = Rig::new(&["codex-s"]);
+    let cwd = rig.repo_str();
+    pane_binding::bind(
+        &rig.db,
+        &CodexPaneBinding {
+            session: "codex-s".into(),
+            socket: sock("one"),
+            pane_id: "w5:p1".into(),
+            terminal_id: "term_w5_p1".into(),
+            terminal_title: "A".into(),
+            cwd: cwd.clone(),
+            bound_at: 100.,
+        },
+    )
+    .unwrap();
+
+    let same_socket_dup = Fix1bHerdr::default().with(
+        "one",
+        vec![
+            codex_pane_with_id(
+                "w5:p1",
+                "w5:t1",
+                "term_w5_p1",
+                &cwd,
+                Some("A"),
+                "idle",
+                false,
+                Some("codex-s"),
+            ),
+            codex_pane_with_id(
+                "w5:p2",
+                "w5:t2",
+                "term_w5_p2",
+                "/tmp/other",
+                Some("B"),
+                "idle",
+                false,
+                Some("codex-s"),
+            ),
+        ],
+    );
+    let ask1 = rig.publish_ask("codex-s", "ask-1c-4a", 101.);
+    assert_eq!(
+        wake_addressed(&rig.keep, &rig.db, &ask1, &same_socket_dup, 101.),
+        "ambiguous_target"
+    );
+    assert!(same_socket_dup.prompts_sent().is_empty());
+
+    let cross_socket_dup = Fix1bHerdr::default()
+        .with(
+            "one",
+            vec![codex_pane_with_id(
+                "w5:p1",
+                "w5:t1",
+                "term_w5_p1",
+                &cwd,
+                Some("A"),
+                "idle",
+                false,
+                Some("codex-s"),
+            )],
+        )
+        .with(
+            "two",
+            vec![codex_pane_with_id(
+                "w2:p1",
+                "w2:t1",
+                "term_w2_p1",
+                "/tmp/other",
+                Some("B"),
+                "idle",
+                false,
+                Some("codex-s"),
+            )],
+        );
+    let ask2 = rig.publish_ask("codex-s", "ask-1c-4b", 102.);
+    assert_eq!(
+        wake_addressed(&rig.keep, &rig.db, &ask2, &cross_socket_dup, 102.),
+        "ambiguous_target"
+    );
+    assert!(cross_socket_dup.prompts_sent().is_empty());
+}
+
+/// Fix 1c Test 5: Pane reports S on the list read and T on the second read (`agent get`):
+/// refused (`target_changed`), nothing sent.
+#[test]
+fn test_fix1c_5_second_read_session_swap_refuses_wake() {
+    let rig = Rig::new(&["codex-s"]);
+    let cwd = rig.repo_str();
+    pane_binding::bind(
+        &rig.db,
+        &CodexPaneBinding {
+            session: "codex-s".into(),
+            socket: sock("one"),
+            pane_id: "w5:p1".into(),
+            terminal_id: "term_w5_p1".into(),
+            terminal_title: "Work".into(),
+            cwd: cwd.clone(),
+            bound_at: 100.,
+        },
+    )
+    .unwrap();
+
+    let swapped = Fix1bHerdr::default()
+        .with(
+            "one",
+            vec![codex_pane_with_id(
+                "w5:p1",
+                "w5:t1",
+                "term_w5_p1",
+                &cwd,
+                Some("Work"),
+                "idle",
+                false,
+                Some("codex-s"),
+            )],
+        )
+        .with_agent_get_override(codex_pane_with_id(
+            "w5:p1",
+            "w5:t1",
+            "term_w5_p1",
+            &cwd,
+            Some("Work"),
+            "idle",
+            false,
+            Some("codex-t"),
+        ));
+    let ask = rig.publish_ask("codex-s", "ask-1c-5", 101.);
+    assert_eq!(
+        wake_addressed(&rig.keep, &rig.db, &ask, &swapped, 101.),
+        "target_changed"
+    );
+    assert!(swapped.prompts_sent().is_empty());
+}
+
+/// Fix 1c R5: In Codex `stop`, urgent output is written and flushed BEFORE herdr bind runs.
+#[test]
+fn test_fix1c_r5_stop_writes_urgent_output_before_herdr_bind() {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    struct FlushTracker {
+        buf: Vec<u8>,
+        flushed: Arc<AtomicBool>,
+    }
+
+    impl Write for FlushTracker {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            self.buf.extend_from_slice(data);
+            Ok(data.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            if !self.buf.is_empty() {
+                self.flushed.store(true, Ordering::SeqCst);
+            }
+            Ok(())
+        }
+    }
+
+    let rig = Rig::new(&["codex-s"]);
+    let cwd = rig.repo_str();
+    rig.db
+        .publish(
+            PublishRequest {
+                room: rig.room.clone(),
+                origin: rig.sender.clone(),
+                kind: ItemKind::Ask,
+                summary: "Urgent stop check".into(),
+                data: json!({"urgent": true}),
+                to: Some("codex-s".into()),
+                body: None,
+                enforce_body_cap: true,
+                trust: Trust::AgentReported,
+                event_key: "ask-1c-r5".into(),
+                caused_by: None,
+                observed_at: 101.,
+                ttl_secs: None,
+            },
+            Some(&rig.keep),
+        )
+        .unwrap();
+
+    let flushed = Arc::new(AtomicBool::new(false));
+    let saw_flushed_at_bind = Arc::new(AtomicBool::new(false));
+    let flushed_check = Arc::clone(&flushed);
+    let saw_check = Arc::clone(&saw_flushed_at_bind);
+    let herdr = Fix1bHerdr::default()
+        .with(
+            "one",
+            vec![codex_pane_with_id(
+                "w5:p1",
+                "w5:t1",
+                "term_w5_p1",
+                &cwd,
+                Some("Work"),
+                "idle",
+                false,
+                Some("codex-s"),
+            )],
+        )
+        .with_on_agent_list(move || {
+            saw_check.store(flushed_check.load(Ordering::SeqCst), Ordering::SeqCst);
+        });
+
+    let mut tracker = FlushTracker {
+        buf: Vec::new(),
+        flushed,
+    };
+    let did_output = handle_hook_with_chain_and_herdr(
+        &rig.keep,
+        "stop",
+        &CodexHookInput {
+            session_id: Some("codex-s".into()),
+            cwd: Some(cwd),
+            turn_id: Some("turn-r5".into()),
+            stop_hook_active: Some(false),
+            ..Default::default()
+        },
+        &[],
+        Some(&herdr),
+        &mut tracker,
+        102.,
+    )
+    .unwrap();
+
+    assert!(did_output, "urgent item must block stop");
+    assert!(
+        saw_flushed_at_bind.load(Ordering::SeqCst),
+        "stop-urgent JSON output must be written and flushed before herdr bind runs"
+    );
+    assert!(
+        pane_binding::get(&rig.db, "codex-s").unwrap().is_some(),
+        "herdr bind still runs after stop-urgent output"
     );
 }

@@ -1190,9 +1190,6 @@ pub(crate) fn handle_hook_with_chain_and_herdr(
             if input.stop_hook_active == Some(true) {
                 return Ok(false);
             }
-            if input.transcript_path.is_none() || host::mode(input) == store::Mode::Interactive {
-                try_bind_codex_pane(keep, None, sid, input.transcript_path.is_none(), herdr, now);
-            }
             let res = store::with_addressed_signal(keep, sid, || {
                 let store = BridgeStore::open_for_hook(&store::default_path(keep))?;
                 let Some((block, item_id)) = store.prepare_stop_urgent(
@@ -1215,6 +1212,9 @@ pub(crate) fn handle_hook_with_chain_and_herdr(
                 let _ = store.mark_stop_blocked(sid, &turn_key, &item_id, Some(keep), now);
                 Ok(Some(item_id))
             })?;
+            if input.transcript_path.is_none() || host::mode(input) == store::Mode::Interactive {
+                try_bind_codex_pane(keep, None, sid, input.transcript_path.is_none(), herdr, now);
+            }
             Ok(res.is_some())
         }
         _ => Ok(false),

@@ -169,16 +169,6 @@ fn pane_cwd(agent: &Value) -> Option<&str> {
         .map(normalize_cwd)
 }
 
-fn pane_matches_cwd(agent: &Value, expected_cwd: &str) -> bool {
-    let expected = normalize_cwd(expected_cwd);
-    ["cwd", "foreground_cwd"].into_iter().any(|key| {
-        agent[key]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .is_some_and(|c| normalize_cwd(c) == expected)
-    })
-}
-
 fn stripped_pane_title(agent: &Value) -> String {
     agent["terminal_title_stripped"]
         .as_str()
@@ -213,12 +203,14 @@ fn all_herdr_sockets(herdr: &dyn Herdr, extra: Option<&Path>) -> Vec<PathBuf> {
     out
 }
 
-/// Whitelist: herdr explicitly reports `agent` codex and `agent_session` `{agent: codex, kind: id, value: session}`.
+/// Whitelist: herdr explicitly reports `agent` codex and `agent_session`
+/// `{agent: codex, source: "herdr:codex", kind: "id", value: session}`.
 fn codex_reported_session(agent: &Value, session: &str) -> bool {
     let reported = &agent["agent_session"];
     agent["agent"]
         .as_str()
         .is_some_and(|a| vendor_agent(Provider::Codex, a))
+        && reported["source"] == "herdr:codex"
         && reported["agent"]
             .as_str()
             .is_some_and(|a| vendor_agent(Provider::Codex, a))
@@ -234,8 +226,6 @@ fn bound_codex_agent_matches(
     if agent["pane_id"].as_str() != Some(binding.pane_id.as_str())
         || agent["terminal_id"].as_str() != Some(binding.terminal_id.as_str())
         || !codex_reported_session(agent, session)
-        || pane_cwd(agent) != Some(normalize_cwd(&binding.cwd))
-        || stripped_pane_title(agent) != binding.terminal_title
     {
         return Err("target_changed");
     }
@@ -243,8 +233,9 @@ fn bound_codex_agent_matches(
 }
 
 /// Bind `sid` only when herdr reports exactly one Codex pane across all sockets with
-/// `agent_session` `{agent: codex, kind: id, value: sid}`. Fails closed on any socket error
-/// or budget expiry, and writes/deletes nothing unless `matched.len() == 1`.
+/// `agent_session` `{agent: codex, source: "herdr:codex", kind: id, value: sid}`.
+/// Fails closed on any socket error or budget expiry, and writes/deletes nothing unless
+/// `matched.len() == 1`.
 pub(crate) fn bind_codex_session_from_herdr(
     db: &BridgeStore,
     sid: &str,
@@ -417,22 +408,6 @@ pub(crate) fn wake_addressed(
                 .count();
             if reported_matches > 1 {
                 return "ambiguous_target";
-            }
-            let cwd_matches = snapshots
-                .iter()
-                .flat_map(|(_, agents)| agents.iter())
-                .filter(|a| {
-                    a["agent"]
-                        .as_str()
-                        .is_some_and(|ag| vendor_agent(Provider::Codex, ag))
-                        && pane_matches_cwd(a, &binding.cwd)
-                })
-                .count();
-            if cwd_matches > 1 {
-                return "ambiguous_target";
-            }
-            if cwd_matches != 1 {
-                return "target_changed";
             }
             if target["focused"] == true {
                 return "target_focused";

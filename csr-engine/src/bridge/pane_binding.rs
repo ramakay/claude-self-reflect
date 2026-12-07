@@ -4,16 +4,23 @@
 //! `HERDR_*` environment variables. To bind session S to a herdr pane without
 //! guessing from working directories, CSR uses a whitelist: it binds S only when
 //! herdr itself reports a single pane across all sockets whose `agent` is codex
-//! and whose `agent_session` has `agent` codex, `kind` `"id"`, and `value == S`.
-//! Both `prompt-submit` and `stop` call this binder (on a new session's first
-//! turn, herdr usually reports `agent_session` only after turn start, so `stop`
-//! captures it). At wake time, `wake_addressed` re-verifies `agent_session == S`,
-//! `pane_id`, `terminal_id`, `cwd`, stripped title, idle/unfocused state,
-//! single-pane checks, and re-reads the binding row before sending.
+//! and whose `agent_session` has `agent` codex, `source` `"herdr:codex"`,
+//! `kind` `"id"`, and `value == S`. Both `prompt-submit` and `stop` call this
+//! binder (on a new session's first turn, herdr usually reports `agent_session`
+//! only after turn start, so `stop` captures it).
+//!
+//! At wake time, `wake_addressed` matches ONLY: same socket, `pane_id`,
+//! `terminal_id`, `agent_session` (including `source == "herdr:codex"` and
+//! `value == S`), idle and unfocused state, no second pane reporting S
+//! (`ambiguous_target`), a second read (`agent get`), and a fresh re-read of
+//! the binding row before sending. `cwd` and `terminal_title` are still stored
+//! in `bridge_codex_pane_bindings` for diagnosis only and decide nothing at
+//! bind or wake time.
 //!
 //! Known limits:
-//! - (a) The wake needs herdr's Codex integration hook; without it, herdr
-//!   reports no `agent_session` id and both bind and wake refuse (fail closed).
+//! - (a) Herdr's Codex hook reports the session id only when it runs with the
+//!   pane's environment; a Codex whose hooks run in a daemon without it is never
+//!   bound, so its wake is refused (fail closed).
 //! - (b) A new Codex session has no binding until herdr has reported its id,
 //!   usually by the end of its first turn.
 //! - (c) A Codex session running outside herdr (e.g. Warp, iTerm, Terminal) is

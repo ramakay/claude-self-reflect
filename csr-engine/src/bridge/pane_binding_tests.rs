@@ -501,10 +501,11 @@ fn test_3_pane_carrying_another_session_id_is_refused() {
     assert!(other_herdr.prompts_sent().is_empty());
 }
 
-/// Test 4 (new behavior):
-/// Two Codex panes with the same cwd across one or multiple sockets: refused.
+/// Test 4 (fix 1c behavior):
+/// Two Codex panes with the same cwd across one or multiple sockets: the pane
+/// reporting `codex-s` still wakes cleanly when the other does not report `codex-s`.
 #[test]
-fn test_4_two_codex_panes_with_same_cwd_are_refused() {
+fn test_4_two_codex_panes_with_same_cwd_wake_bound_pane() {
     let rig = WakeRig::new(&["codex-s"]);
     let cwd = rig.repo_str();
     let bind_herdr = FixtureHerdr::default().with(
@@ -550,9 +551,15 @@ fn test_4_two_codex_panes_with_same_cwd_are_refused() {
     let sent = rig.publish_ask("codex-s", "ask-4a", 102.);
     assert_eq!(
         wake_addressed(&rig.keep, &rig.db, &sent, &same_socket_dup, 102.),
-        "ambiguous_target"
+        "submitted"
     );
-    assert!(same_socket_dup.prompts_sent().is_empty());
+    assert_eq!(
+        same_socket_dup.prompts_sent(),
+        vec![format!(
+            "agent prompt w5:p1 CSR bridge item {} is pending. Pull it by ID.",
+            sent.item.id
+        )]
+    );
 
     let cross_socket_dup = FixtureHerdr::default()
         .with(
@@ -584,16 +591,22 @@ fn test_4_two_codex_panes_with_same_cwd_are_refused() {
     let sent2 = rig.publish_ask("codex-s", "ask-4b", 103.);
     assert_eq!(
         wake_addressed(&rig.keep, &rig.db, &sent2, &cross_socket_dup, 103.),
-        "ambiguous_target"
+        "submitted"
     );
-    assert!(cross_socket_dup.prompts_sent().is_empty());
+    assert_eq!(
+        cross_socket_dup.prompts_sent(),
+        vec![format!(
+            "agent prompt w5:p1 CSR bridge item {} is pending. Pull it by ID.",
+            sent2.item.id
+        )]
+    );
 }
 
-/// Test 5 (new behavior):
-/// Same pane id, different `terminal_id`, different title, different cwd, or changed on
-/// second read (`agent get`): refused, nothing sent.
+/// Test 5 (fix 1c behavior):
+/// Different `terminal_id` or changed second read (`agent get`) is refused, while
+/// a changed title or changed cwd still wakes the bound pane.
 #[test]
-fn test_5_changed_terminal_id_title_cwd_or_second_read_is_refused() {
+fn test_5_changed_terminal_id_or_second_read_refused_title_and_cwd_allowed() {
     let rig = WakeRig::new(&["codex-s"]);
     let cwd = rig.repo_str();
     let bind_herdr = FixtureHerdr::default().with(
@@ -632,7 +645,7 @@ fn test_5_changed_terminal_id_title_cwd_or_second_read_is_refused() {
     );
     assert!(diff_term.prompts_sent().is_empty());
 
-    // Different stripped title.
+    // Different stripped title: still wakes when pane_id, terminal_id, and session id match.
     let diff_title = FixtureHerdr::default().with(
         "one",
         vec![codex_pane(
@@ -649,11 +662,11 @@ fn test_5_changed_terminal_id_title_cwd_or_second_read_is_refused() {
     let s2 = rig.publish_ask("codex-s", "ask-5b", 103.);
     assert_eq!(
         wake_addressed(&rig.keep, &rig.db, &s2, &diff_title, 103.),
-        "target_changed"
+        "submitted"
     );
-    assert!(diff_title.prompts_sent().is_empty());
+    assert_eq!(diff_title.prompts_sent().len(), 1);
 
-    // Different cwd.
+    // Different cwd: still wakes when pane_id, terminal_id, and session id match.
     let diff_cwd = FixtureHerdr::default().with(
         "one",
         vec![codex_pane(
@@ -670,9 +683,9 @@ fn test_5_changed_terminal_id_title_cwd_or_second_read_is_refused() {
     let s3 = rig.publish_ask("codex-s", "ask-5c", 104.);
     assert_eq!(
         wake_addressed(&rig.keep, &rig.db, &s3, &diff_cwd, 104.),
-        "target_changed"
+        "submitted"
     );
-    assert!(diff_cwd.prompts_sent().is_empty());
+    assert_eq!(diff_cwd.prompts_sent().len(), 1);
 
     // Second read (`agent get`) reports a changed terminal_id after `agent list` matched.
     let second_read_changed = FixtureHerdr::default()
