@@ -21,6 +21,11 @@ pub(crate) fn is_claude(c: &Composition) -> bool {
     composition_provider(c) == Provider::Claude
 }
 
+/// Whether a session ID belongs to Claude Code (not `codex:` or `agy:`).
+pub(crate) fn is_claude_sid(sid: &str) -> bool {
+    session_provider(sid) == Provider::Claude
+}
+
 /// Human-facing vendor name (`Claude`, `Codex`, or `agy`).
 pub(crate) fn vendor_name(provider: Provider) -> &'static str {
     provider_display(provider)

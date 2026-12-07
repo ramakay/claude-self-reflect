@@ -727,7 +727,7 @@ impl Pane {
             composition.fault_lines = fault_lines;
             let mut bridge =
                 super::bridge_view::load_snapshot(&self.paths.keep, &self.root, &self.sid, now);
-            let offer = if bridge.enabled {
+            let offer = if bridge.enabled && super::vendor_copy::is_claude_sid(&self.sid) {
                 super::bridge_view::evaluate_pane_offer(&composition, now)
             } else {
                 None

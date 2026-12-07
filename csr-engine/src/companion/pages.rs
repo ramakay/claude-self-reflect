@@ -928,6 +928,7 @@ pub fn page_log_for(data: &Value, provider: crate::bridge::item::Provider) -> Va
         "head": {
             "title": "Commits under your past work",
             "facts": format!("When {who} opens one of these files, CSR gives it a Heads up."),
+            "vendor": provider.as_str(),
         },
         "quiet": "Nothing changed under past conversations here.",
         "sections": [{

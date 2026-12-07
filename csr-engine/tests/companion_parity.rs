@@ -13,6 +13,7 @@ use csr_engine::companion::{
     readings,
     render::{
         instrument::{draw, footer, Batch, Composition, Open},
+        kitty::set_cell_override,
         observation::{self, ObsCard, PopupAt},
         text,
         theme::Theme,
@@ -116,32 +117,80 @@ fn csr_parts_suppresses_claude_only_rings_for_codex_and_agy() {
 
 #[test]
 fn header_ctx_color_falls_back_to_percent_thresholds_for_codex_and_agy() {
+    let max_red_bias = |pix: &tiny_skia::Pixmap, run: &(f32, f32, f32, f32, String)| -> u8 {
+        let scale = pix.width() as f32 / 605.0;
+        let x0 = ((run.0 * scale - 1.0).max(0.0) as u32).min(pix.width().saturating_sub(1));
+        let y0 = ((run.1 * scale - 1.0).max(0.0) as u32).min(pix.height().saturating_sub(1));
+        let x1 = ((run.2 * scale + 1.0).ceil() as u32).min(pix.width());
+        let y1 = ((run.3 * scale + 1.0).ceil() as u32).min(pix.height());
+        let w = pix.width();
+        let pixels = pix.pixels();
+        let mut max_rb = 0_u8;
+        for py in y0..y1 {
+            for px in x0..x1 {
+                let p = pixels[(py * w + px) as usize];
+                max_rb = max_rb.max(p.red().saturating_sub(p.blue()));
+            }
+        }
+        max_rb
+    };
     for (provider, sid) in [("codex", "codex:cx-1"), ("agy", "agy:ag-1")] {
         let s = json!({"id": sid});
-        let mut c = Composition::build(&json!({}), &s, NOW);
-        c.bridge.team = vec![TeamMember {
-            name: "work".into(),
-            name_source: "thread_name".into(),
-            provider: provider.into(),
-            session: sid.split(':').nth(1).unwrap().into(),
-            role: "peer".into(),
-            you: true,
-            ctx_percent: Some(90),
-            state: "busy".into(),
-            ..TeamMember::default()
-        }];
-        let m = draw(&c, 35 * 16, 29 * 34, Theme::Dark, Open::default(), false)
-            .unwrap()
-            .1;
-        let head = m.cards.iter().find(|card| card.title == "header").unwrap();
-        assert!(m.text_runs.iter().any(|r| r.4 == "ctx 90%"));
+        let make_comp = |pct: u32| {
+            let mut c = Composition::build(&json!({}), &s, NOW);
+            c.bridge.team = vec![TeamMember {
+                name: "work".into(),
+                name_source: "thread_name".into(),
+                provider: provider.into(),
+                session: sid.split(':').nth(1).unwrap().into(),
+                role: "peer".into(),
+                you: true,
+                ctx_percent: Some(pct),
+                state: "busy".into(),
+                ..TeamMember::default()
+            }];
+            c
+        };
+        let (pix_low, m_low) = draw(
+            &make_comp(40),
+            35 * 16,
+            29 * 34,
+            Theme::Dark,
+            Open::default(),
+            false,
+        )
+        .unwrap();
+        let run_low = m_low.text_runs.iter().find(|r| r.4 == "ctx 40%").unwrap();
+        let low_rb = max_red_bias(&pix_low, run_low);
+
+        let (pix_high, m_high) = draw(
+            &make_comp(90),
+            35 * 16,
+            29 * 34,
+            Theme::Dark,
+            Open::default(),
+            false,
+        )
+        .unwrap();
+        let head = m_high
+            .cards
+            .iter()
+            .find(|card| card.title == "header")
+            .unwrap();
+        let run_high = m_high.text_runs.iter().find(|r| r.4 == "ctx 90%").unwrap();
+        let high_rb = max_red_bias(&pix_high, run_high);
         assert!(
-            !m.text_runs
+            high_rb >= 40 && low_rb <= 25,
+            "{provider}: expected 90% risk tint (r-b={high_rb}) vs 40% quiet (r-b={low_rb})"
+        );
+        assert!(
+            !m_high
+                .text_runs
                 .iter()
                 .filter(|r| r.3 <= head.top + head.height)
                 .any(|r| r.4.contains("Claude")),
             "{provider}: {:?}",
-            m.text_runs
+            m_high.text_runs
         );
     }
 }
@@ -679,5 +728,163 @@ fn vendor_activity_offer_figure_key_and_hooks_match_vendor() {
         )
         .unwrap();
         assert!(d.copy.contains(expected_event), "{p:?}: {}", d.copy);
+    }
+}
+
+#[test]
+fn live_pane_handoff_offer_is_gated_to_claude_sessions() {
+    let git_dir = tempfile::tempdir().unwrap();
+    let mut git = std::process::Command::new("git");
+    for (k, _) in std::env::vars_os() {
+        if k.to_string_lossy().starts_with("GIT_") {
+            git.env_remove(&k);
+        }
+    }
+    assert!(git
+        .args(["init", "-q"])
+        .arg(git_dir.path())
+        .status()
+        .unwrap()
+        .success());
+    let repo = git_dir.path().canonicalize().unwrap();
+    let (_home, paths) = owner_home();
+    csr_engine::bridge::scope::set_enabled(
+        &paths.keep,
+        true,
+        "test",
+        &[Provider::Claude, Provider::Codex, Provider::Agy],
+    )
+    .unwrap();
+    let (room, worktree) = csr_engine::bridge::scope::resolve_room(
+        &repo,
+        std::time::Instant::now() + std::time::Duration::from_secs(5),
+    )
+    .unwrap();
+    let store = csr_engine::bridge::store::BridgeStore::open(
+        &csr_engine::bridge::store::default_path(&paths.keep),
+    )
+    .unwrap();
+    for (provider, sid) in [
+        (Provider::Claude, "sess-now"),
+        (Provider::Codex, "cx-offer"),
+        (Provider::Agy, "ag-offer"),
+    ] {
+        csr_engine::bridge::store::explicit_join(
+            &store,
+            &room,
+            &csr_engine::bridge::item::Origin {
+                provider,
+                session: sid.into(),
+                worktree: worktree.clone(),
+            },
+            None,
+            NOW - 120.,
+        )
+        .unwrap();
+    }
+    std::fs::write(paths.keep.join("model-limits.json"), r#"{"on": true}"#).unwrap();
+    std::fs::write(
+        paths.keep.join("claude-usage.json"),
+        json!({
+            "at": NOW - 60.,
+            "scoped": [{
+                "model": "Fable",
+                "used": 100.0,
+                "resets": NOW + 86400.,
+                "of_week": 50.0,
+                "allowance": 50.0
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        paths.keep.join("agy-usage.json"),
+        json!({
+            "at": NOW - 60.,
+            "groups": [{
+                "name": "Gemini Models",
+                "models": ["Gemini 4 Neon"],
+                "buckets": [{"window": "weekly", "left": 0.85, "resets": NOW + 86400.}]
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    set_cell_override(Some((26, 58)));
+    for (sid, expect_offer) in [
+        ("sess-now", true),
+        ("codex:cx-offer", false),
+        ("agy:ag-offer", false),
+    ] {
+        let mut a = args("main", sid, 35, 30);
+        a.repo = repo.clone();
+        let mut pane = Pane::new(paths.clone(), &a);
+        pane.pixels = true;
+        pane.enable_cards();
+        pane.frame(35, 30, NOW);
+        let m = pane.instrument_metrics.as_ref().expect("main metrics");
+        let has_offer = m
+            .text_runs
+            .iter()
+            .any(|r| r.4.contains("Handoff needs you"));
+        assert_eq!(
+            has_offer, expect_offer,
+            "{sid}: unexpected offer state: {:?}",
+            m.text_runs
+        );
+        if !expect_offer {
+            assert!(
+                !m.text_runs
+                    .iter()
+                    .any(|r| r.4.contains("Fable weekly at 100%")),
+                "{sid}: {:?}",
+                m.text_runs
+            );
+        }
+    }
+    set_cell_override(None);
+}
+
+#[test]
+fn commits_page_open_row_names_session_vendor() {
+    let data = json!({
+        "total": 1,
+        "shifts": [{
+            "date": "2026-12-06",
+            "oid": "abcdef1234567",
+            "file": "src/lib.rs",
+            "symbol": "foo",
+            "verb": "changed",
+            "subject": "Update foo",
+        }],
+    });
+    for (p, who) in [
+        (Provider::Claude, "Claude"),
+        (Provider::Codex, "Codex"),
+        (Provider::Agy, "agy"),
+    ] {
+        let page = pages::page_log_for(&data, p);
+        let lines = pages::draw_page(&page, 80, 30, &json!({"open": "commit:abcdef1234567"}));
+        let rendered: String = lines
+            .rows
+            .iter()
+            .map(|r| text::plain(r))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            rendered.contains(&format!(
+                "When {who} opens one of these files, CSR gives it a Heads up."
+            )),
+            "{p:?}: {rendered}"
+        );
+        assert!(
+            rendered.contains(&format!("↳ click again → {who}'s prompt")),
+            "{p:?}: {rendered}"
+        );
+        if p != Provider::Claude {
+            assert!(!rendered.contains("Claude"), "{p:?}: {rendered}");
+        }
     }
 }
