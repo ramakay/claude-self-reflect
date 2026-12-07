@@ -222,8 +222,10 @@ pub(crate) fn normalize_used_to_left(message: &str) -> String {
     };
     let trimmed_prefix = prefix.trim_end();
     let num_start = trimmed_prefix
-        .rfind(|c: char| !c.is_ascii_digit() && c != '.')
-        .map_or(0, |idx| idx + 1);
+        .char_indices()
+        .rev()
+        .find(|(_, c)| !c.is_ascii_digit() && *c != '.')
+        .map_or(0, |(idx, c)| idx + c.len_utf8());
     let num_str = &trimmed_prefix[num_start..];
     let Ok(used) = num_str.parse::<f64>() else {
         return message.to_owned();

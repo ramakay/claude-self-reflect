@@ -54,6 +54,10 @@ impl Pct {
         self.left
             .map_or_else(|| "?".into(), |l| format!("{:.0}%", l.max(0.)))
     }
+    fn bare_word(&self) -> String {
+        self.left
+            .map_or_else(|| "?".into(), |l| format!("{:.0}", l.max(0.)))
+    }
 }
 
 impl Usd {
@@ -145,30 +149,12 @@ pub struct ApiSources<'a> {
     pub home: Option<&'a Path>,
 }
 
-fn codex_weekly_left(keep: &Path, home: Option<&Path>, now: f64) -> Option<f64> {
-    let from_history = crate::companion::forecast::last_of(
+fn codex_weekly_left(keep: &Path, now: f64) -> Option<f64> {
+    crate::companion::forecast::last_of(
         &keep.join(crate::companion::forecast::FILE),
         crate::companion::vendor_meter::CODEX_KIND,
     )
     .and_then(|s| gates::checked_reading(now, MAX_AGE_SECS, s.at, 100. - s.used, Some(s.resets)))
-    .filter(|r| r.resets.is_none_or(|reset| reset > now))
-    .map(|r| r.left);
-    if from_history.is_some() {
-        return from_history;
-    }
-    let home = home?;
-    let mut index = crate::companion::codex_runs::CodexRolloutIndex::from_codex_home(
-        crate::hooks::install_codex::codex_home(home),
-    );
-    let quotas = index.refresh(now);
-    let week = &quotas["week"];
-    gates::checked_reading(
-        now,
-        MAX_AGE_SECS,
-        week["at"].as_f64()?,
-        100. - week["percent"].as_f64()?,
-        week["resets_at"].as_f64(),
-    )
     .filter(|r| r.resets.is_none_or(|reset| reset > now))
     .map(|r| r.left)
 }
@@ -193,7 +179,7 @@ pub fn read_in(gates: Option<&Gates>, keep: &Path, api: ApiSources, now: f64) ->
         agy: pct(gates::AGY_CLAUDE_GPT),
         agy_gemini: pct(gates::AGY_GEMINI),
         codex: Pct {
-            left: codex_weekly_left(keep, api.home, now),
+            left: codex_weekly_left(keep, now),
             floor: pct_floor(gates, "Codex"),
         },
         api: Usd {
@@ -259,6 +245,27 @@ impl Capacity {
             self.agy.word(),
             self.agy_gemini.word(),
             self.codex.word(),
+            self.api.word()
+        ))
+    }
+
+    /// Short form for the 35x30 companion pane:
+    /// `Left: plan 16 · agyC 82 · agyG 88 · Cx 31 · API $200`; none when nothing is read.
+    pub fn pane_line(&self) -> Option<String> {
+        if self.plan.left.is_none()
+            && self.agy.left.is_none()
+            && self.agy_gemini.left.is_none()
+            && self.codex.left.is_none()
+            && self.api.left.is_none()
+        {
+            return None;
+        }
+        Some(format!(
+            "Left: plan {} · agyC {} · agyG {} · Cx {} · API {}",
+            self.plan.bare_word(),
+            self.agy.bare_word(),
+            self.agy_gemini.bare_word(),
+            self.codex.bare_word(),
             self.api.word()
         ))
     }

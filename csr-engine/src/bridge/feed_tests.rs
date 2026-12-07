@@ -728,3 +728,203 @@ fn sample_feed_output() {
     ));
     println!("\n{out}");
 }
+
+#[test]
+fn folded_block_caps_at_8_busiest_first_with_overflow_summary() {
+    let fx = setup_room();
+    let lead = origin(Provider::Claude, "lead-sess-0001", &fx.repo);
+    join_session(&fx, &lead, Mode::Interactive, Some("claude-opus-5-5"));
+    for s in 1..=11usize {
+        let w = origin(Provider::Agy, &format!("sess-{s:02}-0000"), &fx.repo);
+        join_session(&fx, &w, Mode::Headless, Some("gemini-4-neon-high"));
+        for f in 0..s {
+            publish_item(
+                &fx,
+                &w,
+                ItemKind::FileChanged,
+                &format!("Edited f{f}.rs"),
+                json!({}),
+                None,
+                NOW - 600. + (f as f64) * 10.,
+                &format!("fc-{s}-{f}"),
+            );
+        }
+    }
+    let feed = collect(
+        &fx.keep,
+        Some(&fx.db),
+        &fx.room,
+        FeedOptions::default(),
+        NOW,
+    )
+    .unwrap();
+    let text = render_text(&feed);
+    let activity = text.split("Activity (folded):\n").nth(1).unwrap();
+    let lines: Vec<&str> = activity
+        .lines()
+        .take_while(|l| !l.trim().is_empty())
+        .collect();
+    assert_eq!(lines.len(), 9, "expected 8 sessions + 1 overflow:\n{text}");
+    assert!(lines[0].contains("11 files edited"), "{lines:?}");
+    assert!(lines[7].contains("4 files edited"), "{lines:?}");
+    assert_eq!(lines[8], "  3 more sessions, 6 files edited");
+}
+
+#[test]
+fn asks_older_than_24h_print_no_linked_answer_and_limit_zero_prints_count() {
+    let fx = setup_room();
+    let lead = origin(Provider::Claude, "lead-sess-0001", &fx.repo);
+    let worker = origin(Provider::Codex, "work-sess-0002", &fx.repo);
+    join_session(&fx, &lead, Mode::Interactive, Some("claude-opus-5-5"));
+    join_session(&fx, &worker, Mode::Headless, Some("gpt-5.3-astra"));
+
+    publish_item(
+        &fx,
+        &worker,
+        ItemKind::Ask,
+        "Old unlinked ask",
+        json!({}),
+        None,
+        NOW - 25. * 3600.,
+        "old-ask",
+    );
+    publish_item(
+        &fx,
+        &worker,
+        ItemKind::Ask,
+        "Fresh owed ask",
+        json!({}),
+        None,
+        NOW - 120.,
+        "fresh-ask",
+    );
+
+    let feed = collect(
+        &fx.keep,
+        Some(&fx.db),
+        &fx.room,
+        FeedOptions::default(),
+        NOW,
+    )
+    .unwrap();
+    assert_eq!(feed.ask_stats.owed_count, 1);
+    let old_row = feed
+        .rows
+        .iter()
+        .find(|r| r.summary == "Old unlinked ask")
+        .unwrap();
+    assert_eq!(old_row.state.as_deref(), Some("no linked answer"));
+
+    let text = render_text(&feed);
+    assert!(text.contains("[ask · no linked answer]"), "{text}");
+    assert!(text.contains("[ask · owed 2m]"), "{text}");
+    assert!(text.contains("· 1 owed"), "{text}");
+
+    let zero = run_output(
+        &fx.keep,
+        &fx.repo,
+        FeedOptions {
+            limit: 0,
+            since_mins: None,
+        },
+        false,
+        NOW,
+    )
+    .unwrap();
+    assert!(zero.contains("0 of 2 rows shown"), "{zero}");
+    assert!(!zero.contains("no items"), "{zero}");
+}
+
+#[test]
+fn live_room_scale_benchmark() {
+    let fx = setup_room();
+    let lead = origin(Provider::Claude, "lead-sess-0001", &fx.repo);
+    join_session(&fx, &lead, Mode::Interactive, Some("claude-opus-5-5"));
+    let mut workers = Vec::new();
+    for i in 0..24usize {
+        let w = origin(Provider::Agy, &format!("bench-w-{i:02}-0000"), &fx.repo);
+        join_session(&fx, &w, Mode::Headless, Some("gemini-4-neon-high"));
+        workers.push(w);
+    }
+    for i in 0..33usize {
+        save_run(
+            &fx,
+            &uuid::Uuid::new_v4().to_string(),
+            &format!("run-{i:02}"),
+            if i % 3 == 0 {
+                Provider::Codex
+            } else {
+                Provider::Agy
+            },
+            "gemini-4-neon-high",
+            &workers[i % 24].session,
+            &lead,
+            NOW - 7200. + (i as f64) * 60.,
+            if i == 32 { "running" } else { "done" },
+            "ok",
+            i % 2 == 0,
+        );
+    }
+    // 8,359 items: 4,899 file_changed across 24 sessions + 3,460 signal items (incl. 92 asks).
+    fx.db
+        .with_conn(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            for i in 0..8_359usize {
+                let (kind, summary, data) = if i < 4_899 {
+                    (
+                        "file_changed",
+                        format!("Edited src/f{i}.rs"),
+                        json!({"path": format!("src/f{i}.rs")}),
+                    )
+                } else if i < 4_899 + 92 {
+                    let q = (i - 4_899) as i64;
+                    ("ask", format!("Question {q}"), json!({}))
+                } else {
+                    ("decision", format!("Decision {i}"), json!({}))
+                };
+                let w = &workers[i % 24];
+                tx.execute(
+                    "INSERT INTO bridge_items
+                     (id, room, origin_session, origin_provider, kind, summary, data,
+                      to_session, trust, chain, caused_by, body_kind, body_bytes,
+                      observed_at, expires_at, origin_worktree)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, 'observed', ?8, NULL,
+                             NULL, NULL, ?9, ?10, ?11)",
+                    rusqlite::params![
+                        format!("b1_{i:016x}"),
+                        fx.room,
+                        w.session,
+                        w.provider.as_str(),
+                        kind,
+                        summary,
+                        data.to_string(),
+                        serde_json::to_string(&vec![&w.session]).unwrap(),
+                        NOW - 7200. + (i as f64) * 0.5,
+                        NOW + 86_400.,
+                        fx.repo.to_string_lossy().as_ref(),
+                    ],
+                )?;
+            }
+            tx.commit()?;
+            Ok(())
+        })
+        .unwrap();
+
+    let t0 = std::time::Instant::now();
+    let out = run_output(
+        &fx.keep,
+        &fx.repo,
+        FeedOptions {
+            limit: 22,
+            since_mins: None,
+        },
+        false,
+        NOW,
+    )
+    .unwrap();
+    let elapsed = t0.elapsed().as_secs_f64();
+    let line_count = out.lines().count();
+    println!("LIVE_BENCH: {elapsed:.3}s, {line_count} lines for --limit 22");
+    assert!(elapsed < 1.0, "feed took {elapsed:.3}s (>= 1.0s)");
+    assert!(line_count <= 70, "expected compact feed, got {line_count}");
+}

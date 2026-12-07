@@ -130,9 +130,8 @@ pub struct UsageHead {
     pub direction: String,
     pub direction_sev: String,
     pub sev: String,
-    /// `Left: Claude plan 16% · agy Claude/GPT 82% · agy Gemini 88% · Codex 31% · API $200`:
-    /// where work can go (`bridge::capacity`). When the plan is under its floor the direction
-    /// already says so.
+    /// `Left: plan 16 · agyC 82 · agyG 88 · Cx 31 · API $200`: where work can go
+    /// (`bridge::capacity`). When the plan is under its floor the direction already says so.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub claude_models: Option<String>,
 }

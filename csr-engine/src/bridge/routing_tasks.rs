@@ -84,57 +84,52 @@ impl Queue {
         id: &str,
         origin: Option<String>,
         target: Option<String>,
-        caused_by: Option<&str>,
         observed_at: f64,
         data: Value,
     ) {
-        let label = data["task"]
+        let Some(label) = data["task"]
             .as_str()
             .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let status_opt = data["status"]
-            .as_str()
-            .or_else(|| data["verb"].as_str())
-            .map(|s| s.trim().to_ascii_lowercase())
-            .filter(|s| !matches!(s.as_str(), "" | "raise" | "flag"));
+            .filter(|s| !s.is_empty())
+        else {
+            return;
+        };
+        let Some(status) = data["status"].as_str().or_else(|| data["verb"].as_str()) else {
+            return;
+        };
+        let status = status.trim().to_ascii_lowercase();
+        if matches!(status.as_str(), "" | "raise" | "flag") {
+            return;
+        }
         let thread = data["thread"].as_str().filter(|s| !s.is_empty());
         let existing = thread
             .and_then(|root| self.by_ref.get(root))
-            .or_else(|| caused_by.and_then(|parent| self.by_ref.get(parent)))
-            .or_else(|| label.and_then(|lbl| self.by_ref.get(lbl)))
+            .or_else(|| self.by_ref.get(label))
             .copied();
-        let index = match (existing, label, &status_opt) {
-            (Some(idx), _, _) => idx,
-            (None, Some(lbl), Some(_)) => {
-                self.tasks.push(Task {
-                    label: lbl.to_owned(),
-                    kind: if lbl == "E2E1" {
-                        Kind::Build
-                    } else {
-                        Kind::Unknown
-                    },
-                    target: None,
-                    claude_origin: origin,
-                    status: String::new(),
-                    dependencies: vec![],
-                    last_at: observed_at,
-                });
-                self.tasks.len() - 1
-            }
-            _ => return,
-        };
+        let index = existing.unwrap_or_else(|| {
+            self.tasks.push(Task {
+                label: label.to_owned(),
+                kind: if label == "E2E1" {
+                    Kind::Build
+                } else {
+                    Kind::Unknown
+                },
+                target: None,
+                claude_origin: origin,
+                status: String::new(),
+                dependencies: vec![],
+                last_at: observed_at,
+            });
+            self.tasks.len() - 1
+        });
         self.by_ref.insert(id.to_owned(), index);
-        if let Some(lbl) = label {
-            self.by_ref.insert(lbl.to_owned(), index);
-        }
+        self.by_ref.insert(label.to_owned(), index);
         if let Some(thread) = thread {
             self.by_ref.insert(thread.to_owned(), index);
         }
         let task = &mut self.tasks[index];
         task.last_at = task.last_at.max(observed_at);
-        if let Some(status) = status_opt {
-            task.status = status;
-        }
+        task.status = status;
         if let Some(kind) = kind(&data) {
             task.kind = kind;
         }
@@ -196,7 +191,7 @@ pub(super) fn oldest(
     now: f64,
 ) -> anyhow::Result<(Option<Task>, bool)> {
     let mut stmt = conn.prepare(
-        "SELECT id, origin_session, origin_provider, to_session, caused_by, observed_at, data
+        "SELECT id, origin_session, origin_provider, to_session, observed_at, data
          FROM bridge_items
          WHERE room = ?1 AND kind = 'task' AND expires_at > ?2
            AND (to_session IS NULL OR (?3 != '' AND (to_session = ?3 OR origin_session = ?3)))
@@ -213,14 +208,12 @@ pub(super) fn oldest(
             None
         };
         let target = row.get(3)?;
-        let caused_by: Option<String> = row.get(4)?;
-        let observed_at: f64 = row.get(5)?;
-        let raw: String = row.get(6)?;
+        let observed_at: f64 = row.get(4)?;
+        let raw: String = row.get(5)?;
         queue.record(
             &id,
             origin,
             target,
-            caused_by.as_deref(),
             observed_at,
             serde_json::from_str(&raw)?,
         );
@@ -234,7 +227,14 @@ pub(super) fn oldest(
 pub(crate) fn open_tasks(conn: &Connection, room: &str, now: f64) -> anyhow::Result<OpenTasks> {
     let mut stmt = conn.prepare(
         "SELECT id, kind, data, caused_by, observed_at FROM bridge_items
-         WHERE room = ?1 AND expires_at > ?2 AND kind != 'turn'
+         WHERE room = ?1 AND expires_at > ?2
+           AND (
+             kind = 'task'
+             OR (
+               kind IN ('decision', 'ask', 'answer', 'blocker', 'waiting_on')
+               AND (caused_by IS NOT NULL OR json_extract(data, '$.thread') IS NOT NULL)
+             )
+           )
          ORDER BY seq",
     )?;
     let mut rows = stmt.query(params![room, now])?;
@@ -245,9 +245,23 @@ pub(crate) fn open_tasks(conn: &Connection, room: &str, now: f64) -> anyhow::Res
         let raw: String = row.get(2)?;
         let caused_by: Option<String> = row.get(3)?;
         let observed_at: f64 = row.get(4)?;
-        if let Ok(data) = serde_json::from_str(&raw) {
+        if let Ok(data) = serde_json::from_str::<Value>(&raw) {
             if kind_str == "task" {
-                queue.record(&id, None, None, caused_by.as_deref(), observed_at, data);
+                let has_label = data["task"].as_str().is_some_and(|s| !s.trim().is_empty());
+                let has_status = data["status"]
+                    .as_str()
+                    .or_else(|| data["verb"].as_str())
+                    .is_some_and(|s| {
+                        let s = s.trim();
+                        !s.is_empty()
+                            && !s.eq_ignore_ascii_case("raise")
+                            && !s.eq_ignore_ascii_case("flag")
+                    });
+                if has_label && has_status {
+                    queue.record(&id, None, None, observed_at, data);
+                } else {
+                    queue.record_thread_activity(&id, caused_by.as_deref(), observed_at, &data);
+                }
             } else {
                 queue.record_thread_activity(&id, caused_by.as_deref(), observed_at, &data);
             }
@@ -292,7 +306,7 @@ pub(crate) fn visible_open_task_count(
             return Ok(0);
         }
         let mut stmt = conn.prepare(
-            "SELECT id, data, caused_by, observed_at FROM bridge_items
+            "SELECT id, data, observed_at FROM bridge_items
              WHERE room = ?1 AND kind = 'task' AND expires_at > ?2
                AND (to_session IS NULL OR to_session = ?3 OR origin_session = ?3)
              ORDER BY seq",
@@ -302,10 +316,9 @@ pub(crate) fn visible_open_task_count(
         while let Some(row) = rows.next()? {
             let id: String = row.get(0)?;
             let raw: String = row.get(1)?;
-            let caused_by: Option<String> = row.get(2)?;
-            let observed_at: f64 = row.get(3)?;
-            if let Ok(data) = serde_json::from_str(&raw) {
-                queue.record(&id, None, None, caused_by.as_deref(), observed_at, data);
+            let observed_at: f64 = row.get(2)?;
+            if let Ok(data) = serde_json::from_str::<Value>(&raw) {
+                queue.record(&id, None, None, observed_at, data);
             }
         }
         Ok(queue
@@ -346,7 +359,7 @@ mod tests {
                     json!({"thread": "first", "task": "E2E1", "status": old_status}),
                 ),
             ] {
-                queue.record(id, None, None, None, 0.0, data);
+                queue.record(id, None, None, 0.0, data);
             }
             queue
         };
@@ -365,10 +378,48 @@ mod tests {
             "first",
             None,
             None,
-            None,
             0.0,
             json!({"task": "Waiting", "status": "queued", "after": "unknown"}),
         );
         assert!(matches!(queue.next(), (None, true)));
+    }
+
+    #[test]
+    fn status_less_item_resolving_to_existing_task_changes_nothing() {
+        let mut queue = Queue::default();
+        queue.record(
+            "root-1",
+            None,
+            Some("orig-target".into()),
+            100.0,
+            json!({"task": "T1", "status": "queued", "kind": "build", "after": "dep-a"}),
+        );
+        for (item_id, data) in [
+            (
+                "noop-none",
+                json!({"thread": "root-1", "task": "T1", "kind": "review", "after": "dep-b"}),
+            ),
+            (
+                "noop-empty",
+                json!({"thread": "root-1", "task": "T1", "status": "", "kind": "browser"}),
+            ),
+            (
+                "noop-flag",
+                json!({"thread": "root-1", "task": "T1", "status": "flag", "depends_on": ["dep-c"]}),
+            ),
+        ] {
+            queue.record(item_id, None, Some("new-target".into()), 200.0, data);
+            assert!(
+                !queue.by_ref.contains_key(item_id),
+                "{item_id} must not enter by_ref"
+            );
+        }
+        assert_eq!(queue.tasks.len(), 1);
+        let t = &queue.tasks[0];
+        assert_eq!(t.status, "queued");
+        assert_eq!(t.kind, Kind::Build);
+        assert_eq!(t.dependencies, vec!["dep-a"]);
+        assert_eq!(t.target.as_deref(), Some("orig-target"));
+        assert_eq!(t.last_at, 100.0);
     }
 }

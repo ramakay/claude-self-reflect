@@ -381,16 +381,16 @@ pub(super) fn build(claude: &[Row], vendors: &[Meter], now: f64) -> Option<Value
     }))
 }
 
-/// Add the capacity view to the head: `claude_models` is the line (`Left: Claude plan 16% · agy
-/// Claude/GPT 82% · agy Gemini 88% · Codex 31% · API $200`), and when the plan is under its floor
-/// `direction` names the next Claude source with room (agy, an API lane) before any other vendor.
+/// Add the capacity view to the head: `claude_models` is the short pane line (`Left: plan 16 ·
+/// agyC 82 · agyG 88 · Cx 31 · API $200`), and when the plan is under its floor `direction` names
+/// the next Claude source with room (agy, an API lane) before any other vendor.
 pub(super) fn with_claude_models(
     head: Option<Value>,
     cap: &crate::bridge::capacity::Capacity,
 ) -> Option<Value> {
     let mut head = head?;
     let obj = head.as_object_mut()?;
-    if let Some(line) = cap.line() {
+    if let Some(line) = cap.pane_line() {
         obj.insert("claude_models".into(), json!(line));
     }
     if let Some(advice) = cap.advice() {
@@ -437,7 +437,7 @@ mod tests {
         let ok = with_claude_models(Some(head.clone()), &cap(16.)).unwrap();
         assert_eq!(
             ok["claude_models"],
-            "Left: Claude plan 16% · agy Claude/GPT 82% · agy Gemini ? · Codex ? · API $200"
+            "Left: plan 16 · agyC 82 · agyG ? · Cx ? · API $200"
         );
         assert!(ok["direction"]
             .as_str()

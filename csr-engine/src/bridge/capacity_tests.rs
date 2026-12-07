@@ -317,6 +317,10 @@ fn all_five_pools_read_left_and_json_stays_unchanged() {
             "Left: Claude plan 92% · agy Claude/GPT 82% · agy Gemini 88% · Codex 31% · API $23.80"
         )
     );
+    assert_eq!(
+        c.pane_line().as_deref(),
+        Some("Left: plan 92 · agyC 82 · agyG 88 · Cx 31 · API $23.80")
+    );
     let json = serde_json::to_value(c).unwrap();
     let mut keys: Vec<&str> = json
         .as_object()
@@ -335,6 +339,12 @@ fn used_messages_normalize_to_left_without_changing_already_left_ones() {
         "codex: 31% left; resets Wed"
     );
     assert_eq!(gates::normalize_used_to_left("69% used"), "31% left");
+    assert_eq!(gates::normalize_used_to_left("≈69% used"), "≈31% left");
+    assert_eq!(
+        gates::normalize_used_to_left("réservé 69% used"),
+        "réservé 31% left"
+    );
+    assert_eq!(gates::normalize_used_to_left("à69% used"), "à31% left");
     assert_eq!(
         gates::normalize_used_to_left("40% left (60% used)"),
         "40% left (60% used)"

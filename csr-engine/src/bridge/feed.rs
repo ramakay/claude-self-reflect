@@ -27,6 +27,8 @@ use super::{
 };
 
 const SIGNAL_KINDS: [&str; 6] = ["decision", "task", "ask", "answer", "blocker", "waiting_on"];
+const FOLDED_MAX_LINES: usize = 8;
+const ASK_OWED_WINDOW_SECS: f64 = 24.0 * 3600.0;
 
 const UNKNOWN_METERS: &str =
     "Left: Claude plan ? · agy Claude/GPT ? · agy Gemini ? · Codex ? · API ?";
@@ -106,6 +108,7 @@ pub struct RoomFeed {
     pub live_runs: Vec<LiveRunSummary>,
     pub meters: String,
     pub rows: Vec<FeedRow>,
+    pub total_rows: usize,
     pub folded: Vec<FoldedActivity>,
     pub ask_stats: AskStats,
 }
@@ -118,16 +121,22 @@ struct SessionMeta {
     role: String,
 }
 
-struct RawItem {
-    seq: i64,
-    id: String,
-    origin_session: String,
-    origin_provider: String,
+struct PendingRow {
+    session: Option<String>,
+    provider_raw: String,
+    who_override: Option<String>,
+    model_override: Option<String>,
+    role_override: Option<String>,
     kind: String,
-    summary: String,
-    data: Value,
-    caused_by: Option<String>,
-    observed_at: f64,
+    summary_raw: String,
+    thread_raw: Option<String>,
+    proof_raw: Option<String>,
+    state_raw: Option<String>,
+    latency_secs: Option<f64>,
+    at_secs: f64,
+    sort_seq: i64,
+    ask_age_secs: Option<f64>,
+    answer_id: Option<String>,
 }
 
 struct AnswerRef {
@@ -201,13 +210,24 @@ fn pacific_hm(at: f64) -> String {
     dt.format("%H:%M").to_string()
 }
 
-fn json_str(v: &Value, keys: &[&str]) -> Option<String> {
+struct RawItem {
+    seq: i64,
+    id: String,
+    origin_session: String,
+    origin_provider: String,
+    kind: String,
+    summary: String,
+    data: Value,
+    caused_by: Option<String>,
+    observed_at: f64,
+}
+
+fn json_str_raw<'a>(v: &'a Value, keys: &[&str]) -> Option<&'a str> {
     keys.iter().find_map(|k| {
         v.get(*k)
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(clean)
     })
 }
 
@@ -376,8 +396,8 @@ fn find_answer<'a>(
     if let Some(ans) = first_after(by_caused.get(&item.id)) {
         return Some(ans);
     }
-    if let Some(thread) = json_str(&item.data, &["thread"]) {
-        if let Some(ans) = first_after(by_thread.get(&thread)) {
+    if let Some(thread) = json_str_raw(&item.data, &["thread"]) {
+        if let Some(ans) = first_after(by_thread.get(thread)) {
             return Some(ans);
         }
     }
@@ -396,7 +416,7 @@ fn push_run_events(
     keep: &Path,
     runs: &[&Run],
     since_ts: Option<f64>,
-    rows: &mut Vec<FeedRow>,
+    rows: &mut Vec<PendingRow>,
     sort_seq: &mut i64,
 ) {
     let mut next_seq = || {
@@ -405,9 +425,9 @@ fn push_run_events(
     };
     for r in runs {
         let who = if !r.label.trim().is_empty() {
-            clean(&r.label)
+            r.label.clone()
         } else {
-            clean(&r.lane)
+            r.lane.clone()
         };
         let vendor = r.provider.as_str().to_owned();
         let model = team::model_word(&r.model);
@@ -417,24 +437,24 @@ fn push_run_events(
             team::ROLE_WORKER.to_owned()
         };
         let thread = if !r.task_key.trim().is_empty() {
-            Some(clean(&r.task_key))
+            Some(r.task_key.clone())
         } else {
             Some(r.id.clone())
         };
         let proof = Some(r.id.clone());
 
         if r.created > 0.0 && since_ts.is_none_or(|s| r.created >= s) {
-            rows.push(FeedRow {
-                at: pacific_full(r.created),
-                who: who.clone(),
-                vendor: vendor.clone(),
-                model: model.clone(),
-                role: role.clone(),
+            rows.push(PendingRow {
+                session: r.conversation.clone(),
+                provider_raw: vendor.clone(),
+                who_override: Some(who.clone()),
+                model_override: Some(model.clone()),
+                role_override: Some(role.clone()),
                 kind: "run_state".into(),
-                summary: clean(&format!("run {} ({}) started", r.label, r.lane)),
-                thread: thread.clone(),
-                proof: proof.clone(),
-                state: Some("started".into()),
+                summary_raw: format!("run {} ({}) started", r.label, r.lane),
+                thread_raw: thread.clone(),
+                proof_raw: proof.clone(),
+                state_raw: Some("started".into()),
                 latency_secs: None,
                 at_secs: r.created,
                 sort_seq: next_seq(),
@@ -449,17 +469,17 @@ fn push_run_events(
                 .or_else(|| r.window.as_ref().and_then(|w| w.ended_at))
                 .unwrap_or(r.created + 0.001);
             if since_ts.is_none_or(|s| ready_at >= s) {
-                rows.push(FeedRow {
-                    at: pacific_full(ready_at),
-                    who: who.clone(),
-                    vendor: vendor.clone(),
-                    model: model.clone(),
-                    role: role.clone(),
+                rows.push(PendingRow {
+                    session: r.conversation.clone(),
+                    provider_raw: vendor.clone(),
+                    who_override: Some(who.clone()),
+                    model_override: Some(model.clone()),
+                    role_override: Some(role.clone()),
                     kind: "run_state".into(),
-                    summary: clean(&format!("run {} ({}) ready-for-review", r.label, r.lane)),
-                    thread: thread.clone(),
-                    proof: proof.clone(),
-                    state: Some("ready-for-review".into()),
+                    summary_raw: format!("run {} ({}) ready-for-review", r.label, r.lane),
+                    thread_raw: thread.clone(),
+                    proof_raw: proof.clone(),
+                    state_raw: Some("ready-for-review".into()),
                     latency_secs: None,
                     at_secs: ready_at,
                     sort_seq: next_seq(),
@@ -490,26 +510,22 @@ fn push_run_events(
                 })
                 .unwrap_or(r.created + 0.002);
             if since_ts.is_none_or(|s| state_at >= s) {
-                let detail = clean(&r.detail);
-                let summary = if r.detail.trim().is_empty() {
-                    clean(&format!("run {} ({}) {state_name}", r.label, r.lane))
+                let summary_raw = if r.detail.trim().is_empty() {
+                    format!("run {} ({}) {state_name}", r.label, r.lane)
                 } else {
-                    clean(&format!(
-                        "run {} ({}) {state_name}: {detail}",
-                        r.label, r.lane
-                    ))
+                    format!("run {} ({}) {state_name}: {}", r.label, r.lane, r.detail)
                 };
-                rows.push(FeedRow {
-                    at: pacific_full(state_at),
-                    who,
-                    vendor,
-                    model,
-                    role,
+                rows.push(PendingRow {
+                    session: r.conversation.clone(),
+                    provider_raw: vendor,
+                    who_override: Some(who),
+                    model_override: Some(model),
+                    role_override: Some(role),
                     kind: "run_state".into(),
-                    summary,
-                    thread,
-                    proof,
-                    state: Some(state_name.to_owned()),
+                    summary_raw,
+                    thread_raw: thread,
+                    proof_raw: proof,
+                    state_raw: Some(state_name.to_owned()),
                     latency_secs: None,
                     at_secs: state_at,
                     sort_seq: next_seq(),
@@ -562,37 +578,107 @@ pub fn collect(
 
     let (mut meta_map, db_models) = build_session_maps(keep, db, room, &team_members, &room_runs);
 
-    let mut rows: Vec<FeedRow> = Vec::new();
-    let mut folded_map: HashMap<String, FoldedActivity> = HashMap::new();
+    let mut pending: Vec<PendingRow> = Vec::new();
+    let mut folded: Vec<FoldedActivity> = Vec::new();
     let mut ask_latencies: Vec<f64> = Vec::new();
     let mut owed_count: usize = 0;
 
     if let Some(store) = db {
-        let items: Vec<RawItem> = store.with_conn(|conn| {
+        let (items, folded_raw) = store.with_conn(|conn| {
             let mut stmt = conn.prepare(
                 "SELECT seq, id, origin_session, origin_provider, kind, summary, data, caused_by, observed_at
                  FROM bridge_items
-                 WHERE room = ?1 AND expires_at > ?2 AND kind != 'turn'
+                 WHERE room = ?1 AND expires_at > ?2
+                   AND kind IN ('decision', 'task', 'ask', 'answer', 'blocker', 'waiting_on')
                    AND (?3 IS NULL OR observed_at >= ?3)
                  ORDER BY observed_at ASC, seq ASC",
             )?;
-            let mapped = stmt.query_map(params![room, now, since_ts], |r| {
-                let raw_data: String = r.get(6)?;
-                let data: Value = serde_json::from_str(&raw_data).unwrap_or(Value::Null);
-                Ok(RawItem {
-                    seq: r.get(0)?,
-                    id: r.get(1)?,
-                    origin_session: r.get(2)?,
-                    origin_provider: r.get(3)?,
-                    kind: r.get(4)?,
-                    summary: r.get(5)?,
-                    data,
-                    caused_by: r.get(7)?,
-                    observed_at: r.get(8)?,
-                })
-            })?;
-            Ok(mapped.collect::<rusqlite::Result<Vec<_>>>()?)
+            let items = stmt
+                .query_map(params![room, now, since_ts], |r| {
+                    let raw_data: String = r.get(6)?;
+                    let data: Value = serde_json::from_str(&raw_data).unwrap_or(Value::Null);
+                    Ok(RawItem {
+                        seq: r.get(0)?,
+                        id: r.get(1)?,
+                        origin_session: r.get(2)?,
+                        origin_provider: r.get(3)?,
+                        kind: r.get(4)?,
+                        summary: r.get(5)?,
+                        data,
+                        caused_by: r.get(7)?,
+                        observed_at: r.get(8)?,
+                    })
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+
+            let mut fstmt = conn.prepare(
+                "SELECT origin_session, origin_provider,
+                        SUM(CASE WHEN kind = 'file_changed' THEN 1 ELSE 0 END) AS files_edited,
+                        SUM(CASE WHEN kind = 'context_state' THEN 1 ELSE 0 END) AS ctx_updates,
+                        MIN(observed_at) AS first_at,
+                        MAX(observed_at) AS last_at
+                 FROM bridge_items
+                 WHERE room = ?1 AND expires_at > ?2
+                   AND kind IN ('file_changed', 'context_state')
+                   AND (?3 IS NULL OR observed_at >= ?3)
+                 GROUP BY origin_session, origin_provider",
+            )?;
+            let folded_rows = fstmt
+                .query_map(params![room, now, since_ts], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, i64>(3)?,
+                        r.get::<_, f64>(4)?,
+                        r.get::<_, f64>(5)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok((items, folded_rows))
         })?;
+
+        let mut folded_by_session: HashMap<String, (String, usize, usize, f64, f64)> =
+            HashMap::new();
+        for (sess, prov, files_i, ctx_i, first_at, last_at) in folded_raw {
+            let files = usize::try_from(files_i.max(0)).unwrap_or(0);
+            let ctx = usize::try_from(ctx_i.max(0)).unwrap_or(0);
+            folded_by_session
+                .entry(sess)
+                .and_modify(|e| {
+                    e.1 += files;
+                    e.2 += ctx;
+                    e.3 = e.3.min(first_at);
+                    e.4 = e.4.max(last_at);
+                })
+                .or_insert((prov, files, ctx, first_at, last_at));
+        }
+        let mut folded_sorted: Vec<_> = folded_by_session.into_iter().collect();
+        folded_sorted.sort_by(|a, b| {
+            b.1 .1
+                .cmp(&a.1 .1)
+                .then_with(|| b.1 .2.cmp(&a.1 .2))
+                .then_with(|| b.1 .4.total_cmp(&a.1 .4))
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        for (idx, (sess, (prov, files_edited, ctx_updates, first_at, last_at))) in
+            folded_sorted.into_iter().enumerate()
+        {
+            let (who, vendor) = if idx < FOLDED_MAX_LINES {
+                let meta = resolve_session_meta(keep, &mut meta_map, &db_models, &sess, &prov);
+                (meta.who, meta.vendor)
+            } else {
+                (sess, prov)
+            };
+            folded.push(FoldedActivity {
+                who,
+                vendor,
+                files_edited,
+                ctx_updates,
+                first_at,
+                last_at,
+            });
+        }
 
         let mut ans_by_caused: HashMap<String, Vec<AnswerRef>> = HashMap::new();
         let mut ans_by_thread: HashMap<String, Vec<AnswerRef>> = HashMap::new();
@@ -611,11 +697,14 @@ pub fn collect(
                         observed_at: item.observed_at,
                     });
             }
-            if let Some(thread) = json_str(&item.data, &["thread"]) {
-                ans_by_thread.entry(thread).or_default().push(AnswerRef {
-                    id: item.id.clone(),
-                    observed_at: item.observed_at,
-                });
+            if let Some(thread) = json_str_raw(&item.data, &["thread"]) {
+                ans_by_thread
+                    .entry(thread.to_owned())
+                    .or_default()
+                    .push(AnswerRef {
+                        id: item.id.clone(),
+                        observed_at: item.observed_at,
+                    });
             }
             if let (Some(run_id), Some(q)) = (
                 item.data.get("bridge_run").and_then(Value::as_str),
@@ -632,87 +721,74 @@ pub fn collect(
         }
 
         for item in &items {
-            let meta = resolve_session_meta(
-                keep,
-                &mut meta_map,
-                &db_models,
-                &item.origin_session,
-                &item.origin_provider,
-            );
-            if matches!(item.kind.as_str(), "file_changed" | "context_state") {
-                let entry = folded_map
-                    .entry(item.origin_session.clone())
-                    .or_insert_with(|| FoldedActivity {
-                        who: meta.who.clone(),
-                        vendor: meta.vendor.clone(),
-                        files_edited: 0,
-                        ctx_updates: 0,
-                        first_at: item.observed_at,
-                        last_at: item.observed_at,
-                    });
-                if item.kind == "file_changed" {
-                    entry.files_edited += 1;
-                } else {
-                    entry.ctx_updates += 1;
-                }
-                entry.first_at = entry.first_at.min(item.observed_at);
-                entry.last_at = entry.last_at.max(item.observed_at);
-                continue;
-            }
             if !SIGNAL_KINDS.contains(&item.kind.as_str()) {
                 continue;
             }
-            let thread = json_str(&item.data, &["thread"])
+            let thread_raw = json_str_raw(&item.data, &["thread"])
+                .map(str::to_owned)
                 .or_else(|| item.caused_by.clone())
                 .or_else(|| {
                     (item.kind == "task")
-                        .then(|| json_str(&item.data, &["task"]))
+                        .then(|| json_str_raw(&item.data, &["task"]).map(str::to_owned))
                         .flatten()
                 })
-                .or_else(|| json_str(&item.data, &["bridge_run"]))
+                .or_else(|| json_str_raw(&item.data, &["bridge_run"]).map(str::to_owned))
                 .or_else(|| Some(item.id.clone()));
 
-            let (state, proof, latency_secs, ask_age_secs, answer_id) = if item.kind == "ask" {
-                if let Some(ans) =
-                    find_answer(item, &ans_by_caused, &ans_by_thread, &ans_by_question)
-                {
-                    let latency = (ans.observed_at - item.observed_at).max(0.0);
-                    ask_latencies.push(latency);
-                    (
-                        Some("answered".to_owned()),
-                        Some(ans.id.clone()),
-                        Some(latency),
-                        None,
-                        Some(ans.id.clone()),
-                    )
+            let (state_raw, proof_raw, latency_secs, ask_age_secs, answer_id) =
+                if item.kind == "ask" {
+                    if let Some(ans) =
+                        find_answer(item, &ans_by_caused, &ans_by_thread, &ans_by_question)
+                    {
+                        let latency = (ans.observed_at - item.observed_at).max(0.0);
+                        ask_latencies.push(latency);
+                        (
+                            Some("answered".to_owned()),
+                            Some(ans.id.clone()),
+                            Some(latency),
+                            None,
+                            Some(ans.id.clone()),
+                        )
+                    } else {
+                        let age = (now - item.observed_at).max(0.0);
+                        if age > ASK_OWED_WINDOW_SECS {
+                            (
+                                Some("no linked answer".to_owned()),
+                                Some(item.id.clone()),
+                                None,
+                                None,
+                                None,
+                            )
+                        } else {
+                            owed_count += 1;
+                            (
+                                Some("owed".to_owned()),
+                                Some(item.id.clone()),
+                                None,
+                                Some(age),
+                                None,
+                            )
+                        }
+                    }
                 } else {
-                    owed_count += 1;
-                    (
-                        Some("owed".to_owned()),
-                        Some(item.id.clone()),
-                        None,
-                        Some((now - item.observed_at).max(0.0)),
-                        None,
-                    )
-                }
-            } else {
-                let state = json_str(&item.data, &["status", "verb"]);
-                let proof = json_str(&item.data, &["proof", "sha", "commit"])
-                    .or_else(|| Some(item.id.clone()));
-                (state, proof, None, None, None)
-            };
+                    let state = json_str_raw(&item.data, &["status", "verb"]).map(str::to_owned);
+                    let proof = json_str_raw(&item.data, &["proof", "sha", "commit"])
+                        .map(str::to_owned)
+                        .or_else(|| Some(item.id.clone()));
+                    (state, proof, None, None, None)
+                };
 
-            rows.push(FeedRow {
-                at: pacific_full(item.observed_at),
-                who: meta.who,
-                vendor: meta.vendor,
-                model: meta.model,
-                role: meta.role,
+            pending.push(PendingRow {
+                session: Some(item.origin_session.clone()),
+                provider_raw: item.origin_provider.clone(),
+                who_override: None,
+                model_override: None,
+                role_override: None,
                 kind: item.kind.clone(),
-                summary: clean(&item.summary),
-                thread,
-                proof,
-                state,
+                summary_raw: item.summary.clone(),
+                thread_raw,
+                proof_raw,
+                state_raw,
                 latency_secs,
                 at_secs: item.observed_at,
                 sort_seq: item.seq,
@@ -728,36 +804,28 @@ pub fn collect(
                 continue;
             }
             lead_seq -= 1;
-            let meta = resolve_session_meta(
-                keep,
-                &mut meta_map,
-                &db_models,
-                &term.session,
-                term.provider.as_str(),
-            );
-            let model = term
+            let model_override = term
                 .model
                 .as_deref()
                 .map(team::model_word)
-                .filter(|m| !m.is_empty())
-                .unwrap_or(meta.model);
-            rows.push(FeedRow {
-                at: pacific_full(term.at),
-                who: meta.who,
-                vendor: term.provider.as_str().to_owned(),
-                model,
-                role: team::ROLE_LEAD.to_owned(),
+                .filter(|m| !m.is_empty());
+            pending.push(PendingRow {
+                session: Some(term.session.clone()),
+                provider_raw: term.provider.as_str().to_owned(),
+                who_override: None,
+                model_override,
+                role_override: Some(team::ROLE_LEAD.to_owned()),
                 kind: "lead_change".into(),
-                summary: clean(&format!(
+                summary_raw: format!(
                     "term {} ({}, {}) — {}",
                     term.term,
                     term.how,
                     term.mode.as_str(),
                     term.reason
-                )),
-                thread: Some(format!("term-{}", term.term)),
-                proof: Some(term.session),
-                state: Some(term.how),
+                ),
+                thread_raw: Some(format!("term-{}", term.term)),
+                proof_raw: Some(term.session),
+                state_raw: Some(term.how),
                 latency_secs: None,
                 at_secs: term.at,
                 sort_seq: lead_seq,
@@ -768,21 +836,54 @@ pub fn collect(
     }
 
     let mut run_seq: i64 = -2_000_000;
-    push_run_events(keep, &room_runs, since_ts, &mut rows, &mut run_seq);
+    push_run_events(keep, &room_runs, since_ts, &mut pending, &mut run_seq);
 
-    rows.sort_by(|a, b| {
+    pending.sort_by(|a, b| {
         b.at_secs
             .total_cmp(&a.at_secs)
             .then_with(|| b.sort_seq.cmp(&a.sort_seq))
     });
-    rows.truncate(opts.limit);
+    let total_rows = pending.len();
+    pending.truncate(opts.limit);
 
-    let mut folded: Vec<FoldedActivity> = folded_map.into_values().collect();
-    folded.sort_by(|a, b| {
-        b.last_at
-            .total_cmp(&a.last_at)
-            .then_with(|| a.who.cmp(&b.who))
-    });
+    let mut rows = Vec::with_capacity(pending.len());
+    for p in pending {
+        let meta = p
+            .session
+            .as_deref()
+            .map(|s| resolve_session_meta(keep, &mut meta_map, &db_models, s, &p.provider_raw));
+        let who = match (&meta, &p.who_override) {
+            (Some(m), _) => m.who.clone(),
+            (None, Some(w)) => clean(w),
+            (None, None) => String::new(),
+        };
+        let vendor = meta.as_ref().map_or(p.provider_raw, |m| m.vendor.clone());
+        let model = p
+            .model_override
+            .or_else(|| meta.as_ref().map(|m| m.model.clone()))
+            .unwrap_or_default();
+        let role = p
+            .role_override
+            .or_else(|| meta.as_ref().map(|m| m.role.clone()))
+            .unwrap_or_else(|| team::ROLE_PEER.to_owned());
+        rows.push(FeedRow {
+            at: pacific_full(p.at_secs),
+            who,
+            vendor,
+            model,
+            role,
+            kind: p.kind,
+            summary: clean(&p.summary_raw),
+            thread: p.thread_raw.as_deref().map(clean),
+            proof: p.proof_raw.as_deref().map(clean),
+            state: p.state_raw.as_deref().map(clean),
+            latency_secs: p.latency_secs,
+            at_secs: p.at_secs,
+            sort_seq: p.sort_seq,
+            ask_age_secs: p.ask_age_secs,
+            answer_id: p.answer_id,
+        });
+    }
 
     let worst_secs = ask_latencies
         .iter()
@@ -804,6 +905,7 @@ pub fn collect(
         live_runs,
         meters,
         rows,
+        total_rows,
         folded,
         ask_stats,
     })
@@ -867,7 +969,11 @@ pub fn render_text(feed: &RoomFeed) -> String {
 
     out.push('\n');
     if feed.rows.is_empty() {
-        let _ = writeln!(out, "no items");
+        if feed.total_rows > 0 {
+            let _ = writeln!(out, "0 of {} rows shown", feed.total_rows);
+        } else {
+            let _ = writeln!(out, "no items");
+        }
     } else {
         for r in &feed.rows {
             let model_part = if r.model.is_empty() {
@@ -922,7 +1028,7 @@ pub fn render_text(feed: &RoomFeed) -> String {
 
     if !feed.folded.is_empty() {
         let _ = writeln!(out, "\nActivity (folded):");
-        for f in &feed.folded {
+        for f in feed.folded.iter().take(FOLDED_MAX_LINES) {
             let mut parts = Vec::new();
             if f.files_edited > 0 {
                 let unit = if f.files_edited == 1 { "file" } else { "files" };
@@ -947,6 +1053,16 @@ pub fn render_text(feed: &RoomFeed) -> String {
                 f.who,
                 f.vendor,
                 parts.join(", ")
+            );
+        }
+        if feed.folded.len() > FOLDED_MAX_LINES {
+            let rest = &feed.folded[FOLDED_MAX_LINES..];
+            let more_files: usize = rest.iter().map(|f| f.files_edited).sum();
+            let _ = writeln!(
+                out,
+                "  {} more sessions, {} files edited",
+                rest.len(),
+                more_files
             );
         }
     }
