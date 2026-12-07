@@ -114,10 +114,14 @@ fn keep_message(row: &mut Value) -> bool {
     }
 }
 
-fn write_mirror_row(mut row: Value, mut write: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
+pub(crate) fn write_mirror_row(
+    mut row: Value,
+    mut write: impl FnMut(&[u8]) -> Result<()>,
+) -> Result<()> {
     if row["type"] == "unrecognized" || keep_message(&mut row) {
         let line = serde_json::to_vec(&row)?;
-        write(mirror::scrub_line(&line).as_ref())?;
+        let stripped = crate::mirror_images::strip_line(&line);
+        write(mirror::scrub_line(&stripped).as_ref())?;
         write(b"\n")?;
     }
     Ok(())

@@ -308,15 +308,21 @@ pub fn scrub_line(line: &[u8]) -> Cow<'_, [u8]> {
 }
 
 /// Scrub a run of whole lines (each ending in `\n`, the last optionally not).
+/// Image payloads are stripped ahead of secret redaction so base64 bytes do
+/// not match secret patterns.
 pub fn scrub_lines(batch: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(batch.len());
     for piece in batch.split_inclusive(|byte| *byte == b'\n') {
         match piece.split_last() {
             Some((b'\n', body)) => {
-                out.extend_from_slice(&scrub_line(body));
+                let stripped = crate::mirror_images::strip_line(body);
+                out.extend_from_slice(&scrub_line(&stripped));
                 out.push(b'\n');
             }
-            _ => out.extend_from_slice(&scrub_line(piece)),
+            _ => {
+                let stripped = crate::mirror_images::strip_line(piece);
+                out.extend_from_slice(&scrub_line(&stripped));
+            }
         }
     }
     out
