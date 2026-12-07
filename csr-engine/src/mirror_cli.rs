@@ -16,6 +16,20 @@ pub enum MirrorAction {
         #[arg(long)]
         yes: bool,
     },
+    /// Scan old mirrors for removable images. The default is a read-only scan.
+    ///
+    /// Do not run uninstall or restore the data folder while strip-images --apply runs.
+    StripImages {
+        /// Replace verified transcripts and keep hard-linked copies of the originals.
+        #[arg(long, conflicts_with = "purge_old")]
+        apply: bool,
+        /// Report retained originals. Pass --yes to delete them.
+        #[arg(long)]
+        purge_old: bool,
+        /// Delete the retained originals listed by --purge-old.
+        #[arg(long, requires = "purge_old")]
+        yes: bool,
+    },
 }
 
 pub async fn run(
@@ -27,6 +41,18 @@ pub async fn run(
         .parent()
         .unwrap_or(std::path::Path::new("."))
         .to_path_buf();
+    if let MirrorAction::StripImages {
+        apply,
+        purge_old,
+        yes,
+    } = *action
+    {
+        let exit = crate::mirror::strip::run(&data_dir, db_path, apply, purge_old, yes)?;
+        if exit != 0 {
+            std::process::exit(exit);
+        }
+        return Ok(());
+    }
     if let MirrorAction::Agents = action {
         let (db, projects) = (db_path.to_path_buf(), projects_dir.to_path_buf());
         let count = tokio::task::spawn_blocking(move || {
@@ -84,7 +110,9 @@ pub async fn run(
                     );
             }
         }
-        MirrorAction::Agents | MirrorAction::Status => unreachable!("handled above"),
+        MirrorAction::Agents | MirrorAction::Status | MirrorAction::StripImages { .. } => {
+            unreachable!("handled above")
+        }
     }
     Ok(())
 }

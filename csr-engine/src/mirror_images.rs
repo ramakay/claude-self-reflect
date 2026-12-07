@@ -15,7 +15,7 @@ use std::sync::LazyLock;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use sha2::{Digest, Sha256};
 
-const MIN_BASE64_LEN: usize = 1024;
+pub(crate) const MIN_BASE64_LEN: usize = 1024;
 
 static B64_CHAR: [bool; 256] = {
     let mut table = [false; 256];
@@ -68,7 +68,7 @@ fn keep_images() -> bool {
     *KEEP_IMAGES
 }
 
-fn detect_format(run: &[u8]) -> Option<&'static str> {
+pub(crate) fn detect_format(run: &[u8]) -> Option<&'static str> {
     let mut header = [0u8; 24];
     STANDARD.decode_slice(run.get(..32)?, &mut header).ok()?;
     if header.starts_with(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR") {

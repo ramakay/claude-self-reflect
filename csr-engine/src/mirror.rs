@@ -793,6 +793,9 @@ impl<'a> Mirror<'a> {
         else {
             return Ok(SyncOutcome::Busy);
         };
+        if strip::pending_exists(&root)? {
+            return Ok(SyncOutcome::Busy);
+        }
         let zst = self.zst_path(&rel);
         let dir = zst
             .parent()
@@ -1061,6 +1064,9 @@ impl<'a> Mirror<'a> {
         let Some(mirror) = FileLock::acquire(&root.join(MIRROR_LOCK_NAME), false, wait)? else {
             return Ok(None);
         };
+        if strip::pending_exists(&root)? {
+            return Ok(None);
+        }
         let lock = append_name(&self.zst_path(rel), ".lock");
         if !lock.parent().is_some_and(Path::is_dir) {
             return Ok(None);
@@ -1148,6 +1154,10 @@ impl<'a> Mirror<'a> {
     pub fn sync_pass(&self, shutdown: Option<&AtomicBool>) -> PassStats {
         let mut stats = PassStats::default();
         if self.disabled {
+            return stats;
+        }
+        if self.note_pending_strip() {
+            stats.errors = 1;
             return stats;
         }
         let errors_before = self.error_count();
@@ -1263,9 +1273,22 @@ impl<'a> Mirror<'a> {
     }
 
     fn finish_pass(&self, mut stats: PassStats, errors_before: i64) -> PassStats {
+        let paused = self.note_pending_strip();
         stats.errors += (self.error_count() - errors_before).max(0) as usize;
-        let _ = self.storage.mirror_record_sync(&now_stamp());
+        if !paused {
+            let _ = self.storage.mirror_record_sync(&now_stamp());
+        }
         stats
+    }
+
+    fn note_pending_strip(&self) -> bool {
+        let error = match strip::pending_exists(&mirror_root(&self.data_dir)) {
+            Ok(false) => return false,
+            Ok(true) => anyhow!(strip::PENDING_MESSAGE),
+            Err(error) => anyhow!(error).context("checking for a pending mirror image strip"),
+        };
+        self.note_error(&error);
+        true
     }
 
     fn error_count(&self) -> i64 {
@@ -1287,7 +1310,12 @@ impl<'a> Mirror<'a> {
             let root = mirror_root(&self.data_dir);
             ensure_private_dir(&root)?;
             let held = FileLock::acquire(&root.join(MIRROR_LOCK_NAME), true, LOCK_WAIT)?;
-            Some(held.ok_or_else(|| anyhow!("the mirror is busy (a sync is running); try again"))?)
+            let held =
+                held.ok_or_else(|| anyhow!("the mirror is busy (a sync is running); try again"))?;
+            if strip::pending_exists(&root)? {
+                bail!(strip::PENDING_MESSAGE);
+            }
+            Some(held)
         } else {
             None
         };
@@ -1310,6 +1338,9 @@ impl<'a> Mirror<'a> {
         Ok(report)
     }
 }
+
+#[path = "mirror_strip.rs"]
+pub(crate) mod strip;
 
 #[cfg(test)]
 #[path = "mirror_tests.rs"]

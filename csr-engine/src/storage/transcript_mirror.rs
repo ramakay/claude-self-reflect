@@ -13,7 +13,7 @@ pub(crate) const MIRROR_ERRORS_KEY: &str = "mirror_errors";
 pub(crate) const MIRROR_LAST_ERROR_KEY: &str = "mirror_last_error";
 pub(crate) const MIRROR_LAST_SYNC_KEY: &str = "mirror_last_sync";
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct MirrorRow {
     /// Transcript path relative to the projects dir, without the `.zst` suffix.
     pub rel_path: String,
@@ -56,7 +56,7 @@ fn row_from(row: &rusqlite::Row<'_>) -> rusqlite::Result<MirrorRow> {
     })
 }
 
-fn upsert(conn: &Connection, row: &MirrorRow) -> Result<()> {
+pub(crate) fn upsert(conn: &Connection, row: &MirrorRow) -> Result<()> {
     conn.execute(
         "INSERT INTO transcript_mirror
             (rel_path, source_bytes, tail_hash, zst_bytes, frames, sealed, updated_at, source_gone_at)
