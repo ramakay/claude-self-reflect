@@ -517,7 +517,14 @@ pub(super) fn draw_vendor(
         cap_y += rest;
     }
     let meters_y = cap_y;
-    let avail = (y + h - P - meters_y).max(home_meters::min_height(None));
+    let need_foot = vendor_rows(data).is_some_and(|rows| rows.iter().any(|l| l.contains('*')));
+    let foot_h =
+        if need_foot && (y + h - P - meters_y) >= home_meters::min_height(None) + super::drow() {
+            super::drow()
+        } else {
+            0.
+        };
+    let avail = (y + h - P - foot_h - meters_y).max(home_meters::min_height(None));
     // With every vendor's week to plot, the meters give up the lower part of the card to it, but
     // only when the plot fits there: else the meters keep the card (no blank tail).
     let n = crate::companion::array(&data.figure["series"]).len();
@@ -547,8 +554,21 @@ pub(super) fn draw_vendor(
             f,
             t,
             &limits,
-            (meters_y + meters_h + S2, y + h - P),
+            (meters_y + meters_h + S2, y + h - P - foot_h),
             &mut drawn,
+        );
+    }
+    if foot_h > 0. {
+        single(
+            c,
+            f,
+            super::dashboard::FOOTNOTE,
+            IX,
+            y + h - P - foot_h + 1. + f.cap(cap_st),
+            IW,
+            theme::row_caption_size(),
+            t.quiet,
+            t,
         );
     }
     true

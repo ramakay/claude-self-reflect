@@ -312,7 +312,7 @@ fn next_step(card: ObsCard, item: &Value, viewer: Provider) -> String {
 }
 
 /// A draft of what the should-be item would become, ready to paste. Nothing is written for you.
-fn draft(item: &Value, explain: &str) -> String {
+fn draft(item: &Value, explain: &str, viewer: Provider) -> String {
     let (line, evidence) = (string(&item["line"]), string(&item["evidence"]));
     match should_be_kind(item) {
         "skill" => format!(
@@ -323,9 +323,16 @@ fn draft(item: &Value, explain: &str) -> String {
             "---\nname: {}\ndescription: {line}\ntype: feedback\n---\n\n{line}\n\n**Why:** {explain}\n**Seen:** {evidence}\n",
             slug(line)
         ),
-        "hook" => format!(
-            "# Hook idea: {line}\n# Seen: {evidence}\n# Why: {explain}\n# Event: PreToolUse, PostToolUse, UserPromptSubmit or Stop (pick one)\n# Command: <the script that does it>\n"
-        ),
+        "hook" => {
+            let events = match viewer {
+                Provider::Claude => "PreToolUse, PostToolUse, UserPromptSubmit or Stop",
+                Provider::Codex => "SessionStart, UserPromptSubmit, PostToolUse, Stop or SessionEnd",
+                Provider::Agy => "PreInvocation, UserPromptSubmit, PostToolUse or Stop",
+            };
+            format!(
+                "# Hook idea: {line}\n# Seen: {evidence}\n# Why: {explain}\n# Event: {events} (pick one)\n# Command: <the script that does it>\n"
+            )
+        }
         "CLAUDE.md rule" => format!("- {line}\n  <!-- seen: {evidence} -->\n"),
         _ => format!(
             "Tool idea: {line}\nSeen: {evidence}\nWhy: {explain}\nInput: <what it takes>\nOutput: <what it returns>\n"
@@ -335,7 +342,7 @@ fn draft(item: &Value, explain: &str) -> String {
 
 /// What `s` types into Claude's prompt, unsent. It opens with the line CSR's own notes open with, so
 /// the quoted block is CSR's words and what follows is yours; a `More` item has none.
-fn send_text(card: ObsCard, item: &Value, explain: &str) -> String {
+fn send_text(card: ObsCard, item: &Value, explain: &str, viewer: Provider) -> String {
     // The "Same page?" card brings its own message.
     if let Some(send) = item["send"].as_str() {
         return send.to_owned();
@@ -355,12 +362,15 @@ fn send_text(card: ObsCard, item: &Value, explain: &str) -> String {
             quoted(&format!("What confused the agent: {line}\nEvidence: {evidence}"))
         ),
         ObsCard::ShouldBe => {
-            let kind = should_be_kind(item);
+            let kind = crate::companion::vendor_copy::should_be_kind_for(
+                should_be_kind(item),
+                viewer,
+            );
             format!(
                 "{opener}\n\n{}\n\nPlease make this {kind} from the draft above, and show me what you wrote.",
                 quoted(&format!(
                     "{kind}: {line}\nEvidence: {evidence}\nDraft:\n{}",
-                    draft(item, explain).trim_end()
+                    draft(item, explain, viewer).trim_end()
                 ))
             )
         }
@@ -429,7 +439,7 @@ pub fn detail_for(items: &[Value], at: PopupAt, viewer: Provider) -> Option<Deta
                 "What confused the agent: {line}\nEvidence: {evidence}\nWhat happened: {explain}\nNext step: {next}\n"
             ),
         },
-        ObsCard::ShouldBe => draft(item, &explain),
+        ObsCard::ShouldBe => draft(item, &explain, viewer),
         ObsCard::More => format!("{}\n{line}\n", string(&item["title"])),
     };
     let heading = match at.card {
@@ -451,7 +461,7 @@ pub fn detail_for(items: &[Value], at: PopupAt, viewer: Provider) -> Option<Deta
     let send = handoff
         .or(resume)
         .or(bridge.map(|(_, draft)| draft))
-        .unwrap_or_else(|| send_text(at.card, item, &explain));
+        .unwrap_or_else(|| send_text(at.card, item, &explain, viewer));
     let handed = if at.card == ObsCard::Handed {
         Some((
             crate::companion::handed::view_of_for(item, viewer),

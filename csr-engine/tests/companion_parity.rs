@@ -6,13 +6,13 @@ use csr_engine::bridge::item::Provider;
 use csr_engine::bridge::team::TeamMember;
 use csr_engine::companion::{
     api_credit::{self, Credit, KeyNote},
-    breakdown,
+    breakdown, bridge_view,
     coach::Reading,
     contract, flight, handed, lost, pages,
     pane::Pane,
     readings,
     render::{
-        instrument::{draw, Composition, Open},
+        instrument::{draw, footer, Batch, Composition, Open},
         observation::{self, ObsCard, PopupAt},
         text,
         theme::Theme,
@@ -612,5 +612,72 @@ fn usage_text_views_and_team_vendor_adapt_to_codex_and_agy() {
             ..TeamMember::default()
         };
         assert_eq!(m.vendor(), expected);
+    }
+}
+
+#[test]
+fn vendor_activity_offer_figure_key_and_hooks_match_vendor() {
+    // Row 2: active Codex session is NOT empty; empty Codex session stays empty.
+    let active = Composition::build(
+        &json!({}),
+        &json!({"id": "codex:cx-active", "messages": 2}),
+        NOW,
+    );
+    assert!(!active.empty_session);
+    assert_eq!(active.dream.state, Batch::Nothing);
+
+    let empty = Composition::build(&json!({}), &json!({"id": "codex:cx-empty"}), NOW);
+    assert!(empty.empty_session);
+    assert_eq!(empty.dream.state, Batch::Empty);
+
+    // Rows 11 & 19: evaluate_pane_offer and footer i-figure key are Claude-only.
+    for (p, expect_figure_key) in [
+        (Provider::Claude, true),
+        (Provider::Codex, false),
+        (Provider::Agy, false),
+    ] {
+        let mut c = Composition::build(&json!({}), &json!({"id": "s"}), NOW);
+        c.bridge.card.viewer_provider = Some(p);
+        c.figure["limits"] =
+            json!({"five_hour": {"used_percentage": 95.0, "resets_at": NOW + 300.}});
+        if p != Provider::Claude {
+            assert!(bridge_view::evaluate_pane_offer(&c, NOW).is_none());
+        }
+        assert_eq!(footer(&c).contains("i figure"), expect_figure_key, "{p:?}");
+    }
+
+    // Row 30: hook drafts name the active vendor's hook events.
+    let hook_item = vec![json!({
+        "kind": "hook",
+        "line": "Run check after tool edits",
+        "evidence": "Turn 2: repeated",
+    })];
+    for (p, expected_event) in [
+        (
+            Provider::Claude,
+            "PreToolUse, PostToolUse, UserPromptSubmit or Stop",
+        ),
+        (
+            Provider::Codex,
+            "SessionStart, UserPromptSubmit, PostToolUse, Stop or SessionEnd",
+        ),
+        (
+            Provider::Agy,
+            "PreInvocation, UserPromptSubmit, PostToolUse or Stop",
+        ),
+    ] {
+        let d = observation::detail_for(
+            &hook_item,
+            PopupAt {
+                card: ObsCard::ShouldBe,
+                index: 0,
+                copied: false,
+                note: None,
+                scroll: 0,
+            },
+            p,
+        )
+        .unwrap();
+        assert!(d.copy.contains(expected_event), "{p:?}: {}", d.copy);
     }
 }

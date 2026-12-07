@@ -390,11 +390,22 @@ fn format_caption(view: &ItemView, peer_map: &HashMap<&str, &SessionRecord>, now
 
 /// Order newest-first, pairing any `answer` whose `caused_by` references an `ask`
 /// in this snapshot directly beneath that `ask` as a threaded reply.
+#[cfg_attr(not(test), allow(dead_code))]
 fn build_threaded_rows(
     items: &[ItemView],
     viewer: &str,
     peer_map: &HashMap<&str, &SessionRecord>,
     now: f64,
+) -> Vec<BridgeRow> {
+    build_threaded_rows_for(items, viewer, peer_map, now, Provider::Claude)
+}
+
+fn build_threaded_rows_for(
+    items: &[ItemView],
+    viewer: &str,
+    peer_map: &HashMap<&str, &SessionRecord>,
+    now: f64,
+    viewer_provider: Provider,
 ) -> Vec<BridgeRow> {
     let ask_ids: HashSet<&str> = items
         .iter()
@@ -426,7 +437,7 @@ fn build_threaded_rows(
         };
         let headline = lead_move.unwrap_or_else(|| format_headline(v, peer_map));
         BridgeRow {
-            prompt_item: prompt_item(v, viewer, peer_map),
+            prompt_item: prompt_item(v, viewer, peer_map, viewer_provider),
             id: v.item.id.clone(),
             room: v.item.room.clone(),
             origin_session: v.item.origin.session.clone(),
@@ -509,8 +520,9 @@ pub fn load_snapshot(keep: &Path, repo: &Path, viewer_sid: &str, now: f64) -> Br
             muted: p.muted_until.is_some_and(|u| u > now),
         })
         .collect();
-    let rows = build_threaded_rows(&snap.items, viewer_sid, &peer_map, now);
-    let turns = turns::build(
+    let viewer_provider = super::vendor_copy::session_provider(qualified);
+    let rows = build_threaded_rows_for(&snap.items, viewer_sid, &peer_map, now, viewer_provider);
+    let turns = turns::build_for(
         &card_items.turns,
         &card_items.attention,
         &snap.items,
@@ -518,6 +530,7 @@ pub fn load_snapshot(keep: &Path, repo: &Path, viewer_sid: &str, now: f64) -> Br
         &peer_map,
         rows.len(),
         now,
+        viewer_provider,
     );
     let context_windows = snap
         .peers
@@ -653,6 +666,7 @@ fn prompt_item(
     item: &ItemView,
     viewer: &str,
     peers: &HashMap<&str, &SessionRecord>,
+    viewer_provider: Provider,
 ) -> Option<Value> {
     let i = &item.item;
     (i.to.as_deref() == Some(viewer) && i.origin.session != viewer
@@ -661,19 +675,20 @@ fn prompt_item(
             "provider": provider_display(i.origin.provider),
             "session": i.origin.session,
             "summary": i.summary,
-            "recipient": provider_display(peers.get(viewer).map_or(Provider::Claude, |p| p.provider)),
+            "recipient": provider_display(peers.get(viewer).map_or(viewer_provider, |p| p.provider)),
         }))
 }
 
 /// Both pointer and keyboard opens acknowledge only this pane's deliveries.
 pub(super) fn mark_opened(keep: &Path, viewer: &str, ids: &[String]) {
-    if !viewer.is_empty() && !ids.is_empty() && scope::is_enabled(keep) {
+    let bare = crate::bridge::team::bare(viewer);
+    if !bare.is_empty() && !ids.is_empty() && scope::is_enabled(keep) {
         let now = super::paths::now();
         if let Ok(db) = BridgeStore::open_for_hook(&store::default_path(keep)) {
-            if db.ack(viewer, ids, now).is_ok()
-                && matches!(db.has_pending_addressed(viewer, now), Ok(false))
+            if db.ack(bare, ids, now).is_ok()
+                && matches!(db.has_pending_addressed(bare, now), Ok(false))
             {
-                store::clear_addressed_signal(keep, viewer);
+                store::clear_addressed_signal(keep, bare);
             }
         }
     }
@@ -877,6 +892,9 @@ pub fn evaluate_pane_offer(
     composition: &super::render::instrument::Composition,
     now: f64,
 ) -> Option<HandoffOffer> {
+    if !super::vendor_copy::is_claude(composition) {
+        return None;
+    }
     let limits = super::contract::limits(composition);
     let task = current_task_from_composition(composition);
     offer::evaluate_handoff_offer_for_task(&limits, task.as_deref(), now)

@@ -193,6 +193,90 @@ pub(crate) fn page_prompt_hint<'a>(
     })
 }
 
+/// True when a Codex or agy session has recorded messages, prompts, talk, or replies.
+pub(crate) fn has_vendor_activity(s: &Value) -> bool {
+    paths::vendor_session(string(&s["id"])).is_some()
+        && (s["messages"].as_u64().unwrap_or(0) > 0
+            || !super::array(&s["typed"]).is_empty()
+            || !super::array(&s["talk"]).is_empty()
+            || s["said"].as_array().is_some_and(|a| !a.is_empty()))
+}
+
+/// Live bridge turns also prove a Codex or agy session is active.
+pub(crate) fn apply_bridge_activity(c: &mut Composition, sid: &str) {
+    if paths::vendor_session(sid).is_some() && !c.bridge.turns.is_empty() {
+        c.empty_session = false;
+        if c.dream.state == super::render::instrument::Batch::Empty {
+            c.dream.state = super::render::instrument::Batch::Nothing;
+        }
+    }
+}
+
+/// Footer keys shown on the Usage card (`i figure` applies only to Claude sessions).
+pub(crate) fn usage_keys(c: &Composition) -> &'static [(&'static str, &'static str)] {
+    if is_claude(c) {
+        &[("v", "back"), ("i", "figure")]
+    } else {
+        &[("v", "back")]
+    }
+}
+
+/// Plain text footer line rendered under the instrument view.
+pub(crate) fn instrument_footer(c: &Composition) -> String {
+    format!(
+        "{}l changes  t threads  {}b theme  q close",
+        if c.dream.queue.is_empty() {
+            ""
+        } else {
+            "d queue  "
+        },
+        if is_claude(c) { "i figure  " } else { "" }
+    )
+}
+
+/// Append observed context age onto the active session node in the bridge card.
+pub(crate) fn attach_observed_age(
+    bridge: &mut super::bridge_view::BridgeSnapshot,
+    c: &Composition,
+    now: f64,
+) {
+    if let Some(at) = c.figure["ctx"]["observed_at"].as_f64() {
+        if let Some(node) = bridge
+            .card
+            .nodes
+            .iter_mut()
+            .find(|n| n.is_self && !n.state.is_empty())
+        {
+            node.state
+                .push_str(&super::render::bridge_card::reading_age(at, now));
+        }
+    }
+}
+
+/// Rows the calm usage headline leads with for `viewer` (own vendor first when measured).
+pub(super) fn calm_rows(
+    claude: &[super::forecast::Row],
+    vendors: &[super::forecast::Row],
+    viewer: Provider,
+) -> Vec<super::forecast::Row> {
+    let own: Vec<_> = vendors
+        .iter()
+        .filter(|r| match viewer {
+            Provider::Claude => false,
+            Provider::Codex => r.code == "CX",
+            Provider::Agy => r.code.starts_with("AGY-"),
+        })
+        .cloned()
+        .collect();
+    if !own.is_empty() {
+        own
+    } else if claude.is_empty() {
+        vendors.to_vec()
+    } else {
+        claude.to_vec()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

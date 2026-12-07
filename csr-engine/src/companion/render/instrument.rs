@@ -339,7 +339,8 @@ impl Composition {
                 .0
                 .is_none_or(|n| n <= 0.)
                 && array(&s["main"]).is_empty()
-                && array(&s["prompts"]).is_empty();
+                && array(&s["prompts"]).is_empty()
+                && !vendor_copy::has_vendor_activity(s);
         let offer = dreams::offered(data);
         let state = if !top.is_null() {
             Batch::Ready
@@ -1574,14 +1575,7 @@ fn payback(g: &Value) -> String {
     line
 }
 pub fn footer(c: &Composition) -> String {
-    format!(
-        "{}l changes  t threads  i figure  b theme  q close",
-        if c.dream.queue.is_empty() {
-            ""
-        } else {
-            "d queue  "
-        }
-    )
+    vendor_copy::instrument_footer(c)
 }
 /// The last first row the open popup can show as text, with a row left for the keys.
 pub fn text_popup_max(c: &Composition, cols: usize, rows: usize, open: Open) -> usize {

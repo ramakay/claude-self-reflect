@@ -525,8 +525,9 @@ impl Pane {
             Value::Null
         };
         let (limits, limits_at) = super::sources::account_limits_with_age(&self.paths, now);
-        let forecast =
-            super::forecast::pane_outlook(&self.paths.keep, &kept, &limits, now, self.persist);
+        let vp = super::vendor_copy::session_provider(&self.sid);
+        let kp = &self.paths.keep;
+        let forecast = super::forecast::pane_outlook(kp, &kept, &limits, now, self.persist, vp);
         let reader = super::neon::pane_reader(&self.paths, &self.sid, records);
         let story =
             super::story::pane_story(self.db.as_ref(), &self.paths, &self.sid, records, &reader);
@@ -749,14 +750,7 @@ impl Pane {
                 &composition.figure,
                 now,
             );
-            if let Some(at) = composition.figure["ctx"]["observed_at"].as_f64() {
-                if let Some(node) = bridge.card.nodes.iter_mut().find(|n| {
-                    n.lane == super::bridge_view::BridgeLane::Claude && !n.state.is_empty()
-                }) {
-                    node.state
-                        .push_str(&super::render::bridge_card::reading_age(at, now));
-                }
-            }
+            super::vendor_copy::attach_observed_age(&mut bridge, &composition, now);
             attach_running_tool(&mut bridge, &self.sid, &s["active_tool"]);
             self.waiting = bridge
                 .card
@@ -765,6 +759,7 @@ impl Pane {
             self.bridge_turn_keys = bridge.turns.iter().map(|turn| turn.popup_index).collect();
             composition.bridge_items = super::bridge_view::popup_items_stub_for(&bridge);
             composition.bridge = bridge;
+            super::vendor_copy::apply_bridge_activity(&mut composition, &self.sid);
             super::bridge_view::attach_team(&mut composition, &self.paths, &self.sid, s);
             if self.composing {
                 self.composition = Some(composition);
@@ -1725,7 +1720,7 @@ impl Pane {
         }
         let bridge_label = format!("bridge ({})", composition.bridge.card.waiting_rows.len());
         if open.usage {
-            keys.extend([("v", "back"), ("i", "figure")]);
+            keys.extend(super::vendor_copy::usage_keys(composition).iter().copied());
         } else if open.bridge {
             keys.push(("g", "back"));
             if !composition.bridge.enabled {
@@ -1841,6 +1836,9 @@ impl Pane {
     /// session's project, for its threads.
     fn carry_step(&mut self) -> Option<String> {
         let session = self.session.as_ref()?;
+        if session.path.is_none() && super::paths::vendor_session(&self.sid).is_some() {
+            return None;
+        }
         let mine = session.path.clone().or_else(|| {
             session.data["cwd"].as_str().map(|cwd| {
                 self.paths
