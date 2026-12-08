@@ -284,10 +284,12 @@ pub struct DbHolder {
 /// `lsof`. An error when `lsof` cannot run: nothing can then be verified.
 pub fn other_holders(db: &Path) -> Result<Vec<DbHolder>> {
     let wal = PathBuf::from(format!("{}-wal", db.display()));
-    let files = [db.to_path_buf(), wal]
-        .into_iter()
-        .filter(|path| path.exists())
-        .collect::<Vec<_>>();
+    let mut files = Vec::new();
+    for path in [db.to_path_buf(), wal] {
+        if path.try_exists()? {
+            files.push(path);
+        }
+    }
     if files.is_empty() {
         return Ok(Vec::new());
     }
@@ -433,11 +435,16 @@ fn parse_lsof(output: &std::process::Output, files: &[PathBuf]) -> Result<Vec<u3
             .and_then(|s| s.split_once(" file system "))
             .map(|(_, path)| Path::new(path));
         mount_warning = mount.is_some_and(|mount| {
+            // lsof may print an alias such as /var while the caller used
+            // /private/var. A warning on either spelling concerns this store.
+            let resolved = mount.canonicalize().unwrap_or_else(|_| mount.to_owned());
             mount.is_absolute()
                 && !files.is_empty()
                 && files.iter().all(|file| {
-                    file.canonicalize()
-                        .is_ok_and(|file| !file.starts_with(mount))
+                    !file.starts_with(mount)
+                        && file
+                            .canonicalize()
+                            .is_ok_and(|file| !file.starts_with(&resolved))
                 })
         });
         anyhow::ensure!(mount_warning, "lsof reported an error: {}", stderr.trim());
@@ -725,6 +732,29 @@ mod tests {
                 "exit {code}, {stdout:?}, {stderr:?}"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lsof_warning_on_an_alias_of_the_database_mount_refuses() {
+        use std::os::unix::process::ExitStatusExt;
+        let dir = tempfile::tempdir().unwrap();
+        let mount = dir.path().join("mount");
+        let alias = dir.path().join("alias");
+        std::fs::create_dir(&mount).unwrap();
+        std::os::unix::fs::symlink(&mount, &alias).unwrap();
+        let db = mount.join("db");
+        std::fs::write(&db, b"fixture").unwrap();
+        let output = std::process::Output {
+            status: std::process::ExitStatus::from_raw(0),
+            stdout: b"123\n".to_vec(),
+            stderr: format!(
+                "lsof: WARNING: can't stat() fuse file system {}\n",
+                alias.display()
+            )
+            .into_bytes(),
+        };
+        assert!(parse_lsof(&output, &[db]).is_err());
     }
 
     #[cfg(unix)]

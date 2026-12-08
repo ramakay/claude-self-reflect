@@ -207,10 +207,18 @@ pub(super) fn finish(
     let tmp = paths.work.join("retained.part");
     clear_scratch(paths, || Ok(serde_json::to_vec(&kept)?))?;
     write_metadata(&tmp, &kept, hooks, Step::ReceiptWrite)?;
+    let kept_digest = digest(&kept)?;
+    if let Some(found) = files::identity(&target)? {
+        ensure!(
+            found.b3 == kept_digest,
+            "existing retained manifest differs at {}; preserve it before retrying",
+            target.display()
+        );
+    }
     fs::rename(tmp, &target)?;
     files::sync_through(dir, &paths.root)?;
     files::sync_dir(&paths.work)?;
-    receipt.manifest_digest = digest(&kept)?;
+    receipt.manifest_digest = kept_digest;
     receipt.count = kept.len();
     receipt.state = State::Closed;
     receipt.save(tx)
@@ -298,9 +306,14 @@ impl PurgePlan {
         prepare_subset(&next, &bytes)?;
         hooks.after(Step::SubsetPrepared)?;
         self.receipt.count = kept.len();
-        self.receipt.manifest_digest = selected;
+        let previous = std::mem::replace(&mut self.receipt.manifest_digest, selected);
         db.with_connection(|conn| self.receipt.save(conn))?;
         hooks.after(Step::SubsetSelected)?;
+        ensure!(
+            files::identity(&self.manifest)?.is_some_and(|id| id.b3 == previous),
+            "previous retained manifest changed at {}; preserving both manifests",
+            self.manifest.display()
+        );
         fs::rename(next, &self.manifest)?;
         files::sync_dir(self.manifest.parent().unwrap())
     }

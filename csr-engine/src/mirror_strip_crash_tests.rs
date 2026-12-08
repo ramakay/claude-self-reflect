@@ -693,6 +693,26 @@ fn older_receipt_temp_is_removed_only_if_its_bytes_match_the_manifest() {
 }
 
 #[test]
+fn retry_never_replaces_unrecognized_content_at_the_retained_manifest_name() {
+    let rig = Rig::new();
+    rig.two();
+    rig.stop(Step::Published);
+    let dir = rig.paths.root.join("strip-receipts");
+    fs::create_dir_all(&dir).unwrap();
+    let target = dir.join(format!("{}.json", rig.pending().id));
+    fs::write(&target, b"unrelated transcript text").unwrap();
+    let err = rig.call(&Hooks::default()).0.unwrap_err();
+    assert!(err
+        .to_string()
+        .contains("existing retained manifest differs"));
+    assert_eq!(fs::read(&target).unwrap(), b"unrelated transcript text");
+    assert!(pending_exists(&rig.paths.root).unwrap());
+    fs::rename(&target, rig.data.join("preserved-text")).unwrap();
+    assert_eq!(rig.apply().resumed, 2);
+    rig.clean();
+}
+
+#[test]
 fn legacy_cleanup_without_owner_uses_the_plan_before_removing_staged_text() {
     let rig = Rig::new();
     rig.two();
