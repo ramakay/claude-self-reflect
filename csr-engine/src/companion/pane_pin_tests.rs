@@ -1,6 +1,26 @@
 use super::*;
 use crate::companion::render::instrument::Composition;
 
+#[test]
+fn equal_observation_lines_keep_the_second_turn_after_an_insertion() {
+    let (_home, mut pane) = tests::quiet_pane();
+    let mut c = card();
+    let item = |turn| json!({"line":"same line", "evidence":format!("Turn {turn}: evidence")});
+    c.confusing = vec![item(3), item(7)];
+    pane.instrument_frame(&c, 40, 30);
+    assert!(pane.open_observation(ObsCard::Confusing, 1));
+    pane.instrument_frame(&c, 40, 30);
+    c.confusing.insert(0, json!({"line":"new line"}));
+    pane.instrument_frame(&c, 40, 30);
+    pane.key("c");
+    let copy = pane.take_copy().unwrap();
+    assert!(copy.contains("Turn 7"), "{copy}");
+    c.confusing.remove(2);
+    pane.instrument_frame(&c, 40, 30);
+    pane.key("c");
+    assert_eq!(pane.take_copy().as_deref(), Some(copy.as_str()));
+}
+
 fn card() -> Composition {
     Composition::build(&Value::Null, &json!({"id":"sess-x"}), 1000.)
 }

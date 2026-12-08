@@ -25,8 +25,7 @@ struct Instrument {
     hits: BTreeMap<usize, (ObsCard, usize)>,
     story: Option<usize>,
 }
-/// The observation item the popup shows: its card, the item's line (its identity, since a new look
-/// shifts places), the place it had, whether its text was just copied, and what the last `s` said.
+/// The open item and its controls. The pinned card retains the identity and content at its index.
 #[derive(Clone)]
 struct Popup {
     card: ObsCard,
@@ -450,9 +449,14 @@ impl Pane {
                 &self.view,
                 self.instrument_open,
                 self.theme,
-                self.popup
-                    .as_ref()
-                    .map(|p| (p.card as usize, &p.line, p.copied, p.note, p.scroll)),
+                self.popup.as_ref().map(|p| (
+                    p.card as usize,
+                    &p.line,
+                    p.index,
+                    p.copied,
+                    p.note,
+                    p.scroll
+                )),
                 self.handoff_gen,
                 &self.open,
                 &self.sent,

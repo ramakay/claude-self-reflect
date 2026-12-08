@@ -153,13 +153,29 @@ impl Pane {
     pub fn open_handed(&mut self) -> bool {
         self.open_observation(ObsCard::Handed, 0)
     }
-    /// Where the popup's item is on its card now: where it was, or where its line moved to.
-    pub(super) fn popup_place(&self, popup: &Popup) -> Option<usize> {
-        let lines = &self.obs_lines[popup.card as usize];
-        if lines.get(popup.index) == Some(&popup.line) {
-            return Some(popup.index);
+    /// A live row must have the same identity as the item that was opened.
+    fn same_popup_item(&self, popup: &Popup, index: usize) -> bool {
+        let original = self.pinned_items.get(popup.index);
+        match popup.card {
+            ObsCard::Confusing | ObsCard::ShouldBe => {
+                let turns = |item: &Value| observation::cited_turns(string(&item["evidence"]));
+                original.map(turns) == self.drawn_items[popup.card as usize].get(index).map(turns)
+            }
+            ObsCard::More => {
+                original.map(|item| &item["title"])
+                    == self.more.get(index).map(|item| &item["title"])
+            }
+            _ => true, // The card line already holds the Bridge ID, handed key or thread key.
         }
-        lines.iter().position(|l| *l == popup.line)
+    }
+
+    pub(super) fn popup_place(&self, popup: &Popup) -> Option<usize> {
+        let mut matches = self.obs_lines[popup.card as usize]
+            .iter()
+            .enumerate()
+            .filter(|(i, line)| **line == popup.line && self.same_popup_item(popup, *i));
+        let (index, _) = matches.next()?;
+        matches.next().is_none().then_some(index)
     }
     /// The lines of the shortened rows, as the frame just drawn left them.
     pub(super) fn sync_more_lines(&mut self) {
@@ -386,6 +402,7 @@ impl Pane {
         self.dismissed.insert(key);
         // A key that comes before the next frame must not find it either.
         self.obs_lines[popup.card as usize].retain(|l| *l != popup.line);
+        self.drawn_items[popup.card as usize].retain(|item| item["line"] != popup.line);
         self.close_popup();
     }
 }
