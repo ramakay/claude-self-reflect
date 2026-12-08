@@ -28,21 +28,21 @@ fn bridge_popup_send_accepts_its_vendor_alias_and_refuses_a_different_session() 
             pane.key("s");
             let calls = fake.calls();
             let added = &calls[before..];
-            assert_eq!(
-                added.iter().any(|c| c.starts_with("pane send-text")),
-                expected,
-                "{sid} reported {id:?}: {added:?}"
+            assert!(
+                added.iter().any(|c| c.starts_with("pane send-text")) == expected,
+                "Bridge draft follows the session reported at the keypress"
             );
-            assert_eq!(
+            assert!(
                 added
                     .iter()
                     .filter(|c| c.starts_with("pane process-info"))
-                    .count(),
-                1
+                    .count()
+                    == 1,
+                "send checks the foreground process once"
             );
-            assert_eq!(
-                added.iter().filter(|c| c.starts_with("pane get")).count(),
-                1
+            assert!(
+                added.iter().filter(|c| c.starts_with("pane get")).count() == 1,
+                "send checks the pane record once"
             );
         }
     }
@@ -77,11 +77,9 @@ fn popup_send_checks_the_session_at_the_keypress() {
         let sent = calls[before..]
             .iter()
             .any(|c| c.starts_with("pane send-text"));
-        assert_eq!(
-            sent,
-            expected,
-            "reported {reported:?}: {:?}",
-            &calls[before..]
+        assert!(
+            sent == expected,
+            "draft follows the session reported at the keypress"
         );
         if !expected {
             assert!(pane
@@ -142,7 +140,10 @@ fn acknowledged_turn_evicted_before_first_popup_frame_keeps_its_content() {
     pane.frame(35, 40, NOW);
     pane.key("c");
     let copied = pane.take_copy().expect("evicted turn remains open");
-    assert!(copied.contains("Build the Bridge card"), "{copied}");
+    assert!(
+        copied.contains("Build the Bridge card"),
+        "evicted turn keeps its original prompt"
+    );
 }
 
 #[test]

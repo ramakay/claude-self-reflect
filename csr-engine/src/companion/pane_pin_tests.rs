@@ -14,11 +14,14 @@ fn equal_observation_lines_keep_the_second_turn_after_an_insertion() {
     pane.instrument_frame(&c, 40, 30);
     pane.key("c");
     let copy = pane.take_copy().unwrap();
-    assert!(copy.contains("Turn 7"), "{copy}");
+    assert!(copy.contains("Turn 7"), "copy cites the second observation");
     c.confusing.remove(2);
     pane.instrument_frame(&c, 40, 30);
     pane.key("c");
-    assert_eq!(pane.take_copy().as_deref(), Some(copy.as_str()));
+    assert!(
+        pane.take_copy().as_deref() == Some(copy.as_str()),
+        "removed observation keeps its evidence"
+    );
 }
 
 fn card() -> Composition {
@@ -35,7 +38,10 @@ fn empty_bridge_snapshot_keeps_the_popup_until_live_content_returns() {
     assert!(pane.open_observation(ObsCard::Bridge, 0));
     pane.instrument_frame(&c, 40, 30);
     pane.key("c");
-    assert_eq!(pane.take_copy().as_deref(), Some("first reading"));
+    assert!(
+        pane.take_copy().as_deref() == Some("first reading"),
+        "copy uses the open Bridge item"
+    );
     let popup = pane.popup.as_mut().unwrap();
     popup.scroll = 3;
     popup.note = Some(("Draft ready", true));
@@ -46,15 +52,24 @@ fn empty_bridge_snapshot_keeps_the_popup_until_live_content_returns() {
         .as_ref()
         .expect("popup survives an empty snapshot");
     assert!(popup.copied);
-    assert_eq!(popup.scroll, 3);
-    assert_eq!(popup.note, Some(("Draft ready", true)));
+    assert!(popup.scroll == 3, "popup keeps its scroll position");
+    assert!(
+        popup.note == Some(("Draft ready", true)),
+        "popup keeps its note"
+    );
     pane.key("c");
-    assert_eq!(pane.take_copy().as_deref(), Some("first reading"));
+    assert!(
+        pane.take_copy().as_deref() == Some("first reading"),
+        "empty snapshot keeps the previous copy"
+    );
     c.bridge_items.push(item);
     c.bridge_items[0]["copy"] = json!("updated reading");
     pane.instrument_frame(&c, 40, 30);
     pane.key("c");
-    assert_eq!(pane.take_copy().as_deref(), Some("updated reading"));
+    assert!(
+        pane.take_copy().as_deref() == Some("updated reading"),
+        "copy follows the restored Bridge item"
+    );
 }
 
 #[test]
@@ -68,7 +83,13 @@ fn reworded_observation_keeps_the_open_draft() {
     let send = pane.popup_send.clone().expect("draft");
     c.confusing[0] = json!({"line":"reworded", "send":"other draft"});
     pane.instrument_frame(&c, 40, 30);
-    assert_eq!(pane.popup_send.as_deref(), Some(send.as_str()));
+    assert!(
+        pane.popup_send.as_deref() == Some(send.as_str()),
+        "reworded observation keeps its draft"
+    );
     pane.key("c");
-    assert_eq!(pane.take_copy().as_deref(), Some("original draft"));
+    assert!(
+        pane.take_copy().as_deref() == Some("original draft"),
+        "copy keeps the original draft"
+    );
 }

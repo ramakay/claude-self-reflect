@@ -59,11 +59,20 @@ fn click_during_arrival_opens_the_observation_in_the_displayed_picture() {
     c.confusing.insert(0, json!({"line": "new neighbour"}));
     pane.bridge_frame(&c, None, 35, 90);
     assert!(!pane.arrival_overlays().is_empty());
-    assert_eq!(pane.placed, picture);
+    assert!(
+        pane.placed == picture,
+        "arrival keeps the displayed picture"
+    );
     assert!(pane.click(row, 2, c.now));
     let opened = pane.popup.unwrap();
-    assert_eq!(opened.card, ObsCard::Confusing);
-    assert_eq!(opened.line, "original observation");
+    assert!(
+        opened.card == ObsCard::Confusing,
+        "click opens the observation card"
+    );
+    assert!(
+        opened.line == "original observation",
+        "click opens the displayed row"
+    );
     kitty::set_cell_override(None);
 }
 
