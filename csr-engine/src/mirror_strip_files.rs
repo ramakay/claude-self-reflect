@@ -129,6 +129,8 @@ pub(super) enum Skip {
     Device,
     Seal,
     Kept,
+    ChangedRow,
+    SharedInode,
 }
 
 impl Skip {
@@ -145,6 +147,8 @@ impl Skip {
             Self::Device => "different filesystem",
             Self::Seal => "unfinished seal (.part present)",
             Self::Kept => "kept with images",
+            Self::ChangedRow => "row changed before commit",
+            Self::SharedInode => "archive has another hard link",
         }
     }
 }
@@ -232,6 +236,9 @@ pub(super) fn partial_detail(path: &Path, size: u64, error: &io::Error) -> Strin
 }
 
 pub(super) fn check_archive(path: &Path, device: u64) -> io::Result<Option<Skip>> {
+    if fs::symlink_metadata(path)?.nlink() != 1 {
+        return Ok(Some(Skip::SharedInode));
+    }
     if fs::metadata(path.parent().unwrap())?.dev() != device {
         return Ok(Some(Skip::Device));
     }

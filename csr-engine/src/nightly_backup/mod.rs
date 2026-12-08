@@ -2,6 +2,12 @@
 
 mod snapshot;
 
+#[cfg(test)]
+pub(crate) fn snapshot_for_strip_test(db: &std::path::Path) -> anyhow::Result<()> {
+    snapshot::run(db, db.parent().unwrap(), &AtomicBool::new(false))?;
+    Ok(())
+}
+
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};

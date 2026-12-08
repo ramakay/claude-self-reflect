@@ -47,6 +47,8 @@ const MIN_BASE64_LEN: usize = 1024;
 #[derive(Default)]
 pub(super) struct Scan {
     pub(super) counts: Counts,
+    pub(super) decoded: blake3::Hasher,
+    pub(super) decoded_len: u64,
     pub(super) over_cap: bool,
     pub(super) decode_error: Option<io::Error>,
 }
@@ -95,6 +97,8 @@ pub(super) fn scan(path: &Path) -> io::Result<Scan> {
             }
             Ok(_) => {}
         }
+        scan.decoded.update(&line);
+        scan.decoded_len += line.len() as u64;
         let mut counts = Counts::default();
         let result = crate::mirror_images::strip_line(&line);
         if let std::borrow::Cow::Owned(new) = result {
@@ -132,7 +136,7 @@ fn line_ending(bytes: &[u8]) -> (&[u8], &[u8]) {
 
 /// Check the edit at its first differing byte. Unchanged marker-looking text
 /// is ordinary text. A new marker must replace one entire eligible run.
-fn verify_line(old: &[u8], new: &[u8], counts: &mut Counts) -> Result<()> {
+pub(super) fn verify_line(old: &[u8], new: &[u8], counts: &mut Counts) -> Result<()> {
     let (old, old_ending) = line_ending(old);
     let (mut new, new_ending) = line_ending(new);
     ensure!(old_ending == new_ending, "line ending changed");

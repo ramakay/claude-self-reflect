@@ -218,10 +218,16 @@ fn stop_matrix(expired: bool) {
         Step::Locked,
         Step::Planned,
         Step::Built,
+        Step::ShortWrite,
+        Step::Journal,
+        Step::MarkerPart,
         Step::Pending,
         Step::Committed,
+        Step::Linked,
         Step::Renamed(1),
         Step::Published,
+        Step::CloseTransaction,
+        Step::CloseJournal,
         Step::Closed,
     ] {
         let rig = Rig::new();
@@ -258,6 +264,27 @@ fn stop_matrix(expired: bool) {
             fs::remove_file(rig.projects.join(SECOND)).unwrap();
         }
         rig.stop(stop);
+        match stop {
+            Step::ShortWrite => {
+                assert_eq!(fs::read(rig.paths.staged(FIRST)).unwrap(), [0x28, 0xb5])
+            }
+            Step::Journal => assert!(
+                rig.paths.work.join(JOURNAL).is_file()
+                    && !rig.paths.work.join("PENDING.part").exists()
+            ),
+            Step::MarkerPart => assert!(
+                rig.paths.work.join("PENDING.part").is_file()
+                    && !rig.paths.work.join(PENDING).exists()
+            ),
+            Step::CloseTransaction => assert!(
+                rig.storage.get_meta(META).unwrap().is_none()
+                    && rig.paths.work.join(JOURNAL).exists()
+            ),
+            Step::CloseJournal => assert!(
+                !rig.paths.work.join(JOURNAL).exists() && rig.paths.work.join(PENDING).exists()
+            ),
+            _ => {}
+        }
         // The public name always decodes through EOF and contains one whole
         // generation, including the brief row/file mismatch after commit.
         for (rel, label) in [(FIRST, "first"), (SECOND, "second")] {
@@ -269,7 +296,13 @@ fn stop_matrix(expired: bool) {
         }
         if matches!(
             stop,
-            Step::Pending | Step::Committed | Step::Renamed(_) | Step::Published
+            Step::Pending
+                | Step::Committed
+                | Step::Linked
+                | Step::Renamed(_)
+                | Step::Published
+                | Step::CloseTransaction
+                | Step::CloseJournal
         ) {
             rig.paused_pass();
         } else {
@@ -287,10 +320,12 @@ fn stop_matrix(expired: bool) {
         let report = rig.apply();
         assert_eq!(report.exit(true), 0, "{stop:?}: {:?}", report.errors);
         match stop {
-            Step::Committed | Step::Renamed(_) | Step::Published => {
+            Step::Committed | Step::Linked | Step::Renamed(_) | Step::Published => {
                 assert_eq!((report.stripped, report.resumed), (0, 2))
             }
-            Step::Closed => assert_eq!((report.stripped, report.resumed), (0, 0)),
+            Step::Closed | Step::CloseTransaction | Step::CloseJournal => {
+                assert_eq!((report.stripped, report.resumed), (0, 0))
+            }
             _ => assert_eq!((report.stripped, report.resumed), (2, 0)),
         }
         rig.complete(FIRST, &with_tail("first", &marker_text()));
@@ -389,9 +424,21 @@ fn reject_damaged_replacement(damage: bool) {
         let mut bytes = fs::read(&staged).unwrap();
         let middle = bytes.len() / 2;
         bytes[middle] ^= 1;
-        fs::write(staged, bytes).unwrap();
+        fs::write(&staged, bytes).unwrap();
     } else {
-        fs::remove_file(staged).unwrap();
+        fs::remove_file(&staged).unwrap();
+    }
+    if damage && !recovery::redundant(&rig.paths.original(FIRST), &staged).unwrap_or(false) {
+        let before = tree(&rig.paths.root);
+        let report = rig.apply();
+        assert_eq!(report.exit(true), 1);
+        assert!(report
+            .errors
+            .iter()
+            .any(|e| e.contains("not proven redundant")));
+        assert_eq!(tree(&rig.paths.root), before);
+        assert!(rig.paths.work.join(PENDING).is_file());
+        return;
     }
     let report = rig.apply();
     assert_eq!(
@@ -411,7 +458,7 @@ fn missing_replacement_restores_only_its_original_row() {
 }
 
 #[test]
-fn same_length_corrupt_replacement_restores_only_its_original_row() {
+fn same_length_corrupt_replacement_requires_a_redundancy_proof_for_compensation() {
     reject_damaged_replacement(true);
 }
 
@@ -585,8 +632,8 @@ fn equal_length_old_and_new_use_compressed_digest_on_resume() {
         run,
         entries: vec![entry],
     };
-    durable_journal(&rig.paths, &journal).unwrap();
-    commit(&rig.storage, &journal).unwrap();
+    durable_journal(&rig.paths, &journal, &Hooks::default()).unwrap();
+    receipt::commit(&rig.paths, &rig.storage, &journal).unwrap();
     assert_eq!(rig.apply().resumed, 1);
     rig.complete(FIRST, b"new\n");
     assert_eq!(
@@ -863,8 +910,8 @@ fn both_purge_paths_refuse_during_pending_and_only_yes_deletes_old_copies() {
     rig.two();
     rig.stop(Step::Renamed(1));
     let before = tree(&rig.paths.root);
-    assert_eq!(purge_old(&rig.paths, false).unwrap(), 0);
-    assert!(purge_old(&rig.paths, true)
+    assert_eq!(purge_old(&rig.paths, &rig.database, false).unwrap(), 0);
+    assert!(purge_old(&rig.paths, &rig.database, true)
         .unwrap_err()
         .to_string()
         .contains(PENDING_MESSAGE));
@@ -879,9 +926,9 @@ fn both_purge_paths_refuse_during_pending_and_only_yes_deletes_old_copies() {
     let before = tree(&rig.paths.transcripts);
     let folders = files::backups(&rig.paths.root).unwrap();
     assert_eq!(folders.len(), 1);
-    assert_eq!(purge_old(&rig.paths, false).unwrap(), 0);
+    assert_eq!(purge_old(&rig.paths, &rig.database, false).unwrap(), 0);
     assert_eq!(files::backups(&rig.paths.root).unwrap(), folders);
-    assert_eq!(purge_old(&rig.paths, true).unwrap(), 0);
+    assert_eq!(purge_old(&rig.paths, &rig.database, true).unwrap(), 0);
     assert!(files::backups(&rig.paths.root).unwrap().is_empty());
     assert_eq!(tree(&rig.paths.transcripts), before);
 }
@@ -916,6 +963,33 @@ fn sync_after_apply_is_a_noop_then_appends_exactly_one_source_line() {
 
 #[test]
 fn normal_seal_streams_two_frames_with_a_line_above_the_strip_cap() {
+    // Isolate the process high-water mark from other tests and their allocators.
+    const CHILD: &str = "CSR_TEST_MEASURE_SEAL";
+    if std::env::var_os(CHILD).is_none() {
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "mirror::strip::tests::normal_seal_streams_two_frames_with_a_line_above_the_strip_cap", "--nocapture"])
+            .env(CHILD, "1").output().unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert!(String::from_utf8_lossy(&result.stdout).contains("seal peak growth"));
+        return;
+    }
+    fn peak() -> u64 {
+        let mut usage = std::mem::MaybeUninit::uninit();
+        // SAFETY: getrusage initializes usage on success, and we check its return.
+        unsafe {
+            assert_eq!(libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()), 0);
+            let peak = usage.assume_init().ru_maxrss as u64;
+            if cfg!(target_os = "macos") {
+                peak
+            } else {
+                peak * 1024
+            }
+        }
+    }
     let rig = Rig::new();
     rig.seed(FIRST, b"seed\n");
     fs::remove_file(rig.projects.join(FIRST)).unwrap();
@@ -939,7 +1013,14 @@ fn normal_seal_streams_two_frames_with_a_line_above_the_strip_cap() {
     row.frames = 2;
     rig.storage.mirror_upsert(&row).unwrap();
     assert_eq!(frame_boundaries(&path).unwrap().len(), 3);
+    let baseline = peak();
     assert!(rig.mirror().seal_file(FIRST).unwrap());
+    let growth = peak().saturating_sub(baseline);
+    println!("seal peak growth {growth} bytes");
+    assert!(
+        growth < 32 << 20,
+        "whole-line buffering: peak grew {growth} bytes"
+    );
     assert_eq!(frame_boundaries(&path).unwrap().len(), 2);
     let (mut reader, failure) = open_transcript_checked(&path).unwrap();
     let mut actual = blake3::Hasher::new();
@@ -947,3 +1028,6 @@ fn normal_seal_streams_two_frames_with_a_line_above_the_strip_cap() {
     assert!(failure.lock().unwrap().is_none());
     assert_eq!(actual.finalize(), hash.finalize());
 }
+
+#[path = "mirror_strip_crash_tests.rs"]
+mod crash;

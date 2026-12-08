@@ -5,11 +5,17 @@
 mod files;
 #[path = "mirror_strip_proof.rs"]
 mod proof;
+#[path = "mirror_strip_receipt.rs"]
+mod receipt;
+#[path = "mirror_strip_recovery.rs"]
+mod recovery;
 #[path = "mirror_strip_scan.rs"]
 mod scan;
 #[cfg(test)]
 #[path = "mirror_strip_tests.rs"]
 mod tests;
+#[path = "mirror_strip_writers.rs"]
+mod writers;
 
 use super::{
     is_agent_mirror_rel, mirror_root, now_stamp, FileLock, LOCK_WAIT, MIRROR_LOCK_NAME,
@@ -48,6 +54,14 @@ pub(super) const PENDING_MESSAGE: &str =
 
 pub(super) fn pending_exists(root: &Path) -> io::Result<bool> {
     Ok(files::metadata(&root.join(WORK).join(PENDING))?.is_some())
+}
+
+pub(crate) fn status_notice(root: &Path) -> Option<String> {
+    match pending_exists(root) {
+        Ok(false) => None,
+        Ok(true) => Some(format!("Mirror capture is paused. Run mirror strip-images --apply and inspect preserved files under {} before sources expire.", root.join(WORK).display())),
+        Err(error) => Some(format!("Cannot verify mirror capture status at {} ({error}). Inspect the image strip work directory.", root.join(WORK).display())),
+    }
 }
 
 struct Paths {
@@ -105,6 +119,8 @@ struct Entry {
 
 struct Candidate {
     archive: Archive,
+    old: Identity,
+    decoded: Identity,
     row: MirrorRow,
     counts: Counts,
 }
@@ -226,6 +242,14 @@ enum Step {
     Locked,
     Planned,
     Built,
+    #[cfg(test)]
+    ShortWrite,
+    Journal,
+    MarkerPart,
+    Linked,
+    CloseTransaction,
+    CloseJournal,
+    PurgeSynced,
     Pending,
     Committed,
     Renamed(usize),
@@ -246,9 +270,27 @@ struct Hooks {
     rename_error: Option<i32>,
     #[cfg(test)]
     device: Option<u64>,
+    #[cfg(test)]
+    before_commit: Option<fn(&Storage, &Journal)>,
+    #[cfg(test)]
+    check_writers: Option<fn(&Path) -> Result<()>>,
 }
 
 impl Hooks {
+    fn writers(&self, db: &Path) -> Result<()> {
+        #[cfg(test)]
+        if let Some(check) = self.check_writers {
+            return check(db);
+        }
+        #[cfg(test)]
+        {
+            let _ = writers::check as fn(&Path) -> Result<()>;
+            Ok(())
+        }
+        #[cfg(not(test))]
+        writers::check(db)
+    }
+
     fn after(&self, step: Step) -> Result<()> {
         #[cfg(test)]
         ensure!(self.stop != Some(step), "test stop after {step:?}");
@@ -283,7 +325,12 @@ impl Hooks {
 }
 
 fn dry_run(paths: &Paths, report: &mut Report) {
-    for file in files::archives(&paths.transcripts, report) {
+    let archives = files::archives(&paths.transcripts, report);
+    dry_archives(archives, report);
+}
+
+fn dry_archives(archives: Vec<Archive>, report: &mut Report) {
+    for file in archives {
         if file.path.to_str().is_none() {
             report.skip(Skip::NonUtf8, &file.path);
             continue;
@@ -368,8 +415,14 @@ fn plan(
         } else if scan.counts.base64_bytes == 0 {
             report.skip(Skip::NoImage, path);
         } else {
+            let old = files::identity(path)?.context("original disappeared while planning")?;
             candidates.push(Candidate {
                 archive,
+                old,
+                decoded: Identity {
+                    len: scan.decoded_len,
+                    b3: scan.decoded.finalize().to_hex().to_string(),
+                },
                 row,
                 counts: scan.counts,
             });
@@ -395,10 +448,11 @@ fn build_candidate(
 ) -> Result<Entry> {
     let Candidate {
         archive,
+        old,
         row: old_row,
         counts,
+        ..
     } = candidate;
-    let old = files::identity(&archive.path)?.context("original file disappeared")?;
     ensure!(
         old.len == old_row.zst_bytes,
         "original file length changed since planning"
@@ -406,6 +460,11 @@ fn build_candidate(
     files::directories(&paths.work, staged.parent().unwrap(), true)?;
     let mut input = scan::decoder(File::open(&archive.path)?)?;
     let out = files::create_file(staged)?;
+    #[cfg(test)]
+    if hooks.stop == Some(Step::ShortWrite) {
+        (&out).write_all(&[0x28, 0xb5])?;
+        hooks.after(Step::ShortWrite)?;
+    }
     let mut encoder =
         zstd::stream::write::Encoder::new(BufWriter::with_capacity(1 << 20, out), ZSTD_LEVEL)?;
     encoder.include_checksum(true)?;
@@ -415,7 +474,14 @@ fn build_candidate(
     }
     let mut line = Vec::new();
     while scan::read_line(&mut input, &mut line)? != 0 {
-        encoder.write_all(&hooks.transform(&line))?;
+        let changed = hooks.transform(&line);
+        if let Cow::Owned(bytes) = &changed {
+            if let Err(error) = scan::verify_line(&line, bytes, &mut Counts::default()) {
+                encoder.finish()?.flush()?;
+                return Err(error);
+            }
+        }
+        encoder.write_all(&changed)?;
     }
     let out = encoder
         .finish()?
@@ -425,6 +491,10 @@ fn build_candidate(
     drop(out);
     drop(line);
     let mut verified = scan::verify(&archive.path, staged)?;
+    ensure!(
+        files::identity(&archive.path)?.as_ref() == Some(&old),
+        "original changed while verifying replacement"
+    );
     verified.counts.long_base64 = counts.long_base64;
     ensure!(
         counts == verified.counts,
@@ -470,12 +540,14 @@ fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
     Ok(serde_json::from_reader(BufReader::new(File::open(path)?))?)
 }
 
-fn durable_journal(paths: &Paths, journal: &Journal) -> Result<()> {
+fn durable_journal(paths: &Paths, journal: &Journal, hooks: &Hooks) -> Result<()> {
     write_json(&paths.work.join(JOURNAL), journal)?;
+    hooks.after(Step::Journal)?;
     files::sync_tree(&paths.work)?;
     // Publish a complete marker even if the process dies while writing it.
     let marker_part = paths.work.join("PENDING.part");
     write_json(&marker_part, &journal.run)?;
+    hooks.after(Step::MarkerPart)?;
     fs::rename(marker_part, paths.work.join(PENDING))?;
     files::sync_dir(&paths.work)?;
     files::sync_dir(&paths.root)
@@ -529,35 +601,41 @@ fn validate_journal(journal: &Journal, pending: &Pending) -> Result<()> {
     Ok(())
 }
 
-fn commit(db: &Storage, journal: &Journal) -> Result<()> {
+fn close(
+    paths: &Paths,
+    db: &Storage,
+    run: &Pending,
+    restore: &[(&MirrorRow, &MirrorRow)],
+    resolved: bool,
+    hooks: &Hooks,
+) -> Result<()> {
     db.with_transaction(|tx| {
-        for entry in &journal.entries {
-            transcript_mirror::upsert(tx, &entry.new_row)?;
-        }
-        queries::set_meta(tx, META, &journal.run.id)?;
-        Ok(())
-    })
-}
-
-fn close(paths: &Paths, db: &Storage, restore: &[&MirrorRow], resolved: bool) -> Result<()> {
-    db.with_transaction(|tx| {
-        for row in restore {
-            transcript_mirror::upsert(tx, row)?;
+        ensure!(
+            queries::get_meta(tx, META)?.as_deref() == Some(&run.id),
+            "commit ID differs during close"
+        );
+        for (old, new) in restore {
+            ensure!(
+                transcript_mirror::lookup(tx, &old.rel_path)?.as_ref() == Some(*new),
+                "row changed before compensation; mirror stays paused"
+            );
+            transcript_mirror::upsert(tx, old)?;
         }
         if resolved {
+            receipt::finish(paths, tx, run)?;
             tx.execute("DELETE FROM meta WHERE key = ?1", [META])?;
         }
         Ok(())
     })?;
     if resolved {
+        hooks.after(Step::CloseTransaction)?;
         fs::remove_file(paths.work.join(JOURNAL))?;
         files::sync_dir(&paths.work)?;
-        fs::remove_file(paths.work.join(PENDING))?;
-        files::remove_work(&paths.work)?;
+        hooks.after(Step::CloseJournal)?;
+        recovery::discard(paths, db, Some(run))?;
     }
     Ok(())
 }
-
 fn link_original(paths: &Paths, original: &Path, backup: &Path) -> Result<()> {
     files::directories(&paths.root, backup.parent().unwrap(), true)?;
     match files::metadata(backup)? {
@@ -599,8 +677,28 @@ fn publish(
     let mut restore = Vec::new();
     let mut resolved = true;
     let mut renamed = 0;
+    let mut checked_link = false;
+    let accepted = receipt::accepted(paths, db, journal)?;
     for entry in &journal.entries {
         let original = paths.original(&entry.rel);
+        let staged = paths.staged(&entry.rel);
+        if let Some(actual) = entry_identity(paths, &staged)? {
+            if actual != entry.new
+                && (entry_identity(paths, &original)?.as_ref() != Some(&entry.old)
+                    || !recovery::redundant(&original, &staged).unwrap_or(false))
+            {
+                report.error(&staged,format!("staged transcript is not proven redundant; preserve {} and inspect it beside {}. Mirror stays paused",paths.work.display(),original.display()));
+                return Ok(false);
+            }
+        }
+    }
+    for entry in &journal.entries {
+        let original = paths.original(&entry.rel);
+        if !accepted.contains(&entry.rel) {
+            report.skip(Skip::ChangedRow, &original);
+            report.detail(&original, "row changed before commit");
+            continue;
+        }
         let staged = paths.staged(&entry.rel);
         let backup = paths.backup(&journal.run.id, &entry.rel);
         let current = entry_identity(paths, &original);
@@ -612,6 +710,7 @@ fn publish(
         let row_is_new = row.as_ref() == Some(&entry.new_row);
         let row_is_old = row.as_ref() == Some(&entry.old_row);
         if current_is_old && row_is_old && !row_is_new {
+            recovery::detach(paths, db, &journal.run, entry)?;
             report.kept(&original, "old row already restored");
             continue;
         }
@@ -655,8 +754,8 @@ fn publish(
                 "unexpected row"
             };
             report.error(&original, format!(
-                "cannot reconcile the public file with its {row_state}. Public length {actual:?}, staged length {staged_len:?}, recorded old length {}, recorded new length {}. Mirror stays paused",
-                entry.old.len, entry.new.len
+                "cannot reconcile the public file with its {row_state}. Public length {actual:?}, staged length {staged_len:?}, recorded old length {}, recorded new length {}. Inspect staged {} and old {}. Mirror stays paused",
+                entry.old.len, entry.new.len, staged.display(), backup.display()
             ));
             resolved = false;
             continue;
@@ -673,12 +772,17 @@ fn publish(
             }
         };
         if replacement.as_ref() != Some(&entry.new) {
+            recovery::detach(paths, db, &journal.run, entry)?;
             report.kept(
                 &original,
                 "replacement missing or changed, new row queued for restoration",
             );
-            restore.push(&entry.old_row);
+            restore.push((&entry.old_row, &entry.new_row));
             continue;
+        }
+        if !checked_link {
+            hooks.writers(&journal.run.db)?;
+            checked_link = true;
         }
         if let Err(error) = link_original(paths, &original, &backup) {
             report.error(
@@ -686,11 +790,13 @@ fn publish(
                 format!("could not link original at {}: {error:#}", backup.display()),
             );
             report.kept(&original, "link failed, new row queued for restoration");
-            restore.push(&entry.old_row);
+            recovery::detach(paths, db, &journal.run, entry)?;
+            restore.push((&entry.old_row, &entry.new_row));
             continue;
         }
         // Make the second name durable BEFORE replacing the public name.
         files::sync_through(backup.parent().unwrap(), &paths.root)?;
+        hooks.after(Step::Linked)?;
         verify_active(paths, lock, &journal.run)?;
         match hooks.rename(&staged, &original) {
             Ok(()) => {}
@@ -700,7 +806,8 @@ fn publish(
                     &original,
                     "rename crossed filesystems, new row queued for restoration",
                 );
-                restore.push(&entry.old_row);
+                recovery::detach(paths, db, &journal.run, entry)?;
+                restore.push((&entry.old_row, &entry.new_row));
                 continue;
             }
             Err(error) => {
@@ -716,41 +823,9 @@ fn publish(
     }
     hooks.after(Step::Published)?;
     verify_active(paths, lock, &journal.run)?;
-    close(paths, db, &restore, resolved)?;
+    close(paths, db, &journal.run, &restore, resolved, hooks)?;
     hooks.after(Step::Closed)?;
     Ok(resolved)
-}
-
-fn marker(paths: &Paths, db_path: &Path, report: &mut Report) -> Result<Option<Pending>> {
-    let Some(work) = files::metadata(&paths.work)? else {
-        return Ok(None);
-    };
-    ensure!(
-        work.is_dir(),
-        "{} is not a real directory",
-        paths.work.display()
-    );
-    if !pending_exists(&paths.root)? {
-        files::remove_work(&paths.work)?;
-        report.detail(&paths.work, "discarded staging without a pending marker");
-        return Ok(None);
-    }
-    let pending: Pending = read_json(&paths.work.join(PENDING))
-        .context("cannot read the pending image strip marker; the mirror stays paused")?;
-    let canonical = db_path.canonicalize().with_context(|| {
-        format!(
-            "cannot resolve {}; pending image strip belongs to {}",
-            db_path.display(),
-            pending.db.display()
-        )
-    })?;
-    ensure!(
-        canonical == pending.db,
-        "pending image strip belongs to {}; requested database is {}; the mirror stays paused",
-        pending.db.display(),
-        canonical.display()
-    );
-    Ok(Some(pending))
 }
 
 #[derive(PartialEq, Eq, Debug)]
@@ -764,7 +839,18 @@ fn apply(paths: &Paths, db_path: &Path, report: &mut Report, hooks: &Hooks) -> R
         std::env::var_os("CSR_MIRROR_KEEP_IMAGES").is_none(),
         "CSR_MIRROR_KEEP_IMAGES is set; cannot apply image stripping"
     );
+    ensure!(
+        fs::metadata(db_path)
+            .with_context(|| format!("open existing mirror database {}", db_path.display()))?
+            .is_file(),
+        "expected a regular database file"
+    );
+    hooks.writers(db_path)?;
     let Some(root) = files::metadata(&paths.root)? else {
+        ensure!(
+            Storage::open_read_only(db_path)?.get_meta(META)?.unwrap_or_default().is_empty(),
+            "active image strip commit without its mirror directory; recover the matching mirror backup"
+        );
         return Ok(Outcome::Done);
     };
     ensure!(
@@ -803,17 +889,19 @@ fn apply_locked(
     hooks: &Hooks,
 ) -> Result<Outcome> {
     hooks.after(Step::Locked)?;
-    let pending = marker(paths, db_path, report)?;
-    let db = Storage::open(db_path)?;
-    db.with_connection(|conn| {
-        conn.execute_batch("PRAGMA synchronous=FULL")?;
-        Ok(())
-    })?;
+    require_database(db_path)?;
+    let owner = recovery::owner(paths, db_path)?;
+    let pending = if pending_exists(&paths.root)? {
+        owner.clone()
+    } else {
+        None
+    };
+    let db = Storage::open_strip_existing(db_path)?;
     let mut handled = HashSet::new();
     let committed = db.get_meta(META)?.unwrap_or_default();
     if let Some(pending) = pending {
         if committed.is_empty() {
-            files::remove_work(&paths.work)?;
+            recovery::discard(paths, &db, owner.as_ref())?;
             report.detail(
                 &paths.work,
                 "discarded staging with no committed run ID in this database",
@@ -839,6 +927,7 @@ fn apply_locked(
             committed.is_empty(),
             "image strip commit ID exists without a pending marker"
         );
+        recovery::discard(paths, &db, owner.as_ref())?;
     }
     let archives = files::archives(&paths.transcripts, report);
     let candidates = plan(paths, &db, archives, &handled, report, hooks)?;
@@ -850,7 +939,7 @@ fn apply_locked(
         id: uuid::Uuid::new_v4().to_string(),
         db: db_path.canonicalize()?,
     };
-    files::directories(&paths.root, &paths.work, true)?;
+    recovery::start(paths, &run, &candidates)?;
     let mut journal = Journal {
         run,
         entries: Vec::new(),
@@ -861,10 +950,19 @@ fn apply_locked(
         match build_candidate(paths, candidate, &staged, hooks) {
             Ok(entry) => journal.entries.push(entry),
             Err(error) => {
+                #[cfg(test)]
+                if hooks.stop == Some(Step::ShortWrite) {
+                    return Err(error);
+                }
                 report.error(
                     &path,
                     format!("could not build a verified replacement: {error:#}"),
                 );
+                ensure!(
+                    db.get_meta(META)?.unwrap_or_default().is_empty(),
+                    "unexpected active commit"
+                );
+                recovery::verify_uncommitted(paths, &journal.run)?;
                 match fs::remove_file(&staged) {
                     Ok(()) => {}
                     Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -875,11 +973,15 @@ fn apply_locked(
     }
     hooks.after(Step::Built)?;
     if journal.entries.is_empty() {
-        files::remove_work(&paths.work)?;
+        recovery::discard(paths, &db, Some(&journal.run))?;
         return Ok(Outcome::Done);
     }
-    if let Err(error) = durable_journal(paths, &journal) {
-        if let Err(cleanup) = files::remove_work(&paths.work) {
+    if let Err(error) = durable_journal(paths, &journal, hooks) {
+        #[cfg(test)]
+        if matches!(hooks.stop, Some(Step::Journal | Step::MarkerPart)) {
+            return Err(error);
+        }
+        if let Err(cleanup) = recovery::discard(paths, &db, Some(&journal.run)) {
             report.error(
                 &paths.work,
                 format!("could not discard uncommitted staging: {cleanup:#}"),
@@ -889,15 +991,37 @@ fn apply_locked(
     }
     hooks.after(Step::Pending)?;
     verify_active(paths, lock, &journal.run)?;
-    commit(&db, &journal)?;
+    #[cfg(test)]
+    if let Some(change) = hooks.before_commit {
+        change(&db, &journal);
+    }
+    hooks.writers(db_path)?;
+    receipt::commit(paths, &db, &journal)?;
     hooks.after(Step::Committed)?;
     publish(paths, lock, &db, &journal, false, report, hooks)?;
     Ok(Outcome::Done)
 }
 
-fn purge_old(paths: &Paths, yes: bool) -> Result<i32> {
+fn purge_old(paths: &Paths, db_path: &Path, yes: bool) -> Result<i32> {
+    purge_with_hooks(paths, db_path, yes, &Hooks::default())
+}
+
+fn purge_with_hooks(paths: &Paths, db_path: &Path, yes: bool, hooks: &Hooks) -> Result<i32> {
     let _lock = if yes {
+        require_database(db_path)?;
         let Some(root) = files::metadata(&paths.root)? else {
+            let db = Storage::open_read_only(db_path)?;
+            let receipt_exists = db.with_connection(|conn| {
+                Ok(conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM meta WHERE key GLOB 'mirror_strip_receipt:*')",
+                    [],
+                    |r| r.get::<_, bool>(0),
+                )?)
+            })?;
+            ensure!(
+                !receipt_exists && db.get_meta(META)?.unwrap_or_default().is_empty(),
+                "strip state exists without its mirror directory; retained receipts preserved"
+            );
             println!("No retained original folders.");
             return Ok(0);
         };
@@ -915,11 +1039,25 @@ fn purge_old(paths: &Paths, yes: bool) -> Result<i32> {
     } else {
         None
     };
-    let folders = files::backups(&paths.root)?;
-    for (folder, size) in &folders {
-        if yes {
-            fs::remove_dir_all(folder).with_context(|| format!("removing {}", folder.display()))?;
+    let db = if yes {
+        let owner = recovery::owner(paths, db_path)?;
+        let db = Storage::open_strip_existing(db_path)?;
+        ensure!(
+            db.get_meta(META)?.unwrap_or_default().is_empty(),
+            "active strip commit; retained originals preserved"
+        );
+        if let Some(run) = owner {
+            receipt::require_absent_or_closed(paths, &db, &run)?;
         }
+        Some(db)
+    } else {
+        None
+    };
+    let folders = files::backups(&paths.root)?;
+    if let Some(db) = &db {
+        receipt::purge(paths, db_path, db, &folders, hooks)?;
+    }
+    for (folder, size) in &folders {
         println!(
             "{} ({} bytes){}",
             folder.display(),
@@ -935,10 +1073,24 @@ fn purge_old(paths: &Paths, yes: bool) -> Result<i32> {
     Ok(0)
 }
 
+fn require_database(path: &Path) -> Result<()> {
+    use std::io::Read as _;
+    let mut db = File::open(path)
+        .with_context(|| format!("open existing mirror database {}", path.display()))?;
+    ensure!(db.metadata()?.is_file(), "expected a regular database file");
+    let mut magic = [0; 16];
+    db.read_exact(&mut magic).context("reading SQLite header")?;
+    ensure!(
+        &magic == b"SQLite format 3\0",
+        "invalid SQLite database header"
+    );
+    Ok(())
+}
+
 pub(crate) fn run(data: &Path, db: &Path, apply_flag: bool, purge: bool, yes: bool) -> Result<i32> {
     let paths = Paths::new(data);
     if purge {
-        return purge_old(&paths, yes);
+        return purge_old(&paths, db, yes);
     }
     let mut report = Report::default();
     if apply_flag {
@@ -949,14 +1101,27 @@ pub(crate) fn run(data: &Path, db: &Path, apply_flag: bool, purge: bool, yes: bo
                 eprintln!("the mirror is busy; try again");
                 return Ok(75);
             }
+            Err(error)
+                if error
+                    .downcast_ref::<io::Error>()
+                    .is_some_and(|e| e.kind() == io::ErrorKind::WouldBlock) =>
+            {
+                eprintln!("{error:#}");
+                return Ok(75);
+            }
             Err(error) => report.error(&paths.root, format!("{error:#}")),
         }
         for (path, bytes) in &report.retained {
             println!("Retained originals at {} ({bytes} bytes)", path.display());
         }
+        if !report.errors.is_empty() && paths.work.is_dir() {
+            eprintln!("Keep a separate copy of {} and the reported public and retained archives before manual recovery.", paths.work.display());
+            eprintln!("Compare their decoded text with a verified backup, restore a matching archive and database row, then rerun mirror strip-images --apply.");
+        }
         let db_arg = db.display().to_string().replace('\'', "'\\''");
         println!("Purge retained originals with csr-engine --db-path '{db_arg}' mirror strip-images --purge-old --yes");
     } else {
+        require_database(db)?;
         dry_run(&paths, &mut report);
     }
     report.print(apply_flag);

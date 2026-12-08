@@ -83,17 +83,37 @@ pub(crate) fn upsert(conn: &Connection, row: &MirrorRow) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn lookup(conn: &Connection, rel_path: &str) -> Result<Option<MirrorRow>> {
+    Ok(conn
+        .query_row(
+            &format!("SELECT {ROW_COLUMNS} FROM transcript_mirror WHERE rel_path = ?1"),
+            [rel_path],
+            row_from,
+        )
+        .optional()?)
+}
+
 impl super::Storage {
-    pub fn mirror_row(&self, rel_path: &str) -> Result<Option<MirrorRow>> {
-        self.with_connection(|conn| {
-            Ok(conn
-                .query_row(
-                    &format!("SELECT {ROW_COLUMNS} FROM transcript_mirror WHERE rel_path = ?1"),
-                    [rel_path],
-                    row_from,
-                )
-                .optional()?)
+    pub(crate) fn open_strip_existing(path: &std::path::Path) -> Result<Self> {
+        let dir = path.parent().unwrap_or(std::path::Path::new("."));
+        let _operation = crate::maintenance::shared(dir)?;
+        let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        conn.busy_timeout(super::DEFAULT_BUSY_TIMEOUT)?;
+        conn.execute_batch("PRAGMA synchronous=FULL; PRAGMA fullfsync=ON; PRAGMA checkpoint_fullfsync=ON; PRAGMA foreign_keys=ON;")?;
+        Ok(Self {
+            conn: super::GuardedConnection {
+                inner: std::sync::Mutex::new(conn),
+                data_dir: Some(dir.to_path_buf()),
+                maintenance: None,
+            },
+            keyword_cache: Default::default(),
+            common_terms: Default::default(),
+            vocabulary_writes: false,
         })
+    }
+
+    pub fn mirror_row(&self, rel_path: &str) -> Result<Option<MirrorRow>> {
+        self.with_connection(|conn| lookup(conn, rel_path))
     }
 
     /// Every state row, keyed by `rel_path`: the daemon pass loads this once.

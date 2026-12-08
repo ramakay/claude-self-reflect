@@ -19,6 +19,10 @@ pub enum MirrorAction {
     /// Scan old mirrors for removable images. The default is a read-only scan.
     ///
     /// Do not run uninstall or restore the data folder while strip-images --apply runs.
+    /// Use one database per mirror root. Point all launchers at this build before applying
+    /// or recovering. Keep other engine executables stopped throughout maintenance and while
+    /// PENDING exists. Renamed old executables and arbitrary old launchers are unsupported.
+    /// Use a private single-account store with no elevated or hidden access; the holder check can establish only "no visible holder".
     StripImages {
         /// Replace verified transcripts and keep hard-linked copies of the originals.
         #[arg(long, conflicts_with = "purge_old")]
@@ -30,6 +34,21 @@ pub enum MirrorAction {
         #[arg(long, requires = "purge_old")]
         yes: bool,
     },
+}
+
+pub fn default_db_path() -> std::path::PathBuf {
+    dirs::home_dir()
+        .unwrap_or_else(|| std::path::PathBuf::from("."))
+        .join(".claude-self-reflect")
+        .join("csr-engine.db")
+}
+
+pub fn report_strip_pause(db_path: &std::path::Path) {
+    let data = db_path.parent().unwrap_or(std::path::Path::new("."));
+    let root = crate::mirror::mirror_root(data);
+    if let Some(message) = crate::mirror::strip::status_notice(&root) {
+        eprintln!("{message}");
+    }
 }
 
 pub async fn run(
@@ -63,6 +82,7 @@ pub async fn run(
         return Ok(());
     }
     if let MirrorAction::Status = action {
+        report_strip_pause(db_path);
         // Read-only: never create a database just to report on it.
         let status = match crate::storage::Storage::open_read_only(db_path) {
             Ok(storage) => crate::status::MirrorStatus::for_cli(&storage),

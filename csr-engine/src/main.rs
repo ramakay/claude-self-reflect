@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use tracing_subscriber::EnvFilter;
 
 use csr_engine::engine;
-use csr_engine::mirror_cli::MirrorAction;
+use csr_engine::mirror_cli::{default_db_path, MirrorAction};
 
 mod assertions_cli;
 mod episodes_cli;
@@ -928,13 +928,6 @@ enum CodegraphAction {
     },
 }
 
-fn default_db_path() -> PathBuf {
-    dirs::home_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join(".claude-self-reflect")
-        .join("csr-engine.db")
-}
-
 fn default_projects_dir() -> PathBuf {
     dirs::home_dir()
         .unwrap_or_else(|| PathBuf::from("."))
@@ -1090,6 +1083,7 @@ async fn run(
         stale,
     }) = args.command
     {
+        csr_engine::mirror_cli::report_strip_pause(&args.db_path);
         if stale {
             return csr_engine::status::handle_stale();
         }
