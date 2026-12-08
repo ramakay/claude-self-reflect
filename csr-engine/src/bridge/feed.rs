@@ -12,7 +12,7 @@ use std::time::{Instant, UNIX_EPOCH};
 
 use anyhow::{bail, ensure, Result};
 use chrono::{DateTime, Datelike, FixedOffset, NaiveDate, TimeZone, Utc};
-use rusqlite::params;
+use rusqlite::{params, Connection};
 use serde::Serialize;
 use serde_json::Value;
 
@@ -29,6 +29,8 @@ use super::{
 const SIGNAL_KINDS: [&str; 6] = ["decision", "task", "ask", "answer", "blocker", "waiting_on"];
 const FOLDED_MAX_LINES: usize = 8;
 const ASK_OWED_WINDOW_SECS: f64 = 24.0 * 3600.0;
+const PARENT_KINDS_SQL: &str =
+    "SELECT id, kind FROM bridge_items WHERE id IN (SELECT value FROM json_each(?1))";
 
 const UNKNOWN_METERS: &str =
     "Left: Claude plan ? · agy Claude/GPT ? · agy Gemini ? · Codex ? · API ?";
@@ -384,6 +386,34 @@ fn build_session_maps(
     (meta, db_models)
 }
 
+fn thread_ask_parents(conn: &Connection, items: &[RawItem]) -> Result<HashSet<String>> {
+    let mut parent_ids: HashSet<&str> = items
+        .iter()
+        .filter(|item| item.kind == "answer" && json_str_raw(&item.data, &["thread"]).is_some())
+        .filter_map(|item| item.caused_by.as_deref())
+        .collect();
+    let mut ask_parents = HashSet::new();
+    if parent_ids.is_empty() {
+        return Ok(ask_parents);
+    }
+    for item in items {
+        if parent_ids.remove(item.id.as_str()) && item.kind == "ask" {
+            ask_parents.insert(item.id.clone());
+        }
+    }
+    if !parent_ids.is_empty() {
+        // One parameter keeps the batched lookup independent of SQLite's bind limit.
+        let mut stmt = conn.prepare(PARENT_KINDS_SQL)?;
+        let mut rows = stmt.query([serde_json::to_string(&parent_ids)?])?;
+        while let Some(row) = rows.next()? {
+            if row.get_ref(1)?.as_str()? == "ask" {
+                ask_parents.insert(row.get(0)?);
+            }
+        }
+    }
+    Ok(ask_parents)
+}
+
 fn find_answer<'a>(
     item: &RawItem,
     by_caused: &'a HashMap<String, Vec<AnswerRef>>,
@@ -584,7 +614,7 @@ pub fn collect(
     let mut owed_count: usize = 0;
 
     if let Some(store) = db {
-        let (items, folded_raw) = store.with_conn(|conn| {
+        let (items, folded_raw, ask_parents) = store.with_conn(|conn| {
             let mut stmt = conn.prepare(
                 "SELECT seq, id, origin_session, origin_provider, kind, summary, data, caused_by, observed_at
                  FROM bridge_items
@@ -635,7 +665,8 @@ pub fn collect(
                     ))
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
-            Ok((items, folded_rows))
+            let ask_parents = thread_ask_parents(conn, &items)?;
+            Ok((items, folded_rows, ask_parents))
         })?;
 
         let mut folded_by_session: HashMap<String, (String, usize, usize, f64, f64)> =
@@ -683,11 +714,6 @@ pub fn collect(
         let mut ans_by_caused: HashMap<String, Vec<AnswerRef>> = HashMap::new();
         let mut ans_by_thread: HashMap<String, Vec<AnswerRef>> = HashMap::new();
         let mut ans_by_question: HashMap<(String, i64), Vec<AnswerRef>> = HashMap::new();
-        let non_ask_ids: HashSet<&str> = items
-            .iter()
-            .filter(|item| item.kind != "ask")
-            .map(|item| item.id.as_str())
-            .collect();
 
         for item in &items {
             if item.kind != "answer" {
@@ -705,7 +731,7 @@ pub fn collect(
             if let Some(thread) = json_str_raw(&item.data, &["thread"]).filter(|_| {
                 item.caused_by
                     .as_deref()
-                    .is_none_or(|parent| non_ask_ids.contains(parent))
+                    .is_none_or(|parent| !ask_parents.contains(parent))
             }) {
                 ans_by_thread
                     .entry(thread.to_owned())

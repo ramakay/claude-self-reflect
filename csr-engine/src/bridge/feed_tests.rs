@@ -563,6 +563,137 @@ fn an_answer_parented_to_a_visible_task_still_matches_by_thread() {
 }
 
 #[test]
+fn an_answer_matches_by_thread_when_its_parent_kind_is_folded() {
+    let (fx, _, answer) = thread_with_non_ask_parent(ItemKind::FileChanged);
+    let feed = collect(
+        &fx.keep,
+        Some(&fx.db),
+        &fx.room,
+        FeedOptions::default(),
+        NOW,
+    )
+    .unwrap();
+    assert_thread_answered(&feed, &answer);
+}
+
+#[test]
+fn an_answer_matches_by_thread_when_its_decision_parent_leaves_the_window() {
+    let (fx, parent, answer) = thread_with_non_ask_parent(ItemKind::Decision);
+
+    for (now, since_mins, parent_visible) in [
+        (NOW, None, true),
+        (NOW + 61., None, false),
+        (NOW, Some(3.), false),
+    ] {
+        let feed = collect(
+            &fx.keep,
+            Some(&fx.db),
+            &fx.room,
+            FeedOptions {
+                since_mins,
+                ..FeedOptions::default()
+            },
+            now,
+        )
+        .unwrap();
+        let decision_present = feed
+            .rows
+            .iter()
+            .any(|row| row.kind == "decision" && row.proof.as_deref() == Some(parent.as_str()));
+        assert_eq!(decision_present, parent_visible, "decision visibility");
+        assert_thread_answered(&feed, &answer);
+    }
+}
+
+fn thread_with_non_ask_parent(kind: ItemKind) -> (Fixture, String, String) {
+    let fx = setup_room();
+    let lead = origin(Provider::Claude, "lead-sess-0001", &fx.repo);
+    let worker = origin(Provider::Codex, "work-sess-0002", &fx.repo);
+    join_session(&fx, &lead, Mode::Interactive, None);
+    join_session(&fx, &worker, Mode::Headless, None);
+
+    let parent = fx
+        .db
+        .publish(
+            PublishRequest {
+                room: fx.room.clone(),
+                origin: worker.clone(),
+                kind,
+                summary: "Thread parent".into(),
+                data: json!({}),
+                to: None,
+                body: None,
+                enforce_body_cap: true,
+                trust: Trust::Observed,
+                event_key: "thread-parent".into(),
+                caused_by: None,
+                observed_at: NOW - 300.,
+                ttl_secs: Some(360.),
+            },
+            Some(&fx.keep),
+        )
+        .unwrap()
+        .item
+        .id;
+    let thread = json!({"thread": "shared"});
+    publish_item(
+        &fx,
+        &worker,
+        ItemKind::Ask,
+        "Thread question",
+        thread.clone(),
+        None,
+        NOW - 120.,
+        "thread-ask",
+    );
+    let answer = publish_item(
+        &fx,
+        &lead,
+        ItemKind::Answer,
+        "Thread answer",
+        thread,
+        Some(parent.clone()),
+        NOW - 60.,
+        "thread-answer",
+    );
+    (fx, parent, answer)
+}
+
+fn assert_thread_answered(feed: &RoomFeed, answer: &str) {
+    let ask = feed.rows.iter().find(|row| row.kind == "ask").unwrap();
+    assert_eq!(ask.state.as_deref(), Some("answered"), "thread ask state");
+    assert!(ask.proof.as_deref() == Some(answer), "thread answer proof");
+    assert_eq!(feed.ask_stats.answered_count, 1);
+    assert_eq!(feed.ask_stats.owed_count, 0);
+}
+
+#[test]
+fn thread_parent_lookup_searches_the_item_id_index() {
+    let fx = setup_room();
+    let plan = fx
+        .db
+        .with_conn(|conn| {
+            let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {PARENT_KINDS_SQL}"))?;
+            let rows = stmt.query_map([r#"["b1_first_fixture", "b1_second_fixture"]"#], |row| {
+                row.get::<_, String>(3)
+            })?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+        .unwrap();
+    assert!(
+        plan.iter()
+            .any(|step| step.starts_with("SEARCH bridge_items USING INDEX")
+                && step.ends_with("(id=?)")),
+        "parent lookup searches the item ID index"
+    );
+    assert!(
+        plan.iter()
+            .all(|step| !step.starts_with("SCAN bridge_items")),
+        "parent lookup avoids a full item scan"
+    );
+}
+
+#[test]
 fn json_output_has_stable_keys_and_parses() {
     let fx = setup_room();
     let lead = origin(Provider::Claude, "lead-sess-0001", &fx.repo);
