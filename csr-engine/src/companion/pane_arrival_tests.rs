@@ -40,6 +40,88 @@ fn fixture() -> Composition {
     c
 }
 
+#[test]
+fn click_during_arrival_opens_the_observation_in_the_displayed_picture() {
+    use crate::companion::render::observation::ObsCard;
+    let (_home, mut pane) = super::super::tests::quiet_pane();
+    kitty::set_cell_override(Some(CELL));
+    pane.pixels = true;
+    pane.cards = true;
+    let mut c = fixture();
+    c.confusing = vec![json!({"line": "original observation"})];
+    pane.bridge_frame(&c, None, 35, 90);
+    let row = pane
+        .act_row("observe:0:0")
+        .expect("original observation row");
+    let picture = pane.placed.clone();
+    c.now += 1.;
+    c.bridge.card.nodes[0].event_id = Some("new-event".into());
+    c.confusing.insert(0, json!({"line": "new neighbour"}));
+    pane.bridge_frame(&c, None, 35, 90);
+    assert!(!pane.arrival_overlays().is_empty());
+    assert!(
+        pane.placed == picture,
+        "arrival keeps the displayed picture"
+    );
+    assert!(pane.click(row, 2, c.now));
+    let opened = pane.popup.unwrap();
+    assert!(
+        opened.card == ObsCard::Confusing,
+        "click opens the observation card"
+    );
+    assert!(
+        opened.line == "original observation",
+        "click opens the displayed row"
+    );
+    kitty::set_cell_override(None);
+}
+
+#[test]
+fn landing_without_scene_metrics_draws_the_destination_and_installs_its_offer() {
+    let (_home, mut pane) = super::super::tests::quiet_pane();
+    kitty::set_cell_override(Some(CELL));
+    pane.pixels = true;
+    pane.cards = true;
+    let mut c = fixture();
+    pane.bridge_frame(&c, None, 35, 90);
+    c.now += 1.;
+    c.bridge.card.nodes[0].event_id = Some("new-event".into());
+    pane.bridge_frame(&c, None, 35, 90);
+    for _ in 0..3 {
+        c.now += PERIOD * 2.;
+        pane.arrival_frame(c.now).expect("scheduled flash frame");
+    }
+    assert!(pane.arrival.flight.is_some(), "flight is ready to land");
+
+    // Lose the metrics after the last flash, before the landing redraw.
+    pane.instrument_metrics = None;
+    c.now += PERIOD * 2.;
+    c.confusing = vec![json!({"line":"destination observation"})];
+    let offer = crate::bridge::offer::HandoffOffer {
+        source_label: "Fable".into(),
+        source_used_pct: 95.,
+        target_provider: crate::bridge::item::Provider::Codex,
+        target_label: "Codex".into(),
+        target_used_pct: 20.,
+        task: None,
+        action: "Send to Codex".into(),
+        summary: "Handoff ready".into(),
+    };
+    let drawn = pane.bridge_frame(&c, Some(offer.clone()), 35, 90);
+    assert!(!drawn.is_empty(), "landing draws a frame");
+    assert!(pane.arrival.flight.is_none(), "flight finished");
+    assert!(pane.arrival.scene.is_some(), "landing restored the scene");
+    assert!(
+        pane.act_row("observe:0:0").is_some(),
+        "destination row is active"
+    );
+    assert!(
+        pane.bridge_offer == Some(offer),
+        "destination offer is active"
+    );
+    kitty::set_cell_override(None);
+}
+
 fn pixels(placement: &Placement) -> RgbaImage {
     image::load_from_memory(&placement.png)
         .unwrap()

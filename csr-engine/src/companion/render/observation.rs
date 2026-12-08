@@ -120,7 +120,7 @@ fn event_words(text: &str) -> BTreeSet<String> {
 
 /// The turn numbers an evidence string cites in its lead-in ("Turns 4 and 12: ..."). Digits inside
 /// a quote, or in a lead-in that does not say "turn", are not turn numbers.
-fn cited_turns(evidence: &str) -> BTreeSet<u32> {
+pub(in crate::companion) fn cited_turns(evidence: &str) -> BTreeSet<u32> {
     let lead = evidence.split(':').next().unwrap_or(evidence);
     if !lead.to_lowercase().contains("turn") {
         return BTreeSet::new();

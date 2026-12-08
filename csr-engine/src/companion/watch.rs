@@ -857,15 +857,7 @@ pub fn watch(paths: Paths, args: &PaneArgs) -> anyhow::Result<()> {
                 followed = Instant::now();
                 let state = send::session_state(&paths, agent);
                 absence.observe(followed, &state);
-                let moved = match state {
-                    send::Session::Id(next)
-                        if paths::vendor_session(sid).is_some_and(|(_, id)| next == id) =>
-                    {
-                        None
-                    }
-                    send::Session::Id(next) if next != sid => Some(next),
-                    _ => None,
-                };
+                let moved = state.moved_from(sid);
                 if let Some(next) = moved {
                     if stopping() {
                         break;
@@ -1117,7 +1109,15 @@ pub fn watch(paths: Paths, args: &PaneArgs) -> anyhow::Result<()> {
                         due: now,
                         failures: 0,
                     };
+                    let marker = kitty::SYNC_OFF.as_bytes();
+                    let synced = output.ends_with(marker);
+                    if synced {
+                        output.truncate(output.len() - marker.len());
+                    }
                     output.extend_from_slice(card.card(cols as usize, now).as_bytes());
+                    if synced {
+                        output.extend_from_slice(marker);
+                    }
                     drawn = None;
                 }
                 let mut stdout = io::stdout().lock();

@@ -137,6 +137,7 @@ struct Flight {
     cell: (u32, u32),
     next: usize,
     next_at: f64,
+    destination: Option<(Composition, Option<crate::bridge::offer::HandoffOffer>)>,
 }
 
 impl Flight {
@@ -225,6 +226,14 @@ impl Arrival {
 }
 
 impl Pane {
+    pub(super) fn set_bridge_keys(&mut self, bridge: &BridgeSnapshot) {
+        self.waiting = bridge
+            .card
+            .first_waiting()
+            .filter(|_| !bridge_card::compact(bridge));
+        self.bridge_turn_keys = bridge.turns.iter().map(|turn| turn.popup_index).collect();
+    }
+
     pub(super) fn home_card_visible(&self) -> bool {
         let open = self.instrument_open;
         self.view == "main"
@@ -282,7 +291,7 @@ impl Pane {
         }
     }
 
-    /// Animation ticks use the cached pictures and keep the already-rendered destination.
+    /// The input map belongs to the displayed picture. Install the destination at landing.
     pub fn arrival_frame(&mut self, now: f64) -> Option<Vec<String>> {
         if self.arrival.flight.is_none() {
             let scene = self.arrival.scene.take()?;
@@ -291,10 +300,21 @@ impl Pane {
         }
         let flight = self.arrival.flight.as_mut()?;
         if flight.advance(now) {
+            if let Some(kept) = &self.instrument_kept {
+                self.hits.clone_from(&kept.hits);
+            }
             self.placed.clone_from(&flight.base);
             return Some(flight.rows.clone());
         }
-        self.arrival.flight = None;
+        let finished = self.arrival.flight.take()?;
+        if let Some((c, offer)) = finished.destination {
+            let scene = self.arrival.scene.take()?;
+            self.bridge_offer = offer;
+            let (cols, rows) = scene.size;
+            let drawn = self.instrument_frame(&c, cols, rows);
+            self.arrival.scene = self.current_scene(c.bridge, scene.size, scene.page);
+            return Some(drawn);
+        }
         let landed = self.instrument_kept.as_ref()?;
         self.placed.clone_from(&landed.placed);
         Some(landed.rows.clone())
@@ -356,6 +376,7 @@ impl Pane {
             cell: scene.cell,
             next: 0,
             next_at: now,
+            destination: None,
         });
     }
 
@@ -390,6 +411,7 @@ impl Pane {
     pub(super) fn bridge_frame(
         &mut self,
         c: &Composition,
+        offer: Option<crate::bridge::offer::HandoffOffer>,
         cols: usize,
         rows: usize,
     ) -> Vec<String> {
@@ -429,6 +451,15 @@ impl Pane {
                     held.bridge.card.nodes.clone_from(&c.bridge.card.nodes);
                     held.bridge.card.agent_count = c.bridge.card.agent_count;
                     held.bridge.card.folded_nodes = c.bridge.card.folded_nodes;
+                    held.bridge_items =
+                        crate::companion::bridge_view::popup_items_stub_for(&held.bridge);
+                    held.bridge_items.retain(|item| item["kind"] != "team");
+                    held.bridge_items.extend(
+                        c.bridge_items
+                            .iter()
+                            .filter(|item| item["kind"] == "team" || item["kind"] == "stands")
+                            .cloned(),
+                    );
                     self.instrument_frame(&held, cols, rows);
                     if let Some(scene) = self.current_scene(held.bridge, size, page) {
                         self.start_flash(&scene, now);
@@ -438,6 +469,16 @@ impl Pane {
         } else {
             self.arrival.clear_view();
         }
+        if let Some(flight) = &mut self.arrival.flight {
+            flight.destination = Some((c.clone(), offer.clone()));
+            // Observe further arrivals against the latest snapshot, but keep the current
+            // picture and its input state together until the last animation tick.
+            self.arrival.scene = self.current_scene(c.bridge.clone(), size, page);
+            if let Some(drawn) = self.arrival_frame(now) {
+                return drawn;
+            }
+        }
+        self.bridge_offer = offer;
         let drawn = self.instrument_frame(c, cols, rows);
         self.arrival.scene = eligible
             .then(|| self.current_scene(c.bridge.clone(), size, page))
