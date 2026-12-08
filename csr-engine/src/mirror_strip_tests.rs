@@ -214,20 +214,48 @@ impl Rig {
 }
 
 fn stop_matrix(expired: bool) {
+    for cleanup in ["staged file", "PENDING.part", JOURNAL] {
+        let rig = Rig::new();
+        rig.two();
+        rig.stop(Step::MarkerPart);
+        if expired {
+            for rel in [FIRST, SECOND] {
+                fs::remove_file(rig.projects.join(rel)).unwrap();
+            }
+        }
+        rig.stop(Step::Cleanup(cleanup));
+        assert!(!pending_exists(&rig.paths.root).unwrap());
+        assert_eq!(rig.mirror().sync_pass(None).errors, 0);
+        assert_eq!(rig.apply().stripped, 2);
+        rig.complete(FIRST, &text("first", &marker_text()));
+        rig.complete(SECOND, &text("second", &marker_text()));
+        rig.clean();
+    }
     for stop in [
         Step::Locked,
         Step::Planned,
+        Step::OwnerWrite,
+        Step::PlanWrite,
         Step::Built,
         Step::ShortWrite,
         Step::Journal,
         Step::MarkerPart,
         Step::Pending,
+        Step::AcceptedWrite,
         Step::Committed,
         Step::Linked,
         Step::Renamed(1),
         Step::Published,
+        Step::ReceiptWrite,
         Step::CloseTransaction,
         Step::CloseJournal,
+        Step::Cleanup(PENDING),
+        Step::Cleanup("staged directory"),
+        Step::Cleanup("new"),
+        Step::Cleanup("accepted.json"),
+        Step::Cleanup("plan.json"),
+        Step::Cleanup("owner.json"),
+        Step::Cleanup(WORK),
         Step::Closed,
     ] {
         let rig = Rig::new();
@@ -297,6 +325,8 @@ fn stop_matrix(expired: bool) {
         if matches!(
             stop,
             Step::Pending
+                | Step::AcceptedWrite
+                | Step::ReceiptWrite
                 | Step::Committed
                 | Step::Linked
                 | Step::Renamed(_)
@@ -310,7 +340,7 @@ fn stop_matrix(expired: bool) {
             assert_eq!(stats.errors, 0, "{stop:?}");
             assert_eq!(stats.synced, 0, "{stop:?}");
             assert_eq!(stats.sources_gone, if expired { 2 } else { 0 }, "{stop:?}");
-            if expired && stop != Step::Closed {
+            if expired && !matches!(stop, Step::Closed | Step::Cleanup(_)) {
                 assert_eq!(stats.sealed, 2, "{stop:?}");
                 // The next apply starts from these complete, newly sealed
                 // files. Pre-marker staging carried no authority over them.
@@ -320,10 +350,14 @@ fn stop_matrix(expired: bool) {
         let report = rig.apply();
         assert_eq!(report.exit(true), 0, "{stop:?}: {:?}", report.errors);
         match stop {
-            Step::Committed | Step::Linked | Step::Renamed(_) | Step::Published => {
+            Step::Committed
+            | Step::Linked
+            | Step::Renamed(_)
+            | Step::Published
+            | Step::ReceiptWrite => {
                 assert_eq!((report.stripped, report.resumed), (0, 2))
             }
-            Step::Closed | Step::CloseTransaction | Step::CloseJournal => {
+            Step::Closed | Step::CloseTransaction | Step::CloseJournal | Step::Cleanup(_) => {
                 assert_eq!((report.stripped, report.resumed), (0, 0))
             }
             _ => assert_eq!((report.stripped, report.resumed), (2, 0)),
@@ -638,7 +672,7 @@ fn equal_length_old_and_new_use_compressed_digest_on_resume() {
         entries: vec![entry],
     };
     durable_journal(&rig.paths, &journal, &Hooks::default()).unwrap();
-    receipt::commit(&rig.paths, &rig.storage, &journal).unwrap();
+    receipt::commit(&rig.paths, &rig.storage, &journal, &Hooks::default()).unwrap();
     assert_eq!(rig.apply().resumed, 1);
     rig.complete(FIRST, b"new\n");
     assert_eq!(
@@ -964,6 +998,27 @@ fn sync_after_apply_is_a_noop_then_appends_exactly_one_source_line() {
         rig.row(FIRST).source_bytes,
         state.source_bytes + line.len() as u64
     );
+}
+
+#[test]
+fn interrupted_purge_with_closed_cleanup_leftovers_allows_either_retry() {
+    for apply_first in [false, true] {
+        let rig = Rig::new();
+        rig.two();
+        rig.stop(Step::Cleanup(PENDING));
+        let hooks = Hooks {
+            stop: Some(Step::PurgeUnlink),
+            ..Hooks::default()
+        };
+        let err = purge_with_hooks(&rig.paths, &rig.database, true, &hooks).unwrap_err();
+        assert!(err.to_string().contains("PurgeUnlink"));
+        if apply_first {
+            assert_eq!(rig.apply().exit(true), 0);
+        }
+        assert_eq!(purge_old(&rig.paths, &rig.database, true).unwrap(), 0);
+        assert_eq!(rig.apply().exit(true), 0);
+        rig.clean();
+    }
 }
 
 #[test]

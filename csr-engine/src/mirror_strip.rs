@@ -241,6 +241,11 @@ impl Report {
 enum Step {
     Locked,
     Planned,
+    OwnerWrite,
+    PlanWrite,
+    AcceptedWrite,
+    ReceiptWrite,
+    Cleanup(&'static str),
     Built,
     #[cfg(test)]
     ShortWrite,
@@ -250,6 +255,9 @@ enum Step {
     CloseTransaction,
     CloseJournal,
     PurgeSynced,
+    PurgeUnlink,
+    SubsetPrepared,
+    SubsetSelected,
     Pending,
     Committed,
     Renamed(usize),
@@ -276,6 +284,8 @@ struct Hooks {
     check_writers: Option<fn(&Path) -> Result<()>>,
     #[cfg(test)]
     before_unlink: Option<fn(&Path)>,
+    #[cfg(test)]
+    stage_error: Option<i32>,
 }
 
 impl Hooks {
@@ -444,7 +454,7 @@ fn plan(
 
 fn build_candidate(
     paths: &Paths,
-    candidate: Candidate,
+    candidate: &Candidate,
     staged: &Path,
     hooks: &Hooks,
 ) -> Result<Entry> {
@@ -467,6 +477,12 @@ fn build_candidate(
         (&out).write_all(&[0x28, 0xb5])?;
         hooks.after(Step::ShortWrite)?;
     }
+    #[cfg(test)]
+    let out = StageWriter {
+        file: out,
+        remaining: (1 << 20) + 8192,
+        error: hooks.stage_error,
+    };
     let mut encoder =
         zstd::stream::write::Encoder::new(BufWriter::with_capacity(1 << 20, out), ZSTD_LEVEL)?;
     encoder.include_checksum(true)?;
@@ -494,12 +510,12 @@ fn build_candidate(
     drop(line);
     let mut verified = scan::verify(&archive.path, staged)?;
     ensure!(
-        files::identity(&archive.path)?.as_ref() == Some(&old),
+        files::identity(&archive.path)?.as_ref() == Some(old),
         "original changed while verifying replacement"
     );
     verified.counts.long_base64 = counts.long_base64;
     ensure!(
-        counts == verified.counts,
+        *counts == verified.counts,
         "verified image counts differ from the plan"
     );
     let new = files::identity(staged)?.context("verified replacement disappeared")?;
@@ -517,12 +533,60 @@ fn build_candidate(
     }
     Ok(Entry {
         rel,
-        old,
+        old: old.clone(),
         new,
-        old_row,
+        old_row: old_row.clone(),
         new_row,
-        counts,
+        counts: *counts,
     })
+}
+
+#[cfg(test)]
+struct StageWriter {
+    file: File,
+    remaining: usize,
+    error: Option<i32>,
+}
+
+#[cfg(test)]
+impl StageWriter {
+    fn sync_all(&self) -> io::Result<()> {
+        self.file.sync_all()
+    }
+}
+
+#[cfg(test)]
+impl Write for StageWriter {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if let Some(code) = self.error {
+            if self.remaining == 0 {
+                return Err(io::Error::from_raw_os_error(code));
+            }
+            let n = self.file.write(&bytes[..bytes.len().min(self.remaining)])?;
+            self.remaining -= n;
+            Ok(n)
+        } else {
+            self.file.write(bytes)
+        }
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.flush()
+    }
+}
+
+fn write_metadata(
+    path: &Path,
+    value: &impl serde::Serialize,
+    hooks: &Hooks,
+    step: Step,
+) -> Result<()> {
+    #[cfg(test)]
+    if hooks.stop == Some(step) {
+        files::create_file(path)?.write_all(b"{")?;
+        return hooks.after(step);
+    }
+    let _ = (hooks, step);
+    write_json(path, value)
 }
 
 fn write_json(path: &Path, value: &impl serde::Serialize) -> Result<()> {
@@ -550,6 +614,7 @@ fn durable_journal(paths: &Paths, journal: &Journal, hooks: &Hooks) -> Result<()
     let marker_part = paths.work.join("PENDING.part");
     write_json(&marker_part, &journal.run)?;
     hooks.after(Step::MarkerPart)?;
+    recovery::verify_staged_journal(paths, journal)?;
     fs::rename(marker_part, paths.work.join(PENDING))?;
     files::sync_dir(&paths.work)?;
     files::sync_dir(&paths.root)
@@ -625,7 +690,7 @@ fn close(
         }
         if resolved {
             recovery::verify_uncommitted(paths, run)?;
-            receipt::finish(paths, tx, run)?;
+            receipt::finish(paths, tx, run, hooks)?;
             tx.execute("DELETE FROM meta WHERE key = ?1", [META])?;
         }
         Ok(())
@@ -635,7 +700,7 @@ fn close(
         fs::remove_file(paths.work.join(JOURNAL))?;
         files::sync_dir(&paths.work)?;
         hooks.after(Step::CloseJournal)?;
-        recovery::discard(paths, db, Some(run))?;
+        recovery::discard(paths, db, Some(run), hooks)?;
     }
     Ok(())
 }
@@ -686,12 +751,25 @@ fn publish(
         let original = paths.original(&entry.rel);
         let staged = paths.staged(&entry.rel);
         if let Some(actual) = entry_identity(paths, &staged)? {
-            if actual != entry.new
-                && (entry_identity(paths, &original)?.as_ref() != Some(&entry.old)
-                    || !recovery::redundant(&original, &staged).unwrap_or(false))
-            {
-                report.error(&staged,format!("staged transcript is not proven redundant; preserve {} and inspect it beside {}. Mirror stays paused",paths.work.display(),original.display()));
-                return Ok(false);
+            if actual != entry.new {
+                let failure = if entry_identity(paths, &original)?.as_ref() != Some(&entry.old) {
+                    Some("original changed")
+                } else if !recovery::redundant(&original, &staged).unwrap_or(false) {
+                    Some("staged transcript is not proven redundant")
+                } else {
+                    None
+                };
+                if let Some(reason) = failure {
+                    report.error(
+                        &staged,
+                        format!(
+                            "{reason}; preserve {} and inspect it beside {}. Mirror stays paused",
+                            paths.work.display(),
+                            original.display()
+                        ),
+                    );
+                    return Ok(false);
+                }
             }
         }
     }
@@ -904,7 +982,7 @@ fn apply_locked(
     let committed = db.get_meta(META)?.unwrap_or_default();
     if let Some(pending) = pending {
         if committed.is_empty() {
-            recovery::discard(paths, &db, owner.as_ref())?;
+            recovery::discard(paths, &db, owner.as_ref(), hooks)?;
             report.detail(
                 &paths.work,
                 "discarded staging with no committed run ID in this database",
@@ -930,7 +1008,7 @@ fn apply_locked(
             committed.is_empty(),
             "image strip commit ID exists without a pending marker"
         );
-        recovery::discard(paths, &db, owner.as_ref())?;
+        recovery::discard(paths, &db, owner.as_ref(), hooks)?;
     }
     let archives = files::archives(&paths.transcripts, report);
     let candidates = plan(paths, &db, archives, &handled, report, hooks)?;
@@ -942,7 +1020,7 @@ fn apply_locked(
         id: uuid::Uuid::new_v4().to_string(),
         db: db_path.canonicalize()?,
     };
-    recovery::start(paths, &run, &candidates)?;
+    recovery::start(paths, &run, &candidates, hooks)?;
     let mut journal = Journal {
         run,
         entries: Vec::new(),
@@ -950,7 +1028,7 @@ fn apply_locked(
     for candidate in candidates {
         let path = candidate.archive.path.clone();
         let staged = paths.staged(&candidate.row.rel_path);
-        match build_candidate(paths, candidate, &staged, hooks) {
+        match build_candidate(paths, &candidate, &staged, hooks) {
             Ok(entry) => journal.entries.push(entry),
             Err(error) => {
                 #[cfg(test)]
@@ -961,14 +1039,26 @@ fn apply_locked(
                     &path,
                     format!("could not build a verified replacement: {error:#}"),
                 );
-                // Keep the partial output with the run. One checked discard
-                // proves every remaining staged file before removing any.
+                if files::metadata(&staged)?.is_some() {
+                    recovery::prove_staged(
+                        paths,
+                        &candidate.row.rel_path,
+                        &candidate.old,
+                        &candidate.decoded,
+                    )?;
+                    fs::remove_file(&staged)?;
+                    files::sync_dir(staged.parent().unwrap())?;
+                }
+                if error.downcast_ref::<io::Error>().is_some() {
+                    recovery::discard(paths, &db, Some(&journal.run), hooks)?;
+                    return Ok(Outcome::Done);
+                }
             }
         }
     }
     hooks.after(Step::Built)?;
     if journal.entries.is_empty() {
-        recovery::discard(paths, &db, Some(&journal.run))?;
+        recovery::discard(paths, &db, Some(&journal.run), hooks)?;
         return Ok(Outcome::Done);
     }
     if let Err(error) = durable_journal(paths, &journal, hooks) {
@@ -976,7 +1066,7 @@ fn apply_locked(
         if matches!(hooks.stop, Some(Step::Journal | Step::MarkerPart)) {
             return Err(error);
         }
-        if let Err(cleanup) = recovery::discard(paths, &db, Some(&journal.run)) {
+        if let Err(cleanup) = recovery::discard(paths, &db, Some(&journal.run), hooks) {
             report.error(
                 &paths.work,
                 format!("could not discard uncommitted staging: {cleanup:#}"),
@@ -991,7 +1081,7 @@ fn apply_locked(
         change(&db, &journal);
     }
     hooks.writers(db_path)?;
-    receipt::commit(paths, &db, &journal)?;
+    receipt::commit(paths, &db, &journal, hooks)?;
     hooks.after(Step::Committed)?;
     publish(paths, lock, &db, &journal, false, report, hooks)?;
     Ok(Outcome::Done)
@@ -1034,6 +1124,7 @@ fn purge_with_hooks(paths: &Paths, db_path: &Path, yes: bool, hooks: &Hooks) -> 
     } else {
         None
     };
+    let folders = files::backups(&paths.root)?;
     let db = if yes {
         let owner = recovery::owner(paths, db_path)?;
         let db = Storage::open_strip_existing(db_path)?;
@@ -1044,28 +1135,22 @@ fn purge_with_hooks(paths: &Paths, db_path: &Path, yes: bool, hooks: &Hooks) -> 
         if let Some(run) = owner {
             receipt::require_absent_or_closed(paths, &db, &run)?;
         }
-        Some(db)
+        db
     } else {
-        None
+        if pending_exists(&paths.root)? {
+            receipt::report_paused_folders(&folders)?;
+            return Ok(0);
+        }
+        if folders.is_empty() && files::metadata(db_path)?.is_none() {
+            println!("No retained original folders.");
+            return Ok(0);
+        }
+        Storage::open_read_only(db_path)?
     };
-    let folders = files::backups(&paths.root)?;
-    if let Some(db) = &db {
-        receipt::purge(paths, db_path, db, &folders, hooks)?;
-    }
-    for (folder, size) in &folders {
-        println!(
-            "{} ({} bytes){}",
-            folder.display(),
-            size,
-            if yes { " deleted" } else { "" }
-        );
-    }
     if folders.is_empty() {
         println!("No retained original folders.");
-    } else if yes {
-        files::sync_dir(&paths.root)?;
     }
-    Ok(0)
+    receipt::purge(paths, db_path, &db, &folders, hooks, yes)
 }
 
 fn require_database(path: &Path) -> Result<()> {

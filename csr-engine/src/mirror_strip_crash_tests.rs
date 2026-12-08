@@ -211,10 +211,10 @@ fn purge_preserves_unrecorded_entries_and_changed_retained_content() {
     let file = folder.join(format!("{SECOND}.zst"));
     let mut bytes = fs::read(&file).unwrap();
     bytes[0] ^= 1;
-    fs::write(&file, bytes).unwrap();
-    let before = tree(&folder);
-    assert!(purge_old(&rig.paths, &rig.database, true).is_err());
-    assert_eq!(tree(&folder), before);
+    fs::write(&file, &bytes).unwrap();
+    assert_eq!(purge_old(&rig.paths, &rig.database, true).unwrap(), 3);
+    assert_eq!(fs::read(file).unwrap(), bytes);
+    assert!(!folder.join(format!("{FIRST}.zst")).exists());
 }
 
 #[test]
@@ -594,8 +594,10 @@ fn purge_rechecks_bytes_at_unlink_after_all_folders_pass_preflight() {
         before_unlink: Some(|path| fs::write(path, zstd_frame(b"intervening text\n")).unwrap()),
         ..Hooks::default()
     };
-    let error = purge_with_hooks(&rig.paths, &rig.database, true, &hooks).unwrap_err();
-    assert!(format!("{error:#}").contains("retained bytes differ"));
+    assert_eq!(
+        purge_with_hooks(&rig.paths, &rig.database, true, &hooks).unwrap(),
+        3
+    );
     for rel in [FIRST, SECOND] {
         assert!(folder.join(format!("{rel}.zst")).is_file());
     }
@@ -650,4 +652,187 @@ fn postcommit_database_with_precommit_mirror_keeps_staging_and_active_receipt() 
     );
     assert_eq!(rig.storage.mirror_rows().unwrap(), rows);
     assert_eq!(tree(&rig.paths.root), before);
+}
+fn large_candidate(rig: &Rig) {
+    let mut bytes = text("first", &payload());
+    let mut random = vec![0; 3 << 20];
+    blake3::Hasher::new().finalize_xof().fill(&mut random);
+    for chunk in random.chunks(1000) {
+        use base64::Engine as _;
+        bytes.extend_from_slice(
+            base64::engine::general_purpose::STANDARD
+                .encode(chunk)
+                .as_bytes(),
+        );
+        bytes.push(b'\n');
+    }
+    rig.seed(FIRST, &bytes);
+    rig.seed(SECOND, &text("second", &payload()));
+}
+
+#[test]
+fn older_receipt_temp_is_removed_only_if_its_bytes_match_the_manifest() {
+    let rig = Rig::new();
+    rig.two();
+    rig.stop(Step::ReceiptWrite);
+    let scratch = rig.paths.work.join(".tmpabc123");
+    fs::rename(rig.paths.work.join("retained.part"), &scratch).unwrap();
+    fs::write(&scratch, b"unrelated transcript text").unwrap();
+    let before = tree(&rig.paths.root);
+    assert!(rig.call(&Hooks::default()).0.is_err());
+    assert_eq!(tree(&rig.paths.root), before);
+    fs::write(&scratch, b"{").unwrap();
+    assert_eq!(rig.apply().resumed, 2);
+    rig.clean();
+    let rig = Rig::new();
+    rig.two();
+    rig.stop(Step::CloseTransaction);
+    fs::write(rig.paths.work.join(".tmpold123"), b"{").unwrap();
+    assert_eq!(rig.apply().exit(true), 0);
+    rig.clean();
+}
+
+#[test]
+fn legacy_cleanup_without_owner_uses_the_plan_before_removing_staged_text() {
+    let rig = Rig::new();
+    rig.two();
+    rig.stop(Step::Built);
+    fs::remove_file(rig.paths.work.join("owner.json")).unwrap();
+    assert_eq!(rig.apply().stripped, 2);
+    rig.clean();
+}
+
+#[test]
+fn torn_stage_at_magic_header_and_in_large_payload_recovers_automatically() {
+    for cut in [4, 5, (2 << 20) + 491] {
+        let rig = Rig::new();
+        large_candidate(&rig);
+        rig.stop(Step::Built);
+        let stage = File::options()
+            .write(true)
+            .open(rig.paths.staged(FIRST))
+            .unwrap();
+        assert!(stage.metadata().unwrap().len() > cut);
+        stage.set_len(cut).unwrap();
+        drop(stage);
+        assert_eq!(rig.apply().stripped, 2);
+        rig.clean();
+    }
+}
+
+#[test]
+fn failed_large_candidate_cleans_before_marker_and_retry_finishes() {
+    for code in [libc::EIO, libc::ENOSPC] {
+        let rig = Rig::new();
+        large_candidate(&rig);
+        let rows = rig.storage.mirror_rows().unwrap();
+        let originals = tree(&rig.paths.transcripts);
+        let (outcome, report) = rig.call(&Hooks {
+            stage_error: Some(code),
+            stop: Some(Step::Pending),
+            ..Hooks::default()
+        });
+        assert_eq!(outcome.unwrap(), Outcome::Done);
+        assert!(report
+            .errors
+            .iter()
+            .any(|s| s.contains(&io::Error::from_raw_os_error(code).to_string())));
+        rig.clean();
+        assert_eq!(rows, rig.storage.mirror_rows().unwrap());
+        assert_eq!(originals, tree(&rig.paths.transcripts));
+        assert_eq!(rig.apply().stripped, 2);
+    }
+}
+
+#[test]
+fn partial_purge_after_append_and_interruption_reconciles_the_retained_manifest() {
+    for stop in [
+        None,
+        Some(Step::PurgeUnlink),
+        Some(Step::SubsetPrepared),
+        Some(Step::SubsetSelected),
+    ] {
+        let rig = Rig::new();
+        let third = "p/c.jsonl";
+        rig.two();
+        rig.seed(third, &text("third", &payload()));
+        let old = rig.bytes(third);
+        assert_eq!(rig.apply().stripped, 3);
+        let source = rig.projects.join(third);
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&source)
+            .unwrap()
+            .write_all(b"new text\n")
+            .unwrap();
+        assert!(matches!(
+            rig.mirror().sync_file(&source),
+            SyncOutcome::Appended { .. }
+        ));
+        let folder = files::backups(&rig.paths.root).unwrap().remove(0).0;
+        let id = folder
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .strip_prefix(BACKUP_PREFIX)
+            .unwrap();
+        let key = format!("mirror_strip_receipt:{id}");
+        let before = tree(&folder);
+        assert_eq!(purge_old(&rig.paths, &rig.database, false).unwrap(), 3);
+        assert_eq!(tree(&folder), before);
+        let result = purge_with_hooks(
+            &rig.paths,
+            &rig.database,
+            true,
+            &Hooks {
+                stop,
+                ..Hooks::default()
+            },
+        );
+        if let Some(step) = stop {
+            assert!(result
+                .unwrap_err()
+                .to_string()
+                .contains(&format!("{step:?}")));
+            assert!(!folder.join(format!("{FIRST}.zst")).exists());
+            assert_eq!(
+                folder.join(format!("{SECOND}.zst")).exists(),
+                step == Step::PurgeUnlink
+            );
+            assert_eq!(purge_old(&rig.paths, &rig.database, true).unwrap(), 3);
+        } else {
+            assert_eq!(result.unwrap(), 3);
+        }
+        assert_eq!(fs::read(folder.join(format!("{third}.zst"))).unwrap(), old);
+        for rel in [FIRST, SECOND] {
+            assert!(!folder.join(format!("{rel}.zst")).exists());
+        }
+        let receipt: serde_json::Value =
+            serde_json::from_str(&rig.storage.get_meta(&key).unwrap().unwrap()).unwrap();
+        let bytes = fs::read(
+            rig.paths
+                .root
+                .join("strip-receipts")
+                .join(format!("{id}.json")),
+        )
+        .unwrap();
+        let manifest: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(receipt["state"], "Closed");
+        assert_eq!(receipt["count"], 1);
+        assert_eq!(
+            fs::read_dir(rig.paths.root.join("strip-receipts"))
+                .unwrap()
+                .count(),
+            1
+        );
+        assert_eq!(
+            receipt["manifest_digest"],
+            blake3::hash(&bytes).to_hex().as_str()
+        );
+        assert_eq!(
+            manifest.as_object().unwrap().keys().collect::<Vec<_>>(),
+            [third]
+        );
+    }
 }

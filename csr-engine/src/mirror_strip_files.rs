@@ -84,12 +84,51 @@ pub(super) fn create_file(path: &Path) -> io::Result<File> {
         .open(path)
 }
 
-pub(super) fn remove_work(work: &Path) -> Result<()> {
+pub(super) fn remove_work(work: &Path, hooks: &super::Hooks) -> Result<()> {
     if let Some(meta) = metadata(work)? {
         ensure!(meta.is_dir(), "{} is not a directory", work.display());
-        fs::remove_dir_all(work).with_context(|| format!("removing {}", work.display()))?;
+        // The content proof and its owner outlive every staged transcript,
+        // including after a directory write is replayed following power loss.
+        for name in [
+            "new",
+            "PENDING.part",
+            super::JOURNAL,
+            "accepted.json",
+            "plan.json",
+            "owner.json",
+        ] {
+            let path = work.join(name);
+            if metadata(&path)?.is_none() {
+                continue;
+            }
+            if name == "new" {
+                remove_empty_stage_dirs(&path, hooks)?;
+            } else {
+                fs::remove_file(path)?;
+            }
+            sync_dir(work)?;
+            hooks.after(super::Step::Cleanup(name))?;
+        }
+        fs::remove_dir(work)?;
+        hooks.after(super::Step::Cleanup(super::WORK))?;
         sync_dir(work.parent().unwrap())?;
     }
+    Ok(())
+}
+
+fn remove_empty_stage_dirs(dir: &Path, hooks: &super::Hooks) -> Result<()> {
+    for child in fs::read_dir(dir)? {
+        let child = child?;
+        ensure!(
+            child.file_type()?.is_dir(),
+            "unverified staged file {}",
+            child.path().display()
+        );
+        remove_empty_stage_dirs(&child.path(), hooks)?;
+        sync_dir(dir)?;
+        hooks.after(super::Step::Cleanup("staged directory"))?;
+    }
+    fs::remove_dir(dir)?;
     Ok(())
 }
 

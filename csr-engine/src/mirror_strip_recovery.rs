@@ -9,9 +9,14 @@ struct Plan {
     originals: BTreeMap<String, (Identity, Identity, MirrorRow)>,
 }
 
-pub(super) fn start(paths: &Paths, run: &Pending, candidates: &[Candidate]) -> Result<()> {
+pub(super) fn start(
+    paths: &Paths,
+    run: &Pending,
+    candidates: &[Candidate],
+    hooks: &Hooks,
+) -> Result<()> {
     files::directories(&paths.root, &paths.work, true)?;
-    write_json(&paths.work.join(OWNER), run)?;
+    write_metadata(&paths.work.join(OWNER), run, hooks, Step::OwnerWrite)?;
     let plan = Plan {
         run: run.clone(),
         originals: candidates
@@ -28,12 +33,16 @@ pub(super) fn start(paths: &Paths, run: &Pending, candidates: &[Candidate]) -> R
             })
             .collect(),
     };
-    write_json(&paths.work.join(PLAN), &plan)?;
+    write_metadata(&paths.work.join(PLAN), &plan, hooks, Step::PlanWrite)?;
     files::sync_dir(&paths.work)?;
     files::sync_dir(&paths.root)
 }
 
 pub(super) fn verify_uncommitted(paths: &Paths, run: &Pending) -> Result<()> {
+    walk_staged(paths, run, None)
+}
+
+fn walk_staged(paths: &Paths, run: &Pending, unlink: Option<&Hooks>) -> Result<()> {
     let new = paths.work.join("new");
     if !files::directories(&paths.root, &new, false)? {
         return Ok(());
@@ -80,17 +89,45 @@ pub(super) fn verify_uncommitted(paths: &Paths, run: &Pending) -> Result<()> {
                 "invalid staged path {}; preserve work",
                 staged.display()
             );
-            let original = paths.original(rel);
-            // A normal seal before PENDING changes compressed bytes while
-            // preserving every decoded byte. Both proofs are content-based.
-            let actual = entry_identity(paths, &original)?;
-            let intact = actual.as_ref() == Some(old)
-                || (actual.is_some() && decoded_matches(&original, decoded).unwrap_or(false));
-            ensure!(intact && redundant(&original,&staged).unwrap_or(false),
-                "original changed at {}; preserving all staged text under {}. Inspect {} and restore the verified text by hand before retrying",
-                original.display(), paths.work.display(), staged.display());
+            prove_staged(paths, rel, old, decoded)?;
+            if let Some(hooks) = unlink {
+                fs::remove_file(&staged)?;
+                files::sync_dir(staged.parent().unwrap())?;
+                hooks.after(Step::Cleanup("staged file"))?;
+            }
         }
     }
+    Ok(())
+}
+
+pub(super) fn prove_staged(
+    paths: &Paths,
+    rel: &str,
+    old: &Identity,
+    decoded: &Identity,
+) -> Result<()> {
+    let original = paths.original(rel);
+    let staged = paths.staged(rel);
+    let actual = entry_identity(paths, &original)?;
+    ensure!(
+        actual.as_ref() == Some(old)
+            || (actual.is_some() && decoded_matches(&original, decoded).unwrap_or(false)),
+        "original changed at {}; preserve {} and inspect {}",
+        original.display(),
+        paths.work.display(),
+        staged.display()
+    );
+    ensure!(
+        redundant(&original, &staged).with_context(|| format!(
+            "cannot prove staged file {}; preserve {}",
+            staged.display(),
+            paths.work.display()
+        ))?,
+        "staged text differs at {}; preserve {} and inspect {}",
+        staged.display(),
+        paths.work.display(),
+        original.display()
+    );
     Ok(())
 }
 
@@ -105,14 +142,20 @@ pub(super) fn redundant(original: &Path, staged: &Path) -> Result<bool> {
     let mut staged = scan::decoder(File::open(staged)?)?;
     let mut public = scan::decoder(File::open(original)?)?;
     let mut line = Vec::new();
-    while !staged.fill_buf()?.is_empty() {
+    fn available(reader: &mut impl BufRead) -> io::Result<&[u8]> {
+        match reader.fill_buf() {
+            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => Ok(&[]),
+            other => other,
+        }
+    }
+    while !available(&mut staged)?.is_empty() {
         if scan::read_line(&mut public, &mut line)? == 0 {
             return Ok(false);
         }
         let expected = strip_line(&line);
         let mut remaining = expected.as_ref();
         while !remaining.is_empty() {
-            let available = staged.fill_buf()?;
+            let available = available(&mut staged)?;
             if available.is_empty() {
                 return Ok(true);
             }
@@ -135,6 +178,38 @@ fn decoded_matches(path: &Path, expected: &Identity) -> Result<bool> {
     Ok(len == expected.len && hash.finalize().to_hex().as_str() == expected.b3)
 }
 
+pub(super) fn verify_staged_journal(paths: &Paths, journal: &Journal) -> Result<()> {
+    let mut expected: BTreeMap<_, _> = journal
+        .entries
+        .iter()
+        .map(|entry| (paths.staged(&entry.rel), &entry.new))
+        .collect();
+    let mut dirs = vec![paths.work.join("new")];
+    while let Some(dir) = dirs.pop() {
+        for item in fs::read_dir(dir)? {
+            let item = item?;
+            let path = item.path();
+            if item.file_type()?.is_dir() {
+                dirs.push(path);
+                continue;
+            }
+            let id = expected
+                .remove(&path)
+                .with_context(|| format!("unjournaled staged file {}", path.display()))?;
+            ensure!(
+                files::identity(&path)?.as_ref() == Some(id),
+                "staged replacement changed at {}",
+                path.display()
+            );
+        }
+    }
+    ensure!(
+        expected.is_empty(),
+        "verified staged replacement missing before marker"
+    );
+    Ok(())
+}
+
 /// Check every available binding before opening the writable connection.
 /// OWNER is durable before the first staged file. Older journals and markers
 /// can also identify their database. Ambiguous work is kept for inspection.
@@ -152,7 +227,7 @@ pub(super) fn owner(paths: &Paths, db_path: &Path) -> Result<Option<Pending>> {
             Some(OWNER | PLAN | JOURNAL | PENDING | "PENDING.part" | "accepted.json") => {
                 kind.is_file()
             }
-            _ => false,
+            _ => receipt::is_receipt_temp(&name) && kind.is_file(),
         };
         ensure!(
             known,
@@ -173,13 +248,18 @@ pub(super) fn owner(paths: &Paths, db_path: &Path) -> Result<Option<Pending>> {
         let run: Pending = if name == JOURNAL {
             match read_json::<Journal>(&path) {
                 Ok(journal) => journal.run,
-                Err(_) if owner.is_some() => continue,
+                Err(_) if owner.is_some() || metadata_only(&paths.work)? => continue,
                 Err(error) => return Err(error),
             }
-        } else if name == "PENDING.part" && owner.is_some() {
+        } else if name == "PENDING.part" || name == OWNER {
             match read_json(&path) {
                 Ok(run) => run,
-                Err(_) => continue,
+                Err(_)
+                    if name == "PENDING.part" && owner.is_some() || metadata_only(&paths.work)? =>
+                {
+                    continue
+                }
+                Err(error) => return Err(error),
             }
         } else {
             read_json(&path)?
@@ -200,14 +280,58 @@ pub(super) fn owner(paths: &Paths, db_path: &Path) -> Result<Option<Pending>> {
         );
         owner = Some(run);
     }
-    ensure!(
-        owner.is_some() || fs::read_dir(&paths.work)?.next().is_none(),
-        "cannot identify staging owner; work preserved"
-    );
+    // A previous version recursively removed names in filesystem order.
+    // If owner.json went first, a complete plan still binds the store.
+    if owner.is_none() {
+        match read_json::<Plan>(&paths.work.join(PLAN)) {
+            Ok(plan) => {
+                ensure!(
+                    canonical == plan.run.db
+                        && uuid::Uuid::parse_str(&plan.run.id)?.to_string() == plan.run.id,
+                    "unbound staging plan; work preserved"
+                );
+                owner = Some(plan.run);
+            }
+            Err(_) => ensure!(
+                metadata_only(&paths.work)?,
+                "cannot identify staging owner; work preserved"
+            ),
+        }
+    }
     Ok(owner)
 }
 
-pub(super) fn discard(paths: &Paths, db: &Storage, owner: Option<&Pending>) -> Result<()> {
+// Older cleanup could remove the owner before empty directories and metadata.
+// Never admit an unidentified staged leaf, even one with zero length.
+pub(super) fn metadata_only(work: &Path) -> Result<bool> {
+    let mut dirs = Vec::new();
+    for entry in fs::read_dir(work)? {
+        let entry = entry?;
+        match entry.file_name().to_str() {
+            Some(OWNER | PLAN | "accepted.json" | "PENDING.part" | JOURNAL)
+                if entry.file_type()?.is_file() => {}
+            Some("new") if entry.file_type()?.is_dir() => dirs.push(entry.path()),
+            _ => return Ok(false),
+        }
+    }
+    while let Some(dir) = dirs.pop() {
+        for item in fs::read_dir(dir)? {
+            let item = item?;
+            if !item.file_type()?.is_dir() {
+                return Ok(false);
+            }
+            dirs.push(item.path());
+        }
+    }
+    Ok(true)
+}
+
+pub(super) fn discard(
+    paths: &Paths,
+    db: &Storage,
+    owner: Option<&Pending>,
+    hooks: &Hooks,
+) -> Result<()> {
     ensure!(
         db.get_meta(META)?.unwrap_or_default().is_empty(),
         "image strip commit ID exists; staging preserved"
@@ -215,13 +339,16 @@ pub(super) fn discard(paths: &Paths, db: &Storage, owner: Option<&Pending>) -> R
     if let Some(run) = owner {
         receipt::require_absent_or_closed(paths, db, run)?;
         verify_uncommitted(paths, run)?;
+        receipt::clear_closed_scratch(paths, db, run)?;
+        walk_staged(paths, run, Some(hooks))?;
     }
     let marker = paths.work.join(PENDING);
     if files::metadata(&marker)?.is_some() {
         fs::remove_file(marker)?;
         files::sync_dir(&paths.work)?;
+        hooks.after(Step::Cleanup(PENDING))?;
     }
-    files::remove_work(&paths.work)
+    files::remove_work(&paths.work, hooks)
 }
 
 pub(super) fn detach(paths: &Paths, db: &Storage, run: &Pending, entry: &Entry) -> Result<()> {

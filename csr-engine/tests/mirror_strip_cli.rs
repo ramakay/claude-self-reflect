@@ -216,6 +216,53 @@ fn live_record_on_this_store_refuses_a_different_or_unreadable_build() {
 }
 
 #[test]
+fn purge_lists_each_verdict_and_counts_removable_and_kept_bytes() {
+    let cli = Cli::new();
+    let source = cli.projects.join("p/first.jsonl");
+    for name in ["second.jsonl", "third.jsonl"] {
+        fs::copy(&source, cli.projects.join("p").join(name)).unwrap();
+    }
+    cli.seed();
+    let size = fs::metadata(cli.archive()).unwrap().len();
+    check(cli.command(&["strip-images", "--apply"], None), 0);
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&source)
+        .unwrap()
+        .write_all(b"new text\n")
+        .unwrap();
+    check(cli.command(&["sync"], None), 0);
+    for (args, verdict) in [
+        (vec!["strip-images", "--purge-old"], "Removable"),
+        (vec!["strip-images", "--purge-old", "--yes"], "Removed"),
+    ] {
+        let report = check(cli.command(&args, None), 3);
+        for name in ["second", "third"] {
+            assert!(
+                report
+                    .lines()
+                    .any(|line| line.starts_with(verdict)
+                        && line.contains(&format!("{name}.jsonl.zst"))),
+                "{report}"
+            );
+        }
+        assert!(
+            report.lines().any(|line| line.starts_with("Kept ")
+                && line.contains("first.jsonl.zst")
+                && line.contains("public archive changed")),
+            "{report}"
+        );
+        assert!(
+            report.contains(&format!(
+                "{verdict} 2 files ({} bytes). Kept 1 file ({size} bytes).",
+                2 * size
+            )),
+            "{report}"
+        );
+    }
+}
+
+#[test]
 fn status_names_paused_capture_and_the_recovery_action() {
     let cli = Cli::new();
     cli.seed();
