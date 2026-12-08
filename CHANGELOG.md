@@ -13,17 +13,19 @@ The Bridge adds a room feed and can wake a verified idle Codex or agy pane. The 
 
 ### Bridge
 
-- **Read the room in one command.** `csr-engine companion bridge feed` shows decisions, asks, answers, blockers and run changes newest first, folds file edits by session and reports how long answers took. Use `--since` to select recent minutes, `--limit` to cap rows or `--json` for scripts. The room brief hides completed and stale tasks, and hand-off offers show quota as the percentage left.
+- **Read the room in one command.** `csr-engine companion bridge feed` shows decisions, asks, answers, blockers and run changes newest first, folds file edits by session and reports how long answers took. Direct replies settle only their linked ask, numbered replies from other sessions settle their question in the same run, and thread replies still count when the parent falls outside the feed window. Use `--since` to select recent minutes, `--limit` to cap rows or `--json` for scripts. The room brief hides completed and stale tasks, and hand-off offers show quota as the percentage left.
 - **Wake an idle pane for an addressed note.** Request a wake with `wake: true` to send a pull-by-ID prompt to a verified, unfocused herdr pane. Codex can use a binding recorded during its turn. Set `CSR_NO_CODEX_PANE_BINDING=1` in the hook and waking processes to disable that path. For agy, herdr’s Antigravity integration must report the session ID.
 - **Approve Bridge messaging tools during setup.** Setup and `companion bridge on` can preapprove `csr_bridge_pull`, `csr_bridge_publish` and `csr_bridge_ack` for Codex and agy. Codex keeps custom approval policies, and agy keeps existing ask and deny rules.
 - **Keep a lead eligible while its run is alive.** Working in another pane no longer disqualifies the current lead solely for being unattended while a run it launched in the room is still live. Quota can still trigger a hand-off. Set `CSR_NO_FACTORY_LEAD_HOLD=1` to restore the previous behavior.
-- **Start a budgeted lane after an idle period.** When a fresh weekly reading is unavailable, a lane can use an older reading from the current quota window if its own usage check confirms the same meter.
+- **Start a budgeted lane after an idle period.** When a fresh weekly reading is unavailable, a lane can use an older reading from the current quota window if its own usage check confirms the same meter. After restarting the daemon on 10.1.5, enable the idle Codex baseline by setting `group = "Codex"` on the lane’s pre-launch command gate in `bridge.toml` (for example, `[gates.codex-quota]`).
 - **Receive missed guard checks.** If an agy guard observation arrives while the run state is locked, the Bridge saves the reason and replays it so the lead can see the blocker.
 
 ### Companion
 
 - **See which session a reading belongs to.** The work-status sheet identifies Codex and agy sessions and labels costs it cannot measure. Usage puts the viewer’s measured vendor first in its calm headline, and prompt actions name the target vendor.
-- **Click the pane you can see.** During an input-triggered redraw, the pane discards pending clicks that would act on the next frame before it is visible. The Bridge turn list also avoids a repeated lookup when drawing busy rooms.
+- **Click the pane you can see.** During an input-triggered redraw, the pane discards pending clicks that would act on the next frame before it is visible. While a new item animates into view, a click acts on the row under the pointer. The Bridge turn list also avoids a repeated lookup when drawing busy rooms.
+- **Keep your place.** An open popup or sheet stays open if its row disappears or the room briefly shows no data. A popup keeps showing the item you opened, even when another row has the same label.
+- **New-session help.** A fresh Codex or agy session keeps its new-session help when a peer already has turns.
 
 ### Transcript mirror
 
