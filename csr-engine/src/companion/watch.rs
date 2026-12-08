@@ -43,6 +43,42 @@ thread_local! {
         std::cell::RefCell::new(None)
     };
 }
+
+/// Flush a changed input frame up to its presentation marker. Only complete events already
+/// readable at that boundary belong to the previous picture. The terminal supplies no timestamp.
+pub(super) fn write_frame(
+    out: &mut impl Write,
+    bytes: &[u8],
+    input_redraw: bool,
+    replay: &mut std::collections::VecDeque<Event>,
+    mut pending: impl FnMut() -> io::Result<Option<Event>>,
+) -> io::Result<Vec<event::MouseEvent>> {
+    let mut dropped = Vec::new();
+    if let Some(prefix) = bytes
+        .strip_suffix(kitty::SYNC_OFF.as_bytes())
+        .filter(|_| input_redraw)
+    {
+        out.write_all(prefix)?;
+        out.flush()?;
+        let drained = loop {
+            match pending() {
+                Ok(Some(Event::Mouse(m))) if m.kind == MouseEventKind::Down(MouseButton::Left) => {
+                    dropped.push(m);
+                }
+                Ok(Some(event)) => replay.push_back(event),
+                Ok(None) => break Ok(()),
+                Err(error) => break Err(error),
+            }
+        };
+        out.write_all(kitty::SYNC_OFF.as_bytes())?;
+        out.flush()?;
+        drained?;
+    } else {
+        out.write_all(bytes)?;
+        out.flush()?;
+    }
+    Ok(dropped)
+}
 static ENDING: AtomicBool = AtomicBool::new(false);
 /// Counts the loop's turns, for the watchdog to see that it is going round.
 static TICKS: AtomicUsize = AtomicUsize::new(0);
@@ -389,6 +425,22 @@ fn log_click(paths: &Paths, row: &serde_json::Value) {
     }
     let _ = private::append(&path, &format!("{row}\n"), &paths.keep);
 }
+fn record_click(
+    pane: &mut Pane,
+    paths: &Paths,
+    m: event::MouseEvent,
+    now: f64,
+    dropped: bool,
+) -> bool {
+    let (row, col) = (usize::from(m.row), usize::from(m.column));
+    let mut entry = pane.click_target(row, col);
+    let kept = dropped || pane.click(row, col, now);
+    entry["at"] = json!(now);
+    entry["after"] = pane.click_target(row, col)["popup"].clone();
+    entry["dropped"] = json!(dropped);
+    log_click(paths, &entry);
+    kept
+}
 pub fn log_error(paths: &Paths, text: &str) {
     let path = paths.keep.join("pane-errors.log");
     if fs::metadata(&path).is_ok_and(|m| m.len() >= 1 << 20) {
@@ -687,6 +739,7 @@ pub fn watch(paths: Paths, args: &PaneArgs) -> anyhow::Result<()> {
     let mut cut = kitty::BandCache::default();
     let mut boundary = Boundary::default();
     let mut pressed = true;
+    let mut input_redraw = false;
     let mut last = Instant::now();
     let mut last_key = None;
     let mut restart_due = None;
@@ -1068,9 +1121,23 @@ pub fn watch(paths: Paths, args: &PaneArgs) -> anyhow::Result<()> {
                     drawn = None;
                 }
                 let mut stdout = io::stdout().lock();
-                stdout.write_all(&output)?;
-                stdout.flush()?;
+                let dropped = write_frame(
+                    &mut stdout,
+                    &output,
+                    terminal.raw && input_redraw,
+                    &mut replay,
+                    || {
+                        if next_input(Duration::ZERO)? == Input::Ready {
+                            return event::read().map(Some);
+                        }
+                        Ok(None)
+                    },
+                )?;
                 drop(stdout);
+                for click in dropped {
+                    record_click(&mut pane, &paths, click, now, true);
+                }
+                input_redraw = false;
                 if !output.is_empty() {
                     pane.arrival_shown(paths::now());
                 }
@@ -1134,30 +1201,23 @@ pub fn watch(paths: Paths, args: &PaneArgs) -> anyhow::Result<()> {
                 }
                 match read {
                     Event::Resize(_, _) => {
-                        pressed = true;
+                        input_redraw = true;
                     }
                     Event::Mouse(m) => match m.kind {
                         MouseEventKind::Down(MouseButton::Left) => {
-                            let mut row = pane.click_target(m.row as usize, m.column as usize);
-                            let kept = pane.click(m.row as usize, m.column as usize, now);
-                            row["at"] = json!(now);
-                            row["after"] = pane.click_target(m.row as usize, m.column as usize)
-                                ["popup"]
-                                .clone();
-                            log_click(&paths, &row);
-                            if !kept {
+                            if !record_click(&mut pane, &paths, m, now, false) {
                                 break;
                             }
                             // A tap on the popup's "c copy" puts the text out as the key does.
                             if let Some(text) = pane.take_copy() {
                                 copy_to_clipboard(&text);
                             }
-                            pressed = true;
+                            input_redraw = true;
                         }
                         MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
                             let mark = pane.ui_mark();
                             pane.scroll(super::wake_input::scroll_step(m.kind));
-                            pressed |= pane.ui_mark() != mark;
+                            input_redraw |= pane.ui_mark() != mark;
                         }
                         _ => (),
                     },
@@ -1197,12 +1257,13 @@ pub fn watch(paths: Paths, args: &PaneArgs) -> anyhow::Result<()> {
                         }
                         if let Some(text) = pane.take_copy() {
                             copy_to_clipboard(&text);
-                            pressed = true;
+                            input_redraw = true;
                         }
-                        pressed |= pane.ui_mark() != mark;
+                        input_redraw |= pane.ui_mark() != mark;
                     }
                     _ => (),
                 }
+                pressed |= input_redraw;
             }
         }
         if stick.is_some() {

@@ -88,6 +88,144 @@ fn quiet_pane() -> (tempfile::TempDir, Pane) {
     (home, pane)
 }
 
+mod click_frame {
+    use super::*;
+    use crate::companion::{render::kitty::SYNC_OFF, watch::write_frame};
+    use crossterm::event::{
+        Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+    };
+    use std::{
+        cell::RefCell,
+        collections::VecDeque,
+        io::{self, Write},
+    };
+
+    fn down() -> Event {
+        Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            row: 9,
+            column: 3,
+            modifiers: KeyModifiers::NONE,
+        })
+    }
+
+    // Deliver the second batch at the write of SYNC_OFF. It must still be in the terminal
+    // when write_frame returns. No clock or thread scheduling enters these tests.
+    fn frame(before: Vec<Event>, after: Vec<Event>, input: bool) -> (Vec<MouseEvent>, Vec<Event>) {
+        // Share the input queue between the terminal writer and the zero-wait read.
+        let queue = RefCell::new(VecDeque::from(before));
+        struct Writer<'a> {
+            pending: &'a RefCell<VecDeque<Event>>,
+            after: Vec<Event>,
+        }
+        impl Write for Writer<'_> {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                if bytes.ends_with(SYNC_OFF.as_bytes()) {
+                    self.pending.borrow_mut().extend(self.after.drain(..));
+                }
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut writer = Writer {
+            pending: &queue,
+            after,
+        };
+        let mut replay = VecDeque::new();
+        let dropped = write_frame(
+            &mut writer,
+            format!("picture{SYNC_OFF}").as_bytes(),
+            input,
+            &mut replay,
+            || Ok(queue.borrow_mut().pop_front()),
+        )
+        .unwrap();
+        replay.extend(queue.into_inner());
+        (dropped, replay.into())
+    }
+
+    fn popup() -> (tempfile::TempDir, Pane) {
+        let (home, mut pane) = quiet_pane();
+        pane.obs_lines[ObsCard::Bridge as usize] = vec!["bridge fixture".into()];
+        pane.hits.insert(9, (ObsCard::Bridge, 0));
+        assert!(pane.click(9, 3, 1.));
+        assert!(pane.popup.is_some());
+        (home, pane)
+    }
+
+    fn act(pane: &mut Pane, events: &[Event]) {
+        for event in events {
+            match event {
+                Event::Mouse(m) if m.kind == MouseEventKind::Down(MouseButton::Left) => {
+                    assert!(pane.click(m.row.into(), m.column.into(), 1.));
+                }
+                Event::Key(k) if k.code == KeyCode::Esc => {
+                    assert!(pane.key("escape"));
+                }
+                _ => (),
+            }
+        }
+    }
+
+    #[test]
+    fn second_down_during_open_leaves_popup_open() {
+        let (_home, mut pane) = popup();
+        let (dropped, events) = frame(vec![down()], vec![], true);
+        act(&mut pane, &events);
+        assert!(pane.popup.is_some());
+        assert_eq!(dropped.len(), 1);
+    }
+
+    #[test]
+    fn second_down_during_legend_close_does_not_open_bridge_underneath() {
+        let (_home, mut pane) = popup();
+        pane.acts
+            .insert(9, json!({"key":"legend","keys":[[2,7,"escape"]]}));
+        assert!(pane.click(9, 3, 1.));
+        assert!(pane.popup.is_none());
+        pane.acts.remove(&9);
+        let (_, events) = frame(vec![down()], vec![], true);
+        act(&mut pane, &events);
+        assert!(pane.popup.is_none());
+        assert!(pane.click(9, 3, 1.));
+        assert_eq!(pane.popup.unwrap().card, ObsCard::Bridge);
+    }
+
+    #[test]
+    fn down_at_marker_closes_popup_immediately() {
+        let (_home, mut pane) = popup();
+        let (_, events) = frame(vec![down()], vec![down()], true);
+        act(&mut pane, &events);
+        assert!(pane.popup.is_none());
+        assert_eq!(events, [down()]);
+        assert_eq!(frame(vec![down()], vec![], false).1, [down()]);
+    }
+
+    #[test]
+    fn escape_and_other_queued_events_survive_draw_in_order() {
+        let (_home, mut pane) = popup();
+        let Event::Mouse(mut wheel) = down() else {
+            unreachable!()
+        };
+        wheel.kind = MouseEventKind::ScrollDown;
+        let mut up = wheel;
+        up.kind = MouseEventKind::Up(MouseButton::Left);
+        let kept = vec![
+            Event::Mouse(wheel),
+            Event::FocusLost,
+            Event::Resize(35, 30),
+            Event::Mouse(up),
+            Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+        ];
+        let (_, events) = frame([vec![down()], kept.clone()].concat(), vec![], true);
+        assert_eq!(events, kept);
+        act(&mut pane, &events);
+        assert!(pane.popup.is_none());
+    }
+}
+
 #[test]
 fn the_usage_pane_refreshes_silent_faults_once_a_minute() {
     const NOW: f64 = 1_796_526_000.;
