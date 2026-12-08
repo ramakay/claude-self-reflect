@@ -6,9 +6,9 @@
 
 [![npm](https://badge.fury.io/js/claude-self-reflect.svg)](https://www.npmjs.com/package/claude-self-reflect) [![downloads](https://img.shields.io/npm/dm/claude-self-reflect.svg)](https://www.npmjs.com/package/claude-self-reflect) [![MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT) [![Release](https://img.shields.io/github/v/release/ramakay/claude-self-reflect?label=release)](https://github.com/ramakay/claude-self-reflect/releases/latest) [![Claude Code](https://img.shields.io/badge/Claude%20Code-6B4FBB)](https://github.com/anthropics/claude-code) [![MCP](https://img.shields.io/badge/MCP-FF6B6B)](https://modelcontextprotocol.io/) [![Rust](https://img.shields.io/badge/Rust-000000?logo=rust)](https://github.com/ramakay/claude-self-reflect/tree/main/csr-engine) [![Local First](https://img.shields.io/badge/Local-4A90E2)](https://github.com/ramakay/claude-self-reflect) [![stars](https://img.shields.io/github/stars/ramakay/claude-self-reflect.svg?style=social)](https://github.com/ramakay/claude-self-reflect/stargazers)
 
-**Your coding agents can look up the work behind a decision.**
+**Agents, Prepared not Prompted.**
 
-Claude Code, Codex and agy can search imported sessions with a local Rust engine and SQLite. Local search does not require an API key.
+Claude Code, Codex and agy can pull up what you decided, and they get each other's notes at the next prompt. Only Claude Code recalls past work unasked.
 
 [Install](#install) | [What you get](#what-you-get) | [New in 10.1.5](#new-in-1015) | [The paper](#the-paper) | [Help wanted](#help-wanted) | [Docs](https://ramakay.github.io/claude-self-reflect/) | [Changelog](CHANGELOG.md) | [Archive](docs/README-archive.md)
 
@@ -20,15 +20,13 @@ Claude Code, Codex and agy can search imported sessions with a local Rust engine
 
 ## What you get
 
-Your coding agents can inspect captured instructions, edits and errors when a summary leaves out a detail. Read the underlying turn to check what happened.
+| Proof | What your agents can do | Works in |
+|---|---|---|
+| Recover a decision | Read the original instruction after a compaction, restart or vendor deletion when the saved turn is available. | Claude Code, Codex, agy |
+| Follow a handoff | Send a Bridge note. A verified idle pane can receive a pointer to the note by ID. See the room in the companion pane. | Claude Code, Codex, agy |
+| Check earlier work | Find the commit that changed a recorded function. | Works in Claude Code today |
 
-| Capability | What it does |
-|---|---|
-| **Search** | Your coding agents can search imported sessions through local full-text and vector indexes. The server lists 16 base MCP tools. Bridge adds five. The optional `csr_hook_prompt` tool is separate. |
-| **Recap and receipts** | The opening recap is Claude Code only. It can include a stored next step without an inline citation. Your coding agents can request captured turns with `csr_transcript`. |
-| **Companion pane** | Your coding agents can show their session and usage in [herdr](https://herdr.dev). Context percentage depends on the host. Live what-if dreams and the in-session companion panel are Claude Code only. |
-| **Bridge** | Shares typed notes and managed worker runs between Claude Code, Codex, and `agy` sessions in one repo via local `bridge.db`. On by default; turn off anytime. |
-| **Dreams** | Checks past conclusions against your git history and marks stale items with the commit that changed them. The git check runs locally. Episode-based nightly threads and live what-if dreams are Claude Code only. |
+**Limits in 10.1.5.** The git check reads edits that Claude Code records. Edits by Codex or agy are not recorded yet. Automatic prompt recall, the opening recap, episodes and model dreams are Claude Code only. Plain setup needs Claude Code for a clean exit today. In December 2026, 9 of 100 reworded questions on the sealed set and 48 of 50 exact-wording questions on the development bank found the target in the top five.
 
 The pane's cards: Where the work stands, This session, Context, Agents, Bridge overview, Bridge, Monologue, Changes, What confused the agent (Same page? takes its place when the dreamer has a reading), Should be a skill / memory / tool, and CSR performance. The [Companion pane guide](https://ramakay.github.io/claude-self-reflect/docs/#/docs/companion) shows how to read them; the [archive](docs/README-archive.md#the-companion-pane-cards) describes each one.
 
