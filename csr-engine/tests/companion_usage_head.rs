@@ -611,11 +611,7 @@ fn print_pane_frames_for_review() {
     for run in &metrics.text_runs {
         if run.4.contains("Left:") {
             println!("drawn Left run: {:?}", run.4);
-            assert!(
-                !run.4.ends_with('…'),
-                "pixel Left run truncated: {:?}",
-                run.4
-            );
+            assert!(!run.4.ends_with('…'), "pixel Left run truncated");
             left_runs += 1;
         }
     }

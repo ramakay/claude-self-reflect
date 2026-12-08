@@ -57,12 +57,9 @@ fn home_cards_name_codex_and_agy_without_claude_sell_lines() {
         let mut pane = Pane::new(paths, &args("main", sid, 38, 30));
         pane.pixels = false;
         let out = plain(&mut pane, 38, 30);
-        assert!(out.contains(expected_sell), "{sid}: {out}");
+        assert!(out.contains(expected_sell));
         if sid != "sess-now" {
-            assert!(
-                !out.contains("Code changed? CSR warns Claude."),
-                "{sid}: {out}"
-            );
+            assert!(!out.contains("Code changed? CSR warns Claude."));
         }
 
         // 02-running has Should-be items; verify rule label adapts per vendor.
@@ -82,11 +79,7 @@ fn home_cards_name_codex_and_agy_without_claude_sell_lines() {
             .into_iter()
             .find(|c| c.id == "should_be")
             .unwrap();
-        assert!(
-            card.lines[0].text.starts_with(expected_rule),
-            "{sid}: {:?}",
-            card.lines
-        );
+        assert!(card.lines[0].text.starts_with(expected_rule));
     }
 }
 
@@ -183,15 +176,11 @@ fn header_ctx_color_falls_back_to_percent_thresholds_for_codex_and_agy() {
             high_rb >= 40 && low_rb <= 25,
             "{provider}: expected 90% risk tint (r-b={high_rb}) vs 40% quiet (r-b={low_rb})"
         );
-        assert!(
-            !m_high
-                .text_runs
-                .iter()
-                .filter(|r| r.3 <= head.top + head.height)
-                .any(|r| r.4.contains("Claude")),
-            "{provider}: {:?}",
-            m_high.text_runs
-        );
+        assert!(!m_high
+            .text_runs
+            .iter()
+            .filter(|r| r.3 <= head.top + head.height)
+            .any(|r| r.4.contains("Claude")));
     }
 }
 
@@ -247,9 +236,9 @@ fn popups_name_session_vendor_for_codex_and_agy() {
         )
         .unwrap();
         let all = observation::rows(&d, 80).join("\n");
-        assert!(all.contains(who), "{provider:?}: {all}");
+        assert!(all.contains(who));
         if provider != Provider::Claude {
-            assert!(!all.contains("Claude"), "{provider:?}: {all}");
+            assert!(!all.contains("Claude"));
         }
     }
 
@@ -295,9 +284,9 @@ fn popups_name_session_vendor_for_codex_and_agy() {
             )
             .unwrap();
             let all = observation::rows(&d, 80).join("\n");
-            assert!(all.contains(needle), "{provider:?} idx={idx}: {all}");
+            assert!(all.contains(needle));
             if provider != Provider::Claude {
-                assert!(!all.contains("Claude"), "{provider:?} idx={idx}: {all}");
+                assert!(!all.contains("Claude"));
             }
         }
     }
@@ -348,16 +337,13 @@ fn popups_name_session_vendor_for_codex_and_agy() {
         .unwrap();
         assert_eq!(d.heading, title);
         let all = observation::rows(&d, 80).join("\n");
-        assert!(all.contains(cap), "{provider:?}: {all}");
-        assert!(all.contains(earlier), "{provider:?}: {all}");
-        assert!(all.contains(receipt), "{provider:?}: {all}");
+        assert!(all.contains(cap));
+        assert!(all.contains(earlier));
+        assert!(all.contains(receipt));
         let draft = handed::draft_for(&handed_items[0], provider).unwrap();
-        assert!(
-            draft.contains(&format!("- {earlier}: 1")),
-            "{provider:?}: {draft}"
-        );
+        assert!(draft.contains(&format!("- {earlier}: 1")));
         if provider != Provider::Claude {
-            assert!(!all.contains("Claude"), "{provider:?}: {all}");
+            assert!(!all.contains("Claude"));
         }
     }
 
@@ -396,11 +382,11 @@ fn popups_name_session_vendor_for_codex_and_agy() {
         )
         .unwrap();
         let all = observation::rows(&d, 80).join("\n");
-        assert!(all.contains(hands_over), "{provider:?}: {all}");
+        assert!(all.contains(hands_over));
         let keys = observation::footer_keys(Some(&d));
         assert!(keys.contains(&("s", enter_label)), "{provider:?}: {keys:?}");
         if provider != Provider::Claude {
-            assert!(!all.contains("Claude"), "{provider:?}: {all}");
+            assert!(!all.contains("Claude"));
         }
     }
 }
@@ -426,8 +412,8 @@ fn lost_and_same_page_text_and_sprite_adapt_to_vendor() {
             "turn_end": 100.0,
         });
         let th = lost::stopped_at(&prev).unwrap();
-        assert!(th.text.contains(expected_stop), "{sid}: {}", th.text);
-        assert!(!th.text.contains("Claude"), "{sid}: {}", th.text);
+        assert!(th.text.contains(expected_stop));
+        assert!(!th.text.contains("Claude"));
 
         let cards = same_page::card(
             &json!({
@@ -449,8 +435,8 @@ fn lost_and_same_page_text_and_sprite_adapt_to_vendor() {
             vec![],
         );
         let next = cards[0]["next"].as_str().unwrap();
-        assert!(next.contains(expected_next), "{sid}: {next}");
-        assert!(!next.contains("Claude"), "{sid}: {next}");
+        assert!(next.contains(expected_next));
+        assert!(!next.contains("Claude"));
     }
 
     // Row 10: clay Claude sprite is drawn on Claude sessions, omitted on Codex and agy sessions.
@@ -533,7 +519,7 @@ fn usage_text_views_and_team_vendor_adapt_to_codex_and_agy() {
             .find(|r| r.4.contains("1200 tokens reused"))
             .map(|r| r.4.as_str())
             .unwrap_or("");
-        assert!(reuse.contains("Latest Claude reply"), "{reuse}");
+        assert!(reuse.contains("Latest Claude reply"));
     }
 
     // Row 48: threads::lost_asks + lost_rows_for
@@ -542,13 +528,10 @@ fn usage_text_views_and_team_vendor_adapt_to_codex_and_agy() {
         "origin_sid": "codex:019c0000-1111-7000-8000-000000000001",
         "last_seen": NOW,
     }));
-    assert!(
-        asks_cx["side"]
-            .as_str()
-            .unwrap()
-            .contains("codex:019c0000-1111-7000-8000-000000000001"),
-        "{asks_cx}"
-    );
+    assert!(asks_cx["side"]
+        .as_str()
+        .unwrap()
+        .contains("codex:019c0000-1111-7000-8000-000000000001"));
     let lost_item = json!({"key": "k1", "lost": "k1", "asks": asks_cx, "thread": {}});
     for (p, label, msg) in [
         (Provider::Claude, "Claude Code", "Claude's prompt"),
@@ -557,10 +540,10 @@ fn usage_text_views_and_team_vendor_adapt_to_codex_and_agy() {
     ] {
         let rows = threads::lost_rows_for(&lost_item, 90, 4, &json!(["k1", true]), p);
         let joined: String = rows.iter().map(|(r, _)| text::plain(r)).collect();
-        assert!(joined.contains(label), "{p:?}: {joined}");
-        assert!(joined.contains(msg), "{p:?}: {joined}");
+        assert!(joined.contains(label));
+        assert!(joined.contains(msg));
         if p != Provider::Claude {
-            assert!(!joined.contains("Claude"), "{p:?}: {joined}");
+            assert!(!joined.contains("Claude"));
         }
     }
 
@@ -571,13 +554,10 @@ fn usage_text_views_and_team_vendor_adapt_to_codex_and_agy() {
         (Provider::Agy, "agy:ag-1", "agy"),
     ] {
         let log = pages::page_log_for(&json!({"shifts": [], "total": 0}), p);
-        assert!(
-            log["head"]["facts"]
-                .as_str()
-                .unwrap()
-                .contains(&format!("When {who} opens")),
-            "{log}"
-        );
+        assert!(log["head"]["facts"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("When {who} opens")));
         let coach = readings::coach_section_for(
             &[Reading {
                 words: "check".into(),
@@ -639,8 +619,8 @@ fn usage_text_views_and_team_vendor_adapt_to_codex_and_agy() {
             None,
         );
         let s_text = serde_json::to_string(&page).unwrap();
-        assert!(s_text.contains(&format!("CSR told {who}")), "{s_text}");
-        assert!(s_text.contains(&format!("{who} last:")), "{s_text}");
+        assert!(s_text.contains(&format!("CSR told {who}")));
+        assert!(s_text.contains(&format!("{who} last:")));
         let legend = text::plain(&pages::lanes_legend(
             &json!({"id": sid, "gave": {"recalls": [1.0]}}),
             80,
@@ -727,7 +707,7 @@ fn vendor_activity_offer_figure_key_and_hooks_match_vendor() {
             p,
         )
         .unwrap();
-        assert!(d.copy.contains(expected_event), "{p:?}: {}", d.copy);
+        assert!(d.copy.contains(expected_event));
     }
 }
 
@@ -829,19 +809,12 @@ fn live_pane_handoff_offer_is_gated_to_claude_sessions() {
             .text_runs
             .iter()
             .any(|r| r.4.contains("Handoff needs you"));
-        assert_eq!(
-            has_offer, expect_offer,
-            "{sid}: unexpected offer state: {:?}",
-            m.text_runs
-        );
+        assert_eq!(has_offer, expect_offer);
         if !expect_offer {
-            assert!(
-                !m.text_runs
-                    .iter()
-                    .any(|r| r.4.contains("Fable weekly at 100%")),
-                "{sid}: {:?}",
-                m.text_runs
-            );
+            assert!(!m
+                .text_runs
+                .iter()
+                .any(|r| r.4.contains("Fable weekly at 100%")));
         }
     }
     set_cell_override(None);
@@ -873,18 +846,12 @@ fn commits_page_open_row_names_session_vendor() {
             .map(|r| text::plain(r))
             .collect::<Vec<_>>()
             .join("\n");
-        assert!(
-            rendered.contains(&format!(
-                "When {who} opens one of these files, CSR gives it a Heads up."
-            )),
-            "{p:?}: {rendered}"
-        );
-        assert!(
-            rendered.contains(&format!("↳ click again → {who}'s prompt")),
-            "{p:?}: {rendered}"
-        );
+        assert!(rendered.contains(&format!(
+            "When {who} opens one of these files, CSR gives it a Heads up."
+        )));
+        assert!(rendered.contains(&format!("↳ click again → {who}'s prompt")));
         if p != Provider::Claude {
-            assert!(!rendered.contains("Claude"), "{p:?}: {rendered}");
+            assert!(!rendered.contains("Claude"));
         }
     }
 }

@@ -526,8 +526,7 @@ fn factory_hold_kill_switch_restores_the_transfer() {
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
         output.status.success() && stdout.contains("1 passed"),
-        "{stdout}\n{}",
-        String::from_utf8_lossy(&output.stderr)
+        "isolated election test did not pass"
     );
 }
 

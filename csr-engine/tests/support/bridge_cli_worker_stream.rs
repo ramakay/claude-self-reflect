@@ -111,10 +111,10 @@ fn agy_guard_observations_survive_state_lock_contention() {
     drop(lock);
     let s = f.wait(&run);
     let reason = "unguarded: unsupported shell invocation";
-    assert_eq!(s["unguarded"], true, "{s}");
+    assert_eq!(s["unguarded"], true);
     let ps: Value = serde_json::from_str(&f.call(&["ps", "--json"])).unwrap();
-    assert_eq!(ps[0]["reason"], reason, "{ps}");
-    assert_eq!(ps[0]["unguarded"], true, "{ps}");
+    assert_eq!(ps[0]["reason"], reason);
+    assert_eq!(ps[0]["unguarded"], true);
     let db = rusqlite::Connection::open(f.keep.join("bridge.db")).unwrap();
     let blockers: i64 = db
         .query_row(
@@ -153,7 +153,7 @@ fn agy_final_replay_recovers_post_bind_guard_observation_under_lock_contention()
         }
         assert!(
             Instant::now() < bind_deadline,
-            "run did not bind with first incident: {state}"
+            "run did not bind with first incident"
         );
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -179,7 +179,7 @@ fn agy_final_replay_recovers_post_bind_guard_observation_under_lock_contention()
     fs2::FileExt::unlock(&lock).unwrap();
     drop(lock);
     let s = f.wait(&run);
-    assert_eq!(s["unguarded"], true, "{s}");
+    assert_eq!(s["unguarded"], true);
     let db = rusqlite::Connection::open(f.keep.join("bridge.db")).unwrap();
     let blockers: Vec<String> = db
         .prepare("select summary from bridge_run_items where run=?1 and kind='blocker' and recipient='test-lead' order by seq")

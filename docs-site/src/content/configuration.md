@@ -64,7 +64,7 @@ The briefing, story, ratification and dream calls run through the Claude Code CL
 | File | What it configures |
 |------|--------------------|
 | `~/.claude-self-reflect/csr-companion/bridge.toml` | Worker lanes, gates, kits, safety rules, `[api]` key fallback, and `[defaults]` (`auto_handoff`) |
-| `~/.claude-self-reflect/csr-companion/bridge-lead.toml` | Lead policy overrides: `[ladder]` (5-rung model table), `[lease]` (prompt-cache TTLs), `[election]` (weights and preferences), and `[seat]` (unused while headless lead seats stay disabled in 10.1.4) |
+| `~/.claude-self-reflect/csr-companion/bridge-lead.toml` | Lead policy overrides: `[ladder]` (5-rung model table), `[lease]` (prompt-cache TTLs), `[election]` (weights and preferences), and `[seat]` (unused while headless lead seats are disabled) |
 | `~/.claude-self-reflect/csr-companion/api-limits.json` | Recorded Anthropic API account rate limits and timestamp written by `csr-engine companion api setup` |
 | `~/.claude-self-reflect/console-org.json` | Pinned Claude Console organization UUID and name written by `csr-engine companion api setup --console` |
 | `~/.claude-self-reflect/console-balance.json` | Cached Console prepaid wallet balance, state, and fetch time (refreshed at most every 10 minutes) |

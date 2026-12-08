@@ -383,7 +383,7 @@ fn bridge_lead_elect_prints_real_candidate_table_and_stats_without_mutating_room
     assert_eq!(stats_json["total_runs_finished"], 3);
 }
 
-#[ignore = "lead seat is off in 10.1.4"]
+#[ignore = "lead seat is off in 10.1.5"]
 #[test]
 fn gone_lead_waiting_note_and_stub_seat_seats_wakes_and_logs_one_term_row() {
     let f = ElectionFixture::new(true);

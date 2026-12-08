@@ -35,15 +35,9 @@ fn assert_preserved(rig: &Rig, row: &MirrorRow, bytes: &[u8]) {
         .get_meta(MIRROR_LAST_ERROR_KEY)
         .unwrap()
         .unwrap();
-    assert!(error.contains(&row.rel_path), "{error}");
-    assert!(
-        error.contains(&format!("recorded {}", row.zst_bytes)),
-        "{error}"
-    );
-    assert!(
-        error.contains(&format!("actual {}", bytes.len())),
-        "{error}"
-    );
+    assert!(error.contains(&row.rel_path));
+    assert!(error.contains(&format!("recorded {}", row.zst_bytes)));
+    assert!(error.contains(&format!("actual {}", bytes.len())));
 }
 
 fn gone_pass(rig: &Rig, row: &MirrorRow, bytes: &[u8]) {

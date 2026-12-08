@@ -1253,7 +1253,7 @@ html.js .nav-links > a.nav-feat-fallback { display: none; }
       <a class="film-install" href="#install">Install</a>
     </nav>
   </header>
-  <p class="film-new">New in 10.1.4: held work names, API lanes on Home, lead leases and silent fault checks. <a href="docs/#/docs/whats-new">What&#x27;s new</a></p>
+  <p class="film-new">New in 10.1.5: the Bridge room feed, explicit pane wake and image markers in new mirror writes. <a href="docs/#/docs/whats-new">What&#x27;s new</a></p>
   <div class="film-intro"><h1><span>Your live sessions</span> <span>need a trusty sidekick.</span></h1></div>
   <div class="film-controls">
     <p class="film-caption"></p>
@@ -1277,17 +1277,15 @@ html.js .nav-links > a.nav-feat-fallback { display: none; }
   </ul>
 </section>
 
-<section class="sr-sec sr-bridge" id="whats-new" aria-labelledby="new-1014-h">
-  <p class="story-kicker">New in 10.1.4</p>
-  <h2 id="new-1014-h">Held work names, API lanes, and lead leases.</h2>
-  <p class="story-lead">Self-Reflect 10.1.4 keeps session work names steady in the masthead, brings Anthropic API credit onto Home and Usage, and adds prompt-cache lead leases and silent fault checks. <mark class="sr-hl">See where the work stands and what needs you without extra model calls.</mark> <a class="sr-link" href="docs/#/docs/whats-new">Read the 10.1.4 notes</a></p>
+<section class="sr-sec sr-bridge" id="whats-new" aria-labelledby="new-1015-h">
+  <p class="story-kicker">New in 10.1.5</p>
+  <h2 id="new-1015-h">Read the room and reach an idle pane.</h2>
+  <p class="story-lead">See decisions, questions and replies in the Bridge room feed. <a class="sr-link" href="docs/#/docs/whats-new">Read the 10.1.5 notes</a></p>
   <dl class="br-facts">
-    <div><dt>Held work names and status sheet</dt><dd>Sessions without a manual rename get a 2 to 4 word work name from the existing dreamer look, with no extra model call. After the first name, a new name replaces it only when it changes more than half the words, two consecutive looks agree on it, and those two looks are at least 30 minutes apart and at least 30 minutes after the shown name. Tap the masthead name or press <code>N</code> to open Where the work stands: Done, Now, Next, Blocked, session cost and value in input-price tokens (<code>unknown</code> when unmeasured), and share of Claude&#x27;s week. Press <code>T</code> for Team or <code>c</code> to copy every row with its source.</dd></div>
-    <div><dt>API lanes and Home balance</dt><dd>Run headless Claude workers on Anthropic API credit with free first-prompt sizing via <code>csr-engine companion bridge run &lt;api-lane&gt; --brief FILE --dry</code>. Set up Keychain keys and prepaid tracking with <code>csr-engine companion api setup</code> (or <code>--console</code> for Console balance polling). The Usage card shows an API lanes block labelled <code>Console balance</code>, <code>by cost API</code>, or <code>by ledger</code>. Home weekly meters add an API row when the card has room, beside the unified <code>Claude models</code> capacity line.</dd></div>
-    <div><dt>Per-vendor worker counts</dt><dd>The larger masthead (22.5 pt full rows, 17 pt small rows, 12.5 pt one-line header on short panes) and both Bridge headers count live workers by vendor: <code>Claude 0 &middot; Codex 1 &middot; API 1 &middot; agy 0</code>. The masthead shows <code>API off</code> when no API source is set up. Active subagents count under their own vendor, and interactive sessions count as peers.</dd></div>
-    <div><dt>Bridge lead leases and elections</dt><dd>Headless leads keep the lead between turns for one prompt-cache lease (Claude Code 1 hour or 5 minutes; Codex and <code>agy</code> 15 minutes by default). Only rung 4 or 5 lead-class models can hold the lead. Each transfer increments the room term (<code>CSR_LEAD_TERM</code> fencing) and logs candidate scores. Run <code>csr-engine companion bridge lead elect</code> to inspect rankings without changing state. Headless lead seats (<code>job = &quot;lead&quot;</code>) ship disabled in 10.1.4 and run as ordinary workers.</dd></div>
-    <div><dt>Silent faults in Needs you</dt><dd>Once a minute, local checks inspect daemon logs and usage feeds with no model calls or network requests. Faults appear at the top of the Usage card&#x27;s Needs you strip, up to 3 items total, each with one clearing action. Five or more daemon <code>WARN</code> or <code>ERROR</code> lines in 30 minutes prompt <code>csr-engine status --deep</code>. Stale feeds (Claude 7-day over 30 minutes; Codex or <code>agy</code> over 2 hours) prompt reopening the pane.</dd></div>
-    <div><dt>Bridge database integrity</dt><dd>Bridge opens hold SQLite process locks across connections. Three or more I/O or integrity errors block writes to protect the store. The daemon keeps 24 verified hourly snapshots for startup recovery and quarantines damaged files. Read-only Bridge commands (<code>status</code>, <code>ps</code>, <code>team</code>, <code>lead elect</code>, <code>brief</code>) open <code>bridge.db</code> read-only or use a private snapshot under write-denied sandboxes.</dd></div>
+    <div><dt>Room feed</dt><dd>Run <code>csr-engine companion bridge feed</code> for recent activity, newest first. Use <code>--since</code> to set the time window or <code>--json</code> for scripts.</dd></div>
+    <div><dt>Explicit wake</dt><dd>An addressed note can send a pull-by-ID prompt to a verified idle, unfocused Codex or agy pane in herdr when you request a wake.</dd></div>
+    <div><dt>Transcript mirror</dt><dd>New mirror writes replace recognized images with markers. Existing mirror images stay in place. Set <code>CSR_MIRROR_KEEP_IMAGES=1</code> to keep them in new writes too.</dd></div>
+    <div><dt>Recall during active work</dt><dd>The daemon can keep the serving index warm while you work. Recall can narrow common-word searches on large corpora.</dd></div>
   </dl>
 </section>
 

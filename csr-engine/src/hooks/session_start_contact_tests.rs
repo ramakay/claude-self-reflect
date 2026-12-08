@@ -10,32 +10,32 @@ const CONTACT: &str = "index keep-warm contact";
 #[test]
 fn session_start_contacts_enabled_daemon() {
     let log = run_daemon_child("enabled", DAEMON_CHILD);
-    assert_eq!(log.matches(PING).count(), 8, "{log}");
-    assert_eq!(log.matches(CONTACT).count(), 8, "{log}");
+    assert_eq!(log.matches(PING).count(), 8);
+    assert_eq!(log.matches(CONTACT).count(), 8);
 }
 
 #[test]
 fn session_start_pings_daemon_with_worker_disabled() {
     let log = run_daemon_child("disabled", DAEMON_CHILD);
-    assert_eq!(log.matches(PING).count(), 2, "{log}");
-    assert!(!log.contains(CONTACT), "{log}");
-    assert!(!log.contains("index keep-warm worker started"), "{log}");
-    assert!(!log.contains("index keep-warm scan"), "{log}");
+    assert_eq!(log.matches(PING).count(), 2);
+    assert!(!log.contains(CONTACT));
+    assert!(!log.contains("index keep-warm worker started"));
+    assert!(!log.contains("index keep-warm scan"));
 }
 
 #[test]
 fn session_start_hook_switch_skips_ping() {
     let log = run_daemon_child("hook-disabled", DAEMON_CHILD);
-    assert!(log.contains("index keep-warm worker started"), "{log}");
-    assert!(!log.contains(PING), "{log}");
-    assert!(!log.contains(CONTACT), "{log}");
+    assert!(log.contains("index keep-warm worker started"));
+    assert!(!log.contains(PING));
+    assert!(!log.contains(CONTACT));
 }
 
 #[test]
 fn session_start_skips_read_only_server() {
     let log = run_daemon_child("read-only", DAEMON_CHILD);
-    assert!(!log.contains(PING), "{log}");
-    assert!(!log.contains(CONTACT), "{log}");
+    assert!(!log.contains(PING));
+    assert!(!log.contains(CONTACT));
 }
 
 #[test]
@@ -160,7 +160,7 @@ fn run_hook(dir: &Path, source: &str, proxied: bool, disabled: bool) {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         output.status.success() && stderr.contains("flush="),
-        "{source}: {output:?}"
+        "{source} hook failed"
     );
     assert!(started.elapsed() < Duration::from_secs(5), "{source}");
 }

@@ -269,15 +269,11 @@ fn feed_order_is_newest_first_and_file_changed_folds_per_session() {
         .iter()
         .position(|s| s.contains("started"))
         .unwrap();
-    assert!(
-        blocker_pos < dec_pos && dec_pos < start_pos,
-        "{summaries:?}"
-    );
+    assert!(blocker_pos < dec_pos && dec_pos < start_pos);
 
     let rendered = render_text(&feed);
     assert!(
-        rendered.contains("tool-approvals (agy): 14 files edited, 1 ctx update, 17:02 to 17:20"),
-        "expected folded line in:\n{rendered}"
+        rendered.contains("tool-approvals (agy): 14 files edited, 1 ctx update, 17:02 to 17:20")
     );
     // Header names full session IDs and live runs.
     assert!(rendered.contains("lead-sess-0001"));
@@ -385,12 +381,9 @@ fn asks_show_answered_latency_or_owed_age_and_footer_stats() {
     assert_eq!(feed.ask_stats.owed_count, 1);
 
     let text = render_text(&feed);
-    assert!(text.contains(&format!("answered {ans1} in 30s")), "{text}");
-    assert!(text.contains("owed 2m"), "{text}");
-    assert!(
-        text.contains("Asks: 2 answered (median 1m, worst 2m) · 1 owed"),
-        "{text}"
-    );
+    assert!(text.contains(&format!("answered {ans1} in 30s")));
+    assert!(text.contains("owed 2m"));
+    assert!(text.contains("Asks: 2 answered (median 1m, worst 2m) · 1 owed"));
 }
 
 #[test]
@@ -465,15 +458,12 @@ fn empty_room_without_db_prints_header_and_no_items_without_creating_db() {
     assert!(!db_path.exists());
 
     let text = run_output(&keep, &repo, FeedOptions::default(), false, NOW).unwrap();
-    assert!(text.contains("Room feed:"), "{text}");
-    assert!(text.contains("Meters: Left:"), "{text}");
-    assert!(text.contains("Team (0): none"), "{text}");
-    assert!(text.contains("Live runs (0): none"), "{text}");
-    assert!(text.contains("\nno items\n"), "{text}");
-    assert!(
-        text.contains("Asks: 0 answered (median --, worst --) · 0 owed"),
-        "{text}"
-    );
+    assert!(text.contains("Room feed:"));
+    assert!(text.contains("Meters: Left:"));
+    assert!(text.contains("Team (0): none"));
+    assert!(text.contains("Live runs (0): none"));
+    assert!(text.contains("\nno items\n"));
+    assert!(text.contains("Asks: 0 answered (median --, worst --) · 0 owed"));
     assert!(!db_path.exists(), "feed must never create bridge.db");
 
     let json_text = run_output(&keep, &repo, FeedOptions::default(), true, NOW).unwrap();
@@ -583,10 +573,7 @@ fn lead_changes_and_run_states_appear_and_since_limit_filter() {
         .filter_map(|r| r.state.as_deref())
         .collect();
     for expected in ["started", "ready-for-review", "done", "denied", "stalled"] {
-        assert!(
-            run_states.contains(&expected),
-            "missing {expected} in {run_states:?}"
-        );
+        assert!(run_states.contains(&expected), "missing {expected}");
     }
     let _ = ROOM;
 }
@@ -764,9 +751,9 @@ fn folded_block_caps_at_8_busiest_first_with_overflow_summary() {
         .lines()
         .take_while(|l| !l.trim().is_empty())
         .collect();
-    assert_eq!(lines.len(), 9, "expected 8 sessions + 1 overflow:\n{text}");
-    assert!(lines[0].contains("11 files edited"), "{lines:?}");
-    assert!(lines[7].contains("4 files edited"), "{lines:?}");
+    assert_eq!(lines.len(), 9);
+    assert!(lines[0].contains("11 files edited"));
+    assert!(lines[7].contains("4 files edited"));
     assert_eq!(lines[8], "  3 more sessions, 6 files edited");
 }
 
@@ -816,9 +803,9 @@ fn asks_older_than_24h_print_no_linked_answer_and_limit_zero_prints_count() {
     assert_eq!(old_row.state.as_deref(), Some("no linked answer"));
 
     let text = render_text(&feed);
-    assert!(text.contains("[ask · no linked answer]"), "{text}");
-    assert!(text.contains("[ask · owed 2m]"), "{text}");
-    assert!(text.contains("· 1 owed"), "{text}");
+    assert!(text.contains("[ask · no linked answer]"));
+    assert!(text.contains("[ask · owed 2m]"));
+    assert!(text.contains("· 1 owed"));
 
     let zero = run_output(
         &fx.keep,
@@ -831,8 +818,8 @@ fn asks_older_than_24h_print_no_linked_answer_and_limit_zero_prints_count() {
         NOW,
     )
     .unwrap();
-    assert!(zero.contains("0 of 2 rows shown"), "{zero}");
-    assert!(!zero.contains("no items"), "{zero}");
+    assert!(zero.contains("0 of 2 rows shown"));
+    assert!(!zero.contains("no items"));
 }
 
 #[test]
@@ -1031,9 +1018,6 @@ fn run_rows_keep_run_label_even_when_session_has_roster_name() {
         .collect();
     assert!(run_lines.len() >= 2);
     for line in run_lines {
-        assert!(
-            line.contains("  sl-feed-custom-label ("),
-            "expected run label in who column, got: {line}"
-        );
+        assert!(line.contains("  sl-feed-custom-label ("));
     }
 }
