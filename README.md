@@ -26,7 +26,7 @@ Claude Code, Codex and agy can pull up what you decided, and they get each other
 | Follow a handoff | Send a Bridge note. A verified idle pane can receive a pointer to the note by ID. See the room in the companion pane. | Claude Code, Codex, agy |
 | Check earlier work | Find the commit that changed a recorded function. | Works in Claude Code today |
 
-**Limits in 10.1.5.** The git check reads edits that Claude Code records. Edits by Codex or agy are not recorded yet. Automatic prompt recall, the opening recap, episodes and model dreams are Claude Code only. Plain setup needs Claude Code for a clean exit today. In December 2026, 9 of 100 reworded questions on the sealed set and 48 of 50 exact-wording questions on the development bank found the target in the top five.
+**Limits in 10.1.5.** The git check reads edits that Claude Code records. Edits by Codex or agy are not recorded yet. Automatic prompt recall, the opening recap, episodes and model dreams are Claude Code only. Plain setup needs Claude Code for a clean exit today. On December 8, 2026, 10.1.5 returned the target in the top five for 11 of 100 reworded questions and 29 of 30 exact-wording questions on the sealed set.
 
 The pane's cards: Where the work stands, This session, Context, Agents, Bridge overview, Bridge, Monologue, Changes, What confused the agent (Same page? takes its place when the dreamer has a reading), Should be a skill / memory / tool, and CSR performance. The [Companion pane guide](https://ramakay.github.io/claude-self-reflect/docs/#/docs/companion) shows how to read them; the [archive](docs/README-archive.md#the-companion-pane-cards) describes each one.
 
@@ -141,7 +141,7 @@ Engineering work items with targets live in the [archive](docs/README-archive.md
 | Does it hold on someone else's history? | The paper studies one operator’s project history. Other fixtures use different corpora. | Rerun T3 and T4 kits in [`csr-engine/eval-kit/`](csr-engine/eval-kit/) on another corpus and publish queries, labels, and scores. |
 | A public contamination fixture | The E3 generator, scorer, queries and specification are public. The original corpus is private. | Publish a rerunnable fixture with multiple doses and controls. |
 | Recovery after compaction, in real use | Your coding agents can read captured, scrubbed text if the original is gone. | Compare accepted next actions with and without source read-back. |
-| Paraphrased questions | On the December 2026 release evaluation, 9 of 100 reworded queries found the target in the top five on the sealed set. Exact wording found 48 of 50 on the development bank. | Test new rankings against held-out queries. |
+| Paraphrased questions | 10.1.5 returned the target in the top five for 11 of 100 reworded questions and 29 of 30 exact-wording questions on the sealed set (December 8, 2026). | Test new rankings against held-out queries. |
 | Staleness benchmark | T4 lacks a held-out tag where a change was later restored. | Add that case to T4 and rerun. |
 | Lost and found, Same page | Both features are built without a labelled accuracy set. | Build a small hand-labelled set and score against it. |
 

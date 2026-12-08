@@ -49,8 +49,8 @@ Find the changes in your release and read the measurements with their workloads 
 
 | When and what was measured | Result | How to read it |
 |---|---|---|
-| December 2026, top-five retrieval on the sealed reworded set | 9 of 100 questions returned the expected result | The query restated the original question. |
-| December 2026, top-five retrieval on the exact-wording development bank | 48 of 50 questions returned the expected result | This bank used exact wording. |
+| December 8, 2026, 10.1.5, top-five retrieval on the sealed set | 11 of 100 reworded questions returned the expected result | The query restated the original question. |
+| December 8, 2026, 10.1.5, top-five retrieval on the sealed set | 29 of 30 exact-wording questions returned the expected result | The query used the original wording. |
 | November 18, 2026, 10.1.0 on one installation with 1,083,965 chunks, 6,322 conversations and 345 projects | 18.47 ms p95 for 50 vector-index lookups | `csr-engine eval --full` times the lookup only. Its target is below 1 ms. |
 
 Use the same operation, corpus and question set when comparing releases. See [find a turn](#/docs/search) for ways to search with exact wording or a filename.

@@ -26,7 +26,7 @@ Claude Code records edits as you work. The git check can use a recorded edit to 
 
 Only Claude Code recalls past work without a request, shows an opening recap and captures episodes. Nightly model threads and live companion looks also require Claude Code. In Codex and agy, ask for search or read-back explicitly. An agy session in an unknown, unenrolled workspace can have a mirror without a search entry. Plain setup needs Claude Code for a clean exit.
 
-In the December 2026 evaluation, the target appeared in the first five results for 9 of 100 reworded questions on the sealed set and 48 of 50 exact-wording questions on the development bank. [Check the measurements](#/docs/whats-new#compare-the-measurements).
+On December 8, 2026, 10.1.5 returned the target in the top five for 11 of 100 reworded questions and 29 of 30 exact-wording questions on the sealed set. [Check the measurements](#/docs/whats-new#compare-the-measurements).
 
 ## Explore tools and controls
 
