@@ -7,6 +7,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [10.1.5] - 2026-12-09
+
+The Bridge adds a room feed and can wake a verified idle Codex or agy pane. The transcript mirror omits recognized images from new writes. Recall changes focus on speed and availability. The recall ranker stays the same, with no claimed change in recall quality. Upgrading from 10.1.4 requires no corpus migration. The Bridge creates a table for Codex pane bindings automatically.
+
+### Bridge
+
+- **Read the room in one command.** `csr-engine companion bridge feed` shows decisions, asks, answers, blockers and run changes newest first, folds file edits by session and reports how long answers took. Use `--since` to select recent minutes, `--limit` to cap rows or `--json` for scripts. The room brief hides completed and stale tasks, and hand-off offers show quota as the percentage left.
+- **Wake an idle pane for an addressed note.** Request a wake with `wake: true` to send a pull-by-ID prompt to a verified, unfocused herdr pane. Codex can use a binding recorded during its turn. Set `CSR_NO_CODEX_PANE_BINDING=1` in the hook and waking processes to disable that path. For agy, herdr’s Antigravity integration must report the session ID.
+- **Approve Bridge messaging tools during setup.** Setup and `companion bridge on` can preapprove `csr_bridge_pull`, `csr_bridge_publish` and `csr_bridge_ack` for Codex and agy. Codex keeps custom approval policies, and agy keeps existing ask and deny rules.
+- **Keep a lead eligible while its run is alive.** Working in another pane no longer disqualifies the current lead solely for being unattended while a run it launched in the room is still live. Quota can still trigger a hand-off. Set `CSR_NO_FACTORY_LEAD_HOLD=1` to restore the previous behavior.
+- **Start a budgeted lane after an idle period.** When a fresh weekly reading is unavailable, a lane can use an older reading from the current quota window if its own usage check confirms the same meter.
+- **Receive missed guard checks.** If an agy guard observation arrives while the run state is locked, the Bridge saves the reason and replays it so the lead can see the blocker.
+
+### Companion
+
+- **See which session a reading belongs to.** The work-status sheet identifies Codex and agy sessions and labels costs it cannot measure. Usage puts the viewer’s measured vendor first in its calm headline, and prompt actions name the target vendor.
+- **Click the pane you can see.** During an input-triggered redraw, the pane discards pending clicks that would act on the next frame before it is visible. The Bridge turn list also avoids a repeated lookup when drawing busy rooms.
+
+### Transcript mirror
+
+- **Omit images from new mirror writes.** The mirror replaces recognized, complete base64 PNG, JPEG, GIF and WebP payloads with a marker before scrubbing secrets. The marker records the format, encoded length and a digest prefix. Set `CSR_MIRROR_KEEP_IMAGES=1` to keep image payloads or `CSR_NO_MIRROR=1` to turn off mirroring. Images already in an older mirror stay there. This release has no command to strip them.
+- **Preserve the remaining transcript copy.** If the source is unavailable, recovery preserves the compressed mirror when its length disagrees with the saved record. Project transcripts also skip the directories reserved for Codex and agy snapshots.
+
+### Recall
+
+- **Check automatic recall coverage.** `csr-engine status` reports how many prompts received an answer, used the fallback, were undecided or timed out over the past week. It labels partial or unknown coverage. Scripts can read the same line in `recall_7d`.
+- **Spend less time matching common words.** On large corpora, recall can narrow its keyword search to more selective terms. It retries with all terms if the narrower search returns too few rows. Set `CSR_KEYWORD_ALL_TERMS=1` to use the full query throughout.
+- **Keep the serving index warm during activity.** On Unix, recent client contact, including a session start, lets the daemon warm the index files it is serving. Set `CSR_INDEX_KEEPWARM_SECS` to change the activity window in seconds or `CSR_NO_INDEX_KEEPWARM=1` to disable warming.
+
+### CI, release workflow and tests
+
+- **Run release checks in parallel.** CI shares a locked test archive across shards on each Linux architecture and still runs the threaded library suite. Tests for watcher events, daemon readiness and Bridge process age now tolerate scheduling delays.
+- **Build from a clean release tip.** `companion bridge release` excludes its own top-level `.csr` and `.agents` directories from the clean-tree check. The builder verifies the requested commit and checks its worktree before the locked build.
+
 ## [10.1.4] - 2026-12-06
 
 Lead leases and elections for the Bridge, first-call enrollment for Codex app-server threads, a multi-vendor Usage headline, dreamer-given session names, and reliability fixes for the Bridge card and release workflow. There is no data migration. Upgrade as for any release (`npm install -g claude-self-reflect` then `claude-self-reflect setup`, or run `scripts/install.sh` again), then restart Claude Code; restart open Codex and agy sessions so they pick up the new engine.

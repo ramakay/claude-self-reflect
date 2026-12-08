@@ -27,14 +27,14 @@ const MAX_WAKE_BYTES: usize = 4096;
 const HOUR_SECS: f64 = 3600.0;
 
 pub(crate) const SEAT_DISABLED_MSG: &str =
-    "the headless lead seat is not available in 10.1.4; remove the job line";
+    "the headless lead seat is not available in 10.1.5; remove the job line";
 
 #[cfg(test)]
 thread_local! {
     static SEAT_ENABLED_FOR_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Returns whether the headless lead seat is enabled (always `false` in 10.1.4 production builds).
+/// Returns whether the headless lead seat is enabled (always `false` in 10.1.5 production builds).
 pub(crate) fn seat_enabled() -> bool {
     #[cfg(test)]
     {

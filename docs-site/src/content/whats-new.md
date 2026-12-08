@@ -2,6 +2,15 @@
 title: What's new in 10.1
 ---
 
+## 10.1.5
+
+- **Read the room.** Run `csr-engine companion bridge feed` for recent decisions, questions, replies and run changes. Add `--since`, `--limit` or `--json` to narrow or export the feed.
+- **Wake a verified pane.** An addressed note can send a pull-by-ID prompt to an idle, unfocused Codex or agy pane in herdr when you request a wake.
+- **Keep images out of new mirror writes.** Recognized images become markers before secret scrubbing. Use `CSR_MIRROR_KEEP_IMAGES=1` to keep them. Older copies retain their images.
+- **Keep recall responsive.** The daemon can warm the serving index during recent activity, and recall can use more selective keyword queries on large corpora. The recall ranker stays the same, with no claimed change in recall quality.
+
+See the [Changelog](#/docs/changelog) for the full 10.1.5 notes and configuration switches.
+
 ## 10.1.4
 
 - **Held masthead session names and Where the work stands.** Sessions without an explicit rename get a short (2 to 4 word) display name from the dreamer's existing look with no extra model call. A new name replaces the held one only when it changes more than half of the words, two consecutive looks agree on it, and those looks are at least 30 minutes apart and at least 30 minutes after the shown name. Tap the masthead name or press `N` to open **Where the work stands** (Done, Now, Next, Blocked, session cost and value in input-price tokens with unknown costs marked `unknown`, and share of Claude's week). See [The Companion pane](#/docs/companion).
