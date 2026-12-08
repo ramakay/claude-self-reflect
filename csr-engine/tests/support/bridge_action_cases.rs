@@ -5,6 +5,59 @@ use csr_engine::bridge::store::InboxState;
 use fake_herdr::FakeHerdr;
 
 #[test]
+fn acknowledged_turn_evicted_before_first_popup_frame_keeps_its_content() {
+    let room = Room::new(true);
+    room.publish(
+        ItemKind::Task,
+        "Review the original patch",
+        true,
+        NOW - 240.,
+    );
+    room.store
+        .finish_turn(
+            &room.room,
+            &room.peer,
+            "active",
+            Some("Original reply"),
+            NOW - 230.,
+        )
+        .unwrap();
+    for i in 0..51 {
+        let key = format!("newer-{i}");
+        let at = NOW - 200. + f64::from(i);
+        room.store
+            .begin_turn(&room.room, &room.peer, &key, Some("Newer work"), at)
+            .unwrap();
+        room.store
+            .finish_turn(&room.room, &room.peer, &key, Some("Finished"), at + 0.5)
+            .unwrap();
+    }
+    let snapshot = || {
+        csr_engine::companion::bridge_view::load_snapshot(
+            &room.paths.keep,
+            &room.repo,
+            "sess-now",
+            NOW,
+        )
+    };
+    let original = snapshot()
+        .turns
+        .into_iter()
+        .find(|t| t.prompt == "Build the Bridge card")
+        .expect("waiting turn survives limit");
+    let mut pane = room.pane(40, Theme::Dark);
+    pane.pixels = false;
+    pane.key("g");
+    pane.frame(35, 40, NOW);
+    pane.key("1");
+    assert!(!snapshot().turns.iter().any(|t| t.id == original.id));
+    pane.frame(35, 40, NOW);
+    pane.key("c");
+    let copied = pane.take_copy().expect("evicted turn remains open");
+    assert!(copied.contains("Build the Bridge card"), "{copied}");
+}
+
+#[test]
 fn bridge_page_and_popup_draft_to_the_agent_and_dismiss_only_the_target() {
     let herdr = FakeHerdr::new("claude");
     set_cell_override(Some((26, 58)));

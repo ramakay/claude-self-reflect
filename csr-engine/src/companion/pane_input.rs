@@ -36,12 +36,14 @@ impl BridgeActions {
             .map(str::to_owned)
     }
 
-    pub(super) fn restore(&self, items: &mut [Value], id: &str) {
-        if let (Some(target), Some(item)) =
-            (&self.opened, items.iter_mut().find(|item| item["id"] == id))
-        {
-            // Keep the item actionable after opening it acknowledges the delivery.
-            item["prompt_item"] = target.clone();
+    pub(super) fn restore(&mut self, items: &mut [Value], id: &str) {
+        if let Some(item) = items.iter_mut().find(|item| item["id"] == id) {
+            if item["prompt_item"].is_object() {
+                self.opened = Some(item["prompt_item"].clone());
+            } else if let Some(target) = &self.opened {
+                // Acknowledgement can remove the prompt from the next live snapshot.
+                item["prompt_item"] = target.clone();
+            }
         }
     }
 }
@@ -474,10 +476,7 @@ impl Pane {
             walk.get((here as isize + by).rem_euclid(walk.len().max(1) as isize) as usize)
                 .copied()
         };
-        let stands = card == ObsCard::Bridge
-            && self.obs_lines[ObsCard::Bridge as usize]
-                .get(at)
-                .is_some_and(|id| id == crate::companion::stands::ID);
+        let stands = card == ObsCard::Bridge && popup.line == crate::companion::stands::ID;
         match key {
             // From "Where the work stands": T goes to the Team sheet, N closes it as it opened.
             "T" if stands => {

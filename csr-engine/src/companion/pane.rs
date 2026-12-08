@@ -139,6 +139,9 @@ pub struct Pane {
     popup: Option<Popup>,
     /// The lines of each observation card at the last frame.
     obs_lines: [Vec<String>; 6],
+    drawn_items: [Vec<Value>; 6],
+    /// The last full card backing the open popup, including its place and hydrated content.
+    pinned_items: Vec<Value>,
     /// The rows the last frame drew with a trailing "…", each `{title, line}` in full: what a click
     /// on such a row opens.
     more: Vec<Value>,
@@ -292,6 +295,8 @@ impl Pane {
             usage: Default::default(),
             popup: None,
             obs_lines: Default::default(),
+            drawn_items: Default::default(),
+            pinned_items: Vec::new(),
             more: vec![],
             lost_items: vec![],
             text_popup_max: 0,
@@ -1008,97 +1013,8 @@ impl Pane {
         use super::render::{instrument, raster, text, text_cards};
         self.instrument_metrics = None;
         self.set_bridge_keys(&composition.bridge);
-        self.bridge_actions.refresh(&composition.bridge_items);
-        self.obs_lines = [
-            ObsCard::Confusing,
-            ObsCard::ShouldBe,
-            ObsCard::More,
-            ObsCard::Lost,
-            ObsCard::Handed,
-            ObsCard::Bridge,
-        ]
-        .map(|card| {
-            // What CSR told Claude is one item, named by its key.
-            if card == ObsCard::Handed {
-                return composition
-                    .handed
-                    .iter()
-                    .map(|i| string(&i["key"]).to_owned())
-                    .collect();
-            }
-            if card == ObsCard::Bridge {
-                return composition
-                    .bridge_items
-                    .iter()
-                    .map(|i| string(&i["id"]).to_owned())
-                    .collect();
-            }
-            if card == ObsCard::More {
-                return self
-                    .more
-                    .iter()
-                    .map(|i| string(&i["line"]).to_owned())
-                    .collect();
-            }
-            // A thread is told apart by its key: two threads can say the same words.
-            if card == ObsCard::Lost {
-                return self
-                    .lost_items
-                    .iter()
-                    .map(|i| string(&i["key"]).to_owned())
-                    .collect();
-            }
-            composition
-                .items(card)
-                .iter()
-                .map(|i| string(&i["line"]).to_owned())
-                .collect()
-        });
-        // A popup on a shortened row reads the rows the frame under it drew.
-        let with_more;
-        let composition = if self.popup.as_ref().is_some_and(|p| p.card == ObsCard::More) {
-            with_more = {
-                let mut c = composition.clone();
-                c.more = self.more.clone();
-                c
-            };
-            &with_more
-        } else {
-            composition
-        };
-        // A popup on a Lost and found thread reads the threads the frame under it drew, and what
-        // CSR holds about that thread's conversation.
-        let with_lost;
-        let composition = match self.popup.clone().filter(|p| p.card == ObsCard::Lost) {
-            Some(popup) => {
-                with_lost = {
-                    let mut c = composition.clone();
-                    c.lost = self.lost_with_handoff(&popup.line);
-                    c
-                };
-                &with_lost
-            }
-            None => composition,
-        };
-        let with_bridge;
-        let composition = match self.popup.clone().filter(|p| p.card == ObsCard::Bridge) {
-            Some(popup) => {
-                with_bridge = {
-                    let mut c = composition.clone();
-                    c.bridge_items = super::bridge_view::hydrate_popup_items(
-                        &self.paths.keep,
-                        &c.bridge_items,
-                        &popup.line,
-                        c.now,
-                    );
-                    self.bridge_actions
-                        .restore(&mut c.bridge_items, &popup.line);
-                    c
-                };
-                &with_bridge
-            }
-            None => composition,
-        };
+        let (popup_composition, popup_at) = self.popup_frame(composition);
+        let composition = popup_composition.as_ref();
         // A page with nothing to show is not opened: `l` needs a change, `t` a row of the
         // monologue. A page that runs dry while open closes.
         if composition.shifts.is_empty() {
@@ -1108,32 +1024,7 @@ impl Pane {
             self.instrument_open.threads = false;
         }
         let mut open = self.instrument_open;
-        open.popup = None;
-        self.popup_copy = None;
-        self.popup_send = None;
-        self.popup_for = None;
-        if let Some(popup) = self.popup.clone() {
-            match self.popup_place(&popup) {
-                Some(index) => {
-                    let at = PopupAt {
-                        card: popup.card,
-                        index,
-                        copied: popup.copied,
-                        note: popup.note,
-                        scroll: popup.scroll,
-                    };
-                    open.popup = Some(at);
-                    let detail = composition.detail(at);
-                    (self.popup_copy, self.popup_send) = action_texts(detail.as_ref());
-                    self.popup_for = Some((popup.card, popup.line.clone()));
-                    if let Some(p) = self.popup.as_mut() {
-                        p.index = index;
-                    }
-                }
-                // The item left its card: there is nothing to show.
-                None => self.close_popup(),
-            }
-        }
+        open.popup = popup_at;
         let cell = super::render::kitty::cell_size();
         self.next_change = composition.next_change_at(open);
         // Everything below is a function of this key. Raw `now` is not in it.

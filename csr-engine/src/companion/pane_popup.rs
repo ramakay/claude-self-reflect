@@ -1,7 +1,110 @@
 use super::*;
+use crate::companion::render::instrument::Composition;
 use crate::companion::{bridge_view, handoff, paths, render, vendor_copy};
+use std::borrow::Cow;
+
+#[cfg(test)]
+#[path = "pane_pin_tests.rs"]
+mod pin_tests;
+
+const CARDS: [ObsCard; 6] = [
+    ObsCard::Confusing,
+    ObsCard::ShouldBe,
+    ObsCard::More,
+    ObsCard::Lost,
+    ObsCard::Handed,
+    ObsCard::Bridge,
+];
+
+fn card_items_mut(c: &mut Composition, card: ObsCard) -> &mut Vec<Value> {
+    match card {
+        ObsCard::Confusing => &mut c.confusing,
+        ObsCard::ShouldBe => &mut c.should_be,
+        ObsCard::More => &mut c.more,
+        ObsCard::Lost => &mut c.lost,
+        ObsCard::Handed => &mut c.handed,
+        ObsCard::Bridge => &mut c.bridge_items,
+    }
+}
 
 impl Pane {
+    pub(super) fn popup_frame<'a>(
+        &mut self,
+        c: &'a Composition,
+    ) -> (Cow<'a, Composition>, Option<PopupAt>) {
+        self.bridge_actions.refresh(&c.bridge_items);
+        for card in CARDS {
+            let items = match card {
+                ObsCard::More => &self.more,
+                ObsCard::Lost => &self.lost_items,
+                _ => {
+                    c.items(card)
+                        .clone_into(&mut self.drawn_items[card as usize]);
+                    &self.drawn_items[card as usize]
+                }
+            };
+            let field = match card {
+                ObsCard::Handed | ObsCard::Lost => "key",
+                ObsCard::Bridge => "id",
+                _ => "line",
+            };
+            self.obs_lines[card as usize] = items
+                .iter()
+                .map(|item| string(&item[field]).to_owned())
+                .collect();
+        }
+        let mut composition = Cow::Borrowed(c);
+        let Some(popup) = self.popup.clone() else {
+            self.popup_copy = None;
+            self.popup_send = None;
+            self.popup_for = None;
+            return (composition, None);
+        };
+        let live = self.popup_place(&popup);
+        let index = live.unwrap_or(popup.index);
+        let at = PopupAt {
+            card: popup.card,
+            index,
+            copied: popup.copied,
+            note: popup.note,
+            scroll: popup.scroll,
+        };
+        if live.is_none() {
+            card_items_mut(composition.to_mut(), popup.card).clone_from(&self.pinned_items);
+        }
+        // The first popup frame can already be missing the turn acknowledged on open.
+        // Hydrate its saved stub once. Later missing frames keep the last hydrated body.
+        match popup.card {
+            ObsCard::Bridge if live.is_some() || self.popup_for.is_none() => {
+                let mut items = bridge_view::hydrate_popup_items(
+                    &self.paths.keep,
+                    &composition.bridge_items,
+                    &popup.line,
+                    c.now,
+                );
+                self.bridge_actions.restore(&mut items, &popup.line);
+                composition.to_mut().bridge_items = items;
+            }
+            ObsCard::Lost if live.is_some() => {
+                composition.to_mut().lost = self.lost_with_handoff(&popup.line);
+            }
+            ObsCard::More if live.is_some() => composition.to_mut().more.clone_from(&self.more),
+            _ => {}
+        }
+        if live.is_some() || self.popup_for.is_none() {
+            composition
+                .items(popup.card)
+                .clone_into(&mut self.pinned_items);
+        }
+        let detail = composition.detail(at);
+        (self.popup_copy, self.popup_send) = action_texts(detail.as_ref());
+        self.popup_for = Some((popup.card, popup.line));
+        if let Some(p) = &mut self.popup {
+            p.index = index;
+        }
+        (composition, Some(at))
+    }
+
     /// The first observation card with items on it: the one the number keys and `o` open.
     pub(super) fn first_card(&self) -> Option<ObsCard> {
         [ObsCard::Confusing, ObsCard::ShouldBe]
@@ -27,8 +130,13 @@ impl Pane {
             }
             self.popup_copy = None;
             self.popup_send = None;
-            self.popup_for = None;
         }
+        self.pinned_items = match card {
+            ObsCard::More => self.more.clone(),
+            ObsCard::Lost => self.lost_items.clone(),
+            _ => self.drawn_items[card as usize].clone(),
+        };
+        self.popup_for = None;
         self.popup = Some(Popup {
             card,
             line: line.clone(),
@@ -69,6 +177,7 @@ impl Pane {
     /// Close the popup, and go back to the page it was opened from, if another.
     pub(super) fn close_popup(&mut self) {
         self.popup = None;
+        self.pinned_items.clear();
         if let Some((view, threads)) = self.popup_return.take() {
             self.view = view;
             self.instrument_open.threads = threads;
@@ -160,7 +269,7 @@ impl Pane {
     pub(super) fn keep_more(
         more: &mut Vec<Value>,
         title: &str,
-        composition: &render::instrument::Composition,
+        composition: &Composition,
     ) -> usize {
         let item = json!({"title": title, "line": render::instrument::story_full(composition)});
         more.iter().position(|m| *m == item).unwrap_or_else(|| {

@@ -671,6 +671,15 @@ fn an_open_claude_turn_shows_its_pending_tool_and_clears_it_when_finished() {
         }}),
     );
     pane.frame(35, 30, NOW + 1.);
+    // Finishing this tool starts a ring on the old picture. Its label clears at landing.
+    assert!(!pane.arrival_overlays().is_empty());
+    assert!(words(&pane).contains("Bash · running"));
+    let mut at = NOW + 1.;
+    for _ in 0..4 {
+        at += 0.1;
+        pane.arrival_frame(at).expect("scheduled animation tick");
+    }
+    assert!(pane.arrival_overlays().is_empty());
     assert!(!words(&pane).contains("Bash · running"));
     set_cell_override(None);
 }
