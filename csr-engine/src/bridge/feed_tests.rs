@@ -387,6 +387,182 @@ fn asks_show_answered_latency_or_owed_age_and_footer_stats() {
 }
 
 #[test]
+fn an_answer_with_a_parent_only_settles_that_ask() {
+    let fx = setup_room();
+    let lead = origin(Provider::Claude, "lead-sess-0001", &fx.repo);
+    let worker = origin(Provider::Codex, "work-sess-0002", &fx.repo);
+    join_session(&fx, &lead, Mode::Interactive, None);
+    join_session(&fx, &worker, Mode::Headless, None);
+
+    let thread = json!({"thread": "shared"});
+    let ask_b = publish_item(
+        &fx,
+        &worker,
+        ItemKind::Ask,
+        "Ask B",
+        thread.clone(),
+        None,
+        NOW - 300.,
+        "ask-b",
+    );
+    let ask_a = publish_item(
+        &fx,
+        &worker,
+        ItemKind::Ask,
+        "Ask A",
+        thread.clone(),
+        None,
+        NOW - 120.,
+        "ask-a",
+    );
+    let answer = publish_item(
+        &fx,
+        &lead,
+        ItemKind::Answer,
+        "Answer B",
+        thread,
+        Some(ask_b),
+        NOW - 60.,
+        "answer-b",
+    );
+
+    // The three-minute window excludes B but still contains A and the answer.
+    for since_mins in [None, Some(3.0)] {
+        let feed = collect(
+            &fx.keep,
+            Some(&fx.db),
+            &fx.room,
+            FeedOptions {
+                since_mins,
+                ..FeedOptions::default()
+            },
+            NOW,
+        )
+        .unwrap();
+        let a = feed.rows.iter().find(|r| r.summary == "Ask A").unwrap();
+        assert_eq!(a.state.as_deref(), Some("owed"), "Ask A remains owed");
+        assert_eq!(a.proof.as_deref(), Some(ask_a.as_str()));
+        assert_eq!(a.answer_id, None);
+        assert_eq!(feed.ask_stats.owed_count, 1);
+
+        let b = feed.rows.iter().find(|r| r.summary == "Ask B");
+        if since_mins.is_none() {
+            let b = b.unwrap();
+            assert_eq!(b.state.as_deref(), Some("answered"));
+            assert_eq!(b.proof.as_deref(), Some(answer.as_str()));
+            assert_eq!(b.answer_id.as_deref(), Some(answer.as_str()));
+            assert_eq!(feed.ask_stats.answered_count, 1);
+        } else {
+            assert!(b.is_none());
+            assert_eq!(feed.ask_stats.answered_count, 0);
+        }
+    }
+}
+
+#[test]
+fn a_thread_only_answer_still_settles_its_ask() {
+    let fx = setup_room();
+    let lead = origin(Provider::Claude, "lead-sess-0001", &fx.repo);
+    let worker = origin(Provider::Codex, "work-sess-0002", &fx.repo);
+    join_session(&fx, &lead, Mode::Interactive, None);
+    join_session(&fx, &worker, Mode::Headless, None);
+
+    let thread = json!({"thread": "shared"});
+    publish_item(
+        &fx,
+        &worker,
+        ItemKind::Ask,
+        "Ask A",
+        thread.clone(),
+        None,
+        NOW - 120.,
+        "ask-a",
+    );
+    let answer = publish_item(
+        &fx,
+        &lead,
+        ItemKind::Answer,
+        "Answer on thread",
+        thread,
+        None,
+        NOW - 60.,
+        "answer-a",
+    );
+    let feed = collect(
+        &fx.keep,
+        Some(&fx.db),
+        &fx.room,
+        FeedOptions::default(),
+        NOW,
+    )
+    .unwrap();
+    let ask = feed.rows.iter().find(|r| r.kind == "ask").unwrap();
+    assert_eq!(ask.state.as_deref(), Some("answered"));
+    assert_eq!(ask.proof.as_deref(), Some(answer.as_str()));
+    assert_eq!(ask.answer_id.as_deref(), Some(answer.as_str()));
+    assert_eq!(feed.ask_stats.answered_count, 1);
+    assert_eq!(feed.ask_stats.owed_count, 0);
+}
+
+#[test]
+fn an_answer_parented_to_a_visible_task_still_matches_by_thread() {
+    let fx = setup_room();
+    let lead = origin(Provider::Claude, "lead-sess-0001", &fx.repo);
+    let worker = origin(Provider::Codex, "work-sess-0002", &fx.repo);
+    join_session(&fx, &lead, Mode::Interactive, None);
+    join_session(&fx, &worker, Mode::Headless, None);
+
+    let task = publish_item(
+        &fx,
+        &worker,
+        ItemKind::Task,
+        "Thread task",
+        json!({}),
+        None,
+        NOW - 180.,
+        "thread-task",
+    );
+    let thread = json!({"thread": "shared"});
+    publish_item(
+        &fx,
+        &worker,
+        ItemKind::Ask,
+        "Thread question",
+        thread.clone(),
+        None,
+        NOW - 120.,
+        "thread-ask",
+    );
+    let answer = publish_item(
+        &fx,
+        &lead,
+        ItemKind::Answer,
+        "Thread answer",
+        thread,
+        Some(task),
+        NOW - 60.,
+        "thread-answer",
+    );
+
+    let feed = collect(
+        &fx.keep,
+        Some(&fx.db),
+        &fx.room,
+        FeedOptions::default(),
+        NOW,
+    )
+    .unwrap();
+    let ask = feed.rows.iter().find(|row| row.kind == "ask").unwrap();
+    assert_eq!(ask.state.as_deref(), Some("answered"), "thread ask state");
+    assert!(
+        ask.proof.as_deref() == Some(answer.as_str()),
+        "thread answer proof"
+    );
+    assert_eq!(feed.ask_stats.answered_count, 1);
+    assert_eq!(feed.ask_stats.owed_count, 0);
+}
+
+#[test]
 fn json_output_has_stable_keys_and_parses() {
     let fx = setup_room();
     let lead = origin(Provider::Claude, "lead-sess-0001", &fx.repo);

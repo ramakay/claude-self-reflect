@@ -1,4 +1,4 @@
-use super::{room_turns, BridgeStore, Connection, PUSH_WINDOW_SECS};
+use super::{room_turns, BridgeStore, Connection, PUSH_WINDOW_SECS, ROOM_TURN_ORDER};
 use rusqlite::params;
 
 // Keep the original correlated query as an independent oracle for the production call.
@@ -14,6 +14,27 @@ const ORIGINAL_ORDER: &str =
                AND i.kind IN ('ask', 'task', 'decision', 'blocker') AND i.expires_at > ?4
          ) DESC, (t.ended_at IS NULL) DESC, t.updated_at DESC, t.id DESC
          LIMIT 50";
+
+#[test]
+fn room_turn_order_plan_has_no_correlated_subquery() -> anyhow::Result<()> {
+    let home = tempfile::tempdir()?;
+    let path = home.path().join("bridge.db");
+    let _store = BridgeStore::open(&path)?;
+    let conn = Connection::open(path)?;
+    let now = 1_000_000.;
+    let plan = conn
+        .prepare(&format!("EXPLAIN QUERY PLAN {ROOM_TURN_ORDER}"))?
+        .query_map(
+            params!["room", now - PUSH_WINDOW_SECS, "viewer", now],
+            |row| row.get::<_, String>(3),
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    assert!(
+        plan.iter().all(|step| !step.contains("CORRELATED")),
+        "room turn ordering uses a correlated subquery: {plan:?}"
+    );
+    Ok(())
+}
 
 #[test]
 fn room_turn_order_matches_correlated_query() -> anyhow::Result<()> {
