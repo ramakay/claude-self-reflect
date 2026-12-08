@@ -113,8 +113,10 @@ impl Pane {
     /// With `envs` set in the pane's environment: the seams of the tests that make its loop stick
     /// (`CSR_PANE_TEST_STICK`), or arm an alarm before a reload (`CSR_PANE_TEST_ALARM`).
     fn start_with(controlling: bool, envs: &[(&str, &str)]) -> Self {
+        Self::start_in(tempfile::tempdir().unwrap(), controlling, envs)
+    }
+    fn start_in(home: tempfile::TempDir, controlling: bool, envs: &[(&str, &str)]) -> Self {
         let spawning = SPAWN.lock().unwrap_or_else(|e| e.into_inner());
-        let home = tempfile::tempdir().unwrap();
         let (mut master, mut slave) = (0, 0);
         let mut size = libc::winsize {
             ws_row: 30,
@@ -272,6 +274,68 @@ impl Pane {
 }
 fn exists(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok()
+}
+
+#[test]
+fn queued_mouse_down_is_logged_once_and_escape_is_replayed() {
+    use std::io::Write;
+    let home = tempfile::tempdir().unwrap();
+    let data = home.path().join(".claude-self-reflect");
+    fs::create_dir(&data).unwrap();
+    rusqlite::Connection::open(data.join("csr-engine.db"))
+        .unwrap()
+        .execute_batch(include_str!("fixtures/companion/home.sql"))
+        .unwrap();
+    let mut pane = Pane::start_in(home, true, &[("CSR_COMPANION_PIXELS", "1")]);
+    let (drain, stop) = pane.master.take().unwrap();
+    stop.store(true, Ordering::Relaxed);
+    let mut tty = drain.join().unwrap();
+    let keep = pane.panes().parent().unwrap().to_owned();
+    let wait = |tty: &mut fs::File, ready: &dyn Fn() -> bool| {
+        let start = Instant::now();
+        while !ready() {
+            let _ = std::io::copy(tty, &mut std::io::sink());
+            assert!(
+                start.elapsed() < Duration::from_secs(20),
+                "pane did not answer"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let frames = || {
+        fs::read_to_string(pane.panes().join(format!("{SID}.frames.jsonl")))
+            .unwrap_or_default()
+            .lines()
+            .count()
+    };
+    let clicks = || {
+        fs::read_to_string(keep.join("pane-clicks.log"))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .collect::<Vec<_>>()
+    };
+    wait(&mut tty, &|| frames() > 0);
+    // One write queues the whole burst before the pane can draw the sheet.
+    tty.write_all(b"N\x1b[<0;4;3M\x1b").unwrap();
+    wait(&mut tty, &|| !clicks().is_empty());
+    let row = clicks().remove(0);
+    assert_eq!(row["dropped"], true, "{row}");
+    assert_eq!(row["after"], true, "{row}");
+    // The replayed Escape closes the sheet. Its frame is a barrier for the next click.
+    wait(&mut tty, &|| {
+        let log = fs::read_to_string(pane.panes().join(format!("{SID}.frames.jsonl")))
+            .unwrap_or_default();
+        log.lines()
+            .filter(|line| line.contains("\"pressed\""))
+            .count()
+            >= 3
+    });
+    tty.write_all(b"\x1b[<0;4;3M").unwrap();
+    wait(&mut tty, &|| clicks().len() == 2);
+    let row = clicks().remove(1);
+    assert_eq!(row["popup"], false, "{row}");
+    assert_eq!(row["dropped"], false, "{row}");
 }
 
 #[test]
