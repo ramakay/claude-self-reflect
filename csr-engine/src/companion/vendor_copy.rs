@@ -207,9 +207,12 @@ pub(crate) fn has_vendor_activity(s: &Value) -> bool {
             || s["said"].as_array().is_some_and(|a| !a.is_empty()))
 }
 
-/// Live bridge turns also prove a Codex or agy session is active.
+/// A session's own live bridge turns also prove it is active.
 pub(crate) fn apply_bridge_activity(c: &mut Composition, sid: &str) {
-    if paths::vendor_session(sid).is_some() && !c.bridge.turns.is_empty() {
+    let Some((_, id)) = paths::vendor_session(sid) else {
+        return;
+    };
+    if c.bridge.turns.iter().any(|turn| turn.origin_session == id) {
         c.empty_session = false;
         if c.dream.state == super::render::instrument::Batch::Empty {
             c.dream.state = super::render::instrument::Batch::Nothing;
@@ -339,6 +342,43 @@ mod tests {
             observation_text_for(&item, true, Provider::Agy),
             "GEMINI.md rule: Keep tests green · turn 4"
         );
+    }
+
+    #[test]
+    fn only_the_viewers_own_turn_hides_new_session_help() {
+        use super::super::{
+            bridge_view::BridgeTurnView,
+            render::instrument::{text_rows, Batch, Open},
+        };
+
+        for sid in ["codex:own-session", "agy:own-session"] {
+            let mut c = Composition::build(&json!({}), &json!({"id": sid}), 1.0);
+            let shows_help = |c: &Composition| {
+                text_rows(c, 100, 60, Open::default())
+                    .iter()
+                    .any(|line| line.contains("Ask about past work. CSR finds it."))
+            };
+            assert!(shows_help(&c), "fresh {sid}");
+            c.bridge.turns.push(BridgeTurnView {
+                origin_session: "peer-session".into(),
+                origin_label: "Claude".into(),
+                prompt: "A peer's prompt".into(),
+                ..BridgeTurnView::default()
+            });
+            apply_bridge_activity(&mut c, sid);
+            assert!(shows_help(&c), "peer turn for {sid}");
+            assert_eq!(c.dream.state, Batch::Empty);
+
+            c.bridge.turns.push(BridgeTurnView {
+                origin_session: "own-session".into(),
+                origin_label: "You".into(),
+                prompt: "The viewer's prompt".into(),
+                ..BridgeTurnView::default()
+            });
+            apply_bridge_activity(&mut c, sid);
+            assert!(!shows_help(&c), "own turn for {sid}");
+            assert_eq!(c.dream.state, Batch::Nothing);
+        }
     }
 
     #[test]
