@@ -166,9 +166,40 @@ pub(super) fn finish(paths: &Paths, tx: &rusqlite::Transaction<'_>, run: &Pendin
 
 struct PurgePlan {
     receipt: Receipt,
-    files: Vec<PathBuf>,
+    files: Vec<RetainedFile>,
     dirs: Vec<PathBuf>,
     manifest: PathBuf,
+}
+
+struct RetainedFile {
+    path: PathBuf,
+    old: Identity,
+    new: Identity,
+    row: MirrorRow,
+}
+
+impl RetainedFile {
+    fn verify(&self, paths: &Paths, db: &Storage) -> Result<()> {
+        let rel = &self.row.rel_path;
+        ensure!(
+            entry_identity(paths, &self.path)?.as_ref() == Some(&self.old),
+            "retained bytes differ for {}",
+            self.path.display()
+        );
+        ensure!(
+            entry_identity(paths, &paths.original(rel))?.as_ref() == Some(&self.new),
+            "public archive changed for {rel}; keeping original"
+        );
+        ensure!(
+            db.mirror_row(rel)?.as_ref() == Some(&self.row),
+            "public state row changed for {rel}; keeping original"
+        );
+        ensure!(
+            fs::metadata(&self.path)?.nlink() == 1,
+            "retained archive shares an inode"
+        );
+        Ok(())
+    }
 }
 
 fn plan_purge(paths: &Paths, db_path: &Path, db: &Storage, id: String) -> Result<PurgePlan> {
@@ -236,23 +267,17 @@ fn plan_purge(paths: &Paths, db_path: &Path, db: &Storage, id: String) -> Result
                 .remove(rel)
                 .with_context(|| format!("unrecorded backup {}", path.display()))?;
             ensure!(
-                entry_identity(paths, &path)?.as_ref() == Some(&old),
-                "retained bytes differ for {}",
-                path.display()
+                row.rel_path == rel,
+                "retained manifest row names another archive"
             );
-            ensure!(
-                entry_identity(paths, &paths.original(rel))?.as_ref() == Some(&new),
-                "public archive changed for {rel}; keeping original"
-            );
-            ensure!(
-                db.mirror_row(rel)?.as_ref() == Some(&row),
-                "public state row changed for {rel}; keeping original"
-            );
-            ensure!(
-                fs::metadata(&path)?.nlink() == 1,
-                "retained archive shares an inode"
-            );
-            plan.files.push(path);
+            let file = RetainedFile {
+                path,
+                old,
+                new,
+                row,
+            };
+            file.verify(paths, db)?;
+            plan.files.push(file);
         }
         i += 1;
     }
@@ -301,7 +326,12 @@ pub(super) fn purge(
             plan.receipt.state = State::Purging;
             db.with_connection(|conn| plan.receipt.save(conn))?;
             for file in &plan.files {
-                fs::remove_file(file)?;
+                #[cfg(test)]
+                if let Some(change) = hooks.before_unlink {
+                    change(&file.path);
+                }
+                file.verify(paths, db)?;
+                fs::remove_file(&file.path)?;
             }
             for dir in plan.dirs.iter().rev() {
                 files::sync_dir(dir)?;

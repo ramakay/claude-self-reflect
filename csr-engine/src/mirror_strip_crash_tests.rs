@@ -571,6 +571,24 @@ fn mismatched_or_missing_closed_manifest_refuses_even_with_matching_archives() {
 }
 
 #[test]
+fn purge_rechecks_bytes_at_unlink_after_all_folders_pass_preflight() {
+    let rig = Rig::new();
+    let (_, folder, _) = closed_run(&rig);
+    let hooks = Hooks {
+        before_unlink: Some(|path| fs::write(path, zstd_frame(b"intervening text\n")).unwrap()),
+        ..Hooks::default()
+    };
+    let error = purge_with_hooks(&rig.paths, &rig.database, true, &hooks).unwrap_err();
+    assert!(format!("{error:#}").contains("retained bytes differ"));
+    for rel in [FIRST, SECOND] {
+        assert!(folder.join(format!("{rel}.zst")).is_file());
+    }
+    assert!(tree(&folder)
+        .values()
+        .any(|v| v.as_ref() == Some(&zstd_frame(b"intervening text\n"))));
+}
+
+#[test]
 fn matching_closed_receipt_is_retired_only_after_durable_purge_and_retry() {
     for stop in [None, Some(Step::PurgeSynced)] {
         let rig = Rig::new();

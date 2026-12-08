@@ -3,7 +3,7 @@ use std::{
     fs,
     io::Write,
     path::{Path, PathBuf},
-    process::{Command, Output},
+    process::{Child, Command, Output, Stdio},
 };
 
 struct Cli {
@@ -49,6 +49,8 @@ impl Cli {
     fn command(&self, args: &[&str], keep: Option<&str>) -> Output {
         let mut command = Command::new(env!("CARGO_BIN_EXE_csr-engine"));
         command
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
             .env("HOME", &self.home)
             .env_remove("CSR_NO_MIRROR")
             .env_remove("CSR_MIRROR_KEEP_IMAGES")
@@ -179,4 +181,109 @@ fn mirror_strip_apply_reports_retained_original_and_purges_only_with_yes() {
     assert!(!retained.exists());
     assert_eq!(fs::read(cli.archive()).unwrap(), current);
     assert!(check(cli.command(&["strip-images"], None), 0).contains("png images: 0"));
+}
+
+#[test]
+fn live_record_on_this_store_refuses_a_different_or_unreadable_build() {
+    let cli = Cli::new();
+    cli.seed();
+    let records = cli.data.join("run");
+    let exe = csr_engine::binary_identity::FileIdentity::capture(Path::new(env!(
+        "CARGO_BIN_EXE_csr-engine"
+    )))
+    .unwrap();
+    let path = csr_engine::binary_identity::write_run_record(&records, "mcp_stdio", exe).unwrap();
+    let good = fs::read(&path).unwrap();
+    let mut old: serde_json::Value = serde_json::from_slice(&good).unwrap();
+    old["git_sha"] = serde_json::json!("older-fixture");
+    for (bytes, reason) in [
+        (serde_json::to_vec(&old).unwrap(), "different build record"),
+        (b"{".to_vec(), "unreadable build record"),
+    ] {
+        fs::write(&path, bytes).unwrap();
+        let before = snapshot(&cli.data);
+        let refused = cli.command(&["strip-images", "--apply"], None);
+        assert_eq!(refused.status.code(), Some(75));
+        let diagnostic = String::from_utf8_lossy(&refused.stderr);
+        assert!(
+            diagnostic.contains(reason) && diagnostic.contains(&std::process::id().to_string()),
+            "{diagnostic}"
+        );
+        assert_eq!(snapshot(&cli.data), before);
+    }
+    fs::write(&path, good).unwrap();
+    check(cli.command(&["strip-images", "--apply"], None), 0);
+}
+
+#[test]
+fn status_names_paused_capture_and_the_recovery_action() {
+    let cli = Cli::new();
+    cli.seed();
+    let work = cli.data.join("mirror/strip-work");
+    fs::create_dir(&work).unwrap();
+    fs::write(work.join("PENDING"), b"fixture").unwrap();
+    let mirror = cli.command(&["status"], None);
+    let global = Command::new(env!("CARGO_BIN_EXE_csr-engine"))
+        .env_clear()
+        .env("HOME", &cli.home)
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .arg("--db-path")
+        .arg(&cli.db)
+        .args(["status", "--compact"])
+        .output()
+        .unwrap();
+    for result in [mirror, global] {
+        let diagnostic = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            diagnostic
+                .lines()
+                .any(|s| s.contains("Mirror capture is paused")
+                    && s.contains("mirror strip-images --apply")
+                    && s.contains(work.to_str().unwrap())),
+            "{diagnostic}"
+        );
+    }
+}
+
+#[test]
+fn real_second_process_holding_this_database_refuses_without_changes() {
+    let cli = Cli::new();
+    cli.seed();
+    struct Running(Child);
+    impl Drop for Running {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let holder = Running(
+        Command::new("tail")
+            .args(["-n", "0", "-f"])
+            .arg(&cli.db)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !csr_engine::maintenance::other_holders(&cli.db)
+        .unwrap()
+        .iter()
+        .any(|h| h.pid == holder.0.id())
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "fixture holder never opened the temp database"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let before = snapshot(&cli.data);
+    let refused = cli.command(&["strip-images", "--apply"], None);
+    let reason = String::from_utf8_lossy(&refused.stderr);
+    assert_eq!(refused.status.code(), Some(75), "{reason}");
+    assert!(
+        reason.contains(&holder.0.id().to_string()) && reason.contains("database or WAL open"),
+        "{reason}"
+    );
+    assert_eq!(snapshot(&cli.data), before);
 }

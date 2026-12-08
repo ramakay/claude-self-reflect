@@ -274,6 +274,8 @@ struct Hooks {
     before_commit: Option<fn(&Storage, &Journal)>,
     #[cfg(test)]
     check_writers: Option<fn(&Path) -> Result<()>>,
+    #[cfg(test)]
+    before_unlink: Option<fn(&Path)>,
 }
 
 impl Hooks {
@@ -622,6 +624,7 @@ fn close(
             transcript_mirror::upsert(tx, old)?;
         }
         if resolved {
+            recovery::verify_uncommitted(paths, run)?;
             receipt::finish(paths, tx, run)?;
             tx.execute("DELETE FROM meta WHERE key = ?1", [META])?;
         }
@@ -958,16 +961,8 @@ fn apply_locked(
                     &path,
                     format!("could not build a verified replacement: {error:#}"),
                 );
-                ensure!(
-                    db.get_meta(META)?.unwrap_or_default().is_empty(),
-                    "unexpected active commit"
-                );
-                recovery::verify_uncommitted(paths, &journal.run)?;
-                match fs::remove_file(&staged) {
-                    Ok(()) => {}
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                    Err(error) => report.error(&staged, error),
-                }
+                // Keep the partial output with the run. One checked discard
+                // proves every remaining staged file before removing any.
             }
         }
     }

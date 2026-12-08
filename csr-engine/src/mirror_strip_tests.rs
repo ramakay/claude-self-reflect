@@ -428,7 +428,12 @@ fn reject_damaged_replacement(damage: bool) {
     } else {
         fs::remove_file(&staged).unwrap();
     }
-    if damage && !recovery::redundant(&rig.paths.original(FIRST), &staged).unwrap_or(false) {
+    if damage {
+        let decoded = zstd::stream::decode_all(File::open(&staged).unwrap());
+        assert!(
+            !decoded.is_ok_and(|bytes| text("first", &marker_text()).starts_with(&bytes)),
+            "fixture must contain unproven stage data"
+        );
         let before = tree(&rig.paths.root);
         let report = rig.apply();
         assert_eq!(report.exit(true), 1);

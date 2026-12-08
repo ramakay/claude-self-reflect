@@ -21,8 +21,10 @@ pub enum MirrorAction {
     /// Do not run uninstall or restore the data folder while strip-images --apply runs.
     /// Use one database per mirror root. Point all launchers at this build before applying
     /// or recovering. Keep other engine executables stopped throughout maintenance and while
-    /// PENDING exists. Renamed old executables and arbitrary old launchers are unsupported.
-    /// Use a private single-account store with no elevated or hidden access; the holder check can establish only "no visible holder".
+    /// PENDING exists. Use a private single-account store without elevated or hidden access.
+    /// A clean holder check means "no visible holder". An engine with neither an open handle
+    /// on this database or WAL nor a run record here is invisible to the check. If it changes
+    /// a planned archive, recovery keeps ambiguous text for manual inspection.
     StripImages {
         /// Replace verified transcripts and keep hard-linked copies of the originals.
         #[arg(long, conflicts_with = "purge_old")]
