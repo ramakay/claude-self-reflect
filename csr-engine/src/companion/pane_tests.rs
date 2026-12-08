@@ -65,7 +65,7 @@ fn test_log_marks_go_before_keys_do() {
     );
 }
 
-fn quiet_pane() -> (tempfile::TempDir, Pane) {
+pub(super) fn quiet_pane() -> (tempfile::TempDir, Pane) {
     use clap::Parser;
     #[derive(Parser)]
     struct T {

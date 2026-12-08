@@ -1117,7 +1117,15 @@ pub fn watch(paths: Paths, args: &PaneArgs) -> anyhow::Result<()> {
                         due: now,
                         failures: 0,
                     };
+                    let marker = kitty::SYNC_OFF.as_bytes();
+                    let synced = output.ends_with(marker);
+                    if synced {
+                        output.truncate(output.len() - marker.len());
+                    }
                     output.extend_from_slice(card.card(cols as usize, now).as_bytes());
+                    if synced {
+                        output.extend_from_slice(marker);
+                    }
                     drawn = None;
                 }
                 let mut stdout = io::stdout().lock();

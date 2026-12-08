@@ -735,7 +735,6 @@ impl Pane {
             bridge.offer_summary = offer
                 .as_ref()
                 .map(|o| format!("Handoff needs you · {}", o.summary));
-            self.bridge_offer = offer;
             refresh_setup_notice(&self.paths.keep, &mut self.bridge_notice, now);
             if let Some((msg, _)) = &self.bridge_notice {
                 composition.notice = Some(msg.clone());
@@ -752,11 +751,6 @@ impl Pane {
             );
             super::vendor_copy::attach_observed_age(&mut bridge, &composition, now);
             attach_running_tool(&mut bridge, &self.sid, &s["active_tool"]);
-            self.waiting = bridge
-                .card
-                .first_waiting()
-                .filter(|_| !super::render::bridge_card::compact(&bridge));
-            self.bridge_turn_keys = bridge.turns.iter().map(|turn| turn.popup_index).collect();
             composition.bridge_items = super::bridge_view::popup_items_stub_for(&bridge);
             composition.bridge = bridge;
             super::vendor_copy::apply_bridge_activity(&mut composition, &self.sid);
@@ -765,7 +759,7 @@ impl Pane {
                 self.composition = Some(composition);
                 return vec![];
             }
-            return self.bridge_frame(&composition, cols, rows);
+            return self.bridge_frame(&composition, offer, cols, rows);
         }
         let cards_on = self.pixels && self.cards;
         let cell = super::render::kitty::cell_size();
@@ -1013,6 +1007,7 @@ impl Pane {
     ) -> Vec<String> {
         use super::render::{instrument, raster, text, text_cards};
         self.instrument_metrics = None;
+        self.set_bridge_keys(&composition.bridge);
         self.bridge_actions.refresh(&composition.bridge_items);
         self.obs_lines = [
             ObsCard::Confusing,

@@ -40,6 +40,33 @@ fn fixture() -> Composition {
     c
 }
 
+#[test]
+fn click_during_arrival_opens_the_observation_in_the_displayed_picture() {
+    use crate::companion::render::observation::ObsCard;
+    let (_home, mut pane) = super::super::tests::quiet_pane();
+    kitty::set_cell_override(Some(CELL));
+    pane.pixels = true;
+    pane.cards = true;
+    let mut c = fixture();
+    c.confusing = vec![json!({"line": "original observation"})];
+    pane.bridge_frame(&c, None, 35, 90);
+    let row = pane
+        .act_row("observe:0:0")
+        .expect("original observation row");
+    let picture = pane.placed.clone();
+    c.now += 1.;
+    c.bridge.card.nodes[0].event_id = Some("new-event".into());
+    c.confusing.insert(0, json!({"line": "new neighbour"}));
+    pane.bridge_frame(&c, None, 35, 90);
+    assert!(!pane.arrival_overlays().is_empty());
+    assert_eq!(pane.placed, picture);
+    assert!(pane.click(row, 2, c.now));
+    let opened = pane.popup.unwrap();
+    assert_eq!(opened.card, ObsCard::Confusing);
+    assert_eq!(opened.line, "original observation");
+    kitty::set_cell_override(None);
+}
+
 fn pixels(placement: &Placement) -> RgbaImage {
     image::load_from_memory(&placement.png)
         .unwrap()
