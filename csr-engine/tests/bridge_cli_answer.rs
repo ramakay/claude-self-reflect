@@ -118,9 +118,8 @@ fn cli_answer_matches_by_thread_when_its_parent_is_missing() {
     )
     .unwrap();
     let ask = feed.rows.iter().find(|row| row.kind == "ask").unwrap();
-    assert_eq!(
-        ask.state.as_deref(),
-        Some("answered"),
+    assert!(
+        ask.state.as_deref() == Some("answered"),
         "CLI thread ask state"
     );
     assert!(ask.proof.as_deref() == Some(answer_id), "CLI answer proof");

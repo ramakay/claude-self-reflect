@@ -633,7 +633,6 @@ fn print_pane_frames_for_review() {
         .expect("CTX line in text frame");
     assert!(
         ctx_start - left_start <= 2,
-        "Left line wrapped to {} rows (expected <= 2)",
-        ctx_start - left_start
+        "left quota line exceeds the row limit"
     );
 }

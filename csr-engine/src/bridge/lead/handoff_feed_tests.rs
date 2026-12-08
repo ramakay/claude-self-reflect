@@ -73,7 +73,10 @@ fn a_numbered_answer_from_the_new_lead_settles_its_ask() {
     )
     .unwrap();
     let ask = feed.rows.iter().find(|row| row.kind == "ask").unwrap();
-    assert_eq!(ask.state.as_deref(), Some("answered"), "numbered ask state");
+    assert!(
+        ask.state.as_deref() == Some("answered"),
+        "handoff answer state"
+    );
     assert!(
         ask.proof.as_deref() == Some(answer.as_str()),
         "answer proof"

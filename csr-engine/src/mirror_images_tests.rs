@@ -74,10 +74,19 @@ fn test_1_claude_image_block_keeps_structure_and_replaces_data() {
     let out_str = std::str::from_utf8(&stripped).expect("utf-8 output");
     let parsed: Value = serde_json::from_str(out_str).expect("valid JSON");
     let block = &parsed["message"]["content"][1];
-    assert_eq!(block["type"], "image");
-    assert_eq!(block["source"]["type"], "base64");
-    assert_eq!(block["source"]["media_type"], "image/png");
-    assert_eq!(block["source"]["data"], expected_marker("png", &png));
+    assert!(block["type"] == "image", "mirrored image content");
+    assert!(
+        block["source"]["type"] == "base64",
+        "mirrored image content"
+    );
+    assert!(
+        block["source"]["media_type"] == "image/png",
+        "mirrored image content"
+    );
+    assert!(
+        block["source"]["data"] == expected_marker("png", &png),
+        "mirrored image content"
+    );
 
     // Additional supported formats: GIF and WebP, while RIFF+WAVE is ignored.
     let gif = large_gif(GIF, 1400);
@@ -91,9 +100,15 @@ fn test_1_claude_image_block_keeps_structure_and_replaces_data() {
     .to_string();
     let extra_stripped = strip_line(extra_line.as_bytes());
     let extra_parsed: Value = serde_json::from_slice(&extra_stripped).expect("valid JSON");
-    assert_eq!(extra_parsed["gif"], expected_marker("gif", &gif));
-    assert_eq!(extra_parsed["webp"], expected_marker("webp", &webp));
-    assert_eq!(extra_parsed["wave"], wave);
+    assert!(
+        extra_parsed["gif"] == expected_marker("gif", &gif),
+        "mirrored image content"
+    );
+    assert!(
+        extra_parsed["webp"] == expected_marker("webp", &webp),
+        "mirrored image content"
+    );
+    assert!(extra_parsed["wave"] == wave, "mirrored image content");
 }
 
 #[test]
@@ -124,11 +139,15 @@ fn test_2_codex_stringified_tool_output_jpeg_preserves_outer_and_inner_json() {
         .expect("inner tool output stays a JSON string");
     let inner_parsed: Value =
         serde_json::from_str(inner_str).expect("inner string parses as JSON after one unescape");
-    assert_eq!(inner_parsed["status"], "ok");
-    assert_eq!(inner_parsed["note"], "captured viewport");
-    assert_eq!(
-        inner_parsed["screenshot"],
-        format!("data:image/jpeg;base64,{}", expected_marker("jpeg", &jpeg))
+    assert!(inner_parsed["status"] == "ok", "mirrored image content");
+    assert!(
+        inner_parsed["note"] == "captured viewport",
+        "mirrored image content"
+    );
+    assert!(
+        inner_parsed["screenshot"]
+            == format!("data:image/jpeg;base64,{}", expected_marker("jpeg", &jpeg)),
+        "mirrored image content"
     );
 }
 
@@ -156,7 +175,10 @@ fn test_4_short_run_1023_and_prefix_mention_unchanged() {
     let line_1023 = json!({"data": short_png}).to_string();
     let out_1023 = strip_line(line_1023.as_bytes());
     assert!(matches!(out_1023, Cow::Borrowed(_)));
-    assert_eq!(out_1023.as_ref(), line_1023.as_bytes());
+    assert!(
+        out_1023.as_ref() == line_1023.as_bytes(),
+        "mirrored image content"
+    );
 
     let exact_padded = make_png(1024);
     assert_eq!(exact_padded.len(), 1024);
@@ -164,7 +186,10 @@ fn test_4_short_run_1023_and_prefix_mention_unchanged() {
     let line_1024 = json!({"data": exact_padded}).to_string();
     let out_1024 = strip_line(line_1024.as_bytes());
     let parsed_1024: Value = serde_json::from_slice(&out_1024).unwrap();
-    assert_eq!(parsed_1024["data"], expected_marker("png", &exact_padded));
+    assert!(
+        parsed_1024["data"] == expected_marker("png", &exact_padded),
+        "mirrored image content"
+    );
 
     let mention = json!({"text": "PNG files start with iVBORw0KGgo in base64"}).to_string();
     let out_mention = strip_line(mention.as_bytes());
@@ -186,7 +211,7 @@ fn test_5_idempotent() {
     assert!(matches!(once, Cow::Owned(_)));
     let twice = strip_line(once.as_ref());
     assert!(matches!(twice, Cow::Borrowed(_)));
-    assert_eq!(twice.as_ref(), once.as_ref());
+    assert!(twice.as_ref() == once.as_ref(), "mirrored image content");
 }
 
 #[test]
@@ -216,7 +241,10 @@ fn test_6_google_api_key_pattern_in_image_not_redacted_through_scrub_lines() {
     let expected = expected_marker("png", &payload);
     assert!(text.contains(&expected), "image marker missing");
     let parsed: Value = serde_json::from_str(text.trim_end()).expect("valid JSON");
-    assert_eq!(parsed["message"]["content"][0]["source"]["data"], expected);
+    assert!(
+        parsed["message"]["content"][0]["source"]["data"] == expected,
+        "mirrored image content"
+    );
 }
 
 #[test]
@@ -247,9 +275,9 @@ fn test_7_real_secret_outside_image_on_same_line_is_redacted() {
     assert!(text.contains("[secret redacted: github_token]"));
     assert!(text.contains("[secret redacted: google_api_key]"));
     let parsed: Value = serde_json::from_str(text.trim_end()).expect("valid JSON");
-    assert_eq!(
-        parsed["message"]["content"][1]["source"]["data"],
-        expected_marker("png", &png)
+    assert!(
+        parsed["message"]["content"][1]["source"]["data"] == expected_marker("png", &png),
+        "mirrored image content"
     );
 }
 
@@ -289,7 +317,7 @@ fn test_8_kill_switch_restores_10_1_4_behavior() {
     legacy.push(b'\n');
 
     let scrubbed = crate::mirror::scrub_lines(&batch);
-    assert_eq!(scrubbed, legacy);
+    assert!(scrubbed == legacy, "mirrored image content");
     let legacy_text = std::str::from_utf8(&scrubbed).expect("utf-8");
     assert!(legacy_text.contains("[secret redacted: google_api_key]"));
     assert!(!legacy_text.contains("[image omitted by Self-Reflect:"));
@@ -314,17 +342,17 @@ fn test_9_three_mixed_images_in_one_line() {
 
     let stripped = strip_line(line.as_bytes());
     let parsed: Value = serde_json::from_slice(&stripped).expect("valid JSON");
-    assert_eq!(
-        parsed["message"]["content"][0]["source"]["data"],
-        expected_marker("png", &png1)
+    assert!(
+        parsed["message"]["content"][0]["source"]["data"] == expected_marker("png", &png1),
+        "mirrored image content"
     );
-    assert_eq!(
-        parsed["message"]["content"][1]["source"]["data"],
-        expected_marker("jpeg", &jpeg)
+    assert!(
+        parsed["message"]["content"][1]["source"]["data"] == expected_marker("jpeg", &jpeg),
+        "mirrored image content"
     );
-    assert_eq!(
-        parsed["message"]["content"][2]["source"]["data"],
-        expected_marker("png", &png2)
+    assert!(
+        parsed["message"]["content"][2]["source"]["data"] == expected_marker("png", &png2),
+        "mirrored image content"
     );
 }
 
@@ -354,7 +382,7 @@ fn test_10_five_mb_line_with_images_is_fast() {
     );
     assert!(
         elapsed < Duration::from_secs(2),
-        "5 MiB strip took {elapsed:?}"
+        "large image strip exceeded the time limit"
     );
     let parsed: Value = serde_json::from_slice(&stripped).expect("valid JSON");
     assert_eq!(parsed["images"].as_array().unwrap().len(), 5);
@@ -430,21 +458,30 @@ fn test_11_generated_valid_json_lines_stay_valid_json() {
 
         let stripped = strip_line(raw.as_bytes());
         let parsed: Value = serde_json::from_slice(&stripped)
-            .unwrap_or_else(|e| panic!("case {case} produced invalid JSON: {e}"));
+            .unwrap_or_else(|_| panic!("image stripping produced invalid JSON"));
         assert_eq!(parsed["case"], case);
         if let Some(format) = format {
             let expected = expected_marker(format, &payload);
             let content = &parsed["message"]["content"];
-            assert_eq!(content[1]["source"]["data"], expected, "case {case}");
+            assert!(
+                content[1]["source"]["data"] == expected,
+                "mirrored image content"
+            );
             let inner: Value = serde_json::from_str(content[2]["content"].as_str().unwrap())
                 .expect("valid nested JSON after replacement");
-            assert_eq!(inner["img"], expected, "nested case {case}");
+            assert!(inner["img"] == expected, "mirrored image content");
         } else {
-            assert_eq!(stripped.as_ref(), raw.as_bytes(), "case {case}");
+            assert!(
+                stripped.as_ref() == raw.as_bytes(),
+                "mirrored image content"
+            );
         }
 
         let twice = strip_line(&stripped);
-        assert_eq!(twice.as_ref(), stripped.as_ref());
+        assert!(
+            twice.as_ref() == stripped.as_ref(),
+            "mirrored image content"
+        );
     }
 
     // Raw JSON with an escaped forward slash `\/9j/...` (odd backslash count)
@@ -491,9 +528,9 @@ fn agent_transcripts_write_mirror_row_strips_codex_image_before_scrub() {
         .as_str()
         .expect("inner JSON string");
     let parsed_inner: Value = serde_json::from_str(inner_str).expect("valid inner JSON");
-    assert_eq!(
-        parsed_inner["image"],
-        format!("data:image/jpeg;base64,{expected}")
+    assert!(
+        parsed_inner["image"] == format!("data:image/jpeg;base64,{expected}"),
+        "mirrored image content"
     );
 }
 
@@ -502,14 +539,20 @@ fn backslash_preceded_image_run_comes_back_unchanged_and_borrowed() {
     let single_slash = format!(r#"{{"img":"\{}"}}"#, make_jpeg(1200));
     let out_single = strip_line(single_slash.as_bytes());
     assert!(matches!(out_single, Cow::Borrowed(_)));
-    assert_eq!(out_single.as_ref(), single_slash.as_bytes());
+    assert!(
+        out_single.as_ref() == single_slash.as_bytes(),
+        "mirrored image content"
+    );
     assert!(serde_json::from_slice::<Value>(&out_single).is_ok());
 
     let inner = format!(r#"{{"img":"\{}"}}"#, make_jpeg(1200));
     let double_escaped_nested = json!({"inner": inner}).to_string();
     let out_nested = strip_line(double_escaped_nested.as_bytes());
     assert!(matches!(out_nested, Cow::Borrowed(_)));
-    assert_eq!(out_nested.as_ref(), double_escaped_nested.as_bytes());
+    assert!(
+        out_nested.as_ref() == double_escaped_nested.as_bytes(),
+        "mirrored image content"
+    );
     let outer_parsed: Value = serde_json::from_slice(&out_nested).expect("valid outer JSON");
     let inner_str = outer_parsed["inner"].as_str().expect("inner JSON string");
     assert!(serde_json::from_str::<Value>(inner_str).is_ok());
@@ -517,7 +560,10 @@ fn backslash_preceded_image_run_comes_back_unchanged_and_borrowed() {
     let double_backslash = format!(r#"{{"img":"\\{}"}}"#, make_png(1200));
     let out_double = strip_line(double_backslash.as_bytes());
     assert!(matches!(out_double, Cow::Borrowed(_)));
-    assert_eq!(out_double.as_ref(), double_backslash.as_bytes());
+    assert!(
+        out_double.as_ref() == double_backslash.as_bytes(),
+        "mirrored image content"
+    );
     assert!(serde_json::from_slice::<Value>(&out_double).is_ok());
 }
 
@@ -554,7 +600,10 @@ fn padded_one_pixel_images_use_the_existing_marker() {
         ("webp", make_webp(1200)),
     ] {
         let marker = expected_marker(format, &payload);
-        assert_eq!(strip_line(payload.as_bytes()).as_ref(), marker.as_bytes());
+        assert!(
+            strip_line(payload.as_bytes()).as_ref() == marker.as_bytes(),
+            "mirrored image content"
+        );
     }
 }
 
@@ -596,11 +645,9 @@ fn jpeg_first_segments_require_a_complete_image() {
     ] {
         let mut bytes = jpeg_with_comments(&first, 900);
         let run = STANDARD.encode(&bytes);
-        assert_eq!(
-            strip_line(run.as_bytes()).as_ref(),
-            expected_marker("jpeg", &run).as_bytes(),
-            "first marker FF {:02X}",
-            first[3]
+        assert!(
+            strip_line(run.as_bytes()).as_ref() == expected_marker("jpeg", &run).as_bytes(),
+            "mirrored image content"
         );
         assert_borrowed_run(&STANDARD.encode(&bytes[..bytes.len() - 1]));
         bytes.push(0);
@@ -619,9 +666,9 @@ fn jpeg_app_length_must_land_on_the_next_marker() {
     ] {
         let mut bytes = jpeg_with_comments(&one_pixel_jpeg_with_segment(marker, data), 900);
         let payload = STANDARD.encode(&bytes);
-        assert_eq!(
-            strip_line(payload.as_bytes()).as_ref(),
-            expected_marker("jpeg", &payload).as_bytes()
+        assert!(
+            strip_line(payload.as_bytes()).as_ref() == expected_marker("jpeg", &payload).as_bytes(),
+            "mirrored image content"
         );
         bytes[4..6].copy_from_slice(&(min_len - 1).to_be_bytes());
         assert_borrowed_run(&STANDARD.encode(bytes));
@@ -630,9 +677,9 @@ fn jpeg_app_length_must_land_on_the_next_marker() {
         let prefix = &data[..usize::from(min_len - 3)];
         let short = one_pixel_jpeg_with_segment(marker, prefix);
         let run = STANDARD.encode(jpeg_with_comments(&short, 900));
-        assert_eq!(
-            strip_line(run.as_bytes()).as_ref(),
-            expected_marker("jpeg", &run).as_bytes()
+        assert!(
+            strip_line(run.as_bytes()).as_ref() == expected_marker("jpeg", &run).as_bytes(),
+            "mirrored image content"
         );
     }
 }
@@ -656,13 +703,16 @@ fn incomplete_runs_from_transcripts_stay_borrowed() {
                 .then_some(i)
         })
         .collect();
-    assert!(replaced.is_empty(), "replaced examples {replaced:?}");
+    assert!(
+        replaced.is_empty(),
+        "incomplete examples must remain intact"
+    );
 }
 
 fn check_complete_and_damaged(format: &str, run: String, length_byte: usize) {
-    assert_eq!(
-        strip_line(run.as_bytes()).as_ref(),
-        expected_marker(format, &run).as_bytes()
+    assert!(
+        strip_line(run.as_bytes()).as_ref() == expected_marker(format, &run).as_bytes(),
+        "mirrored image content"
     );
     let mut bytes = STANDARD.decode(&run).unwrap();
     let truncated = STANDARD.encode(&bytes[..bytes.len() - 10]);
@@ -687,7 +737,7 @@ fn check_complete_and_damaged(format: &str, run: String, length_byte: usize) {
             replaced.push(case);
         }
     }
-    assert!(replaced.is_empty(), "{format} replaced {replaced:?}");
+    assert!(replaced.is_empty(), "damaged images must remain intact");
 }
 
 #[test]

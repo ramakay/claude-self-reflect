@@ -377,24 +377,34 @@ mod tests {
 
         let after_first = std::fs::read_to_string(&settings).unwrap();
         let parsed: Value = serde_json::from_str(&after_first).unwrap();
-        assert_eq!(parsed["theme"], json!("dark"));
-        assert_eq!(parsed["permissions"]["deny"], json!(["mcp(other/danger)"]));
-        assert_eq!(parsed["permissions"]["ask"], json!(["command(rm)"]));
-        assert_eq!(
-            parsed["permissions"]["allow"],
-            json!([
-                "command(git)",
-                "mcp(claude-self-reflect/csr_bridge_pull)",
-                "mcp(claude-self-reflect/csr_bridge_publish)",
-                "mcp(claude-self-reflect/csr_bridge_ack)"
-            ])
+        assert!(parsed["theme"] == json!("dark"), "agy settings");
+        assert!(
+            parsed["permissions"]["deny"] == json!(["mcp(other/danger)"]),
+            "agy settings"
+        );
+        assert!(
+            parsed["permissions"]["ask"] == json!(["command(rm)"]),
+            "agy settings"
+        );
+        assert!(
+            parsed["permissions"]["allow"]
+                == json!([
+                    "command(git)",
+                    "mcp(claude-self-reflect/csr_bridge_pull)",
+                    "mcp(claude-self-reflect/csr_bridge_publish)",
+                    "mcp(claude-self-reflect/csr_bridge_ack)"
+                ]),
+            "agy settings"
         );
 
         let second = install_into(home, bin).unwrap();
         assert!(!second.hooks_changed);
         assert!(!second.mcp_changed);
         assert!(!second.permissions_changed);
-        assert_eq!(std::fs::read_to_string(&settings).unwrap(), after_first);
+        assert!(
+            std::fs::read_to_string(&settings).unwrap() == after_first,
+            "agy settings"
+        );
         assert_eq!(settings_backup_count(settings.parent().unwrap()), 1);
     }
 
@@ -423,7 +433,7 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(&target).unwrap()).unwrap();
         let rules = updated["permissions"]["allow"].as_array().unwrap();
         assert_eq!(rules.len(), 4);
-        assert_eq!(rules[0], "command(git)");
+        assert!(rules[0] == "command(git)", "agy settings");
         for rule in AGY_BRIDGE_ALLOW_RULES {
             assert!(rules.contains(&json!(rule)));
         }
@@ -449,6 +459,9 @@ mod tests {
         let rep = install_into(home, Path::new("/Users/dev/.local/bin/csr-engine")).unwrap();
         assert!(!rep.mcp_changed);
         assert!(!rep.permissions_changed);
-        assert_eq!(std::fs::read_to_string(&settings).unwrap(), raw_settings);
+        assert!(
+            std::fs::read_to_string(&settings).unwrap() == raw_settings,
+            "agy settings"
+        );
     }
 }

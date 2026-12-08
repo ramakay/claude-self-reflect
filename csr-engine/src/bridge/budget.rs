@@ -403,9 +403,9 @@ max_live = 1
         let keep = keep_with_reading(NOW - 7200., 0.6, NOW - 60.);
         let err =
             baseline_reading(keep.path(), AGY_GEMINI, DEFAULT_MAX_AGE_SECS, NOW, true).unwrap_err();
-        assert_eq!(
-            err.to_string(),
-            format!("budget baseline unavailable for {AGY_GEMINI}")
+        assert!(
+            err.to_string() == format!("budget baseline unavailable for {AGY_GEMINI}"),
+            "quota gate result"
         );
     }
 
@@ -423,9 +423,9 @@ max_live = 1
         let keep = tempfile::tempdir().unwrap();
         let err =
             baseline_reading(keep.path(), AGY_GEMINI, DEFAULT_MAX_AGE_SECS, NOW, true).unwrap_err();
-        assert_eq!(
-            err.to_string(),
-            format!("budget baseline unavailable for {AGY_GEMINI}")
+        assert!(
+            err.to_string() == format!("budget baseline unavailable for {AGY_GEMINI}"),
+            "quota gate result"
         );
     }
 
@@ -434,9 +434,9 @@ max_live = 1
         let old_keep = keep_with_optional_reset(NOW - 7200., 0.6, None);
         let err = baseline_reading(old_keep.path(), AGY_GEMINI, DEFAULT_MAX_AGE_SECS, NOW, true)
             .unwrap_err();
-        assert_eq!(
-            err.to_string(),
-            format!("budget baseline unavailable for {AGY_GEMINI}")
+        assert!(
+            err.to_string() == format!("budget baseline unavailable for {AGY_GEMINI}"),
+            "quota gate result"
         );
 
         let fresh_keep = keep_with_optional_reset(NOW - 600., 0.6, None);
@@ -523,12 +523,9 @@ group = "Gemini Models""#,
                 NOW,
             )
             .unwrap_err();
-        assert_eq!(
-            err.to_string(),
-            format!(
+        assert!(err.to_string() == format!(
                 "budget baseline unavailable for {AGY_GEMINI}: the newest reading is 120 min old and no usage gate confirmed the meter"
-            )
-        );
+            ), "quota gate result");
     }
 
     #[test]
@@ -563,12 +560,9 @@ group = "Gemini Models""#,
                     NOW,
                 )
                 .unwrap_err();
-            assert_eq!(
-                err.to_string(),
-                format!(
+            assert!(err.to_string() == format!(
                     "budget baseline unavailable for {AGY_GEMINI}: the newest reading is 120 min old and no usage gate confirmed the meter"
-                )
-            );
+                ), "quota gate result");
         }
     }
 
@@ -700,10 +694,7 @@ group = "Codex""#,
                 &[cmd_reading("codex-quota", false, "gate unknown")],
             )
             .unwrap_err();
-        assert_eq!(
-            err.to_string(),
-            "budget baseline unavailable for Codex: the newest reading is 120 min old and no usage gate confirmed the meter"
-        );
+        assert!(err.to_string() == "budget baseline unavailable for Codex: the newest reading is 120 min old and no usage gate confirmed the meter", "quota gate result");
 
         write_rollout(None);
         let mut missing_reset_budget = Budget::new(10.);
@@ -717,7 +708,10 @@ group = "Codex""#,
                 &[cmd_reading("codex-quota", false, "40% used")],
             )
             .unwrap_err();
-        assert_eq!(err.to_string(), "budget baseline unavailable for Codex");
+        assert!(
+            err.to_string() == "budget baseline unavailable for Codex",
+            "quota gate result"
+        );
     }
 
     #[test]
@@ -748,12 +742,9 @@ when = ["before"]"#,
                 NOW,
             )
             .unwrap_err();
-        assert_eq!(
-            err.to_string(),
-            format!(
+        assert!(err.to_string() == format!(
                 "budget baseline unavailable for {AGY_GEMINI}: the newest reading is 120 min old and no usage gate confirmed the meter"
-            )
-        );
+            ), "quota gate result");
     }
 
     #[test]
@@ -792,12 +783,9 @@ when = ["before"]"#,
                 NOW,
             )
             .unwrap_err();
-        assert_eq!(
-            err.to_string(),
-            format!(
+        assert!(err.to_string() == format!(
                 "budget baseline unavailable for {AGY_GEMINI}: the newest reading is 120 min old and no usage gate confirmed the meter"
-            )
-        );
+            ), "quota gate result");
     }
 
     #[test]
@@ -836,16 +824,18 @@ when = ["before"]
             write_bridge(&format!("group = \"{expected}\""));
             let resolved = super::super::config::load(keep.path(), repo.path()).unwrap();
             match &resolved.config.gates["codex-quota"] {
-                Gate::Command { group, .. } => assert_eq!(group.as_deref(), Some(expected)),
-                other => panic!("expected command gate, got {other:?}"),
+                Gate::Command { group, .. } => {
+                    assert!(group.as_deref() == Some(expected), "quota gate result")
+                }
+                _ => panic!("expected a command gate"),
             }
         }
 
         write_bridge("");
         let resolved = super::super::config::load(keep.path(), repo.path()).unwrap();
         match &resolved.config.gates["codex-quota"] {
-            Gate::Command { group, .. } => assert_eq!(*group, None),
-            other => panic!("expected command gate, got {other:?}"),
+            Gate::Command { group, .. } => assert!(group.is_none(), "quota gate result"),
+            _ => panic!("expected a command gate"),
         }
 
         for bad in ["bogus", "codex"] {
@@ -856,7 +846,7 @@ when = ["before"]
                 .to_string();
             assert!(
                 err.contains("gates.codex-quota.group") && err.contains("expected one of"),
-                "unexpected error for {bad}: {err}"
+                "invalid group should identify the gate and allowed values"
             );
         }
     }
@@ -907,12 +897,9 @@ group = "Gemini Models""#,
                     NOW,
                 )
                 .unwrap_err();
-            assert_eq!(
-                err.to_string(),
-                format!(
+            assert!(err.to_string() == format!(
                     "budget baseline unavailable for {AGY_GEMINI}: the newest reading is 120 min old and no usage gate confirmed the meter"
-                )
-            );
+                ), "quota gate result");
         }
     }
 }

@@ -570,7 +570,10 @@ max_live = 1
         let replayed = state::read(&keep, &run.id).unwrap();
         assert!(replayed.unguarded);
         let incident = replayed.guard_incident.as_ref().unwrap();
-        assert_eq!(incident.reason, "unguarded: unsupported shell invocation");
+        assert!(
+            incident.reason == "unguarded: unsupported shell invocation",
+            "guard incident reason"
+        );
         assert!(incident.published);
 
         let db = rusqlite::Connection::open(store::default_path(&keep)).unwrap();
@@ -604,7 +607,10 @@ max_live = 1
         .unwrap();
         let after_distinct = state::read(&keep, &run.id).unwrap();
         let distinct_incident = after_distinct.guard_incident.as_ref().unwrap();
-        assert_eq!(distinct_incident.reason, "unguarded: denied command gh");
+        assert!(
+            distinct_incident.reason == "unguarded: denied command gh",
+            "guard incident reason"
+        );
         assert!(distinct_incident.published);
         assert_eq!(count_blockers(), 2);
     }
@@ -645,9 +651,9 @@ max_live = 1
         let sent = state::read(&keep, &run.id).unwrap();
         assert!(sent.unguarded);
         let sent_incident = sent.guard_incident.as_ref().unwrap();
-        assert_eq!(
-            sent_incident.reason,
-            "unguarded: unsupported shell invocation"
+        assert!(
+            sent_incident.reason == "unguarded: unsupported shell invocation",
+            "guard incident reason"
         );
         assert!(sent_incident.published);
 
@@ -677,9 +683,9 @@ max_live = 1
         let replayed = state::read(&keep, &run.id).unwrap();
         assert!(replayed.unguarded);
         let replayed_incident = replayed.guard_incident.as_ref().unwrap();
-        assert_eq!(
-            replayed_incident.reason,
-            "unguarded: unsupported shell invocation"
+        assert!(
+            replayed_incident.reason == "unguarded: unsupported shell invocation",
+            "guard incident reason"
         );
         assert!(replayed_incident.published);
         assert_eq!(count_blockers(), 1);

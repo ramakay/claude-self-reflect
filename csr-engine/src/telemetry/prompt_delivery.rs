@@ -474,7 +474,7 @@ mod tests {
             let line = report_span(&log, now(), None, 0).recall_line(now());
             assert!(
                 line.contains(expected) && line.contains("0.500 of 7 days"),
-                "{line}"
+                "partial recall coverage and outcome counts"
             );
         }
         let week_start = now() - Duration::days(7);
@@ -502,13 +502,13 @@ mod tests {
         ]
         .join("\n");
         let week = report_span(&rows, now(), None, 0).recall_line(now());
-        assert_eq!(week, "automatic recall (7 days): 1 answered, 0 fallback, 0 undecided, 1 timed out, of 2 prompts");
+        assert!(week == "automatic recall (7 days): 1 answered, 0 fallback, 0 undecided, 1 timed out, of 2 prompts", "weekly recall summary");
         let empty = report_span("", now(), None, 0).recall_line(now());
         assert!(empty.contains("coverage unknown"));
         let line = report_span(&twelve_rows(), now(), None, 0).recall_line(now());
         assert!(
             line.contains("2 answered, 1 fallback, 2 undecided, 2 timed out, of 7"),
-            "{line}"
+            "weekly recall outcome counts"
         );
     }
 

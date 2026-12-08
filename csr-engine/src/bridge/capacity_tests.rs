@@ -59,9 +59,12 @@ fn the_line_names_the_plan_agy_and_the_api_credit() {
     let keep = keep(Some(84.), Some(0.82));
     let api = lanes(200., 0.);
     let c = read(keep.path(), Some(api.path()), None);
-    assert_eq!(
-        c.line().as_deref(),
-        Some("Left: Claude plan 16% · agy Claude/GPT 82% · agy Gemini ? · Codex ? · API $200")
+    assert!(
+        c.line().as_deref()
+            == Some(
+                "Left: Claude plan 16% · agy Claude/GPT 82% · agy Gemini ? · Codex ? · API $200"
+            ),
+        "room capacity display"
     );
     assert!(!c.api.console);
 }
@@ -70,9 +73,10 @@ fn the_line_names_the_plan_agy_and_the_api_credit() {
 fn an_unread_source_says_a_question_mark_and_nothing_read_says_nothing() {
     let keep = keep(Some(50.), None);
     let c = read(keep.path(), None, None);
-    assert_eq!(
-        c.line().as_deref(),
-        Some("Left: Claude plan 50% · agy Claude/GPT ? · agy Gemini ? · Codex ? · API ?")
+    assert!(
+        c.line().as_deref()
+            == Some("Left: Claude plan 50% · agy Claude/GPT ? · agy Gemini ? · Codex ? · API ?"),
+        "room capacity display"
     );
     let empty = tempfile::tempdir().unwrap();
     assert_eq!(read(empty.path(), None, None).line(), None);
@@ -311,15 +315,12 @@ fn all_five_pools_read_left_and_json_stays_unchanged() {
     std::fs::write(dir.path().join("agy-usage.json"), agy.to_string()).unwrap();
     let api = lanes(23.80, 0.);
     let c = read(dir.path(), Some(api.path()), None);
-    assert_eq!(
-        c.line().as_deref(),
-        Some(
+    assert!(c.line().as_deref() == Some(
             "Left: Claude plan 92% · agy Claude/GPT 82% · agy Gemini 88% · Codex 31% · API $23.80"
-        )
-    );
-    assert_eq!(
-        c.pane_line().as_deref(),
-        Some("Left: plan 92 · agyC 82 · agyG 88 · Cx 31 · API $23.80")
+        ), "room capacity display");
+    assert!(
+        c.pane_line().as_deref() == Some("Left: plan 92 · agyC 82 · agyG 88 · Cx 31 · API $23.80"),
+        "room capacity display"
     );
     let json = serde_json::to_value(c).unwrap();
     let mut keys: Vec<&str> = json
@@ -329,7 +330,7 @@ fn all_five_pools_read_left_and_json_stays_unchanged() {
         .map(String::as_str)
         .collect();
     keys.sort_unstable();
-    assert_eq!(keys, ["agy", "api", "plan"]);
+    assert!(keys == ["agy", "api", "plan"], "room capacity display");
 }
 
 #[test]

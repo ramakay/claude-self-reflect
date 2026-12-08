@@ -684,12 +684,13 @@ fn wake_addressed_verifies_idle_agy_pane_and_enforces_uniqueness_and_idle_state(
             .count(),
         1
     );
-    assert_eq!(
-        calls.last().unwrap(),
-        &format!(
-            "agent prompt wB:p1 CSR bridge item {} is pending. Pull it by ID.",
-            sent.item.id
-        )
+    assert!(
+        calls.last().unwrap()
+            == &format!(
+                "agent prompt wB:p1 CSR bridge item {} is pending. Pull it by ID.",
+                sent.item.id
+            ),
+        "pane wake session state"
     );
     drop(calls);
     assert!(db.has_pending_addressed("agy-target", 103.).unwrap());
@@ -752,16 +753,16 @@ fn agy_pre_invocation_keeps_owner_attribution_on_herdr_wake_and_hands_over_item(
 
     let (wrote_first, _) = run_pre("ordinary prompt", 0, 101.);
     assert!(wrote_first);
-    assert_eq!(
-        db.human_window(&room).unwrap(),
-        Some(("agy-peer".into(), 101.))
+    assert!(
+        db.human_window(&room).unwrap() == Some(("agy-peer".into(), 101.)),
+        "pane wake session state"
     );
 
     db.note_presence("owner", store::Mode::Interactive, true, 102.)
         .unwrap();
-    assert_eq!(
-        db.human_window(&room).unwrap(),
-        Some(("owner".into(), 102.))
+    assert!(
+        db.human_window(&room).unwrap() == Some(("owner".into(), 102.)),
+        "pane wake session state"
     );
 
     let sent = db
@@ -802,9 +803,9 @@ fn agy_pre_invocation_keeps_owner_attribution_on_herdr_wake_and_hands_over_item(
         .unwrap();
     assert!(injected.contains(&sent.item.id));
     assert!(injected.contains("[[CSR:BRIDGE]]"));
-    assert_eq!(
-        db.human_window(&room).unwrap(),
-        Some(("owner".into(), 102.))
+    assert!(
+        db.human_window(&room).unwrap() == Some(("owner".into(), 102.)),
+        "pane wake session state"
     );
     let peer_presence = store::read_presence(db.path(), &room)
         .unwrap()
@@ -822,13 +823,13 @@ fn agy_pre_invocation_keeps_owner_attribution_on_herdr_wake_and_hands_over_item(
             )?)
         })
         .unwrap();
-    assert_eq!(captured, None);
+    assert!(captured.is_none(), "pane wake session state");
 
     let (wrote_human, _) = run_pre(&format!("{wake_prompt} "), 2, 105.);
     assert!(!wrote_human);
-    assert_eq!(
-        db.human_window(&room).unwrap(),
-        Some(("agy-peer".into(), 105.))
+    assert!(
+        db.human_window(&room).unwrap() == Some(("agy-peer".into(), 105.)),
+        "pane wake session state"
     );
 }
 

@@ -497,12 +497,16 @@ fn test_fix1b_1_blocker_pane_reports_other_session_t() {
     rig.prompt_submit("codex-s", "codex-tui", &herdr, 105.);
     rig.stop("codex-s", &herdr, 106.);
 
-    assert_eq!(pane_binding::get(&rig.db, "codex-s").unwrap(), None);
-    assert_eq!(
+    assert!(
+        pane_binding::get(&rig.db, "codex-s").unwrap().is_none(),
+        "pane binding"
+    );
+    assert!(
         pane_binding::get(&rig.db, "codex-t")
             .unwrap()
-            .map(|b| b.pane_id),
-        Some("w5:p1".to_owned())
+            .map(|b| b.pane_id)
+            == Some("w5:p1".to_owned()),
+        "pane binding"
     );
 
     let ask_s = rig.publish_ask("codex-s", "ask-s", 107.);
@@ -558,12 +562,16 @@ fn test_fix1b_2_blocker_pane_has_absent_agent_session() {
     rig.prompt_submit("codex-s", "codex-tui", &herdr, 105.);
     rig.stop("codex-s", &herdr, 106.);
 
-    assert_eq!(pane_binding::get(&rig.db, "codex-s").unwrap(), None);
-    assert_eq!(
+    assert!(
+        pane_binding::get(&rig.db, "codex-s").unwrap().is_none(),
+        "pane binding"
+    );
+    assert!(
         pane_binding::get(&rig.db, "codex-t")
             .unwrap()
-            .map(|b| b.pane_id),
-        Some("w5:p1".to_owned())
+            .map(|b| b.pane_id)
+            == Some("w5:p1".to_owned()),
+        "pane binding"
     );
 
     let ask_s = rig.publish_ask("codex-s", "ask-s", 107.);
@@ -594,7 +602,10 @@ fn test_fix1b_3_absent_at_prompt_submit_reported_at_stop_binds_and_wakes() {
         )],
     );
     rig.prompt_submit("codex-s", "codex-tui", &at_start, 101.);
-    assert_eq!(pane_binding::get(&rig.db, "codex-s").unwrap(), None);
+    assert!(
+        pane_binding::get(&rig.db, "codex-s").unwrap().is_none(),
+        "pane binding"
+    );
 
     let at_stop = Fix1bHerdr::default().with(
         "one",
@@ -614,7 +625,7 @@ fn test_fix1b_3_absent_at_prompt_submit_reported_at_stop_binds_and_wakes() {
         .unwrap()
         .expect("stop with reported agent_session must bind");
     assert_eq!(binding.pane_id, "w5:p1");
-    assert_eq!(binding.terminal_title, "Session S");
+    assert!(binding.terminal_title == "Session S", "pane binding");
 
     let ask = rig.publish_ask("codex-s", "ask-3", 103.);
     assert_eq!(
@@ -697,7 +708,10 @@ fn test_fix1b_5_two_panes_reporting_same_session_do_not_bind() {
     );
     rig.prompt_submit("codex-s", "codex-tui", &same_socket, 101.);
     rig.stop("codex-s", &same_socket, 102.);
-    assert_eq!(pane_binding::get(&rig.db, "codex-s").unwrap(), None);
+    assert!(
+        pane_binding::get(&rig.db, "codex-s").unwrap().is_none(),
+        "pane binding"
+    );
     assert!(pane_binding::get(&rig.db, "codex-t").unwrap().is_some());
 
     let cross_socket = Fix1bHerdr::default()
@@ -729,7 +743,10 @@ fn test_fix1b_5_two_panes_reporting_same_session_do_not_bind() {
         );
     rig.prompt_submit("codex-s", "codex-tui", &cross_socket, 103.);
     rig.stop("codex-s", &cross_socket, 104.);
-    assert_eq!(pane_binding::get(&rig.db, "codex-s").unwrap(), None);
+    assert!(
+        pane_binding::get(&rig.db, "codex-s").unwrap().is_none(),
+        "pane binding"
+    );
     assert!(pane_binding::get(&rig.db, "codex-t").unwrap().is_some());
 }
 
@@ -780,7 +797,10 @@ fn test_fix1b_6_wrong_kind_or_wrong_agent_does_not_bind() {
         let now = 100. + idx as f64 * 5.;
         rig.prompt_submit("codex-s", "codex-tui", &herdr, now);
         rig.stop("codex-s", &herdr, now + 1.);
-        assert_eq!(pane_binding::get(&rig.db, "codex-s").unwrap(), None);
+        assert!(
+            pane_binding::get(&rig.db, "codex-s").unwrap().is_none(),
+            "pane binding"
+        );
     }
 }
 
@@ -869,7 +889,10 @@ fn test_fix1b_8_n2_failed_socket_refuses_bind_and_wake() {
 
     rig.prompt_submit("codex-s", "codex-tui", &herdr, 100.);
     rig.stop("codex-s", &herdr, 101.);
-    assert_eq!(pane_binding::get(&rig.db, "codex-s").unwrap(), None);
+    assert!(
+        pane_binding::get(&rig.db, "codex-s").unwrap().is_none(),
+        "pane binding"
+    );
 
     pane_binding::bind(
         &rig.db,
@@ -1020,18 +1043,24 @@ fn test_fix1b_10_n1_sleeping_herdr_returns_inside_budget_and_binds_nothing() {
     let elapsed_prompt = started.elapsed();
     assert!(
         elapsed_prompt < Duration::from_millis(2200),
-        "prompt-submit spent {elapsed_prompt:?} instead of respecting 1.5 s total budget"
+        "prompt-submit exceeded its time budget"
     );
-    assert_eq!(pane_binding::get(&rig.db, "codex-s").unwrap(), None);
+    assert!(
+        pane_binding::get(&rig.db, "codex-s").unwrap().is_none(),
+        "pane binding"
+    );
 
     let started_stop = Instant::now();
     rig.stop("codex-s", &slow_herdr, 102.);
     let elapsed_stop = started_stop.elapsed();
     assert!(
         elapsed_stop < Duration::from_millis(2200),
-        "stop spent {elapsed_stop:?} instead of respecting 1.5 s total budget"
+        "stop exceeded its time budget"
     );
-    assert_eq!(pane_binding::get(&rig.db, "codex-s").unwrap(), None);
+    assert!(
+        pane_binding::get(&rig.db, "codex-s").unwrap().is_none(),
+        "pane binding"
+    );
 }
 
 /// Test 11 (N4): With `CSR_NO_CODEX_PANE_BINDING=1`, prompt-submit and stop bind nothing,
@@ -1058,7 +1087,10 @@ fn test_fix1b_11_kill_switch_no_bind_no_delete_no_fallback() {
 
     rig.prompt_submit("codex-s", "codex-tui", &disabled, 100.);
     rig.stop("codex-s", &disabled, 101.);
-    assert_eq!(pane_binding::get(&rig.db, "codex-s").unwrap(), None);
+    assert!(
+        pane_binding::get(&rig.db, "codex-s").unwrap().is_none(),
+        "pane binding"
+    );
     assert!(disabled.asked.lock().unwrap().is_empty());
 
     pane_binding::bind(
@@ -1163,7 +1195,10 @@ fn test_fix1c_1_wrong_source_refuses_bind_and_wake() {
         let now = 100. + idx as f64 * 5.;
         rig.prompt_submit("codex-s", "codex-tui", &herdr, now);
         rig.stop("codex-s", &herdr, now + 1.);
-        assert_eq!(pane_binding::get(&rig.db, "codex-s").unwrap(), None);
+        assert!(
+            pane_binding::get(&rig.db, "codex-s").unwrap().is_none(),
+            "pane binding"
+        );
     }
 
     pane_binding::bind(
@@ -1226,17 +1261,19 @@ fn test_fix1c_2_two_codex_panes_same_cwd_both_wake_own_pane() {
 
     rig.stop("codex-s", &herdr, 101.);
     rig.stop("codex-t", &herdr, 102.);
-    assert_eq!(
+    assert!(
         pane_binding::get(&rig.db, "codex-s")
             .unwrap()
-            .map(|b| b.pane_id),
-        Some("w5:p1".into())
+            .map(|b| b.pane_id)
+            == Some("w5:p1".into()),
+        "pane binding"
     );
-    assert_eq!(
+    assert!(
         pane_binding::get(&rig.db, "codex-t")
             .unwrap()
-            .map(|b| b.pane_id),
-        Some("w5:p2".into())
+            .map(|b| b.pane_id)
+            == Some("w5:p2".into()),
+        "pane binding"
     );
 
     let ask_s = rig.publish_ask("codex-s", "ask-1c-2s", 103.);
@@ -1249,18 +1286,19 @@ fn test_fix1c_2_two_codex_panes_same_cwd_both_wake_own_pane() {
         wake_addressed(&rig.keep, &rig.db, &ask_t, &herdr, 104.),
         "submitted"
     );
-    assert_eq!(
-        herdr.prompts_sent(),
-        vec![
-            format!(
-                "agent prompt w5:p1 CSR bridge item {} is pending. Pull it by ID.",
-                ask_s.item.id
-            ),
-            format!(
-                "agent prompt w5:p2 CSR bridge item {} is pending. Pull it by ID.",
-                ask_t.item.id
-            ),
-        ]
+    assert!(
+        herdr.prompts_sent()
+            == vec![
+                format!(
+                    "agent prompt w5:p1 CSR bridge item {} is pending. Pull it by ID.",
+                    ask_s.item.id
+                ),
+                format!(
+                    "agent prompt w5:p2 CSR bridge item {} is pending. Pull it by ID.",
+                    ask_t.item.id
+                ),
+            ],
+        "pane binding"
     );
 }
 
@@ -1303,12 +1341,13 @@ fn test_fix1c_3_title_and_cwd_change_still_wake_bound_pane() {
         wake_addressed(&rig.keep, &rig.db, &ask, &after_move, 102.),
         "submitted"
     );
-    assert_eq!(
-        after_move.prompts_sent(),
-        vec![format!(
-            "agent prompt w5:p1 CSR bridge item {} is pending. Pull it by ID.",
-            ask.item.id
-        )]
+    assert!(
+        after_move.prompts_sent()
+            == vec![format!(
+                "agent prompt w5:p1 CSR bridge item {} is pending. Pull it by ID.",
+                ask.item.id
+            )],
+        "pane binding"
     );
 }
 
@@ -1573,18 +1612,22 @@ fn test_fix2_1_dead_socket_plus_live_codex_no_binding_submits() {
         )],
     );
 
-    assert_eq!(pane_binding::get(&rig.db, "codex-s").unwrap(), None);
+    assert!(
+        pane_binding::get(&rig.db, "codex-s").unwrap().is_none(),
+        "pane binding"
+    );
     let ask = rig.publish_ask("codex-s", "ask-fix2-1", 101.);
     assert_eq!(
         wake_addressed(&rig.keep, &rig.db, &ask, &herdr, 101.),
         "submitted"
     );
-    assert_eq!(
-        herdr.prompts_sent(),
-        vec![format!(
-            "agent prompt w5:p1 CSR bridge item {} is pending. Pull it by ID.",
-            ask.item.id
-        )]
+    assert!(
+        herdr.prompts_sent()
+            == vec![format!(
+                "agent prompt w5:p1 CSR bridge item {} is pending. Pull it by ID.",
+                ask.item.id
+            )],
+        "pane binding"
     );
 }
 
@@ -1626,12 +1669,13 @@ fn test_fix2_2_dead_socket_plus_live_codex_with_binding_submits() {
         wake_addressed(&rig.keep, &rig.db, &ask, &herdr, 101.),
         "submitted"
     );
-    assert_eq!(
-        herdr.prompts_sent(),
-        vec![format!(
-            "agent prompt w5:p1 CSR bridge item {} is pending. Pull it by ID.",
-            ask.item.id
-        )]
+    assert!(
+        herdr.prompts_sent()
+            == vec![format!(
+                "agent prompt w5:p1 CSR bridge item {} is pending. Pull it by ID.",
+                ask.item.id
+            )],
+        "pane binding"
     );
 }
 
@@ -1884,10 +1928,13 @@ fn test_fix2_6_bind_ignores_not_running_socket_and_fails_closed_on_timeout() {
         Instant::now() + HOOK_HERDR_BUDGET,
     );
     assert!(!ok);
-    assert_eq!(pane_binding::get(&rig2.db, "codex-t").unwrap(), None);
-    assert_eq!(
-        pane_binding::get(&rig2.db, "codex-existing").unwrap(),
-        Some(existing)
+    assert!(
+        pane_binding::get(&rig2.db, "codex-t").unwrap().is_none(),
+        "pane binding"
+    );
+    assert!(
+        pane_binding::get(&rig2.db, "codex-existing").unwrap() == Some(existing),
+        "pane binding"
     );
 }
 
@@ -1906,44 +1953,46 @@ fn test_fix2_7_classify_herdr_output_requires_exact_server_not_running_json() {
     };
 
     let dead_json = br#"{"id":"cli:agent:list","error":{"code":"server_not_running","message":"no herdr server is running at /tmp/x/herdr.sock"}}"#;
-    assert_eq!(
-        classify_herdr_output(&make_out(1, b"", dead_json)),
-        HerdrOutput::ServerNotRunning
+    assert!(
+        classify_herdr_output(&make_out(1, b"", dead_json)) == HerdrOutput::ServerNotRunning,
+        "pane binding"
     );
-    assert_eq!(
-        classify_herdr_output(&make_out(1, dead_json, b"")),
-        HerdrOutput::ServerNotRunning
+    assert!(
+        classify_herdr_output(&make_out(1, dead_json, b"")) == HerdrOutput::ServerNotRunning,
+        "pane binding"
     );
 
     let other_code =
         br#"{"id":"cli:agent:list","error":{"code":"protocol_mismatch","message":"server_not_running"}}"#;
-    assert_eq!(
-        classify_herdr_output(&make_out(1, b"", other_code)),
-        HerdrOutput::Failed
+    assert!(
+        classify_herdr_output(&make_out(1, b"", other_code)) == HerdrOutput::Failed,
+        "pane binding"
     );
-    assert_eq!(
-        classify_herdr_output(&make_out(1, dead_json, other_code)),
-        HerdrOutput::Failed
+    assert!(
+        classify_herdr_output(&make_out(1, dead_json, other_code)) == HerdrOutput::Failed,
+        "pane binding"
     );
-    assert_eq!(
-        classify_herdr_output(&make_out(1, b"", b"error: server_not_running")),
-        HerdrOutput::Failed
+    assert!(
+        classify_herdr_output(&make_out(1, b"", b"error: server_not_running"))
+            == HerdrOutput::Failed,
+        "pane binding"
     );
-    assert_eq!(
-        classify_herdr_output(&make_out(1, b"", &[0xff, 0xfe, 0x80, b'{'])),
-        HerdrOutput::Failed
+    assert!(
+        classify_herdr_output(&make_out(1, b"", &[0xff, 0xfe, 0x80, b'{'])) == HerdrOutput::Failed,
+        "pane binding"
     );
     let big_stderr = vec![b'x'; 1024 * 1024];
-    assert_eq!(
-        classify_herdr_output(&make_out(1, b"", &big_stderr)),
-        HerdrOutput::Failed
+    assert!(
+        classify_herdr_output(&make_out(1, b"", &big_stderr)) == HerdrOutput::Failed,
+        "pane binding"
     );
-    assert_eq!(
-        classify_herdr_output(&make_out(1, b"", b"")),
-        HerdrOutput::Failed
+    assert!(
+        classify_herdr_output(&make_out(1, b"", b"")) == HerdrOutput::Failed,
+        "pane binding"
     );
-    assert_eq!(
-        classify_herdr_output(&make_out(0, br#"{"result":{"agents":[]}}"#, b"")),
-        HerdrOutput::Ok(r#"{"result":{"agents":[]}}"#.to_owned())
+    assert!(
+        classify_herdr_output(&make_out(0, br#"{"result":{"agents":[]}}"#, b""))
+            == HerdrOutput::Ok(r#"{"result":{"agents":[]}}"#.to_owned()),
+        "pane binding"
     );
 }

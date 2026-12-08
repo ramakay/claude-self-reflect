@@ -20,14 +20,15 @@ fn four_lines_each_with_a_label_and_a_source() {
         ["Done", "Now", "Next", "Blocked"]
     );
     assert!(lines.iter().all(|l| !l.source.is_empty()));
-    assert_eq!(
-        texts(&lines),
-        [
-            "Unknown.",
-            "The session waits for your prompt.",
-            "Unknown.",
-            "Nothing blocks the work."
-        ]
+    assert!(
+        texts(&lines)
+            == [
+                "Unknown.",
+                "The session waits for your prompt.",
+                "Unknown.",
+                "Nothing blocks the work."
+            ],
+        "work sheet content"
     );
 }
 
@@ -60,7 +61,12 @@ fn done_is_the_story_claim_and_says_when_no_receipt_grounds_it() {
     assert_eq!(done.text, "The API lane bills the key, not the plan.");
     assert_eq!(done.note, "(not checked)");
     c.shifts[0]["grounded"] = json!(true);
-    assert_eq!(lines(&Facts::of(&c, &json!({}), "s", None))[0].note, "");
+    assert!(
+        lines(&Facts::of(&c, &json!({}), "s", None))[0]
+            .note
+            .is_empty(),
+        "grounded claim has no note"
+    );
 }
 
 #[test]
@@ -152,17 +158,17 @@ fn now_uses_the_sessions_provider_and_leaves_an_unidentified_session_unnamed() {
         ("other:s", json!({}), "The session"),
     ] {
         let facts = Facts::of(&c, &s, sid, None);
-        assert_eq!(
-            lines(&facts)[1].text,
-            format!("{name} waits for your prompt.")
+        assert!(
+            lines(&facts)[1].text == format!("{name} waits for your prompt."),
+            "work sheet content"
         );
         let facts = Facts {
             busy: true,
             ..facts
         };
-        assert_eq!(
-            lines(&facts)[1].text,
-            format!("{name} works on your prompt.")
+        assert!(
+            lines(&facts)[1].text == format!("{name} works on your prompt."),
+            "work sheet content"
         );
     }
 }
@@ -183,46 +189,59 @@ fn the_sheet_keeps_claudes_figures_and_uses_only_the_right_week() {
 
     let claude = sheet(&c, &json!({"transcript": true}), &paths, "s");
     assert_eq!(claude.bars[0].value, Some(500.));
-    assert_eq!(claude.bars[3].label, "\u{2212} Claude looks");
-    assert_eq!(claude.bars[3].text, "0");
-    assert_eq!(
-        claude.headline,
-        "CSR saved 400* tokens after its known costs. 2 costs are unknown."
+    assert!(
+        claude.bars[3].label == "\u{2212} Claude looks",
+        "work sheet content"
     );
-    assert_eq!(claude.rings[3].label, "of Claude's week");
+    assert!(claude.bars[3].text == "0", "work sheet content");
+    assert!(
+        claude.headline == "CSR saved 400* tokens after its known costs. 2 costs are unknown.",
+        "work sheet content"
+    );
+    assert!(
+        claude.rings[3].label == "of Claude's week",
+        "work sheet content"
+    );
 
     let codex = sheet(&c, &json!({}), &paths, "codex:s");
     assert!(codex.bars.iter().all(|bar| bar.value.is_none()));
     assert!(codex.bars[..4]
         .iter()
         .all(|bar| bar.text == "not measured for Codex"));
-    assert_eq!(
-        codex.headline,
-        "CSR measured no token costs or savings for this session."
+    assert!(
+        codex.headline == "CSR measured no token costs or savings for this session.",
+        "work sheet content"
     );
     assert_eq!(codex.rings.len(), 2);
-    assert_eq!(codex.rings[0].label, "recalls used");
-    assert_eq!(
-        codex.rings[1],
-        Ring {
-            number: "42.5%".into(),
-            label: "Codex weekly quota used".into(),
-            fill: Some(0.425),
-        }
+    assert!(codex.rings[0].label == "recalls used", "work sheet content");
+    assert!(
+        codex.rings[1]
+            == Ring {
+                number: "42.5%".into(),
+                label: "Codex weekly quota used".into(),
+                fill: Some(0.425),
+            },
+        "work sheet content"
     );
     assert!(!copy_text(&codex).contains("Claude"));
 
     let agy = sheet(&c, &json!({}), &paths, "agy:s");
     assert_eq!(agy.rings.len(), 3);
-    assert_eq!(agy.rings[1].label, "agy Gemini weekly quota used");
+    assert!(
+        agy.rings[1].label == "agy Gemini weekly quota used",
+        "work sheet content"
+    );
     assert_eq!(agy.rings[1].fill, Some(0.25));
-    assert_eq!(agy.rings[2].label, "agy Claude/GPT weekly quota used");
+    assert!(
+        agy.rings[2].label == "agy Claude/GPT weekly quota used",
+        "work sheet content"
+    );
 
     c.figure["asks"] = json!(0);
     let unknown = sheet(&c, &json!({}), &paths, "s");
     assert!(unknown.rings.is_empty());
     assert!(unknown.bars.iter().all(|bar| bar.value.is_none()));
-    assert_eq!(unknown.bars[0].text, "not measured");
+    assert!(unknown.bars[0].text == "not measured", "work sheet content");
     c.codex_week["resets_at"] = json!(NOW);
     assert!(sheet(&c, &json!({}), &paths, "codex:s").rings.is_empty());
     c.codex_week = Value::Null;
@@ -281,9 +300,9 @@ fn an_open_sheet_redraws_when_the_first_commit_count_arrives() {
         },
     );
     attach(&mut c, &paths, "codex:s", &s);
-    assert_eq!(
-        c.bridge_items[0]["stands"]["lines"][0]["text"],
-        "Checking commits."
+    assert!(
+        c.bridge_items[0]["stands"]["lines"][0]["text"] == "Checking commits.",
+        "work sheet content"
     );
     let deadline = c
         .next_change_at(open)

@@ -305,9 +305,9 @@ fn typing_peer(room: &Room, provider: Provider, at: f64) -> Origin {
         at,
         |_| true,
     );
-    assert_eq!(
-        room.db.human_window(&room.key).unwrap(),
-        Some((peer.session.clone(), at))
+    assert!(
+        room.db.human_window(&room.key).unwrap() == Some((peer.session.clone(), at)),
+        "room leadership"
     );
     peer
 }
@@ -392,7 +392,7 @@ fn factory_t4_does_not_challenge_an_idle_lead_when_a_claude_peer_types() {
         room.tick(quiet_secs);
         room.state().lead == room.lead
     });
-    assert_eq!(held, [true, true], "5-minute and 1-hour cache leases");
+    assert!(held == [true, true], "room leadership");
 }
 
 #[test]
@@ -400,7 +400,7 @@ fn factory_t4_does_not_challenge_an_idle_lead_when_a_higher_quota_codex_peer_typ
     let room = Room::new();
     let (_child, _run) = FactoryWorker::start(&room);
     cold_factory_codex_challenge(&room, 40.);
-    assert_eq!(room.state().lead, room.lead);
+    assert!(room.state().lead == room.lead, "room leadership");
 }
 
 #[test]
@@ -408,11 +408,11 @@ fn factory_t4_hold_still_yields_when_lead_quota_is_under_the_margin() {
     let room = Room::new();
     let (_child, _run) = FactoryWorker::start(&room);
     let peer = cold_factory_codex_challenge(&room, 18.);
-    assert_eq!(room.state().lead, peer);
+    assert!(room.state().lead == peer, "room leadership");
     let transfer = crate::bridge::store_lead::latest(&room.db, &room.key)
         .unwrap()
         .unwrap();
-    assert_eq!(transfer.how, "quota");
+    assert!(transfer.how == "quota", "room leadership");
 }
 
 #[test]
@@ -422,8 +422,8 @@ fn factory_hold_keeps_live_launcher_when_owner_prompts_elsewhere() {
     let term = room.state().term;
     let peer = challenge_unattended_factory(&room, &room.lead);
     let state = room.state();
-    assert_ne!(state.lead, peer);
-    assert_eq!(state.lead, room.lead);
+    assert!(state.lead != peer, "room leadership");
+    assert!(state.lead == room.lead, "room leadership");
     assert_eq!(state.term, term);
 }
 
@@ -431,7 +431,7 @@ fn factory_hold_keeps_live_launcher_when_owner_prompts_elsewhere() {
 fn factory_hold_yields_without_a_live_run() {
     let room = Room::new();
     let peer = challenge_unattended_factory(&room, &room.lead);
-    assert_eq!(room.state().lead, peer);
+    assert!(room.state().lead == peer, "room leadership");
     let transfer = crate::bridge::store_lead::latest(&room.db, &room.key)
         .unwrap()
         .unwrap();
@@ -455,7 +455,7 @@ fn factory_hold_ignores_exited_and_reused_run_pids() {
         run_state::save(&room.keep, &run).unwrap();
         assert!(!run_state::alive(&run));
         let peer = challenge_unattended_factory(&room, &room.lead);
-        assert_eq!(room.state().lead, peer, "reused PID: {reused}");
+        assert!(room.state().lead == peer, "room leadership");
     }
 }
 
@@ -488,7 +488,7 @@ fn factory_hold_keeps_a_twenty_minute_idle_launcher_eligible() {
         .iter()
         .find(|c| c.origin.as_ref() == Some(&room.lead))
         .unwrap();
-    assert_eq!(lead.filters, election::Filters::ok());
+    assert!(lead.filters == election::Filters::ok(), "room leadership");
 }
 
 #[test]
@@ -498,16 +498,16 @@ fn factory_hold_kill_switch_restores_the_transfer() {
         let room = Room::new();
         let (_child, _run) = FactoryWorker::start(&room);
         let peer = challenge_unattended_factory(&room, &room.lead);
-        assert_eq!(room.state().lead, peer);
+        assert!(room.state().lead == peer, "room leadership");
 
         let room = Room::new();
         let (_child, _run) = FactoryWorker::start(&room);
         let peer = cold_factory_codex_challenge(&room, 40.);
-        assert_eq!(room.state().lead, peer);
+        assert!(room.state().lead == peer, "room leadership");
         let transfer = crate::bridge::store_lead::latest(&room.db, &room.key)
             .unwrap()
             .unwrap();
-        assert_eq!(transfer.how, "election");
+        assert!(transfer.how == "election", "room leadership");
         assert!(transfer.reason.contains("idle 61 min"));
         return;
     }
@@ -541,11 +541,14 @@ fn factory_hold_ignores_a_live_run_from_the_previous_lead() {
     state.lead = incumbent.clone();
     save(&room.keep, &room.key, &state).unwrap();
     let routed_run = run_state::read(&room.keep, &run.id).unwrap();
-    assert_eq!(routed_run.lead, incumbent);
-    assert_eq!(launcher(&room.keep, &routed_run), room.lead);
+    assert!(routed_run.lead == incumbent, "room leadership");
+    assert!(
+        launcher(&room.keep, &routed_run) == room.lead,
+        "room leadership"
+    );
 
     let peer = challenge_unattended_factory(&room, &incumbent);
-    assert_eq!(room.state().lead, peer);
+    assert!(room.state().lead == peer, "room leadership");
 }
 
 #[test]

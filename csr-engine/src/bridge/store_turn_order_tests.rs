@@ -31,7 +31,7 @@ fn room_turn_order_plan_has_no_correlated_subquery() -> anyhow::Result<()> {
         .collect::<rusqlite::Result<Vec<_>>>()?;
     assert!(
         plan.iter().all(|step| !step.contains("CORRELATED")),
-        "room turn ordering uses a correlated subquery: {plan:?}"
+        "room turn ordering uses a correlated subquery"
     );
     Ok(())
 }
@@ -119,10 +119,13 @@ fn room_turn_order_matches_correlated_query() -> anyhow::Result<()> {
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let (turns, _) = room_turns(&conn, room, who, &[], now)?;
         let actual: Vec<_> = turns.iter().map(|turn| turn.id).collect();
-        assert_eq!(actual, expected, "room {room}, viewer {who:?}");
+        assert!(actual == expected, "room turn ordering");
         if room == "room" && who == viewer {
             assert_eq!(actual.len(), 50);
-            assert_eq!(&actual[..8], &[4, 3, 2, 1, 11, 12, 10, 67]);
+            assert!(
+                actual[..8] == [4, 3, 2, 1, 11, 12, 10, 67],
+                "room turn ordering"
+            );
         }
     }
     Ok(())

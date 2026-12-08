@@ -26,9 +26,9 @@ fn assert_preserved(rig: &Rig, row: &MirrorRow, bytes: &[u8]) {
         rig.storage.mirror_row(&row.rel_path).unwrap().as_ref(),
         Some(row)
     );
-    assert_eq!(
-        fs::read(rig.mirror().zst_path(&row.rel_path)).unwrap(),
-        bytes
+    assert!(
+        fs::read(rig.mirror().zst_path(&row.rel_path)).unwrap() == bytes,
+        "preserved transcript bytes"
     );
     let error = rig
         .storage
@@ -63,7 +63,7 @@ fn short_mirror_survives_gone_pass_and_rebuilds_when_source_returns() {
     fs::write(rig.source(NAME), &source).unwrap();
     let stats = rig.mirror().sync_pass(None);
     assert_eq!((stats.errors, stats.synced), (0, 1));
-    assert_eq!(rig.decoded(NAME), source);
+    assert!(rig.decoded(NAME) == source, "preserved transcript bytes");
     assert_eq!(rig.storage.mirror_row(REL).unwrap().unwrap().frames, 1);
 }
 
@@ -78,7 +78,10 @@ fn extra_frame_survives_gone_pass_and_is_trimmed_when_source_returns() {
 
     fs::write(rig.source(NAME), source).unwrap();
     assert_eq!(rig.mirror().sync_pass(None).errors, 0);
-    assert_eq!(fs::read(rig.zst(NAME)).unwrap(), committed);
+    assert!(
+        fs::read(rig.zst(NAME)).unwrap() == committed,
+        "preserved transcript bytes"
+    );
     assert_eq!(rig.storage.mirror_row(REL).unwrap(), Some(row));
 }
 
@@ -106,7 +109,10 @@ fn direct_seal_with_source_resets_short_file_and_seals_committed_prefix_of_long_
         (0, 0, 0)
     );
     assert!(fs::read(rig.zst(NAME)).unwrap().is_empty());
-    assert_eq!(fs::read(rig.source(NAME)).unwrap(), source);
+    assert!(
+        fs::read(rig.source(NAME)).unwrap() == source,
+        "preserved transcript bytes"
+    );
     assert_eq!(mirror.error_count(), 0);
 
     let rig = Rig::new();
@@ -120,7 +126,7 @@ fn direct_seal_with_source_resets_short_file_and_seals_committed_prefix_of_long_
     assert_eq!(sealed.source_bytes, committed.source_bytes);
     assert_eq!(sealed.tail_hash, committed.tail_hash);
     assert_eq!(sealed.zst_bytes, fs::metadata(rig.zst(NAME)).unwrap().len());
-    assert_eq!(rig.decoded(NAME), source);
+    assert!(rig.decoded(NAME) == source, "preserved transcript bytes");
     assert_eq!(mirror.error_count(), 0);
 }
 
@@ -147,7 +153,10 @@ fn direct_seal_preserves_unreadable_source_and_pending_part() {
         let stats = mirror.sync_pass(None);
         assert_eq!((stats.errors, stats.synced, stats.sealed), (1, 0, 0));
         assert_preserved(&rig, &row, &before);
-        assert_eq!(fs::read(&part).unwrap(), staged);
+        assert!(
+            fs::read(&part).unwrap() == staged,
+            "preserved transcript bytes"
+        );
     }
     fs::remove_file(&src).unwrap();
     // A socket occupies the name but cannot be opened as a transcript, even as root.
@@ -157,7 +166,10 @@ fn direct_seal_preserves_unreadable_source_and_pending_part() {
     assert!(!mirror.seal_file(REL).unwrap());
     assert_eq!(mirror.error_count(), errors + 1);
     assert_preserved(&rig, &row, &before);
-    assert_eq!(fs::read(part).unwrap(), staged);
+    assert!(
+        fs::read(part).unwrap() == staged,
+        "preserved transcript bytes"
+    );
 }
 
 #[test]
@@ -169,7 +181,10 @@ fn orphan_frame_is_kept_without_a_source_or_row() {
     let frame = compress_frame(b"only copy\n").unwrap();
     fs::write(&zst, &frame).unwrap();
     assert!(!mirror.seal_file(REL).unwrap());
-    assert_eq!(fs::read(zst).unwrap(), frame);
+    assert!(
+        fs::read(zst).unwrap() == frame,
+        "preserved transcript bytes"
+    );
     assert!(rig.storage.mirror_row(REL).unwrap().is_none());
     assert_eq!(mirror.error_count(), 1);
 }
@@ -295,10 +310,16 @@ fn projects_files_in_agent_namespaces_leave_vendor_snapshots_untouched() {
         fs::write(&source, b"snapshot\nunrelated\n").unwrap();
 
         assert_eq!(mirror.sync_pass(None), PassStats::default());
-        assert_eq!(fs::read(&zst).unwrap(), before);
+        assert!(
+            fs::read(&zst).unwrap() == before,
+            "preserved transcript bytes"
+        );
         assert_eq!(rig.storage.mirror_row(&rel).unwrap().as_ref(), Some(&row));
         assert_eq!(mirror.sync_file(&source), SyncOutcome::NotMirrored);
-        assert_eq!(fs::read(&zst).unwrap(), before);
+        assert!(
+            fs::read(&zst).unwrap() == before,
+            "preserved transcript bytes"
+        );
         assert_eq!(rig.storage.mirror_row(&rel).unwrap().as_ref(), Some(&row));
         assert_eq!(mirror.error_count(), 0);
         assert!(rig
@@ -318,9 +339,9 @@ fn projects_files_in_agent_namespaces_leave_vendor_snapshots_untouched() {
         assert_eq!(updated.zst_bytes, fs::metadata(&zst).unwrap().len());
         assert_eq!(updated.frames, 1);
         assert!(updated.sealed);
-        assert_eq!(
-            zstd::stream::decode_all(File::open(zst).unwrap()).unwrap(),
-            replacement
+        assert!(
+            zstd::stream::decode_all(File::open(zst).unwrap()).unwrap() == replacement,
+            "preserved transcript bytes"
         );
     }
 }
@@ -353,7 +374,10 @@ fn mixed_case_agent_folders_are_reserved_for_sync_and_seal() {
             io::ErrorKind::NotFound
         );
         assert!(!mirror.seal_file(rel).unwrap());
-        assert_eq!(fs::read(&zst).unwrap(), before);
+        assert!(
+            fs::read(&zst).unwrap() == before,
+            "preserved transcript bytes"
+        );
         let current_row = rig.storage.mirror_row(snapshot).unwrap();
         assert_eq!(current_row.as_ref(), Some(&row));
     }
@@ -374,7 +398,10 @@ fn direct_seal_keeps_unindexed_mirror_in_mixed_case_agent_folder() {
     let snapshot = compress_frame(b"vendor snapshot\n").unwrap();
     fs::write(&zst, &snapshot).unwrap();
     assert!(!mirror.seal_file(rel).unwrap());
-    assert_eq!(fs::read(zst).unwrap(), snapshot);
+    assert!(
+        fs::read(zst).unwrap() == snapshot,
+        "preserved transcript bytes"
+    );
     assert!(rig.storage.mirror_row(rel).unwrap().is_none());
 }
 

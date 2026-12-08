@@ -353,8 +353,14 @@ fn asks_show_answered_latency_or_owed_age_and_footer_stats() {
         .iter()
         .find(|r| r.summary == "Need schema decision")
         .unwrap();
-    assert_eq!(row1.state.as_deref(), Some("answered"));
-    assert_eq!(row1.proof.as_deref(), Some(ans1.as_str()));
+    assert!(
+        row1.state.as_deref() == Some("answered"),
+        "room feed result"
+    );
+    assert!(
+        row1.proof.as_deref() == Some(ans1.as_str()),
+        "room feed result"
+    );
     assert_eq!(row1.latency_secs, Some(30.0));
 
     let row2 = feed
@@ -362,8 +368,14 @@ fn asks_show_answered_latency_or_owed_age_and_footer_stats() {
         .iter()
         .find(|r| r.summary == "Need port number")
         .unwrap();
-    assert_eq!(row2.state.as_deref(), Some("answered"));
-    assert_eq!(row2.proof.as_deref(), Some(ans2.as_str()));
+    assert!(
+        row2.state.as_deref() == Some("answered"),
+        "room feed result"
+    );
+    assert!(
+        row2.proof.as_deref() == Some(ans2.as_str()),
+        "room feed result"
+    );
     assert_eq!(row2.latency_secs, Some(90.0));
 
     let row3 = feed
@@ -371,8 +383,11 @@ fn asks_show_answered_latency_or_owed_age_and_footer_stats() {
         .iter()
         .find(|r| r.summary == "Unanswered question")
         .unwrap();
-    assert_eq!(row3.state.as_deref(), Some("owed"));
-    assert_eq!(row3.proof.as_deref(), Some(a3.as_str()));
+    assert!(row3.state.as_deref() == Some("owed"), "room feed result");
+    assert!(
+        row3.proof.as_deref() == Some(a3.as_str()),
+        "room feed result"
+    );
     assert_eq!(row3.latency_secs, None);
 
     assert_eq!(feed.ask_stats.answered_count, 2);
@@ -440,17 +455,26 @@ fn an_answer_with_a_parent_only_settles_that_ask() {
         )
         .unwrap();
         let a = feed.rows.iter().find(|r| r.summary == "Ask A").unwrap();
-        assert_eq!(a.state.as_deref(), Some("owed"), "Ask A remains owed");
-        assert_eq!(a.proof.as_deref(), Some(ask_a.as_str()));
-        assert_eq!(a.answer_id, None);
+        assert!(a.state.as_deref() == Some("owed"), "room feed result");
+        assert!(
+            a.proof.as_deref() == Some(ask_a.as_str()),
+            "room feed result"
+        );
+        assert!(a.answer_id.is_none(), "room feed result");
         assert_eq!(feed.ask_stats.owed_count, 1);
 
         let b = feed.rows.iter().find(|r| r.summary == "Ask B");
         if since_mins.is_none() {
             let b = b.unwrap();
-            assert_eq!(b.state.as_deref(), Some("answered"));
-            assert_eq!(b.proof.as_deref(), Some(answer.as_str()));
-            assert_eq!(b.answer_id.as_deref(), Some(answer.as_str()));
+            assert!(b.state.as_deref() == Some("answered"), "room feed result");
+            assert!(
+                b.proof.as_deref() == Some(answer.as_str()),
+                "room feed result"
+            );
+            assert!(
+                b.answer_id.as_deref() == Some(answer.as_str()),
+                "room feed result"
+            );
             assert_eq!(feed.ask_stats.answered_count, 1);
         } else {
             assert!(b.is_none());
@@ -497,9 +521,15 @@ fn a_thread_only_answer_still_settles_its_ask() {
     )
     .unwrap();
     let ask = feed.rows.iter().find(|r| r.kind == "ask").unwrap();
-    assert_eq!(ask.state.as_deref(), Some("answered"));
-    assert_eq!(ask.proof.as_deref(), Some(answer.as_str()));
-    assert_eq!(ask.answer_id.as_deref(), Some(answer.as_str()));
+    assert!(ask.state.as_deref() == Some("answered"), "room feed result");
+    assert!(
+        ask.proof.as_deref() == Some(answer.as_str()),
+        "room feed result"
+    );
+    assert!(
+        ask.answer_id.as_deref() == Some(answer.as_str()),
+        "room feed result"
+    );
     assert_eq!(feed.ask_stats.answered_count, 1);
     assert_eq!(feed.ask_stats.owed_count, 0);
 }
@@ -553,7 +583,7 @@ fn an_answer_parented_to_a_visible_task_still_matches_by_thread() {
     )
     .unwrap();
     let ask = feed.rows.iter().find(|row| row.kind == "ask").unwrap();
-    assert_eq!(ask.state.as_deref(), Some("answered"), "thread ask state");
+    assert!(ask.state.as_deref() == Some("answered"), "room feed result");
     assert!(
         ask.proof.as_deref() == Some(answer.as_str()),
         "thread answer proof"
@@ -661,7 +691,7 @@ fn thread_with_non_ask_parent(kind: ItemKind) -> (Fixture, String, String) {
 
 fn assert_thread_answered(feed: &RoomFeed, answer: &str) {
     let ask = feed.rows.iter().find(|row| row.kind == "ask").unwrap();
-    assert_eq!(ask.state.as_deref(), Some("answered"), "thread ask state");
+    assert!(ask.state.as_deref() == Some("answered"), "room feed result");
     assert!(ask.proof.as_deref() == Some(answer), "thread answer proof");
     assert_eq!(feed.ask_stats.answered_count, 1);
     assert_eq!(feed.ask_stats.owed_count, 0);
@@ -728,9 +758,8 @@ fn json_output_has_stable_keys_and_parses() {
         .map(String::as_str)
         .collect();
     keys.sort_unstable();
-    assert_eq!(
-        keys,
-        [
+    assert!(
+        keys == [
             "at",
             "kind",
             "latency_secs",
@@ -742,10 +771,11 @@ fn json_output_has_stable_keys_and_parses() {
             "thread",
             "vendor",
             "who",
-        ]
+        ],
+        "room feed result"
     );
-    assert_eq!(parsed[0]["kind"], "task");
-    assert_eq!(parsed[0]["state"], "open");
+    assert!(parsed[0]["kind"] == "task", "room feed result");
+    assert!(parsed[0]["state"] == "open", "room feed result");
 }
 
 #[test]
@@ -774,7 +804,7 @@ fn empty_room_without_db_prints_header_and_no_items_without_creating_db() {
     assert!(!db_path.exists(), "feed must never create bridge.db");
 
     let json_text = run_output(&keep, &repo, FeedOptions::default(), true, NOW).unwrap();
-    assert_eq!(json_text.trim(), "[]");
+    assert!(json_text.trim() == "[]", "room feed result");
     assert!(!db_path.exists(), "feed --json must never create bridge.db");
 }
 
@@ -1061,7 +1091,10 @@ fn folded_block_caps_at_8_busiest_first_with_overflow_summary() {
     assert_eq!(lines.len(), 9);
     assert!(lines[0].contains("11 files edited"));
     assert!(lines[7].contains("4 files edited"));
-    assert_eq!(lines[8], "  3 more sessions, 6 files edited");
+    assert!(
+        lines[8] == "  3 more sessions, 6 files edited",
+        "room feed result"
+    );
 }
 
 #[test]
@@ -1107,7 +1140,10 @@ fn asks_older_than_24h_print_no_linked_answer_and_limit_zero_prints_count() {
         .iter()
         .find(|r| r.summary == "Old unlinked ask")
         .unwrap();
-    assert_eq!(old_row.state.as_deref(), Some("no linked answer"));
+    assert!(
+        old_row.state.as_deref() == Some("no linked answer"),
+        "room feed result"
+    );
 
     let text = render_text(&feed);
     assert!(text.contains("[ask · no linked answer]"));
@@ -1219,8 +1255,8 @@ fn live_room_scale_benchmark() {
     let elapsed = t0.elapsed().as_secs_f64();
     let line_count = out.lines().count();
     println!("LIVE_BENCH: {elapsed:.3}s, {line_count} lines for --limit 22");
-    assert!(elapsed < 1.0, "feed took {elapsed:.3}s (>= 1.0s)");
-    assert!(line_count <= 70, "expected compact feed, got {line_count}");
+    assert!(elapsed < 1.0, "room feed exceeded the time limit");
+    assert!(line_count <= 70, "room feed exceeded the line limit");
 }
 
 #[test]
@@ -1303,10 +1339,10 @@ fn run_rows_keep_run_label_even_when_session_has_roster_name() {
         rows.iter().filter(|r| r["kind"] == "run_state").collect();
     assert!(run_rows.len() >= 2, "expected started + done run rows");
     for row in &run_rows {
-        assert_eq!(row["who"], "sl-feed-custom-label");
+        assert!(row["who"] == "sl-feed-custom-label", "room feed result");
     }
     let dec_row = rows.iter().find(|r| r["kind"] == "decision").unwrap();
-    assert_eq!(dec_row["who"], "research");
+    assert!(dec_row["who"] == "research", "room feed result");
 
     let text = run_output(
         &fx.keep,
