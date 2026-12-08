@@ -374,6 +374,9 @@ pub struct RunRecord {
     /// "daemon" or "mcp_stdio".
     pub role: String,
     pub started_at: String,
+    /// Kernel birth stamp (epoch microseconds on macOS, boot ticks on Linux).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kernel_start: Option<i64>,
     pub parent_cmd: Option<String>,
     /// MCP servers: what answers their vector calls — `"daemon"`,
     /// `"in-process"`, or `"in-process (daemon unavailable)"` (see
@@ -426,6 +429,7 @@ pub fn write_run_record(run_dir: &Path, role: &str, identity: FileIdentity) -> O
         exe_identity: identity,
         role: role.to_string(),
         started_at: chrono::Utc::now().to_rfc3339(),
+        kernel_start: crate::bridge::scope::proc_info(pid).map(|p| p.started_at_us),
         parent_cmd: parent_command_name(),
         search_path: None,
     };
@@ -896,6 +900,7 @@ mod tests {
         child.wait().unwrap();
 
         let live_record = RunRecord {
+            kernel_start: None,
             pid: std::process::id(),
             version: "10.1.0".into(),
             git_sha: "deadbeef".into(),
@@ -906,6 +911,7 @@ mod tests {
             search_path: None,
         };
         let dead_record = RunRecord {
+            kernel_start: None,
             pid: dead_pid,
             version: "10.1.0".into(),
             git_sha: "deadbeef".into(),
@@ -950,6 +956,7 @@ mod tests {
             version: "10.1.0".into(),
             git_sha: "deadbeef".into(),
             exe_identity: current,
+            kernel_start: None,
             role: "daemon".into(),
             started_at: "2026-09-22T10:06:00Z".into(),
             parent_cmd: None,

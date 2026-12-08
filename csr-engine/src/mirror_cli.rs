@@ -22,7 +22,8 @@ pub enum MirrorAction {
     /// Use one database per mirror root. Point all launchers at this build before applying
     /// or recovering. Keep other engine executables stopped throughout maintenance and while
     /// PENDING exists. Use a private single-account store without elevated or hidden access.
-    /// A clean holder check means "no visible holder". An engine with neither an open handle
+    /// Sessions, panes and the daemon of this build with matching run records may stay up.
+    /// An engine with neither an open handle
     /// on this database or WAL nor a run record here is invisible to the check. If it changes
     /// a planned archive, recovery keeps ambiguous text for manual inspection.
     StripImages {
@@ -45,12 +46,14 @@ pub fn default_db_path() -> std::path::PathBuf {
         .join("csr-engine.db")
 }
 
-pub fn report_strip_pause(db_path: &std::path::Path) {
+pub fn report_strip_pause(db_path: &std::path::Path) -> Option<String> {
     let data = db_path.parent().unwrap_or(std::path::Path::new("."));
     let root = crate::mirror::mirror_root(data);
-    if let Some(message) = crate::mirror::strip::status_notice(&root) {
+    let notice = crate::mirror::strip::status_notice(&root);
+    if let Some(message) = &notice {
         eprintln!("{message}");
     }
+    notice
 }
 
 pub async fn run(
@@ -84,12 +87,12 @@ pub async fn run(
         return Ok(());
     }
     if let MirrorAction::Status = action {
-        report_strip_pause(db_path);
         // Read-only: never create a database just to report on it.
-        let status = match crate::storage::Storage::open_read_only(db_path) {
+        let mut status = match crate::storage::Storage::open_read_only(db_path) {
             Ok(storage) => crate::status::MirrorStatus::for_cli(&storage),
             Err(_) => crate::status::MirrorStatus::default(),
         };
+        status.strip_pause = report_strip_pause(db_path);
         println!("{}", serde_json::to_string_pretty(&status)?);
         return Ok(());
     }

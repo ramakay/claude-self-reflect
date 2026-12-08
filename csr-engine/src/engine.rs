@@ -1246,6 +1246,7 @@ impl Engine {
         // consolidation) — unless the daemon is live and already runs them.
         let enrichment_handles = self.background_handles();
 
+        let run_dir = self.index_dir.parent().map(|dir| dir.join("run"));
         let server = CsrServer::new(
             self.storage,
             self.embeddings,
@@ -1255,12 +1256,9 @@ impl Engine {
             startup_identity,
             startup_exe_path,
         );
-        // Record this process in the run registry so `status` can tell any
-        // session when a newer binary was installed underneath its live
-        // MCP connection (gap-G2: one record per process, not a single
-        // last-writer-wins stamp — see `binary_identity`).
+        // Register beside the selected database, including custom stores.
         let run_record_path = startup_identity
-            .zip(crate::binary_identity::default_run_dir())
+            .zip(run_dir)
             .and_then(|(identity, run_dir)| {
                 crate::binary_identity::write_run_record(&run_dir, "mcp_stdio", identity)
             });

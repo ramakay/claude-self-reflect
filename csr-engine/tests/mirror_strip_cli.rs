@@ -18,7 +18,7 @@ impl Cli {
     fn new() -> Self {
         let temp = tempfile::tempdir().unwrap();
         let home = temp.path().join("home");
-        let data = temp.path().join("data");
+        let data = home.join(".claude-self-reflect");
         let db = data.join("csr-engine.db");
         let projects = temp.path().join("projects");
         fs::create_dir(&home).unwrap();
@@ -223,16 +223,39 @@ fn status_names_paused_capture_and_the_recovery_action() {
     fs::create_dir(&work).unwrap();
     fs::write(work.join("PENDING"), b"fixture").unwrap();
     let mirror = cli.command(&["status"], None);
-    let global = Command::new(env!("CARGO_BIN_EXE_csr-engine"))
-        .env_clear()
-        .env("HOME", &cli.home)
-        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
-        .arg("--db-path")
-        .arg(&cli.db)
-        .args(["status", "--compact"])
-        .output()
-        .unwrap();
-    for result in [mirror, global] {
+    let status = |flags: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_csr-engine"))
+            .env_clear()
+            .env("HOME", &cli.home)
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .arg("--db-path")
+            .arg(&cli.db)
+            .arg("status")
+            .args(flags)
+            .output()
+            .unwrap()
+    };
+    let plain = status(&[]);
+    for (output, pointer) in [(&mirror, "/strip_pause"), (&plain, "/mirror/strip_pause")] {
+        let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert!(json
+            .pointer(pointer)
+            .and_then(|v| v.as_str())
+            .unwrap()
+            .contains("mirror strip-images --apply"));
+    }
+    for result in [
+        mirror,
+        plain,
+        status(&["--compact"]),
+        status(&["--swiftbar"]),
+    ] {
+        let stdout = String::from_utf8_lossy(&result.stdout);
+        assert!(
+            stdout.contains("Mirror capture is paused")
+                && stdout.contains("mirror strip-images --apply"),
+            "{stdout}"
+        );
         let diagnostic = String::from_utf8_lossy(&result.stderr);
         assert!(
             diagnostic
@@ -245,27 +268,16 @@ fn status_names_paused_capture_and_the_recovery_action() {
     }
 }
 
-#[test]
-fn real_second_process_holding_this_database_refuses_without_changes() {
-    let cli = Cli::new();
-    cli.seed();
-    struct Running(Child);
-    impl Drop for Running {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
+struct Running(Child);
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
     }
-    let holder = Running(
-        Command::new("tail")
-            .args(["-n", "0", "-f"])
-            .arg(&cli.db)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .spawn()
-            .unwrap(),
-    );
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+}
+
+fn wait_for_holder(cli: &Cli, holder: &Running) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
     while !csr_engine::maintenance::other_holders(&cli.db)
         .unwrap()
         .iter()
@@ -277,6 +289,22 @@ fn real_second_process_holding_this_database_refuses_without_changes() {
         );
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
+}
+
+#[test]
+fn real_second_process_holding_this_database_refuses_without_changes() {
+    let cli = Cli::new();
+    cli.seed();
+    let holder = Running(
+        Command::new("tail")
+            .args(["-n", "0", "-f"])
+            .arg(&cli.db)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    wait_for_holder(&cli, &holder);
     let before = snapshot(&cli.data);
     let refused = cli.command(&["strip-images", "--apply"], None);
     let reason = String::from_utf8_lossy(&refused.stderr);
@@ -286,4 +314,57 @@ fn real_second_process_holding_this_database_refuses_without_changes() {
         "{reason}"
     );
     assert_eq!(snapshot(&cli.data), before);
+}
+
+#[test]
+fn real_pane_holder_requires_its_own_build_and_kernel_birth_stamp() {
+    let cli = Cli::new();
+    cli.seed();
+    let pane = Running(
+        Command::new(env!("CARGO_BIN_EXE_csr-engine"))
+            .env_clear()
+            .env("HOME", &cli.home)
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .current_dir(&cli.projects)
+            .args(["companion", "pane", "--frame", "--repeat", "1000000"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    wait_for_holder(&cli, &pane);
+    // Freeze the fixture's rendering while checking byte-identical refusals.
+    assert_eq!(unsafe { libc::kill(pane.0.id() as i32, libc::SIGSTOP) }, 0);
+    let path = cli.data.join("run").join(format!("{}.json", pane.0.id()));
+    let bytes = fs::read(&path).unwrap();
+    let good: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(good["role"], "pane");
+    for field in ["git_sha", "kernel_start", "missing"] {
+        if field == "missing" {
+            fs::remove_file(&path).unwrap();
+        } else {
+            let mut other = good.clone();
+            other[field] = if field == "git_sha" {
+                "older".into()
+            } else {
+                0.into()
+            };
+            fs::write(&path, serde_json::to_vec(&other).unwrap()).unwrap();
+        }
+        let before = snapshot(&cli.data);
+        let refused = cli.command(&["strip-images", "--apply"], None);
+        assert_eq!(
+            refused.status.code(),
+            Some(75),
+            "{}",
+            String::from_utf8_lossy(&refused.stderr)
+        );
+        assert!(String::from_utf8_lossy(&refused.stderr).contains(&pane.0.id().to_string()));
+        assert_eq!(snapshot(&cli.data), before);
+    }
+    fs::write(&path, bytes).unwrap();
+    assert!(
+        check(cli.command(&["strip-images", "--apply"], None), 0).contains("Files stripped: 1.")
+    );
 }

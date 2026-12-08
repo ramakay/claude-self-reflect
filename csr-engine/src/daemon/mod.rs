@@ -244,7 +244,7 @@ impl Daemon {
         let own_identity = startup_identity;
         let own_exe_path = startup_exe_path;
         let run_record_path = own_identity
-            .zip(crate::binary_identity::default_run_dir())
+            .zip(db_path.parent().map(|dir| dir.join("run")))
             .and_then(|(identity, run_dir)| {
                 crate::binary_identity::write_run_record(&run_dir, "daemon", identity)
             });

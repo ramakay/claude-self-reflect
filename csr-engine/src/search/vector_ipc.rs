@@ -2405,7 +2405,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn r5_proxy_path_stays_unknown_until_a_successful_reply() {
         let dir = tempfile::tempdir().unwrap();
@@ -2416,6 +2415,7 @@ mod tests {
         );
         let record = dir.path().join("run.json");
         let run = crate::binary_identity::RunRecord {
+            kernel_start: None,
             pid: std::process::id(),
             version: "test".into(),
             git_sha: "test".into(),

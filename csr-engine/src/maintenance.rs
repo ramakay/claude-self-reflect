@@ -298,7 +298,7 @@ pub fn other_holders(db: &Path) -> Result<Vec<DbHolder>> {
         &mut command,
         deadline.saturating_duration_since(Instant::now()),
     )?;
-    let mut pids = parse_lsof(&output)?;
+    let mut pids = parse_lsof(&output, &files)?;
     pids.retain(|&pid| pid != std::process::id());
     pids.sort_unstable();
     pids.dedup();
@@ -312,6 +312,10 @@ pub fn other_holders(db: &Path) -> Result<Vec<DbHolder>> {
 }
 
 fn executable_of(pid: u32, deadline: Instant) -> String {
+    #[cfg(target_os = "macos")]
+    if let Some(path) = crate::bridge::scope::executable_path(pid) {
+        return path;
+    }
     if let Ok(path) = std::fs::read_link(format!("/proc/{pid}/exe")) {
         return path.display().to_string();
     }
@@ -416,12 +420,28 @@ fn command_output(
     })
 }
 
-fn parse_lsof(output: &std::process::Output) -> Result<Vec<u32>> {
-    anyhow::ensure!(
-        output.stderr.is_empty(),
-        "lsof reported an error: {}",
-        String::from_utf8_lossy(&output.stderr).trim()
-    );
+fn parse_lsof(output: &std::process::Output, files: &[PathBuf]) -> Result<Vec<u32>> {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let mut mount_warning = false;
+    for line in stderr.lines() {
+        if mount_warning && line.trim() == "Output information may be incomplete." {
+            mount_warning = false;
+            continue;
+        }
+        let mount = line
+            .strip_prefix("lsof: WARNING: can't stat() ")
+            .and_then(|s| s.split_once(" file system "))
+            .map(|(_, path)| Path::new(path));
+        mount_warning = mount.is_some_and(|mount| {
+            mount.is_absolute()
+                && !files.is_empty()
+                && files.iter().all(|file| {
+                    file.canonicalize()
+                        .is_ok_and(|file| !file.starts_with(mount))
+                })
+        });
+        anyhow::ensure!(mount_warning, "lsof reported an error: {}", stderr.trim());
+    }
     if output.status.code() == Some(1) && output.stdout.is_empty() {
         return Ok(Vec::new());
     }
@@ -680,7 +700,7 @@ mod tests {
                 stdout: Vec::new(),
                 stderr: b"lsof: forced failure\n".to_vec(),
             };
-            assert!(parse_lsof(&output).is_err(), "exit {code}");
+            assert!(parse_lsof(&output, &[]).is_err(), "exit {code}");
         }
         for (code, stdout, stderr, accepted) in [
             (1, "", "", true),
@@ -690,6 +710,9 @@ mod tests {
             (0, "bogus\n", "", false),
             (0, "0\n", "", false),
             (0, "123\n", "warning\n", false),
+            (0, "123\n", "lsof: WARNING: can't stat() fuse.portal file system /unrelated\n      Output information may be incomplete.\n", true),
+            (1, "", "lsof: WARNING: can't stat() fuse.portal file system /\n", false),
+            (0, "123\n", "lsof: WARNING: can't stat() fuse.portal file system /unrelated\nlsof: permission denied\n", false),
         ] {
             let output = std::process::Output {
                 status: std::process::ExitStatus::from_raw(code << 8),
@@ -697,7 +720,7 @@ mod tests {
                 stderr: stderr.as_bytes().to_vec(),
             };
             assert_eq!(
-                parse_lsof(&output).is_ok(),
+                parse_lsof(&output, &[std::env::current_exe().unwrap()]).is_ok(),
                 accepted,
                 "exit {code}, {stdout:?}, {stderr:?}"
             );
@@ -724,9 +747,11 @@ mod tests {
                 "-c",
                 &format!("echo 'lsof: forced failure' >&2; exit {code}"),
             ]);
-            assert!(
-                parse_lsof(&command_output(&mut command, Duration::from_secs(3)).unwrap()).is_err()
-            );
+            assert!(parse_lsof(
+                &command_output(&mut command, Duration::from_secs(3)).unwrap(),
+                &[]
+            )
+            .is_err());
         }
     }
 

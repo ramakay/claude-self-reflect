@@ -968,7 +968,7 @@ fn main() -> Result<()> {
     let mcp = args.command.is_none() && (args.serve || !batch);
     csr_engine::malloc_role::prepare(daemon, mcp);
     if let Some(Commands::Companion(action)) = &args.command {
-        std::process::exit(csr_engine::companion::cli::run(action));
+        std::process::exit(csr_engine::companion::cli::start(action, startup_exe));
     }
     // Before the maintenance lock, the runtime and every database open: a plan must change nothing.
     if let Some(Commands::Uninstall(uninstall)) = &args.command {
@@ -1083,8 +1083,8 @@ async fn run(
         stale,
     }) = args.command
     {
-        csr_engine::mirror_cli::report_strip_pause(&args.db_path);
         if stale {
+            csr_engine::mirror_cli::report_strip_pause(&args.db_path);
             return csr_engine::status::handle_stale();
         }
         return csr_engine::status::handle(

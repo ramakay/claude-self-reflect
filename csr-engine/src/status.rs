@@ -331,63 +331,8 @@ impl QueuedPromptsStatus {
     }
 }
 
-/// The transcript mirror's footprint, summed from the `transcript_mirror`
-/// state table. Never walks the mirror directory.
-#[derive(Serialize, Debug, Default, PartialEq)]
-pub struct MirrorStatus {
-    pub agent_capture: serde_json::Value,
-    pub files: i64,
-    pub source_bytes: i64,
-    pub zst_bytes: i64,
-    /// `source_bytes / zst_bytes`; 0 while the mirror is empty.
-    pub ratio: f64,
-    pub sealed: i64,
-    pub sources_gone: i64,
-    pub errors: i64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub last_error: Option<String>,
-    pub last_sync: Option<String>,
-    /// `CSR_NO_MIRROR=1` is set in the reporting process.
-    pub disabled: bool,
-}
-
-impl MirrorStatus {
-    fn read(storage: &Storage) -> Self {
-        let totals = storage.mirror_totals().unwrap_or_default();
-        let ratio = if totals.zst_bytes > 0 {
-            ((totals.source_bytes as f64 / totals.zst_bytes as f64) * 100.0).round() / 100.0
-        } else {
-            0.0
-        };
-        Self {
-            agent_capture: crate::bridge::runs::counts(storage),
-            files: totals.files,
-            source_bytes: totals.source_bytes,
-            zst_bytes: totals.zst_bytes,
-            ratio,
-            sealed: totals.sealed,
-            sources_gone: totals.sources_gone,
-            errors: storage
-                .get_meta_counter(crate::storage::transcript_mirror::MIRROR_ERRORS_KEY)
-                .ok()
-                .flatten()
-                .unwrap_or(0),
-            last_error: storage
-                .get_meta(crate::storage::transcript_mirror::MIRROR_LAST_ERROR_KEY)
-                .ok()
-                .flatten(),
-            last_sync: storage
-                .get_meta(crate::storage::transcript_mirror::MIRROR_LAST_SYNC_KEY)
-                .ok()
-                .flatten(),
-            disabled: crate::mirror::mirror_disabled(),
-        }
-    }
-
-    pub fn for_cli(storage: &Storage) -> Self {
-        Self::read(storage)
-    }
-}
+mod mirror;
+pub use mirror::MirrorStatus;
 
 /// What the code map holds and how stale it is, from [`crate::codemap::status_report`].
 /// Read-only; a database without the code map tables reads as the default.
@@ -1218,7 +1163,8 @@ pub fn handle(
     swiftbar: bool,
     deep: bool,
 ) -> Result<()> {
-    let report = gather_status_with(
+    let notice = crate::mirror_cli::report_strip_pause(db_path);
+    let mut report = gather_status_with(
         db_path,
         projects_dir,
         deep,
@@ -1228,6 +1174,7 @@ pub fn handle(
         dirs::home_dir().as_deref(),
     )?;
 
+    report.mirror.strip_pause = notice;
     if swiftbar {
         print_swiftbar(&report);
     } else if compact {
@@ -2401,6 +2348,10 @@ fn print_swiftbar(report: &StatusReport) {
 
     println!("---");
 
+    if let Some(message) = &report.mirror.strip_pause {
+        println!("{message}");
+    }
+
     // Section: Index Stats
     println!("Index | size=14 color=#888888");
     println!("--Chunks: {} | font=Menlo", report.chunks);
@@ -2550,6 +2501,9 @@ fn print_compact(report: &StatusReport) {
         .unwrap_or_default()
         .as_millis();
     print!("{}", format_compact(report, now_ms));
+    if let Some(message) = &report.mirror.strip_pause {
+        print!(" | {message}");
+    }
 }
 
 /// Pure formatter for the compact one-line statusline — separated from

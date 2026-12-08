@@ -33,7 +33,12 @@ fn check_refusal(check: fn(&Path) -> Result<()>, evidence: &str) {
 #[test]
 fn simulated_older_daemon_or_stdio_build_refuses_before_fresh_or_recovery_writes() {
     check_refusal(
-        |_| writers::assess(Ok(vec![(321, "different build")]), Ok(vec![])),
+        |_| {
+            writers::assess(
+                Ok([(321, Err("different build".into()))].into()),
+                Ok(vec![]),
+            )
+        },
         "321",
     );
 }
@@ -41,14 +46,25 @@ fn simulated_older_daemon_or_stdio_build_refuses_before_fresh_or_recovery_writes
 #[test]
 fn simulated_unreadable_live_record_refuses_before_fresh_or_recovery_writes() {
     check_refusal(
-        |_| writers::assess(Ok(vec![(322, "unknown build")]), Ok(vec![])),
+        |_| writers::assess(Ok([(322, Err("unknown build".into()))].into()), Ok(vec![])),
         "322",
     );
 }
 
 #[test]
 fn simulated_other_db_holder_refuses_before_fresh_or_recovery_writes() {
-    check_refusal(|_| writers::assess(Ok(vec![]), Ok(vec![323])), "323");
+    check_refusal(
+        |_| {
+            writers::assess(
+                Ok(Default::default()),
+                Ok(vec![crate::maintenance::DbHolder {
+                    pid: 323,
+                    executable: "reader".into(),
+                }]),
+            )
+        },
+        "323",
+    );
 }
 
 #[test]

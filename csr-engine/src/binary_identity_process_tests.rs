@@ -40,6 +40,7 @@ fn registry_confirmed_non_engine_is_deleted() {
 fn write_record(dir: &Path, pid: u32, identity: FileIdentity) -> PathBuf {
     let path = dir.join(format!("{pid}.json"));
     let record = RunRecord {
+        kernel_start: None,
         pid,
         version: "test".into(),
         git_sha: "test".into(),

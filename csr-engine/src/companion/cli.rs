@@ -134,6 +134,16 @@ pub enum PrivateCmd {
 }
 
 pub fn run(args: &CompanionArgs) -> i32 {
+    start(
+        args,
+        crate::binary_identity::current_exe_path_and_identity(),
+    )
+}
+
+pub fn start(
+    args: &CompanionArgs,
+    startup: Option<(PathBuf, crate::binary_identity::FileIdentity)>,
+) -> i32 {
     let result = match &args.command {
         CompanionCmd::Pane(args) => {
             if args.keep.is_some()
@@ -169,7 +179,14 @@ pub fn run(args: &CompanionArgs) -> i32 {
                 super::wake_input::take_from_env();
             }
             let paths = super::paths::Paths::from_env();
-            if args.watch && args.dormant {
+            let record = startup.and_then(|(_, id)| {
+                crate::binary_identity::write_run_record(
+                    &paths.db.parent()?.join("run"),
+                    "pane",
+                    id,
+                )
+            });
+            let result = if args.watch && args.dormant {
                 super::dormant::run(paths, args)
             } else if args.watch {
                 let mut args = args.as_ref().clone();
@@ -212,7 +229,11 @@ pub fn run(args: &CompanionArgs) -> i32 {
                     eprintln!("first frame: {first:.3} ms; subsequent median: {median:.3} ms");
                 }
                 Ok(())
+            };
+            if let Some(path) = record {
+                crate::binary_identity::remove_run_record(&path);
             }
+            result
         }
         CompanionCmd::Lease(args) => super::lease::step_under_lock(args).and_then(|out| {
             println!("{}", serde_json::to_string(&out)?);

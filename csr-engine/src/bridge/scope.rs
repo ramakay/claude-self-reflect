@@ -451,19 +451,7 @@ pub fn proc_info(pid: u32) -> Option<ProcInfo> {
     };
     let name = read_c(&info.pbi_name);
     let bsd_comm = read_c(&info.pbi_comm);
-    let mut path_buf = [0u8; 4096];
-    let path_len = unsafe {
-        libc::proc_pidpath(
-            pid as libc::c_int,
-            path_buf.as_mut_ptr().cast(),
-            path_buf.len() as u32,
-        )
-    };
-    let pid_path = if path_len > 0 {
-        String::from_utf8_lossy(&path_buf[..path_len as usize]).into_owned()
-    } else {
-        String::new()
-    };
+    let pid_path = executable_path(pid).unwrap_or_default();
     let comm = if provider_of_comm(&bsd_comm).is_some() {
         bsd_comm
     } else if provider_of_comm(&name).is_some() {
@@ -481,6 +469,15 @@ pub fn proc_info(pid: u32) -> Option<ProcInfo> {
         started_at_us,
         comm,
     })
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn executable_path(pid: u32) -> Option<String> {
+    let mut path = [0u8; 4096];
+    // proc_pidpath writes at most the supplied buffer length.
+    let len =
+        unsafe { libc::proc_pidpath(pid as i32, path.as_mut_ptr().cast(), path.len() as u32) };
+    (len > 0).then(|| String::from_utf8_lossy(&path[..len as usize]).into_owned())
 }
 
 #[cfg(target_os = "linux")]
