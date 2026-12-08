@@ -211,13 +211,10 @@ fn test_6_google_api_key_pattern_in_image_not_redacted_through_scrub_lines() {
     let text = std::str::from_utf8(&scrubbed).expect("utf-8");
     assert!(
         !text.contains("secret redacted"),
-        "image payload triggered secret redaction: {text}"
+        "image payload triggered secret redaction"
     );
     let expected = expected_marker("png", &payload);
-    assert!(
-        text.contains(&expected),
-        "expected marker {expected} in {text}"
-    );
+    assert!(text.contains(&expected), "image marker missing");
     let parsed: Value = serde_json::from_str(text.trim_end()).expect("valid JSON");
     assert_eq!(parsed["message"]["content"][0]["source"]["data"], expected);
 }

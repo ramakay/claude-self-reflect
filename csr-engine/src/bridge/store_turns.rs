@@ -446,19 +446,7 @@ pub(super) fn room_turns(
         }
     }
 
-    let mut stmt = conn.prepare(
-        "SELECT id, session, provider, prompt, started_at, ended_at, running_tool, updated_at
-         FROM bridge_turns t WHERE t.room = ?1
-           AND (t.updated_at > ?2 OR (t.started_at IS NOT NULL AND t.ended_at IS NULL))
-         ORDER BY t.id IN (
-             SELECT l.turn_id FROM bridge_turn_items l
-             JOIN bridge_items i ON i.id = l.item_id
-             JOIN bridge_inbox b ON b.item_id = i.id AND b.recipient = ?3
-             WHERE i.to_session = ?3 AND b.state != 'acked'
-               AND i.kind IN ('ask', 'task', 'decision', 'blocker') AND i.expires_at > ?4
-         ) DESC, (t.ended_at IS NULL) DESC, t.updated_at DESC, t.id DESC
-         LIMIT 50",
-    )?;
+    let mut stmt = conn.prepare(ROOM_TURN_ORDER)?;
     let turns = stmt.query_map(params![room, now - PUSH_WINDOW_SECS, viewer, now], |row| {
         let provider: String = row.get(2)?;
         Ok(PaneTurn {
@@ -493,6 +481,19 @@ pub(super) fn room_turns(
     }
     Ok((output, activity))
 }
+
+const ROOM_TURN_ORDER: &str =
+    "SELECT id, session, provider, prompt, started_at, ended_at, running_tool, updated_at
+         FROM bridge_turns t WHERE t.room = ?1
+           AND (t.updated_at > ?2 OR (t.started_at IS NOT NULL AND t.ended_at IS NULL))
+         ORDER BY t.id IN (
+             SELECT l.turn_id FROM bridge_turn_items l
+             JOIN bridge_items i ON i.id = l.item_id
+             JOIN bridge_inbox b ON b.item_id = i.id AND b.recipient = ?3
+             WHERE i.to_session = ?3 AND b.state != 'acked'
+               AND i.kind IN ('ask', 'task', 'decision', 'blocker') AND i.expires_at > ?4
+         ) DESC, (t.ended_at IS NULL) DESC, t.updated_at DESC, t.id DESC
+         LIMIT 50";
 
 #[cfg(test)]
 #[path = "store_turn_order_tests.rs"]

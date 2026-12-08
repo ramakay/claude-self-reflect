@@ -320,8 +320,8 @@ fn queued_mouse_down_is_logged_once_and_escape_is_replayed() {
     tty.write_all(b"N\x1b[<0;4;3M\x1b").unwrap();
     wait(&mut tty, &|| !clicks().is_empty());
     let row = clicks().remove(0);
-    assert_eq!(row["dropped"], true, "{row}");
-    assert_eq!(row["after"], true, "{row}");
+    assert_eq!(row["dropped"], true);
+    assert_eq!(row["after"], true);
     // The replayed Escape closes the sheet. Its frame is a barrier for the next click.
     wait(&mut tty, &|| {
         let log = fs::read_to_string(pane.panes().join(format!("{SID}.frames.jsonl")))
@@ -334,8 +334,8 @@ fn queued_mouse_down_is_logged_once_and_escape_is_replayed() {
     tty.write_all(b"\x1b[<0;4;3M").unwrap();
     wait(&mut tty, &|| clicks().len() == 2);
     let row = clicks().remove(1);
-    assert_eq!(row["popup"], false, "{row}");
-    assert_eq!(row["dropped"], false, "{row}");
+    assert_eq!(row["popup"], false);
+    assert_eq!(row["dropped"], false);
 }
 
 #[test]

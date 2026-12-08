@@ -10,9 +10,9 @@
 
 Self-Reflect is Claude reflecting on its own past work, not a generic memory product. It runs from one Rust binary (about 138 MB) with embedded SQLite. No database server, no containers, no Python, and no API keys are required.
 
-[Install](#install) | [What you get](#what-you-get) | [New in 10.1.4](#new-in-1014) | [The paper](#the-paper) | [Help wanted](#help-wanted) | [Docs](https://ramakay.github.io/claude-self-reflect/) | [Changelog](CHANGELOG.md) | [Archive](docs/README-archive.md)
+[Install](#install) | [What you get](#what-you-get) | [New in 10.1.5](#new-in-1015) | [The paper](#the-paper) | [Help wanted](#help-wanted) | [Docs](https://ramakay.github.io/claude-self-reflect/) | [Changelog](CHANGELOG.md) | [Archive](docs/README-archive.md)
 
-> **v10.1.4:** Held masthead session names, API lanes on the Bridge, per-vendor worker counts, Bridge lead leases and elections, and silent fault checks. See [CHANGELOG](CHANGELOG.md), [Docs changelog](https://ramakay.github.io/claude-self-reflect/docs/#/docs/changelog), and [Upgrading](https://ramakay.github.io/claude-self-reflect/docs/#/docs/upgrading).
+> **v10.1.5:** Read the Bridge room feed, wake verified idle panes and omit images from new transcript mirror writes. See [CHANGELOG](CHANGELOG.md), [Docs changelog](https://ramakay.github.io/claude-self-reflect/docs/#/docs/changelog), and [Upgrading](https://ramakay.github.io/claude-self-reflect/docs/#/docs/upgrading).
 
 </div>
 
@@ -35,6 +35,13 @@ The pane's cards: Where the work stands, This session, Context, Agents, Bridge o
 > **[Explore the full documentation](https://ramakay.github.io/claude-self-reflect/docs/)**
 
 ---
+
+## New in 10.1.5
+
+- **Read the room.** Run `csr-engine companion bridge feed` for recent decisions, questions, replies and run changes. Add `--since`, `--limit` or `--json` to narrow or export the feed.
+- **Wake a verified pane.** An addressed note can send a pull-by-ID prompt to an idle, unfocused Codex or agy pane in herdr when you request a wake.
+- **Keep images out of new mirror writes.** Recognized images become markers before secret scrubbing. Use `CSR_MIRROR_KEEP_IMAGES=1` to keep them. Older copies retain their images.
+- **Keep recall responsive.** The daemon can warm the serving index during recent activity, and recall can use more selective keyword queries on large corpora. The recall ranker stays the same, with no claimed change in recall quality.
 
 ## New in 10.1.4
 
@@ -64,7 +71,7 @@ claude-self-reflect setup
 
 **Consent and setup:** The installer verifies the binary checksum (SHA256) and asks before activating. Setup registers the MCP server, installs 8 hooks on 7 events, imports past conversations, installs the `csr-companion` plugin, and turns on the Bridge after one prompt (`csr-engine companion bridge off` or `CSR_NO_BRIDGE=1` turns it off). On macOS, setup installs and starts a launchd daemon (`CSR_NO_DAEMON=1` skips it). Non-interactive runs wait for `csr-engine setup` unless `CSR_AUTO_SETUP=1` is set. Restart Claude Code after setup, and restart open Codex and `agy` sessions on upgrade.
 
-**Pinning, upgrades, and offline files:** Pin a version with `curl -fsSL https://raw.githubusercontent.com/ramakay/claude-self-reflect/main/scripts/install.sh | sh -s -- --version v10.1.4` or `CSR_VERSION=10.1.4`. Install offline from downloaded files with `CSR_TARBALL` and `CSR_CHECKSUMS`, or `CSR_RELEASE_BASE_URL` (the checksum is always verified). Upgrading within 10.x needs no data migration: install the new binary and rerun `claude-self-reflect setup` (npm) or answer yes to setup (curl). See [Upgrading](https://ramakay.github.io/claude-self-reflect/docs/#/docs/upgrading) and [archive](docs/README-archive.md#upgrading-within-10x).
+**Pinning, upgrades, and offline files:** Pin a version with `curl -fsSL https://raw.githubusercontent.com/ramakay/claude-self-reflect/main/scripts/install.sh | sh -s -- --version v10.1.5` or `CSR_VERSION=10.1.5`. Install offline from downloaded files with `CSR_TARBALL` and `CSR_CHECKSUMS`, or `CSR_RELEASE_BASE_URL` (the checksum is always verified). Upgrading within 10.x needs no data migration: install the new binary and rerun `claude-self-reflect setup` (npm) or answer yes to setup (curl). See [Upgrading](https://ramakay.github.io/claude-self-reflect/docs/#/docs/upgrading) and [archive](docs/README-archive.md#upgrading-within-10x).
 
 <details>
 <summary>npm install details and what calls claude -p</summary>

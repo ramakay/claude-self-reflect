@@ -87,7 +87,7 @@ csr-engine quality src/main.rs
 | `csr-engine companion bridge lead take [--force]` | Take the room lead and read the hand-off (subject to the 5-rung model gate) |
 | `csr-engine companion bridge lead elect [--stats] [--json]` | Show the live lead candidate ranking or per-term outcome metrics (read-only) |
 | `csr-engine companion bridge lead say "<text>"` | Send an ask to the room's current lead |
-| `csr-engine companion bridge lead wake` | **Disabled in 10.1.4** (headless lead seats ship off at every entry point) |
+| `csr-engine companion bridge lead wake` | **Disabled since 10.1.4** (headless lead seats ship off at every entry point) |
 | `csr-engine companion bridge run <lane> --brief <file> (--worktree <path> \| --new-worktree <branch> --from <sha> \| --dry) [--label <text>] [--budget <points>] [--lead <provider:session>]` | Start a worker run in a worktree, or size an API lane prompt with `--dry` |
 | `csr-engine companion bridge resume <run> [--message <file> \| --text "<text>"]` | Send a follow-up prompt to a worker run |
 | `csr-engine companion bridge ps [--json]` | List runs, live status, quota deltas, and subagents |

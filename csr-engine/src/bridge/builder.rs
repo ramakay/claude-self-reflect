@@ -745,11 +745,7 @@ mod tests {
         assert!(git_ok(&f.repo, &status_refs).is_empty());
 
         let out = run_release_script(&f, &f.repo.join("csr-engine"), &f.tip);
-        assert!(
-            out.status.success(),
-            "release script failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+        assert!(out.status.success(), "release script failed");
         assert!(f.dest.is_file());
         let stdout = String::from_utf8_lossy(&out.stdout);
         let sha = stdout

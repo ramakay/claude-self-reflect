@@ -1405,13 +1405,10 @@ fn stale_tasks_older_than_72h_are_hidden_and_counted_and_terminal_tasks_are_clos
     r.task(&lead, "ACCEPTED1", "accept", "ACCEPTED1 accept", 1. * HOUR);
 
     let block = r.build(&me, Mode::Interactive).unwrap();
-    assert!(!block.contains("STALE80"), "{block}");
-    assert!(block.contains("ACTIVE_THREAD (open)"), "{block}");
-    assert!(block.contains("1 older tasks hidden"), "{block}");
+    assert!(!block.contains("STALE80"));
+    assert!(block.contains("ACTIVE_THREAD (open)"));
+    assert!(block.contains("1 older tasks hidden"));
     for closed in ["DROPPED1", "SHIPPED1", "MERGED1", "ACCEPTED1"] {
-        assert!(
-            !block.contains(closed),
-            "{closed} should be closed:\n{block}"
-        );
+        assert!(!block.contains(closed), "{closed} should be closed");
     }
 }
