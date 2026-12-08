@@ -371,7 +371,13 @@ impl Pane {
         let outcome = match send::agent_pane(self.agent.as_deref()) {
             None => vendor_copy::SendOutcome::NoPane,
             Some(agent)
-                if send::send_draft_for(Some(&agent), &text, self.agent.as_deref(), provider) =>
+                if send::send_draft_for(
+                    Some(&agent),
+                    &text,
+                    self.agent.as_deref(),
+                    provider,
+                    Some((&self.paths, &self.sid)),
+                ) =>
             {
                 send::focus_back();
                 vendor_copy::SendOutcome::Typed

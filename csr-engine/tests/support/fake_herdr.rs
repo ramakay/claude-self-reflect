@@ -16,13 +16,16 @@ impl FakeHerdr {
         let dir = tempfile::tempdir().unwrap();
         let (log, who) = (dir.path().join("log"), dir.path().join("argv0"));
         fs::write(&who, argv0).unwrap();
+        let session = dir.path().join("session");
+        fs::write(&session, "").unwrap();
         let script = dir.path().join("herdr");
         exec_script::write_executable(
             &script,
             format!(
-                "#!/bin/sh\necho \"$@\" >> {log}\ncase \"$2\" in\nprocess-info)\n  who=$(cat {who})\n  printf '{{\"result\":{{\"process_info\":{{\"foreground_process_group_id\":7,\"foreground_processes\":[{{\"pid\":7,\"argv0\":\"%s\",\"argv\":[\"%s\"]}}]}}}}}}' \"$who\" \"$who\"\n  ;;\nesac\n",
+                "#!/bin/sh\necho \"$@\" >> {log}\ncase \"$2\" in\nget) cat {session} ;;\nprocess-info)\n  who=$(cat {who})\n  printf '{{\"result\":{{\"process_info\":{{\"foreground_process_group_id\":7,\"foreground_processes\":[{{\"pid\":7,\"argv0\":\"%s\",\"argv\":[\"%s\"]}}]}}}}}}' \"$who\" \"$who\"\n  ;;\nesac\n",
                 log = log.display(),
-                who = who.display()
+                who = who.display(),
+                session = session.display()
             ),
         );
         std::env::set_var("HERDR_BIN_PATH", &script);

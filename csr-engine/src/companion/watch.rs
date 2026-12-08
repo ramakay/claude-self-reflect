@@ -857,15 +857,7 @@ pub fn watch(paths: Paths, args: &PaneArgs) -> anyhow::Result<()> {
                 followed = Instant::now();
                 let state = send::session_state(&paths, agent);
                 absence.observe(followed, &state);
-                let moved = match state {
-                    send::Session::Id(next)
-                        if paths::vendor_session(sid).is_some_and(|(_, id)| next == id) =>
-                    {
-                        None
-                    }
-                    send::Session::Id(next) if next != sid => Some(next),
-                    _ => None,
-                };
+                let moved = state.moved_from(sid);
                 if let Some(next) = moved {
                     if stopping() {
                         break;

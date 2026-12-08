@@ -436,7 +436,13 @@ impl Pane {
         let note = match send::agent_pane(self.agent.as_deref()) {
             None => ("No agent pane to type into.", false),
             Some(agent)
-                if send::send_bridge_draft(&agent, &prompt, self.agent.as_deref(), provider) =>
+                if send::send_draft_for(
+                    Some(&agent),
+                    &prompt,
+                    self.agent.as_deref(),
+                    provider,
+                    from_popup.then_some((&self.paths, self.sid.as_str())),
+                ) =>
             {
                 send::focus_back();
                 (

@@ -1913,6 +1913,7 @@ impl Pane {
                         &format!("{ask}\n{envelope}"),
                         self.agent.as_deref(),
                         super::vendor_copy::session_provider(&self.sid),
+                        None,
                     ),
                     None => send::send_text(agent.as_deref(), &ask),
                 };

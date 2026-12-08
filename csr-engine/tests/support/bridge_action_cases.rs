@@ -5,6 +5,94 @@ use csr_engine::bridge::store::InboxState;
 use fake_herdr::FakeHerdr;
 
 #[test]
+fn bridge_popup_send_accepts_its_vendor_alias_and_refuses_a_different_session() {
+    for provider in [Provider::Codex, Provider::Agy] {
+        // Versioned executables pass the foreground check. Follow reports a bare
+        // session ID for these executable names.
+        let fake = FakeHerdr::new(&format!("{}-cli", provider.as_str()));
+        let (room, sid, _) = vendor_fixture(provider);
+        let mut a = args("main", &sid, 35, 30);
+        a.repo.clone_from(&room.repo);
+        a.agent = Some("fake-agent".into());
+        let mut pane = Pane::new(room.paths.clone(), &a);
+        pane.pixels = false;
+        pane.frame(35, 30, NOW);
+        pane.key("g");
+        pane.frame(35, 30, NOW);
+        pane.key("1");
+        pane.frame(35, 30, NOW);
+        for (id, expected) in [("other", false), ("vendor-fixture", true), ("", true)] {
+            let info = json!({"result":{"pane":{"agent_session":{"kind":"id", "value":id}}}});
+            fs::write(fake.dir.path().join("session"), info.to_string()).unwrap();
+            let before = fake.calls().len();
+            pane.key("s");
+            let calls = fake.calls();
+            let added = &calls[before..];
+            assert_eq!(
+                added.iter().any(|c| c.starts_with("pane send-text")),
+                expected,
+                "{sid} reported {id:?}: {added:?}"
+            );
+            assert_eq!(
+                added
+                    .iter()
+                    .filter(|c| c.starts_with("pane process-info"))
+                    .count(),
+                1
+            );
+            assert_eq!(
+                added.iter().filter(|c| c.starts_with("pane get")).count(),
+                1
+            );
+        }
+    }
+}
+
+#[test]
+fn popup_send_checks_the_session_at_the_keypress() {
+    let fake = FakeHerdr::new("claude");
+    let (home, paths) = state_home("08b-nothing");
+    append_dream_log(
+        &paths,
+        json!({"kind":"look", "session":"sess-now", "at":NOW,
+        "outcome":"none", "confusing_claude":[{"line":"Check the fixture", "evidence":"Turn 4"}]}),
+    );
+    let mut args = args("main", "sess-now", 60, 40);
+    args.agent = Some("fake-agent".into());
+    args.repo = home.path().into();
+    let mut pane = Pane::new(paths, &args);
+    pane.frame(60, 40, NOW);
+    pane.key("o");
+    pane.frame(60, 40, NOW);
+    for (reported, expected) in [("other-session", false), ("sess-now", true), ("", true)] {
+        let record = if reported.is_empty() {
+            String::new()
+        } else {
+            json!({"result":{"pane":{"agent_session":{"kind":"id","value":reported}}}}).to_string()
+        };
+        fs::write(fake.dir.path().join("session"), record).unwrap();
+        let before = fake.calls().len();
+        pane.key("s");
+        let calls = fake.calls();
+        let sent = calls[before..]
+            .iter()
+            .any(|c| c.starts_with("pane send-text"));
+        assert_eq!(
+            sent,
+            expected,
+            "reported {reported:?}: {:?}",
+            &calls[before..]
+        );
+        if !expected {
+            assert!(pane
+                .frame(60, 40, NOW)
+                .iter()
+                .any(|r| r.contains("not at its prompt")));
+        }
+    }
+}
+
+#[test]
 fn acknowledged_turn_evicted_before_first_popup_frame_keeps_its_content() {
     let room = Room::new(true);
     room.publish(
