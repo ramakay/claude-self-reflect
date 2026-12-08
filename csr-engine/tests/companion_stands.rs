@@ -244,12 +244,12 @@ fn a_codex_pane_counts_commits_in_the_rollouts_folder() {
     let deadline = Instant::now() + Duration::from_secs(2);
     loop {
         let copy = copied(&mut pane, cols, rows).unwrap_or_default();
-        assert!(copy.contains("Now: Codex waits for your prompt."), "{copy}");
-        assert!(copy.contains("not measured for Codex"), "{copy}");
+        assert!(copy.contains("Now: Codex waits for your prompt."));
+        assert!(copy.contains("not measured for Codex"));
         if copy.contains("Done: 1 commit in this repo since") {
             break;
         }
-        assert!(Instant::now() < deadline, "{copy}");
+        assert!(Instant::now() < deadline);
         std::thread::sleep(Duration::from_millis(20));
     }
 }

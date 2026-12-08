@@ -27,7 +27,7 @@ fn check_mode(mode: &str) {
         "hooks::prompt_transport::keepwarm_tests::process_child",
     );
     if mode == "enabled" {
-        assert!(log.matches("index keep-warm contact").count() >= 3, "{log}");
+        assert!(log.matches("index keep-warm contact").count() >= 3);
     }
     for mark in [
         "index keep-warm worker started",
@@ -38,7 +38,7 @@ fn check_mode(mode: &str) {
         assert_eq!(
             log.contains(mark),
             mode == "enabled",
-            "{mode}: {mark}\n{log}"
+            "{mode}: unexpected presence of {mark}"
         );
     }
 }
@@ -74,17 +74,14 @@ fn run_daemon_child(mode: &str, test: &str) -> String {
         if Instant::now() > deadline {
             child.kill().unwrap();
             child.wait().unwrap();
-            panic!(
-                "{mode} timed out: {}",
-                std::fs::read_to_string(&path).unwrap()
-            );
+            panic!("{mode} child timed out");
         }
         std::thread::sleep(Duration::from_millis(30));
     };
     let log = std::fs::read_to_string(&path).unwrap();
     assert!(
         status.success() && log.contains("1 passed"),
-        "{mode}: {log}"
+        "{mode} child did not pass"
     );
     log
 }

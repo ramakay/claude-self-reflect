@@ -800,8 +800,8 @@ fn agy_pre_invocation_keeps_owner_attribution_on_herdr_wake_and_hands_over_item(
     let injected = parsed["injectSteps"][0]["systemMessage"]["systemMessage"]
         .as_str()
         .unwrap();
-    assert!(injected.contains(&sent.item.id), "{injected}");
-    assert!(injected.contains("[[CSR:BRIDGE]]"), "{injected}");
+    assert!(injected.contains(&sent.item.id));
+    assert!(injected.contains("[[CSR:BRIDGE]]"));
     assert_eq!(
         db.human_window(&room).unwrap(),
         Some(("owner".into(), 102.))

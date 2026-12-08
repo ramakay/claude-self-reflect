@@ -76,11 +76,8 @@ fn run(conn: &Storage, query: &str, expected: &str) -> Vec<(String, f64)> {
             .iter()
             .filter(|s| s.contains("ORDER BY fts.rank"))
             .collect();
-        assert_eq!(ranked.len(), 1, "{ranked:?}");
-        assert!(
-            ranked[0].contains(&format!("WHERE chunks_fts MATCH '{expected}'\n")),
-            "{ranked:?}"
-        );
+        assert_eq!(ranked.len(), 1);
+        assert!(ranked[0].contains(&format!("WHERE chunks_fts MATCH '{expected}'\n")));
     });
     hits.into_iter()
         .map(|(c, _, score)| (c.id, score))
@@ -180,11 +177,8 @@ fn environment_switch_executes_original_above_floor() {
             .env("CSR_KEYWORD_ALL_TERMS", "1")
             .output()
             .unwrap();
-        assert!(output.status.success(), "{output:?}");
-        assert!(
-            String::from_utf8_lossy(&output.stdout).contains("1 passed"),
-            "{output:?}"
-        );
+        assert!(output.status.success());
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
         return;
     }
     let conn = test_reader(fixture(Connection::open_in_memory().unwrap(), 40));
@@ -239,10 +233,7 @@ fn hook_prompt_keeps_both_sides_of_the_full_or() {
         Some(&model),
     )
     .unwrap();
-    assert!(
-        text.contains("ordinary revisions") && text.contains("special revisions"),
-        "{text}"
-    );
+    assert!(text.contains("ordinary revisions") && text.contains("special revisions"));
 }
 
 #[test]
@@ -294,7 +285,7 @@ fn plan_correlation_ranks_all_twelve_tokens_without_count_probes() {
         assert_eq!(
             (ranked_with_all_tokens, count_probes),
             (true, 0),
-            "expected full-OR ranking and zero posting-count probes: {seen:?}"
+            "expected full-OR ranking and zero posting-count probes"
         );
     });
 }
@@ -488,7 +479,7 @@ async fn keyword_only_recall_fills_the_requested_page() {
     )
     .await
     .unwrap();
-    assert!(text.contains("<count>10</count>"), "{text}");
+    assert!(text.contains("<count>10</count>"));
     if !all_terms() {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
@@ -500,8 +491,7 @@ async fn keyword_only_recall_fills_the_requested_page() {
             .output()
             .unwrap();
         assert!(
-            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
-            "{output:?}"
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed")
         );
     }
 }
@@ -520,7 +510,7 @@ fn cold_common_statement_budget_and_probe_caps() {
             .unwrap();
         assert_eq!(hits[0].len(), 10);
         EXECUTED.with_borrow(|seen| {
-            assert!(seen.len() <= MAX_KEYWORD_STATEMENTS, "{seen:?}");
+            assert!(seen.len() <= MAX_KEYWORD_STATEMENTS);
             let full = queries::fts5_or_expr(&words[..width]);
             assert!(seen.iter().any(|sql| sql.contains(&full)));
             let probes: Vec<_> = seen
@@ -569,7 +559,7 @@ fn interrupt_during_count_reaches_recall_without_ranking() {
     assert!(is_interrupt(
         &result.err().expect("interrupt must reach caller")
     ));
-    EXECUTED.with_borrow(|s| assert!(s.is_empty(), "{s:?}"));
+    EXECUTED.with_borrow(|s| assert!(s.is_empty()));
 }
 
 #[test]

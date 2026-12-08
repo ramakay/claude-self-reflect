@@ -836,26 +836,20 @@ esac
         scope::set_enabled(&keep, false, "test", &[Provider::Codex]).unwrap();
         let outcome =
             register_for_setup(&codex, Some(&config), BIN, Duration::from_secs(10), &keep);
-        assert!(
-            matches!(outcome, CodexMcpOutcome::LeftAlone { .. }),
-            "{outcome:?}"
-        );
+        assert!(matches!(outcome, CodexMcpOutcome::LeftAlone { .. }));
         assert!(!tmp.path().join("add.called").exists());
         assert_eq!(std::fs::read_to_string(&config).unwrap(), original);
 
         scope::set_enabled(&keep, true, "test", &[Provider::Codex]).unwrap();
         let outcome =
             register_for_setup(&codex, Some(&config), BIN, Duration::from_secs(10), &keep);
-        assert!(
-            matches!(
-                outcome,
-                CodexMcpOutcome::Registered {
-                    repointed_from: Some(ref old),
-                    backup: Some(_),
-                } if old == OLD
-            ),
-            "{outcome:?}"
-        );
+        assert!(matches!(
+            outcome,
+            CodexMcpOutcome::Registered {
+                repointed_from: Some(ref old),
+                backup: Some(_),
+            } if old == OLD
+        ));
         assert!(tmp.path().join("add.called").is_file());
 
         let final_raw = std::fs::read_to_string(&config).unwrap();
@@ -865,7 +859,7 @@ esac
         assert_eq!(server["tools"].as_table().unwrap().len(), 3);
         for tool in BRIDGE_APPROVED_TOOLS {
             let header = format!("[mcp_servers.{MCP_SERVER_NAME}.tools.{tool}]");
-            assert_eq!(final_raw.matches(&header).count(), 1, "{final_raw}");
+            assert_eq!(final_raw.matches(&header).count(), 1);
             assert_eq!(
                 server["tools"][tool]["approval_mode"].as_str(),
                 Some("approve")
@@ -895,8 +889,7 @@ esac
             let outcome =
                 register_for_setup(&codex, Some(&config), BIN, Duration::from_secs(10), &keep);
             assert!(
-                matches!(&outcome, CodexMcpOutcome::LeftAlone { reason, .. } if reason.starts_with(key)),
-                "{outcome:?}"
+                matches!(&outcome, CodexMcpOutcome::LeftAlone { reason, .. } if reason.starts_with(key))
             );
             assert!(!tmp.path().join("add.called").exists());
             assert_eq!(std::fs::read_to_string(&config).unwrap(), original);
@@ -959,10 +952,7 @@ esac
             );
             std::fs::write(&config, &original).unwrap();
             let outcome = ensure_approvals(&config, Path::new(BIN)).unwrap();
-            assert!(
-                matches!(outcome, ApprovalsOutcome::Skipped { .. }),
-                "{outcome:?}"
-            );
+            assert!(matches!(outcome, ApprovalsOutcome::Skipped { .. }));
             assert_eq!(std::fs::read_to_string(&config).unwrap(), original);
             assert_eq!(backup_count(tmp.path()), 0);
         }
@@ -977,8 +967,7 @@ esac
             std::fs::write(&config, &original).unwrap();
             let outcome = ensure_approvals(&config, Path::new(BIN)).unwrap();
             assert!(
-                matches!(outcome, ApprovalsOutcome::Skipped { ref reason } if reason.contains("this csr-engine binary")),
-                "{outcome:?}"
+                matches!(outcome, ApprovalsOutcome::Skipped { ref reason } if reason.contains("this csr-engine binary"))
             );
             assert_eq!(std::fs::read_to_string(&config).unwrap(), original);
             assert_eq!(backup_count(tmp.path()), 0);
