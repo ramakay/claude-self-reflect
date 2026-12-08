@@ -450,11 +450,11 @@ pub(super) fn room_turns(
         "SELECT id, session, provider, prompt, started_at, ended_at, running_tool, updated_at
          FROM bridge_turns t WHERE t.room = ?1
            AND (t.updated_at > ?2 OR (t.started_at IS NOT NULL AND t.ended_at IS NULL))
-         ORDER BY EXISTS (
-             SELECT 1 FROM bridge_turn_items l
+         ORDER BY t.id IN (
+             SELECT l.turn_id FROM bridge_turn_items l
              JOIN bridge_items i ON i.id = l.item_id
              JOIN bridge_inbox b ON b.item_id = i.id AND b.recipient = ?3
-             WHERE l.turn_id = t.id AND i.to_session = ?3 AND b.state != 'acked'
+             WHERE i.to_session = ?3 AND b.state != 'acked'
                AND i.kind IN ('ask', 'task', 'decision', 'blocker') AND i.expires_at > ?4
          ) DESC, (t.ended_at IS NULL) DESC, t.updated_at DESC, t.id DESC
          LIMIT 50",
@@ -493,3 +493,7 @@ pub(super) fn room_turns(
     }
     Ok((output, activity))
 }
+
+#[cfg(test)]
+#[path = "store_turn_order_tests.rs"]
+mod order_tests;
