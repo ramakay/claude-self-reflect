@@ -1036,7 +1036,7 @@ pub(crate) fn format_linked_search(
 
 mod more_results;
 pub use more_results::{format_more_keyword, format_more_results};
-mod page_labels;
+pub(crate) mod page_labels;
 mod quick_check;
 pub use quick_check::{
     format_keyword_quick_check, format_quick_check, format_quick_check_exact,

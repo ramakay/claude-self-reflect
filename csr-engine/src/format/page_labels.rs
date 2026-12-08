@@ -13,6 +13,22 @@ use crate::search::identifiers::{analyze_query, exact_id_tokens, find_exact_id, 
 /// that clears it, and is not called weak.
 const MIN_DECAY_FACTOR: f32 = 0.7;
 
+/// Replacing the final row can toggle whole-page keyword mode. In that case
+/// the prefix is byte-stable only when none of its rows would gain or lose a tier.
+pub(crate) fn prefix_tiers_unchanged(
+    page: &[EnrichedResult],
+    candidate: &EnrichedResult,
+    query: &str,
+) -> bool {
+    let Some((last, prefix)) = page.split_last() else {
+        return true;
+    };
+    let keyword = |row: &EnrichedResult| row.chunk.content.starts_with("[keyword] ");
+    keyword(last) == keyword(candidate)
+        || !prefix.iter().all(keyword)
+        || !PageLabels::new(prefix, query, false).weak.contains(&true)
+}
+
 /// Labels for the rows of one page, in page order.
 pub(super) struct PageLabels {
     weak: Vec<bool>,

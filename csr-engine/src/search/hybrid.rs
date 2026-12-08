@@ -250,7 +250,7 @@ pub fn keyword_chunk_hits(
     fetch: usize,
     family_projects: Option<Vec<&str>>,
 ) -> anyhow::Result<KeywordChunkHits> {
-    keyword_windows(storage, query, fetch, family_projects, false)
+    keyword_windows(storage, query, fetch, family_projects, false).map(|(rows, _)| rows)
 }
 
 /// The worker lane reports ordinary read failures so the owner can retry.
@@ -260,17 +260,19 @@ pub fn keyword_chunk_hits_strict(
     fetch: usize,
     family_projects: Option<Vec<&str>>,
 ) -> anyhow::Result<KeywordChunkHits> {
-    keyword_windows(storage, query, fetch, family_projects, true)
+    keyword_windows(storage, query, fetch, family_projects, true).map(|(rows, _)| rows)
 }
 
-fn keyword_windows(
+/// The second result says whether all requested chunk windows succeeded.
+pub(crate) fn keyword_windows(
     storage: &Storage,
     query: &str,
     fetch: usize,
     family_projects: Option<Vec<&str>>,
     strict: bool,
-) -> anyhow::Result<KeywordChunkHits> {
+) -> anyhow::Result<(KeywordChunkHits, bool)> {
     use crate::storage::chunk_keyword::is_interrupt;
+    let mut complete = true;
     let mut windows = Vec::new();
     if let Some(mut projects) = family_projects {
         projects.sort_unstable();
@@ -283,7 +285,7 @@ fn keyword_windows(
                     match storage.fts5_search(query, fetch, Some(project)) {
                         Ok(rows) => windows.push(rows),
                         Err(e) if strict || is_interrupt(&e) => return Err(e),
-                        Err(_) => (),
+                        Err(_) => complete = false,
                     }
                 }
             }
@@ -292,10 +294,10 @@ fn keyword_windows(
         match storage.recall_fts_window(query, fetch, None, None) {
             Ok(rows) => windows.push(rows),
             Err(e) if strict || is_interrupt(&e) => return Err(e),
-            Err(_) => (),
+            Err(_) => complete = false,
         }
     }
-    Ok(assemble_keyword_hits(windows, fetch))
+    Ok((assemble_keyword_hits(windows, fetch), complete))
 }
 
 fn assemble_keyword_hits(

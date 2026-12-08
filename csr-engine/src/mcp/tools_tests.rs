@@ -880,7 +880,7 @@ fn install_demote_verdict(storage: &Arc<Storage>) {
     );
 }
 
-fn install_demote_verdict_for(
+pub(super) fn install_demote_verdict_for(
     storage: &Arc<Storage>,
     file: &str,
     symbol: &str,
@@ -1329,9 +1329,9 @@ fn rerank_fixture() -> (Vec<String>, Vec<EnrichedResult>, HashMap<String, String
 }
 
 /// Opt the current test thread into a retrieval policy; restored on drop.
-struct PolicyGuard;
+pub(super) struct PolicyGuard;
 
-fn force_policy(policy: RetrievalPolicy) -> PolicyGuard {
+pub(super) fn force_policy(policy: RetrievalPolicy) -> PolicyGuard {
     POLICY_OVERRIDE.with(|cell| cell.set(Some(policy)));
     PolicyGuard
 }

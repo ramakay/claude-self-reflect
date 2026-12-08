@@ -369,11 +369,18 @@ async fn a_five_row_page_is_full_and_holds_the_answers_behind_fifty_echoes() {
 
 /// A pool mixing vector chunks, a vector reflection, a keyword-only chunk
 /// and a keyword-only reflection, walked three rows at a time. Every row
-/// appears once and the pages concatenate to the single large page, in the
-/// order page one fixed. Page one's own order is the one fusion, sink and
-/// settling produced, so the later pages cannot rebuild a vector-only one.
+/// appears once. With the hold on, calls with different first limits may
+/// differ by one rotation. The order inside one walk stays fixed.
 #[tokio::test]
 async fn three_pages_of_a_mixed_pool_are_slices_of_one_order() {
+    for enabled in [false, true] {
+        exact_hold::TEST_SWITCH
+            .scope(enabled, check_mixed_pool_order(enabled))
+            .await;
+    }
+}
+
+async fn check_mixed_pool_order(hold_enabled: bool) {
     let phrases = [
         "ALPHA-vector",
         "BRAVO-vector",
@@ -511,7 +518,15 @@ async fn three_pages_of_a_mixed_pool_are_slices_of_one_order() {
         (0..9).collect::<Vec<_>>(),
         "each row once: {paged:?}"
     );
-    assert_eq!(paged, whole_order, "the pages are slices of one order");
+    if hold_enabled {
+        // The FOXTROT keyword-only chunk moves from fourth to third.
+        assert_eq!(phrases[whole_order[3]], "FOXTROT-needle-only-chunk");
+        let mut expected = whole_order;
+        expected[2..=3].rotate_right(1);
+        assert_eq!(paged, expected, "the slot-three walk keeps its rotation");
+    } else {
+        assert_eq!(paged, whole_order, "the pages are slices of one order");
+    }
 }
 
 /// Pages after the first are cut from the pool page one settled, not from a
