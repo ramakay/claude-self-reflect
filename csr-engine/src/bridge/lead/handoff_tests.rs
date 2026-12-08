@@ -1,6 +1,9 @@
 use super::*;
 use serde_json::json;
 
+#[path = "handoff_feed_tests.rs"]
+mod feed_tests;
+
 struct Harness {
     _tmp: tempfile::TempDir,
     #[allow(dead_code)]

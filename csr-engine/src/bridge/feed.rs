@@ -5,7 +5,7 @@
 //! and run state changes), per-session folded `file_changed`/`context_state` activity, and
 //! an ask-to-answer latency footer. Never enrolls or stamps presence.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::Path;
 use std::time::{Instant, UNIX_EPOCH};
@@ -683,6 +683,11 @@ pub fn collect(
         let mut ans_by_caused: HashMap<String, Vec<AnswerRef>> = HashMap::new();
         let mut ans_by_thread: HashMap<String, Vec<AnswerRef>> = HashMap::new();
         let mut ans_by_question: HashMap<(String, i64), Vec<AnswerRef>> = HashMap::new();
+        let non_ask_ids: HashSet<&str> = items
+            .iter()
+            .filter(|item| item.kind != "ask")
+            .map(|item| item.id.as_str())
+            .collect();
 
         for item in &items {
             if item.kind != "answer" {
@@ -696,10 +701,12 @@ pub fn collect(
                         id: item.id.clone(),
                         observed_at: item.observed_at,
                     });
-                // An explicit parent stays authoritative outside the feed window.
-                continue;
             }
-            if let Some(thread) = json_str_raw(&item.data, &["thread"]) {
+            if let Some(thread) = json_str_raw(&item.data, &["thread"]).filter(|_| {
+                item.caused_by
+                    .as_deref()
+                    .is_none_or(|parent| non_ask_ids.contains(parent))
+            }) {
                 ans_by_thread
                     .entry(thread.to_owned())
                     .or_default()

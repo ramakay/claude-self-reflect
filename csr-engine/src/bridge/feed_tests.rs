@@ -447,7 +447,7 @@ fn an_answer_with_a_parent_only_settles_that_ask() {
         )
         .unwrap();
         let a = feed.rows.iter().find(|r| r.summary == "Ask A").unwrap();
-        assert_eq!(a.state.as_deref(), Some("owed"), "window {since_mins:?}");
+        assert_eq!(a.state.as_deref(), Some("owed"), "Ask A remains owed");
         assert_eq!(a.proof.as_deref(), Some(ask_a.as_str()));
         assert_eq!(a.answer_id, None);
         assert_eq!(feed.ask_stats.owed_count, 1);
@@ -507,6 +507,64 @@ fn a_thread_only_answer_still_settles_its_ask() {
     assert_eq!(ask.state.as_deref(), Some("answered"));
     assert_eq!(ask.proof.as_deref(), Some(answer.as_str()));
     assert_eq!(ask.answer_id.as_deref(), Some(answer.as_str()));
+    assert_eq!(feed.ask_stats.answered_count, 1);
+    assert_eq!(feed.ask_stats.owed_count, 0);
+}
+
+#[test]
+fn an_answer_parented_to_a_visible_task_still_matches_by_thread() {
+    let fx = setup_room();
+    let lead = origin(Provider::Claude, "lead-sess-0001", &fx.repo);
+    let worker = origin(Provider::Codex, "work-sess-0002", &fx.repo);
+    join_session(&fx, &lead, Mode::Interactive, None);
+    join_session(&fx, &worker, Mode::Headless, None);
+
+    let task = publish_item(
+        &fx,
+        &worker,
+        ItemKind::Task,
+        "Thread task",
+        json!({}),
+        None,
+        NOW - 180.,
+        "thread-task",
+    );
+    let thread = json!({"thread": "shared"});
+    publish_item(
+        &fx,
+        &worker,
+        ItemKind::Ask,
+        "Thread question",
+        thread.clone(),
+        None,
+        NOW - 120.,
+        "thread-ask",
+    );
+    let answer = publish_item(
+        &fx,
+        &lead,
+        ItemKind::Answer,
+        "Thread answer",
+        thread,
+        Some(task),
+        NOW - 60.,
+        "thread-answer",
+    );
+
+    let feed = collect(
+        &fx.keep,
+        Some(&fx.db),
+        &fx.room,
+        FeedOptions::default(),
+        NOW,
+    )
+    .unwrap();
+    let ask = feed.rows.iter().find(|row| row.kind == "ask").unwrap();
+    assert_eq!(ask.state.as_deref(), Some("answered"), "thread ask state");
+    assert!(
+        ask.proof.as_deref() == Some(answer.as_str()),
+        "thread answer proof"
+    );
     assert_eq!(feed.ask_stats.answered_count, 1);
     assert_eq!(feed.ask_stats.owed_count, 0);
 }
