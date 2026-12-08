@@ -470,11 +470,13 @@ impl Pane {
             self.arrival.clear_view();
         }
         if let Some(flight) = &mut self.arrival.flight {
-            flight.destination = Some((c.clone(), offer));
+            flight.destination = Some((c.clone(), offer.clone()));
             // Observe further arrivals against the latest snapshot, but keep the current
             // picture and its input state together until the last animation tick.
             self.arrival.scene = self.current_scene(c.bridge.clone(), size, page);
-            return self.arrival_frame(now).expect("active bridge flight");
+            if let Some(drawn) = self.arrival_frame(now) {
+                return drawn;
+            }
         }
         self.bridge_offer = offer;
         let drawn = self.instrument_frame(c, cols, rows);
