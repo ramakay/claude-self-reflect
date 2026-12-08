@@ -696,6 +696,8 @@ pub fn collect(
                         id: item.id.clone(),
                         observed_at: item.observed_at,
                     });
+                // An explicit parent stays authoritative outside the feed window.
+                continue;
             }
             if let Some(thread) = json_str_raw(&item.data, &["thread"]) {
                 ans_by_thread
