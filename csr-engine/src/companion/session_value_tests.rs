@@ -112,9 +112,9 @@ fn codex_shows_only_neon_usage_with_token_counts() {
     let measured = value(reading);
     assert_eq!(measured.gemini, Some(150));
     assert_eq!(measured.net_known(), Figure::UNKNOWN);
-    assert_eq!(
-        measured.headline(),
-        "CSR measured only Neon looks in Gemini tokens."
+    assert!(
+        measured.headline() == "CSR measured only Neon looks in Gemini tokens.",
+        "session value headline"
     );
 }
 

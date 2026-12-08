@@ -152,7 +152,7 @@ mod tests {
                     std::fs::write(&live, "later\n").unwrap();
                 }
             });
-            assert_eq!(snap.text.trim(), "pinned");
+            assert!(snap.text.trim() == "pinned", "prompt log snapshot");
             assert!(snap.partial);
         }
     }
@@ -164,7 +164,10 @@ mod tests {
         std::fs::write(&old, "before gap\n").unwrap();
         std::fs::write(&live, "oversized row\nkept\n").unwrap();
         let snap = snapshot(&live, &old, 8, || {});
-        assert_eq!(snap.text[snap.coverage_from..].trim(), "kept");
+        assert!(
+            snap.text[snap.coverage_from..].trim() == "kept",
+            "prompt log snapshot"
+        );
         assert!(snap.partial);
     }
 }

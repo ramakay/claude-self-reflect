@@ -684,7 +684,10 @@ approval_mode = \"prompt\"
         assert!(codex_bridge_approvals_step_at(&config, false, &mut dry_out));
         assert_eq!(dry_out.len(), 1);
         assert!(dry_out[0].contains("would remove 3"));
-        assert_eq!(std::fs::read_to_string(&config).unwrap(), before_dry);
+        assert!(
+            std::fs::read_to_string(&config).unwrap() == before_dry,
+            "preserved bridge configuration"
+        );
 
         // Apply removes only the 3 bridge tool tables and restores the rest cleanly.
         let mut apply_out = Vec::new();
@@ -695,7 +698,10 @@ approval_mode = \"prompt\"
         ));
         assert_eq!(apply_out.len(), 1);
         assert!(apply_out[0].contains("removed 3"));
-        assert_eq!(std::fs::read_to_string(&config).unwrap(), base);
+        assert!(
+            std::fs::read_to_string(&config).unwrap() == base,
+            "preserved bridge configuration"
+        );
 
         // Second run is a no-op with no new backup.
         let backup_count = || {
@@ -732,7 +738,10 @@ approval_mode = \"prompt\"
             assert!(codex_bridge_approvals_step_at(&config, apply, &mut out));
             assert_eq!(out.len(), 1);
             assert!(out[0].contains("skipped"));
-            assert_eq!(std::fs::read_to_string(&config).unwrap(), invalid);
+            assert!(
+                std::fs::read_to_string(&config).unwrap() == invalid,
+                "preserved bridge configuration"
+            );
         }
         assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 1);
     }
@@ -772,11 +781,18 @@ approval_mode = \"prompt\"
 
         let after: Value =
             serde_json::from_str(&std::fs::read_to_string(&settings).unwrap()).unwrap();
-        assert_eq!(after["theme"], json!("dark"));
-        assert_eq!(after["permissions"]["deny"], json!(["mcp(other/danger)"]));
-        assert_eq!(
-            after["permissions"]["allow"],
-            json!(["command(git)", "mcp(claude-self-reflect/store_reflection)"])
+        assert!(
+            after["theme"] == json!("dark"),
+            "preserved bridge configuration"
+        );
+        assert!(
+            after["permissions"]["deny"] == json!(["mcp(other/danger)"]),
+            "preserved bridge configuration"
+        );
+        assert!(
+            after["permissions"]["allow"]
+                == json!(["command(git)", "mcp(claude-self-reflect/store_reflection)"]),
+            "preserved bridge configuration"
         );
 
         let mut second_out = Vec::new();

@@ -330,17 +330,20 @@ mod tests {
 
         let item =
             json!({"kind": "rule", "line": "Keep tests green", "evidence": "Turn 4: run test"});
-        assert_eq!(
-            observation_text_for(&item, true, Provider::Claude),
-            "CLAUDE.md rule: Keep tests green · turn 4"
+        assert!(
+            observation_text_for(&item, true, Provider::Claude)
+                == "CLAUDE.md rule: Keep tests green · turn 4",
+            "vendor observation wording"
         );
-        assert_eq!(
-            observation_text_for(&item, true, Provider::Codex),
-            "AGENTS.md rule: Keep tests green · turn 4"
+        assert!(
+            observation_text_for(&item, true, Provider::Codex)
+                == "AGENTS.md rule: Keep tests green · turn 4",
+            "vendor observation wording"
         );
-        assert_eq!(
-            observation_text_for(&item, true, Provider::Agy),
-            "GEMINI.md rule: Keep tests green · turn 4"
+        assert!(
+            observation_text_for(&item, true, Provider::Agy)
+                == "GEMINI.md rule: Keep tests green · turn 4",
+            "vendor observation wording"
         );
     }
 

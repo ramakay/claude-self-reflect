@@ -97,7 +97,7 @@ fn drops_common_word_and_keeps_bm25_order_at_five_percent() {
         .map(|(chunk, _, _)| chunk.id)
         .collect();
     let filtered = run(&conn, "common needle", r#""needle""#);
-    assert_eq!(filtered, baseline);
+    assert!(filtered == baseline, "recall keyword selection");
     assert!(filtered.iter().map(|(id, _)| id).eq(&rare_ids));
 }
 
@@ -143,7 +143,10 @@ fn tied_runner_up_preserves_positive_terms_and_baseline_order() {
     let reader = test_reader(conn);
     let query = "fifth -- third extra common FIFTH";
     let positive = r#""fifth" OR "third" OR "extra" OR "common" OR "FIFTH""#;
-    assert_eq!(chosen(&reader, query), positive);
+    assert!(
+        chosen(&reader, query) == positive,
+        "recall keyword selection"
+    );
     let full = reader.fts5_search(query, 40, None).unwrap();
     let ranked = reader.recall_fts_window(query, 40, None, None).unwrap();
     assert_eq!(ranked.len(), 40);
@@ -269,9 +272,9 @@ fn plan_correlation_ranks_all_twelve_tokens_without_count_probes() {
         path: "fixture.md".into(),
         content: words.join(" "),
     };
-    assert_eq!(
-        correlate_project(&plan, &store),
-        Some(("project".into(), Some("session".into())))
+    assert!(
+        correlate_project(&plan, &store) == Some(("project".into(), Some("session".into()))),
+        "recall keyword selection"
     );
     EXECUTED.with_borrow(|seen| {
         let full_match = format!("WHERE chunks_fts MATCH '{}'", queries::fts5_or_expr(&words));
@@ -307,13 +310,19 @@ fn cache_refreshes_after_content_change_with_same_chunk_count() {
     let conn = fixture(Connection::open(&path).unwrap(), 40);
     let store = Storage::open(&path).unwrap();
     let open = || store.open_keyword_lane().unwrap().unwrap();
-    assert_eq!(chosen(&open(), "third common needle"), r#""needle""#);
+    assert!(
+        chosen(&open(), "third common needle") == r#""needle""#,
+        "recall keyword selection"
+    );
     conn.execute(
         "UPDATE chunks SET content='common' WHERE id IN ('0','1')",
         [],
     )
     .unwrap();
-    assert_eq!(chosen(&open(), "third common"), r#""third""#);
+    assert!(
+        chosen(&open(), "third common") == r#""third""#,
+        "recall keyword selection"
+    );
 }
 
 #[test]
@@ -324,7 +333,10 @@ fn counts_follow_local_chunk_edits_and_commits_after_a_lane_opens() {
     let store = Storage::open(&path).unwrap();
     let open = || store.open_keyword_lane().unwrap().unwrap();
     let stale = open();
-    assert_eq!(chosen(&stale, "third common needle"), r#""needle""#);
+    assert!(
+        chosen(&stale, "third common needle") == r#""needle""#,
+        "recall keyword selection"
+    );
     store
         .with_connection(|c| {
             c.execute(
@@ -335,8 +347,14 @@ fn counts_follow_local_chunk_edits_and_commits_after_a_lane_opens() {
         })
         .unwrap();
     // This must go first while G1's counts are still cached.
-    assert_eq!(chosen(&stale, "third common"), r#""third""#);
-    assert_eq!(chosen(&open(), "third common"), r#""third""#);
+    assert!(
+        chosen(&stale, "third common") == r#""third""#,
+        "recall keyword selection"
+    );
+    assert!(
+        chosen(&open(), "third common") == r#""third""#,
+        "recall keyword selection"
+    );
 }
 
 #[test]
@@ -355,7 +373,7 @@ fn inline_recall_sees_the_owners_uncommitted_rows() {
         .recall_fts_window("uncommitted absent", 5, None, None)
         .unwrap();
     assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].0.id, "39");
+    assert!(rows[0].0.id == "39", "recall keyword selection");
     owner
         .with_connection(|c| Ok(c.execute_batch("ROLLBACK")?))
         .unwrap();
@@ -381,7 +399,10 @@ fn lagging_snapshot_cannot_rewind_shared_counts() {
         })
         .unwrap();
     let new = store.open_keyword_lane().unwrap().unwrap();
-    assert_eq!(chosen(&new, "third common"), r#""third""#);
+    assert!(
+        chosen(&new, "third common") == r#""third""#,
+        "recall keyword selection"
+    );
     let current = new.keyword_cache.counts.lock().unwrap().generation;
     assert!(Some(old_generation) < current);
     assert_eq!(
@@ -572,7 +593,10 @@ fn cold_probe_does_not_block_warm_reader_or_owner() {
     let owner = Arc::new(Storage::open(&path).unwrap());
     let cold = owner.open_keyword_lane().unwrap().unwrap();
     let warm = owner.open_keyword_lane().unwrap().unwrap();
-    assert_eq!(chosen(&warm, "common needle"), r#""needle""#);
+    assert!(
+        chosen(&warm, "common needle") == r#""needle""#,
+        "recall keyword selection"
+    );
     let (started, start) = mpsc::channel();
     let (release, resume) = mpsc::channel();
     let (answer, done) = mpsc::channel();
@@ -680,7 +704,10 @@ fn synthetic_frequency_latency() {
         let expr = counts
             .select(&tx, &queries::fts5_query_words(&query), LARGE_CORPUS)
             .unwrap();
-        assert_eq!(expr.as_deref(), Some(r#""boundary""#));
+        assert!(
+            expr.as_deref() == Some(r#""boundary""#),
+            "recall keyword selection"
+        );
         tx.commit().unwrap();
         let ms = start.elapsed().as_secs_f64() * 1000.;
         println!("cold first pass {width} terms: {ms:.2} ms");
@@ -722,9 +749,9 @@ fn synthetic_frequency_latency() {
     println!("Generated top-60 windows: total={} over_budget={over} unproved={unproved} underfilled={short}", workload.len());
     cache.counts.lock().unwrap().terms.clear();
     let (cold, expr) = measure(&mut conn, "common always frequent third bucket0");
-    assert_eq!(expr, r#""bucket0""#);
+    assert!(expr == r#""bucket0""#, "recall keyword selection");
     let (miss, expr) = measure(&mut conn, "common boundary");
-    assert_eq!(expr, r#""boundary""#);
+    assert!(expr == r#""boundary""#, "recall keyword selection");
     // Each call introduces a rare bucket. The first 17 also introduce common
     // terms at about 6% and 8% prevalence.
     let mut times: Vec<_> = (1..=200)
@@ -737,7 +764,10 @@ fn synthetic_frequency_latency() {
                     i % 17
                 ),
             );
-            assert_eq!(expr, format!(r#""bucket{i}""#));
+            assert!(
+                expr == format!(r#""bucket{i}""#),
+                "recall keyword selection"
+            );
             elapsed
         })
         .collect();

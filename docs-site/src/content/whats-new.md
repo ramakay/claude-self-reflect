@@ -4,8 +4,11 @@ title: What's new in 10.1
 
 ## 10.1.5
 
-- **Read the room.** Run `csr-engine companion bridge feed` for recent decisions, questions, replies and run changes. Add `--since`, `--limit` or `--json` to narrow or export the feed.
+- **Read the room.** Run `csr-engine companion bridge feed` for recent decisions, questions, replies and run changes. Add `--since`, `--limit` or `--json` to narrow or export the feed. Direct replies settle only their linked ask, numbered replies from other sessions settle their question in the same run, and thread replies still count when the parent falls outside the feed window.
 - **Wake a verified pane.** An addressed note can send a pull-by-ID prompt to an idle, unfocused Codex or agy pane in herdr when you request a wake.
+- **Use an idle Codex reading.** After restarting the daemon on 10.1.5, enable the idle Codex baseline by setting `group = "Codex"` on the lane’s pre-launch command gate in `bridge.toml` (for example, `[gates.codex-quota]`).
+- **Keep your place in Companion.** An open popup or sheet stays open if its row disappears or the room briefly shows no data. A popup keeps showing the item you opened, even when another row has the same label. While a new item animates into view, a click acts on the row under the pointer.
+- **New-session help.** A fresh Codex or agy session keeps its new-session help when a peer already has turns.
 - **Keep images out of new mirror writes.** Recognized images become markers before secret scrubbing. Use `CSR_MIRROR_KEEP_IMAGES=1` to keep them. Older copies retain their images.
 - **Keep recall responsive.** The daemon can warm the serving index during recent activity, and recall can use more selective keyword queries on large corpora. The recall ranker stays the same, with no claimed change in recall quality.
 

@@ -467,9 +467,10 @@ mod tests {
         };
         let outcome =
             publish_handoff_offer(&db, Some(&keep), "r_0123456789ab", &orig, &offer, NOW).unwrap();
-        assert_eq!(
-            outcome.item.summary,
-            "Send this session's task to agy (8% left on Fable, 85% left on agy Gemini)"
+        assert!(
+            outcome.item.summary
+                == "Send this session's task to agy (8% left on Fable, 85% left on agy Gemini)",
+            "handoff offer wording"
         );
         assert!(!outcome.item.summary.contains("used"));
     }

@@ -146,8 +146,8 @@ fn registry_preserves_a_live_engine_with_a_superseded_identity() {
     // Without this check a child that died at start would still be judged.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     while !ready_file.is_file() {
-        if let Some(status) = child.0.try_wait().expect("poll stand-in child") {
-            panic!("the csr-engine stand-in exited early with {status}");
+        if child.0.try_wait().expect("poll stand-in child").is_some() {
+            panic!("stand-in exited before readiness");
         }
         assert!(
             std::time::Instant::now() < deadline,

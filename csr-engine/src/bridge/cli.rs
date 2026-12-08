@@ -785,7 +785,10 @@ mod toggle_tests {
             .unwrap();
         assert_eq!(approvals.len(), 3);
         for tool in BRIDGE_APPROVED_TOOLS {
-            assert_eq!(approvals[tool]["approval_mode"].as_str(), Some("approve"));
+            assert!(
+                approvals[tool]["approval_mode"].as_str() == Some("approve"),
+                "bridge approval configuration"
+            );
         }
         let receipt = notices
             .iter()
@@ -801,12 +804,18 @@ mod toggle_tests {
             .1
             .strip_suffix(')')
             .unwrap();
-        assert_eq!(fs::read_to_string(backup).unwrap(), original);
+        assert!(
+            fs::read_to_string(backup).unwrap() == original,
+            "bridge approval configuration"
+        );
 
         let custom = format!("{original}default_tools_approval_mode = \"prompt\"\n");
         fs::write(&config, &custom).unwrap();
         toggle_and_install(&keep, true, &vendors, || notices = install()).unwrap();
-        assert_eq!(fs::read_to_string(config).unwrap(), custom);
+        assert!(
+            fs::read_to_string(config).unwrap() == custom,
+            "bridge approval configuration"
+        );
         assert!(notices
             .iter()
             .any(|line| line.contains("default_tools_approval_mode")));

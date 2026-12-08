@@ -374,19 +374,23 @@ fn test_1_codex_pane_with_reported_session_wakes_via_turn_time_binding() {
     assert_eq!(stored.socket, sock("one"));
     assert_eq!(stored.pane_id, "w5:p1");
     assert_eq!(stored.terminal_id, "term_w5_p1");
-    assert_eq!(stored.terminal_title, "Check room lead and open items");
+    assert!(
+        stored.terminal_title == "Check room lead and open items",
+        "pane binding"
+    );
 
     let sent = rig.publish_ask("codex-s", "ask-1", 102.);
     assert_eq!(
         wake_addressed(&rig.keep, &rig.db, &sent, &wake_herdr, 102.),
         "submitted"
     );
-    assert_eq!(
-        wake_herdr.prompts_sent(),
-        vec![format!(
-            "agent prompt w5:p1 CSR bridge item {} is pending. Pull it by ID.",
-            sent.item.id
-        )]
+    assert!(
+        wake_herdr.prompts_sent()
+            == vec![format!(
+                "agent prompt w5:p1 CSR bridge item {} is pending. Pull it by ID.",
+                sent.item.id
+            )],
+        "pane binding"
     );
 
     // Both titles empty also passes when all other checks match.
@@ -553,12 +557,13 @@ fn test_4_two_codex_panes_with_same_cwd_wake_bound_pane() {
         wake_addressed(&rig.keep, &rig.db, &sent, &same_socket_dup, 102.),
         "submitted"
     );
-    assert_eq!(
-        same_socket_dup.prompts_sent(),
-        vec![format!(
-            "agent prompt w5:p1 CSR bridge item {} is pending. Pull it by ID.",
-            sent.item.id
-        )]
+    assert!(
+        same_socket_dup.prompts_sent()
+            == vec![format!(
+                "agent prompt w5:p1 CSR bridge item {} is pending. Pull it by ID.",
+                sent.item.id
+            )],
+        "pane binding"
     );
 
     let cross_socket_dup = FixtureHerdr::default()
@@ -593,12 +598,13 @@ fn test_4_two_codex_panes_with_same_cwd_wake_bound_pane() {
         wake_addressed(&rig.keep, &rig.db, &sent2, &cross_socket_dup, 103.),
         "submitted"
     );
-    assert_eq!(
-        cross_socket_dup.prompts_sent(),
-        vec![format!(
-            "agent prompt w5:p1 CSR bridge item {} is pending. Pull it by ID.",
-            sent2.item.id
-        )]
+    assert!(
+        cross_socket_dup.prompts_sent()
+            == vec![format!(
+                "agent prompt w5:p1 CSR bridge item {} is pending. Pull it by ID.",
+                sent2.item.id
+            )],
+        "pane binding"
     );
 }
 
@@ -819,7 +825,10 @@ fn test_7_newer_binding_to_session_t_evicts_session_s() {
         )],
     );
     rig.submit_codex_prompt("codex-t", "codex-tui", &herdr_t, 110.);
-    assert_eq!(pane_binding::get(&rig.db, "codex-s").unwrap(), None);
+    assert!(
+        pane_binding::get(&rig.db, "codex-s").unwrap().is_none(),
+        "pane binding"
+    );
     assert!(pane_binding::get(&rig.db, "codex-t").unwrap().is_some());
 
     let ask_s = rig.publish_ask("codex-s", "ask-7s", 111.);
@@ -859,7 +868,10 @@ fn test_8_kill_switch_restores_10_1_4_behavior() {
             )],
         );
     rig.submit_codex_prompt("codex-s", "codex-tui", &disabled_herdr, 101.);
-    assert_eq!(pane_binding::get(&rig.db, "codex-s").unwrap(), None);
+    assert!(
+        pane_binding::get(&rig.db, "codex-s").unwrap().is_none(),
+        "pane binding"
+    );
     assert!(disabled_herdr.asked.lock().unwrap().is_empty());
 
     // Even if a binding already exists from before the kill switch was set, fallback is skipped.
@@ -1003,21 +1015,30 @@ fn lifecycle_session_end_leave_headless_and_title_stripping() {
     // Headless `codex exec` must not bind the interactive Codex TUI pane.
     let exec_herdr = stop_herdr_for("codex-exec");
     rig.bind_codex_turn("codex-exec", "codex_exec", &exec_herdr, &exec_herdr, 100.);
-    assert_eq!(pane_binding::get(&rig.db, "codex-exec").unwrap(), None);
+    assert!(
+        pane_binding::get(&rig.db, "codex-exec").unwrap().is_none(),
+        "pane binding"
+    );
 
     // Interactive `codex-tui` binds and unbinds cleanly on SessionEnd.
     let s_stop = stop_herdr_for("codex-s");
     rig.bind_codex_turn("codex-s", "codex-tui", &start_herdr, &s_stop, 101.);
     assert!(pane_binding::get(&rig.db, "codex-s").unwrap().is_some());
     rig.end_codex_session("codex-s", 102.);
-    assert_eq!(pane_binding::get(&rig.db, "codex-s").unwrap(), None);
+    assert!(
+        pane_binding::get(&rig.db, "codex-s").unwrap().is_none(),
+        "pane binding"
+    );
 
     // Explicit room leave also clears the binding.
     let s2_stop = stop_herdr_for("codex-s2");
     rig.bind_codex_turn("codex-s2", "codex-tui", &start_herdr, &s2_stop, 103.);
     assert!(pane_binding::get(&rig.db, "codex-s2").unwrap().is_some());
     rig.db.mark_session_left("codex-s2", 104.).unwrap();
-    assert_eq!(pane_binding::get(&rig.db, "codex-s2").unwrap(), None);
+    assert!(
+        pane_binding::get(&rig.db, "codex-s2").unwrap().is_none(),
+        "pane binding"
+    );
 }
 
 #[test]
@@ -1032,7 +1053,10 @@ fn bind_requires_single_cwd_candidate_and_ignores_stale_order() {
         ],
     );
     rig.submit_codex_prompt("codex-s", "codex-tui", &two_panes, 100.);
-    assert_eq!(pane_binding::get(&rig.db, "codex-s").unwrap(), None);
+    assert!(
+        pane_binding::get(&rig.db, "codex-s").unwrap().is_none(),
+        "pane binding"
+    );
 
     assert!(pane_binding::bind(
         &rig.db,
@@ -1062,5 +1086,8 @@ fn bind_requires_single_cwd_candidate_and_ignores_stale_order() {
     )
     .unwrap());
     assert!(pane_binding::get(&rig.db, "codex-t").unwrap().is_some());
-    assert_eq!(pane_binding::get(&rig.db, "codex-s").unwrap(), None);
+    assert!(
+        pane_binding::get(&rig.db, "codex-s").unwrap().is_none(),
+        "pane binding"
+    );
 }

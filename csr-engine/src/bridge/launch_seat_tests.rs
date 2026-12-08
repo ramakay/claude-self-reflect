@@ -315,9 +315,10 @@ max_live = 1
             "Run ordinary builder task"
         );
     }
-    assert_eq!(
-        warning_lines[0],
-        "warning: lanes.neon-lead.job: this lane runs as an ordinary worker in 10.1.5"
+    assert!(
+        warning_lines[0]
+            == "warning: lanes.neon-lead.job: this lane runs as an ordinary worker in 10.1.5",
+        "disabled seat warning"
     );
 
     let worker = Origin {
@@ -382,7 +383,7 @@ fn seat_off_refuses_persisted_seat_run_at_supervise_resume_and_capture() {
     let sup_err = supervise(&env.keep, &run.id, None).unwrap_err();
     assert!(
         format!("{sup_err:#}").contains("not available in 10.1.5"),
-        "unexpected supervise error: {sup_err:#}"
+        "unexpected supervise error"
     );
 
     // 2. resume refuses persisted seat run.
@@ -397,7 +398,7 @@ fn seat_off_refuses_persisted_seat_run_at_supervise_resume_and_capture() {
     .unwrap_err();
     assert!(
         format!("{resume_err:#}").contains("not available in 10.1.5"),
-        "unexpected resume error: {resume_err:#}"
+        "unexpected resume error"
     );
 
     // 3. grant refuses persisted seat run without modifying grants.
@@ -411,7 +412,7 @@ fn seat_off_refuses_persisted_seat_run_at_supervise_resume_and_capture() {
     .unwrap_err();
     assert!(
         format!("{grant_err:#}").contains("not available in 10.1.5"),
-        "unexpected grant error: {grant_err:#}"
+        "unexpected grant error"
     );
     assert!(
         run_state::read(&env.keep, &run.id)
@@ -438,7 +439,7 @@ fn seat_off_refuses_persisted_seat_run_at_supervise_resume_and_capture() {
     .unwrap_err();
     assert!(
         format!("{cap_err:#}").contains("not available in 10.1.5"),
-        "unexpected capture error: {cap_err:#}"
+        "unexpected capture error"
     );
     assert!(
         lead::record(&env.keep, &env.room).unwrap().is_none(),
@@ -465,12 +466,12 @@ fn seat_off_refuses_persisted_seat_run_at_supervise_resume_and_capture() {
     .unwrap_err();
     assert!(
         format!("{elec_err:#}").contains("not available in 10.1.5"),
-        "unexpected create_seat_for_election error: {elec_err:#}"
+        "unexpected create_seat_for_election error"
     );
     let rec_err = create_seat_recovery(&env.keep, &run, 2, "lost").unwrap_err();
     assert!(
         format!("{rec_err:#}").contains("not available in 10.1.5"),
-        "unexpected create_seat_recovery error: {rec_err:#}"
+        "unexpected create_seat_recovery error"
     );
 }
 
@@ -522,7 +523,7 @@ fn seat_off_driver_creates_no_recovery_run() {
     .unwrap_err();
     assert!(
         format!("{wake_err:#}").contains("not available in 10.1.5"),
-        "unexpected wake error: {wake_err:#}"
+        "unexpected wake error"
     );
     assert!(
         seat::read(&env.keep, &env.room).unwrap().unwrap().paused,
@@ -1212,7 +1213,7 @@ fn seat_off_fails_closed_on_malformed_run_state_and_seat_file_only_take() {
     .unwrap_err();
     assert!(
         format!("{take_plain:#}").contains("not available in 10.1.5"),
-        "unexpected plain take error for seat-file-only conversation: {take_plain:#}"
+        "unexpected plain take error for seat-file-only conversation"
     );
     let take_force = lead::take(
         &env_c.keep,
@@ -1225,7 +1226,7 @@ fn seat_off_fails_closed_on_malformed_run_state_and_seat_file_only_take() {
     .unwrap_err();
     assert!(
         format!("{take_force:#}").contains("not available in 10.1.5"),
-        "unexpected force take error for seat-file-only conversation: {take_force:#}"
+        "unexpected force take error for seat-file-only conversation"
     );
     let final_rec = lead::record(&env_c.keep, &env_c.room).unwrap().unwrap();
     assert!(final_rec.ended);
@@ -1413,7 +1414,7 @@ fn seat_read_permission_error_fails_closed() {
     .unwrap_err();
     assert!(
         format!("{take_plain:#}").contains("not available in 10.1.5"),
-        "unexpected plain take error on seat permission error: {take_plain:#}"
+        "unexpected plain take error on seat permission error"
     );
     let take_force = lead::take(
         &env_b.keep,
@@ -1426,7 +1427,7 @@ fn seat_read_permission_error_fails_closed() {
     .unwrap_err();
     assert!(
         format!("{take_force:#}").contains("not available in 10.1.5"),
-        "unexpected force take error on seat permission error: {take_force:#}"
+        "unexpected force take error on seat permission error"
     );
     assert!(lead::record(&env_b.keep, &env_b.room).unwrap().is_none());
 }
@@ -1524,7 +1525,7 @@ fn locked_seat_guard_refuses_take_and_renew_when_seat_appears_mid_flight() {
     let take_err = take_res.expect_err("second locked seat check must refuse mid-flight take");
     assert!(
         format!("{take_err:#}").contains("not available in 10.1.5"),
-        "unexpected mid-flight take error: {take_err:#}"
+        "unexpected mid-flight take error"
     );
     assert!(
         lead::record(&env_t.keep, &env_t.room).unwrap().is_none(),

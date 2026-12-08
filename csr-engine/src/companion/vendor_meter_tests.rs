@@ -259,10 +259,7 @@ fn calm_headline_leads_with_codex_or_agy_when_viewer_matches() {
         crate::bridge::item::Provider::Codex,
     );
     let cx_head = cx["headline"]["text"].as_str().unwrap();
-    assert_ne!(
-        cx_head, claude_head,
-        "Codex reset (2d) differs from Claude (5d): {cx_head}"
-    );
+    assert!(cx_head != claude_head, "vendor reset headlines must differ");
 
     let ag = forecast::outlook_with_for(
         &keep,
@@ -272,12 +269,6 @@ fn calm_headline_leads_with_codex_or_agy_when_viewer_matches() {
         crate::bridge::item::Provider::Agy,
     );
     let ag_head = ag["headline"]["text"].as_str().unwrap();
-    assert_ne!(
-        ag_head, claude_head,
-        "agy reset (4d) differs from Claude (5d): {ag_head}"
-    );
-    assert_ne!(
-        ag_head, cx_head,
-        "agy reset (4d) differs from Codex (2d): {ag_head}"
-    );
+    assert!(ag_head != claude_head, "vendor reset headlines must differ");
+    assert!(ag_head != cx_head, "vendor reset headlines must differ");
 }

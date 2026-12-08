@@ -69,7 +69,7 @@ fn agy_worker_keeps_the_guard_matched_and_reports_a_missed_check_to_the_lead() {
     assert_eq!(s["unguarded"], true);
     assert!(f.call(&["watch", &run]).contains(reason));
     let ps: Value = serde_json::from_str(&f.call(&["ps", "--json"])).unwrap();
-    assert_eq!(ps[0]["reason"], reason);
+    assert!(ps[0]["reason"] == reason, "worker guard result");
     assert_eq!(ps[0]["unguarded"], true);
     let db = rusqlite::Connection::open(f.keep.join("bridge.db")).unwrap();
     let blockers: i64 = db.query_row(
@@ -188,7 +188,10 @@ fn agy_final_replay_recovers_post_bind_guard_observation_under_lock_contention()
         .unwrap()
         .collect::<rusqlite::Result<_>>()
         .unwrap();
-    assert_eq!(blockers, vec![reason1.to_string(), reason2.to_string()]);
+    assert!(
+        blockers == vec![reason1.to_string(), reason2.to_string()],
+        "worker guard result"
+    );
 }
 
 #[test]

@@ -120,7 +120,7 @@ async fn exercise_hooks(dir: &Path, db: &Path, mode: &str) -> anyhow::Result<()>
         }
         "hook-disabled" => run_hook(dir, "startup", true, true),
         "read-only" => run_hook(dir, "startup", false, false),
-        _ => panic!("unknown mode: {mode}"),
+        _ => panic!("unknown session-start test mode"),
     }
     Ok(())
 }

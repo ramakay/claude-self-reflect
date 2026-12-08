@@ -662,9 +662,12 @@ command = \"/usr/local/bin/csr-engine\"
 
         let outcome = ensure_approvals(&config, Path::new(BIN)).unwrap();
         let ApprovalsOutcome::Added { backup } = outcome else {
-            panic!("expected Added, got {outcome:?}");
+            panic!("expected approvals to be added");
         };
-        assert_eq!(std::fs::read_to_string(backup).unwrap(), original);
+        assert!(
+            std::fs::read_to_string(backup).unwrap() == original,
+            "Codex approval settings"
+        );
         assert_eq!(backup_count(tmp.path()), 1);
 
         let after = std::fs::read_to_string(&config).unwrap();
@@ -680,7 +683,10 @@ command = \"/usr/local/bin/csr-engine\"
         let tools_tbl = csr["tools"].as_table().unwrap();
         assert_eq!(tools_tbl.len(), 3);
         for tool in BRIDGE_APPROVED_TOOLS {
-            assert_eq!(tools_tbl[tool]["approval_mode"].as_str(), Some("approve"));
+            assert!(
+                tools_tbl[tool]["approval_mode"].as_str() == Some("approve"),
+                "Codex approval settings"
+            );
         }
     }
 
@@ -702,8 +708,14 @@ command = \"/usr/local/bin/csr-engine\"
         assert_eq!(backup_count(tmp.path()), 1);
 
         let second = ensure_approvals(&config, Path::new(BIN)).unwrap();
-        assert_eq!(second, ApprovalsOutcome::AlreadyPresent);
-        assert_eq!(std::fs::read_to_string(&config).unwrap(), after_first);
+        assert!(
+            second == ApprovalsOutcome::AlreadyPresent,
+            "Codex approval settings"
+        );
+        assert!(
+            std::fs::read_to_string(&config).unwrap() == after_first,
+            "Codex approval settings"
+        );
         assert_eq!(backup_count(tmp.path()), 1);
     }
 
@@ -725,7 +737,10 @@ command = \"/usr/local/bin/csr-engine\"
             no_server_outcome,
             ApprovalsOutcome::Skipped { ref reason } if reason.contains("not registered")
         ));
-        assert_eq!(std::fs::read_to_string(&no_server).unwrap(), no_server_raw);
+        assert!(
+            std::fs::read_to_string(&no_server).unwrap() == no_server_raw,
+            "Codex approval settings"
+        );
 
         let disabled = tmp.path().join("config.toml");
         let disabled_raw =
@@ -736,7 +751,10 @@ command = \"/usr/local/bin/csr-engine\"
             disabled_outcome,
             ApprovalsOutcome::Skipped { ref reason } if reason.contains("disabled")
         ));
-        assert_eq!(std::fs::read_to_string(&disabled).unwrap(), disabled_raw);
+        assert!(
+            std::fs::read_to_string(&disabled).unwrap() == disabled_raw,
+            "Codex approval settings"
+        );
         assert_eq!(backup_count(tmp.path()), 0);
     }
 
@@ -838,7 +856,10 @@ esac
             register_for_setup(&codex, Some(&config), BIN, Duration::from_secs(10), &keep);
         assert!(matches!(outcome, CodexMcpOutcome::LeftAlone { .. }));
         assert!(!tmp.path().join("add.called").exists());
-        assert_eq!(std::fs::read_to_string(&config).unwrap(), original);
+        assert!(
+            std::fs::read_to_string(&config).unwrap() == original,
+            "Codex approval settings"
+        );
 
         scope::set_enabled(&keep, true, "test", &[Provider::Codex]).unwrap();
         let outcome =
@@ -855,14 +876,17 @@ esac
         let final_raw = std::fs::read_to_string(&config).unwrap();
         let parsed: toml::Value = toml::from_str(&final_raw).unwrap();
         let server = &parsed["mcp_servers"][MCP_SERVER_NAME];
-        assert_eq!(server["command"].as_str(), Some(BIN));
+        assert!(
+            server["command"].as_str() == Some(BIN),
+            "Codex approval settings"
+        );
         assert_eq!(server["tools"].as_table().unwrap().len(), 3);
         for tool in BRIDGE_APPROVED_TOOLS {
             let header = format!("[mcp_servers.{MCP_SERVER_NAME}.tools.{tool}]");
             assert_eq!(final_raw.matches(&header).count(), 1);
-            assert_eq!(
-                server["tools"][tool]["approval_mode"].as_str(),
-                Some("approve")
+            assert!(
+                server["tools"][tool]["approval_mode"].as_str() == Some("approve"),
+                "Codex approval settings"
             );
         }
     }
@@ -892,7 +916,10 @@ esac
                 matches!(&outcome, CodexMcpOutcome::LeftAlone { reason, .. } if reason.starts_with(key))
             );
             assert!(!tmp.path().join("add.called").exists());
-            assert_eq!(std::fs::read_to_string(&config).unwrap(), original);
+            assert!(
+                std::fs::read_to_string(&config).unwrap() == original,
+                "Codex approval settings"
+            );
             assert_eq!(backup_count(tmp.path()), 0);
         }
     }
@@ -908,11 +935,15 @@ esac
         let original = format!("{CURRENT}default_tools_approval_mode = \"prompt\"\n");
         std::fs::write(&config, &original).unwrap();
 
-        assert_eq!(
-            register_for_setup(&codex, Some(&config), BIN, Duration::from_secs(10), &keep),
-            CodexMcpOutcome::AlreadyCurrent
+        assert!(
+            register_for_setup(&codex, Some(&config), BIN, Duration::from_secs(10), &keep)
+                == CodexMcpOutcome::AlreadyCurrent,
+            "Codex approval settings"
         );
-        assert_eq!(std::fs::read_to_string(&config).unwrap(), original);
+        assert!(
+            std::fs::read_to_string(&config).unwrap() == original,
+            "Codex approval settings"
+        );
         assert_eq!(backup_count(tmp.path()), 0);
         assert!(!tmp.path().join("add.called").exists());
     }
@@ -932,11 +963,15 @@ esac
         ] {
             let _kill = scope::KillSwitchForTest::set(killed);
             scope::set_enabled(&keep, on, "test", &[vendor]).unwrap();
-            assert_eq!(
-                register_for_setup(&codex, Some(&config), BIN, Duration::from_secs(10), &keep),
-                CodexMcpOutcome::AlreadyCurrent
+            assert!(
+                register_for_setup(&codex, Some(&config), BIN, Duration::from_secs(10), &keep)
+                    == CodexMcpOutcome::AlreadyCurrent,
+                "Codex approval settings"
             );
-            assert_eq!(std::fs::read_to_string(&config).unwrap(), CURRENT);
+            assert!(
+                std::fs::read_to_string(&config).unwrap() == CURRENT,
+                "Codex approval settings"
+            );
             assert_eq!(backup_count(tmp.path()), 0);
         }
         assert!(!tmp.path().join("add.called").exists());
@@ -953,7 +988,10 @@ esac
             std::fs::write(&config, &original).unwrap();
             let outcome = ensure_approvals(&config, Path::new(BIN)).unwrap();
             assert!(matches!(outcome, ApprovalsOutcome::Skipped { .. }));
-            assert_eq!(std::fs::read_to_string(&config).unwrap(), original);
+            assert!(
+                std::fs::read_to_string(&config).unwrap() == original,
+                "Codex approval settings"
+            );
             assert_eq!(backup_count(tmp.path()), 0);
         }
     }
@@ -969,7 +1007,10 @@ esac
             assert!(
                 matches!(outcome, ApprovalsOutcome::Skipped { ref reason } if reason.contains("this csr-engine binary"))
             );
-            assert_eq!(std::fs::read_to_string(&config).unwrap(), original);
+            assert!(
+                std::fs::read_to_string(&config).unwrap() == original,
+                "Codex approval settings"
+            );
             assert_eq!(backup_count(tmp.path()), 0);
         }
     }

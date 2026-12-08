@@ -117,7 +117,8 @@ async fn exercise_daemon() {
     let mut answered = false;
     for _ in 0..200 {
         if service.is_finished() {
-            panic!("daemon exited: {:?}", service.await);
+            let _ = service.await;
+            panic!("daemon exited before answering");
         }
         if socket_path(&dir).exists() && request(&db, &dir, tests::input(&dir)).await.is_some() {
             answered = true;

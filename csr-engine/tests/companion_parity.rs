@@ -97,12 +97,15 @@ fn csr_parts_suppresses_claude_only_rings_for_codex_and_agy() {
         c.bridge.card.viewer_provider = Some(provider);
         let labels: Vec<String> = contract::csr_parts(&c).into_iter().map(|p| p.1).collect();
         if expect_claude {
-            assert_eq!(labels.len(), 4, "{provider:?}: {labels:?}");
+            assert_eq!(labels.len(), 4, "Claude contract label count");
         } else {
-            assert_eq!(labels, ["2 recalls used"], "{provider:?}: {labels:?}");
+            assert!(
+                labels == ["2 recalls used"],
+                "session-specific pane content"
+            );
             assert!(
                 labels.iter().all(|l| !l.contains("Claude")),
-                "{provider:?}: {labels:?}"
+                "foreign contract labels mention Claude"
             );
         }
     }
@@ -174,7 +177,7 @@ fn header_ctx_color_falls_back_to_percent_thresholds_for_codex_and_agy() {
         let high_rb = max_red_bias(&pix_high, run_high);
         assert!(
             high_rb >= 40 && low_rb <= 25,
-            "{provider}: expected 90% risk tint (r-b={high_rb}) vs 40% quiet (r-b={low_rb})"
+            "header risk tint must differ from quiet tint"
         );
         assert!(!m_high
             .text_runs
@@ -335,7 +338,7 @@ fn popups_name_session_vendor_for_codex_and_agy() {
             provider,
         )
         .unwrap();
-        assert_eq!(d.heading, title);
+        assert!(d.heading == title, "session-specific pane content");
         let all = observation::rows(&d, 80).join("\n");
         assert!(all.contains(cap));
         assert!(all.contains(earlier));
@@ -384,7 +387,10 @@ fn popups_name_session_vendor_for_codex_and_agy() {
         let all = observation::rows(&d, 80).join("\n");
         assert!(all.contains(hands_over));
         let keys = observation::footer_keys(Some(&d));
-        assert!(keys.contains(&("s", enter_label)), "{provider:?}: {keys:?}");
+        assert!(
+            keys.contains(&("s", enter_label)),
+            "missing session prompt shortcut"
+        );
         if provider != Provider::Claude {
             assert!(!all.contains("Claude"));
         }
@@ -462,7 +468,7 @@ fn lost_and_same_page_text_and_sprite_adapt_to_vendor() {
     }
     assert!(
         title_xs[1] < title_xs[0] && title_xs[2] == title_xs[1],
-        "expected Codex/agy Same page? title without sprite offset: {title_xs:?}"
+        "vendor titles must omit the sprite offset"
     );
 }
 
@@ -485,11 +491,17 @@ fn usage_text_views_and_team_vendor_adapt_to_codex_and_agy() {
     ] {
         let r1 = missing.row_for(p);
         let r2 = rejected.row_for(p);
-        assert!(r1.contains(&format!("tell {who}:")), "{p:?}: {r1}");
-        assert!(r2.contains(&format!("tell {who}:")), "{p:?}: {r2}");
+        assert!(
+            r1.contains(&format!("tell {who}:")),
+            "missing key hint names the session vendor"
+        );
+        assert!(
+            r2.contains(&format!("tell {who}:")),
+            "rejected key hint names the session vendor"
+        );
         if p != Provider::Claude {
-            assert!(!r1.contains("Claude"), "{p:?}: {r1}");
-            assert!(!r2.contains("Claude"), "{p:?}: {r2}");
+            assert!(!r1.contains("Claude"), "missing key hint mentions Claude");
+            assert!(!r2.contains("Claude"), "rejected key hint mentions Claude");
         }
         let rows = api_credit::rows_for(Some(&rejected), None, p);
         assert!(rows[0].contains(&format!("tell {who}:")));
@@ -568,7 +580,10 @@ fn usage_text_views_and_team_vendor_adapt_to_codex_and_agy() {
             }],
             p,
         );
-        assert_eq!(coach["title"], format!("How {who} read you"));
+        assert!(
+            coach["title"] == format!("How {who} read you"),
+            "session-specific pane content"
+        );
         let fl = flight::flight_section_for(
             &json!({
                 "agents": [{
@@ -626,7 +641,10 @@ fn usage_text_views_and_team_vendor_adapt_to_codex_and_agy() {
             80,
             false,
         ));
-        assert!(legend.contains(&format!("handed to {who}")), "{legend}");
+        assert!(
+            legend.contains(&format!("handed to {who}")),
+            "legend names the handoff recipient"
+        );
     }
 
     // Row 39: TeamMember::vendor

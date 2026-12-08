@@ -873,8 +873,11 @@ fn sync_file_strips_image_payload_and_second_sync_is_up_to_date() {
         .collect();
     assert_eq!(lines.len(), 2);
     let block = &lines[1]["message"]["content"][0];
-    assert_eq!(block["type"], "image");
-    assert_eq!(block["source"]["media_type"], "image/png");
+    assert!(block["type"] == "image", "mirrored image content");
+    assert!(
+        block["source"]["media_type"] == "image/png",
+        "mirrored image content"
+    );
     let marker = block["source"]["data"].as_str().unwrap();
     assert!(marker.starts_with("[image omitted by Self-Reflect: png "));
 
@@ -896,9 +899,9 @@ fn sync_file_keeps_incomplete_image_and_scrubs_its_key() {
     let key = format!("{}{}", "AIza", "C".repeat(35));
     let payload = format!("iVBORw0KGgoAAAANSUhEUgAA{key}{}", "A".repeat(2048));
     let row = serde_json::json!({"data": payload}).to_string();
-    assert_eq!(
-        crate::mirror_images::strip_line(row.as_bytes()).as_ref(),
-        row.as_bytes()
+    assert!(
+        crate::mirror_images::strip_line(row.as_bytes()).as_ref() == row.as_bytes(),
+        "mirrored image content"
     );
     let line = format!("{row}\n");
     fs::write(&src, &line).unwrap();
@@ -910,8 +913,8 @@ fn sync_file_keeps_incomplete_image_and_scrubs_its_key() {
     );
     let stored: serde_json::Value =
         serde_json::from_slice(&rig.decoded("incomplete-image.jsonl")).unwrap();
-    assert_eq!(
-        stored["data"],
-        payload.replace(&key, "[secret redacted: google_api_key]")
+    assert!(
+        stored["data"] == payload.replace(&key, "[secret redacted: google_api_key]"),
+        "mirrored image content"
     );
 }

@@ -432,7 +432,7 @@ mod tests {
         let t = &queue.tasks[0];
         assert_eq!(t.status, "queued");
         assert_eq!(t.kind, Kind::Build);
-        assert_eq!(t.dependencies, vec!["dep-a"]);
+        assert!(t.dependencies == vec!["dep-a"], "room task routing");
         assert_eq!(t.target.as_deref(), Some("orig-target"));
         assert_eq!(t.last_at, 100.0);
     }
@@ -475,10 +475,9 @@ mod tests {
         ] {
             let (next, queued) = make_queue(status).next();
             assert!(queued);
-            assert_eq!(
-                next.map(|t| t.label).as_deref(),
-                Some("WAIT1"),
-                "status {status} must satisfy dependency"
+            assert!(
+                next.map(|t| t.label).as_deref() == Some("WAIT1"),
+                "room task routing"
             );
         }
     }
@@ -511,7 +510,10 @@ mod tests {
                     )?;
                 }
                 let res = open_tasks(conn, "r_badjson", 1000.0).unwrap();
-                assert_eq!(res.open, vec![("T-OK".to_owned(), "queued".to_owned())]);
+                assert!(
+                    res.open == vec![("T-OK".to_owned(), "queued".to_owned())],
+                    "room task routing"
+                );
                 assert_eq!(res.older_hidden, 0);
                 Ok(())
             })

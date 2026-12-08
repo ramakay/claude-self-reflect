@@ -661,9 +661,9 @@ mod tests {
             c.bridge.card.viewer_provider = Some(p);
             c.figure["cache"] = json!({"reuse_tokens": 1200, "reuse_percent": 75.0});
             let got = cache_reuse(&c).unwrap();
-            assert_eq!(
-                got,
-                format!("Latest {who} reply · 1200 tokens reused (75%)")
+            assert!(
+                got == format!("Latest {who} reply · 1200 tokens reused (75%)"),
+                "usage headline"
             );
         }
     }

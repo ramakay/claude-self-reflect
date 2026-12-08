@@ -164,7 +164,10 @@ mod tests {
         assert_eq!(notices.len(), 1);
         assert!(notices[0].contains("could not back up"));
         assert_eq!(fs::read_link(&settings).unwrap(), target);
-        assert_eq!(fs::read_to_string(&target).unwrap(), original);
+        assert!(
+            fs::read_to_string(&target).unwrap() == original,
+            "vendor settings"
+        );
     }
 
     #[test]
@@ -188,7 +191,10 @@ mod tests {
             assert_eq!(notices.len(), 1);
             assert!(notices[0].contains("is not valid JSON"));
             assert!(notices[0].contains(&settings.display().to_string()));
-            assert_eq!(fs::read_to_string(&settings).unwrap(), original);
+            assert!(
+                fs::read_to_string(&settings).unwrap() == original,
+                "vendor settings"
+            );
             assert_eq!(fs::read_dir(parent).unwrap().count(), 1);
         }
     }
