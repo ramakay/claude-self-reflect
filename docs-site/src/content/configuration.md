@@ -1,16 +1,18 @@
----
-title: Configuration
----
+# Configure the process that uses a setting
 
-## MCP Registration
+Find the host, daemon or installer setting you need and configure a consistent database snapshot.
+
+**Works in** Claude Code, Codex and agy. Set host-specific options in the process named below.
+
+## Register the MCP server
 
 `csr-engine setup` registers the server. To register it manually with Claude Code, run `claude mcp add claude-self-reflect csr-engine -s user`. For Codex registration alone, run `csr-engine setup --codex-only`.
 
-## Hooks
+## Preview hook changes
 
 Preview the Claude hook entries with `csr-engine hook install`. Apply them to `$HOME/.claude/settings.json` with `csr-engine hook install --apply`.
 
-## Environment Variables
+## Choose variables by process
 
 Set a variable in the environment of the process that reads it. An installer answer affects one setup run. A running daemon or MCP server needs a restart to pick up a new environment. Use `1` for a disable switch unless its row specifies another value.
 
@@ -146,7 +148,7 @@ The daemon discovers repositories from named paths and recent session activity. 
 | `CSR_CODEMAP_POLL_SECS`, `CSR_CODEMAP_NO_WATCH` | Seconds between polls (default 60). Use `1` for the second variable to turn off the watcher while retaining polling and the hook queue. |
 | `CSR_CODEMAP_LOCK_WAIT_SECS`, `CSR_CODEMAP_ALLOW_TEMP` | Seconds to wait for a repository scan lock (default 30). Use `1` for the second variable to allow repositories under temporary paths. |
 
-## Bridge and API config files
+## Configure the Bridge and API callers
 
 Paths in this table are relative to `$HOME/.claude-self-reflect/`.
 
@@ -158,7 +160,7 @@ Paths in this table are relative to `$HOME/.claude-self-reflect/`.
 | `console-org.json` | Claude Console organization selected during `csr-engine companion api setup --console`. |
 | `console-balance.json` | Cached Console balance, state and fetch time. |
 
-## Database
+## Back up a live database
 
 The default SQLite file is `$HOME/.claude-self-reflect/csr-engine.db`. Use the global `--db-path <path>` option to choose another database. Use `--projects-dir <path>` to choose another Claude projects directory.
 
@@ -180,7 +182,7 @@ For optional off-machine shipping, add `ship_command` to `backup.toml`. Its valu
 
 Preview integration removal with `csr-engine uninstall --dry-run`. Preview data removal with `csr-engine uninstall --purge --dry-run`. This retains the transcript mirror. Preview the plan that also deletes the mirror with `csr-engine uninstall --purge-mirror --dry-run`. If the vendor has deleted a source transcript, the mirror may hold its only remaining copy. Apply the chosen level by replacing `--dry-run` with `--yes`. Read the output for skipped or incomplete steps. Reinstall the binary before running setup again if uninstall removed it.
 
-## Disk Usage
+## Check disk usage
 
 Measure the data directory on the machine you plan to back up. For example, `du -sh "$HOME/.claude-self-reflect"` reports the allocated space for the directory. Measure the mirror, index generations and snapshots separately when budgeting for backups. Conversation counts alone cannot predict the size of their transcripts or embeddings.
 
@@ -202,4 +204,6 @@ These names identify instrumentation, process handoffs and test fixtures. Leave 
 | Replay and rescore fixtures | `CSR_REPLAY_DIR`, `CSR_REPLAY_OUT`, `CSR_REPLAY_PAIRS`, `CSR_REPLAY_STARTS`, `CSR_RESCORE_DUMP` and `CSR_RESCORE_PROBES` supply replay and rescoring inputs. |
 | SessionStart and child-process fixtures | `CSR_SB_DATA`, `CSR_SB_DIR`, `CSR_SB_LINES`, `CSR_SB_SESSION`, `CSR_SB_STALE_LINES`, `CSR_TEST_DAEMON_CACHE_CHILD`, `CSR_TEST_ENDPOINT_LOCK_CHILD` and `CSR_TEST_NEVER_SET_9F2` are test inputs. |
 
-Next: [Privacy](#/docs/privacy).
+## Where to go next
+
+- [Check data exposure](#/docs/privacy) to see where each caller sends data and which account pays.

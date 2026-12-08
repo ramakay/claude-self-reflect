@@ -225,12 +225,12 @@ export default function Layout() {
               <span>Search</span>
               <kbd>/</kbd>
             </button>
-            <Link className="site-nav__link site-nav__link--docs" to={homeOf(version)}>Docs</Link>
-            <Link className="site-nav__link" to="/docs/why-csr">Guide</Link>
-            <Link className="site-nav__link" to="/docs/features">Features</Link>
+            <Link className="site-nav__link site-nav__link--docs" to="/docs/features">Start</Link>
+            <Link className="site-nav__link" to="/docs/recovery">Recover</Link>
+            <Link className="site-nav__link" to="/docs/bridge">Hand off</Link>
             <Link className="site-nav__link" to="/docs/mcp-tools">Reference</Link>
-            <Link className="site-nav__link" to="/docs/architecture">Architecture</Link>
-            <Link className="site-nav__link" to="/docs/report-card">Status</Link>
+            <Link className="site-nav__link" to="/docs/privacy">Privacy</Link>
+            <Link className="site-nav__link" to="/docs/whats-new">What's new</Link>
             <button className="theme-toggle" onClick={() => { const n = theme === 'dark' ? 'light' : 'dark'; localStorage.setItem('csr-theme', n); setTheme(n) }} aria-label="Toggle theme">
               {theme === 'dark' ? <Sun size={17} /> : <Moon size={17} />}
             </button>

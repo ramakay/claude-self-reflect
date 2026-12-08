@@ -1,8 +1,10 @@
----
-title: Privacy & Security
----
+# Check what leaves your machine and who pays
 
-## Local by Default
+Find the caller, the material it sends and the account it uses. Choose where to disable it.
+
+**Works in** Claude Code and Codex for local search, agy for known or enrolled projects, and all three for Bridge delivery. Automatic briefings, nightly model threads and live companion looks are Claude Code only.
+
+## What stays on your machine?
 
 The timing log holds timing, counts, sizes and scores. Each prompt detail holds only its character count and a salted 8-hex hash, never prompt text. The salt stays in a local `0600` file. At daemon startup, a one-time scrub removes prompt and old session-start previews from the current and rotated logs. For old prompt entries, the count and hash cover only the saved preview; if the salt is unusable, the scrub writes only the count. New prompt detail lines are omitted if the salt is unusable. Set `CSR_NO_TIMING_DETAIL=1` where Claude Code starts to turn off prompt detail lines; timing lines stay on.
 
@@ -17,15 +19,13 @@ The timing log holds timing, counts, sizes and scores. Each prompt detail holds 
 
 Your coding agents search locally. The engine records local telemetry. The documentation site separately embeds a GoatCounter page-view script. The table below identifies remote requests and their controls.
 
-## Consent-Gated Activation
+The code map stores repository metadata in SQLite. Its traversal guards avoid designated sensitive locations. `CSR_NO_CODEMAP=1` disables code mapping.
+
+## Choose when setup activates integrations
 
 The installer can download the binary without activation. `CSR_AUTO_SETUP=1` requests unattended setup. An npm upgrade on macOS can restart an already-loaded daemon. See [Installation](#/docs/installation) for `CSR_SKIP_SETUP` and first-run behavior.
 
-## Code Map
-
-The code map stores repository metadata in SQLite. Its traversal guards avoid designated sensitive locations. `CSR_NO_CODEMAP=1` disables code mapping.
-
-## Network and model use
+## Which caller sends data, who pays and how do I stop it?
 
 | Caller | What is sent | Recipient | Credential or payer | When enabled | How to stop it | Source receipt |
 |---|---|---|---|---|---|---|
@@ -55,16 +55,30 @@ Headless CLI calls inherit their process environment. Depending on the caller, a
 
 Changing a daemon setting requires updating its environment. See [The Bridge](#/docs/bridge) for vendor consent and [Installation](#/docs/installation) for setup and removal.
 
-## Data
+## Check live companion looks
+
+**Works in** Claude Code for automatic live looks.
+
+With Dreams enabled, the companion can ask the host model a question about the current session. The first scheduled look can run after six main-session steps in a new chapter. A finished background agent can also trigger a look. An open note, an unattended session, a spent chapter or the budget can hold it back.
+
+The host reader sees the conversation and a brief containing selected files, changes, corrections and previous dreams. The optional Neon reader receives a prepared evidence packet through agy. The dream log keeps the brief. A compaction can discard the answer after the model has spent tokens.
+
+The host budget estimates the next look from the last look or step. Without a Neon seat, its allowance is one token per ten Claude tokens spent in the session. A request has no token ceiling and can exceed that estimate. The next look waits for the share to recover. A failed fork is charged at its estimated usage.
+
+Turn Dreams off in `/config` to stop new companion looks. A look already running can finish. Set `CSR_NO_DREAMING=1` before starting Claude Code to stop looks in that host. To stop the daemon’s dream cycle too, run setup with the variable set so the managed daemon inherits it. `CSR_NO_AI_NARRATIVES=1` controls host CLI narrative calls separately.
+
+The **You should know** plugin can receive selected prior-session facts on its proposal request. Turning Dreams off in `/config` or setting `CSR_NO_DREAMING=1` leaves those additions enabled. Only `CSR_NO_YSK_BRIEF=1` stops them.
+
+## Inspect the mirror before removing data
 
 Preview removal before deleting anything. The database contains imported work and saved reflections. The mirror may hold the last copy of a transcript. Standard removal retains both. Purging the data directory and purging the mirror are separate choices.
 ```bash
 csr-engine uninstall --dry-run
 ```
 
-Source conversations never modified.
+The importer leaves source conversations in place. `--purge` removes the database and its indexed fallback. `--purge-mirror` also removes the retained transcript copy. [Preview the exact removal level](#/docs/installation#preview-removal).
 
-## Security
+## Check how private text is handled
 
 - The MCP server speaks stdio and opens no port
 - The journal binds to loopback. It defaults to port 7373 and can select another port. `CSR_JOURNAL_PORT` sets the port and `CSR_NO_JOURNAL_SERVER=1` disables the server.
@@ -74,3 +88,19 @@ Source conversations never modified.
 - The scrubber removes recognized, complete `<private>...</private>` spans within processed text.
 - The transcript mirror (scrubbed, compressed copies of your transcripts) lives under `~/.claude-self-reflect/mirror/` with directories at `0700` and files at `0600`. `CSR_NO_MIRROR=1` turns it off
 - Bridge notes are stored in a local database. Disabling the Bridge retains it. Retained snapshots and configured exports can contain earlier copies.
+
+A private span split across mirror records can leave text visible. The companion’s own data directories use `0700` permissions and its files use `0600`. The loopback journal requires a CSRF token for POST requests.
+
+## Inspect the local journal
+
+Open `http://127.0.0.1:7373/` if the journal is using its default port. Check the configured port if it is serving elsewhere.
+
+- **Home:** the week's dreams.
+- **`/board`:** open items at a glance. **`/corrections`:** your corrections over time.
+- **`/dream/{id}`:** the code's shape before and after, as an AST diff.
+- **Act in the browser:** resolve or dismiss a git-check dream.
+- **Scripting:** `/api/dreams` (JSON) and `/healthz`.
+
+## Where to go next
+
+- [Choose install settings](#/docs/installation) to review consent and daemon settings before activating a caller.

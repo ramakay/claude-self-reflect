@@ -1,8 +1,10 @@
----
-title: Troubleshooting
----
+# Diagnose a missing result or an incomplete setup
 
-## Installation
+Check registration, search coverage, unexpected charges or the steps left after removal.
+
+**Works in** Claude Code, Codex and agy. Hook trust, pane support and readings depend on the host.
+
+## Why did setup fail?
 
 ### "spawn ENOENT"
 Check `PATH` and the executable path recorded in the host’s MCP configuration. Verify the file exists.
@@ -19,16 +21,17 @@ No ONNX binaries. Use Linux VM, WSL2, or Apple Silicon.
 ln -s /mnt/c/Users/<windows-user>/.claude ~/.claude
 ```
 
-## MCP
+## Why are my tools missing?
 
 ### Tools not available
 ```bash
-claude mcp remove claude-self-reflect 2>/dev/null
+claude mcp list
+# If the registration is missing or stale:
 csr-engine setup
 # Restart Claude Code
 ```
 
-## Bridge
+## Why are Bridge notes missing?
 
 ### Codex never shows notes
 Codex skips a hook it does not trust, with no message. Start `codex` in a terminal once and accept the CSR hook. Check with `csr-engine companion bridge status`.
@@ -42,7 +45,7 @@ The server lists Bridge tools according to the current setting. Refresh or resta
 ### CSR_NO_BRIDGE is set but the daemon still checks leads
 The daemon keeps the environment that setup gave it. Run `csr-engine setup` again with the variable set, or use `csr-engine companion bridge off`.
 
-## Search
+## Why is search empty?
 
 ### No results
 ```bash
@@ -51,15 +54,15 @@ csr-engine --import  # Re-import
 csr-engine eval      # Diagnostics
 ```
 
-## Performance
+## Why is the first request slow?
 
 ### Slow first startup
-Check model acquisition, index generation loading or rebuilding, and whether the request went through the daemon.
+A first slow request can come from downloading the embedding model, rebuilding the index, or bypassing a cold daemon.
 
 ### Inspecting the DB with system sqlite3 (macOS)
 Run `csr-engine status --deep` to request a fresh integrity check using the engine’s SQLite connection.
 
-## AI Narratives
+## Which caller charged my account?
 
 ### Unexpected charges
 Check host credentials, Batch, API workers, probes and the selected companion reader. See [Privacy & Security](#/docs/privacy) for payloads, payers and switches.
@@ -76,12 +79,24 @@ For a daemon you started by hand, stop it and start `csr-engine daemon` again fr
 
 `CSR_NO_AI_NARRATIVES=1` stops the briefing, the story calls, ratification and the model calls of the dream commands. Their local stages still run. It does not stop the Batch API narrator. Companion Dreams is a separate switch: turn off Dreams in `/config`, or set `CSR_NO_DREAMING=1` in the environment Claude Code runs in.
 
-## Companion
+## Why is the panel missing?
 
 ### No CSR panel in a plain terminal
-Type `/csr` in Claude Code to request the panel. In herdr, check the pane binding and the session’s terminal. See [Choose your view](#/docs/companion-views).
+Type `/csr` in Claude Code to request the panel. In herdr, check the pane binding and the session’s terminal. See [Choose your view](#/docs/companion#choose-a-view).
 
-## Help
+## Why is a context or quota reading missing?
+
+Claude Code supplies native context readings. Codex CLI can show a context warning at 75% or higher when there is a room peer. agy has no native context percentage. An unknown reading can appear as `ctx --`. For account limits, check the host login and the relevant [quota setting](#/docs/privacy).
+
+## Why did removal stop partway?
+
+Read the final `not finished:` line. If the daemon is still running, the uninstaller retains the package, binary and data. Review the paths and run `csr-engine uninstall --dry-run` before applying any remaining step. See [preview removal](#/docs/installation#preview-removal) for the difference between purging the index and purging the transcript mirror.
+
+## Where can I report a problem?
 
 - `csr-engine eval --full` prints 25 results plus a census line at this release tip.
 - [GitHub Issues](https://github.com/ramakay/claude-self-reflect/issues)
+
+## Where to go next
+
+- [Verify a first result](#/docs/quickstart) to read a known turn after the repair.

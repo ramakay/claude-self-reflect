@@ -1,31 +1,15 @@
----
-title: The Bridge
----
+# Hand work to another coding agent
 
-The Bridge lets the coding agents on your machine pass short notes to each other. It works with Claude Code, Codex and Antigravity (`agy`). It is on by default; you can turn it off at any time.
+Send a decision and its turn number to the session that needs them. Check the room feed and decide whether to wake the recipient.
 
-## What it does
+**Works in** Claude Code, Codex and agy with Bridge enabled. Explicit wake needs a verified idle, unfocused herdr pane in Claude Code, Codex CLI or agy.
 
-- Each agent session in a git repository publishes small typed notes: a decision, a changed file, a blocker, a task, what it waits on, its context state, a question or an answer.
-- The notes go into one local database, `~/.claude-self-reflect/csr-companion/bridge.db`.
-- Sessions in the same repository share one room. A main checkout and its linked worktrees are one room. Another repository, or a folder outside git, is not in the room. A folder outside git can get its own room with `csr-engine companion bridge room add <folder>`, and a headless Codex or `agy` worker launched from an enrolled session joins its parent's room even outside a repository.
-- The companion pane shows the notes and who is working.
-- A note alone never starts a turn: it does not wake an idle session and does not press Enter. The one exception is an explicit wake, described below.
+## Check the room and join it
 
-## How a note reaches an agent
-
-- **At the next prompt.** The agent's prompt hook adds at most 2 notes, in at most 512 bytes. Each note carries its id.
-- **During a running turn.** A note addressed to one session can arrive inside that session's running turn, at most 3 times per turn:
-  - Claude Code: after its next edit, write or shell command.
-  - Codex: after its next tool call.
-  - agy: at its next model call inside the turn.
-- **At the end of a turn.** An urgent note addressed to a Claude Code session can hold the turn open once, through the Stop hook, so Claude reads it before it stops.
-- **First eligible prompt.** Your coding agents can receive one room brief per session. Solo sessions, managed workers and subagents can be excluded.
-- **On request.** An agent reads the whole note, including any attached body, with the MCP tool `csr_bridge_pull`.
-- **Explicit wake (`--wake` / `wake: true`).** Only when requested on an addressed note, CSR sends a pull-by-ID pointer to the recipient's verified idle herdr pane; agy wake needs herdr's agy integration, installed with `herdr integration install antigravity-cli`.
-- Only notes from the last 24 hours are pushed.
-
-## On by default
+```bash
+csr-engine companion bridge status          # consent, kill switch, room, peers, item counts, bridge.db size
+csr-engine companion bridge status --json
+```
 
 New setup defaults the Bridge on for disclosed vendors. An interactive first setup asks whether to keep it on. Noninteractive setup can apply the default. A prior refusal persists. Use `csr-engine companion bridge off` or `CSR_NO_BRIDGE=1` to disable it.
 
@@ -50,7 +34,33 @@ Then do these steps:
 2. **agy:** restart agy sessions that were open. agy reads its hooks when it starts. To enroll a running agy session without a restart, run `csr-engine companion bridge join --provider agy --session <id> --cwd <repo>`.
 3. **Your coding agents:** refresh the tool list, or restart clients that cache it. The server checks the current Bridge state when listing tools.
 
-## What crosses, and what never does
+## Send a pointer to the next agent
+
+Sessions in a repository and its linked worktrees share a room. Use `csr-engine companion bridge team` to find the recipient’s session ID. In that room, ask your agent to call `csr_bridge_publish`. Replace the example session and turn with the evidence you want to share.
+
+```json
+{"kind":"decision","summary":"Use the queue discussed in session SOURCE_ID, turn 12.","to":"RECIPIENT_SESSION_ID"}
+```
+
+## Read the room feed or pull your note
+
+Run `csr-engine companion bridge feed` for the room’s recent decisions, questions, replies and run changes. Use `--since` or `--limit` to narrow the feed, or `--json` to read structured output. The room feed shows activity across sessions. Your inbox holds deliveries for your session. Its prompt hook can show a short summary and item ID. Call `csr_bridge_pull` with that ID for the full note, then `csr_bridge_ack` with the ID in `ids` to acknowledge it for your session.
+
+- **At the next prompt.** The agent's prompt hook adds at most 2 notes, in at most 512 bytes. Each note carries its id.
+- **During a running turn.** A note addressed to one session can arrive inside that session's running turn, at most 3 times per turn:
+  - Claude Code: after its next edit, write or shell command.
+  - Codex: after its next tool call.
+  - agy: at its next model call inside the turn.
+- **At the end of a turn.** An urgent note addressed to a Claude Code session can hold the turn open once, through the Stop hook, so Claude reads it before it stops.
+- **First eligible prompt.** Your coding agents can receive one room brief per session. Solo sessions, managed workers and subagents can be excluded.
+- **On request.** An agent reads the whole note, including any attached body, with the MCP tool `csr_bridge_pull`.
+- Only notes from the last 24 hours are pushed.
+
+## Wake an idle teammate on request
+
+When the owner asks, add `"wake":true` to an addressed publish. The wake sends a pull-by-ID pointer to the verified idle, unfocused terminal pane. Codex desktop has no terminal wake. For agy, herdr’s Antigravity integration must report the session ID. A regular publish waits for delivery.
+
+## What can the recipient see?
 
 When the Bridge is on, these can cross from one agent to another:
 
@@ -69,7 +79,7 @@ Bridge note filtering applies these checks before delivery:
 
 Identity: CSR binds each session to the process of its agent and the start time of that process. An agent cannot claim another session's name in a tool call.
 
-## How long notes are kept
+## How long does a note last?
 
 | Kind | Kept |
 |------|------|
@@ -79,7 +89,7 @@ Identity: CSR binds each session to the process of its agent and the start time 
 
 `csr-engine companion bridge off` stops capture and delivery. It retains the active store. Before removing data, preview `csr-engine uninstall --dry-run`. The database holds notes and other records. Retained snapshots and configured exports can contain earlier copies.
 
-## Turn it off
+## Stop sharing notes
 
 | What you do | What stops | What stays |
 |-------------|------------|------------|
@@ -87,7 +97,7 @@ Identity: CSR binds each session to the process of its agent and the start time 
 | `CSR_NO_BRIDGE=1` where an agent runs | Everything the Bridge does inside that agent's hooks and MCP server | The daemon keeps its copy of the environment. It sees the variable only after `csr-engine setup` runs again with it set |
 | `csr-engine uninstall` | Previews removal. `--yes` applies the plan. | Other hooks, servers and backups remain. |
 
-## Hand-off and the lead
+## Find the lead for a handoff
 
 - One session in a room can be the lead. Say "Take lead" in that session, and it calls `csr_bridge_take_lead` (or run `csr-engine companion bridge lead take`). The lead sees new asks, answers and open work.
 - **Model gate (5-rung ladder):** Only top-tier lead-class models (rung 4 or above: Opus at high effort, Fable, Astra at high or xhigh effort, Neon at high effort, Orchestrator) can lead. Worker-class models (Haiku, Sonnet, Sol, Luna, Mini, Hydrogen, Carbon, Argon, Flash), lower-effort variants where effort is checked, and unknown models are refused even with `--force`. The ladder and weights live in `~/.claude-self-reflect/csr-companion/bridge-lead.toml` (`csr-engine companion bridge config check` prints the effective policy).
@@ -104,10 +114,10 @@ csr-engine companion bridge lead elect --stats
 - The pane's limits chart shows how much of each agent's week is left. When Fable's weekly share is at least 90% used and the Codex week or agy's Gemini week is under 75% used, the pane offers to send the current task to that lane, for example "Send fixture review to Codex". Both readings must be less than 10 minutes old. You press the key (`h`, or click). The offer publishes a task note; nothing switches lanes or presses Enter by itself.
 - The Fable reading comes from the model limits switch (macOS, off unless you said yes at setup). Without it, the pane makes no hand-off offer.
 
-## Reading the Bridge page
+## Read team and routing states
 
 - **Node map and arrival highlights:** an eligible lead appears at the root when present. `you are here` marks the human’s window.
-- **Captions and counts:** On the Bridge page, a node that holds one session is captioned with the session's name, with `vendor · model` under it (see "Who is in the room" below). The Home card keeps the vendor captions. A Claude Code session that holds background shells or monitors shows their count as `bg` on its line, for example `lead · 3 sub · 9 bg`. A label that does not fit its column shows only the model word, for example `Fable`.
+- **Captions and counts:** On the Bridge page, a node that holds one session is captioned with the session's name, with `vendor · model` under it (see [Identify a session in the room](#/docs/bridge#identify-a-session-in-the-room)). The Home card keeps the vendor captions. A Claude Code session that holds background shells or monitors shows their count as `bg` on its line, for example `lead · 3 sub · 9 bg`. A label that does not fit its column shows only the model word, for example `Fable`.
 - **Teams:** The nodes sit under team headings of the form `<task title> · led by <lead>`. A team is one open bridge task, the session that sent it, and the sessions bound to it. A subagent follows its parent, so it is in its parent's team. A node bound to no open task sits under `Other`. A task stays open until another session answers it or ends a turn on it, and for 12 hours at most. The page shows up to four teams, newest first, and cuts a long title to 56 characters.
 
 ![The Bridge page with teams: the Claude Code lead at the root with "you are here", and a team heading, "Build the pane · led by Claude Code (Opus)", over the nodes of that task. Other nodes sit under "Other". Three load-balancer lines sit above the team.](images/bridge-teams-1013.webp)
@@ -135,7 +145,7 @@ csr-engine companion bridge lead elect --stats
   - `away` with `seen <age> ago`
   Neon keeps its `dreamer` role/state line.
 
-## Who is in the room
+## Identify a session in the room
 
 On pages with a masthead, row 1 shows the session's work name (with its address after it in quiet text when they differ) and `ctx N%` at the right. `ctx --` means there is no reading. The percentage turns amber and then red as the context fills. Row 2 appears when the Bridge is on or while any worker runs. It counts workers by vendor (`Claude 0 · Codex 1 · API 1 · agy 0`, or `API off` when no API source is set up), then peers and asks, prefixed with `lead <name> ·` when another session leads. A short pane shows one line, the name and `ctx N%`. See [The Companion pane](#/docs/companion) for details on work names and counts.
 
@@ -170,7 +180,7 @@ Where a name comes from, first match wins:
 
 A worker run shows as `worker`, with its run label for its name.
 
-## Managed worker runs (advanced)
+## Configure a managed worker
 
 The Bridge can also start and watch worker runs on lanes that you define. This needs lanes and kits in `~/.claude-self-reflect/csr-companion/bridge.toml` (below). `csr-engine companion bridge config check` prints each setting and the file line it came from.
 
@@ -255,9 +265,6 @@ Use a Console credential with billing access. If the account cannot read billing
 
 The daemon reads the wallet at most every 10 minutes and caches figures and times only (`~/.claude-self-reflect/console-balance.json`). States: Connected; Expired (the Console refused the session: "Console session expired, run `csr-engine companion api setup --console`"); Offline (the last figure stays, marked old); Unchecked. If the pinned organization is no longer listed, the answer is "Console org not found", never another organization's money. The API block is labelled "Console balance" when it shows this figure, "by cost API" with a connected admin key, and "by ledger" otherwise. When the wallet includes promotional credit it says "incl. promo $X". The route is the Console's own, not a documented API; `CSR_CONSOLE_BALANCE=off` stops the poll.
 
-## Status
+## Where to go next
 
-```bash
-csr-engine companion bridge status          # consent, kill switch, room, peers, item counts, bridge.db size
-csr-engine companion bridge status --json
-```
+- [Inspect the handoff](#/docs/companion) to find the recipient and the pending note in the pane.

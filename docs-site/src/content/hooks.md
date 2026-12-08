@@ -1,26 +1,32 @@
----
-title: Session hooks
----
+# Check which hooks run in your agent
 
-## The Hook Architecture
+Trace a session event and read the seven-day counts for prompt recall.
+
+**Works in** Claude Code for automatic recall, recaps and episode capture. Codex and agy have Bridge hooks.
+
+## Which host runs each hook?
 
 Claude Code only: the opening recap and optional async briefing use separate SessionStart commands. The briefing can skip a model call after a recent run, a cache hit or an explicit opt-out. See `csr-engine telemetry` for local hook timings.
 
 Automatic prompt recall is Claude Code only. The hook can return without adding context.
 
-## Session Lifecycle
+For Codex and agy, [check the Bridge events](#/docs/hooks#check-bridge-triggers-by-host) for your host. The remaining memory and compaction events below describe Claude Code.
+
+## Follow a Claude Code session
 
 ![Session lifecycle: eight hooks on seven events, from SessionStart through SessionEnd, each hook with its csr-engine command](images/hook-lifecycle-10.svg)
 
 <span id="sessionstart--past-context-injection"></span>
 
-## SessionStart. Past Context Injection
+## See what arrives at session start
 
 Fires when you start a conversation. On `startup` and `resume` it injects one recap paragraph only when your last session left evidence to state (a commit, a finished or open task, a next step, a verdict, a correction, a dream finding), and one `learnt` line only when CSR stored notes, verdicts or retired anchors for that session. After a `compact` it adds a compact receipt: a pointer line and `csr_transcript` slice pointers for the turns the summary replaced. No LLM writes any of these.
 
 - **Opening recap (Claude Code only):** settled claims include receipts. A next step can come from a stored todo. Startup, resume and compaction select different session records.
 - **Learnt line**: what CSR stored for the previous session: memory notes, `csr_resolve` verdicts you confirmed, anchors retired by a commit. When CSR stored none of these, there is no line. At most 320 bytes.
 - **Fallback**: with no evidence to state (no commit, finished or open task, next step, verdict, correction or dream finding), the paragraph would only repeat your prompt, so SessionStart prints the older `CSR CONTINUUM` and `LAST` lines in its place. The same lines appear if the recap feeds fail. The `EPISODE INDEX` follows in both cases.
+
+After a resume, the recap identifies the session you continued. A session briefing carries a `[briefing: model-derived, trust=...]` label. The companion’s “Same page?” reading has its own label.
 
 The recap grammar:
 ```
@@ -36,7 +42,7 @@ Turn them off with `CSR_NO_RECAP=1` and `CSR_NO_LEARNT=1`.
 
 <span id="userpromptsubmit--predictive-injection"></span>
 
-## UserPromptSubmit. Predictive Injection
+## Check when a prompt receives context
 
 Automatic recall on each prompt is Claude Code only. Routing and delivery checks can skip injection.
 
@@ -66,7 +72,7 @@ The content block can include reflections, topic pickup pointers, dream findings
 
 <span id="session-story--kept-current-at-each-compaction"></span>
 
-## Updating the session story after compaction
+## Update the story after compaction
 
 A session's story is the short account later sessions read about it. After each compaction, SessionStart starts a detached `csr-engine generate-story --from-compaction`, which rebuilds the story from the summary Claude Code writes as it compacts. The new story replaces the old one, and CSR records how many of the session's messages it covers.
 
@@ -76,40 +82,29 @@ Set `CSR_STORY_REWRITES=1` and Haiku writes the story instead. It reads the summ
 
 <span id="sessionend--automatic-narrative"></span>
 
-## SessionEnd. Automatic Narrative
+## Read the story at session end
 
 Imports final transcript, runs V3 extraction, synthesizes session story locally (free), falls back to an AI narrative via `claude -p` if needed (model chain: `CSR_NARRATIVE_MODEL` → `haiku` → CLI default; every call metered, `CSR_NO_AI_NARRATIVES=1` disables).
 
-Stored narrative example:
-```
-## Session Story: csr-engine hook system
-Project: claude-self-reflect | 2 hours, 102 messages
-
-### Key Decisions
-- catch-all error handling, with deliberate holds or denials on specific Bridge paths
-- UTF-8 safe truncation with floor_char_boundary()
-- Iteration dedup prevents 500 embeddings/session
-```
-
-## Stop: Transcript and Episode
+## Capture the turn at Stop
 
 Claude Code only: Stop captures episode fields, including files, errors and todos. It spools transcript work for a detached importer unless inline import is enabled.
 
-## PreCompact: Refresh, Dream
+## Save the task before compaction
 
 Fires before a compaction. Reads the transcript to refresh the saved task anchor, so the post-compaction recap names the current task, and starts one detached dream cycle. It does not index the transcript: the file survives the compaction, and the daemon's watcher and the Stop worker index it, so nothing waits on embeddings while Claude Code compacts. Opt out of the dream with `CSR_NO_DREAM_ON_COMPACT=1` or `CSR_NO_DREAMING=1`.
 
-## PostCompact: Keep Claude Code's Summary
+## Keep the summary after compaction
 
 Fires after a compaction. Stores the summary Claude Code wrote, once, as derived context. It is recalled as context and is never a source that a claim is checked against.
 
 <span id="posttooluse--file-edit-tracking"></span>
 
-## PostToolUse. File Edit Tracking
+## Record a file edit
 
 Records files edited with deduplication. Enables `csr_search_by_file`. It does not index the transcript, so an edit never waits on embeddings; the daemon's watcher and the Stop worker do that.
 
-## Bridge (on by default)
+## Check Bridge triggers by host
 
 With the Bridge on, three existing Claude Code hooks also carry notes. PostToolUse publishes a changed file and delivers a note addressed to this session. Stop can hold the turn open once for an urgent note. SessionEnd closes the session's lead role. With the Bridge off, they do none of this.
 
@@ -118,23 +113,35 @@ Codex and agy get their own hooks when the Bridge is on:
 - Codex (`~/.codex/hooks.json`): SessionStart, SessionEnd, UserPromptSubmit, PostToolUse, Stop, and PreToolUse for `Bash`. The PreToolUse hook acts only inside a managed worker run.
 - agy (`~/.gemini/config/hooks.json`, block `csr-bridge`): SessionStart, PreInvocation, PostToolUse for `edit_file|write_file|run_command`, and Stop.
 
-## Code Map: Which Directory a Session Works In
+## Identify the repository a session maps
 
 SessionStart and PostToolUse each write one row for the session's working directory (one indexed upsert, 100 ms busy timeout, never a parse). The daemon maps the repos with a row from the last 24 hours (`CSR_CODEMAP_ACTIVE_HOURS`). PostToolUse also queues the edited code file with one insert, so the map picks it up without a parse in the hook.
 
-Repos in `~/Desktop`, `~/Documents`, `~/Downloads`, iCloud Drive and `/Volumes` are different. The daemon never opens them, so the macOS privacy prompt never fires for it. A session working there has already opened the folder, so its own child process maps the repo:
+Repos in `~/Desktop`, `~/Documents`, `~/Downloads`, iCloud Drive and `/Volumes` are different. The daemon skips these locations during code-map traversal. A session working there has already opened the folder, so its own child process maps the repo:
 
 - SessionStart starts one detached `csr-engine codemap scan --repo <cwd> --session`.
 - PostToolUse queues the edited file and starts one detached `csr-engine codemap drain --repo <cwd>` unless one is running. The drain waits 5 seconds, rescans the queued files, repeats while new edits arrive and exits (after nine minutes it hands off like an idle drain: it releases its lock and looks at the queue once more, so a late edit is never dropped).
 
 Both children have no stdio and the hook never waits for them. Nothing watches a protected folder, so an edit made outside Claude Code is not seen until the next session event in that repo. `CSR_NO_CODEMAP=1` turns all of this off.
 
-## Error Handling
+## What happens when a hook fails?
 
 Hook errors normally let the host continue. An urgent addressed delivery can hold Stop once. A managed-worker guard can deny a tool call.
 
-## Install
+## Preview and install the hooks
 
 ```bash
+csr-engine hook install
+# After reviewing the proposed entries:
 csr-engine hook install --apply
 ```
+
+## Read the seven-day delivery counts
+
+Run `csr-engine status` and look for `recall_7d`. It reports answered, fallback, undecided and timed-out prompts. Read the observed coverage alongside the counts. A partial log or unknown coverage cannot establish a full week of activity.
+
+The denominator counts distinct eligible logged prompt IDs in the window, taking the worst observed outcome per ID. It excludes synthetic probes, missing IDs and unknown transports. “Answered” includes a delivered block or an explicit abstention. For a project in `prompt_delivery`, `share` divides delivered blocks by counted prompts and `answered_share` divides all answers by that same count.
+
+## Where to go next
+
+- [Inspect settings](#/docs/configuration) to find the switch for a hook and the process that reads it.

@@ -1,93 +1,10 @@
----
-title: Installation
----
+# Install, verify or remove Self-Reflect
 
-## Requirements
+Register the engine with your coding agents, check what setup enabled and preview what removal would keep.
 
-- **macOS** (Apple Silicon) or **Linux** (x86_64 / ARM64). The Linux binaries are built on Ubuntu 24.04 (glibc 2.39); older glibc is not supported
-- Plain setup needs Claude Code today for a clean exit. It can configure Codex or agy before reporting “Setup Incomplete”.
-- Allow space for the binary, the local embedding model, the index and the transcript mirror. Storage grows with the history you capture.
-- The optional [herdr](https://herdr.dev) terminal multiplexer can show a companion pane. Claude Code also supports an in-session panel. See [Choose your view](#/docs/companion-views).
+**Works in** Claude Code for full setup. Codex can register through its CLI. agy registration requires Bridge consent.
 
-Local search and the Rust companion pane run without Docker, Node, Python or a model API key. Remote features have their own requirements.
-
-## Install
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/ramakay/claude-self-reflect/main/scripts/install.sh | sh
-```
-
-The shell installer verifies the binary’s SHA256 checksum. Interactive installs offer to run setup. Setup imports eligible history, registers host integrations and can install the Claude Code companion plugin and the macOS daemon. Bridge consent controls the Codex and agy hooks.
-
-Without an interactive prompt, the shell installer leaves setup to you unless you set `CSR_AUTO_SETUP=1`.
-
-| Variable | Effect |
-|----------|--------|
-| `CSR_AUTO_SETUP=1` | Run setup without prompting |
-| `CSR_SKIP_SETUP=1` | Download only, never run setup |
-| `CSR_NO_DAEMON=1` | Setup does not install or start the daemon (dreams and background enrichment then need `csr-engine daemon` run by hand) |
-
-To pin a release, pass `--version` (`curl -fsSL .../install.sh | sh -s -- --version v10.1.0`) or set `CSR_VERSION=10.1.0`; both `10.1.0` and `v10.1.0` work. To install from files you already have, set `CSR_TARBALL=/path/to/csr-engine-<target>.tar.gz` with `checksums.txt` beside it (or `CSR_CHECKSUMS=/path`), or set `CSR_RELEASE_BASE_URL` to a directory, `file://` URL or https URL that holds both files (used as given, no version directory added). A local tarball, directory or file:// source makes no network call, and the checksum is always verified: without a checksums file the install stops. Answering yes at "Run setup now?" also gives setup its consent for dreams, so it does not ask a second time.
-
-The interactive installer can ask about model limits, Bridge vendors and lead handoff. Adding vendors or changing handoff settings can prompt again.
-
-- **Show model limits?** (macOS) No unless you type yes. Lets the pane read Claude Code's login token from the Keychain to show each model's weekly limit.
-- **Keep the live bridge on?** Yes unless you type `n`. The first screen lists the integration destinations for the disclosed agents (hooks, MCP entry, instruction block) and how to turn it off. See [The Bridge](#/docs/bridge).
-- **Move the lead to another agent when the lead's weekly allowance runs low?** No unless you type yes. Asked when the Bridge is on or being turned on.
-
-With `CSR_AUTO_SETUP=1`, setup uses presets or retained choices. Fresh defaults leave model limits and automatic handoff off and enable the Bridge for disclosed vendors. `CSR_NO_BRIDGE=1` disables it.
-
-### What calls `claude -p`
-
-Briefings and session stories can use host CLI credentials. Batch, companion looks and API workers have separate billing paths. Before enabling a caller, check its credential, default and control in [Network and model use](#/docs/privacy).
-
-| Caller | When it can run | What determines the call | Control |
-|---|---|---|---|
-| Session briefing | Claude Code startup or resume | A matching cached briefing can be reused | `CSR_NO_AI_NARRATIVES=1` |
-| Ratification | Daemon finds an eligible conversation | Recency and the remaining hourly budget gate each call | `CSR_RATIFICATION_PER_HOUR`, `CSR_RATIFICATION_DAYS`, `CSR_NO_RATIFICATION=1` |
-| Narratives and stories | Eligible session end or story refresh | Selected evidence is sent for a model summary | `CSR_NO_AI_NARRATIVES=1` |
-| Nightly model threads (Claude Code only) | Scheduled dream cycle | Requires eligible episodes and `CSR_DREAM_THREADS=1` | Leave threads off or set `CSR_NO_DREAMING=1` in the daemon |
-
-By default the daemon allows up to four ratification calls in a rolling hour and considers conversations active in the last seven days. Run setup with the desired daemon variables set. Setup copies supported settings to the macOS launch agent and filters reserved names.
-
-The default model differs by caller, and each has its own variable. Each chain tries your variable first (if set), then the caller's default, then the Claude Code CLI's own default (no `--model`).
-
-| Caller | Default model | Variable that changes it |
-|--------|---------------|--------------------------|
-| Briefing, session narratives and stories, `csr-engine dream backfill`, `csr-engine dream --report` headlines | `haiku` | `CSR_NARRATIVE_MODEL` |
-| Ratification (daemon) | `haiku` | `CSR_RATIFICATION_MODEL` |
-| Dreams: dream threads and the plan pass (`CSR_DREAM_THREADS=1`), `csr-engine dreams` | `sonnet-5` (the `balanced` tier) | `CSR_DREAM_THREAD_MODEL` names a model; `CSR_DREAM_EFFORT` (`less`, `balanced` or `max`) picks `haiku-4`, `sonnet-5` or `opus-5`, and the model variable wins |
-
-`csr-engine status` shows the first model dreams try in `dream.effort.model`. Set the variable where Claude Code starts (hooks read it there) and run setup with it set so the daemon's agent keeps it. Defaults are unchanged.
-
-On macOS, run setup with the daemon settings you want launchd to inherit. Setup filters reserved and setup-only variables before writing the agent file.
-
-### npm
-
-```bash
-npm install -g claude-self-reflect
-claude-self-reflect setup
-```
-
-When npm postinstall runs, it can download the engine. `CSR_AUTO_SETUP=1` requests setup during installation. If postinstall was skipped, use `claude-self-reflect setup` to check and update the engine before activation. A macOS upgrade can restart an already-loaded daemon.
-
-### The companion plugin
-
-After the engine steps succeed, setup can install the Claude Code companion plugin. Use `/csr` to request the panel. A compatible [herdr](https://herdr.dev) session can open a separate pane. See [Choose your view](#/docs/companion-views).
-
-- `csr-engine setup --no-companion` skips the plugin.
-- If the install fails or is skipped, setup prints the reason and the command that retries it: `csr-engine companion plugin install`.
-- A failed plugin install never fails setup.
-
-## Verify
-
-```bash
-csr-engine status
-```
-
-Restart your coding agent sessions, then ask "What did we work on recently?"
-
-## Platform Support
+## Check your host
 
 | Platform | Status |
 |----------|--------|
@@ -97,7 +14,9 @@ Restart your coding agent sessions, then ask "What did we work on recently?"
 | macOS (Intel) | Not supported (no prebuilt binary; the ONNX runtime has no x86_64-apple-darwin build) |
 | Windows | WSL2 required |
 
-### Windows (WSL2)
+Plain setup can configure Codex or agy before reporting “Setup Incomplete” when Claude Code is absent. Allow space for the binary, model, index and mirror.
+
+### Use the Linux binary in WSL2
 
 Start your coding agent in WSL2 Ubuntu and install the Linux binary in the same environment:
 
@@ -115,23 +34,150 @@ ln -s /mnt/c/Users/<windows-user>/.claude ~/.claude
 
 > Run your coding agent and the native Linux binary in the same WSL2 environment.
 
-## Uninstall
 
-Preview removal first. `--purge` deletes the database, saved reflections and settings but retains the mirror. `--purge-mirror` also deletes captured transcripts, which can be their last copies.
+## Install and choose what to enable
+
+With the shell installer:
 
 ```bash
-csr-engine uninstall --dry-run               # keep history and settings
-csr-engine uninstall --dry-run --purge       # delete the database and settings, keep the mirror
-csr-engine uninstall --dry-run --purge-mirror # also delete mirrored transcripts
-# After reviewing the preview, keep the same options and replace --dry-run with --yes.
+curl -fsSL https://raw.githubusercontent.com/ramakay/claude-self-reflect/main/scripts/install.sh | sh
 ```
 
-It removes CSR's hooks from `~/.claude/settings.json` (your other hooks stay; a `settings.json.csr-uninstall-<time>` backup is written first), the `claude-self-reflect` MCP entry (and any project-scoped entry of that name, through `claude mcp remove -s local` run from the project folder), the companion plugin and its cache under `~/.claude/plugins/cache/claude-self-reflect`, the launch agent `setup` wrote (a plist you wrote yourself is left alone), and the npm global package `claude-self-reflect` when `npm ls -g` lists it. Your data is kept by default: `~/.claude-self-reflect/` (database, settings, the transcript mirror) stays, and its path and size are printed with "kept; --purge deletes it". `--purge` deletes that folder except the transcript mirror, which can hold the last copy of captured Claude Code, Codex or agy turns; `--purge-mirror` deletes the mirror too. (`--keep-data` from older versions is still accepted and does nothing.) `~/.claude/projects` is never touched. The Codex MCP entry is removed through `codex mcp remove`, with Codex's `config.toml` copied aside first. The launch agent is booted out and its plist deleted first, so nothing starts the daemon again at login. Uninstall then waits up to 35 s (launchd's `ExitTimeOut` plus 5 s) for the daemon to exit. A daemon still running then gets one SIGTERM, sent only when launchd and `daemon.lock` name the same pid, and 5 s more. If the daemon has not stopped, the npm package, the binary and, with `--purge`, the data folder stay, the command exits 1, and its last line starts with "not finished:" and gives the exact command that finishes once `launchctl print` no longer finds the job. It also deletes the model cache `~/Library/Caches/csr-engine` (the downloaded embedding model; it is not your data, so it goes without `--purge` too), and last every csr-engine binary the hooks, the MCP entries and the launch agent named, plus the one running: a copy in `~/.local/bin` is deleted, any other (a build folder, `/usr/local/bin`) is not touched and its exact `rm` line is printed. Every step prints a line for what it removed or kept. Running csr-engine sessions are listed at the end with their PIDs, and never signalled (only the launchd daemon can get that one SIGTERM): restart them, or they keep using the old hooks and, after `--purge`, recreate the data folder. The plan (without `--yes`) runs only read-only probes (`npm ls`, `ps`). It also removes CSR's entries from `~/.codex/hooks.json`, `~/.gemini/config/hooks.json` and `~/.gemini/config/mcp_config.json`, and keeps every other entry.
+The installer verifies the SHA256 checksum. Answer yes to run setup and accept its dream settings. After a download-only install, run `csr-engine setup` when ready.
 
-If removal is incomplete, review the reported paths and run the preview again:
+With npm:
+
+```bash
+npm install -g claude-self-reflect
+claude-self-reflect setup
+```
+
+If postinstall was skipped, the wrapper checks the installed engine before activation. A macOS upgrade can restart an already-loaded daemon.
+
+| Variable | Effect |
+|----------|--------|
+| `CSR_AUTO_SETUP=1` | Run setup without prompting |
+| `CSR_SKIP_SETUP=1` | Download only, never run setup |
+| `CSR_NO_DAEMON=1` | Setup does not install or start the daemon (dreams and background enrichment then need `csr-engine daemon` run by hand) |
+
+### Pin a version or install offline
+
+Pin the shell installer with `--version v10.1.0` or `CSR_VERSION=10.1.0`. For an offline install, set `CSR_TARBALL` to the release tarball and put `checksums.txt` beside it, or set `CSR_CHECKSUMS` to the checksums file. Alternatively, point `CSR_RELEASE_BASE_URL` at the directory containing both files. The installer stops if it cannot verify the checksum.
+
+### Review the consent prompts
+
+The interactive installer can ask about model limits, Bridge vendors and lead handoff. Adding vendors or changing handoff settings can prompt again.
+
+- **Show model limits?** (macOS) No unless you type yes. Lets the pane read Claude Code's login token from the Keychain to show each model's weekly limit.
+- **Keep the live bridge on?** Yes unless you type `n`. The first screen lists the integration destinations for the disclosed agents (hooks, MCP entry, instruction block) and how to turn it off. See [The Bridge](#/docs/bridge).
+- **Move the lead to another agent when the lead's weekly allowance runs low?** No unless you type yes. Asked when the Bridge is on or being turned on.
+
+With `CSR_AUTO_SETUP=1`, setup uses presets or retained choices. Fresh defaults leave model limits and automatic handoff off and enable the Bridge for disclosed vendors. `CSR_NO_BRIDGE=1` disables it.
+
+Setup can install the Claude Code companion plugin after the engine steps succeed. Use `--no-companion` to skip it or `csr-engine companion plugin install` to retry it. Read the [caller and billing table](#/docs/privacy) before enabling model calls.
+
+## Verify registration and consent
+
+```bash
+csr-engine status
+csr-engine companion bridge status
+```
+
+Check the room, consent and active peers. Start Codex in a terminal and accept the CSR hook if you want hook delivery. Restart open agy sessions to load their registrations. Refresh the MCP tool list or restart clients that cache it. Use `csr-engine setup --codex-only` to repair just the Codex MCP registration.
+
+## Upgrade within 10.x
+
+Open coding agent sessions and the running daemon can still be using the previous binary. After you install it (the install script, `npm install -g claude-self-reflect`, or a copy of the binary), do these steps:
+
+1. Run setup again: `claude-self-reflect setup` if you installed with npm, `csr-engine setup` otherwise. It is safe to repeat. It registers hooks a newer build added (for example `PostCompact`) and rewrites the launch agent when its settings changed (for example `ProcessType Interactive`). It tells you what it changed.
+2. Run `csr-engine status`. Two fields tell you whether the upgrade is complete:
+   - `hooks_missing` lists hook events the build installs that `~/.claude/settings.json` lacks. `degraded` repeats the cause in words. `csr-engine hook install --apply` fixes just the hooks.
+   - `stale_processes` lists detected older processes. `mcp_binary_stale` specifically identifies a stale stdio MCP server.
+3. Restart your coding agent sessions that were open during the upgrade. An open session keeps its old MCP server until it restarts. A dormant pane shows up in `stale_processes` until you restart it.
+
+For npm, use `claude-self-reflect setup`. If postinstall was skipped, the wrapper checks the installed engine against the package version and attempts an update. Inspect its report and `csr-engine --version` before continuing.
+
+After replacement, check the managed daemon and restart stale sessions. Copying a binary alone does not restart a running process.
+
+### From 10.1.4 to 10.1.5
+
+No manual corpus migration is required. Refresh the registrations and restart stale processes as above. The Bridge creates the Codex pane binding table on upgrade.
+
+### From 10.1.3 to 10.1.4
+
+There is no data migration. Upgrade as above: run `npm install -g claude-self-reflect` then `claude-self-reflect setup` (or run `scripts/install.sh` again). Restart Claude Code, and restart open Codex and `agy` sessions so they pick up the new engine.
+
+If your `bridge.toml` from 10.1.3 defines a lane with `job = "lead"`, it still loads and runs as an ordinary worker in 10.1.4 because headless lead seats ship disabled at every entry point. `csr-engine companion bridge config check` prints one warning for it.
+
+### From 10.1.2 to 10.1.3
+
+The 10.1.3 Bridge defaults on for disclosed vendors at first setup. Setup preserves a previous refusal. Use `csr-engine companion bridge off` or `CSR_NO_BRIDGE=1` to disable it. With the Bridge enabled, check the following host steps:
+
+1. Start `codex` once in a terminal and accept the CSR hook when Codex asks.
+2. Restart agy sessions that were open.
+3. Restart Claude Code sessions, so the MCP server lists the bridge tools.
+
+When agy records are available, the daemon can mirror their scrubbed text. `CSR_NO_MIRROR=1` stops these copies.
+
+## Upgrade from 9.5.8
+
+9.5.8 is the last 9.x release on npm.
+
+- **npm:** run `npm install -g claude-self-reflect`, then `claude-self-reflect setup`.
+- **curl installer:** run the install script and answer yes at "Run setup now?". Where it cannot prompt, it prints the `csr-engine setup` command to run.
+
+Restart open coding agents after setup updates their registrations. In Claude Code, the companion can open beside the session in herdr or inside it with `/csr`. See [Choose your view](#/docs/companion#choose-a-view). Source transcripts survive setup. The import writes corpus records, index data and metadata. Check `csr-engine status` after setup.
+
+### Moving from another tool
+
+Install CSR alongside your current tool. Test both. CSR indexes the same `~/.claude/projects/**/*.jsonl` files with no migration needed.
+
+## Migrate a retired v7 installation
+
+v8 replaced the Python, Docker and Qdrant stack with a Rust binary and local embeddings. Check that your original conversation files and a verified backup are available before stopping the old services. Inspect the v7 Compose project and its MCP registration first.
+
+```bash
+# Legacy v7.x only: stop its services and remove the old MCP entry.
+docker compose down 2>/dev/null
+claude mcp remove claude-self-reflect 2>/dev/null
+
+# Install the release selected by the current installer.
+curl -fsSL https://raw.githubusercontent.com/ramakay/claude-self-reflect/main/scripts/install.sh | sh
+
+# If you declined (or installed non-interactively), activate explicitly:
+csr-engine setup
+
+# Restart your open coding agent sessions
+```
+
+The current importer can read the original conversation files.
+
+### Roll back to the retired v7 stack
+
+Preview removal before changing versions. Keep a [verified backup](#/docs/configuration#back-up-a-live-database) of the database and transcript mirror. The mirror may hold the last copy of a session.
 
 ```bash
 csr-engine uninstall --dry-run
 ```
 
-Use the reported paths and remaining steps if removal is incomplete. The supported uninstaller handles host registrations, hooks and the companion integration.
+Follow the [uninstall guide](#/docs/installation#preview-removal) to remove the current integrations while retaining history. A v7.x installation also needs its own services and MCP registration.
+
+## Preview removal
+
+Keep a verified backup if the mirror holds the last copy of a turn. Ordinary removal retains the database, reflections, settings and mirror. With `--purge`, the database, reflections and settings go, but the mirror stays. With `--purge-mirror`, captured transcripts go too. [Check the retained sources](#/docs/recovery) before removing either fallback.
+
+```bash
+csr-engine uninstall --dry-run
+csr-engine uninstall --dry-run --purge
+csr-engine uninstall --dry-run --purge-mirror
+```
+
+Read the paths in the matching preview. To apply that plan, keep the same options and replace `--dry-run` with `--yes`.
+
+The uninstaller reports which integrations, caches and binaries it removes. It backs up host configuration before editing it and preserves unrelated entries. A binary outside the managed install location can need a separate removal step. The model cache is removed even when you keep the database. The original Claude project transcripts stay in place. Restart the listed sessions. An old session can keep using its old hooks and recreate the data folder after a purge.
+
+The uninstaller signals only the managed daemon after checking its identity. Other running sessions are listed for you to restart. If the daemon has not stopped, the command retains the binary, npm package and data. Read the final `not finished:` line, then repeat the preview before applying any remaining step.
+
+## Where to go next
+
+- [First result](#/docs/quickstart) to check that your agent can read a request you recognize.

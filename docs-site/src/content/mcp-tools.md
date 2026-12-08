@@ -1,10 +1,12 @@
----
-title: MCP Tools Reference
----
+# Choose an MCP tool and build its call
+
+Check a tool’s fields, defaults and registration requirements. Use the transcript views to inspect a result.
+
+**Works in** Claude Code, Codex and agy with MCP registered. Bridge tools require Bridge consent.
 
 The server offers 16 core tools. Five more are available with the Bridge enabled. A separate opt-in tool measures prompt-hook transport. Send named JSON fields. Each signature identifies optional fields.
 
-## Search Tools
+## Search for earlier work
 
 ### csr_reflect_on_past
 
@@ -54,7 +56,7 @@ Optional `symbol: string`, `file: string`, `mode: string`, `depth: integer`, `li
 
 Edges and origins carry evidence labels. A code-map definition can establish that a symbol exists even when no call edge or originating session is known.
 
-## Activity Tools
+## Inspect activity and read turns
 
 ### get_recent_work
 
@@ -102,7 +104,7 @@ Required strings are `session` and `view`. Use a session ID or a JSONL path. The
 
 For example, call `csr_transcript` with `{"session":"a1b2c3d4","view":"grep","grep":"migration"}`. To continue a truncated slice, reuse the returned `resume_turns` and `resume_offset` as `turns` and `offset`, or follow the text reply's next call.
 
-## Storage Tools
+## Store or resolve a finding
 
 ### csr_why
 
@@ -116,7 +118,7 @@ For example, call `csr_transcript` with `{"session":"a1b2c3d4","view":"grep","gr
 
 `content: string` · optional `tags: string[]`. Tags default to an empty list. The tool embeds and indexes a stored insight. For content over 2,000 UTF-8 bytes, clients that support confirmation can decline or cancel the write. It can return “Reflection not stored” when the vector service is unavailable. Check the reply before relying on the write.
 
-## Tool Selection Guide
+## Which tool fits the question?
 
 | Reader task | Tool |
 |---|---|
@@ -132,7 +134,7 @@ For example, call `csr_transcript` with `{"session":"a1b2c3d4","view":"grep","gr
 
 Opt-in measurement tool. Only `CSR_MCP_HOOK_TOOL=1` enables it. Required strings are `prompt`, `session_id` and `cwd` (absolute working directory). The optional string `prompt_id` identifies the host prompt. It runs the prompt-hook request through MCP.
 
-## Bridge tools
+## Work with a Bridge room
 
 The server checks Bridge consent when listing tools and dispatching calls. A client can cache an older tool list. The Bridge binds the caller to its session and room. These five tools take no caller-identity argument.
 
@@ -166,4 +168,6 @@ Optional `muted: boolean`, `minutes: number`. Read recent room items with `csr_b
 
 Optional `force: boolean`, default false. First check the current lead with `csr-engine companion bridge team`. Taking the lead checks eligibility, transfers live worker routing to your session and returns the handoff. Use `force: true` only when the owner explicitly requests an override of the active lead.
 
-Next: [Quickstart](#/docs/quickstart).
+## Where to go next
+
+- [Try a read-back](#/docs/recovery) to use a receipt to read the original turns.

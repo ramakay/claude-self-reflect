@@ -1551,7 +1551,7 @@ html:not([data-nav-stuck]) .arc-hero .film-install { display:none; }
   <p><mark class="sr-hl">“What did I ask for last time? Show me the original turn.”</mark></p>
   <p>Ask your agent to call <code>get_recent_work</code>, then <code>csr_transcript</code> with the session ID and <code>view="yourasks"</code>. If the request is turn 3, read it with <code>view="slice", turns="3..3"</code>.</p>
   </div></div>
-  <p><a class="sr-link" href="docs/#/docs/installation">Installation guide</a> · <a class="sr-link" href="https://github.com/ramakay/claude-self-reflect/blob/main/docs-site/src/content/installation.md#uninstall">Removal and preview</a></p>
+  <p><a class="sr-link" href="docs/#/docs/installation">Installation guide</a> · <a class="sr-link" href="docs/#/docs/installation#preview-removal">Removal and preview</a></p>
 </section>
 <aside class="arc-more" id="more" aria-labelledby="more-title">
 <div class="sr-sec arc-more-head"><h2 id="more-title">More</h2><p><a href="#everything">Full catalog</a> · <a href="#help-wanted">Research and measurements</a> · <a href="#machine">Illustrated tour</a></p></div>
@@ -1582,13 +1582,13 @@ html:not([data-nav-stuck]) .arc-hero .film-install { display:none; }
     <p>The pane shows the reader’s interpretation of shorthand and can offer a correction for review.</p>
     
     <div class="module-receipt"><code>## Terms</code></div>
-    <a class="module-doc" href="docs/#/docs/btw-these-too" aria-label="Read the docs · How Claude read you">Read the docs</a>
+    <a class="module-doc" href="docs/#/docs/companion#inspect-a-card-or-note" aria-label="Read the docs · How Claude read you">Read the docs</a>
   </article><article class="sr-module " aria-labelledby="module-during-1">
     <h4 id="module-during-1">File history on mention</h4>
     <p>Automatic prompt recall is Claude Code only. A matching file can surface recorded edits. Changes lists recorded shifts with supporting anchors.</p>
     
     <div class="module-receipt"><code>csr_search_by_file</code><code>l · Changed since</code></div>
-    <a class="module-doc" href="docs/#/docs/btw-these-too" aria-label="Read the docs · File history on mention">Read the docs</a>
+    <a class="module-doc" href="docs/#/docs/hooks#check-when-a-prompt-receives-context" aria-label="Read the docs · File history on mention">Read the docs</a>
   </article><article class="sr-module " aria-labelledby="module-during-2">
     <h4 id="module-during-2">Lost and found</h4>
     <p>Open the latest thread that went quiet or is waiting on you, then copy it as a handoff.</p>
@@ -1600,7 +1600,7 @@ html:not([data-nav-stuck]) .arc-hero .film-install { display:none; }
     <p>Captured task evidence and turn pointers can help your coding agents resume a thread. Check the saved source for omissions.</p>
     
     <div class="module-receipt"><code>PreCompact · PostCompact</code></div>
-    <a class="module-doc" href="docs/#/docs/btw-these-too" aria-label="Read the docs · “Later” survives compaction">Read the docs</a>
+    <a class="module-doc" href="docs/#/docs/companion#inspect-a-card-or-note" aria-label="Read the docs · “Later” survives compaction">Read the docs</a>
   </article><article class="sr-module module-ask" aria-labelledby="module-during-4">
     <h4 id="module-during-4">What you’ll ask</h4>
     <p>Ask your coding agents about a past decision, file or fix. The examples below are queries you can try.</p>
@@ -1614,7 +1614,7 @@ html:not([data-nav-stuck]) .arc-hero .film-install { display:none; }
     <li>“Where did we put the auth middleware config?”</li>
   </ul>
     <div class="module-receipt"><code>csr_reflect_on_past</code></div>
-    <a class="module-doc" href="docs/#/docs/search-strategies" aria-label="Read the docs · What you’ll ask">Read the docs</a>
+    <a class="module-doc" href="docs/#/docs/search#start-with-a-clue" aria-label="Read the docs · What you’ll ask">Read the docs</a>
   </article></div>
     </section>
     <section class="module-group module-away" aria-labelledby="module-away">
@@ -1629,7 +1629,7 @@ html:not([data-nav-stuck]) .arc-hero .film-install { display:none; }
     <div><dt>Before-and-after code</dt><dd><code>/dream/{id}</code></dd></div>
   </dl>
     <div class="module-receipt"><code>http://127.0.0.1:7373/</code><code>csr-engine dream --report</code></div>
-    <a class="module-doc" href="docs/#/docs/btw-these-too" aria-label="Read the docs · Dream journal">Read the docs</a>
+    <a class="module-doc" href="docs/#/docs/privacy#inspect-the-local-journal" aria-label="Read the docs · Dream journal">Read the docs</a>
   </article></div>
     </section>
     <section class="module-group module-under" aria-labelledby="module-under">
@@ -1651,7 +1651,7 @@ html:not([data-nav-stuck]) .arc-hero .film-install { display:none; }
     <p>Self-Reflect extracts requests, errors, and file paths at import, then adds summaries and edit patterns to make them searchable.</p>
     
     <div class="module-receipt"><code>Heuristics → V3 extraction → optional AI narrative</code></div>
-    <a class="module-doc" href="docs/#/docs/enrichment" aria-label="Read the docs · The Pipeline">Read the docs</a>
+    <a class="module-doc" href="docs/#/docs/architecture#follow-the-enrichment-stages" aria-label="Read the docs · The Pipeline">Read the docs</a>
   </article><article class="sr-module " aria-labelledby="module-under-3">
     <h4 id="module-under-3">AST analysis</h4>
     <p>Your coding agents can query definitions in mapped repositories and worktrees.</p>
@@ -2016,7 +2016,7 @@ Compact receipt: turns 1..214, source: mirror (scrubbed copy). Historical eviden
         <li>Check the host window and plugin if the panel is missing.</li>
         <li>In herdr, Claude Code, Codex and agy can open the companion pane.</li>
       </ul>
-      <a class="noherdr-link" href="docs/#/docs/companion-views">Choose your view</a>
+      <a class="noherdr-link" href="docs/#/docs/companion#choose-a-view">Choose your view</a>
     </aside>
   </div>
 </div>
@@ -2080,12 +2080,12 @@ Compact receipt: turns 1..214, source: mirror (scrubbed copy). Historical eviden
       <ul id="fg-docs">
         <li><a href="docs/#/docs/whats-new">What&#x27;s new</a></li>
         <li><a href="docs/#/docs/quickstart">Quickstart</a></li>
-        <li><a href="docs/#/docs/why-csr">Guide</a></li>
+        <li><a href="docs/#/docs/features#read-back-a-decision">Guide</a></li>
         <li><a href="docs/#/docs/features">Features in the docs</a></li>
         <li><a href="docs/#/docs/mcp-tools">Tool reference</a></li>
         <li><a href="docs/#/docs/architecture">Architecture</a></li>
         <li><a href="docs/#/docs/troubleshooting">FAQ</a></li>
-        <li><a href="docs/#/docs/report-card">What we’re working on</a></li>
+        <li><a href="docs/#/docs/whats-new#compare-the-measurements">Release measurements</a></li>
       </ul>
     </div>
     <div class="fg">

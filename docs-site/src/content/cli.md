@@ -1,8 +1,10 @@
----
-title: CLI Reference
----
+# Find a command and its flags
 
-## Commands
+Look up a command, its arguments and the flags it accepts. Check the preview before applying a removal.
+
+**Works in** Claude Code, Codex and agy for transcripts, mirror and Bridge commands. Plain `setup`, `hook`, `companion plugin` and episode dreams are Claude Code only.
+
+## Find a command
 
 Run `csr-engine <command> --help` for a command's arguments. The tables omit the `csr-engine` prefix. Angle brackets name required values. Square brackets enclose optional arguments. For commands that write reports, samples or files, inspect the destination first. Use a new path or empty output directory to keep existing results.
 
@@ -205,7 +207,7 @@ Before activating or regenerating an index, list the files in `index-v3/` beside
 | `vindex load-bench --out <path> [--runs <n>]` | Measure index loading. |
 | `vindex serve-rss --server-bin <path> --probes <path> --audit <path> --out <path> [--audit-limit <n>] [--env <value>]` | Measure resident memory for the supplied serving binary. |
 
-## Flags
+## Choose a root flag
 
 | Root option | Effect |
 |---|---|
@@ -216,11 +218,11 @@ Before activating or regenerating an index, list the files in `index-v3/` beside
 | `--bench` | Run the built-in engine benchmarks. For dataset benchmarks, use the `bench` subcommand. |
 | `-h`, `--help`, `-V`, `--version` | Show root help or version. |
 
-## Environment Variables
+## Set variables for the calling process
 
 Set variables in the process that reads them. `CSR_NARRATIVE_MODEL` selects a narrative model. `CSR_NO_AI_NARRATIVES=1` disables CLI narrative paths that honor it. The Batch API narrator is controlled separately by `daemon --no-ai`. `CSR_NO_CODEMAP=1` disables the code map.
 
-## Data Locations
+## Locate engine data
 
 | Default location | Contents |
 |---|---|
@@ -230,4 +232,6 @@ Set variables in the process that reads them. `CSR_NARRATIVE_MODEL` selects a na
 | `$HOME/.local/bin/csr-engine` | Default executable installed by the shell installer. |
 | `$HOME/.claude/projects/` | Claude source transcripts. |
 
-Next: [Configuration](#/docs/configuration).
+## Where to go next
+
+- [Configure a command](#/docs/configuration) to find its environment variables and configuration files.

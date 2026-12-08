@@ -1,51 +1,28 @@
----
-title: Quick Start
----
+# Read back your first turn
 
-> Run setup, then restart or refresh your coding agent’s MCP connection. Use `claude-self-reflect setup` for npm or `csr-engine setup` for the shell installer. See [Installation](#/docs/installation). The optional Claude Code panel is described in [Choose your view](#/docs/companion-views).
+Ask your coding agent for a recent session and check your own words in its transcript.
 
-## Your First Search
+**Works in** Claude Code, Codex and agy with the MCP server registered.
 
-Open Claude Code, Codex or agy after registering the MCP server. Ask:
+## Connect your agent
 
-> "What did we work on recently?"
+Run setup, then restart or refresh your agent’s MCP connection. Use `claude-self-reflect setup` for npm or `csr-engine setup` for the shell installer. Check [installation](#/docs/installation) if setup reports an incomplete registration.
 
-Ask your coding agent to call `get_recent_work`. Results group by conversation by default. Choose a returned session ID, then ask for `csr_transcript` with that `session` and `view="yourasks"`. Check an original request before continuing.
+## Pick a session you recognize
 
-## Search Past Conversations
+In Claude Code, Codex or agy, ask:
 
-> "Have we dealt with Docker memory issues before?"
+> Call `get_recent_work`. Show me the session ID for the work we just did.
 
-Ask your coding agent to call `csr_reflect_on_past`. Use `project="all"` to include other projects.
+Results are grouped by conversation by default. Choose one whose work you remember.
+An agy session in an unknown, unenrolled workspace does not appear in `get_recent_work`.
 
-## Search by File
+## Read back one turn
 
-> "What conversations involved docker-compose.yaml?"
+> Call `csr_transcript` with that session ID and `view="yourasks"`. Show me my request.
 
-## Explore Concepts
+Compare the wording with what you asked. Use its turn number with `view="slice"` to read the surrounding exchange. If you cannot identify the session, [search by a file, date or phrase](#/docs/search).
 
-> "What do we know about authentication patterns across projects?"
+## Where to go next
 
-## Store an Insight
-
-> "Remember: we use JWT tokens with 15-minute expiry for the API gateway."
-
-## What Happens Automatically
-
-Automatic behaviors below depend on the host, the event and available history.
-
-- **Opening recap (Claude Code only):** startup and resume can show a paragraph from prior evidence or shorter fallback lines.
-- **File mentions (Claude Code only)**: automatic prompt recall can attach matching history when a block is available and delivered.
-- **Worktrees and subfolders:** your coding agents can look up imported history for the project.
-- **Subagent runs:** eligible captured runs can be imported or read from the mirror.
-- **After compaction:** Claude Code can receive a receipt. Your coding agents can explicitly request captured turns with `csr_transcript`.
-- **Resume**: after `claude -c` or a resume, CSR names the session you continued
-
-CSR also maps the repo you work in, so it can answer where a function lives even if no conversation touched it.
-
-## Run Evaluation
-
-```bash
-csr-engine eval        # Quick (6 checks)
-csr-engine eval --full # Full (25 results plus a census line)
-```
+- [Recover interrupted work](#/docs/recovery) to follow a compaction receipt or read a captured turn after the original disappears.

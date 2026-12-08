@@ -12,7 +12,7 @@ Claude Code, Codex and agy can pull up what you decided, and they get each other
 
 [Install](#install) | [What you get](#what-you-get) | [New in 10.1.5](#new-in-1015) | [The paper](#the-paper) | [Help wanted](#help-wanted) | [Docs](https://ramakay.github.io/claude-self-reflect/) | [Changelog](CHANGELOG.md) | [Archive](docs/README-archive.md)
 
-> **v10.1.5:** Read the Bridge room feed, wake verified idle panes and omit images from new transcript mirror writes. See [CHANGELOG](CHANGELOG.md), [Docs changelog](https://ramakay.github.io/claude-self-reflect/docs/#/docs/changelog), and [Upgrading](https://ramakay.github.io/claude-self-reflect/docs/#/docs/upgrading).
+> **v10.1.5:** Read the Bridge room feed, wake verified idle panes and omit images from new transcript mirror writes. See [CHANGELOG](CHANGELOG.md), [Docs changelog](https://ramakay.github.io/claude-self-reflect/docs/#/docs/whats-new#read-the-release-history), and [Upgrading](https://ramakay.github.io/claude-self-reflect/docs/#/docs/installation#upgrade-within-10x).
 
 </div>
 
@@ -50,7 +50,7 @@ The pane's cards: Where the work stands, This session, Context, Agents, Bridge o
 - **Silent faults in Needs you:** Once a minute, local checks scan daemon logs and usage feeds with no model or network calls. They surface up to 3 faults at the top of the Usage card's **Needs you** strip: 5 or more daemon `WARN`/`ERROR` lines in 30 minutes (`csr-engine status --deep`), or stale feeds (Claude 7-day over 30 minutes, Codex or `agy` over 2 hours).
 - **Bridge database integrity and read-only sandboxes:** Bridge opens keep SQLite process locks, 3 or more I/O or integrity errors block writes, and the daemon keeps 24 verified snapshots while quarantining damaged files. Read-only Bridge commands (`status`, `ps`, `team`, `lead elect`, `brief`) open `bridge.db` read-only or from a snapshot inside write-denied sandboxes.
 
-Read the guides: [The Companion pane](https://ramakay.github.io/claude-self-reflect/docs/#/docs/companion) | [The Bridge](https://ramakay.github.io/claude-self-reflect/docs/#/docs/bridge) | [Changelog](https://ramakay.github.io/claude-self-reflect/docs/#/docs/changelog) | [Upgrading](https://ramakay.github.io/claude-self-reflect/docs/#/docs/upgrading)
+Read the guides: [The Companion pane](https://ramakay.github.io/claude-self-reflect/docs/#/docs/companion) | [The Bridge](https://ramakay.github.io/claude-self-reflect/docs/#/docs/bridge) | [Changelog](https://ramakay.github.io/claude-self-reflect/docs/#/docs/whats-new#read-the-release-history) | [Upgrading](https://ramakay.github.io/claude-self-reflect/docs/#/docs/installation#upgrade-within-10x)
 
 ---
 
@@ -69,7 +69,7 @@ claude-self-reflect setup
 
 **Consent and setup.** Interactive installs can ask about activation. Automated setup can take defaults and repeat setup preserves earlier choices. Setup registers host tools and imports eligible history. The Bridge defaults on for disclosed vendors. Plain setup needs Claude Code today for a clean exit. Restart open coding agents to refresh their integrations.
 
-**Pinning, upgrades, and offline files:** Pin a version with `curl -fsSL https://raw.githubusercontent.com/ramakay/claude-self-reflect/main/scripts/install.sh | sh -s -- --version v10.1.5` or `CSR_VERSION=10.1.5`. Install offline from downloaded files with `CSR_TARBALL` and `CSR_CHECKSUMS`, or `CSR_RELEASE_BASE_URL` (the checksum is always verified). For the 10.1.4 to 10.1.5 upgrade, no manual corpus migration is required: install the new binary and rerun `claude-self-reflect setup` (npm) or answer yes to setup (curl). See [Upgrading](https://ramakay.github.io/claude-self-reflect/docs/#/docs/upgrading) and [archive](docs/README-archive.md#upgrading-within-10x).
+**Pinning, upgrades, and offline files:** Pin a version with `curl -fsSL https://raw.githubusercontent.com/ramakay/claude-self-reflect/main/scripts/install.sh | sh -s -- --version v10.1.5` or `CSR_VERSION=10.1.5`. Install offline from downloaded files with `CSR_TARBALL` and `CSR_CHECKSUMS`, or `CSR_RELEASE_BASE_URL` (the checksum is always verified). For the 10.1.4 to 10.1.5 upgrade, no manual corpus migration is required: install the new binary and rerun `claude-self-reflect setup` (npm) or answer yes to setup (curl). See [Upgrading](https://ramakay.github.io/claude-self-reflect/docs/#/docs/installation#upgrade-within-10x) and [archive](docs/README-archive.md#upgrading-within-10x).
 
 <details>
 <summary>npm install details and what calls claude -p</summary>
@@ -95,7 +95,7 @@ The optional companion plugin provides the following views in Claude Code. Use `
 | Inside [herdr](https://herdr.dev) (`brew install herdr`) | Side pane with picture or text cards, depending on terminal and settings | Project sessions can open the pane automatically. `/csr` requests it. |
 | Plain terminal (no herdr) | In-session panel where supported | Use `/csr` to request the view. Automatic display depends on the host. |
 
-Disable the plugin with `claude plugin disable csr-companion@claude-self-reflect`. See [Choose your view](https://ramakay.github.io/claude-self-reflect/docs/#/docs/companion-views), [companion cards](docs/README-archive.md#the-companion-pane-cards), and [install details](docs/README-archive.md#install-details).
+Disable the plugin with `claude plugin disable csr-companion@claude-self-reflect`. See [Choose your view](https://ramakay.github.io/claude-self-reflect/docs/#/docs/companion#choose-a-view), [companion cards](docs/README-archive.md#the-companion-pane-cards), and [install details](docs/README-archive.md#install-details).
 
 ### Uninstall
 

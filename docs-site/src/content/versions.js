@@ -1,6 +1,6 @@
 // Doc versions. 10.1 is current and keeps the `/docs/<slug>` routes, so existing links work.
 // 9.x is the v9.5.8 snapshot in ./v9, served at `/v9/docs/<slug>`; its text is not edited.
-import { navigation, pages } from './index'
+import { navigation, redirects, loadPages } from './index'
 import { navigation as v9Navigation, pages as v9Pages } from './v9/index'
 
 const V9_PREFIX = '/v9'
@@ -15,7 +15,7 @@ export const versions = {
     label: '10.1 (current)',
     prefix: '',
     navigation,
-    pages,
+    pages: loadPages(),
   },
   v9: {
     id: 'v9',
@@ -50,6 +50,7 @@ export function homeOf(version) {
 export function sameIn(target, pathname) {
   if (pathname === '/' || pathname === V9_PREFIX) return homeOf(target)
   const path = `${target.prefix}${slugPath(pathname)}`
+  if (target.id === 'current' && redirects[path]) return redirects[path]
   return target.pages[path] ? path : target.navigation[0].items[0].href
 }
 
