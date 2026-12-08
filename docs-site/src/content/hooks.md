@@ -4,19 +4,21 @@ title: Session hooks
 
 ## The Hook Architecture
 
-Eight hooks fire on seven events in the session lifecycle; SessionStart runs two (the recap, then the async briefing). The synchronous hooks inject context or store data and never block the session. The briefing hook is async: Claude Code does not wait for it, and it makes one `claude -p` call. Run `csr-engine telemetry` to see the latency of each hook on your own machine.
+Claude Code only: the opening recap and optional async briefing use separate SessionStart commands. The briefing can skip a model call after a recent run, a cache hit or an explicit opt-out. See `csr-engine telemetry` for local hook timings.
 
-Claude does not have to ask. **Context finds you.**
+Automatic prompt recall is Claude Code only. The hook can return without adding context.
 
 ## Session Lifecycle
 
 ![Session lifecycle: eight hooks on seven events, from SessionStart through SessionEnd, each hook with its csr-engine command](images/hook-lifecycle-10.svg)
 
-## SessionStart — Past Context Injection
+<span id="sessionstart--past-context-injection"></span>
+
+## SessionStart. Past Context Injection
 
 Fires when you start a conversation. On `startup` and `resume` it injects one recap paragraph only when your last session left evidence to state (a commit, a finished or open task, a next step, a verdict, a correction, a dream finding), and one `learnt` line only when CSR stored notes, verdicts or retired anchors for that session. After a `compact` it adds a compact receipt: a pointer line and `csr_transcript` slice pointers for the turns the summary replaced. No LLM writes any of these.
 
-- **Recap**: a single causal paragraph about your last session. Each clause drops out when there is no evidence for it, `Next:` is never invented, and every settled claim carries a receipt. On `startup`, "last session" is the project's newest session that was not headless (`claude -p`, entrypoint `sdk-*`), so a row of `-p` workers all start from the same interactive session. On `resume` it is the session you resumed, and on `compact` the session itself.
+- **Opening recap (Claude Code only):** settled claims include receipts. A next step can come from a stored todo. Startup, resume and compaction select different session records.
 - **Learnt line**: what CSR stored for the previous session: memory notes, `csr_resolve` verdicts you confirmed, anchors retired by a commit. When CSR stored none of these, there is no line. At most 320 bytes.
 - **Fallback**: with no evidence to state (no commit, finished or open task, next step, verdict, correction or dream finding), the paragraph would only repeat your prompt, so SessionStart prints the older `CSR CONTINUUM` and `LAST` lines in its place. The same lines appear if the recap feeds fail. The `EPISODE INDEX` follows in both cases.
 
@@ -32,16 +34,18 @@ learnt [<age>]: <clauses>. [[CSR:LEARNT]]
 
 Turn them off with `CSR_NO_RECAP=1` and `CSR_NO_LEARNT=1`.
 
-## UserPromptSubmit — Predictive Injection
+<span id="userpromptsubmit--predictive-injection"></span>
 
-Fires every prompt. Routes first, then scores.
+## UserPromptSubmit. Predictive Injection
 
-**Intent routing** — a semantic classifier (exemplar embeddings over the same local MiniLM model, no extra model shipped) detects three intents:
+Automatic recall on each prompt is Claude Code only. Routing and delivery checks can skip injection.
+
+**Intent routing** - a semantic classifier (exemplar embeddings over the same local MiniLM model, no extra model shipped) detects three intents:
 
 | Route | Intent | Threshold | Action |
 |-------|--------|-----------|--------|
 | A | Continue / StateRecall ("pick up where we left off", "what were we doing?") | 0.60 / 0.55 | Inject a recent project episode's state directly. This route can run with a missing session ID |
-| A | Explore ("how does the ring navigation work?") | 0.55 | Inject a **CODE MAP** — file pointers from the conversation that built the feature, plus a ready-to-run recall call — before the agent re-maps the codebase |
+| A | Explore ("how does the ring navigation work?") | 0.55 | Inject a **CODE MAP** with file pointers from the conversation that built the feature, plus a ready-to-run recall call before the agent re-maps the codebase |
 | B | Topic correlation | recency-weighted, 7-day half-life | When the content block clears its gate, it can include a pickup pointer to a matching episode |
 
 The machine check uses the original prompt and the hook's `source` when present. Recognized harness and agent turns, including a forwarded note with nothing typed after it, get no block and log `reason=machine_prompt`. When you type a reply after a forwarded note, the prompt can pass and the note can influence recall alongside your reply. When `source` is absent or blank, the text drives the check. An explicit `sdk`, `poll_event`, or other unrecognized source answers silently.
@@ -60,7 +64,9 @@ Everything else falls through to multi-signal scoring:
 
 The content block can include reflections, topic pickup pointers, dream findings, anchor notices, and code notes. Its gate requires at least three rendered conversation excerpts or reflections and a best match that meets the relevance floor. Hybrid search lets keyword hits fill unused chunk slots, and those hits count if rendered. The most recent project session can receive a continuity boost. A single delivery may include multiple distinct excerpts from a conversation or represent it once with a pickup pointer or reflection.
 
-## Session story — kept current at each compaction
+<span id="session-story--kept-current-at-each-compaction"></span>
+
+## Updating the session story after compaction
 
 A session's story is the short account later sessions read about it. After each compaction, SessionStart starts a detached `csr-engine generate-story --from-compaction`, which rebuilds the story from the summary Claude Code writes as it compacts. The new story replaces the old one, and CSR records how many of the session's messages it covers.
 
@@ -68,7 +74,9 @@ By default CSR extracts the story from that summary: what was asked, then where 
 
 Set `CSR_STORY_REWRITES=1` and Haiku writes the story instead. It reads the summary for the session's whole arc and the last 20 messages for where it stood. At SessionEnd it runs again, if you asked something since the last story, so the ending reaches the story too. Each is one metered `claude -p` call.
 
-## SessionEnd — Automatic Narrative
+<span id="sessionend--automatic-narrative"></span>
+
+## SessionEnd. Automatic Narrative
 
 Imports final transcript, runs V3 extraction, synthesizes session story locally (free), falls back to an AI narrative via `claude -p` if needed (model chain: `CSR_NARRATIVE_MODEL` → `haiku` → CLI default; every call metered, `CSR_NO_AI_NARRATIVES=1` disables).
 
@@ -78,14 +86,14 @@ Stored narrative example:
 Project: claude-self-reflect | 2 hours, 102 messages
 
 ### Key Decisions
-- catch-all wrappers to never block Claude Code
+- catch-all error handling, with deliberate holds or denials on specific Bridge paths
 - UTF-8 safe truncation with floor_char_boundary()
 - Iteration dedup prevents 500 embeddings/session
 ```
 
 ## Stop: Transcript and Episode
 
-Fires at the end of every response. Imports the growing transcript so it is searchable now, writes a rolling `session_latest` summary so SessionStart has something to show if the session dies, and extracts a structured episode: what was asked, files investigated and modified, tools, outcome, errors and todos. It also caches the anchor that a later compaction recap uses.
+Claude Code only: Stop captures episode fields, including files, errors and todos. It spools transcript work for a detached importer unless inline import is enabled.
 
 ## PreCompact: Refresh, Dream
 
@@ -95,7 +103,9 @@ Fires before a compaction. Reads the transcript to refresh the saved task anchor
 
 Fires after a compaction. Stores the summary Claude Code wrote, once, as derived context. It is recalled as context and is never a source that a claim is checked against.
 
-## PostToolUse — File Edit Tracking
+<span id="posttooluse--file-edit-tracking"></span>
+
+## PostToolUse. File Edit Tracking
 
 Records files edited with deduplication. Enables `csr_search_by_file`. It does not index the transcript, so an edit never waits on embeddings; the daemon's watcher and the Stop worker do that.
 
@@ -121,7 +131,7 @@ Both children have no stdio and the hook never waits for them. Nothing watches a
 
 ## Error Handling
 
-Every hook is wrapped in a catch-all. If anything fails, it logs and returns Ok — **never blocks Claude Code**.
+Hook errors normally let the host continue. An urgent addressed delivery can hold Stop once. A managed-worker guard can deny a tool call.
 
 ## Install
 

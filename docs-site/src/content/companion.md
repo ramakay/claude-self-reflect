@@ -6,7 +6,7 @@ The Companion pane sits beside your session. It shows what Self-Reflect knows, w
 
 ## Masthead
 
-Every page in the pane starts with a two-row header. A short pane (under 1,000 layout points tall) draws a one-line header with the session name and context percent.
+Pane height determines whether the header fits a second row. Team details depend on the room and available space.
 
 ### Row 1: session name and context
 
@@ -14,7 +14,7 @@ Every page in the pane starts with a two-row header. A short pane (under 1,000 l
 - **Session work names.** Sessions without an explicit `/rename`, a user-set Claude registry name, a Codex `thread_name`, or an `agy` title get a short display name (2 to 4 words, sanitized, at most 48 characters) from the dreamer's existing look. This uses no extra model call. Explicit renames and titles always win.
 - **Held names.** The first dreamer name shows after one look. After that, a new name replaces the shown one only when it changes more than half of the words, two consecutive looks agree on it, and those two looks are at least 30 minutes apart and at least 30 minutes after the shown name. A denied look keeps the last name.
 - **Address.** When the work name differs from the session's address (for example `csr-engine-50`), the address sits after it in quiet text when it fits. Display names never replace real addresses in `SendMessage` or `csr-engine companion bridge team`.
-- **Context readout.** The right side shows `ctx N%`, or `ctx --` when no reading exists. It turns amber at `CC_CTX_AMBER_TOKENS` (default 100,000) and red at `CC_CTX_RED_TOKENS` (default 400,000).
+- **Context readout.** Claude Code supplies native fields. Codex CLI can report 75% or higher with a room peer. agy has no native percentage producer. An unavailable reading can display `ctx --`.
 
 ### Row 2: workers by vendor, peers, and asks
 
@@ -49,7 +49,7 @@ The top line shows the work name, the session address when it differs, and `name
 | Row | What it shows | Source |
 |---|---|---|
 | **Done** | Newest session story claim (`(not checked)` when ungrounded), else commit count since the last compaction or 12 hours ago, else `Unknown.` | Session story, else `git log` in the session folder |
-| **Now** | Live Bridge worker runs and running API workers, else the session turn state (`Claude works on your prompt.` or `Claude waits for your prompt.`) | Bridge runs and API-lane live files, else session turn state |
+| **Now** | Live Bridge and API worker runs, or the current vendor’s session state | Bridge runs, API lane files and session state |
 | **Next** | The Bridge's next task, else the dreamer's next step from a should-be item, else `Unknown.` | Bridge next task, else dreamer's last look |
 | **Blocked** | Asks waiting for you, or `Nothing blocks the work.` | Bridge asks waiting for you |
 
@@ -73,7 +73,7 @@ Below the waterfall, **Self-Reflect this session** shows rings for compactions, 
 
 ## Usage card
 
-Press `v` to open the Usage page. From top to bottom, the card draws:
+Press `v` for Usage. The list below describes the Claude Code layout. Codex and agy use vendor-specific meters and available receipts.
 
 1. **Headline and Claude models.** A work-routing direction line built from the Bridge's 75% and 90% weekly headroom thresholds (for example, directing bulk work to `agy` while keeping Claude and Codex for lead and review). When any Claude source is read, one line shows all three places Claude models can be billed: `Claude models: plan 16% · agy 82% · API $200`. When the Claude plan is under its floor, the direction line names `agy` Opus (for lead or interactive work) or an API lane (for headless workers) before other vendors.
 2. **API lanes block.** Sits on top of the vendor columns:
@@ -82,7 +82,7 @@ Press `v` to open the Usage page. From top to bottom, the card draws:
    - Lists `spent $X · N running, up to $Y` (plus promo and org details when Console balance is active), then `Today $X · 7 days $Y · runs out in N d*`.
    - Shows `API lanes off` when no API source is set up.
    - Tap the block to view API detail: monthly spend, tier cap, auto-reload, and account rate limits recorded by `csr-engine companion api setup`.
-3. **Vendor columns.** Draws every quota window as a column grouped by vendor: Claude 5 Hour, Weekly, and per-model weekly shares (when enabled), Codex Weekly, and each `agy` group's 5 Hour and Weekly windows. Each column with pace data carries a pace mark (`▸ = % used at reset, at this pace.*`) and a `runs out <Day>` or `runs out today` chip when projected to hit 100% before reset. Installed vendors without a current reading show `unknown`, never `0`.
+3. **Vendor columns.** Available readings depend on installation, consent and freshness. A missing value is unknown.
 4. **Context.** Shows tokens used of the window, the hatched auto-compact buffer (when `autoCompactWindow` is set), a segment bar, and prompt cache state.
 5. **Self-Reflect this session.** Shows rings for compactions, estimated tokens saved, recalls used, and the share of Claude's week. Tap to open **What Self-Reflect used**.
 6. **Needs you.** At the foot of the card, up to 3 items in urgency order, each paired with the action that clears it.

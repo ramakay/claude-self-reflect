@@ -2,21 +2,21 @@
 title: Quick Start
 ---
 
-> Everything below assumes CSR is activated — you've run `csr-engine setup` (`claude-self-reflect setup` for an npm install) and restarted Claude Code. Setup also installed the csr-companion plugin unless you passed `--no-companion`; if you did, run `csr-engine companion plugin install`. Without herdr, type `/csr` in Claude Code to open the companion panel; see [Choose your view](#/docs/companion-views). Installing alone doesn't activate anything; see [Installation](#/docs/installation).
+> Run setup, then restart or refresh your coding agent’s MCP connection. Use `claude-self-reflect setup` for npm or `csr-engine setup` for the shell installer. See [Installation](#/docs/installation). The optional Claude Code panel is described in [Choose your view](#/docs/companion-views).
 
 ## Your First Search
 
-Open Claude Code and ask:
+Open Claude Code, Codex or agy after registering the MCP server. Ask:
 
 > "What did we work on recently?"
 
-Claude uses `get_recent_work` to show recent sessions grouped by project.
+Ask your coding agent to call `get_recent_work`. Results group by conversation by default. Choose a returned session ID, then ask for `csr_transcript` with that `session` and `view="yourasks"`. Check an original request before continuing.
 
 ## Search Past Conversations
 
 > "Have we dealt with Docker memory issues before?"
 
-Claude uses `csr_reflect_on_past` for semantic search across all history.
+Ask your coding agent to call `csr_reflect_on_past`. Use `project="all"` to include other projects.
 
 ## Search by File
 
@@ -32,13 +32,13 @@ Claude uses `csr_reflect_on_past` for semantic search across all history.
 
 ## What Happens Automatically
 
-You don't need to do anything for these:
+Automatic behaviors below depend on the host, the event and available history.
 
-- **Session start**: on startup and resume, a recap paragraph on where you left off only when your last session left evidence (a commit, a finished task, a next step); otherwise the older `CSR CONTINUUM` and `LAST` lines. A learnt line appears only when CSR stored notes or verdicts for your last session
-- **File mentions**: name a file in your prompt, or write `@path`, and its edit history comes along
-- **Worktrees and subfolders**: start Claude in either and you get the repo's history, not an empty memory
-- **Subagent runs**: imported and searchable like any other session
-- **After compaction**: a compact receipt with `csr_transcript` pointers to the turns the summary replaced, and the recap names the task you were on
+- **Opening recap (Claude Code only):** startup and resume can show a paragraph from prior evidence or shorter fallback lines.
+- **File mentions (Claude Code only)**: automatic prompt recall can attach matching history when a block is available and delivered.
+- **Worktrees and subfolders:** your coding agents can look up imported history for the project.
+- **Subagent runs:** eligible captured runs can be imported or read from the mirror.
+- **After compaction:** Claude Code can receive a receipt. Your coding agents can explicitly request captured turns with `csr_transcript`.
 - **Resume**: after `claude -c` or a resume, CSR names the session you continued
 
 CSR also maps the repo you work in, so it can answer where a function lives even if no conversation touched it.

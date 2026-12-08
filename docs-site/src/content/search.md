@@ -6,13 +6,13 @@ title: Search & Retrieval
 
 Three channels feed one ranking:
 
-1. **Semantic** — embeds the query and finds similar chunks (a USearch generation once built, otherwise the HNSW graph) and stored reflections (HNSW)
-2. **Keyword (FTS5)** — SQLite full-text over chunks and reflections for exact terms, error codes, file paths, plus an identifier list for code names
-3. **Reflection Search** — stored reflections (AI-enriched summaries) take part in both channels above
+1. **Semantic** matches an embedded query to chunk vectors in the active USearch generation or HNSW index. A failed generation can leave chunks on keyword-only search. Stored reflections use HNSW.
+2. **Keyword (FTS5)** searches indexed chunks and stored reflections for terms such as error codes and paths.
+3. **Identifier postings** contribute matches for code names. Stored reflections participate in semantic and keyword search.
 
 ## Scoring Pipeline
 
-The steps `csr_reflect_on_past` runs by default, in order:
+Stages and controls used by `csr_reflect_on_past` include the following. Explicit stored memories and identifier matches receive separate treatment.
 
 | Step | What happens |
 |------|--------------|
@@ -20,8 +20,8 @@ The steps `csr_reflect_on_past` runs by default, in order:
 | Vector candidates | Score is 1 minus cosine distance. Anything below `min_score` (default 0.3) is dropped here. |
 | Project weight | Inside the scope 1.0x, outside 0.3x. With scope `all`, the current project gets 1.15x. |
 | Keyword candidates | Rows found only by keyword get a flat score (0.45 for chunks). |
-| Filters | Echoes of CSR's own output and synthetic rows are dropped (`CSR_NO_ECHO_FILTER=1` keeps them). |
-| Fusion | Reciprocal-rank fusion of the semantic and keyword rankings (k = 60), one entry per session. Superseded statements are held out and placed after the rest. |
+| Filters | Echo and synthetic filtering have separate switches: `CSR_NO_ECHO_FILTER` and `CSR_NO_SYNTHETIC_FILTER`. |
+| Fusion | Reciprocal-rank fusion combines vector, keyword and weighted identifier matches (k = 60). Results collapse by session and partition by validity. |
 | Cross-encoder | A compiled-in reranker (`ettin-reranker-32m`, tuned) re-scores the top 24 and reorders the sessions. Without the model it keeps the fused order. |
 | Exact prefix | A reflection whose text starts with your query goes to the top. |
 | Dedupe | A plan folds into the conversation that wrote it, a subagent into its parent, and a Codex copy into the same Claude text. |
@@ -35,14 +35,14 @@ The steps `csr_reflect_on_past` runs by default, in order:
 |-----|-----------|
 | Today | 1.0x |
 | 1 week | 0.98x |
-| 1 month | 0.93x |
+| 1 month | About 0.94x |
 | 3 months | 0.85x |
 | 1 year | 0.72x |
 
 Provenance re-ranking, in the legacy policy:
-- **Scaffold demotion** — assistant proposals/plans rank below what was actually decided and done
-- **Primacy boost** — the conversation where a thing originated outranks later mentions
-- **Supersession** — chunks marked superseded by later work rank lower
+- **Scaffold demotion** lowers the score of proposals and plans.
+- **Primacy boost** raises the score of an originating conversation. Other ranking signals still apply.
+- **Supersession** - chunks marked superseded by later work rank lower
 
 TAD (Temporal Attention Decay), in the legacy policy, tracks what you've retrieved before:
 - Used + session succeeded → boost

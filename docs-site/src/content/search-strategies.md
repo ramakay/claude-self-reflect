@@ -2,9 +2,11 @@
 title: Search Strategies
 ---
 
-## Natural Language Works Best
+<span id="natural-language-works-best"></span>
 
-"How did we handle rate limiting?" finds "API throttling with token bucket."
+## Queries to try
+
+Try “How did we handle rate limiting?” or search for an exact identifier such as `token_bucket`.
 
 ## Right Tool for the Job
 
@@ -18,8 +20,8 @@ title: Search Strategies
 
 ## Tips
 
-- **Be specific**: "Docker container OOM during build" > "Docker issue"
-- **Include outcomes**: "how we decided between JWT and sessions"
+- **Try a symptom and operation**: “Docker container OOM during build”.
+- **Try an outcome**: “how we decided between JWT and sessions”.
 - **Cross-project**: `project: "all"` when solutions might exist anywhere
 - **File search**: When you remember the file, not the conversation
 
@@ -27,13 +29,13 @@ title: Search Strategies
 
 | Score | Meaning |
 |-------|---------|
-| 0.6+ | Strong match |
-| 0.4-0.6 | Good match |
-| 0.3-0.4 | Weak match |
-| <0.3 | Filtered |
+| 0.85 and above | Baseline high-similarity label |
+| 0.45 to below 0.62 | Weak overlap in quick-check |
+| Below 0.45 | Quick-check can abstain |
+| 0.30 | Default configurable vector candidate cutoff for recall |
 
 ## Poor Results?
 
 1. Rephrase with different words
-2. Run enrichment: `csr-engine --enrich`
+2. Try `csr_search_by_file` when you remember a file path.
 3. Check status: `csr-engine status`

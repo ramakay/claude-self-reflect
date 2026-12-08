@@ -2,7 +2,7 @@
 title: What we're working on
 ---
 
-Seven things in 10.1.0 are not where we want them. Each one has a measured number, a target and the work under way. All measurements are from 2026-11-18 on one real install: 1,083,965 chunks across 6,322 conversations and 345 projects, read with the installed `csr-engine 10.1.0`. They are single readings on one machine, not benchmarks. "Not measured yet" means we have no number and are not guessing.
+The figures were measured 2026-11-18 on one install, version 10.1.0, with 1,083,965 chunks across 6,322 conversations and 345 projects. Four of the seven items had measurements. The targets and work described below are from that release.
 
 | Item | Measured 2026-11-18 | Target |
 |------|---------------------|--------|
@@ -26,13 +26,13 @@ The daemon holds the vector index and runs enrichment, dreams and the dream jour
 
 The engine probes itself with questions whose answer is a known past conversation. `eval --full` on 2026-11-18 found 14 of 18 in the top five. All four misses were `not_in_top5`: the item existed and ranked lower. Two probes were invalidated. The sample is frozen, so the same 14 of 18 is not a fresh draw.
 
-- **Measured:** 14 of 18 (78%).
+- **Measured:** 14 of 18 (78%). In the December 2026 release evaluation, the expected result appeared in the top five for 9 of 100 reworded queries on the sealed set and 48 of 50 exact queries on the development bank.
 - **Target:** 16 of 18 (89%) or better on a fresh sample drawn each release.
 - **Doing:** drawing a fresh sample per release and inspecting the four misses.
 
 ## Index lookup p95
 
-`eval --full` times 50 vector index lookups. The result is amber and does not gate the release. It covers the lookup only, not a full recall call.
+`eval --full` times 50 vector index lookups. A slow completed lookup sample earns an amber grade. An empty or nonfinite sample fails. The timing covers only the index lookup.
 
 - **Measured:** 18.47 ms p95 against a 1 ms eval target.
 - **Target:** under 1 ms p95 on the live index.
@@ -77,4 +77,4 @@ Three tools return less than their names promise: `csr_code_graph`, `csr_search_
 
 ## How we measure
 
-Numbers come from the installed binary: `csr-engine status`, `telemetry` and `eval`. The date on each number is the day it was read.
+The November readings came from `csr-engine status`, `telemetry`, `eval --full` and process RSS reported by `ps`.

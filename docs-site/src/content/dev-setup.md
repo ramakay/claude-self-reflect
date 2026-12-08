@@ -4,7 +4,7 @@ title: Development Setup
 
 ## Prerequisites
 
-- Current stable Rust (built and tested on 1.98.1)
+- Stable Rust toolchain.
 - macOS (Apple Silicon) or Linux
 - Git
 
@@ -22,7 +22,7 @@ cargo fmt -- --check
 ## Tests
 
 ```bash
-cargo test               # All tests
+cargo test               # Default Rust tests for this target
 cargo test --lib          # Unit only
 cargo test --test hooks_integration  # Hooks
 cargo test --test integration weak_band   # Specific
@@ -30,11 +30,11 @@ cargo test --test integration weak_band   # Specific
 
 ## Workflow
 
-1. Create feature branch from `main`
+1. Create a branch for the change. Pull requests targeting `main` run the CI workflow.
 2. Make changes
-3. `cargo test` — all must pass
-4. `cargo clippy --all-targets -- -D warnings` — zero warnings
-5. `cargo fmt` — clean formatting
+3. `cargo test` - all must pass
+4. `cargo clippy --all-targets -- -D warnings` - zero warnings
+5. `cargo fmt` - clean formatting
 6. Submit PR
 
 ## License

@@ -2,7 +2,7 @@
 title: How the companion thinks
 ---
 
-The companion's Dreams setting uses a model while you work. Now and then it asks the model one "what if...?" about your work. This page says what starts a look, what the model sees, what Self-Reflect adds, what is checked, what it costs, and how to stop it. The setting is called Dreams, and it is on by default.
+The companion’s live what-if dreams are Claude Code only. Now and then it asks the model one "what if...?" about your work. This page says what starts a look, what the model sees, what Self-Reflect adds, what is checked, what it costs, and how to stop it. The setting is called Dreams, and it is on by default.
 
 ## What starts a look
 
@@ -22,15 +22,15 @@ A look does not start when:
 - the chapter has used its dreams;
 - you typed past the last dreams. The dreamer then skips 1, 2, 4, up to 16 looks;
 - the budget says no (see "What it costs");
-- Self-Reflect has nothing new. The first look of a chapter is exempt. Any other look needs a new line about your work in hand: code that changed after a past session, a rule you set for a file, or something you built in another session. A look for a finished agent counts the agent's report as new. Lines you typed in past sessions, corrections you typed, and your answers to past dreams do not count as new.
+- Self-Reflect has nothing new. The first main-session look of a chapter is exempt. With the Neon reader, a new prompt can also qualify after a 15-minute cooldown. Otherwise, later looks need a new line about your work in hand: code that changed after a past session, a rule you set for a file, or something you built in another session. A look for a finished agent counts the agent's report as new. Lines you typed in past sessions, corrections you typed, and your answers to past dreams do not count as new.
 
 A look that stops because the chapter is spent, because you typed past a dream, because of the budget, or because nothing is new writes a record to the dream log. A look held back by a note on screen, by another copy of the plugin, or by no person at the session writes none.
 
 ## What the fork can and cannot see
 
-A look is a fork. Self-Reflect asks Claude Code for a side request on your session. It sends one thing: the prompt. The fork answers once. The prompt tells it there are no follow-up turns.
+The default host reader uses a fork. Self-Reflect asks Claude Code for a side request on your session. It sends one thing: the prompt. The fork answers once. The prompt tells it there are no follow-up turns. The optional Neon reader instead receives a prepared evidence packet through agy.
 
-- **It sees your conversation.** The prompt tells the fork that it shares the conversation but is a separate instance. Self-Reflect records the model of the step that started the look as the one that answered. If the step names none, it records the session's model.
+- **The host fork sees your conversation.** The prompt tells the fork that it shares the conversation but is a separate instance. Self-Reflect records the model of the step that started the look as the one that answered. If the step names none, it records the session's model.
 - **It sees the facts Self-Reflect adds.** The next section lists them.
 - **It does not stop Claude.** The look runs apart from the main session, which keeps working.
 - **It is given no tools.** The request carries the prompt only. It names no tools, and the prompt tells the fork it has none.
@@ -41,7 +41,7 @@ The prompt tells the fork to answer in one fixed format, to ask nothing unless a
 
 ## What Self-Reflect adds
 
-Before each look, Self-Reflect builds a short brief from your machine. It does this in the engine. It does not use a model. The brief goes into the fork's prompt. Each part has a limit.
+Before each look, Self-Reflect builds a short brief from your machine. It does this in the engine. To select past lines, it can compute embeddings locally or ask the daemon to compute them. The brief goes into the fork's prompt. Each part has a limit.
 
 | Part | Where it comes from | Limit |
 |---|---|---|
@@ -58,7 +58,7 @@ Two more lists go into the prompt: your last 3 prompts, so the fork does not off
 
 If the session has quiet threads (work a compaction summary stopped listing), the prompt also asks which of them finished. The fork must quote the summary's own words.
 
-How "close to this work" is decided. For the lines you typed in past sessions, Self-Reflect compares stored numbers it already keeps for chunks of conversation. It keeps the 4 closest lines. It does not run a search model during a look. If this session has no stored chunks yet, that part is empty.
+For lines you typed in past sessions, the engine compares embedded lines with stored session vectors. It reserves places for recent lines, then fills remaining places from older matches. This selection needs stored vectors for the current session.
 
 What is kept in the brief. The brief holds your own words and your file paths. It goes to the model inside the fork request. The dream log keeps the brief with each dream, so you can see what the dreamer read.
 
@@ -70,7 +70,7 @@ The fork answers with a question and a short explainer. Self-Reflect checks it b
 2. **Not a repeat.** The question is compared to the dreams already offered and the ones you marked as thought of. The same words, or many of the same key words, drop it.
 3. **Not a reversal.** If the dream offers "instead of", "rather than", "in place of" or "replacing" something that one of your last 3 prompts decided, it is dropped.
 4. **Not built on an old line.** A line from your history older than 30 days is context only. A dream that rests only on such lines, and cites no commit or newer session, is dropped.
-5. **Receipts are marked, never faked.** The fork cites sessions and commits in brackets. A cite of this session reads "this session". A session the brief did not hold is marked "not in CSR's notes: unchecked". A commit the repo does not have is marked "not found in this repo: unchecked". Only the first 5 commit cites are checked. A later cite is left unmarked. So is a cite when git does not answer in time. The dream still shows, with the mark.
+5. **How citation checks appear.** The fork cites sessions and commits in brackets. A cite of this session reads "this session". A session the brief did not hold is marked "not in CSR's notes: unchecked". A commit the repo does not have is marked "not found in this repo: unchecked". Only the first 5 commit cites are checked. A later cite is left unmarked. So is a cite when git does not answer in time. The dream still shows, with the mark.
 6. **Threads need a quote.** A thread moves to "Guessed done" only if its quote is found in a compaction summary newer than the thread. Nothing is deleted.
 7. **Counts must add up.** The "Same page?" reading is dropped if its numbers do not add up, or if it counts a miss and lists no turn for it.
 
@@ -93,11 +93,11 @@ The text is cleaned so an `@`, a paste marker or a word like "ultrathink" reads 
 
 Self-Reflect guesses that a look costs what the last look cost, or the last step if there was no look yet. The request sets no token ceiling, so a look can cost more than the guess.
 
-- **The share.** Before each look, Self-Reflect checks that the dreamer's spend plus the guess stays within 1 token for every 10 Claude has spent in the session. All four counts of a response (input, output, cache read, cache write) are added.
-- **A look can run over.** If it does, the excess is owed. Every look waits until Claude's own spending brings the total back within the share.
+- **The share.** Without a Neon seat, Self-Reflect checks that the dreamer's spend plus the guess stays within 1 token for every 10 Claude has spent in the session. All four counts of a response (input, output, cache read, cache write) are added.
+- **A look can run over.** If it does, the excess is owed. Without a Neon seat, the next look waits until Claude's own spending brings the total back within the share.
 - **A failed fork is charged as a guess.** A fork that errors may still have been paid for. Self-Reflect charges the guess.
-- **The side jobs ride along.** Each look also asks for the session observations, the "Same page?" reading and, when threads wait, the thread check. They are in the same request. They add output tokens to every look, whether or not a dream comes back.
-- **Time.** The engine waits up to 80 seconds for the plugin to report back on a request. After that the request fails. The brief is built before the fork. The code sets no time limit on the brief as a whole.
+- **The side jobs ride along.** The look prompt can also ask for the session observations, the "Same page?" reading and, when threads wait, the thread check. They are in the same request. Output usage depends on what the reader returns. A look skipped before inference produces no model output.
+- **Time.** The host request waits up to 80 seconds for the plugin. Neon separately limits how long it waits for a reader. After that the request fails. The brief is built before the fork. The code sets no time limit on the brief as a whole.
 
 Every look record in the dream log keeps how long the look took. A look whose fork answered with usage also keeps the spend and the model. A look that never forked, such as one held back by the budget, has neither. A fork answer with no usage has neither too.
 
@@ -105,7 +105,7 @@ Every look record in the dream log keeps how long the look took. A look whose fo
 
 - **`CSR_NO_DREAMING=1`** (or `true`, any case) in the environment Claude Code runs with. It stops the companion's looks: the main schedule, the look for a finished agent, and the carry-over of a dream across a compaction. It wins over a Dreams row that is on. With it set, a dream that is up at a compaction is not carried and not expired. It stays on screen as it was. Set it before you start Claude Code, because the companion's engine starts with Claude Code's environment. Any other value, such as `0`, `false` or an empty value, counts as not set. With it set, `/csr dreams` and the Claude Code pane say "Dreams are stopped. CSR_NO_DREAMING is set where Claude Code runs. Unset it and start Claude Code again to dream." The terminal pane tags its dreamer card "Stopped by CSR_NO_DREAMING" and gives the rest of those words under the tag, wrapped onto rows. A pane with no room left keeps one row of them. If that row ends in "…", a click on it opens the words in full. In a terminal that shows no pictures, its text rows lead with "Dreams are stopped." in place of the tag. The status text ends with "dreams stopped by CSR_NO_DREAMING". If the Dreams row is off too, the words add that dreams are also off in `/config`. No surface offers a press to turn dreams on, since a press cannot help. The terminal pane and the status text learn it from a flag the companion writes to the session's usage file, because herdr starts that pane with its own environment. The flag is written each time Claude Code reports usage. Until a session's first report, those two show the row's state. A flag older than 24 hours is not used. A dream that is already up stays up, and its card has no tag. The terminal pane's picture gives the stopped words under the dream when there is room. Its text rows do not.
 - **Dreams in `/config`.** The setting `csr-companion` / Dreams. Off stops the looks and the carry-over, and it takes effect at once, also for the look for a finished agent. It does not cancel a look that is already running, and that look's answer can still show. A dream that is up at a compaction is not carried and not expired. It stays on screen as it was. The row does not stop the daemon's dream cycle.
-- **The daemon's dream cycle** also stops on `CSR_NO_DREAMING=1`. The daemon reads the variable from its launchd agent, not from your shell. Setup fills that agent from the environment that setup runs in (`carried_process_env` in setup.rs copies its `CSR_*` variables). So an installed daemon sees a change only after you run `csr-engine setup` again with the variable set. Setup keeps the keys the agent already has, and a value that this run gives wins over the one in the agent. To turn the daemon's dreaming on again for an agent that setup manages, run `CSR_NO_DREAMING=0 csr-engine setup`. Setup unloads the job, writes the new file and loads the job again. For a plist you wrote yourself, edit the file, then run `launchctl bootout` and `launchctl bootstrap` on it. Setup does not rewrite that file, and `launchctl kickstart` does not read it again.
+- **The daemon's dream cycle** also stops on `CSR_NO_DREAMING=1`. The daemon reads the variable from its launchd agent, not from your shell. Setup fills that agent from the environment that setup runs in (setup carries eligible `CSR_*` settings and filters out setup-only and build variables). So an installed daemon sees a change only after you run `csr-engine setup` again with the variable set. Setup keeps the keys the agent already has, and a value that this run gives wins over the one in the agent. To turn the daemon's dreaming on again for an agent that setup manages, run `CSR_NO_DREAMING=0 csr-engine setup`. Setup unloads the job, writes the new file and loads the job again. For a plist you wrote yourself, edit the file, then run `launchctl bootout` and `launchctl bootstrap` on it. Setup does not rewrite that file, and `launchctl kickstart` does not read it again.
 - **`CSR_NO_AI_NARRATIVES=1` does not stop the looks.** It covers the briefing, stories, ratification and dream threads. See [Privacy & Security](#/docs/privacy).
 - **`CSR_NO_YSK_BRIEF=1`** stops Self-Reflect from adding facts to You should know's requests. It does not stop looks. Neither the Dreams row nor `CSR_NO_DREAMING=1` stops those facts.
 
