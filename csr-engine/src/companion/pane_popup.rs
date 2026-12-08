@@ -158,8 +158,10 @@ impl Pane {
         let original = self.pinned_items.get(popup.index);
         match popup.card {
             ObsCard::Confusing | ObsCard::ShouldBe => {
-                let turns = |item: &Value| observation::cited_turns(string(&item["evidence"]));
-                original.map(turns) == self.drawn_items[popup.card as usize].get(index).map(turns)
+                // The evidence contains both the turn citation and the quote from that turn.
+                original
+                    .zip(self.drawn_items[popup.card as usize].get(index))
+                    .is_some_and(|(old, live)| old["evidence"] == live["evidence"])
             }
             ObsCard::More => {
                 original.map(|item| &item["title"])

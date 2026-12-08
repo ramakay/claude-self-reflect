@@ -29,6 +29,36 @@ fn card() -> Composition {
 }
 
 #[test]
+fn removing_an_observation_keeps_its_evidence_when_a_sibling_cites_the_same_turn() {
+    let (_home, mut pane) = tests::quiet_pane();
+    pane.pixels = false;
+    let mut c = card();
+    c.confusing = vec![
+        json!({"line":"same line", "evidence":"Turn 7: missing invoice", "send":"first draft"}),
+        json!({"line":"same line", "evidence":"Turn 7: stale receipt", "send":"second draft"}),
+    ];
+    pane.instrument_frame(&c, 60, 40);
+    assert!(pane.open_observation(ObsCard::Confusing, 1));
+    let opened = pane.instrument_frame(&c, 60, 40);
+    assert!(
+        opened.iter().any(|row| row.contains("stale receipt")),
+        "opened popup shows the second quote"
+    );
+
+    c.confusing.pop();
+    let pinned = pane.instrument_frame(&c, 60, 40);
+    assert!(
+        pinned.iter().any(|row| row.contains("stale receipt")),
+        "surviving sibling must not replace the opened evidence"
+    );
+    pane.key("c");
+    assert!(
+        pane.take_copy().as_deref() == Some("second draft"),
+        "copy stays with the removed observation"
+    );
+}
+
+#[test]
 fn empty_bridge_snapshot_keeps_the_popup_until_live_content_returns() {
     let (_home, mut pane) = tests::quiet_pane();
     let mut c = card();
