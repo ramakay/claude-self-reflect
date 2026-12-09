@@ -1220,23 +1220,12 @@ html.js .nav-links > a.nav-feat-fallback { display: none; }
   .fg li a { display: block; padding: 8px 0; }
 }
 
-/* The film keeps its own frame so captions never replace the headline. */
-.arc-hero { height:auto; min-height: min(82svh, 740px); justify-content:center; overflow:visible; background:#211c19; }
-.arc-hero::after { display:none; }
-.arc-opening { width:min(100%,var(--frame)); margin:auto; padding:clamp(100px,13vh,156px) var(--gutter) clamp(52px,6vw,92px); display:grid; grid-template-columns:minmax(0,.92fr) minmax(0,1.08fr); gap:clamp(24px,4.6vw,84px); align-items:center; }
-.arc-opening .film-intro { width:auto; padding:0; margin:0; pointer-events:auto; }
-.arc-hero[data-through-intro] .film-intro { opacity:1; }
-.arc-opening h1 { max-width:12ch; font-size:clamp(56px,6.6vw,104px); line-height:.98; letter-spacing:-.055em; text-shadow:none; }
-.arc-opening h1 mark { padding:0; margin:0; color:inherit; font:inherit; background:none; text-decoration:underline; text-decoration-color:#c69a53; text-decoration-thickness:.045em; text-underline-offset:.11em; }
-.arc-opening .film-intro p { margin:22px 0 27px; max-width:43ch; font:400 clamp(17px,1.4vw,22px)/1.45 var(--sans); color:#e3dcd1; }
-.film a.arc-install-link { display:inline-flex; gap:16px; align-items:center; padding:12px 19px; background:#fff5da; border-radius:999px; color:#281f19; font:650 15px/1.3 var(--sans); }
+.film-intro h1 mark { padding:0; margin:0; color:inherit; font:inherit; background:none; text-decoration:underline; text-decoration-color:#c69a53; text-decoration-thickness:.045em; text-underline-offset:.11em; }
+.film-intro p { margin:clamp(12px,1.5vw,22px) 0; max-width:43ch; font:400 clamp(17px,1.4vw,22px)/1.45 var(--sans); color:#fffaf2; text-shadow:0 1px 4px #17100d, 0 2px 16px #17100d; }
+.film a.arc-install-link { display:inline-flex; pointer-events:auto; gap:16px; align-items:center; padding:12px 19px; background:#fff5da; border-radius:999px; color:#281f19; font:650 15px/1.3 var(--sans); }
+.film[data-through-intro] .film-intro:focus-within { opacity:1; }
+.film[data-through-intro] .film-intro:not(:focus-within) .arc-install-link { pointer-events:none; }
 .arc-install-link:hover { text-decoration:underline; }
-html:not([data-nav-stuck]) .arc-hero .film-install { display:none; }
-.arc-screen { position:relative; isolation:isolate; aspect-ratio:16/10; overflow:hidden; background:#171310; border:1px solid #72655b; box-shadow:0 15px 40px #0b08054d; }
-.arc-screen .film-controls { position:absolute; inset:auto 0 0; z-index:1; align-items:end; padding:32px 14px 12px; background:linear-gradient(transparent,#14100ee8); }
-.arc-screen .film-caption { font-size:clamp(13px,1.15vw,18px); line-height:1.3; }
-.arc-screen .film-button { font-size:13px; }
-.arc-screen .film-progress { z-index:2; }
 .arc-main > .sr-sec { scroll-margin-top:2rem; }
 .arc-main .arc-works { margin:0 0 21px; color:var(--paper-muted); font:500 14px/1.5 var(--sans); }
 .arc-works b { color:var(--tl-ink); font-weight:650; }
@@ -1309,16 +1298,17 @@ html:not([data-nav-stuck]) .arc-hero .film-install { display:none; }
 @media(max-width:600px){.arc-fit .love-group{padding-block:6px;}.arc-fit .love-strip{gap:4px;}.arc-fit .love-label{font-size:12px;}.arc-main .arc-choices{gap:4px;}}
 
 @media (max-width:760px) {
-  .arc-opening { grid-template-columns:1fr; gap:24px; padding-top:84px; }
-  .arc-opening h1 { max-width:15ch; font-size:clamp(47px,10.5vw,72px); }
-  .arc-opening .film-intro p { margin:12px 0 16px; }
-  .arc-screen { aspect-ratio:16/10; }
   .arc-hosts, .arc-choices { grid-template-columns:1fr; gap:12px; }
 }
 
 </style>
 <main class="sr arc-main">
 <section class="film arc-hero" id="film" data-arc="hero" aria-labelledby="arc-hero-h">
+  <picture class="film-poster" aria-hidden="true">
+    <source media="(max-width: 600px) and (orientation: portrait)" srcset="assets/film/poster-phone.jpg">
+    <img src="assets/film/poster.jpg" alt="" width="1920" height="1080" fetchpriority="high">
+  </picture>
+  <video class="film-video" muted playsinline preload="none" aria-label="A silent Blender film about Self-Reflect"></video>
   <div class="nav-glow" aria-hidden="true"><i></i><i></i><i></i><i></i></div>
   <header class="film-header">
     <a class="film-brand" href="#film" aria-label="Self-Reflect, back to the top"><img src="assets/self-reflect-mark.svg" alt="" width="27" height="27"><span class="film-brand-word">Self-Reflect</span></a>
@@ -1337,27 +1327,20 @@ html:not([data-nav-stuck]) .arc-hero .film-install { display:none; }
         </div>
         <a href="#fit">Agent fit</a>
         <a href="#cost">Cost</a>
+        <a class="film-nav-docs" href="docs/">Docs</a>
+        <a class="film-nav-gh" href="https://github.com/ramakay/claude-self-reflect">GitHub</a>
       </div>
       <a class="film-install" href="#install">Install</a>
     </nav>
   </header>
-<div class="arc-opening">
 <div class="film-intro"><h1 id="arc-hero-h"><mark class="sr-hl">Agents, Prepared not Prompted.</mark></h1>
 <p>Claude Code, Codex and agy can pull up what you decided, and they get each other's notes at the next prompt. Only Claude Code recalls past work unasked.</p>
 <a class="arc-install-link" href="#install">Install Self-Reflect <span aria-hidden="true">↓</span></a></div>
-<div class="arc-screen">
-  <picture class="film-poster" aria-hidden="true">
-    <source media="(max-width: 600px) and (orientation: portrait)" srcset="assets/film/poster-phone.jpg">
-    <img src="assets/film/poster.jpg" alt="" width="1920" height="1080" fetchpriority="high">
-  </picture>
-  <video class="film-video" muted playsinline preload="none" aria-label="A silent film about a coding session"></video>
   <div class="film-controls">
     <p class="film-caption"></p>
-    <button class="film-button" type="button" hidden>Play illustrated workflow</button>
+    <button class="film-button" type="button" hidden>Play film</button>
   </div>
   <div class="film-progress" aria-hidden="true"><span></span></div>
-</div>
-</div>
 </section>
 <div class="film-handoff" aria-hidden="true"></div>
 <section class="sr-sec arc-problem" id="features" data-arc="problem" aria-labelledby="feat-h">
@@ -2100,8 +2083,8 @@ Compact receipt: turns 1..214, source: mirror (scrubbed copy). Historical eviden
     </div>
   </nav>
   <p class="sr-name"><img class="sr-name-mark" src="assets/self-reflect-mark.svg" alt="" width="64" height="57">Self-Reflect</p>
-  <p class="sr-small">MIT licence. Worked examples and historical pane captures appear on this page.</p>
-</footer></div><script>(() => { const film = {"film":"hero-1080.mp4","duration":59,"captions":[[0.6,5.4,"Late. One long Claude Code session."],[6,12.4,"Long sessions leave decisions buried in old turns."],[12.8,16.4,"Self-Reflect keeps them searchable."],[16.7,20.4,"Captured turns can stay in a local mirror."],[20.7,24.9,"After compaction, agents can request saved turns."],[25.2,28.9,"The daemon checks stored code anchors against git."],[29.2,33.2,"Claude Code can open with an evidence-backed recap."],[33.6,37,"One local binary."],[37.2,41.6,"Optional model calls have separate billing switches."],[42.3,45.8,"Illustrated Bridge run: a Codex lead assigns tasks to workers."],[45.9,47.6,"A worker posts its ready note on the bridge."],[47.7,49.7,"The lead takes its turn and answers."],[49.9,51.6,"Another worker reports ready. The lead sends the next task."],[51.7,59,"TITLE"]]};
+  <p class="sr-small">MIT licence. Worked examples and historical pane captures appear on this page. Renders of the tape library made in Blender.</p>
+</footer></div><script>(() => { const film = {"film":"hero-1080.mp4","duration":59,"captions":[[0.6,5.4,"Late. One long Claude Code session."],[6,12.4,"Your agent did a lot of work tonight. It never looked back."],[12.8,16.4,"Self-Reflect is the part that does."],[16.7,20.4,"Every session is shelved here, on your machine."],[20.7,24.9,"After a compaction, it reads back the real turns."],[25.2,28.9,"While you're away, it re-checks conclusions against git."],[29.2,33.2,"Your next session opens with a one-paragraph recap."],[33.6,37,"One local binary."],[37.2,41.6,"Background calls use your plan. One switch turns them off."],[42.3,45.8,"A real run on 29 November. The Codex lead hands tasks to its workers."],[45.9,47.6,"A worker posts its ready note on the bridge."],[47.7,49.7,"The lead takes its turn and answers."],[49.9,51.6,"Another worker reports ready. The lead sends the next task."],[51.7,59,"TITLE"]]};
 const hero = document.querySelector('.film');
 const video = hero.querySelector('video');
 const caption = hero.querySelector('.film-caption');
