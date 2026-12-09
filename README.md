@@ -28,7 +28,7 @@ Claude Code, Codex and agy can pull up what you decided, and they get each other
 
 **Limits in 10.1.5.** The git check reads edits that Claude Code records. Edits by Codex or agy are not recorded yet. Automatic prompt recall, the opening recap, episodes and model dreams are Claude Code only. Plain setup needs Claude Code for a clean exit today. On December 8, 2026, 10.1.5 returned the target in the top five for 11 of 100 reworded questions and 29 of 30 exact-wording questions on the sealed set.
 
-The pane's cards: Where the work stands, This session, Context, Agents, Bridge overview, Bridge, Monologue, Changes, What confused the agent (Same page? takes its place when the dreamer has a reading), Should be a skill / memory / tool, and CSR performance. The [Companion pane guide](https://ramakay.github.io/claude-self-reflect/docs/#/docs/companion) shows how to read them; the [archive](docs/README-archive.md#the-companion-pane-cards) describes each one.
+The pane's cards: Where the work stands, This session, Context, Agents, Dreams, Bridge overview, Bridge, Monologue, Changes, What confused the agent (Same page? takes its place when the dreamer has a reading), Should be a skill / memory / tool, and CSR performance. The [Companion pane guide](https://ramakay.github.io/claude-self-reflect/docs/#/docs/companion) shows how to read them; the [archive](docs/README-archive.md#the-companion-pane-cards) describes each one.
 
 > **[Explore the full documentation](https://ramakay.github.io/claude-self-reflect/docs/)**
 
