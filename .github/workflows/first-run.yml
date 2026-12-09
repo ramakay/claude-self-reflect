@@ -79,7 +79,7 @@ jobs:
       matrix:
         path: [curl, npm, upgrade]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           sparse-checkout: .github/first-run
       - name: Environment
