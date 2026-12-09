@@ -100,12 +100,16 @@ impl Drop for ChildGuard {
 }
 
 const STAND_IN_ENV: &str = "CSR_TEST_LIVE_ENGINE_STAND_IN";
+const STAND_IN_READY_ENV: &str = "CSR_TEST_LIVE_ENGINE_READY";
 
 /// Run only as the child of the test below: a live process named `csr-engine`.
 #[test]
 #[ignore = "helper: started by registry_preserves_a_live_engine_with_a_superseded_identity"]
 fn live_engine_stand_in() {
     if std::env::var_os(STAND_IN_ENV).is_some() {
+        if let Some(ready_path) = std::env::var_os(STAND_IN_READY_ENV) {
+            std::fs::write(ready_path, "ready\n").expect("write stand-in readiness file");
+        }
         std::thread::sleep(std::time::Duration::from_secs(60));
     }
 }
@@ -128,9 +132,11 @@ fn registry_preserves_a_live_engine_with_a_superseded_identity() {
         .map_or(module_path!(), |(_, rest)| rest)
         .to_string()
         + "::live_engine_stand_in";
+    let ready_file = dir.path().join("stand-in.ready");
     let child = std::process::Command::new(&executable)
         .args(["--exact", &helper, "--ignored", "--test-threads=1"])
         .env(STAND_IN_ENV, "1")
+        .env(STAND_IN_READY_ENV, &ready_file)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -138,7 +144,17 @@ fn registry_preserves_a_live_engine_with_a_superseded_identity() {
         .expect("spawn the csr-engine stand-in");
     let mut child = ChildGuard(child);
     // Without this check a child that died at start would still be judged.
-    std::thread::sleep(std::time::Duration::from_millis(300));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !ready_file.is_file() {
+        if child.0.try_wait().expect("poll stand-in child").is_some() {
+            panic!("stand-in exited before readiness");
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the csr-engine stand-in did not become ready within 5s"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
     assert!(
         matches!(child.0.try_wait(), Ok(None)),
         "the csr-engine stand-in must still be running"

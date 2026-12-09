@@ -7,6 +7,7 @@
 //! Reflections stay on hnsw_rs. The offline tools live in [`cli`].
 
 pub mod cli;
+pub(crate) mod keepwarm;
 pub mod regen;
 pub mod retire;
 
@@ -385,6 +386,7 @@ fn build_family(
 
 /// An opened generation: the usearch file is memory-mapped, not copied.
 pub struct Generation {
+    pub(crate) source: Option<keepwarm::Source>,
     index: Index,
     ids: Vec<String>,
     manifest: GenManifest,
@@ -413,6 +415,9 @@ impl Generation {
             );
         }
         let index = Index::new(&options(manifest.dims)).map_err(|e| anyhow!("usearch new: {e}"))?;
+        let source = (manifest.basename == basename(manifest.generation))
+            .then(|| keepwarm::Source::loaded(usearch_file.clone()))
+            .flatten();
         index
             .view(&usearch_file.to_string_lossy())
             .map_err(|e| anyhow!("usearch view: {e}"))?;
@@ -425,6 +430,8 @@ impl Generation {
             );
         }
         Ok(Generation {
+            source: source
+                .filter(|before| keepwarm::Source::loaded(usearch_file).as_ref() == Some(before)),
             index,
             ids,
             manifest: manifest.clone(),

@@ -222,11 +222,20 @@ impl Usage {
 /// The API rows of the Usage card. With no API source set up: the one pointer line, or nothing;
 /// never "unavailable" rows for a user who has no API account here.
 pub fn rows(credit: Option<&Credit>, monthly: Option<&Monthly>) -> Vec<String> {
+    rows_for(credit, monthly, crate::bridge::item::Provider::Claude)
+}
+
+/// Vendor-aware API rows of the Usage card.
+pub fn rows_for(
+    credit: Option<&Credit>,
+    monthly: Option<&Monthly>,
+    provider: crate::bridge::item::Provider,
+) -> Vec<String> {
     let mut rows = Vec::new();
     match credit {
-        Some(credit) if credit.unconfigured => return vec![credit.row()],
+        Some(credit) if credit.unconfigured => return vec![credit.row_for(provider)],
         Some(credit) => {
-            rows.push(credit.row());
+            rows.push(credit.row_for(provider));
             rows.extend(credit.lane_row());
         }
         None if monthly.is_some_and(Monthly::has_data) => {
@@ -475,6 +484,12 @@ impl Credit {
     /// The row under the limit bars: what is left, where the figure comes from, and (when the
     /// Anthropic admin key is not giving real spend) what to tell Claude.
     pub fn row(&self) -> String {
+        self.row_for(crate::bridge::item::Provider::Claude)
+    }
+
+    /// Vendor-aware credit row under the limit bars.
+    pub fn row_for(&self, provider: crate::bridge::item::Provider) -> String {
+        let who = super::vendor_copy::vendor_name(provider);
         if self.unconfigured {
             return format!(
                 "API lanes: no key set up \u{b7} run {}",
@@ -506,11 +521,11 @@ impl Credit {
                 )),
                 None => out.push_str(" \u{b7} no spend in 7 days"),
             },
-            KeyNote::Missing => out.push_str(
-                " \u{b7} for real spend, tell Claude: connect my Anthropic admin key",
-            ),
+            KeyNote::Missing => out.push_str(&format!(
+                " \u{b7} for real spend, tell {who}: connect my Anthropic admin key"
+            )),
             KeyNote::Rejected(tag) => out.push_str(&format!(
-                " \u{b7} Admin key rejected ({tag} key) \u{b7} needs an admin or org-scoped key \u{b7} tell Claude: fix my admin key"
+                " \u{b7} Admin key rejected ({tag} key) \u{b7} needs an admin or org-scoped key \u{b7} tell {who}: fix my admin key"
             )),
             KeyNote::Individual => {
                 out.push_str(" \u{b7} Admin API not available on this account \u{b7} using the ledger")

@@ -1,6 +1,6 @@
 [package]
 name = "csr-engine"
-version = "10.1.4"
+version = "10.1.5"
 edition = "2021"
 description = "Self-Reflect: Rust MCP server with embedded vector search"
 license = "MIT"
@@ -87,6 +87,7 @@ libc = "0.2"
 test-seams = []
 
 [dev-dependencies]
+rusqlite = { version = "0.41", features = ["trace"] }
 csr-engine = { path = ".", features = ["test-seams"] }
 tokio = { version = "1", features = ["full", "test-util"] }
 criterion = { version = "0.8", features = ["html_reports"] }

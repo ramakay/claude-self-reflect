@@ -132,10 +132,29 @@ pub fn answer_blocks(
     sent: &Value,
     is_open: bool,
 ) -> Vec<(Vec<String>, Value)> {
+    answer_blocks_for(
+        item,
+        width,
+        at,
+        sent,
+        is_open,
+        crate::bridge::item::Provider::Claude,
+    )
+}
+
+/// Vendor-aware thread answers under a Lost and found row.
+pub fn answer_blocks_for(
+    item: &Value,
+    width: usize,
+    at: usize,
+    sent: &Value,
+    is_open: bool,
+    provider: crate::bridge::item::Provider,
+) -> Vec<(Vec<String>, Value)> {
     if !truthy(&item["lost"]) || !(item["top"] == true || is_open) {
         return vec![];
     }
-    threads::lost_rows(item, width, at, sent)
+    threads::lost_rows_for(item, width, at, sent, provider)
         .into_iter()
         .map(|(row, act)| (vec![row], act.unwrap_or(Value::Null)))
         .collect()

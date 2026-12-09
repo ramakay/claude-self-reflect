@@ -6,7 +6,7 @@
 //! herdr painter built a string inline, the string-building lives here now and the painter calls
 //! it, so the two panes cannot word a card differently.
 use super::render::instrument::{
-    self, observation_text, shift_row, story_title, Batch, Composition, SHOULD_BE_TITLE,
+    self, shift_row, story_title, Batch, Composition, SHOULD_BE_TITLE,
 };
 use super::{agents, array, num, pyfmt::short, string};
 use serde::Serialize;
@@ -130,7 +130,7 @@ pub struct UsageHead {
     pub direction: String,
     pub direction_sev: String,
     pub sev: String,
-    /// `Claude models: plan 16% · agy 82% · API $200`: where Claude work can still go
+    /// `Left: plan 16 · agyC 82 · agyG 88 · Cx 31 · API $200`: where work can go
     /// (`bridge::capacity`). When the plan is under its floor the direction already says so.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub claude_models: Option<String>,
@@ -447,15 +447,25 @@ pub fn codex(c: &Composition) -> Option<(f64, String)> {
 
 /// What Self-Reflect did for this session, one part a measured value: (number, label, fill).
 pub fn csr_parts(c: &Composition) -> Vec<(String, String, Option<f64>)> {
+    let claude =
+        super::vendor_copy::composition_provider(c) == crate::bridge::item::Provider::Claude;
+    csr_parts_for_session(c, claude)
+}
+
+/// The session rings shared with the work sheet. Its non-Claude sessions can still use recalls.
+pub(super) fn csr_parts_for_session(
+    c: &Composition,
+    claude: bool,
+) -> Vec<(String, String, Option<f64>)> {
     let mut out = vec![];
-    if let Some(n) = c.tally["by_csr"].as_u64().filter(|n| *n > 0) {
+    if let Some(n) = c.tally["by_csr"].as_u64().filter(|n| claude && *n > 0) {
         out.push((
             n.to_string(),
             format!("{n} compaction{}", if n == 1 { "" } else { "s" }),
             None,
         ));
     }
-    if let Some(n) = c.tally["payback"].as_f64().filter(|n| *n > 0.) {
+    if let Some(n) = c.tally["payback"].as_f64().filter(|n| claude && *n > 0.) {
         // The tally is requests saved times the per-request saving, minus the compaction's own
         // cost (compact_story). It models the cache; it is not a count, so it says est.
         out.push((
@@ -471,7 +481,7 @@ pub fn csr_parts(c: &Composition) -> Vec<(String, String, Option<f64>)> {
             None,
         ));
     }
-    if let Some(share) = c.csr_cost.share.filter(|s| *s > 0.) {
+    if let Some(share) = c.csr_cost.share.filter(|s| claude && *s > 0.) {
         // The share of Claude's weekly limit is a real fraction of a real ring. It is the week's,
         // not this session's, so its words name their own scope; never "pts" (10.1.3 T3.2).
         out.push((
@@ -481,7 +491,7 @@ pub fn csr_parts(c: &Composition) -> Vec<(String, String, Option<f64>)> {
             Some(share / 100.),
         ));
     }
-    if out.is_empty() && c.csr_cost.uses.is_object() {
+    if claude && out.is_empty() && c.csr_cost.uses.is_object() {
         // Nothing measured for the session yet: the row still opens what Self-Reflect used.
         out.push(("→".into(), "What it used, by role".into(), None));
     }
@@ -585,7 +595,16 @@ fn should_be(c: &Composition) -> Option<Card> {
         lines: c
             .should_be
             .iter()
-            .map(|item| line(observation_text(item, true), "body"))
+            .map(|item| {
+                line(
+                    super::vendor_copy::observation_text_for(
+                        item,
+                        true,
+                        super::vendor_copy::composition_provider(c),
+                    ),
+                    "body",
+                )
+            })
             .collect(),
         rows: vec![],
         ring: None,

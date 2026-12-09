@@ -458,6 +458,381 @@ fn native_wake_keeps_owner_and_human_prompt_attribution_in_both_hooks() {
     }
 }
 
+/// Agy pane record matching herdr 0.9.5 + `antigravity-cli` integration v4 (measured 2026-12-07).
+fn agy_pane(id: &str, tab: &str, session: Option<&str>, cwd: &str) -> Value {
+    let workspace = id.split(':').next().unwrap();
+    let mut p = json!({
+        "agent": "agy",
+        "agent_status": "done",
+        "cwd": cwd,
+        "foreground_cwd": cwd,
+        "focused": false,
+        "pane_id": id,
+        "revision": 1,
+        "scroll": {"max_offset_from_bottom": 0, "offset_from_bottom": 0, "viewport_rows": 30},
+        "tab_id": tab,
+        "terminal_id": "term_66207c9f45c8b26",
+        "workspace_id": workspace
+    });
+    if let Some(sid) = session {
+        p["agent_session"] = json!({
+            "agent": "agy",
+            "kind": "id",
+            "source": "herdr:antigravity_cli",
+            "value": sid
+        });
+    }
+    p
+}
+
+#[test]
+fn native_agent_verifies_exact_agy_herdr_record_and_rejects_mismatches() {
+    let exact = json!({
+        "agent": "agy",
+        "agent_session": {
+            "agent": "agy",
+            "kind": "id",
+            "source": "herdr:antigravity_cli",
+            "value": "agy-conv-1"
+        },
+        "agent_status": "done",
+        "pane_id": "wB:p1",
+        "terminal_id": "term_66207c9f45c8b26",
+        "focused": false
+    });
+    assert!(native_agent(&exact, Provider::Agy, "agy-conv-1"));
+    assert!(!native_agent(&exact, Provider::Agy, "other-conv"));
+
+    let mut wrong_source_claude = exact.clone();
+    wrong_source_claude["agent_session"]["source"] = json!("herdr:claude");
+    assert!(!native_agent(
+        &wrong_source_claude,
+        Provider::Agy,
+        "agy-conv-1"
+    ));
+
+    let mut wrong_source_agy = exact.clone();
+    wrong_source_agy["agent_session"]["source"] = json!("herdr:agy");
+    assert!(!native_agent(
+        &wrong_source_agy,
+        Provider::Agy,
+        "agy-conv-1"
+    ));
+
+    let mut wrong_kind = exact.clone();
+    wrong_kind["agent_session"]["kind"] = json!("name");
+    assert!(!native_agent(&wrong_kind, Provider::Agy, "agy-conv-1"));
+
+    let mut wrong_outer_agent = exact.clone();
+    wrong_outer_agent["agent"] = json!("claude");
+    assert!(!native_agent(
+        &wrong_outer_agent,
+        Provider::Agy,
+        "agy-conv-1"
+    ));
+
+    let mut wrong_inner_agent = exact.clone();
+    wrong_inner_agent["agent_session"]["agent"] = json!("claude");
+    assert!(!native_agent(
+        &wrong_inner_agent,
+        Provider::Agy,
+        "agy-conv-1"
+    ));
+
+    let mut no_session = exact;
+    no_session.as_object_mut().unwrap().remove("agent_session");
+    assert!(!native_agent(&no_session, Provider::Agy, "agy-conv-1"));
+}
+
+#[test]
+fn wake_addressed_verifies_idle_agy_pane_and_enforces_uniqueness_and_idle_state() {
+    use crate::bridge::{
+        item::{ItemKind, Origin, Trust},
+        store::{explicit_join, PublishRequest},
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    super::super::scope::set_enabled(dir.path(), true, "test", &[Provider::Claude, Provider::Agy])
+        .unwrap();
+    let db = BridgeStore::open(&dir.path().join("bridge.db")).unwrap();
+    let room = "r_a970a1e00001";
+    let origin = |provider, session: &str| Origin {
+        provider,
+        session: session.into(),
+        worktree: CWD.into(),
+    };
+    let sender = origin(Provider::Claude, "sender");
+    let target = origin(Provider::Agy, "agy-target");
+    explicit_join(&db, room, &sender, None, 100.).unwrap();
+    explicit_join(&db, room, &target, None, 100.).unwrap();
+
+    let sent = db
+        .publish(
+            PublishRequest {
+                room: room.into(),
+                origin: sender.clone(),
+                kind: ItemKind::Ask,
+                summary: "agy wake test".into(),
+                data: json!({}),
+                to: Some(target.session.clone()),
+                body: None,
+                enforce_body_cap: true,
+                trust: Trust::AgentReported,
+                event_key: "agy-wake-1".into(),
+                caused_by: None,
+                observed_at: 101.,
+                ttl_secs: None,
+            },
+            None,
+        )
+        .unwrap();
+
+    let exact_done = agy_pane("wB:p1", "wB:t1", Some("agy-target"), CWD);
+
+    let mut focused = exact_done.clone();
+    focused["focused"] = json!(true);
+    let focused_herdr = Fake::default().with("one", vec![focused]);
+    assert_eq!(
+        wake_addressed(dir.path(), &db, &sent, &focused_herdr, 102.),
+        "target_not_idle"
+    );
+    assert!(focused_herdr
+        .asked
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|x| !x.starts_with("agent prompt")));
+
+    let mut working = exact_done.clone();
+    working["agent_status"] = json!("working");
+    let working_herdr = Fake::default().with("one", vec![working]);
+    assert_eq!(
+        wake_addressed(dir.path(), &db, &sent, &working_herdr, 102.),
+        "target_not_idle"
+    );
+    assert!(working_herdr
+        .asked
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|x| !x.starts_with("agent prompt")));
+
+    let dup_same_socket = Fake::default().with(
+        "one",
+        vec![
+            exact_done.clone(),
+            agy_pane("wB:p2", "wB:t2", Some("agy-target"), CWD),
+        ],
+    );
+    assert_eq!(
+        wake_addressed(dir.path(), &db, &sent, &dup_same_socket, 102.),
+        "ambiguous_target"
+    );
+    assert!(dup_same_socket
+        .asked
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|x| !x.starts_with("agent prompt")));
+
+    let dup_cross_socket = Fake::default()
+        .with("one", vec![exact_done.clone()])
+        .with("two", vec![exact_done.clone()]);
+    assert_eq!(
+        wake_addressed(dir.path(), &db, &sent, &dup_cross_socket, 102.),
+        "ambiguous_target"
+    );
+
+    let sent_idle = db
+        .publish(
+            PublishRequest {
+                room: room.into(),
+                origin: sender,
+                kind: ItemKind::Ask,
+                summary: "agy wake idle test".into(),
+                data: json!({}),
+                to: Some(target.session),
+                body: None,
+                enforce_body_cap: true,
+                trust: Trust::AgentReported,
+                event_key: "agy-wake-idle".into(),
+                caused_by: None,
+                observed_at: 101.,
+                ttl_secs: None,
+            },
+            None,
+        )
+        .unwrap();
+    let mut exact_idle = exact_done.clone();
+    exact_idle["agent_status"] = json!("idle");
+    let idle_herdr = Fake::default().with("one", vec![exact_idle]);
+    assert_eq!(
+        wake_addressed(dir.path(), &db, &sent_idle, &idle_herdr, 102.),
+        "submitted"
+    );
+
+    let herdr = Fake::default().with("one", vec![exact_done]);
+    assert_eq!(
+        wake_addressed(dir.path(), &db, &sent, &herdr, 102.),
+        "submitted"
+    );
+    let calls = herdr.asked.lock().unwrap();
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|x| x.starts_with("agent prompt"))
+            .count(),
+        1
+    );
+    assert!(
+        calls.last().unwrap()
+            == &format!(
+                "agent prompt wB:p1 CSR bridge item {} is pending. Pull it by ID.",
+                sent.item.id
+            ),
+        "pane wake session state"
+    );
+    drop(calls);
+    assert!(db.has_pending_addressed("agy-target", 103.).unwrap());
+}
+
+#[test]
+fn agy_pre_invocation_keeps_owner_attribution_on_herdr_wake_and_hands_over_item() {
+    use crate::bridge::{
+        item::{ItemKind, Origin, Trust},
+        store::{self, explicit_join, PublishRequest},
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    assert!(std::process::Command::new("git")
+        .args(["init", "-q"])
+        .arg(&repo)
+        .status()
+        .unwrap()
+        .success());
+    let keep = dir.path().join("keep");
+    crate::bridge::scope::set_enabled(&keep, true, "test", &[Provider::Claude, Provider::Agy])
+        .unwrap();
+    let (room, worktree) =
+        crate::bridge::scope::resolve_room(&repo, Instant::now() + Duration::from_secs(2)).unwrap();
+    let db = BridgeStore::open(&store::default_path(&keep)).unwrap();
+    let owner = Origin {
+        provider: Provider::Claude,
+        session: "owner".into(),
+        worktree: worktree.clone(),
+    };
+    let peer = Origin {
+        provider: Provider::Agy,
+        session: "agy-peer".into(),
+        worktree,
+    };
+    explicit_join(&db, &room, &owner, None, 100.).unwrap();
+    explicit_join(&db, &room, &peer, None, 100.).unwrap();
+
+    let run_pre = |prompt: &str, step: u64, now: f64| {
+        let mut output = Vec::new();
+        let wrote = crate::bridge::agy::handle_hook_with_chain(
+            &keep,
+            "pre-invocation",
+            &crate::bridge::agy::AgyHookInput {
+                conversation_id: Some("agy-peer".into()),
+                cwd: Some(repo.to_string_lossy().into_owned()),
+                invocation_num: Some(0),
+                initial_num_steps: Some(step),
+                last_user_input: Some(prompt.into()),
+                ..Default::default()
+            },
+            &[],
+            &mut output,
+            now,
+        )
+        .unwrap();
+        (wrote, String::from_utf8(output).unwrap())
+    };
+
+    let (wrote_first, _) = run_pre("ordinary prompt", 0, 101.);
+    assert!(wrote_first);
+    assert!(
+        db.human_window(&room).unwrap() == Some(("agy-peer".into(), 101.)),
+        "pane wake session state"
+    );
+
+    db.note_presence("owner", store::Mode::Interactive, true, 102.)
+        .unwrap();
+    assert!(
+        db.human_window(&room).unwrap() == Some(("owner".into(), 102.)),
+        "pane wake session state"
+    );
+
+    let sent = db
+        .publish(
+            PublishRequest {
+                room: room.clone(),
+                origin: owner,
+                kind: ItemKind::Ask,
+                summary: "Please read this note".into(),
+                data: json!({}),
+                to: Some("agy-peer".into()),
+                body: None,
+                enforce_body_cap: true,
+                trust: Trust::AgentReported,
+                event_key: "agy-attribution-fixture".into(),
+                caused_by: None,
+                observed_at: 103.,
+                ttl_secs: None,
+            },
+            None,
+        )
+        .unwrap();
+    let herdr = Fake::default().with(
+        "one",
+        vec![agy_pane("wB:p1", "wB:t1", Some("agy-peer"), CWD)],
+    );
+    assert_eq!(wake_addressed(&keep, &db, &sent, &herdr, 103.), "submitted");
+
+    let wake_prompt = format!(
+        "CSR bridge item {} is pending. Pull it by ID.",
+        sent.item.id
+    );
+    let (wrote_wake, stdout) = run_pre(&wake_prompt, 1, 104.);
+    assert!(wrote_wake, "pre-invocation should deliver the pending item");
+    let parsed: Value = serde_json::from_str(&stdout).unwrap();
+    let injected = parsed["injectSteps"][0]["systemMessage"]["systemMessage"]
+        .as_str()
+        .unwrap();
+    assert!(injected.contains(&sent.item.id));
+    assert!(injected.contains("[[CSR:BRIDGE]]"));
+    assert!(
+        db.human_window(&room).unwrap() == Some(("owner".into(), 102.)),
+        "pane wake session state"
+    );
+    let peer_presence = store::read_presence(db.path(), &room)
+        .unwrap()
+        .into_iter()
+        .find(|p| p.session == "agy-peer")
+        .unwrap();
+    assert_eq!(peer_presence.human_at, Some(101.));
+    assert_eq!(peer_presence.mode, store::Mode::Interactive);
+    let captured: Option<String> = db
+        .with_conn(|c| {
+            Ok(c.query_row(
+                "SELECT prompt FROM bridge_turns WHERE room = ?1 AND session = 'agy-peer' AND key = 'agy:agy-peer:s1:104000'",
+                [&room],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert!(captured.is_none(), "pane wake session state");
+
+    let (wrote_human, _) = run_pre(&format!("{wake_prompt} "), 2, 105.);
+    assert!(!wrote_human);
+    assert!(
+        db.human_window(&room).unwrap() == Some(("agy-peer".into(), 105.)),
+        "pane wake session state"
+    );
+}
+
 // ---- T18: the seat finder ------------------------------------------------------------------
 
 #[test]

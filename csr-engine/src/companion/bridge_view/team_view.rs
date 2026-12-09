@@ -132,7 +132,7 @@ pub fn team_view(item: &Value) -> View {
             members.len(),
             if members.len() == 1 { "" } else { "s" }
         ),
-        caption: "Names as the owner and the agents use them.",
+        caption: "Names as the owner and the agents use them.".into(),
         sections,
     }
 }

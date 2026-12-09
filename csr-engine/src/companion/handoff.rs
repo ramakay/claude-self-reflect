@@ -513,8 +513,14 @@ fn session_lines(item: &Value) -> Vec<String> {
         paths::epoch(string(&st[key]))
             .map_or_else(|| "-".to_owned(), |t| recall::date(t, "%Y-%m-%d %H:%M"))
     };
+    let origin_sid = item["origin_sid"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .or_else(|| facts["conv"].as_str())
+        .unwrap_or("");
+    let who = super::vendor_copy::vendor_name(super::vendor_copy::session_provider(origin_sid));
     let mut out = vec![format!(
-        "{} turns ({} yours, {} Claude's){}",
+        "{} turns ({} yours, {} {who}'s){}",
         st["turns"],
         st["user_turns"],
         st["assistant_turns"],
@@ -620,6 +626,13 @@ fn where_lines(item: &Value) -> Vec<String> {
 /// `handoff`, once read).
 /// What the send key types, under the thread.
 pub const HANDS_OVER: &str = "s types this into Claude, with CSR's notes on it.";
+
+pub(crate) fn hands_over_for(provider: crate::bridge::item::Provider) -> String {
+    format!(
+        "s types this into {}, with CSR's notes on it.",
+        super::vendor_copy::vendor_name(provider)
+    )
+}
 /// A thread as sentences: a summary's "a; b; c" is read as three things left open, each starting
 /// with a capital unless it starts with a code name.
 pub fn thread_lines(text: &str) -> Vec<String> {

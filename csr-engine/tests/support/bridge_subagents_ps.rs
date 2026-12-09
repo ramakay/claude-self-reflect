@@ -106,7 +106,17 @@ fn t9_ps_lists_children_after_the_runs_and_leaves_run_rows_alone() {
     let rows = ps_json(&fx);
     let (subs, runs): (Vec<_>, Vec<_>) = rows.iter().partition(|r| r["kind"] == "subagent");
     assert_eq!(subs.len(), 5, "{rows:?}");
-    assert_eq!(runs, before.iter().collect::<Vec<_>>(), "run rows changed");
+    let [run] = runs.as_slice() else {
+        panic!("expected one run row");
+    };
+    let mut before_fields = before[0].as_object().unwrap().clone();
+    let mut after_fields = run.as_object().unwrap().clone();
+    // The two ps calls sample the clock independently.
+    for fields in [&mut before_fields, &mut after_fields] {
+        let age = fields.remove("age_secs").expect("missing age_secs");
+        assert!(age.is_u64());
+    }
+    assert!(after_fields == before_fields, "run rows changed");
     // Children come after the runs.
     assert!(rows[..1].iter().all(|r| r["kind"] != "subagent"));
     // Every key a run row has is on every child, so an old reader of the array does not fail.

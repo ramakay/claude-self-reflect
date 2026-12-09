@@ -366,8 +366,10 @@ impl<'a> Remote<'a> {
     }
     fn release(&self, keep: &Path) -> Result<()> {
         let w = &self.r.worktree;
+        let status_args = release_status_args();
+        let status_refs: Vec<&str> = status_args.iter().map(String::as_str).collect();
         ensure!(
-            state::git(w, &["status", "--porcelain"])?.is_empty(),
+            state::git(w, &status_refs)?.is_empty(),
             "release requires a clean tip"
         );
         let tip = state::git(w, &["rev-parse", "HEAD"])?;
@@ -379,7 +381,7 @@ impl<'a> Remote<'a> {
         } else {
             self.root.clone()
         };
-        let script=format!("set -eu\ntest \"$(git rev-parse HEAD)\" = {}\ntest -z \"$(git status --porcelain)\"\ncargo build --release --locked\nmkdir -p \"$(dirname {dest})\"\ncp \"$CARGO_TARGET_DIR/release/csr-engine\" {dest}\nshasum -a 256 {dest}",quote(&tip));
+        let script = release_script(&tip, &dest);
         let out = gates::output(&mut self.slot(&dir, &script)?)?;
         let sha = out
             .lines()
@@ -433,6 +435,35 @@ pub struct Report {
     pub path: String,
     pub builder: String,
 }
+/// Top-level worktree directories owned by the bridge harness, never committed
+/// and ignored by the release clean-tree check on both laptop and builder.
+const BRIDGE_WORKTREE_DIRS: [&str; 2] = [".csr", ".agents"];
+
+fn release_status_args() -> Vec<String> {
+    let mut args = vec![
+        "status".into(),
+        "--porcelain".into(),
+        "--".into(),
+        ":(top)".into(),
+    ];
+    for dir in BRIDGE_WORKTREE_DIRS {
+        args.push(format!(":(top,exclude){dir}"));
+    }
+    args
+}
+
+fn release_script(tip: &str, dest: &str) -> String {
+    let status_args = release_status_args()
+        .iter()
+        .map(|a| quote(a))
+        .collect::<Vec<_>>()
+        .join(" ");
+    format!(
+        "set -eu\ntest \"$(git rev-parse HEAD)\" = {}\ntest -z \"$(git {status_args})\"\ncargo build --release --locked\nmkdir -p \"$(dirname {dest})\"\ncp \"$CARGO_TARGET_DIR/release/csr-engine\" {dest}\nshasum -a 256 {dest}",
+        quote(tip),
+    )
+}
+
 fn literal_pathspec(path: &str) -> String {
     format!(":(literal){path}")
 }
@@ -460,8 +491,7 @@ fn validate_commit_files<'a>(
         ensure!(
             f.components()
                 .all(|p| matches!(p, Component::Normal(s) if !s.eq_ignore_ascii_case(".git")))
-                && !f.starts_with(".csr")
-                && !f.starts_with(".agents"),
+                && !BRIDGE_WORKTREE_DIRS.iter().any(|d| f.starts_with(d)),
             "invalid commit path {}",
             f.display()
         );
@@ -624,5 +654,162 @@ fn run_command(keep: &Path, cmd: &Commands) -> Result<()> {
                 _ => unreachable!(),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use tempfile::TempDir;
+
+    fn git_ok(repo: &Path, args: &[&str]) -> String {
+        state::git(repo, args).unwrap()
+    }
+
+    struct ReleaseFixture {
+        _tmp: TempDir,
+        repo: PathBuf,
+        bin_dir: PathBuf,
+        target_dir: PathBuf,
+        dest: PathBuf,
+        tip: String,
+    }
+
+    fn init_release_fixture() -> ReleaseFixture {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        let repo = root.join("repo");
+        let bin_dir = root.join("bin");
+        let target_dir = root.join("target");
+        let dest = root.join("out/csr-engine");
+        fs::create_dir_all(repo.join("csr-engine")).unwrap();
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::create_dir_all(&target_dir).unwrap();
+
+        git_ok(&repo, &["init", "-q"]);
+        git_ok(&repo, &["config", "user.name", "Builder"]);
+        git_ok(&repo, &["config", "user.email", "builder@invalid"]);
+        fs::write(repo.join("README.md"), "hello\n").unwrap();
+        fs::write(
+            repo.join("csr-engine/Cargo.toml"),
+            "[package]\nname = \"x\"\n",
+        )
+        .unwrap();
+        git_ok(&repo, &["add", "README.md", "csr-engine/Cargo.toml"]);
+        git_ok(&repo, &["commit", "-q", "-m", "init"]);
+        let tip = git_ok(&repo, &["rev-parse", "HEAD"]);
+
+        let fake_cargo = bin_dir.join("cargo");
+        fs::write(
+            &fake_cargo,
+            "#!/bin/sh\nset -eu\nmkdir -p \"$CARGO_TARGET_DIR/release\"\nprintf 'built-binary\\n' > \"$CARGO_TARGET_DIR/release/csr-engine\"\n",
+        )
+        .unwrap();
+        fs::set_permissions(&fake_cargo, fs::Permissions::from_mode(0o755)).unwrap();
+
+        ReleaseFixture {
+            _tmp: tmp,
+            repo,
+            bin_dir,
+            target_dir,
+            dest,
+            tip,
+        }
+    }
+
+    fn run_release_script(f: &ReleaseFixture, cwd: &Path, tip: &str) -> std::process::Output {
+        let dest_arg = quote(f.dest.to_str().unwrap());
+        let script = release_script(tip, &dest_arg);
+        let path_env = format!("{}:/usr/bin:/bin", f.bin_dir.display());
+        let mut cmd = Command::new("sh");
+        cmd.arg("-ec")
+            .arg(&script)
+            .current_dir(cwd)
+            .env("PATH", path_env)
+            .env("CARGO_TARGET_DIR", &f.target_dir);
+        state::scrub_git_repo_env(&mut cmd);
+        cmd.output().unwrap()
+    }
+
+    #[test]
+    fn release_clean_check_ignores_bridge_run_folder_and_agents_harness() {
+        let f = init_release_fixture();
+        fs::create_dir_all(f.repo.join(".csr/bridge-runs/run-1")).unwrap();
+        fs::write(f.repo.join(".csr/bridge-runs/run-1/brief.md"), "brief\n").unwrap();
+        fs::create_dir_all(f.repo.join(".agents")).unwrap();
+        fs::write(f.repo.join(".agents/hooks.json"), "{}\n").unwrap();
+
+        let status_args = release_status_args();
+        let status_refs: Vec<&str> = status_args.iter().map(String::as_str).collect();
+        assert!(git_ok(&f.repo, &status_refs).is_empty());
+
+        let out = run_release_script(&f, &f.repo.join("csr-engine"), &f.tip);
+        assert!(out.status.success(), "release script failed");
+        assert!(f.dest.is_file());
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let sha = stdout
+            .lines()
+            .last()
+            .and_then(|l| l.split_whitespace().next())
+            .unwrap();
+        assert_eq!(sha.len(), 64);
+        assert!(sha.bytes().all(|b| b.is_ascii_hexdigit()));
+    }
+
+    #[test]
+    fn release_clean_check_rejects_stray_file_outside_bridge_dirs() {
+        let f = init_release_fixture();
+        fs::create_dir_all(f.repo.join(".csr/bridge-runs/run-1")).unwrap();
+        fs::write(f.repo.join(".csr/bridge-runs/run-1/brief.md"), "brief\n").unwrap();
+
+        let status_args = release_status_args();
+        let status_refs: Vec<&str> = status_args.iter().map(String::as_str).collect();
+
+        // 1. Root untracked file must fail even when script runs from csr-engine/.
+        let root_stray = f.repo.join("stray.txt");
+        fs::write(&root_stray, "stray\n").unwrap();
+        assert!(!git_ok(&f.repo, &status_refs).is_empty());
+        let out = run_release_script(&f, &f.repo.join("csr-engine"), &f.tip);
+        assert!(!out.status.success());
+        assert!(!f.dest.exists());
+        fs::remove_file(&root_stray).unwrap();
+
+        // 2. Sibling prefix `.csr-stray` must not be matched by `.csr` exclusion.
+        let prefix_stray = f.repo.join(".csr-stray");
+        fs::write(&prefix_stray, "stray\n").unwrap();
+        assert!(!git_ok(&f.repo, &status_refs).is_empty());
+        let out = run_release_script(&f, &f.repo.join("csr-engine"), &f.tip);
+        assert!(!out.status.success());
+        assert!(!f.dest.exists());
+        fs::remove_file(&prefix_stray).unwrap();
+
+        // 3. Subdirectory untracked file must fail.
+        let sub_stray = f.repo.join("csr-engine/stray.rs");
+        fs::write(&sub_stray, "fn stray() {}\n").unwrap();
+        assert!(!git_ok(&f.repo, &status_refs).is_empty());
+        let out = run_release_script(&f, &f.repo.join("csr-engine"), &f.tip);
+        assert!(!out.status.success());
+        assert!(!f.dest.exists());
+        fs::remove_file(&sub_stray).unwrap();
+
+        // 4. Modified tracked file must fail.
+        fs::write(f.repo.join("README.md"), "modified\n").unwrap();
+        assert!(!git_ok(&f.repo, &status_refs).is_empty());
+        let out = run_release_script(&f, &f.repo.join("csr-engine"), &f.tip);
+        assert!(!out.status.success());
+        assert!(!f.dest.exists());
+    }
+
+    #[test]
+    fn release_script_rejects_mismatched_head() {
+        let f = init_release_fixture();
+        fs::create_dir_all(f.repo.join(".csr/bridge-runs/run-1")).unwrap();
+        fs::write(f.repo.join(".csr/bridge-runs/run-1/brief.md"), "brief\n").unwrap();
+
+        let other_tip = "0".repeat(40);
+        let out = run_release_script(&f, &f.repo.join("csr-engine"), &other_tip);
+        assert!(!out.status.success());
+        assert!(!f.dest.exists());
     }
 }

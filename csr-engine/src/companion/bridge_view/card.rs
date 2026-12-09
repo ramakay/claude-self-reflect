@@ -1071,12 +1071,12 @@ impl BridgeSnapshot {
                         .map(|at| (now - at).max(0.) as u64)
                 };
             }
-            if node.is_self && provider == Provider::Claude {
+            if node.is_self {
                 if node.sessions.is_empty() && !viewer_sid.is_empty() {
                     node.sessions.push(viewer_sid.to_owned());
                 }
                 let cs = claude_state(&figure["ctx"]);
-                if !cs.is_empty() {
+                if !cs.is_empty() && (provider == Provider::Claude || node.state.is_empty()) {
                     node.state = cs;
                 }
             }

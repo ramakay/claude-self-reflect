@@ -21,6 +21,9 @@ mod completion;
 use completion::completion_line;
 #[cfg(test)]
 use completion::decision_suffix;
+#[cfg(all(test, unix))]
+#[path = "prompt_keepwarm_tests.rs"]
+mod keepwarm_tests;
 #[path = "prompt_transport_server.rs"]
 mod server;
 #[cfg(all(test, unix))]

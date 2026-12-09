@@ -163,6 +163,7 @@ cargo bench --bench spike_bench
 - **integrity_check**: never call raw `PRAGMA integrity_check` on the hot path — ~10s CPU on multi-GB DBs; use `Storage::integrity_check_cached` (meta-table cache, daemon refreshes)
 - **AI narratives**: `claude -p` (model chain: `CSR_NARRATIVE_MODEL` → `haiku` → CLI default); usage counted in `narrative_usage` table, shown in `csr-engine status`; kill switch `CSR_NO_AI_NARRATIVES=1`.
 - **The Bridge**: opt-in local agent-to-agent note store (`~/.claude-self-reflect/csr-companion/bridge.db`); kill switch `CSR_NO_BRIDGE=1`.
+- **Transcript mirror**: scrubbed, zstd-compressed transcript copies (`mirror/transcripts/`); base64 image payloads stripped to markers before redaction; kill switches `CSR_NO_MIRROR=1` (disable mirror) and `CSR_MIRROR_KEEP_IMAGES=1` (keep image payloads).
 
 ## Hooks
 

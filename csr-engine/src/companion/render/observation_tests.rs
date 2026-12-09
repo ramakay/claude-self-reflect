@@ -488,6 +488,7 @@ fn popup_detail(card: ObsCard) -> Detail {
     Detail {
         same_page: false,
         card,
+        viewer: crate::bridge::item::Provider::Claude,
         heading: if card == ObsCard::More {
             "Where the work stands".into()
         } else {

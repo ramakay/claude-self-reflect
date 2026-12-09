@@ -207,6 +207,44 @@ pub(crate) fn checked_reading(
 
 const FUTURE_SKEW_SECS: f64 = 60.0;
 
+pub(crate) fn normalize_used_to_left(message: &str) -> String {
+    if message.contains("% left") {
+        return message.to_owned();
+    }
+    let Some((prefix, rest)) = message.split_once('%') else {
+        return message.to_owned();
+    };
+    let Some(suffix_rest) = rest
+        .strip_prefix(" of 7d window used")
+        .or_else(|| rest.strip_prefix(" used"))
+    else {
+        return message.to_owned();
+    };
+    let trimmed_prefix = prefix.trim_end();
+    let num_start = trimmed_prefix
+        .char_indices()
+        .rev()
+        .find(|(_, c)| !c.is_ascii_digit() && *c != '.')
+        .map_or(0, |(idx, c)| idx + c.len_utf8());
+    let num_str = &trimmed_prefix[num_start..];
+    let Ok(used) = num_str.parse::<f64>() else {
+        return message.to_owned();
+    };
+    if !used.is_finite() || !(0.0..=100.0).contains(&used) {
+        return message.to_owned();
+    }
+    let left = (100.0 - used).clamp(0.0, 100.0);
+    let left_str = if (left - left.round()).abs() < 0.05 {
+        format!("{:.0}", left.round())
+    } else {
+        format!("{left:.1}")
+    };
+    format!(
+        "{}{left_str}% left{suffix_rest}",
+        &trimmed_prefix[..num_start]
+    )
+}
+
 pub fn readings(
     c: &Config,
     keep: &Path,
@@ -236,14 +274,15 @@ pub fn readings(
                 let args: Vec<_> = argv.iter().map(|a| a.replace("{label}", label)).collect();
                 let result: Result<Output, _> = Command::new(&args[0]).args(&args[1..]).output();
                 match result {
-                    Ok(o) if o.status.success() => {
-                        (false, String::from_utf8_lossy(&o.stdout).trim().to_owned())
-                    }
+                    Ok(o) if o.status.success() => (
+                        false,
+                        normalize_used_to_left(String::from_utf8_lossy(&o.stdout).trim()),
+                    ),
                     Ok(o) if o.status.code() == Some(*block_exit) => (
                         true,
                         format!(
                             "gate blocked: {}",
-                            String::from_utf8_lossy(&o.stdout).trim()
+                            normalize_used_to_left(String::from_utf8_lossy(&o.stdout).trim())
                         ),
                     ),
                     Ok(o) if o.status.code() != Some(*unknown_exit) => {

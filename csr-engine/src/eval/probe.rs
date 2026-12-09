@@ -485,16 +485,25 @@ fn cross_encoder_json(
     })
 }
 
+/// Kernel resource counters for this process, across all its threads.
+#[cfg(unix)]
+pub(crate) fn process_usage() -> std::io::Result<libc::rusage> {
+    let mut usage = std::mem::MaybeUninit::uninit();
+    // SAFETY: getrusage receives writable, correctly aligned storage and
+    // initializes the entire rusage structure on success.
+    unsafe {
+        if libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(usage.assume_init())
+    }
+}
+
 /// Peak resident set size of this process in bytes.
 fn peak_rss_bytes() -> u64 {
     #[cfg(unix)]
     {
-        // SAFETY: `getrusage` fills the zeroed struct we hand it.
-        let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
-        let rc = unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) };
-        if rc != 0 {
-            return 0;
-        }
+        let Ok(usage) = process_usage() else { return 0 };
         let raw = usage.ru_maxrss.max(0) as u64;
         // macOS reports bytes, Linux kilobytes.
         if cfg!(target_os = "macos") {

@@ -1340,3 +1340,75 @@ fn brief_uses_cached_model_facts_for_candidates_and_the_live_lead() {
     assert_eq!(brief().lead.unwrap().who.label, "Claude Code (Haiku)");
     assert_eq!(walks.get(), 0);
 }
+
+#[test]
+fn stale_tasks_older_than_72h_are_hidden_and_counted_and_terminal_tasks_are_closed() {
+    let r = Room::new();
+    let lead = r.origin(Provider::Claude, "leadclde-0000-0000");
+    let me = r.origin(Provider::Codex, "mecodex1-0000-0000");
+    r.join(&lead, Mode::Interactive, Some(r.now - 60.));
+    r.join(&me, Mode::Interactive, None);
+    r.record(&lead, false, false, "", "interactive");
+
+    // 1. Task untouched for 80 hours -> hidden and counted as 1 older hidden.
+    r.task(&lead, "STALE80", "open", "STALE80 old task", 80. * HOUR);
+
+    // 2. Task opened 80 hours ago, but its thread got a decision 2 hours ago -> stays open.
+    let kept =
+        r.db.publish(
+            PublishRequest {
+                room: ROOM.into(),
+                origin: lead.clone(),
+                kind: ItemKind::Task,
+                summary: "ACTIVE_THREAD opened long ago".into(),
+                data: json!({"task": "ACTIVE_THREAD", "status": "open"}),
+                to: None,
+                body: None,
+                enforce_body_cap: true,
+                trust: Trust::Observed,
+                event_key: "active-thread-open".into(),
+                caused_by: None,
+                observed_at: r.now - 80. * HOUR,
+                ttl_secs: None,
+            },
+            Some(&r.keep),
+        )
+        .unwrap();
+    r.db.publish(
+        PublishRequest {
+            room: ROOM.into(),
+            origin: me.clone(),
+            kind: ItemKind::Decision,
+            summary: "ACTIVE_THREAD progress note".into(),
+            data: json!({"thread": kept.item.id}),
+            to: None,
+            body: None,
+            enforce_body_cap: true,
+            trust: Trust::Observed,
+            event_key: "active-thread-update".into(),
+            caused_by: Some(kept.item.id.clone()),
+            observed_at: r.now - 2. * HOUR,
+            ttl_secs: None,
+        },
+        Some(&r.keep),
+    )
+    .unwrap();
+
+    // 3. Tasks ending in done, accept, drop, merged, shipped -> never open, not counted as hidden.
+    r.task(&lead, "DROPPED1", "queued", "DROPPED1 task", 5. * HOUR);
+    r.task(&lead, "DROPPED1", "drop", "DROPPED1 dropped", 1. * HOUR);
+    r.task(&lead, "SHIPPED1", "open", "SHIPPED1 task", 5. * HOUR);
+    r.task(&lead, "SHIPPED1", "shipped", "SHIPPED1 shipped", 1. * HOUR);
+    r.task(&lead, "MERGED1", "open", "MERGED1 task", 5. * HOUR);
+    r.task(&lead, "MERGED1", "merged", "MERGED1 merged", 1. * HOUR);
+    r.task(&lead, "ACCEPTED1", "open", "ACCEPTED1 task", 5. * HOUR);
+    r.task(&lead, "ACCEPTED1", "accept", "ACCEPTED1 accept", 1. * HOUR);
+
+    let block = r.build(&me, Mode::Interactive).unwrap();
+    assert!(!block.contains("STALE80"));
+    assert!(block.contains("ACTIVE_THREAD (open)"));
+    assert!(block.contains("1 older tasks hidden"));
+    for closed in ["DROPPED1", "SHIPPED1", "MERGED1", "ACCEPTED1"] {
+        assert!(!block.contains(closed), "{closed} should be closed");
+    }
+}

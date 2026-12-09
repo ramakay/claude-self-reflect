@@ -172,6 +172,81 @@ pub fn reason(s: &Safety, line: &str) -> Option<String> {
     inspect(s, line, 0).err().map(|e| e.to_string())
 }
 
+const OBSERVATIONS_FILE: &str = "guard-observations";
+const PUBLISHED_OBSERVATIONS_FILE: &str = "guard-observations-published";
+
+fn apply(keep: &Path, run: &mut state::Run, reason: &str) {
+    run.unguarded = true;
+    let reason = format!("unguarded: {reason}");
+    if run
+        .guard_incident
+        .as_ref()
+        .is_none_or(|i| i.reason != reason)
+    {
+        let published = already_published(keep, &run.id, &reason);
+        run.guard_incident = Some(state::GuardIncident { reason, published });
+    }
+    publish_incident(keep, run);
+}
+
+fn already_published(keep: &Path, id: &str, reason: &str) -> bool {
+    let Ok(control) = state::control(keep, id) else {
+        return false;
+    };
+    let Ok(text) = std::fs::read_to_string(control.join(PUBLISHED_OBSERVATIONS_FILE)) else {
+        return false;
+    };
+    text.lines().any(|line| line == reason)
+}
+
+fn record_published(keep: &Path, id: &str, reason: &str) {
+    let Ok(control) = state::control(keep, id) else {
+        return;
+    };
+    if !control.is_dir() {
+        return;
+    }
+    let line = format!("{}\n", reason.replace(['\r', '\n'], " "));
+    let _ = crate::companion::private::append(
+        &control.join(PUBLISHED_OBSERVATIONS_FILE),
+        &line,
+        &control,
+    );
+}
+
+pub(super) fn replay_observations(keep: &Path, run: &mut state::Run) {
+    let Ok(control) = state::control(keep, &run.id) else {
+        return;
+    };
+    let text = match std::fs::read_to_string(control.join(OBSERVATIONS_FILE)) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+        Err(e) => {
+            eprintln!("bridge: reading guard observations for {}: {e:#}", run.id);
+            return;
+        }
+    };
+    let mut seen = std::collections::HashSet::new();
+    for line in text.lines() {
+        if line.is_empty() || !seen.insert(line) {
+            continue;
+        }
+        apply(keep, run, line);
+    }
+}
+
+pub(super) fn clear_observations(keep: &Path, id: &str) -> Result<()> {
+    let control = state::control(keep, id)?;
+    for name in [OBSERVATIONS_FILE, PUBLISHED_OBSERVATIONS_FILE] {
+        match std::fs::remove_file(control.join(name)) {
+            Ok(()) => (),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn observe_agy(keep: &Path, id: &str, line: &str) -> Result<()> {
     let run = state::read(keep, id)?;
     if run.provider != super::item::Provider::Agy {
@@ -179,31 +254,20 @@ pub(super) fn observe_agy(keep: &Path, id: &str, line: &str) -> Result<()> {
     }
     let config = config::load(keep, &config::repo_root(&run.worktree)?)?.config;
     if let Some(reason) = reason(&config.safety, line) {
+        let reason = reason.replace(['\r', '\n'], " ");
         let control = state::control(keep, id)?;
+        // Always persist the observation before trying the lock; the hook must never wait.
+        crate::companion::private::append(
+            &control.join(OBSERVATIONS_FILE),
+            &format!("{reason}\n"),
+            &control,
+        )?;
         let writer = state::lock(&control.join("state.lock"))?;
         if fs2::FileExt::try_lock_exclusive(&writer).is_err() {
-            // One append per dropped hook observation. Never wait for a supervisor.
-            crate::companion::private::append(
-                &control.join("dropped-guard-observations"),
-                "1\n",
-                &control,
-            )?;
             return Ok(());
         }
         state::update_locked(keep, id, |run| {
-            run.unguarded = true;
-            let reason = format!("unguarded: {reason}");
-            if run
-                .guard_incident
-                .as_ref()
-                .is_none_or(|i| i.reason != reason)
-            {
-                run.guard_incident = Some(state::GuardIncident {
-                    reason,
-                    published: false,
-                });
-            }
-            publish_incident(keep, run);
+            apply(keep, run, &reason);
             Ok(())
         })?;
     }
@@ -230,8 +294,14 @@ pub(super) fn publish_incident(keep: &Path, run: &mut state::Run) {
     ) {
         Ok(id) => {
             run.last_item = id;
-            if let Some(incident) = run.guard_incident.as_mut() {
+            let published_reason = if let Some(incident) = run.guard_incident.as_mut() {
                 incident.published = true;
+                Some(incident.reason.clone())
+            } else {
+                None
+            };
+            if let Some(reason) = published_reason {
+                record_published(keep, &run.id, &reason);
             }
         }
         Err(e) => eprintln!("bridge: publishing agy guard blocker: {e:#}"),
@@ -353,5 +423,271 @@ max_live_runs=4
         ] {
             assert_eq!(reason(&s, cmd).is_some(), deny, "{cmd}");
         }
+    }
+
+    fn agy_fixture() -> (tempfile::TempDir, std::path::PathBuf, state::Run) {
+        use super::super::{item, scope, store};
+        use std::process::Command;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let repo = root.join("repo");
+        let keep = root.join("keep");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&keep).unwrap();
+        assert!(Command::new("git")
+            .args(["init", "-q"])
+            .arg(&repo)
+            .status()
+            .unwrap()
+            .success());
+        assert!(Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@invalid",
+                "commit",
+                "--allow-empty",
+                "-qm",
+                "init",
+            ])
+            .status()
+            .unwrap()
+            .success());
+        scope::set_enabled(&keep, true, "test", &[item::Provider::Agy]).unwrap();
+        let kit = root.join("kit");
+        std::fs::write(&kit, "kit").unwrap();
+        let cfg = format!(
+            r#"schema = 1
+[defaults]
+timezone = "America/Los_Angeles"
+watch_poll_secs = 1
+[safety]
+forbid_args = []
+forbid_grants = []
+deny = [{{ argv_prefix = ["gh"] }}]
+agy_workdir_without_env = false
+one_implementer_per_worktree = true
+stop_only_own_pid = true
+max_live_runs = 4
+[kits.test]
+rules = "{kit}"
+studio = "none"
+kickoff = "{kit}"
+[lanes.neon]
+provider = "agy"
+binary = "/usr/bin/true"
+model = "test-model"
+args = []
+env_unset = []
+gates = []
+kit = "test"
+max_live = 1
+"#,
+            kit = kit.display()
+        );
+        std::fs::write(keep.join("bridge.toml"), cfg).unwrap();
+        let (room, _) = scope::resolve_room(
+            &repo,
+            std::time::Instant::now() + std::time::Duration::from_secs(5),
+        )
+        .unwrap();
+        let lead = item::Origin {
+            provider: item::Provider::Agy,
+            session: "test-lead".into(),
+            worktree: repo.to_string_lossy().into_owned(),
+        };
+        let db = store::BridgeStore::open(&store::default_path(&keep)).unwrap();
+        store::explicit_join(&db, &room, &lead, None, store::now_secs()).unwrap();
+        let task_key = uuid::Uuid::new_v4().to_string();
+        let id = state::run_id(&room, &lead, &task_key);
+        let run = state::Run {
+            supervisor: None,
+            id: id.clone(),
+            lane: "neon".into(),
+            worktree: repo.clone(),
+            directory: repo.join(".csr/bridge-runs").join(&id),
+            label: "neon".into(),
+            room,
+            lead,
+            task_key,
+            conversation: None,
+            provider: item::Provider::Agy,
+            model: "test-model".into(),
+            created: store::now_secs(),
+            pid: 0,
+            start: 0,
+            argv: String::new(),
+            state: "running".into(),
+            detail: String::new(),
+            stopped_by: None,
+            sandbox_bypasses: Default::default(),
+            last_item: String::new(),
+            grants: vec![],
+            unguarded: false,
+            guard_incident: None,
+            budget: None,
+            before: vec![],
+            after: vec![],
+            window: None,
+            attempt: 1,
+            seat: false,
+            lead_term: 0,
+        };
+        state::save(&keep, &run).unwrap();
+        (tmp, keep, run)
+    }
+
+    #[test]
+    fn replay_observations_recovers_after_stale_save_and_deduplicates_blockers() {
+        use super::super::{item, store};
+
+        let (_tmp, keep, run) = agy_fixture();
+        let stale = state::read(&keep, &run.id).unwrap();
+
+        observe_agy(&keep, &run.id, "zsh x.sh").unwrap();
+        let after_hook = state::read(&keep, &run.id).unwrap();
+        assert!(after_hook.unguarded);
+        assert!(after_hook.guard_incident.is_some());
+
+        // Simulate an unlocked stale save wiping the hook's write.
+        state::save(&keep, &stale).unwrap();
+        let overwritten = state::read(&keep, &run.id).unwrap();
+        assert!(!overwritten.unguarded);
+        assert!(overwritten.guard_incident.is_none());
+
+        state::update(&keep, &run.id, |r| {
+            r.conversation = Some("agy-worker".into());
+            r.last_item = state::emit(&keep, r, item::ItemKind::Task, "brief", false)?;
+            replay_observations(&keep, r);
+            Ok(())
+        })
+        .unwrap();
+
+        let replayed = state::read(&keep, &run.id).unwrap();
+        assert!(replayed.unguarded);
+        let incident = replayed.guard_incident.as_ref().unwrap();
+        assert!(
+            incident.reason == "unguarded: unsupported shell invocation",
+            "guard incident reason"
+        );
+        assert!(incident.published);
+
+        let db = rusqlite::Connection::open(store::default_path(&keep)).unwrap();
+        let count_blockers = || -> i64 {
+            db.query_row(
+                "select count(*) from bridge_run_items where run=?1 and kind='blocker'",
+                [&run.id],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(count_blockers(), 1);
+
+        // A repeated observation and second replay must not reset `published` or emit a duplicate.
+        observe_agy(&keep, &run.id, "zsh x.sh").unwrap();
+        state::update(&keep, &run.id, |r| {
+            replay_observations(&keep, r);
+            Ok(())
+        })
+        .unwrap();
+        let after_second = state::read(&keep, &run.id).unwrap();
+        assert!(after_second.guard_incident.as_ref().unwrap().published);
+        assert_eq!(count_blockers(), 1);
+
+        // A second distinct reason emits once, without re-emitting the first.
+        observe_agy(&keep, &run.id, "gh pr create").unwrap();
+        state::update(&keep, &run.id, |r| {
+            replay_observations(&keep, r);
+            Ok(())
+        })
+        .unwrap();
+        let after_distinct = state::read(&keep, &run.id).unwrap();
+        let distinct_incident = after_distinct.guard_incident.as_ref().unwrap();
+        assert!(
+            distinct_incident.reason == "unguarded: denied command gh",
+            "guard incident reason"
+        );
+        assert!(distinct_incident.published);
+        assert_eq!(count_blockers(), 2);
+    }
+
+    #[test]
+    fn clear_observations_resets_file_so_replay_finds_nothing() {
+        let (_tmp, keep, mut run) = agy_fixture();
+        observe_agy(&keep, &run.id, "zsh x.sh").unwrap();
+        let control = state::control(&keep, &run.id).unwrap();
+        assert!(control.join(OBSERVATIONS_FILE).is_file());
+
+        clear_observations(&keep, &run.id).unwrap();
+        assert!(!control.join(OBSERVATIONS_FILE).exists());
+
+        run.unguarded = false;
+        run.guard_incident = None;
+        replay_observations(&keep, &mut run);
+        assert!(!run.unguarded);
+        assert!(run.guard_incident.is_none());
+    }
+
+    #[test]
+    fn replay_observations_preserves_published_after_stale_save_wipes_sent_incident() {
+        use super::super::{item, store};
+
+        let (_tmp, keep, run) = agy_fixture();
+        state::update(&keep, &run.id, |r| {
+            r.conversation = Some("agy-worker".into());
+            r.last_item = state::emit(&keep, r, item::ItemKind::Task, "brief", false)?;
+            Ok(())
+        })
+        .unwrap();
+        let stale = state::read(&keep, &run.id).unwrap();
+        assert!(!stale.unguarded);
+        assert!(stale.guard_incident.is_none());
+
+        observe_agy(&keep, &run.id, "zsh x.sh").unwrap();
+        let sent = state::read(&keep, &run.id).unwrap();
+        assert!(sent.unguarded);
+        let sent_incident = sent.guard_incident.as_ref().unwrap();
+        assert!(
+            sent_incident.reason == "unguarded: unsupported shell invocation",
+            "guard incident reason"
+        );
+        assert!(sent_incident.published);
+
+        let db = rusqlite::Connection::open(store::default_path(&keep)).unwrap();
+        let count_blockers = || -> i64 {
+            db.query_row(
+                "select count(*) from bridge_run_items where run=?1 and kind='blocker'",
+                [&run.id],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(count_blockers(), 1);
+
+        // Stale save wipes the sent incident from state.json.
+        state::save(&keep, &stale).unwrap();
+        let wiped = state::read(&keep, &run.id).unwrap();
+        assert!(!wiped.unguarded);
+        assert!(wiped.guard_incident.is_none());
+
+        state::update(&keep, &run.id, |r| {
+            replay_observations(&keep, r);
+            Ok(())
+        })
+        .unwrap();
+
+        let replayed = state::read(&keep, &run.id).unwrap();
+        assert!(replayed.unguarded);
+        let replayed_incident = replayed.guard_incident.as_ref().unwrap();
+        assert!(
+            replayed_incident.reason == "unguarded: unsupported shell invocation",
+            "guard incident reason"
+        );
+        assert!(replayed_incident.published);
+        assert_eq!(count_blockers(), 1);
     }
 }

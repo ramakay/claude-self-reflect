@@ -242,51 +242,56 @@ fn words(pane: &Pane) -> String {
         .join(" ")
 }
 
+fn vendor_fixture(provider: Provider) -> (Room, String, String) {
+    let room = Room::new(true);
+    let id = "vendor-fixture";
+    let sid = format!("{}:{id}", provider.as_str());
+    let viewer = Origin {
+        provider,
+        session: id.into(),
+        worktree: room.peer.worktree.clone(),
+    };
+    store::explicit_join(&room.store, &room.room, &viewer, None, NOW - 5.).unwrap();
+    room.store
+        .publish(
+            PublishRequest {
+                room: room.room.clone(),
+                origin: room.peer.clone(),
+                kind: ItemKind::Ask,
+                summary: "Review the pane".into(),
+                data: json!({}),
+                to: Some(id.into()),
+                body: None,
+                enforce_body_cap: true,
+                trust: Trust::Observed,
+                event_key: "pane ask".into(),
+                caused_by: None,
+                observed_at: NOW - 2.,
+                ttl_secs: None,
+            },
+            Some(&room.paths.keep),
+        )
+        .unwrap();
+    let dir = csr_engine::mirror::transcripts_dir(room.paths.db.parent().unwrap())
+        .join(format!("agent-{}", provider.as_str()));
+    fs::create_dir_all(&dir).unwrap();
+    let row = format!(
+        "{}\n",
+        json!({"type":"user","timestamp":"2026-10-18T10:00:00Z","message":{"content":"Read this session only"}})
+    );
+    fs::write(
+        dir.join(format!("{id}.jsonl.zst")),
+        zstd::stream::encode_all(row.as_bytes(), 3).unwrap(),
+    )
+    .unwrap();
+    (room, sid, row)
+}
+
 #[test]
 fn qualified_vendor_panes_read_the_selected_session_and_address_its_viewer() {
     set_cell_override(Some((26, 58)));
     for (provider, label) in [(Provider::Codex, "Codex"), (Provider::Agy, "Neon")] {
-        let room = Room::new(true);
-        let id = "vendor-fixture";
-        let sid = format!("{}:{id}", provider.as_str());
-        let viewer = Origin {
-            provider,
-            session: id.into(),
-            worktree: room.peer.worktree.clone(),
-        };
-        store::explicit_join(&room.store, &room.room, &viewer, None, NOW - 5.).unwrap();
-        room.store
-            .publish(
-                PublishRequest {
-                    room: room.room.clone(),
-                    origin: room.peer.clone(),
-                    kind: ItemKind::Ask,
-                    summary: "Review the pane".into(),
-                    data: json!({}),
-                    to: Some(id.into()),
-                    body: None,
-                    enforce_body_cap: true,
-                    trust: Trust::Observed,
-                    event_key: "pane ask".into(),
-                    caused_by: None,
-                    observed_at: NOW - 2.,
-                    ttl_secs: None,
-                },
-                Some(&room.paths.keep),
-            )
-            .unwrap();
-        let dir = csr_engine::mirror::transcripts_dir(room.paths.db.parent().unwrap())
-            .join(format!("agent-{}", provider.as_str()));
-        fs::create_dir_all(&dir).unwrap();
-        let row = format!(
-            "{}\n",
-            json!({"type":"user","timestamp":"2026-10-18T10:00:00Z","message":{"content":"Read this session only"}})
-        );
-        fs::write(
-            dir.join(format!("{id}.jsonl.zst")),
-            zstd::stream::encode_all(row.as_bytes(), 3).unwrap(),
-        )
-        .unwrap();
+        let (room, sid, row) = vendor_fixture(provider);
         let mut a = args("main", &sid, 35, 30);
         a.repo = room.repo.clone();
         let mut pane = Pane::new(room.paths.clone(), &a);
@@ -671,6 +676,15 @@ fn an_open_claude_turn_shows_its_pending_tool_and_clears_it_when_finished() {
         }}),
     );
     pane.frame(35, 30, NOW + 1.);
+    // Finishing this tool starts a ring on the old picture. Its label clears at landing.
+    assert!(!pane.arrival_overlays().is_empty());
+    assert!(words(&pane).contains("Bash · running"));
+    let mut at = NOW + 1.;
+    for _ in 0..4 {
+        at += 0.1;
+        pane.arrival_frame(at).expect("scheduled animation tick");
+    }
+    assert!(pane.arrival_overlays().is_empty());
     assert!(!words(&pane).contains("Bash · running"));
     set_cell_override(None);
 }

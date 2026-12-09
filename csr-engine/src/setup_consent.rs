@@ -1208,6 +1208,7 @@ mod tests {
             place.codex_dir.join("hooks.json"),
             place.home.join(".gemini/config/hooks.json"),
             place.home.join(".gemini/config/mcp_config.json"),
+            place.home.join(".gemini/antigravity-cli/settings.json"),
             targets.claude[0].clone(),
             targets.codex[0].clone(),
             targets.agy[0].clone(),

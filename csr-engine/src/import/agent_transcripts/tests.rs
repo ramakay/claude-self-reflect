@@ -511,3 +511,74 @@ fn agy_repairs_edited_steps_and_drops_stale_tail_chunks() {
     assert!(stored.contains(corrected));
     assert!(!stored.contains(latest));
 }
+
+#[test]
+fn codex_snapshot_strips_image_and_second_capture_is_a_noop() {
+    use std::os::unix::fs::MetadataExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let projects = dir.join("projects");
+    let vendor = dir.join(".codex/sessions/2026/12/06");
+    fs::create_dir_all(&vendor).unwrap();
+    let path = vendor.join("rollout-sample-codex-img-digest.jsonl");
+
+    let jpeg_payload = crate::mirror_images::fixtures::make_jpeg(2048);
+    assert!(!jpeg_payload.contains(&crate::mirror_images::fixtures::fake_google_key()));
+    let inner_output = json!({
+        "status": "ok",
+        "screenshot": format!("data:image/jpeg;base64,{jpeg_payload}")
+    })
+    .to_string();
+    let rows = [
+        json!({"type":"session_meta","payload":{"id":"codex-img-digest","cwd":"/repo"}}),
+        json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Check the screenshot"}]}}),
+        json!({"type":"response_item","payload":{"type":"function_call_output","call_id":"call_img","output":inner_output}}),
+    ];
+    fs::write(
+        &path,
+        rows.iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+    .unwrap();
+
+    let db = Storage::open_memory().unwrap();
+    capture_codex(&db, dir, &projects, &path).unwrap();
+
+    let rel = "agent-codex/codex-img-digest.jsonl";
+    let mirror_path = crate::mirror::transcripts_dir(dir).join(format!("{rel}.zst"));
+    let mut stored = String::new();
+    std::io::Read::read_to_string(
+        &mut mirror::open_transcript(&mirror_path).unwrap(),
+        &mut stored,
+    )
+    .unwrap();
+    assert!(!stored.contains(&jpeg_payload));
+    assert!(stored.contains("[image omitted by Self-Reflect: jpeg "));
+    let parsed_lines: Vec<Value> = stored
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(parsed_lines.len(), 2);
+    let inner_str = parsed_lines[1]["message"]["content"][0]["content"]
+        .as_str()
+        .unwrap();
+    let inner_parsed: Value = serde_json::from_str(inner_str).unwrap();
+    assert!(inner_parsed["screenshot"]
+        .as_str()
+        .unwrap()
+        .starts_with("data:image/jpeg;base64,[image omitted by Self-Reflect: jpeg "));
+
+    let row_before = db.mirror_row(rel).unwrap().unwrap();
+    let meta_before = fs::metadata(&mirror_path).unwrap();
+    capture_codex(&db, dir, &projects, &path).unwrap();
+    let row_after = db.mirror_row(rel).unwrap().unwrap();
+    let meta_after = fs::metadata(&mirror_path).unwrap();
+    assert_eq!(row_after, row_before);
+    assert_eq!(
+        (meta_after.dev(), meta_after.ino(), meta_after.len()),
+        (meta_before.dev(), meta_before.ino(), meta_before.len())
+    );
+}

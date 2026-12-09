@@ -26,7 +26,7 @@ pub(crate) fn percent_left(message: &str) -> Option<f64> {
     }
     if suffix.starts_with(" left") {
         Some(pct)
-    } else if suffix.starts_with(" of 7d window used") {
+    } else if suffix.starts_with(" of 7d window used") || suffix.starts_with(" used") {
         Some(100.0 - pct)
     } else {
         None

@@ -822,3 +822,99 @@ async fn an_unwritable_mirror_does_not_fail_the_import() {
         .unwrap()
         .is_none());
 }
+
+#[test]
+fn sync_file_strips_image_payload_and_second_sync_is_up_to_date() {
+    let rig = Rig::new();
+    let src = rig.source("img-sync.jsonl");
+    let payload = crate::mirror_images::fixtures::make_png(2048);
+    assert!(payload.contains(&crate::mirror_images::fixtures::fake_google_key()));
+    let prompt_line = serde_json::json!({
+        "type": "user",
+        "uuid": "u-1",
+        "message": {"content": "check screenshot"}
+    })
+    .to_string();
+    let image_line = serde_json::json!({
+        "type": "user",
+        "uuid": "u-2",
+        "message": {
+            "content": [{
+                "type": "image",
+                "source": {
+                    "type": "base64",
+                    "media_type": "image/png",
+                    "data": payload,
+                }
+            }]
+        }
+    })
+    .to_string();
+    let body = format!("{prompt_line}\n{image_line}\n");
+    fs::write(&src, &body).unwrap();
+    let file_len = body.len() as u64;
+
+    let mirror = rig.mirror();
+    assert_eq!(
+        mirror.sync_file(&src),
+        SyncOutcome::Appended {
+            source_bytes: file_len
+        }
+    );
+    assert_eq!(mirror.committed_source_bytes(&src), Some(file_len));
+
+    let decoded = rig.decoded("img-sync.jsonl");
+    let decoded_text = std::str::from_utf8(&decoded).unwrap();
+    assert!(!decoded_text.contains("secret redacted"));
+    assert!(!decoded_text.contains(&payload));
+    let lines: Vec<serde_json::Value> = decoded_text
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 2);
+    let block = &lines[1]["message"]["content"][0];
+    assert!(block["type"] == "image", "mirrored image content");
+    assert!(
+        block["source"]["media_type"] == "image/png",
+        "mirrored image content"
+    );
+    let marker = block["source"]["data"].as_str().unwrap();
+    assert!(marker.starts_with("[image omitted by Self-Reflect: png "));
+
+    let rel = "-tmp-proj/img-sync.jsonl";
+    let row_before = rig.storage.mirror_row(rel).unwrap().unwrap();
+    let zst_len_before = fs::metadata(rig.zst("img-sync.jsonl")).unwrap().len();
+    assert_eq!(mirror.sync_file(&src), SyncOutcome::UpToDate);
+    assert_eq!(rig.storage.mirror_row(rel).unwrap(), Some(row_before));
+    assert_eq!(
+        fs::metadata(rig.zst("img-sync.jsonl")).unwrap().len(),
+        zst_len_before
+    );
+}
+
+#[test]
+fn sync_file_keeps_incomplete_image_and_scrubs_its_key() {
+    let rig = Rig::new();
+    let src = rig.source("incomplete-image.jsonl");
+    let key = format!("{}{}", "AIza", "C".repeat(35));
+    let payload = format!("iVBORw0KGgoAAAANSUhEUgAA{key}{}", "A".repeat(2048));
+    let row = serde_json::json!({"data": payload}).to_string();
+    assert!(
+        crate::mirror_images::strip_line(row.as_bytes()).as_ref() == row.as_bytes(),
+        "mirrored image content"
+    );
+    let line = format!("{row}\n");
+    fs::write(&src, &line).unwrap();
+    assert_eq!(
+        rig.mirror().sync_file(&src),
+        SyncOutcome::Appended {
+            source_bytes: line.len() as u64
+        }
+    );
+    let stored: serde_json::Value =
+        serde_json::from_slice(&rig.decoded("incomplete-image.jsonl")).unwrap();
+    assert!(
+        stored["data"] == payload.replace(&key, "[secret redacted: google_api_key]"),
+        "mirrored image content"
+    );
+}

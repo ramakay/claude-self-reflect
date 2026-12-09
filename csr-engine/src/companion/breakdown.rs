@@ -140,6 +140,15 @@ fn chars_of(v: &Value) -> Chars {
 /// no longer matches (a compaction since). Every part is in tokens and the parts add up to
 /// `size`; `turn` is the last turn's change and its parts, when it grew.
 pub fn figure(kept: &Value, tokens: f64, size: f64) -> Value {
+    figure_for(kept, tokens, size, crate::bridge::item::Provider::Claude)
+}
+
+pub fn figure_for(
+    kept: &Value,
+    tokens: f64,
+    size: f64,
+    provider: crate::bridge::item::Provider,
+) -> Value {
     // The kept figures belong to the newest reply: a total far from it is another context.
     let current = kept["total"]
         .as_f64()
@@ -163,7 +172,7 @@ pub fn figure(kept: &Value, tokens: f64, size: f64) -> Value {
             })
         })
         .unwrap_or(Value::Null);
-    let caption = caption(&turn);
+    let caption = caption_for(&turn, provider);
     json!({
         "caption": caption,
         "floor": floor,
@@ -182,12 +191,13 @@ pub fn figure(kept: &Value, tokens: f64, size: f64) -> Value {
 
 /// The last turn's change in words, every number with its owner: what grew, then what it was
 /// made of, the biggest part first. The total is the replies' own; the parts are estimates.
-fn caption(turn: &Value) -> Option<String> {
+fn caption_for(turn: &Value, provider: crate::bridge::item::Provider) -> Option<String> {
     let grew = turn["grew"].as_f64()?;
     let least = (grew * 0.05).max(100.);
+    let agent = super::bridge_view::provider_display(provider);
     let mut parts: Vec<(&str, f64)> = [
         ("tool results", "tool"),
-        ("Claude", "text"),
+        (agent, "text"),
         ("you", "you"),
         ("CSR", "csr"),
     ]

@@ -253,6 +253,17 @@ impl AgyHookInput {
         .find(|text| !text.is_empty())
     }
 
+    fn raw_prompt_text(&self) -> Option<&str> {
+        [
+            self.last_user_input.as_deref(),
+            self.prompt.as_deref(),
+            self.user_message.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .find(|text| !text.trim().is_empty())
+    }
+
     fn workspace(&self) -> Option<&str> {
         self.cwd
             .as_deref()
@@ -657,15 +668,22 @@ fn handle_pre_invocation(
             Ok(true)
         );
         let session_mode = mode(input, agent);
-        let prompt = input.prompt_text();
+        let herdr_wake = enrolled
+            && super::herdr_wake::matches_turn(
+                &store,
+                &room,
+                &origin,
+                super::herdr_wake::Observation::Hook(Some(&turn_key)),
+                input.raw_prompt_text(),
+                now,
+            );
+        let prompt = (!herdr_wake).then(|| input.prompt_text()).flatten();
         if enrolled {
             let _ = super::lead::observe_model(&store, &origin, input.model_name.as_deref());
-            // Only an interactive turn is the owner's window; a headless `agy -p` run is not.
-            let human = session_mode == Mode::Interactive;
-            let _ = store.note_presence(sid, session_mode, human, now);
             let _ = store.begin_turn(&room, &origin, &turn_key, prompt, now);
         }
         if enrolled
+            && !herdr_wake
             && store
                 .has_subscriber(sid, ItemKind::Turn, now)
                 .unwrap_or(false)
@@ -694,18 +712,21 @@ fn handle_pre_invocation(
                 let _ = store.publish(req, Some(keep));
             }
         }
-        if enrolled
-            && super::brief::deliver_once(
+        if enrolled {
+            // Only an interactive turn typed by the owner is the owner's window; a headless `agy -p`
+            // run or an automated herdr wake is not.
+            let human = session_mode == Mode::Interactive && !herdr_wake;
+            if super::brief::deliver_prompt(
                 keep,
                 &store,
                 &room,
                 &origin,
-                session_mode,
+                (session_mode, human),
                 now,
                 |block| write_inject_steps(writer, block),
-            )
-        {
-            return Ok(true);
+            ) {
+                return Ok(true);
+            }
         }
     }
 

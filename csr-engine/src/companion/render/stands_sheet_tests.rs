@@ -19,7 +19,7 @@ fn composition(paths: &Paths) -> Composition {
             + "\n",
     )
     .unwrap();
-    let s = json!({"id": SID});
+    let s = json!({"id": SID, "transcript": true});
     let mut c = Composition::build(&json!({}), &s, NOW);
     c.tally = json!({"by_csr": 13, "by_you": 0, "payback": 46_000_000,
         "gross": 48_200_000, "cost": 2_200_000});
@@ -56,6 +56,30 @@ fn frame_in(c: &Composition, rows: u32, theme: Theme) -> Metrics {
     draw(c, 35 * 16, (rows - 1) * 34, theme, sheet_at(c), false)
         .expect("the instrument drew")
         .1
+}
+
+#[test]
+fn codex_waterfall_keeps_the_unmeasured_words_inside_the_sheet() {
+    let d = tempfile::tempdir().unwrap();
+    let paths = Paths::new(d.path().into());
+    let mut c = composition(&paths);
+    c.codex_week = json!({"percent": 42.5});
+    c.bridge.team.clear();
+    crate::companion::bridge_view::attach_team(&mut c, &paths, "codex:session", &json!({}));
+    for rows in [20, 30] {
+        let m = frame(&c, rows);
+        let runs = sheet_runs(&m);
+        assert_eq!(
+            runs.iter()
+                .filter(|r| r.4 == "not measured for Codex")
+                .count(),
+            4
+        );
+        assert!(runs.iter().all(|r| !r.4.contains("Claude")));
+        assert!(runs
+            .iter()
+            .all(|r| r.0 >= 0. && r.2 <= super::super::instrument::LAYOUT_WIDTH + 0.5));
+    }
 }
 
 type Run = (f32, f32, f32, f32, String);

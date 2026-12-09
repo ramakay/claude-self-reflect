@@ -227,10 +227,11 @@ pub fn publish_handoff_offer(
         .iter()
         .find(|p| p.provider == offer.target_provider && p.session != origin.session)
         .map(|p| p.session.clone());
+    let src_left_pct = (100.0 - offer.source_used_pct).round().clamp(0.0, 100.0) as i64;
     let src_pct = offer.source_used_pct.round().clamp(0.0, 100.0) as i64;
     let left_pct = (100.0 - offer.target_used_pct).round().clamp(0.0, 100.0) as i64;
     let summary = format!(
-        "{} ({src_pct}% Fable weekly used, {left_pct}% left on {})",
+        "{} ({src_left_pct}% left on Fable, {left_pct}% left on {})",
         offer.action, offer.target_label
     );
     let bucket = (now / 600.0).floor() as i64;
@@ -440,5 +441,37 @@ mod tests {
                 "Claude is at 80% of its window".to_string()
             ))
         );
+    }
+
+    #[test]
+    fn publish_handoff_offer_uses_left_polarity_for_both_numbers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let keep = tmp.path().join("keep");
+        crate::bridge::scope::set_enabled(&keep, true, "test", &[Provider::Claude, Provider::Agy])
+            .unwrap();
+        let db = BridgeStore::open(&crate::bridge::store::default_path(&keep)).unwrap();
+        let orig = Origin {
+            provider: Provider::Claude,
+            session: "fable-s1".into(),
+            worktree: "/repo".into(),
+        };
+        let offer = HandoffOffer {
+            source_label: "Fable weekly".into(),
+            source_used_pct: 92.0,
+            target_provider: Provider::Agy,
+            target_label: "agy Gemini".into(),
+            target_used_pct: 15.0,
+            task: None,
+            action: "Send this session's task to agy".into(),
+            summary: String::new(),
+        };
+        let outcome =
+            publish_handoff_offer(&db, Some(&keep), "r_0123456789ab", &orig, &offer, NOW).unwrap();
+        assert!(
+            outcome.item.summary
+                == "Send this session's task to agy (8% left on Fable, 85% left on agy Gemini)",
+            "handoff offer wording"
+        );
+        assert!(!outcome.item.summary.contains("used"));
     }
 }

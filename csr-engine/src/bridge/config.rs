@@ -341,6 +341,7 @@ fn validate(c: &Config, src: &BTreeMap<String, String>) -> Result<()> {
                 argv: a,
                 when,
                 min_left_pct,
+                group,
                 ..
             } => {
                 argv(k("argv"), a)?;
@@ -349,6 +350,11 @@ fn validate(c: &Config, src: &BTreeMap<String, String>) -> Result<()> {
                     k("min_left_pct"),
                     min_left_pct.is_none_or(|pct| (0.0..=100.0).contains(&pct)),
                     "expected percent",
+                )?;
+                check(
+                    k("group"),
+                    group.as_deref().is_none_or(super::budget::is_meter_group),
+                    "expected one of: Claude, Codex, Gemini Models, Claude and GPT models",
                 )?;
                 check(
                     k("when"),
@@ -462,7 +468,7 @@ pub fn warnings(c: &Config) -> Vec<String> {
         .iter()
         .filter(|(_, l)| l.job == Some(super::routing::Job::Lead))
         .map(|(name, _)| {
-            format!("warning: lanes.{name}.job: this lane runs as an ordinary worker in 10.1.4")
+            format!("warning: lanes.{name}.job: this lane runs as an ordinary worker in 10.1.5")
         })
         .collect()
 }

@@ -6,13 +6,20 @@
 //!   when its commands invoke `csr-engine`, preserving all foreign hooks.
 //! - `~/.gemini/config/mcp_config.json`: removes ONLY the `"claude-self-reflect"`
 //!   server when its `command` runs `csr-engine`, preserving all foreign servers.
+//! - `~/.gemini/antigravity-cli/settings.json`: removes ONLY the 3 CSR bridge
+//!   `mcp(claude-self-reflect/csr_bridge_*)` rules from `permissions.allow`,
+//!   preserving all foreign `allow`, `deny`, `ask`, and other keys.
+//! - `$CODEX_HOME/config.toml` (else `~/.codex/config.toml`): removes ONLY CSR's
+//!   3 `[mcp_servers.claude-self-reflect.tools.csr_bridge_*]` `approval_mode = "approve"`
+//!   tables, preserving comments, foreign servers, and custom tool settings.
 
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
 use super::{
-    command_is_csr_engine, edit_json, mcp_entry, mcp_entry_is_ours, read_config, Edited, MCP_NAME,
+    codex_config, command_is_csr_engine, edit_json, mcp_entry, mcp_entry_is_ours, read_config,
+    write_backup, write_temp, Edited, CONFIG_CAP, MCP_NAME,
 };
 
 /// Top-level key CSR writes in `~/.gemini/config/hooks.json`.
@@ -34,6 +41,11 @@ fn agy_hooks_path(home: &Path) -> PathBuf {
 /// agy's user-level MCP config: `<home>/.gemini/config/mcp_config.json`.
 fn agy_mcp_path(home: &Path) -> PathBuf {
     home.join(".gemini/config/mcp_config.json")
+}
+
+/// agy's user-level settings/permissions file: `<home>/.gemini/antigravity-cli/settings.json`.
+fn agy_settings_path(home: &Path) -> PathBuf {
+    crate::bridge::setup_agy::settings_file(home)
 }
 
 /// Parse the leading words of a POSIX-quoted hook command line.
@@ -190,12 +202,186 @@ pub(super) fn codex_bridge_hooks_step(home: &Path, apply: bool, out: &mut Vec<St
     }
 }
 
-/// Remove CSR's agy bridge hook (`~/.gemini/config/hooks.json["csr-bridge"]`)
-/// and agy MCP registration (`~/.gemini/config/mcp_config.json["mcpServers"]["claude-self-reflect"]`).
+/// Remove CSR's agy bridge hook (`~/.gemini/config/hooks.json["csr-bridge"]`),
+/// agy MCP registration (`~/.gemini/config/mcp_config.json["mcpServers"]["claude-self-reflect"]`),
+/// and the 3 CSR bridge MCP allow rules from `~/.gemini/antigravity-cli/settings.json`.
 pub(super) fn agy_step(home: &Path, apply: bool, out: &mut Vec<String>) -> bool {
     let hooks_ok = agy_hooks_step(home, apply, out);
     let mcp_ok = agy_mcp_step(home, apply, out);
-    hooks_ok && mcp_ok
+    let perms_ok = agy_permissions_step(home, apply, out);
+    hooks_ok && mcp_ok && perms_ok
+}
+
+/// Remove ONLY CSR's 3 `mcp(claude-self-reflect/csr_bridge_*)` rules from
+/// `permissions.allow`, returning the count removed.
+pub(crate) fn strip_agy_bridge_permissions(doc: &mut Value) -> usize {
+    let Some(root) = doc.as_object_mut() else {
+        return 0;
+    };
+    let Some(perms) = root.get_mut("permissions").and_then(Value::as_object_mut) else {
+        return 0;
+    };
+    let Some(allow) = perms.get_mut("allow").and_then(Value::as_array_mut) else {
+        return 0;
+    };
+    let before = allow.len();
+    allow.retain(|entry| {
+        !entry
+            .as_str()
+            .is_some_and(|rule| crate::bridge::setup_agy::AGY_BRIDGE_ALLOW_RULES.contains(&rule))
+    });
+    let removed = before - allow.len();
+    if removed == 0 {
+        return 0;
+    }
+    if allow.is_empty() {
+        perms.remove("allow");
+    }
+    if perms.is_empty() {
+        root.remove("permissions");
+    }
+    removed
+}
+
+fn agy_permissions_step(home: &Path, apply: bool, out: &mut Vec<String>) -> bool {
+    let path = agy_settings_path(home);
+    if !apply {
+        return match read_config(&path) {
+            Ok(None) => true,
+            Ok(Some((_, mut doc))) => {
+                let n = strip_agy_bridge_permissions(&mut doc);
+                if n > 0 {
+                    out.push(format!(
+                        "agy permissions: would remove {n} CSR bridge allow rule(s) from {} (backup first)",
+                        path.display()
+                    ));
+                }
+                true
+            }
+            Err(e) => {
+                out.push(format!("agy permissions: {e}"));
+                false
+            }
+        };
+    }
+    let mut removed = 0usize;
+    match edit_json(&path, |doc| {
+        removed = strip_agy_bridge_permissions(doc);
+        removed > 0
+    }) {
+        Ok(Edited::Missing | Edited::Unchanged) => true,
+        Ok(Edited::Written(backup)) => {
+            out.push(format!(
+                "agy permissions: removed {removed} CSR bridge allow rule(s) from {} (backup {})",
+                path.display(),
+                backup.display()
+            ));
+            true
+        }
+        Err(e) => {
+            out.push(format!("agy permissions: {e}; left untouched"));
+            false
+        }
+    }
+}
+
+/// Remove CSR's 3 bridge tool approval tables from `$CODEX_HOME/config.toml`
+/// (or `<home>/.codex/config.toml`).
+pub(super) fn codex_bridge_approvals_step(home: &Path, apply: bool, out: &mut Vec<String>) -> bool {
+    codex_bridge_approvals_step_at(&codex_config(home), apply, out)
+}
+
+pub(super) fn codex_bridge_approvals_step_at(
+    path: &Path,
+    apply: bool,
+    out: &mut Vec<String>,
+) -> bool {
+    use crate::bridge::setup_codex_approvals::{self, StripApprovals};
+
+    let real = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let meta = match std::fs::metadata(&real) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return true,
+        Err(e) => {
+            out.push(format!(
+                "codex approvals: could not read {}: {e}",
+                path.display()
+            ));
+            return false;
+        }
+    };
+    if !meta.is_file() || meta.len() > CONFIG_CAP {
+        out.push(format!(
+            "codex approvals: {} is not a regular file under 32 MiB",
+            path.display()
+        ));
+        return false;
+    }
+    let text = match std::fs::read_to_string(&real) {
+        Ok(t) => t,
+        Err(e) => {
+            out.push(format!(
+                "codex approvals: could not read {}: {e}",
+                path.display()
+            ));
+            return false;
+        }
+    };
+    let (updated, removed) = match setup_codex_approvals::strip_approvals_text(&text) {
+        Ok(StripApprovals::Unchanged) => return true,
+        Ok(StripApprovals::InvalidWithoutApprovals) => {
+            out.push(format!(
+                "codex approvals: skipped {} (invalid TOML, no CSR approval sections)",
+                path.display()
+            ));
+            return true;
+        }
+        Ok(StripApprovals::Removed { text, count }) => (text, count),
+        Err(e) => {
+            out.push(format!(
+                "codex approvals: {} is not valid TOML ({e}); left untouched",
+                path.display()
+            ));
+            return false;
+        }
+    };
+    if !apply {
+        out.push(format!(
+            "codex approvals: would remove {removed} CSR bridge tool approval(s) from {} (backup first)",
+            path.display()
+        ));
+        return true;
+    }
+    let backup = match write_backup(path, &text) {
+        Ok(b) => b,
+        Err(e) => {
+            out.push(format!("codex approvals: {e}; left untouched"));
+            return false;
+        }
+    };
+    let tmp = match write_temp(&real, &updated) {
+        Ok(t) => t,
+        Err(e) => {
+            let _ = std::fs::remove_file(&backup);
+            out.push(format!("codex approvals: {e}; left untouched"));
+            return false;
+        }
+    };
+    if let Err(e) = std::fs::rename(&tmp, &real) {
+        let _ = std::fs::remove_file(&tmp);
+        let _ = std::fs::remove_file(&backup);
+        out.push(format!(
+            "codex approvals: could not replace {}: {e}; left untouched",
+            real.display()
+        ));
+        return false;
+    }
+    out.push(format!(
+        "codex approvals: removed {removed} CSR bridge tool approval(s) from {} (backup {})",
+        path.display(),
+        backup.display()
+    ));
+    true
 }
 
 fn agy_hooks_step(home: &Path, apply: bool, out: &mut Vec<String>) -> bool {
@@ -457,5 +643,160 @@ mod instructions_tests {
         let mut out = Vec::new();
         assert!(!instructions_step_in(&targets, true, &mut out));
         assert_eq!(std::fs::read_to_string(path).unwrap(), broken);
+    }
+}
+
+#[cfg(test)]
+mod tool_approval_cleanup_tests {
+    use super::*;
+    use crate::bridge::setup_agy;
+    use serde_json::json;
+
+    #[test]
+    fn uninstall_removes_only_codex_bridge_approvals_keeping_comments_and_other_tools() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = tmp.path().join("config.toml");
+        let base = "\
+# Personal Codex configuration
+model = \"gpt-5-codex\"
+
+[mcp_servers.foreign]
+command = \"/usr/local/bin/foreign\"
+
+[mcp_servers.claude-self-reflect]
+command = \"/usr/local/bin/csr-engine\"
+
+[mcp_servers.claude-self-reflect.tools.store_reflection]
+approval_mode = \"prompt\"
+";
+        // Model approvals from an earlier install followed by a user tool setting.
+        let mut fixture = base.to_owned();
+        for tool in crate::bridge::setup_codex_approvals::BRIDGE_APPROVED_TOOLS {
+            fixture.push_str(&format!(
+                "\n[mcp_servers.claude-self-reflect.tools.{tool}]\napproval_mode = \"approve\"\n"
+            ));
+        }
+        std::fs::write(&config, fixture).unwrap();
+
+        // Dry-run leaves the file untouched.
+        let before_dry = std::fs::read_to_string(&config).unwrap();
+        let mut dry_out = Vec::new();
+        assert!(codex_bridge_approvals_step_at(&config, false, &mut dry_out));
+        assert_eq!(dry_out.len(), 1);
+        assert!(dry_out[0].contains("would remove 3"));
+        assert!(
+            std::fs::read_to_string(&config).unwrap() == before_dry,
+            "preserved bridge configuration"
+        );
+
+        // Apply removes only the 3 bridge tool tables and restores the rest cleanly.
+        let mut apply_out = Vec::new();
+        assert!(codex_bridge_approvals_step_at(
+            &config,
+            true,
+            &mut apply_out
+        ));
+        assert_eq!(apply_out.len(), 1);
+        assert!(apply_out[0].contains("removed 3"));
+        assert!(
+            std::fs::read_to_string(&config).unwrap() == base,
+            "preserved bridge configuration"
+        );
+
+        // Second run is a no-op with no new backup.
+        let backup_count = || {
+            std::fs::read_dir(tmp.path())
+                .unwrap()
+                .filter(|e| {
+                    e.as_ref()
+                        .unwrap()
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with("config.toml.csr-uninstall-")
+                })
+                .count()
+        };
+        assert_eq!(backup_count(), 1);
+        let mut second_out = Vec::new();
+        assert!(codex_bridge_approvals_step_at(
+            &config,
+            true,
+            &mut second_out
+        ));
+        assert!(second_out.is_empty());
+        assert_eq!(backup_count(), 1);
+    }
+
+    #[test]
+    fn uninstall_skips_invalid_codex_config_without_approval_sections() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = tmp.path().join("config.toml");
+        let invalid = "[mcp_servers.foreign\ncommand = \"/tmp/other\"\n";
+        std::fs::write(&config, invalid).unwrap();
+        for apply in [false, true] {
+            let mut out = Vec::new();
+            assert!(codex_bridge_approvals_step_at(&config, apply, &mut out));
+            assert_eq!(out.len(), 1);
+            assert!(out[0].contains("skipped"));
+            assert!(
+                std::fs::read_to_string(&config).unwrap() == invalid,
+                "preserved bridge configuration"
+            );
+        }
+        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn uninstall_removes_only_agy_bridge_allow_rules() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let settings = setup_agy::settings_file(home);
+        std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+        std::fs::write(
+            &settings,
+            serde_json::to_string_pretty(&json!({
+                "theme": "dark",
+                "permissions": {
+                    "allow": ["command(git)", "mcp(claude-self-reflect/store_reflection)"],
+                    "deny": ["mcp(other/danger)"]
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let rep =
+            setup_agy::install_into(home, Path::new("/Users/dev/.local/bin/csr-engine")).unwrap();
+        assert!(rep.permissions_changed);
+
+        let mut dry_out = Vec::new();
+        assert!(agy_permissions_step(home, false, &mut dry_out));
+        assert_eq!(dry_out.len(), 1);
+        assert!(dry_out[0].contains("would remove 3"));
+
+        let mut apply_out = Vec::new();
+        assert!(agy_permissions_step(home, true, &mut apply_out));
+        assert_eq!(apply_out.len(), 1);
+        assert!(apply_out[0].contains("removed 3"));
+
+        let after: Value =
+            serde_json::from_str(&std::fs::read_to_string(&settings).unwrap()).unwrap();
+        assert!(
+            after["theme"] == json!("dark"),
+            "preserved bridge configuration"
+        );
+        assert!(
+            after["permissions"]["deny"] == json!(["mcp(other/danger)"]),
+            "preserved bridge configuration"
+        );
+        assert!(
+            after["permissions"]["allow"]
+                == json!(["command(git)", "mcp(claude-self-reflect/store_reflection)"]),
+            "preserved bridge configuration"
+        );
+
+        let mut second_out = Vec::new();
+        assert!(agy_permissions_step(home, true, &mut second_out));
+        assert!(second_out.is_empty());
     }
 }

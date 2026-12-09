@@ -12,7 +12,8 @@
 //! (`storage::handoff_marker`): the importer then knows its words are CSR's, keeps the ask, and
 //! never reads the rest as the owner's.
 
-use super::{handoff, start};
+use super::{handoff, start, vendor_copy};
+use crate::bridge::item::Provider;
 use crate::storage::handoff_marker::{
     self, HANDOFF_ASK_HEADER, HANDOFF_LEAD, HANDOFF_NUMBERS_TITLE, HANDOFF_OPENING,
     HANDOFF_PLACES_TITLE, HANDOFF_READ_TITLE, HANDOFF_SUMMARY_TITLE, HANDOFF_THREAD_TITLE,
@@ -20,12 +21,26 @@ use crate::storage::handoff_marker::{
 };
 use chrono::{Local, TimeZone};
 use serde_json::{json, Value};
+use std::borrow::Cow;
 use std::sync::LazyLock;
 
 /// The one caption under the title: how Claude reads everything below.
 pub const CAPTION: &str = "Claude reads all of this as history, not as tasks.";
 /// The popup's title.
 pub const TITLE: &str = "What CSR told Claude";
+
+/// Vendor-aware popup title ("What CSR told <vendor>").
+pub fn title_for(provider: Provider) -> String {
+    format!("What CSR told {}", vendor_copy::vendor_name(provider))
+}
+
+/// Vendor-aware caption under the title.
+pub fn caption_for(provider: Provider) -> String {
+    format!(
+        "{} reads all of this as history, not as tasks.",
+        vendor_copy::vendor_name(provider)
+    )
+}
 /// The section a line no rule recognises goes to.
 pub const ALSO: &str = "Also told";
 
@@ -63,7 +78,7 @@ pub struct Section {
 pub struct View {
     /// The gold line under the title: "This run · resumed today 06:57 · about 1k tokens".
     pub kicker: String,
-    pub caption: &'static str,
+    pub caption: Cow<'static, str>,
     pub sections: Vec<Section>,
 }
 
@@ -192,17 +207,19 @@ fn episode(line: &str) -> Option<String> {
 }
 
 /// A line of the compact receipt block, in plain words.
-fn receipt_row(line: &str) -> Option<String> {
+fn receipt_row(line: &str, provider: Provider) -> Option<String> {
     static TURNS: LazyLock<regex::Regex> =
         LazyLock::new(|| regex::Regex::new(r"turns (\d+\.\.\d+)").unwrap());
+    let who = vendor_copy::vendor_name(provider);
     if line.starts_with("Before this compact:") {
         return Some(match TURNS.captures(line) {
             Some(m) => format!(
-                "Turns {} were replaced by the summary. Claude can read them back.",
+                "Turns {} were replaced by the summary. {who} can read them back.",
                 &m[1]
             ),
-            None => "The summary replaced this session's earlier turns. Claude can read them back."
-                .to_owned(),
+            None => format!(
+                "The summary replaced this session's earlier turns. {who} can read them back."
+            ),
         });
     }
     if line.starts_with("Compact receipt:") {
@@ -344,13 +361,32 @@ pub fn view(
     lost_threads: &[Value],
     told_log: &[(f64, String)],
 ) -> View {
-    view_at(
+    view_for(
+        told_text,
+        source,
+        at,
+        lost_threads,
+        told_log,
+        Provider::Claude,
+    )
+}
+
+pub fn view_for(
+    told_text: &str,
+    source: &str,
+    at: f64,
+    lost_threads: &[Value],
+    told_log: &[(f64, String)],
+    provider: Provider,
+) -> View {
+    view_at_for(
         told_text,
         source,
         at,
         lost_threads,
         told_log,
         super::paths::now(),
+        provider,
     )
 }
 
@@ -361,6 +397,26 @@ pub fn view_at(
     lost_threads: &[Value],
     told_log: &[(f64, String)],
     now: f64,
+) -> View {
+    view_at_for(
+        told_text,
+        source,
+        at,
+        lost_threads,
+        told_log,
+        now,
+        Provider::Claude,
+    )
+}
+
+pub fn view_at_for(
+    told_text: &str,
+    source: &str,
+    at: f64,
+    lost_threads: &[Value],
+    told_log: &[(f64, String)],
+    now: f64,
+    provider: Provider,
 ) -> View {
     let mut p = Parts::default();
     let mut mode = Mode::None;
@@ -387,7 +443,7 @@ pub fn view_at(
                 continue;
             }
             Mode::Receipt => {
-                if let Some(text) = receipt_row(&line)
+                if let Some(text) = receipt_row(&line, provider)
                     .filter(|_| line.starts_with("- "))
                     .or_else(|| {
                         line.starts_with("No request, edit or error anchors")
@@ -415,7 +471,7 @@ pub fn view_at(
             mode = Mode::Episodes;
         } else if line.starts_with("Before this compact:") || line.starts_with("Compact receipt:") {
             mode = Mode::Receipt;
-            if let Some(text) = receipt_row(&line) {
+            if let Some(text) = receipt_row(&line, provider) {
                 p.compact.push(row(None, &text));
             }
         } else if line.starts_with("recap [") {
@@ -495,12 +551,11 @@ pub fn view_at(
         p.briefing,
     );
     let n = p.episodes.len();
-    add(
-        "Earlier threads Claude can look up",
-        n.to_string(),
-        Look::Quiet,
-        p.episodes,
+    let earlier_heading = format!(
+        "Earlier threads {} can look up",
+        vendor_copy::vendor_name(provider)
     );
+    add(&earlier_heading, n.to_string(), Look::Quiet, p.episodes);
     add(
         "What the last compact kept",
         String::new(),
@@ -542,7 +597,11 @@ pub fn view_at(
     };
     View {
         kicker,
-        caption: CAPTION,
+        caption: if provider == Provider::Claude {
+            Cow::Borrowed(CAPTION)
+        } else {
+            Cow::Owned(caption_for(provider))
+        },
         sections,
     }
 }
@@ -590,6 +649,10 @@ fn log_sentence(text: &str) -> String {
 /// `text` is the SessionStart text (or the hook note's, or just the recap clause when CSR kept
 /// only that), `summary_only` says which.
 pub fn view_of(item: &Value) -> View {
+    view_of_for(item, Provider::Claude)
+}
+
+pub fn view_of_for(item: &Value, provider: Provider) -> View {
     let log: Vec<(f64, String)> = item["told_log"]
         .as_array()
         .into_iter()
@@ -600,22 +663,24 @@ pub fn view_of(item: &Value) -> View {
     let at = item["at"].as_f64().unwrap_or(0.);
     let text = item["text"].as_str().unwrap_or("");
     if item["summary_only"] == true {
-        let mut v = view(
+        let mut v = view_for(
             &format!("recap []: {text}"),
             item["source"].as_str().unwrap_or("startup"),
             at,
             &threads,
             &log,
+            provider,
         );
         v.kicker = "This run · CSR kept only the summary of what it said".to_owned();
         return v;
     }
-    view(
+    view_for(
         text,
         item["source"].as_str().unwrap_or("startup"),
         at,
         &threads,
         &log,
+        provider,
     )
 }
 
@@ -637,7 +702,11 @@ fn cap_line(text: &str, cap: usize) -> String {
 /// source marker: the per-field cap shrinks (700, 350, 175, 90, 40 characters) until it fits, and
 /// the marker always stays.
 pub fn draft(item: &Value) -> Option<String> {
-    let v = view_of(item);
+    draft_for(item, Provider::Claude)
+}
+
+pub fn draft_for(item: &Value, provider: Provider) -> Option<String> {
+    let v = view_of_for(item, provider);
     let sid = item["sid"].as_str().filter(|s| !s.is_empty());
     // The view's Lost and found rows: the known threads, or the compact summary's open items.
     let threads: Vec<&str> = v
@@ -653,7 +722,7 @@ pub fn draft(item: &Value) -> Option<String> {
     let marker = handoff_marker::marker_line(sid);
     let mut fitted = None;
     for cap in [700, 350, 175, 90, 40] {
-        let body = compose(item, &v, sid, &threads, cap);
+        let body = compose(item, &v, sid, &threads, cap, provider);
         let whole = format!("{body}{marker}\n");
         let fits = whole.len() <= MAX_WHOLE_DRAFT_BYTES;
         fitted = Some(whole);
@@ -664,7 +733,14 @@ pub fn draft(item: &Value) -> Option<String> {
     fitted
 }
 
-fn compose(item: &Value, v: &View, sid: Option<&str>, threads: &[&str], cap: usize) -> String {
+fn compose(
+    item: &Value,
+    v: &View,
+    sid: Option<&str>,
+    threads: &[&str],
+    cap: usize,
+    provider: Provider,
+) -> String {
     let said = |label: &str| -> Option<String> {
         v.sections
             .iter()
@@ -737,12 +813,15 @@ fn compose(item: &Value, v: &View, sid: Option<&str>, threads: &[&str], cap: usi
     }
     md.push_str(&format!("\n### {HANDOFF_NUMBERS_TITLE}\n\n"));
     md.push_str(&format!("- {} open in Lost and found\n", threads.len()));
-    for s in v.sections.iter().filter(|s| {
-        matches!(
-            s.heading.as_str(),
-            "Earlier threads Claude can look up" | "While you worked"
-        )
-    }) {
+    let earlier_heading = format!(
+        "Earlier threads {} can look up",
+        vendor_copy::vendor_name(provider)
+    );
+    for s in v
+        .sections
+        .iter()
+        .filter(|s| s.heading == earlier_heading || s.heading == "While you worked")
+    {
         md.push_str(&format!("- {}: {}\n", s.heading, s.rows.len()));
     }
     md.push_str(&format!("\n### {HANDOFF_PLACES_TITLE}\n\n"));

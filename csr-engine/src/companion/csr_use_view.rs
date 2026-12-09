@@ -373,7 +373,7 @@ pub fn view(c: &Composition) -> View {
     };
     View {
         kicker: kicker(c),
-        caption: CAPTION,
+        caption: CAPTION.into(),
         sections,
     }
 }
@@ -396,7 +396,11 @@ pub fn data(c: &Composition) -> Value {
 /// A popup's content: the observation card's, and for the Self-Reflect row's tap this view in
 /// the sectioned renderer.
 pub fn detail(c: &Composition, at: PopupAt) -> Option<Detail> {
-    let mut d = observation::detail(c.items(at.card), at)?;
+    let mut d = observation::detail_for(
+        c.items(at.card),
+        at,
+        crate::companion::vendor_copy::composition_provider(c),
+    )?;
     if at.card == ObsCard::More && d.heading == TITLE {
         let v = view(c);
         d.copy = v.plain_titled(TITLE);

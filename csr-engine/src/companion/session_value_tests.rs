@@ -40,7 +40,7 @@ fn ysk_rows_and_gemini_tokens_never_join_the_claude_sum() {
 #[test]
 fn story_and_briefings_have_no_session_column_so_they_are_unknown_never_0() {
     let tally = json!({"by_csr": 2, "payback": 46_000_000, "gross": 48_200_000, "cost": 2_200_000});
-    let v = SessionValue::of(&tally, Log::of(&rows(), "s"));
+    let v = SessionValue::of(&tally, Log::of(&rows(), "s"), Some(Provider::Claude));
     assert_eq!(v.story, Figure::UNKNOWN);
     assert_eq!(v.injected, Figure::UNKNOWN);
     assert_eq!(v.story.text(), "unknown");
@@ -61,7 +61,11 @@ fn story_and_briefings_have_no_session_column_so_they_are_unknown_never_0() {
 
 #[test]
 fn no_compaction_of_csrs_saves_a_measured_0_and_the_looks_still_cost() {
-    let v = SessionValue::of(&Value::Null, Log::of(&rows()[..1], "s"));
+    let v = SessionValue::of(
+        &Value::Null,
+        Log::of(&rows()[..1], "s"),
+        Some(Provider::Claude),
+    );
     assert_eq!(v.saved.text(), "0");
     assert_eq!(v.net_compaction.text(), "0");
     assert_eq!(v.gemini, None);
@@ -73,7 +77,11 @@ fn no_compaction_of_csrs_saves_a_measured_0_and_the_looks_still_cost() {
 
 #[test]
 fn a_tally_without_its_split_shows_the_split_as_unknown() {
-    let v = SessionValue::of(&json!({"by_csr": 1, "payback": 1000}), Log::default());
+    let v = SessionValue::of(
+        &json!({"by_csr": 1, "payback": 1000}),
+        Log::default(),
+        Some(Provider::Claude),
+    );
     assert_eq!(v.saved, Figure::UNKNOWN);
     assert_eq!(v.compaction_cost, Figure::UNKNOWN);
     assert_eq!(v.net_compaction.text(), "1k*");
@@ -84,8 +92,30 @@ fn a_tally_without_its_split_shows_the_split_as_unknown() {
 fn a_look_with_a_total_only_counts_at_input_price_as_an_estimate() {
     let log = Log::of(&[json!({"kind":"look","session":"s","tokens":4000})], "s");
     assert_eq!((log.claude, log.claude_lump), (4000., true));
-    let v = SessionValue::of(&Value::Null, log);
+    let v = SessionValue::of(&Value::Null, log, Some(Provider::Claude));
     assert_eq!(v.claude_looks.text(), "4k*");
+}
+
+#[test]
+fn codex_shows_only_neon_usage_with_token_counts() {
+    let reading = json!({"kind":"look","session":"codex:s","reader":"neon"});
+    let value = |reading| {
+        SessionValue::of(
+            &Value::Null,
+            Log::of(&[reading], "codex:s"),
+            Some(Provider::Codex),
+        )
+    };
+    assert_eq!(value(reading.clone()).gemini, None);
+    let mut reading = reading;
+    reading["usage"] = usage(100, 20, 30);
+    let measured = value(reading);
+    assert_eq!(measured.gemini, Some(150));
+    assert_eq!(measured.net_known(), Figure::UNKNOWN);
+    assert!(
+        measured.headline() == "CSR measured only Neon looks in Gemini tokens.",
+        "session value headline"
+    );
 }
 
 #[test]

@@ -1,200 +1,173 @@
----
-title: MCP Tools Reference
----
+# Choose an MCP tool and build its call
 
-16 tools available to Claude automatically via MCP. When the Bridge is on, the server lists five more (below).
+Check a tool’s fields, defaults and registration requirements. Use the transcript views to inspect a result.
 
-## Search Tools
+**Works in** Claude Code, Codex and agy with MCP registered. Bridge tools require Bridge consent.
+
+The server offers 16 core tools. Five more are available with the Bridge enabled. A separate opt-in tool measures prompt-hook transport. Send named JSON fields. Each signature identifies optional fields.
+
+## Search for earlier work
 
 ### csr_reflect_on_past
-Semantic search across all past conversations.
 
-| Param | Type | Default | Description |
-|-------|------|---------|-------------|
-| query | string | required | Search query |
-| limit | int | 5 | Max results (1-50) |
-| project | string | auto | Project filter. "all" for cross-project |
-| min_score | float | 0.3 | Minimum similarity (0-1) |
+`query: string` · optional `limit: integer`, `min_score: number`, `project: string`
+
+Search past conversations and reflections. The default limit is 5. Accepted limits are 0 through 500. The vector candidate threshold defaults to 0.3. Omit `project` for automatic scope, or pass `"all"` for cross-project recall.
 
 ### csr_quick_check
-Fast existence check — count + top match only, with measured abstention.
 
-The score floor is derived from probing topics that were never discussed
-against the full corpus. Below the floor the tool refuses rather than
-fabricates:
+`query: string` · optional `min_score: number`, `project: string`
 
-```xml
-<quick_search>
-  <found>false</found>
-  <count>0</count>
-  <best_rejected_score>0.31</best_rejected_score>
-  <floor>0.45</floor>
-</quick_search>
-```
-
-Every positive answer carries `<conversation_id>`, `<chunk_id>` and `<project>`
-of the evidence, so you can open it with `csr_transcript` or `csr_reflect_on_past`.
-
-When the query is, or holds, an exact identifier (a digit run of eight or more,
-a token such as `Bond-ZZHE87751` or `INV_2024_0007`, a UUID, a commit SHA),
-`<found>true</found>` means the identifier appears in the returned text, as a
-whole token. The answer then carries `<exact>true</exact>` and
-`<matched_identifiers>`. If no stored text holds it, the answer is
-`<found>false</found>` with `<exact>false</exact>`; a chunk that is only similar
-is listed under `<nearest_related>`, labelled as not containing the
-identifier. Restatements of your own question do not count as evidence.
-
-Scores in the weak band (0.45–0.62) are returned but carry an explicit
-warning — matches there are not distinguishable from never-discussed topics,
-so the preview is the evidence, not the score:
-
-```xml
-<relevance>weak</relevance>
-<warning>weak match — may be spurious. Scores in 0.45–0.62 are not
-distinguishable from topics that were never discussed. Read the preview
-before treating this as evidence the topic came up.</warning>
-```
+Check whether a topic appears in the corpus. The candidate threshold defaults to 0.3. The semantic path abstains below its 0.45 evidence floor. Positive results include a preview and identifiers for the conversation, chunk and project. In the weak score band (0.45 to 0.62), read the preview before drawing a conclusion. An exact-identifier query requires a whole-token match. When an identifier is present, the reply includes `exact` and `matched_identifiers`. If it is absent, `nearest_related` can contain a similar result even when `found` is false.
 
 ### search_by_recency
-Time-constrained search. Supports: "today", "last week", "last 3 months", etc.
 
-The header prints the exact UTC bounds that were searched. "last month" and
-"last week" are calendar periods: on 17 November, "last month" is 1 October up
-to 1 November, so a session from 2 November is outside it ("last 2 months" or
-"last 30 days" holds it). When the window holds nothing that clears the
-relevance floor, the answer says so and names the next wider window.
+`query: string` · optional `time_range: string`, `since: string`, `until: string`, `limit: integer`, `min_score: number`, `project: string`
+
+With no time arguments, search the last seven days through now. The limit defaults to 10 and the score threshold to 0.3. A named range such as `last month` uses calendar bounds. Supply dates, timestamps or relative expressions in `since` and `until` to narrow the range. The response prints the UTC bounds. An inverted window is rejected. An empty named window can include a hint for the next wider search.
 
 ### Result pages (csr_reflect_on_past)
-A row marked `<tier>weak</tier>` is a keyword-only hit, or a score under the
-relevance floor, that holds no identifier of your query. It keeps its place so
-paging holds; read it as a lead, not an answer. The first row is never marked.
-Rows are in ranked order (the vector, keyword and identifier channels fused by
-reciprocal rank, then reranked), and the score `s` of a row is its own
-similarity, so it need not fall from row to row; when it does not, the page's
-`<meta>` carries an `<order>` note. Identical text held by more than one
-conversation is shown once, and `<same-text-collapsed>` counts the copies left
-out (`CSR_NO_SAME_TEXT_COLLAPSE=1` shows them all). When copies of one text fill
-the first candidate window, the search reads one wider window (three times the
-first), so the page still fills with distinct rows that sit beyond the copies.
-When copies fill that window too, the page is short and its `<meta>` carries a
-`<short-page>` line saying distinct rows may sit beyond it. The pages of `csr_get_more`
-carry the same `<tier>weak</tier>` mark and the same `<weak-matches>` and
-`<order>` lines in their header; only the first row of the first page is
-exempt.
+
+Rows follow rank order. A row's similarity score can therefore exceed the score above it. The `<order>` note explains that case. A `<tier>weak</tier>` row needs corroboration. The first row on the first page is exempt from this marker.
+
+Identical text can be collapsed across conversations. Check `<same-text-collapsed>` for the count, and `<short-page>` when distinct rows may lie beyond the candidate window. `CSR_NO_SAME_TEXT_COLLAPSE=1` shows the copies. Use `csr_get_more` with the same query and scope to continue.
 
 ### csr_search_by_file
-Find conversations that discussed or modified a file. Uses 2-component matching (parent + filename).
 
-For code files with graph coverage, returns a per-symbol ledger with
-two-channel attribution — each symbol shows *how* its origin is known,
-never a guess:
+`file_path: string` · optional `limit: integer`, `project: string`. Default limit 10.
 
-```xml
-<symbol kind='function' name='rerank_pool'
-        attribution='transcript:bb1688ad + git:7dd95a7b'
-        body_hash='a469aec4' lines='158-193'/>
-<symbol kind='function' name='blend'
-        attribution='git:33559079' .../>
-```
-
-`transcript:` = earliest recorded change event naming the symbol;
-`git:` = the introducing commit from `git log -L` over the symbol's span.
-Channels that disagree by more than 48h are shown labeled, never merged.
-Symbols with no evidence in either channel render `unattributed` — they do
-not inherit their file's first toucher.
-
-In v10.1 the tool also appends a `<code_map>` section from the live code map (no new tool; there are still 16). For each matching path (an absolute path by its worktree, else an exact repo-relative path, else a suffix on a `/` boundary, at most 10) it lists the worktrees holding the file, grouped by blob (`same blob in main, a; differs in b (dirty)`), plus the definitions in the blob most worktrees share. When no conversation touched the file, it says so and the map is the answer. The section is at most 1,500 bytes and read-only. `CSR_NO_CODEMAP=1` removes it.
+Find recorded work on a file. Where attribution exists, the symbol ledger labels the earliest recorded edit and the introducing Git commit separately. Missing origin evidence is marked `unattributed`. The optional `<code_map>` section groups matching worktrees by blob and can supply definitions even when there is no conversation history. `CSR_NO_CODEMAP=1` disables that section.
 
 ### csr_search_by_concept
-Theme-based cross-project search. E.g., "security patterns", "error handling".
+
+`concept: string` · optional `limit: integer`, `project: string`, `include_files: boolean`. Default limit 10. Search for work related to a theme. The handler accepts `include_files` and does not use it to change the result.
 
 ### csr_search_insights
-Aggregated patterns from search results.
+
+`query: string` · optional `project: string`. Return aggregated patterns from matching work.
 
 ### csr_get_more
-Pagination for additional results.
+
+`query: string` · optional `offset: integer`, `limit: integer`, `min_score: number`, `project: string`. Defaults are offset 3, limit 3 and minimum score 0.3. Set the offset to the number of rows you have already requested. Offset and limit each accept 0 through 500.
 
 ### csr_code_graph
-Conversation-provenance code graph. Query which conversations touched a function or file — AST anchors link code symbols to the sessions that shaped them.
 
-Every edge and origin claim is evidence-labeled: call/import
-edges resolve only through recorded witnesses (or state why they cannot —
-`external`, `method-dispatched`, `stale`, `local`), symbol origins come from
-the two-channel attribution described under `csr_search_by_file`, and the
-system abstains visibly (`unattributed`, `unverified:`) instead of guessing.
+Optional `symbol: string`, `file: string`, `mode: string`, `depth: integer`, `limit: integer`. Supply at least one of `symbol` and `file`. The default mode is `neighbors`, with `callers` and `callees` also available. The limit defaults to 20. Traversal is one hop. The handler reserves `depth` for future use.
 
-In v10.1 the tool also appends a `<code_map>` section with the map's definitions of the exact symbol name. When the conversation graph does not know the symbol, the answer comes from the map. The map holds definitions, not call edges, and the answer says so: callers and callees are not in it. The section is at most 1,500 bytes and read-only. `CSR_NO_CODEMAP=1` removes it.
+Edges and origins carry evidence labels. A code-map definition can establish that a symbol exists even when no call edge or originating session is known.
 
-## Activity Tools
+## Inspect activity and read turns
 
 ### get_recent_work
-"What did we work on?" — grouped by day and project.
+
+Optional `limit: integer`, `project: string`, `group_by: string`, `include_reflections: boolean`. Read recent indexed activity. The default limit is 10 and the default grouping is `conversation`. Use `day` for daily totals and a project list. Other grouping strings, including `session`, use conversation groups. The handler ignores `include_reflections`.
 
 ### get_timeline
-Day-by-day activity timeline with statistics.
+
+Optional `time_range: string`, `project: string`, `granularity: string`, `include_stats: boolean`. The default window is `last week`, in `day` buckets. Granularity accepts `hour`, `day`, `week` and `month`. The handler ignores `include_stats`.
 
 ### get_full_conversation
-Retrieve complete JSONL conversation by ID.
+
+`conversation_id: string` · optional `project: string`. Use a conversation ID from a search result. The project can narrow the file lookup. If only indexed chunks survive, the response labels the reconstruction as lossy. Use `csr_transcript` for bounded reads.
 
 ### get_session_learnings
-Iteration-level memory for Ralph loops.
+
+`session_id: string` · optional `limit: integer`. Read iteration learnings for that session. The limit defaults to 50.
 
 ### csr_transcript
 
-Structured facts from one Claude Code session transcript, without a hand-rolled `jq` or Python parser. Pick a `view`: `stats`, `prompts`, `tools`, `files`, `errors`, `slice` or `grep`. Every view shows its turn numbers, so a follow-up `slice` can zoom in. Large results end with a truncation marker and a `turns` hint to resume. The `prompts` view shows only turns you typed unless you pass `include_system: true`. Read-only.
+Required strings are `session` and `view`. Use a session ID or a JSONL path. The reader checks the source and its scrubbed mirror. When both are gone, an exact ID or a unique prefix of at least eight characters can recover partial text from indexed chunks. A reconstruction is labeled and can omit turns.
 
-```python
-csr_transcript(session="a1b2c3d4", view="grep", grep="migration")
-```
+| View | What you can read |
+|---|---|
+| `receipt` | The last compaction's source turns, with slice calls for recent requests, edits and errors. |
+| `stats` | Session counts and transcript statistics. |
+| `prompts` | User prompts. By default it hides harness messages and queued duplicates. |
+| `yourasks` | Requests attributed to the person. |
+| `tools`, `files` | Tool activity or files touched. An optional tool-name filter narrows either view. |
+| `errors` | Recorded errors with turn references. |
+| `slice` | Turn text and tool payloads in an inclusive turn range, or the last N turns. |
+| `grep` | Turns matching the regular expression in `grep`. |
 
-## Storage Tools
+| Optional field | Type | Effect when supplied |
+|---|---|---|
+| `project` | string | Filter the project directory for ID lookup. An explicit path takes precedence. |
+| `role` | string | Filter to `user`, `assistant`, `system` or `all`. Default `all`. |
+| `turns`, `last` | string, integer | For example, `"40..52"` or `"40.."`. An explicit range takes precedence over `last` in a slice. |
+| `grep`, `tool` | string | Match turn text by regex or filter tools/files by tool name. |
+| `json` | boolean | Emit structured JSON. Default false. |
+| `budget_chars` | integer | Limit the response in characters. Default 30,000. MCP caps it at 40,000. |
+| `result_chars` | integer | Slice display budget for turn text and each tool input or result. Default 4,000, maximum 200,000. |
+| `offset` | integer | Character offset into the first turn of a slice. Default 0. |
+| `include_system` | boolean | Include non-human prompt rows or show queued transport echoes in a slice. Default false. |
+| `sidechains` | boolean | Reserved. Passing true returns an error. |
+
+For example, call `csr_transcript` with `{"session":"a1b2c3d4","view":"grep","grep":"migration"}`. To continue a truncated slice, reuse the returned `resume_turns` and `resume_offset` as `turns` and `offset`, or follow the text reply's next call.
+
+## Store or resolve a finding
 
 ### csr_why
 
-Provenance chain — why does this code or decision exist. Reinstatement recall: seed search, blended second hop through the code graph and episode chains.
-
-```python
-csr_why("why does the rerank scaffold demotion exist")
-```
+`query: string` · optional `project: string`, `limit: integer`. Trace evidence for a decision through search, code and episode links. The default limit is 10. After page validation, the handler clamps it to 1 through 50.
 
 ### csr_resolve
 
-Record a verified verdict about chunks surfaced in search results: `resolved`, `still_open`, or `regressed`. Append-only ledger — future searches annotate these chunks and demote resolved ones within the page; a `regressed` verdict re-opens them. Use after verifying a recalled item against the repo or real world. Pass chunk ids from the `<id>` tags in search results.
-
-```python
-csr_resolve(chunk_ids=["..."], status="resolved", evidence="shipped vc75, verified in app.json")
-```
+`chunk_ids: string[]`, `status: string`, `evidence: string` · optional `claim: string`. Use chunk IDs from the result's `<id>` fields. Give the verification evidence and one status: `resolved`, `still_open` or `regressed`. The verdict covers the entire chunk. Use `still_open` if any claim remains unresolved. Only a user confirmation matching the submitted verdict can change ranking, annotations or the Settled recap. Other responses are recorded as agent observations. A confirmed `regressed` verdict reopens the chunk.
 
 ### store_reflection
-Store insights for future retrieval. Embedded and indexed immediately.
 
-## Tool Selection Guide
+`content: string` · optional `tags: string[]`. Tags default to an empty list. The tool embeds and indexes a stored insight. For content over 2,000 UTF-8 bytes, clients that support confirmation can decline or cancel the write. It can return “Reflection not stored” when the vector service is unavailable. Check the reply before relying on the write.
 
-| I want to... | Use |
-|--------------|-----|
-| Find past conversations | `csr_reflect_on_past` |
-| Check if we discussed X | `csr_quick_check` |
-| Recent activity | `get_recent_work` |
-| File-specific search | `csr_search_by_file` |
-| Cross-project concepts | `csr_search_by_concept` |
-| Which sessions shaped this function | `csr_code_graph` |
-| Save a decision | `store_reflection` |
+## Which tool fits the question?
 
-## Bridge tools
+| Reader task | Tool |
+|---|---|
+| See recent activity or activity over time | `get_recent_work` or `get_timeline` |
+| Find related concepts or aggregate patterns | `csr_search_by_concept` or `csr_search_insights` |
+| Save a decision for future recall | `store_reflection` |
+| Find work on a topic or check a remembered identifier | `csr_reflect_on_past` or `csr_quick_check` |
+| Open the supporting turns for a hit | `csr_transcript` |
+| Find the sessions behind a change | `csr_search_by_file` or `csr_code_graph` |
+| Record what you verified about a result | `csr_resolve` |
 
-Listed only when the Bridge is on and `CSR_NO_BRIDGE` is not set, when the MCP server starts. The caller's identity comes from the agent's process, never from a tool argument.
+### csr_hook_prompt
+
+Opt-in measurement tool. Only `CSR_MCP_HOOK_TOOL=1` enables it. Required strings are `prompt`, `session_id` and `cwd` (absolute working directory). The optional string `prompt_id` identifies the host prompt. It runs the prompt-hook request through MCP.
+
+## Work with a Bridge room
+
+The server checks Bridge consent when listing tools and dispatching calls. A client can cache an older tool list. The Bridge binds the caller to its session and room. These five tools take no caller-identity argument.
 
 ### csr_bridge_publish
-Publish a note (decision, file_changed, blocker, task, waiting_on, context_state, ask or answer) to the other sessions in the same git repository. Secrets are redacted first.
+
+Required strings are `kind` and `summary`. Kinds are `decision`, `file_changed`, `blocker`, `task`, `waiting_on`, `context_state`, `ask` and `answer`. Summaries fit in 240 UTF-8 bytes.
+
+| Optional field | Type | Use |
+|---|---|---|
+| `data` | object | Structured fields. Defaults to an empty object. |
+| `to`, `wake` | string, boolean | Address a session. Request `wake: true` only on the owner's instruction. Wake requires a recipient and checks its idle pane. |
+| `body`, `body_kind` | string | Attach up to 64 KiB of sanitized text. Body kind defaults to `transcript`. Other kinds are `diff`, `file` and `tool_output`. |
+| `caused_by`, `event_key` | string | Link a parent item or supply a stable key for retrying a publish. |
+| `ttl_secs` | number | Request an expiry in seconds, subject to the kind's retention policy. |
 
 ### csr_bridge_pull
-Read the room's notes. A list covers the last 24 hours unless you pass `since`, `before` or `thread`. Pass `id` to read one note and its body in pages; `next_offset` continues.
+
+All arguments are optional. With `id: string`, read one item and its body. Use `offset: integer` (default 0) and the returned `next_offset` for byte paging.
+
+For a list, use `kinds: string[]`, `limit: integer` (default 20, clamped to 1 through 50), `since_seq: integer`, `since: number` (inclusive Unix seconds), `before: number` (exclusive Unix seconds), or `thread: string`. Lists normally cover the last 24 hours. A task-only list or an explicit time or thread filter opens history. A task-only history request without time or thread filters starts at sequence 0 if `since_seq` is omitted. Resume with `next_since_seq`.
 
 ### csr_bridge_ack
-Mark one or more notes as read, for the other sessions and the pane.
+
+`ids: string[]`. Acknowledge one or more item IDs for the bound caller. Other sessions and the pane can see that acknowledgment.
 
 ### csr_bridge_mute
-Mute or unmute deliveries to this session. A mute clears the waiting notes, so an unmute brings no burst.
+
+Optional `muted: boolean`, `minutes: number`. Read recent room items with `csr_bridge_pull` before muting. The default is to mute indefinitely. A positive duration limits the mute. Muting clears waiting deliveries. Pass `muted: false` to resume new deliveries.
 
 ### csr_bridge_take_lead
-Make this session the room's lead. It checks the room and the weekly limits, then returns the newest ask, live runs and open questions. `force` is for an explicit "take lead anyway".
+
+Optional `force: boolean`, default false. First check the current lead with `csr-engine companion bridge team`. Taking the lead checks eligibility, transfers live worker routing to your session and returns the handoff. Use `force: true` only when the owner explicitly requests an override of the active lead.
+
+## Where to go next
+
+- [Try a read-back](#/docs/recovery) to use a receipt to read the original turns.

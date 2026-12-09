@@ -122,17 +122,18 @@ pub fn send_text(agent: Option<&str>, text: &str) -> bool {
     agent.is_some_and(|a| herdr(&["pane", "send-text", a, &one_line(text, 4000)]).is_some())
 }
 pub fn claude_in_front(agent: &str) -> bool {
-    agent_in_front(agent, |exe| {
-        Path::new(exe).file_name().is_some_and(|s| s == "claude")
+    process_info(agent).is_some_and(|info| {
+        foreground_matches(&info, |exe| {
+            Path::new(exe).file_name().is_some_and(|s| s == "claude")
+        })
     })
 }
 
-fn agent_in_front(agent: &str, matches_executable: impl Fn(&str) -> bool) -> bool {
-    let Some(info) = herdr(&["pane", "process-info", "--pane", agent])
-        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-    else {
-        return false;
-    };
+fn process_info(agent: &str) -> Option<Value> {
+    herdr(&["pane", "process-info", "--pane", agent]).and_then(|s| serde_json::from_str(&s).ok())
+}
+
+fn foreground_matches(info: &Value, matches_executable: impl Fn(&str) -> bool) -> bool {
     let p = &info["result"]["process_info"];
     array(&p["foreground_processes"])
         .iter()
@@ -144,18 +145,32 @@ fn agent_in_front(agent: &str, matches_executable: impl Fn(&str) -> bool) -> boo
         })
 }
 pub fn send_draft(agent: Option<&str>, text: &str, named: Option<&str>) -> bool {
-    send_draft_to(agent, text, named, claude_in_front)
+    send_draft_for(
+        agent,
+        text,
+        named,
+        crate::bridge::item::Provider::Claude,
+        None,
+    )
 }
 
-pub(super) fn send_bridge_draft(
-    agent: &str,
+pub(crate) fn send_draft_for(
+    agent: Option<&str>,
     text: &str,
     named: Option<&str>,
     provider: crate::bridge::item::Provider,
+    session: Option<(&Paths, &str)>,
 ) -> bool {
-    send_draft_to(Some(agent), text, named, |agent| {
-        agent_in_front(agent, |exe| {
+    send_draft_to(agent, text, named, |agent| {
+        let Some(info) = process_info(agent) else {
+            return false;
+        };
+        foreground_matches(&info, |exe| {
             crate::bridge::scope::provider_of_comm(exe) == Some(provider)
+        }) && session.is_none_or(|(paths, sid)| {
+            session_from_process(paths, &info, || pane_record(agent, &herdr))
+                .moved_from(sid)
+                .is_none()
         })
     })
 }
@@ -204,7 +219,30 @@ pub fn attached_session_with(
 ) -> Option<String> {
     let info: Value =
         serde_json::from_str(&call(&["pane", "process-info", "--pane", agent])?).ok()?;
-    let args = foreground_args(&info)?;
+    attached_job(paths, &info, || {
+        reported_id(&pane_record(agent, call)).map(str::to_owned)
+    })
+}
+
+fn pane_record(agent: &str, call: &dyn Fn(&[&str]) -> Option<String>) -> Value {
+    call(&["pane", "get", agent])
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .unwrap_or_default()
+}
+
+fn reported_id(record: &Value) -> Option<&str> {
+    let shown = &record["result"]["pane"]["agent_session"];
+    (shown["kind"] == "id")
+        .then(|| shown["value"].as_str())
+        .flatten()
+}
+
+fn attached_job(
+    paths: &Paths,
+    info: &Value,
+    reported: impl FnOnce() -> Option<String>,
+) -> Option<String> {
+    let args = foreground_args(info)?;
     if args.len() < 2 || Path::new(string(&args[0])).file_name()? != "claude" {
         return None;
     }
@@ -215,12 +253,7 @@ pub fn attached_session_with(
             .find(|s| !s.starts_with('-'))?
             .to_owned()
     } else if args[1] == "agents" {
-        let v: Value = serde_json::from_str(&call(&["pane", "get", agent])?).ok()?;
-        let shown = &v["result"]["pane"]["agent_session"];
-        if shown["kind"] != "id" {
-            return None;
-        }
-        string(&shown["value"]).to_owned()
+        reported()?
     } else {
         return None;
     };
@@ -253,10 +286,9 @@ pub fn current_session_with(
     if let Some(job) = attached_session_with(paths, agent, call) {
         return Some(job);
     }
-    let v: Value = serde_json::from_str(&call(&["pane", "get", agent])?).ok()?;
-    let shown = &v["result"]["pane"]["agent_session"];
-    let sid = string(&shown["value"]);
-    (shown["kind"] == "id" && super::paths::valid_id(sid)).then(|| sid.to_owned())
+    reported_id(&pane_record(agent, call))
+        .filter(|sid| super::paths::valid_id(sid))
+        .map(str::to_owned)
 }
 /// What herdr says of the session an agent pane runs.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -268,6 +300,20 @@ pub enum Session {
     /// A call failed or the answer was not one: nothing is known.
     Unknown,
 }
+impl Session {
+    pub(super) fn moved_from(self, sid: &str) -> Option<String> {
+        match self {
+            Self::Id(next)
+                if next != sid
+                    && super::paths::vendor_session(sid).is_none_or(|(_, id)| next != id) =>
+            {
+                Some(next)
+            }
+            _ => None,
+        }
+    }
+}
+
 /// `current_session` told from "there is none": a failed call or an answer that is not an
 /// answer is `Unknown`, and only a pane herdr showed without any session is `Absent`.
 pub fn session_state(paths: &Paths, agent: &str) -> Session {
@@ -279,52 +325,34 @@ pub fn session_state_with(
     agent: &str,
     call: &dyn Fn(&[&str]) -> Option<String>,
 ) -> Session {
-    let failed = std::cell::Cell::new(false);
-    let vendor = std::cell::Cell::new(None);
-    let tracked = |args: &[&str]| {
-        let said = call(args);
-        if args.starts_with(&["pane", "process-info"]) {
-            if let Some(info) = said.as_deref().and_then(|s| serde_json::from_str(s).ok()) {
-                vendor.set(
-                    foreground_args(&info)
-                        .and_then(|a| a.first())
-                        .and_then(Value::as_str)
-                        .and_then(|exe| match Path::new(exe).file_name()?.to_str()? {
-                            "codex" => Some("codex"),
-                            "agy" => Some("agy"),
-                            _ => None,
-                        }),
-                );
-            }
-        }
-        failed.set(failed.get() || said.is_none());
-        said
+    let Some(said) = call(&["pane", "process-info", "--pane", agent]) else {
+        return Session::Unknown;
     };
-    if let Some(job) = attached_session_with(paths, agent, &tracked) {
+    let info = serde_json::from_str(&said).unwrap_or_default();
+    session_from_process(paths, &info, || pane_record(agent, call))
+}
+
+fn session_from_process(paths: &Paths, info: &Value, get: impl FnOnce() -> Value) -> Session {
+    let record = std::cell::LazyCell::new(get);
+    if let Some(job) = attached_job(paths, info, || reported_id(&record).map(str::to_owned)) {
         return Session::Id(job);
     }
-    if failed.get() {
-        return Session::Unknown;
-    }
-    let Some(said) = tracked(&["pane", "get", agent]) else {
-        return Session::Unknown;
-    };
-    let Ok(v) = serde_json::from_str::<Value>(&said) else {
-        return Session::Unknown;
-    };
-    let pane = &v["result"]["pane"];
+    let vendor = foreground_args(info)
+        .and_then(|a| a.first())
+        .and_then(Value::as_str)
+        .and_then(|exe| match Path::new(exe).file_name()?.to_str()? {
+            "codex" => Some("codex"),
+            "agy" => Some("agy"),
+            _ => None,
+        });
+    let pane = &record["result"]["pane"];
     if !pane.is_object() {
         return Session::Unknown;
     }
     let shown = &pane["agent_session"];
-    let sid = string(&shown["value"]);
-    if shown["kind"] == "id" && super::paths::valid_id(sid) {
-        Session::Id(
-            vendor
-                .get()
-                .map_or_else(|| sid.to_owned(), |provider| format!("{provider}:{sid}")),
-        )
-    } else if vendor.get().is_some() {
+    if let Some(sid) = reported_id(&record).filter(|sid| super::paths::valid_id(sid)) {
+        Session::Id(vendor.map_or_else(|| sid.to_owned(), |provider| format!("{provider}:{sid}")))
+    } else if vendor.is_some() {
         Session::Unknown
     } else if !shown.is_object() || !shown["kind"].is_string() {
         Session::Absent

@@ -11,7 +11,7 @@ use super::{
     theme::{self, Theme, Tokens, ICON_GAP, S1, S2, S3, S4, S5},
 };
 use crate::companion::{
-    agents, array, dreams, masthead, num, pyfmt::short, string, value::InstrumentCost,
+    agents, array, dreams, masthead, num, pyfmt::short, string, value::InstrumentCost, vendor_copy,
 };
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -339,7 +339,8 @@ impl Composition {
                 .0
                 .is_none_or(|n| n <= 0.)
                 && array(&s["main"]).is_empty()
-                && array(&s["prompts"]).is_empty();
+                && array(&s["prompts"]).is_empty()
+                && !vendor_copy::has_vendor_activity(s);
         let offer = dreams::offered(data);
         let state = if !top.is_null() {
             Batch::Ready
@@ -376,7 +377,7 @@ impl Composition {
                         string(&d["line"]),
                         d["answer"]
                             .as_str()
-                            .map(|a| format!(" · {}", dreams::answer_word(a)))
+                            .map(|a| format!(" · {}", vendor_copy::session_answer_word(s, a)))
                             .unwrap_or_default()
                     ),
                 )
@@ -761,15 +762,15 @@ impl Composition {
         self.time_labels(open).hash(&mut sink.0);
         sink.0.finish()
     }
-    /// The first moment after `now` that something drawn changes with no new data: a minute
-    /// edge of an age on screen, the cache ring's minute, the compaction's ten seconds, an agent
-    /// turning stalled, a notice leaving, a quota passing its reset or its pace, midnight.
+    /// The next time a visible fact needs a redraw, including an open sheet's Git read.
     pub fn next_change_at(&self, open: Open) -> Option<f64> {
         /// A deadline lands a hair after the edge so the label has changed when it is checked.
         const EDGE: f64 = 0.01;
         let now = self.now;
         let minute = |at: f64| at + 60. * (((now - at).max(0.) / 60.).floor() + 1.);
-        let mut due: Vec<f64> = vec![];
+        let mut due: Vec<f64> = crate::companion::stands::commit_deadline(self, open)
+            .into_iter()
+            .collect();
         super::bridge_card::deadlines(
             &self.bridge,
             self.figure["ctx"]["observed_at"].as_f64(),
@@ -873,14 +874,6 @@ fn next_midnight(now: f64) -> f64 {
         .map_or(now + 3600., |t| t.timestamp() as f64)
 }
 
-/// What CSR can do here: the sell lines under an empty session or the dreams-off offer.
-fn sells() -> [&'static str; 3] {
-    [
-        "Ask about past work. CSR finds it.",
-        "Code changed? CSR warns Claude.",
-        "CSR keeps the threads you dropped.",
-    ]
-}
 /// The colour a timeline kind wears: its icon, its band and its left rule.
 fn river_color(kind: RiverKind, t: &Tokens) -> Rgba {
     match kind {
@@ -1397,7 +1390,7 @@ pub const SHOULD_BE_KINDS: [(&str, &str); 9] = [
     ("", "tool"),
 ];
 /// The short label a should-be item carries on its row.
-pub(super) fn should_be_kind(item: &Value) -> &'static str {
+pub(crate) fn should_be_kind(item: &Value) -> &'static str {
     let kind = string(&item["kind"]);
     SHOULD_BE_KINDS
         .iter()
@@ -1406,24 +1399,11 @@ pub(super) fn should_be_kind(item: &Value) -> &'static str {
 }
 /// One observation row as the plain-text pane writes it.
 pub fn observation_text(item: &Value, should: bool) -> String {
-    // The "Same page?" card's words stand on their own: their turns are in its popup.
-    if item["same_page"] == true {
-        return string(&item["line"]).to_owned();
-    }
-    format!(
-        "{}{} · {}",
-        if should {
-            format!("{}: ", should_be_kind(item))
-        } else {
-            String::new()
-        },
-        string(&item["line"]),
-        evidence_receipt(item)
-    )
+    vendor_copy::observation_text_for(item, should, crate::bridge::item::Provider::Claude)
 }
 /// The label an observation row carries for its evidence: the turn numbers the dreamer cited
 /// ("Turn 12: ...", "Turns 4 and 12: ..."), or "evidence" when it only quoted.
-pub(super) fn evidence_receipt(item: &Value) -> String {
+pub(crate) fn evidence_receipt(item: &Value) -> String {
     let turns = cited_turns(string(&item["evidence"]));
     if turns.is_empty() {
         "evidence".into()
@@ -1595,14 +1575,7 @@ fn payback(g: &Value) -> String {
     line
 }
 pub fn footer(c: &Composition) -> String {
-    format!(
-        "{}l changes  t threads  i figure  b theme  q close",
-        if c.dream.queue.is_empty() {
-            ""
-        } else {
-            "d queue  "
-        }
-    )
+    vendor_copy::instrument_footer(c)
 }
 /// The last first row the open popup can show as text, with a row left for the keys.
 pub fn text_popup_max(c: &Composition, cols: usize, rows: usize, open: Open) -> usize {
@@ -1869,7 +1842,7 @@ fn assemble(
             out.extend(wrap(&if title == LOST_TITLE {
                 string(&item["text"]).to_owned()
             } else {
-                observation_text(item, should)
+                vendor_copy::obs_text(c, item, should)
             }));
         }
     }
@@ -1906,8 +1879,8 @@ fn assemble(
         }
         history_insert = Some(out.len());
     } else if c.empty_session || c.offer {
-        for line in sells() {
-            out.extend(wrap(line));
+        for line in vendor_copy::composition_sells(c) {
+            out.extend(wrap(&line));
         }
         if c.empty_session {
             pitch_insert = Some(out.len());
@@ -4370,7 +4343,7 @@ pub fn draw(
         cards.push(CardRegion::new(title_text, y, h, shown));
         panel(&mut canvas, y, h, t);
         // The "Same page?" card's mark is its sprite, a little taller than its title.
-        let title_x = if same_page {
+        let title_x = if same_page && vendor_copy::is_claude(c) {
             let tall = f.cap(row_title) * 1.5;
             let center = y + P + f.cap(row_title) / 2.;
             let mood = crate::companion::same_page::mood_of(&items[0]);
@@ -4507,7 +4480,7 @@ pub fn draw(
                 .take(shown)
                 .map(|item| {
                     f.width(
-                        should_be_kind(item),
+                        vendor_copy::composition_should_be_kind(c, item),
                         sans(theme::row_caption_size(), t.medium),
                     )
                 })
@@ -4534,7 +4507,7 @@ pub fn draw(
                 label(
                     &mut canvas,
                     f,
-                    should_be_kind(item),
+                    vendor_copy::composition_should_be_kind(c, item),
                     IX,
                     base,
                     theme::row_caption_size(),
@@ -5201,7 +5174,8 @@ pub fn draw(
                 ),
             ];
             let sell_lines = if accordion { 1 } else { features.len() };
-            for (line, (icon, caption_text)) in sells().iter().zip(features).take(sell_lines) {
+            let sells = vendor_copy::composition_sells(c);
+            for (line, (icon, caption_text)) in sells.iter().zip(features).take(sell_lines) {
                 let base = cursor + f.cap(body);
                 canvas.icon(f, icon, IX, base, 14., theme::BODY_SIZE, t.mint);
                 let x = IX + 14. + ICON_GAP;

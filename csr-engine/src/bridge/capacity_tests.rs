@@ -59,9 +59,12 @@ fn the_line_names_the_plan_agy_and_the_api_credit() {
     let keep = keep(Some(84.), Some(0.82));
     let api = lanes(200., 0.);
     let c = read(keep.path(), Some(api.path()), None);
-    assert_eq!(
-        c.line().as_deref(),
-        Some("Claude models: plan 16% · agy 82% · API $200")
+    assert!(
+        c.line().as_deref()
+            == Some(
+                "Left: Claude plan 16% · agy Claude/GPT 82% · agy Gemini ? · Codex ? · API $200"
+            ),
+        "room capacity display"
     );
     assert!(!c.api.console);
 }
@@ -70,9 +73,10 @@ fn the_line_names_the_plan_agy_and_the_api_credit() {
 fn an_unread_source_says_a_question_mark_and_nothing_read_says_nothing() {
     let keep = keep(Some(50.), None);
     let c = read(keep.path(), None, None);
-    assert_eq!(
-        c.line().as_deref(),
-        Some("Claude models: plan 50% · agy ? · API ?")
+    assert!(
+        c.line().as_deref()
+            == Some("Left: Claude plan 50% · agy Claude/GPT ? · agy Gemini ? · Codex ? · API ?"),
+        "room capacity display"
     );
     let empty = tempfile::tempdir().unwrap();
     assert_eq!(read(empty.path(), None, None).line(), None);
@@ -124,7 +128,9 @@ fn a_low_plan_names_agy_and_the_api_lane_before_another_vendor() {
     assert!(agy < lane);
     assert!(!advice.contains("Codex"));
     let words = c.words().unwrap();
-    assert!(words.starts_with("Claude models: plan 5% · agy 82% · API $200. Claude plan is low"));
+    assert!(words.starts_with(
+        "Left: Claude plan 5% · agy Claude/GPT 82% · agy Gemini ? · Codex ? · API $200. Claude plan is low"
+    ));
 }
 
 #[test]
@@ -285,4 +291,67 @@ fn dollars_are_whole_when_whole() {
     assert_eq!(dollars(18.42), "$18.42");
     assert_eq!(dollars(5.5), "$5.50");
     assert_eq!(dollars(-3.2), "-$3.20");
+}
+
+#[test]
+fn all_five_pools_read_left_and_json_stays_unchanged() {
+    let dir = tempfile::tempdir().unwrap();
+    let history = format!(
+        "{{\"kind\":\"seven_day\",\"at\":{},\"used\":8,\"resets\":{}}}\n\
+         {{\"kind\":\"codex:weekly\",\"at\":{},\"used\":69,\"resets\":{}}}\n",
+        NOW - 10.,
+        NOW + 86_400.,
+        NOW - 10.,
+        NOW + 86_400.,
+    );
+    std::fs::write(dir.path().join("usage-history.jsonl"), history).unwrap();
+    let agy = serde_json::json!({
+        "at": NOW - 10.,
+        "groups": [
+            {"name": "Claude and GPT models", "buckets": [{"window": "weekly", "left": 0.82, "resets": NOW + 86_400.}]},
+            {"name": "Gemini Models", "buckets": [{"window": "weekly", "left": 0.88, "resets": NOW + 86_400.}]}
+        ]
+    });
+    std::fs::write(dir.path().join("agy-usage.json"), agy.to_string()).unwrap();
+    let api = lanes(23.80, 0.);
+    let c = read(dir.path(), Some(api.path()), None);
+    assert!(c.line().as_deref() == Some(
+            "Left: Claude plan 92% · agy Claude/GPT 82% · agy Gemini 88% · Codex 31% · API $23.80"
+        ), "room capacity display");
+    assert!(
+        c.pane_line().as_deref() == Some("Left: plan 92 · agyC 82 · agyG 88 · Cx 31 · API $23.80"),
+        "room capacity display"
+    );
+    let json = serde_json::to_value(c).unwrap();
+    let mut keys: Vec<&str> = json
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    assert!(keys == ["agy", "api", "plan"], "room capacity display");
+}
+
+#[test]
+fn used_messages_normalize_to_left_without_changing_already_left_ones() {
+    assert_eq!(
+        gates::normalize_used_to_left("codex: 69% of 7d window used; resets Wed"),
+        "codex: 31% left; resets Wed"
+    );
+    assert_eq!(gates::normalize_used_to_left("69% used"), "31% left");
+    assert_eq!(gates::normalize_used_to_left("≈69% used"), "≈31% left");
+    assert_eq!(
+        gates::normalize_used_to_left("réservé 69% used"),
+        "réservé 31% left"
+    );
+    assert_eq!(gates::normalize_used_to_left("à69% used"), "à31% left");
+    assert_eq!(
+        gates::normalize_used_to_left("40% left (60% used)"),
+        "40% left (60% used)"
+    );
+    assert_eq!(
+        super::super::lead::report::percent_left("69% used"),
+        Some(31.0)
+    );
 }

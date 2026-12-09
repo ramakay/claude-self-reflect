@@ -60,6 +60,7 @@ max_live = 1"#,
             &lane,
             Provider::Agy,
             "claude-sonnet-5-5-medium",
+            &[],
         )
         .unwrap();
     let mut child = Sleeper::new();

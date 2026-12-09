@@ -381,26 +381,6 @@ impl VectorClient {
         Ok(reply)
     }
 
-    #[cfg(unix)]
-    fn send_reply(&self, request: &[u8], deadline: Instant) -> Result<Reply> {
-        let mut stream = connect_by(&self.socket, deadline)
-            .with_context(|| format!("connecting {}", self.socket.display()))?;
-        let mut frame = Vec::with_capacity(4 + request.len());
-        frame.extend_from_slice(&(request.len() as u32).to_be_bytes());
-        frame.extend_from_slice(request);
-        write_by(&mut stream, deadline, &frame).context("writing request")?;
-        let mut header = [0u8; 4];
-        read_by(&mut stream, deadline, &mut header).context("reading reply")?;
-        let size = u32::from_be_bytes(header) as usize;
-        if size > MAX_FRAME {
-            bail!("reply of {size} bytes exceeds the frame cap");
-        }
-        let mut body = vec![0; size];
-        read_by(&mut stream, deadline, &mut body).context("reading reply")?;
-        let response: Response = serde_json::from_slice(&body)?;
-        response.for_database(&self.database)
-    }
-
     #[cfg(not(unix))]
     fn send_reply(&self, _request: &[u8], _deadline: Instant) -> Result<Reply> {
         bail!("no vector socket on this platform")
@@ -414,6 +394,10 @@ impl VectorClient {
         }
     }
 }
+
+#[cfg(unix)]
+#[path = "vector_ipc_client_io.rs"]
+mod client_io;
 
 /// Connect without blocking past `deadline` (a listener whose backlog is
 /// full would otherwise hold a blocking connect).
@@ -1094,6 +1078,7 @@ fn spawn_for_daemon_with(
                     return;
                 }
             };
+            let activity = search.read().await.keepwarm.clone();
             let waiting = Arc::new(Semaphore::new(WAITING_CONNECTIONS));
             while !shutdown.load(Ordering::SeqCst) {
                 let accepted = tokio::select! {
@@ -1121,6 +1106,7 @@ fn spawn_for_daemon_with(
                         .and_then(|mut stream| stream.write_all(&frame));
                     continue;
                 };
+                let activity = activity.clone();
                 let (embeddings, search) = (embeddings.clone(), search.clone());
                 let data_dir = data_dir.clone();
                 let (database, nudge, slots, rerank) = (
@@ -1130,10 +1116,7 @@ fn spawn_for_daemon_with(
                     rerank.clone(),
                 );
                 tokio::spawn(async move {
-                    // Admission before anything is read or allocated: at most
-                    // SERVER_SLOTS requests are buffered or computing, and a
-                    // slot is held until its blocking work has finished, not
-                    // just until this connection gives up waiting for it.
+                    // Hold admission through blocking work, even after a client timeout.
                     let Ok(Ok(slot)) =
                         tokio::time::timeout(serve_timeout, slots.acquire_owned()).await
                     else {
@@ -1144,6 +1127,7 @@ fn spawn_for_daemon_with(
                         serve_timeout,
                         serve_one(
                             stream, embeddings, search, database, data_dir, nudge, slot, rerank,
+                            activity,
                         ),
                     )
                     .await;
@@ -1168,6 +1152,7 @@ async fn serve_one(
     nudge: Arc<Notify>,
     slot: tokio::sync::OwnedSemaphorePermit,
     rerank: RerankGate,
+    activity: Option<crate::index_gen::keepwarm::Activity>,
 ) -> Option<()> {
     let size = stream.read_u32().await.ok()? as usize;
     if size > MAX_FRAME {
@@ -1181,14 +1166,13 @@ async fn serve_one(
     if request.version != VERSION || request.database != database {
         return None;
     }
+    if let Some(activity) = activity {
+        activity.contact();
+    }
     let reply = if let Some(error) = validate_work(&request.op) {
         error
     } else if let Op::Rerank { query, units } = request.op {
-        // Reranks queue on the one cross-encoder session (and the first one
-        // loads the model), so one must never hold a request permit while it
-        // waits: eight of them would starve every vector search. Give the
-        // permit back at once and admit reranks through their own small
-        // gate; a rerank past it is declined, not queued.
+        // Reranks use a separate permit so they cannot starve vector searches.
         drop(slot);
         match rerank.permits.clone().try_acquire_owned() {
             Err(_) => Reply::NoReranker,
@@ -1206,7 +1190,11 @@ async fn serve_one(
         tokio::task::spawn_blocking(move || -> Result<Reply> {
             let _slot = slot;
             Ok(match request.op {
-                Op::Ping => Reply::Pong,
+                Op::Ping => {
+                    #[cfg(test)]
+                    tracing::trace!("vector ping handled");
+                    Reply::Pong
+                }
                 Op::Embed { texts } => {
                     let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
                     Reply::Vectors {

@@ -7,6 +7,7 @@
 //! enough lines spread over enough of its length: a number it cannot back is never shown.
 
 use super::{masthead, private, render::text};
+use crate::bridge::item::Provider;
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
@@ -24,6 +25,7 @@ pub(super) fn pane_outlook(
     limits: &Value,
     now: f64,
     persist: bool,
+    viewer: Provider,
 ) -> Value {
     let session = &kept["fields"]["rate_limits"];
     // agy's kept reading joins the account's limits later in the frame (claude_quota.rs): read
@@ -47,7 +49,7 @@ pub(super) fn pane_outlook(
     } else {
         limits
     };
-    outlook_with(keep, rates, &account, (now / 60.).floor() * 60.)
+    outlook_with_for(keep, rates, &account, (now / 60.).floor() * 60., viewer)
 }
 
 /// The least readings of the current window a forecast stands on.
@@ -559,16 +561,24 @@ impl Row {
 /// The warnings stand on every vendor's windows (`vendors`: Codex, agy's groups), named as each
 /// vendor's (`Codex weekly`); with no warning the calm sentence is Claude's own, in Claude's words,
 /// and another vendor's only when no Claude window was read.
+#[allow(dead_code)]
 pub(super) fn headline(
     claude: &[Row],
     vendors: &[Row],
     now: f64,
 ) -> Option<(String, &'static str)> {
+    headline_for(claude, vendors, now, Provider::Claude)
+}
+
+pub(super) fn headline_for(
+    claude: &[Row],
+    vendors: &[Row],
+    now: f64,
+    viewer: Provider,
+) -> Option<(String, &'static str)> {
     let all: Vec<Row> = claude.iter().chain(vendors).cloned().collect();
-    if let Some(warning) = warning(&all, now) {
-        return Some(warning);
-    }
-    calm(if claude.is_empty() { vendors } else { claude }, now)
+    warning(&all, now)
+        .or_else(|| calm(&super::vendor_copy::calm_rows(claude, vendors, viewer), now))
 }
 
 /// The red and amber sentences, from the window closest to its limit.
@@ -700,6 +710,16 @@ pub fn outlook(keep: &Path, rate_limits: &Value, now: f64) -> Value {
 /// carries agy's (`agy`), the history file Codex's (vendor_meter.rs). Adds `vendors` (each other
 /// vendor's window, read or unknown) and `series` (each vendor's week, for the forecast plot).
 pub(super) fn outlook_with(keep: &Path, rate_limits: &Value, account: &Value, now: f64) -> Value {
+    outlook_with_for(keep, rate_limits, account, now, Provider::Claude)
+}
+
+pub(super) fn outlook_with_for(
+    keep: &Path,
+    rate_limits: &Value,
+    account: &Value,
+    now: f64,
+    viewer: Provider,
+) -> Value {
     let rows = history(keep, now);
     let mut windows = vec![];
     for (code, kind, len) in WINDOWS {
@@ -727,7 +747,7 @@ pub(super) fn outlook_with(keep: &Path, rate_limits: &Value, account: &Value, no
     }
     let vendors = super::vendor_meter::meters(&rows, account, now);
     let read: Vec<Row> = vendors.iter().filter_map(|m| m.row.clone()).collect();
-    let head = headline(&windows, &read, now);
+    let head = headline_for(&windows, &read, now, viewer);
     let multi_head = super::forecast_head::with_claude_models(
         super::forecast_head::build(&windows, &vendors, now),
         &crate::bridge::capacity::read(None, keep, now),

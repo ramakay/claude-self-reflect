@@ -339,6 +339,20 @@ impl CodexRolloutIndex {
         self.runs.retain(|path, _| seen.contains(path));
         self.snapshot(now)
     }
+
+    /// The pane's exact Codex session can be idle and no longer in `snapshot`'s live rows.
+    pub(super) fn session_cwd(&self, sid: &str) -> Option<&str> {
+        let (crate::bridge::item::Provider::Codex, id) = super::paths::vendor_session(sid)? else {
+            return None;
+        };
+        self.runs
+            .values()
+            .filter(|run| run.identity.as_deref() == Some(id))
+            .max_by(|a, b| a.mtime.total_cmp(&b.mtime))
+            .and_then(|run| run.cwd.as_deref().or(run.meta_cwd.as_deref()))
+            .filter(|cwd| Path::new(cwd).is_absolute())
+    }
+
     /// {rows: the live runs, live: K, week: {percent, resets_at, level} or null}
     fn snapshot(&self, now: f64) -> Value {
         let mut newest: BTreeMap<String, &Run> = BTreeMap::new();
@@ -576,6 +590,10 @@ mod tests {
         assert_eq!(row["model"], "gpt-6-luna");
         assert_eq!(row["effort"], "medium");
         assert_eq!(row["cwd"], "/w/x/y");
+        assert_eq!(index.session_cwd("codex:run-a"), Some("/w/x/y"));
+        assert_eq!(index.session_cwd("codex:run-old"), Some("/w/a/b"));
+        assert_eq!(index.session_cwd("codex:unknown"), None);
+        assert_eq!(index.session_cwd("agy:run-a"), None);
         assert_eq!(row["tokens"], 51_000);
         assert_eq!(row["minutes"], 10);
         assert_eq!(got["week"]["percent"], 41.4);

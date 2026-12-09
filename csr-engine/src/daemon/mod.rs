@@ -217,6 +217,13 @@ impl Daemon {
         startup_exe_path: Option<PathBuf>,
     ) -> Result<i32> {
         let _lock = lock;
+        let keepwarm = crate::index_gen::keepwarm::Worker::start();
+        if let Some(worker) = &keepwarm {
+            self.search
+                .write()
+                .await
+                .attach_keepwarm(worker.activity.clone());
+        }
         tracing::info!("daemon started, acquired lockfile");
         crate::telemetry::timing_scrub::scrub_once(&self.storage);
         let data_dir = self
@@ -1600,14 +1607,7 @@ impl Daemon {
             sync_nudge,
         );
 
-        // Wait for Ctrl+C/SIGTERM, OR for the binary on disk to be replaced
-        // (gap-G2, watched by `replacement_watch_handle` spawned above) —
-        // whichever comes first. The replacement watch is only armed when
-        // this process's own identity was captured at start; without it,
-        // fall back to the plain signal wait. The signal-vs-replaced race
-        // and its exit-code mapping live in `shutdown_reason` (a seam, not
-        // inlined here) specifically so a test can drive that mapping
-        // directly — see its doc.
+        // A replacement or a termination signal starts teardown.
         let (exit_code, stop_reason) = match replacement_watch_handle {
             Some(mut handle) => {
                 let stop =
@@ -1627,14 +1627,8 @@ impl Daemon {
         // Signal all loops to stop
         shutdown.store(true, Ordering::SeqCst);
 
-        // Every loop is awaited against ONE deadline under the plist's
-        // ExitTimeOut (see `stop_joins`); a loop still running then is left
-        // behind. `true` marks a loop that writes the HNSW index (plans, Codex
-        // rollout, catch-up/harness-strip reimports, compaction, index_sync):
-        // if one of those is late, the flush below is skipped instead of
-        // reading the index under a live writer. The others write SQLite in
-        // transactions or only read, so leaving one behind at exit loses at
-        // most its unfinished cycle, the same as before with a 5 s timeout.
+        // Join against one deadline under ExitTimeOut. A late index writer
+        // (marked true) suppresses the flush below.
         use stop_joins::Join;
         let mut joins = vec![
             Join::new("prompt", false, prompt_handle),
@@ -1673,6 +1667,8 @@ impl Daemon {
             Join::new("compaction", true, compaction_handle),
             Join::new("regen", false, regen_handle),
         ];
+        joins
+            .extend(keepwarm.map(|w| Join::new("index_keepwarm", false, tokio::spawn(w.finish()))));
         joins.extend(narrator_handle.map(|h| Join::new("narrator", false, h)));
         joins.extend(graph_drain_handle.map(|h| Join::new("graph_drain", false, h)));
         joins.extend(codemap_handle.map(|h| Join::new("codemap", false, h)));

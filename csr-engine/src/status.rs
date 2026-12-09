@@ -1235,16 +1235,15 @@ pub fn handle(
     } else {
         let note = report.provenance_coverage.basis.note();
         crate::companion::ysk::eprint_status(db_path, projects_dir, note);
-        println!("{}", crate::telemetry::status_json(&report)?);
+        let (json, line) = crate::telemetry::prompt_delivery::status_with_line(&report)?;
+        eprintln!("{line}");
+        println!("{json}");
     }
 
     Ok(())
 }
 
-/// The gather a renderer needs. Only the plain compact line (the statusline's
-/// hot path) gets [`Scope::Compact`]; SwiftBar and the JSON report read blocks
-/// the compact gather leaves at their defaults, so they always get
-/// [`Scope::Full`], and `--deep` keeps its meaning wherever that runs.
+/// Only the plain compact statusline can omit the full gather's blocks.
 fn scope_for(compact: bool, swiftbar: bool) -> Scope {
     if compact && !swiftbar {
         Scope::Compact

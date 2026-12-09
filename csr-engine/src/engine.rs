@@ -1149,7 +1149,7 @@ impl Engine {
                         let _operation = operation;
                         let mut live = search.blocking_write();
                         catch_up_replacement(&storage, &mut fresh, &live)?;
-                        let previous = std::mem::replace(&mut *live, fresh);
+                        let previous = live.replace_serving(fresh);
                         drop(live);
                         drop(previous);
                         Ok::<_, anyhow::Error>(())
@@ -1594,7 +1594,7 @@ pub(crate) fn remap_published_generation(
     if !replacement_covers_live(&fresh, &index) {
         return Ok(false);
     }
-    let previous = std::mem::replace(&mut *index, fresh);
+    let previous = index.replace_serving(fresh);
     drop(index);
     // Freeing ~700k points takes a moment; never under the lock.
     drop(previous);
@@ -1698,7 +1698,7 @@ pub(crate) fn follow_generation(
     if !replacement_covers_live(&fresh, &live) {
         return Ok(Follow::Deferred);
     }
-    let previous = std::mem::replace(&mut *live, fresh);
+    let previous = live.replace_serving(fresh);
     drop(live);
     // Unmapping the old generation (or freeing the hnsw graph) never under the lock.
     drop(previous);

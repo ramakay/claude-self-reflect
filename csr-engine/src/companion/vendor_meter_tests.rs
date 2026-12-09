@@ -236,3 +236,39 @@ fn milestone_t3_4_a_long_history_is_thinned_and_keeps_its_newest_reading() {
     assert!(points.len() <= SERIES_POINTS + 1, "{}", points.len());
     assert_eq!(points.last().unwrap()[1], 39.8);
 }
+
+#[test]
+fn calm_headline_leads_with_codex_or_agy_when_viewer_matches() {
+    let (_dir, keep) = keep();
+    record_codex(&keep, &codex_week(12.0, 2. * DAY, 300.0));
+    let account = agy(0.90, 4. * DAY, 300.0);
+    let claude_res = forecast::outlook_with_for(
+        &keep,
+        &claude_calm(),
+        &account,
+        NOW,
+        crate::bridge::item::Provider::Claude,
+    );
+    let claude_head = claude_res["headline"]["text"].as_str().unwrap();
+
+    let cx = forecast::outlook_with_for(
+        &keep,
+        &claude_calm(),
+        &account,
+        NOW,
+        crate::bridge::item::Provider::Codex,
+    );
+    let cx_head = cx["headline"]["text"].as_str().unwrap();
+    assert!(cx_head != claude_head, "vendor reset headlines must differ");
+
+    let ag = forecast::outlook_with_for(
+        &keep,
+        &claude_calm(),
+        &account,
+        NOW,
+        crate::bridge::item::Provider::Agy,
+    );
+    let ag_head = ag["headline"]["text"].as_str().unwrap();
+    assert!(ag_head != claude_head, "vendor reset headlines must differ");
+    assert!(ag_head != cx_head, "vendor reset headlines must differ");
+}

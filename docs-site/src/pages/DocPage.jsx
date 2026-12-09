@@ -3,6 +3,7 @@ import remarkGfm from 'remark-gfm'
 import rehypeRaw from 'rehype-raw'
 import { Link } from 'react-router'
 import { ChevronRight } from 'lucide-react'
+import { headingId } from '../content'
 import { versions, sameIn, imageUrl, homeOf, LANDING_URL } from '../content/versions'
 
 function findAdjacent(currentPath, navigation) {
@@ -17,6 +18,7 @@ function findAdjacent(currentPath, navigation) {
 export default function DocPage({ title, description, content, path, version = 'current' }) {
   const v = versions[version]
   const { prev, next } = findAdjacent(path, v.navigation)
+  const sourceLines = content.split('\n')
 
   return (
     <article>
@@ -47,14 +49,17 @@ export default function DocPage({ title, description, content, path, version = '
           remarkPlugins={[remarkGfm]}
           rehypePlugins={[rehypeRaw]}
           components={{
+            ...(version === 'current' && { h2: ({ children, node }) => (
+              <h2 id={headingId(sourceLines[node.position.start.line - 1])} style={{ scrollMarginTop: 'var(--nav-offset)' }}>{children}</h2>
+            ) }),
             a: ({ href, children }) => {
               if (href?.startsWith('/claude-self-reflect/')) {
                 const hashPath = href.replace('/claude-self-reflect/', `${v.prefix}/docs/`)
                 return <Link to={hashPath} style={{ color: 'var(--color-purple)' }}>{children}</Link>
               }
               // A page link inside an older version stays in that version.
-              if (href?.startsWith('#/docs/')) {
-                return <Link to={`${v.prefix}${href.slice(1)}`} style={{ color: 'var(--color-purple)' }}>{children}</Link>
+              if (href?.startsWith('#/docs/') || href?.startsWith('/docs/')) {
+                return <Link to={`${v.prefix}${href.replace(/^#/, '')}`} style={{ color: 'var(--color-purple)' }}>{children}</Link>
               }
               return <a href={href} target={href?.startsWith('http') ? '_blank' : undefined} rel="noopener noreferrer">{children}</a>
             },
@@ -65,8 +70,8 @@ export default function DocPage({ title, description, content, path, version = '
         </ReactMarkdown>
       </div>
 
-      {/* Navigation */}
-      <div className="flex justify-between mt-16 pt-8" style={{ borderTop: '1px solid var(--color-rule)' }}>
+      {/* Current pages end with their authored next step. */}
+      {version !== 'current' && <div className="flex justify-between mt-16 pt-8" style={{ borderTop: '1px solid var(--color-rule)' }}>
         {prev ? (
           <Link to={prev.href} className="group flex flex-col items-start">
             <span className="text-xs mb-1" style={{ color: 'var(--color-muted)' }}>Previous</span>
@@ -79,7 +84,7 @@ export default function DocPage({ title, description, content, path, version = '
             <span className="text-sm" style={{ color: 'var(--color-purple)' }}>{next.label} &rarr;</span>
           </Link>
         ) : <div />}
-      </div>
+      </div>}
     </article>
   )
 }
