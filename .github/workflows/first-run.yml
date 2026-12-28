@@ -15,7 +15,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  EXPECTED_SHA256: 155dc1604e23049518c4f767da7ca2330027b37f2d2d7f25f00d1c5984ac49f7
+  EXPECTED_SHA256: b6671e4fb93c67cd3d41361cab32b5f59cacd526e9a8a30caebc25c36492993b
   DAEMON_LABEL: com.ramakay.csr-engine.daemon
   # Branch whose scripts/install.sh the curl job runs. main is the README line; set a fix
   # branch here to test it before merge, and set it back after.
@@ -75,14 +75,14 @@ jobs:
           time npm install -g claude-self-reflect 2>&1 | tee install.log
           time claude-self-reflect setup 2>&1 | tee -a install.log
       # The 10.1.1 upgrade fix: npm skips the install script, and setup still brings the engine up to date.
-      - name: Install 10.1.0, then upgrade with the install script skipped
+      - name: Install 10.1.4, then upgrade with the install script skipped
         if: matrix.path == 'upgrade'
         run: |
           set -o pipefail
           node --version; npm --version
-          npm install -g claude-self-reflect@10.1.0 2>&1 | tee install.log
+          npm install -g claude-self-reflect@10.1.4 2>&1 | tee install.log
           claude-self-reflect setup 2>&1 | tee -a install.log
-          "$HOME/.local/bin/csr-engine" --version | tee -a install.log | grep -qx 'csr-engine 10.1.0'
+          "$HOME/.local/bin/csr-engine" --version | tee -a install.log | grep -qx 'csr-engine 10.1.4'
           npm install -g --ignore-scripts claude-self-reflect@latest 2>&1 | tee -a install.log
           time claude-self-reflect setup 2>&1 | tee -a install.log
       - name: Binary is the published one
