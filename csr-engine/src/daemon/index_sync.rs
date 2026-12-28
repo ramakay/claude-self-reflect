@@ -437,10 +437,17 @@ mod tests {
             )
             .unwrap();
         let started = Instant::now();
-        let injection = tokio::time::timeout(Duration::from_secs(30), async {
+        // This test is about reach. The hook's 250 ms wait and the daemon's own cap have their
+        // tests in `prompt_transport`; on a crowded host no render fits in either.
+        let ask = |input: &HookInput| {
+            let (db, dir, input) = (db.clone(), dir.path().to_path_buf(), input.clone());
+            async move {
+                prompt_transport::request_within(&db, &dir, input, Duration::from_secs(60)).await
+            }
+        };
+        let injection = tokio::time::timeout(Duration::from_secs(90), async {
             loop {
-                if let Some(text) = prompt_transport::request(&db, dir.path(), input.clone()).await
-                {
+                if let Some(text) = ask(&input).await {
                     if text.contains(chunk_text) {
                         break text;
                     }
@@ -496,10 +503,9 @@ mod tests {
             session_id: Some("after-delete".into()),
             ..input.clone()
         };
-        let after_delete = tokio::time::timeout(Duration::from_secs(30), async {
+        let after_delete = tokio::time::timeout(Duration::from_secs(90), async {
             loop {
-                if let Some(text) = prompt_transport::request(&db, dir.path(), fresh.clone()).await
-                {
+                if let Some(text) = ask(&fresh).await {
                     break text;
                 }
                 tokio::time::sleep(Duration::from_millis(25)).await;

@@ -1,0 +1,913 @@
+{
+ "system": {
+  "title": {
+   "text": "How Self-Reflect fits together",
+   "evidence": "csr-engine/src/daemon/mod.rs:323"
+  },
+  "desc": {
+   "text": "Claude Code, Codex and agy write transcripts. One binary, csr-engine, imports them, indexes them on your machine and answers the agents from one local store. Across the machine line: each agent's own model, and the one-time search model download.",
+   "evidence": "csr-engine/src/daemon/mod.rs:323; csr-engine/src/parts/models.rs:349"
+  },
+  "machine": {
+   "text": "Your machine",
+   "evidence": "csr-engine/src/parts/serve.rs:36"
+  },
+  "outside": {
+   "text": "Network",
+   "evidence": "csr-engine/src/parts/models.rs:349"
+  },
+  "model": {
+   "text": "Each agent's own model",
+   "evidence": "csr-engine/src/hooks/session_briefing.rs:104"
+  },
+  "modelNote": {
+   "text": "Briefings and some cards ask it too",
+   "evidence": "csr-engine/src/hooks/session_briefing.rs:226; csr-engine/src/companion/app/dreamer/look.rs:719"
+  },
+  "hf": {
+   "text": "Hugging Face, once",
+   "evidence": "csr-engine/src/parts/models.rs:349"
+  },
+  "download": {
+   "text": "Model download",
+   "evidence": "csr-engine/src/parts/models.rs:349"
+  },
+  "downloadNote": {
+   "text": "Search models, fetched once",
+   "evidence": "csr-engine/src/parts/models.rs:349; csr-engine/src/embeddings/mod.rs:255; csr-engine/src/embeddings/mod.rs:256"
+  },
+  "claude": {
+   "text": "Claude Code",
+   "evidence": "csr-engine/src/import/watcher.rs:17"
+  },
+  "codex": {
+   "text": "Codex",
+   "evidence": "csr-engine/src/import/agent_transcripts/watch.rs:21"
+  },
+  "agy": {
+   "text": "agy",
+   "evidence": "csr-engine/src/import/agent_transcripts/agy.rs:460"
+  },
+  "agentNote": {
+   "text": "writes transcripts",
+   "evidence": "csr-engine/src/import/mod.rs:349; csr-engine/src/import/agent_transcripts.rs:95"
+  },
+  "binary": {
+   "text": "csr-engine",
+   "evidence": "csr-engine/src/lib.rs:1"
+  },
+  "binaryNote": {
+   "text": "one binary",
+   "evidence": "csr-engine/src/main.rs:2303"
+  },
+  "in": {
+   "text": "transcripts",
+   "evidence": "csr-engine/src/import/watcher.rs:17"
+  },
+  "out": {
+   "text": "answers",
+   "evidence": "csr-engine/src/parts/mod.rs:48"
+  },
+  "import": {
+   "text": "Import",
+   "evidence": "csr-engine/src/mirror.rs:147"
+  },
+  "importNote": {
+   "text": "scrubs secrets",
+   "evidence": "csr-engine/src/mirror.rs:147"
+  },
+  "parts": {
+   "text": "Message index",
+   "evidence": "csr-engine/src/parts/mod.rs:42"
+  },
+  "partsNote": {
+   "text": "words and meaning",
+   "evidence": "csr-engine/src/parts/recall.rs:78"
+  },
+  "chunks": {
+   "text": "Chunk index",
+   "evidence": "csr-engine/src/search/hybrid.rs:16"
+  },
+  "chunksNote": {
+   "text": "older search, hooks",
+   "evidence": "csr-engine/src/mcp/mod.rs:423; csr-engine/src/hooks/prompt_submit.rs:36"
+  },
+  "git": {
+   "text": "Git check",
+   "evidence": "csr-engine/src/dream/mod.rs:521; csr-engine/src/storage/witness_verdicts.rs:112"
+  },
+  "gitNote": {
+   "text": "checks your code",
+   "evidence": "csr-engine/src/mcp/tools.rs:6209"
+  },
+  "server": {
+   "text": "Search server",
+   "evidence": "csr-engine/src/mcp/mod.rs:407"
+  },
+  "serverNote": {
+   "text": "answers the agents",
+   "evidence": "csr-engine/src/mcp/mod.rs:407"
+  },
+  "hooks": {
+   "text": "Hooks",
+   "evidence": "csr-engine/src/hooks/install.rs:69"
+  },
+  "hooksNote": {
+   "text": "recap and recall",
+   "evidence": "csr-engine/src/hooks/session_start.rs:105; csr-engine/src/hooks/prompt_submit.rs:36"
+  },
+  "companion": {
+   "text": "Companion",
+   "evidence": "csr-engine/src/companion/relay/manifest.rs:57"
+  },
+  "companionNote": {
+   "text": "the side panel",
+   "evidence": "csr-engine/src/companion/relay/manifest.rs:57"
+  },
+  "bridge": {
+   "text": "Bridge",
+   "evidence": "csr-engine/src/bridge/mod.rs:117"
+  },
+  "bridgeNote": {
+   "text": "agent to agent",
+   "evidence": "csr-engine/src/bridge/mod.rs:117"
+  },
+  "store": {
+   "text": "One local store",
+   "evidence": "csr-engine/src/mirror.rs:86; csr-engine/src/parts/store.rs:185"
+  },
+  "db": {
+   "text": "Database",
+   "evidence": "csr-engine/src/bridge/store.rs:28; csr-engine/src/main.rs:885"
+  },
+  "idx": {
+   "text": "Search indexes",
+   "evidence": "csr-engine/src/parts/vectors.rs:205"
+  },
+  "copies": {
+   "text": "Transcript copies",
+   "evidence": "csr-engine/src/mirror.rs:86"
+  }
+ },
+ "question": {
+  "title": {
+   "text": "The path of one question",
+   "evidence": "csr-engine/src/mcp/tools_multiquery.rs:415"
+  },
+  "desc": {
+   "text": "One question searches four kinds of message, each by words and by meaning. The ranks are joined, 30 pieces go to a re-ranker, and a page of 8 results, at most 20,000 characters, comes back. When the message index is not ready, the earlier search answers.",
+   "evidence": "csr-engine/src/parts/mod.rs:277; csr-engine/src/mcp/tools_parts.rs:81; csr-engine/src/mcp/tools_parts.rs:82"
+  },
+  "question": {
+   "text": "One question",
+   "evidence": "csr-engine/src/mcp/mod.rs:407"
+  },
+  "tool": {
+   "text": "csr_reflect_on_past",
+   "evidence": "csr-engine/src/mcp/mod.rs:407"
+  },
+  "text": {
+   "text": "Words",
+   "evidence": "csr-engine/src/parts/mod.rs:83"
+  },
+  "textNote": {
+   "text": "you and the agent",
+   "evidence": "csr-engine/src/import/message_parts.rs:287"
+  },
+  "thinking": {
+   "text": "Thinking",
+   "evidence": "csr-engine/src/parts/mod.rs:83"
+  },
+  "thinkingNote": {
+   "text": "the agent's",
+   "evidence": "csr-engine/src/import/message_parts.rs:291"
+  },
+  "call": {
+   "text": "Tool calls",
+   "evidence": "csr-engine/src/parts/mod.rs:83"
+  },
+  "callNote": {
+   "text": "what it ran",
+   "evidence": "csr-engine/src/parts/mod.rs:97"
+  },
+  "result": {
+   "text": "Tool output",
+   "evidence": "csr-engine/src/parts/mod.rs:83"
+  },
+  "resultNote": {
+   "text": "what came back",
+   "evidence": "csr-engine/src/parts/mod.rs:98"
+  },
+  "byWords": {
+   "text": "by words",
+   "evidence": "csr-engine/src/parts/recall.rs:78"
+  },
+  "byMeaning": {
+   "text": "by meaning",
+   "evidence": "csr-engine/src/parts/recall.rs:78"
+  },
+  "join": {
+   "text": "joined ranks",
+   "evidence": "csr-engine/src/parts/recall.rs:78; csr-engine/src/parts/mod.rs:278"
+  },
+  "pool": {
+   "text": "30 pieces",
+   "evidence": "csr-engine/src/parts/mod.rs:279"
+  },
+  "poolNote": {
+   "text": "the kinds take turns",
+   "evidence": "csr-engine/src/parts/recall.rs:98"
+  },
+  "rerank": {
+   "text": "Re-ranker",
+   "evidence": "csr-engine/src/parts/recall.rs:260"
+  },
+  "rerankNote": {
+   "text": "reads each against the question",
+   "evidence": "csr-engine/src/parts/recall.rs:260"
+  },
+  "results": {
+   "text": "8 results",
+   "evidence": "csr-engine/src/parts/mod.rs:287"
+  },
+  "resultsNote": {
+   "text": "copies collapsed",
+   "evidence": "csr-engine/src/parts/mod.rs:287; csr-engine/src/parts/page.rs:528; csr-engine/src/parts/page.rs:592"
+  },
+  "page": {
+   "text": "One page",
+   "evidence": "csr-engine/src/parts/mod.rs:291"
+  },
+  "pageNote": {
+   "text": "at most 20,000 characters",
+   "evidence": "csr-engine/src/parts/mod.rs:291"
+  },
+  "notReady": {
+   "text": "Index not ready?",
+   "evidence": "csr-engine/src/mcp/tools_parts.rs:81; csr-engine/src/mcp/tools_parts.rs:82; csr-engine/src/parts/store.rs:294"
+  },
+  "earlier": {
+   "text": "Older search answers",
+   "evidence": "csr-engine/src/mcp/tools_parts.rs:81; csr-engine/src/mcp/tools_parts.rs:82; csr-engine/src/mcp/tools_multiquery.rs:415"
+  }
+ },
+ "network": {
+  "title": {
+   "text": "What crosses the network",
+   "evidence": "csr-engine/src/parts/models.rs:349"
+  },
+  "desc": {
+   "text": "Calls that leave your machine, grouped as once, on by default, and only if you turn them on, with the switch for each. Import, indexing and search stay local. Commands you run yourself can also call a model.",
+   "evidence": "csr-engine/src/parts/models.rs:349; csr-engine/src/dream/strategy.rs:662"
+  },
+  "colWhat": {
+   "text": "What is fetched or sent",
+   "evidence": "csr-engine/src/parts/models.rs:349"
+  },
+  "colTo": {
+   "text": "To",
+   "evidence": "csr-engine/src/parts/models.rs:349"
+  },
+  "colStop": {
+   "text": "Switch",
+   "evidence": "csr-engine/src/parts/mod.rs:68"
+  },
+  "onceHead": {
+   "text": "Once",
+   "evidence": "csr-engine/src/parts/models.rs:349"
+  },
+  "onHead": {
+   "text": "By default",
+   "evidence": "csr-engine/src/daemon/mod.rs:405; csr-engine/src/companion/agy.rs:97"
+  },
+  "offHead": {
+   "text": "Only if you turn it on",
+   "evidence": "csr-engine/src/bridge/launch.rs:822"
+  },
+  "stop": {
+   "text": "stops it",
+   "evidence": "csr-engine/src/parts/mod.rs:68"
+  },
+  "start": {
+   "text": "turns it on",
+   "evidence": "csr-engine/src/dream/threads.rs:120"
+  },
+  "once": [
+   {
+    "text": [
+     "Program download",
+     "GitHub",
+     "CSR_TARBALL"
+    ],
+    "evidence": "scripts/install.sh:226; installer/postinstall.js:366"
+   },
+   {
+    "text": [
+     "Message search models",
+     "Hugging Face",
+     "CSR_MESSAGE_PARTS=0"
+    ],
+    "evidence": "csr-engine/src/parts/models.rs:345; csr-engine/src/parts/mod.rs:68"
+   },
+   {
+    "text": [
+     "Small search model",
+     "Hugging Face",
+     "cached after first use"
+    ],
+    "evidence": "csr-engine/src/embeddings/mod.rs:255; csr-engine/src/embeddings/mod.rs:256"
+   }
+  ],
+  "on": [
+   {
+    "text": [
+     "Briefings and stories",
+     "Claude",
+     "CSR_NO_AI_NARRATIVES=1"
+    ],
+    "evidence": "csr-engine/src/hooks/session_briefing.rs:104; csr-engine/src/hooks/session_end.rs:88; csr-engine/src/narrative.rs:13"
+   },
+   {
+    "text": [
+     "Checks what you accepted",
+     "Claude",
+     "CSR_NO_RATIFICATION=1"
+    ],
+    "evidence": "csr-engine/src/daemon/ratification.rs:34; csr-engine/src/narrative.rs:20"
+   },
+   {
+    "text": [
+     "“What if” questions",
+     "your session's model",
+     "CSR_NO_DREAMING=1"
+    ],
+    "evidence": "csr-engine/src/companion/app/dreamer/look.rs:719; csr-engine/src/companion/app/state.rs:138"
+   },
+   {
+    "text": [
+     "Usage meter for agy",
+     "agy account service",
+     "CSR_NO_AGY=1"
+    ],
+    "evidence": "csr-engine/src/daemon/mod.rs:405; csr-engine/src/companion/agy.rs:97"
+   },
+   {
+    "text": [
+     "Bridge notes it reads",
+     "that agent's vendor",
+     "CSR_NO_BRIDGE=1"
+    ],
+    "evidence": "csr-engine/src/bridge/claude.rs:482; csr-engine/src/bridge/scope.rs:72; csr-engine/src/setup_consent.rs:375"
+   }
+  ],
+  "off": [
+   {
+    "text": [
+     "Overnight threads",
+     "Claude",
+     "CSR_DREAM_THREADS=1"
+    ],
+    "evidence": "csr-engine/src/dream/threads.rs:120"
+   },
+   {
+    "text": [
+     "Batch narratives",
+     "Anthropic API",
+     "an API key"
+    ],
+    "evidence": "csr-engine/src/daemon/mod.rs:366"
+   },
+   {
+    "text": [
+     "Limits and cost meters",
+     "Anthropic",
+     "a yes or a key"
+    ],
+    "evidence": "csr-engine/src/companion/claude_quota.rs:44; csr-engine/src/companion/admin_cost.rs:28"
+   },
+   {
+    "text": [
+     "Gemma model",
+     "Hugging Face",
+     "CSR_GEMMA_DIMS"
+    ],
+    "evidence": "csr-engine/src/index_gen/gemma_model.rs:47"
+   },
+   {
+    "text": [
+     "Neon reader",
+     "Google, through agy",
+     "companion reader neon"
+    ],
+    "evidence": "csr-engine/src/companion/neon/routing.rs:59"
+   },
+   {
+    "text": [
+     "Worker lanes",
+     "that vendor",
+     "you run one"
+    ],
+    "evidence": "csr-engine/src/bridge/launch.rs:822"
+   },
+   {
+    "text": [
+     "Backup shipping",
+     "where you say",
+     "ship_command"
+    ],
+    "evidence": "csr-engine/src/nightly_backup/mod.rs:47"
+   },
+   {
+    "text": [
+     "Remote builds",
+     "your SSH host",
+     "you run one"
+    ],
+    "evidence": "csr-engine/src/bridge/builder.rs:262"
+   }
+  ]
+ },
+ "transcript": {
+  "title": {
+   "text": "The life of a transcript",
+   "evidence": "csr-engine/src/mirror.rs:147"
+  },
+  "desc": {
+   "text": "The agent writes a live file. Self-Reflect keeps a scrubbed, compressed copy and indexes the turns. When the live file is gone, the turn is read back from the copy. Codex and agy copies are trimmed to text, tool calls and tool results.",
+   "evidence": "csr-engine/src/mirror.rs:147; csr-engine/src/transcript/mod.rs:1238; csr-engine/src/import/agent_transcripts.rs:95"
+  },
+  "now": {
+   "text": "While you work",
+   "evidence": "csr-engine/src/import/watcher.rs:17"
+  },
+  "later": {
+   "text": "Later",
+   "evidence": "csr-engine/src/transcript/mod.rs:1241"
+  },
+  "live": {
+   "text": "Live file",
+   "evidence": "csr-engine/src/import/watcher.rs:17"
+  },
+  "liveNote": {
+   "text": "the agent writes it",
+   "evidence": "csr-engine/src/import/watcher.rs:17"
+  },
+  "copy": {
+   "text": "Scrubbed copy",
+   "evidence": "csr-engine/src/mirror.rs:147"
+  },
+  "copyNote": {
+   "text": "secrets and <private> removed",
+   "evidence": "csr-engine/src/mirror.rs:147; csr-engine/src/import/message_parts.rs:398"
+  },
+  "copyNote2": {
+   "text": "compressed, images cut out",
+   "evidence": "csr-engine/src/mirror.rs:338; csr-engine/src/mirror.rs:322; csr-engine/src/mirror_images.rs:83"
+  },
+  "parts": {
+   "text": "Message index",
+   "evidence": "csr-engine/src/parts/build.rs:376"
+  },
+  "chunks": {
+   "text": "Chunk index",
+   "evidence": "csr-engine/src/search/hybrid.rs:16"
+  },
+  "gone": {
+   "text": "File is gone",
+   "evidence": "csr-engine/src/transcript/mod.rs:1241"
+  },
+  "goneNote": {
+   "text": "deleted by the agent's app",
+   "evidence": "csr-engine/src/transcript/mod.rs:1241"
+  },
+  "kept": {
+   "text": "The copy stays",
+   "evidence": "csr-engine/src/mirror.rs:86"
+  },
+  "read": {
+   "text": "Turn read back",
+   "evidence": "csr-engine/src/mcp/transcript_tool.rs:40"
+  },
+  "readTool": {
+   "text": "csr_transcript",
+   "evidence": "csr-engine/src/mcp/mod.rs:918"
+  },
+  "fullHead": {
+   "text": "Claude Code",
+   "evidence": "csr-engine/src/mirror.rs:856"
+  },
+  "full": {
+   "text": "every line is copied",
+   "evidence": "csr-engine/src/mirror.rs:856; csr-engine/src/mirror.rs:317"
+  },
+  "holds": {
+   "text": "What the scrubbed copy holds",
+   "evidence": "csr-engine/src/mirror.rs:856; csr-engine/src/import/agent_transcripts.rs:95"
+  },
+  "trimHead": {
+   "text": "Codex and agy",
+   "evidence": "csr-engine/src/mirror.rs:467"
+  },
+  "trim": {
+   "text": "trimmed: text, tool calls, results",
+   "evidence": "csr-engine/src/import/agent_transcripts.rs:95"
+  }
+ },
+ "edit-check": {
+  "title": {
+   "text": "A recorded edit, checked against git",
+   "evidence": "csr-engine/src/dream/mod.rs:521; csr-engine/src/storage/witness_verdicts.rs:112"
+  },
+  "desc": {
+   "text": "An edit is recorded. A later commit changes or removes the code. A background check with no model compares them and marks the old result [evolved] or [stale anchor]. The mark is lifted when the same code returns. When it cannot be sure, it adds no mark. Rank does not change by default.",
+   "evidence": "csr-engine/src/dream/mod.rs:521; csr-engine/src/storage/witness_verdicts.rs:112; csr-engine/src/mcp/tools.rs:6209; csr-engine/src/storage/recap_feeds.rs:39"
+  },
+  "edit": {
+   "text": "Recorded edit",
+   "evidence": "csr-engine/src/hooks/post_tool_use.rs:573"
+  },
+  "editNote": {
+   "text": "the agent edits a function",
+   "evidence": "csr-engine/src/hooks/post_tool_use.rs:147"
+  },
+  "code": {
+   "text": "fn retry()",
+   "evidence": "csr-engine/src/hooks/post_tool_use.rs:147"
+  },
+  "commit": {
+   "text": "Later commit",
+   "evidence": "csr-engine/src/dream/mod.rs:448"
+  },
+  "commitNote": {
+   "text": "the code changes or goes",
+   "evidence": "csr-engine/src/storage/witness_verdicts.rs:112"
+  },
+  "compare": {
+   "text": "Git check",
+   "evidence": "csr-engine/src/dream/mod.rs:521; csr-engine/src/storage/witness_verdicts.rs:112"
+  },
+  "compareNote": {
+   "text": "compares them, no model",
+   "evidence": "csr-engine/src/dream/mod.rs:521; csr-engine/src/storage/witness_verdicts.rs:112"
+  },
+  "markHead": {
+   "text": "Mark on old result",
+   "evidence": "csr-engine/src/mcp/tools.rs:6209"
+  },
+  "evolved": {
+   "text": "[evolved]",
+   "evidence": "csr-engine/src/mcp/tools.rs:6217"
+  },
+  "evolvedNote": {
+   "text": "the code changed",
+   "evidence": "csr-engine/src/mcp/tools.rs:6217"
+  },
+  "stale": {
+   "text": "[stale anchor]",
+   "evidence": "csr-engine/src/mcp/tools.rs:6214"
+  },
+  "staleNote": {
+   "text": "the code is gone",
+   "evidence": "csr-engine/src/mcp/tools.rs:6214"
+  },
+  "lift": {
+   "text": "Mark lifted",
+   "evidence": "csr-engine/src/dream/mod.rs:668; csr-engine/src/dream/mod.rs:672"
+  },
+  "liftNote": {
+   "text": "when the same code returns",
+   "evidence": "csr-engine/src/dream/mod.rs:668; csr-engine/src/dream/mod.rs:672"
+  },
+  "unsure": {
+   "text": "Not sure?",
+   "evidence": "csr-engine/src/dream/mod.rs:646; csr-engine/src/dream/mod.rs:802; csr-engine/src/dream/mod.rs:803"
+  },
+  "unsureNote": {
+   "text": "No mark.",
+   "evidence": "csr-engine/src/dream/mod.rs:646; csr-engine/src/dream/mod.rs:802; csr-engine/src/dream/mod.rs:803"
+  }
+ },
+ "bridge": {
+  "title": {
+   "text": "The Bridge",
+   "evidence": "csr-engine/src/bridge/mod.rs:117"
+  },
+  "desc": {
+   "text": "One room per repository, with one lead and other members. A note from one agent to another is kept in a local database and reaches the other agent at its next prompt. An urgent note can hold a Claude Code turn open once.",
+   "evidence": "csr-engine/src/bridge/scope.rs:184; csr-engine/src/bridge/store_lead.rs:244; csr-engine/src/bridge/claude.rs:473; csr-engine/src/bridge/claude.rs:482"
+  },
+  "room": {
+   "text": "One room per repository",
+   "evidence": "csr-engine/src/bridge/scope.rs:184"
+  },
+  "lead": {
+   "text": "Lead",
+   "evidence": "csr-engine/src/bridge/store_lead.rs:244"
+  },
+  "leadNote": {
+   "text": "one at most, chosen by score",
+   "evidence": "csr-engine/src/bridge/store_lead.rs:244; csr-engine/src/bridge/lead/policy.rs:200"
+  },
+  "leadAgent": {
+   "text": "Claude Code",
+   "evidence": "csr-engine/src/bridge/claude.rs:482"
+  },
+  "a": {
+   "text": "Codex",
+   "evidence": "csr-engine/src/bridge/codex.rs:1263"
+  },
+  "b": {
+   "text": "agy",
+   "evidence": "csr-engine/src/bridge/agy.rs:629"
+  },
+  "member": {
+   "text": "member",
+   "evidence": "csr-engine/src/bridge/store_lead.rs:244"
+  },
+  "note": {
+   "text": "A note",
+   "evidence": "csr-engine/src/bridge/mod.rs:117"
+  },
+  "kinds": {
+   "text": "Kinds of note",
+   "evidence": "csr-engine/src/bridge/store_retention.rs:11"
+  },
+  "noteKind": {
+   "text": "ask, answer, task, decision…",
+   "evidence": "csr-engine/src/bridge/store_retention.rs:11"
+  },
+  "kept": {
+   "text": "Kept on your machine",
+   "evidence": "csr-engine/src/bridge/store.rs:28"
+  },
+  "keptNote": {
+   "text": "bridge.db, secrets removed first",
+   "evidence": "csr-engine/src/bridge/store.rs:52; csr-engine/src/bridge/sanitize.rs:261"
+  },
+  "next": {
+   "text": "Next prompt",
+   "evidence": "csr-engine/src/bridge/mod.rs:126"
+  },
+  "nextNote": {
+   "text": "a short push",
+   "evidence": "csr-engine/src/bridge/mod.rs:132"
+  },
+  "nextNotePhone": {
+   "text": "agy gets a short push",
+   "evidence": "csr-engine/src/bridge/mod.rs:132; csr-engine/src/bridge/agy.rs:629"
+  },
+  "pull": {
+   "text": "csr_bridge_pull",
+   "evidence": "csr-engine/src/mcp/bridge.rs:226"
+  },
+  "pullNote": {
+   "text": "reads the whole note",
+   "evidence": "csr-engine/src/mcp/bridge.rs:226"
+  },
+  "send": {
+   "text": "sends",
+   "evidence": "csr-engine/src/mcp/bridge.rs:226"
+  }
+ },
+ "hooks": {
+  "title": {
+   "text": "Hooks in one session",
+   "evidence": "csr-engine/src/hooks/install.rs:69"
+  },
+  "desc": {
+   "text": "The seven events of a Claude Code session in time order and the eight hooks on them. Two events put memory in front of the agent. Codex and agy get three of these by default.",
+   "evidence": "csr-engine/src/hooks/install.rs:69; csr-engine/src/hooks/install_codex.rs:76; csr-engine/src/bridge/setup_agy.rs:152"
+  },
+  "codexCol": {
+   "text": "Codex",
+   "evidence": "csr-engine/src/hooks/install_codex.rs:76"
+  },
+  "agyCol": {
+   "text": "agy",
+   "evidence": "csr-engine/src/bridge/setup_agy.rs:152"
+  },
+  "optin": {
+   "text": "default",
+   "evidence": "csr-engine/src/hooks/install_codex.rs:76"
+  },
+  "legend": {
+   "text": "puts memory in front of the agent",
+   "evidence": "csr-engine/src/hooks/session_start.rs:105; csr-engine/src/hooks/prompt_submit.rs:36"
+  },
+  "legendOpt": {
+   "text": "setup --host-memory off to disable",
+   "evidence": "csr-engine/src/hooks/install_codex.rs:76; csr-engine/src/bridge/setup_agy.rs:186"
+  },
+  "rows": [
+   {
+    "text": [
+     "SessionStart",
+     "session-start",
+     "Shows the opening recap"
+    ],
+    "into": true,
+    "codex": true,
+    "agy": true,
+    "evidence": "csr-engine/src/hooks/session_start_render.rs:146"
+   },
+   {
+    "text": [
+     "SessionStart",
+     "session-briefing",
+     "Writes a briefing for next time"
+    ],
+    "into": false,
+    "codex": false,
+    "agy": false,
+    "evidence": "csr-engine/src/hooks/session_briefing.rs:93"
+   },
+   {
+    "text": [
+     "UserPromptSubmit",
+     "prompt-submit",
+     "Recalls related past work"
+    ],
+    "into": true,
+    "codex": true,
+    "agy": true,
+    "evidence": "csr-engine/src/hooks/prompt_submit.rs:36"
+   },
+   {
+    "text": [
+     "PostToolUse",
+     "post-tool-use",
+     "Records edited files"
+    ],
+    "into": false,
+    "codex": true,
+    "agy": true,
+    "evidence": "csr-engine/src/hooks/post_tool_use.rs:573"
+   },
+   {
+    "text": [
+     "Stop",
+     "stop",
+     "Imports the turn, writes a summary"
+    ],
+    "into": false,
+    "codex": false,
+    "agy": false,
+    "evidence": "csr-engine/src/hooks/stop_work.rs:293; csr-engine/src/hooks/stop.rs:3255"
+   },
+   {
+    "text": [
+     "PreCompact",
+     "precompact",
+     "Saves an anchor before compaction"
+    ],
+    "into": false,
+    "codex": false,
+    "agy": false,
+    "evidence": "csr-engine/src/hooks/precompact.rs:258"
+   },
+   {
+    "text": [
+     "PostCompact",
+     "post-compact",
+     "Stores the compaction summary"
+    ],
+    "into": false,
+    "codex": false,
+    "agy": false,
+    "evidence": "csr-engine/src/hooks/post_compact.rs:123"
+   },
+   {
+    "text": [
+     "SessionEnd",
+     "session-end",
+     "Final import and session story"
+    ],
+    "into": false,
+    "codex": false,
+    "agy": false,
+    "evidence": "csr-engine/src/hooks/session_end.rs:40; csr-engine/src/hooks/session_end.rs:88"
+   }
+  ]
+ },
+ "modules": {
+  "title": {
+   "text": "Source folders by job",
+   "evidence": "find csr-engine/src -mindepth 1 -maxdepth 1 -type d ! -name mirror_tests | wc -l  ->  29"
+  },
+  "desc": {
+   "text": "The 29 source folders of csr-engine, grouped by the job they do.",
+   "evidence": "find csr-engine/src -mindepth 1 -maxdepth 1 -type d ! -name mirror_tests | wc -l  ->  29"
+  },
+  "root": {
+   "text": "csr-engine/src",
+   "evidence": "find csr-engine/src -mindepth 1 -maxdepth 1 -type d ! -name mirror_tests | wc -l  ->  29"
+  },
+  "rootNote": {
+   "text": "29 folders, one binary",
+   "evidence": "find csr-engine/src -mindepth 1 -maxdepth 1 -type d ! -name mirror_tests | wc -l  ->  29"
+  },
+  "groups": [
+   {
+    "text": [
+     "Take in",
+     "reads transcripts and plans"
+    ],
+    "folders": [
+     "import",
+     "extraction",
+     "episodes"
+    ],
+    "evidence": "csr-engine/src/lib.rs:27; csr-engine/src/lib.rs:22; csr-engine/src/lib.rs:14"
+   },
+   {
+    "text": [
+     "Find",
+     "both search indexes and ranking"
+    ],
+    "folders": [
+     "parts",
+     "search",
+     "embeddings",
+     "index_gen",
+     "temporal"
+    ],
+    "evidence": "csr-engine/src/lib.rs:40; csr-engine/src/lib.rs:46; csr-engine/src/lib.rs:12; csr-engine/src/lib.rs:28; csr-engine/src/lib.rs:56"
+   },
+   {
+    "text": [
+     "Keep",
+     "local store and transcript reading"
+    ],
+    "folders": [
+     "storage",
+     "ledger",
+     "transcript"
+    ],
+    "evidence": "csr-engine/src/lib.rs:51; csr-engine/src/lib.rs:31; csr-engine/src/lib.rs:57"
+   },
+   {
+    "text": [
+     "Check",
+     "compares memory with your code"
+    ],
+    "folders": [
+     "dream",
+     "codemap"
+    ],
+    "evidence": "csr-engine/src/lib.rs:11; csr-engine/src/lib.rs:5"
+   },
+   {
+    "text": [
+     "Answer",
+     "tools and hooks for agents"
+    ],
+    "folders": [
+     "mcp",
+     "hooks",
+     "injection",
+     "governor",
+     "format"
+    ],
+    "evidence": "csr-engine/src/lib.rs:34; csr-engine/src/lib.rs:26; csr-engine/src/lib.rs:29; csr-engine/src/lib.rs:24; csr-engine/src/lib.rs:23"
+   },
+   {
+    "text": [
+     "Show",
+     "side panel and journal"
+    ],
+    "folders": [
+     "companion",
+     "journal",
+     "story_map"
+    ],
+    "evidence": "csr-engine/src/lib.rs:6; csr-engine/src/lib.rs:30; csr-engine/src/lib.rs:52"
+   },
+   {
+    "text": [
+     "Team",
+     "notes and lead between agents"
+    ],
+    "folders": [
+     "bridge"
+    ],
+    "evidence": "csr-engine/src/lib.rs:3"
+   },
+   {
+    "text": [
+     "Run",
+     "background work, health, batch calls"
+    ],
+    "folders": [
+     "daemon",
+     "status",
+     "health",
+     "telemetry",
+     "nightly_backup",
+     "eval",
+     "api"
+    ],
+    "evidence": "csr-engine/src/lib.rs:7; csr-engine/src/lib.rs:50; csr-engine/src/lib.rs:25; csr-engine/src/lib.rs:55; csr-engine/src/lib.rs:39; csr-engine/src/lib.rs:15; csr-engine/src/lib.rs:1"
+   }
+  ]
+ }
+}

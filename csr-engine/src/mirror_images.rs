@@ -1,12 +1,7 @@
 //! Strip base64-encoded image payloads from transcript lines before mirror
 //! secret redaction and compression.
 //!
-//! Detection sniffs raw base64 runs in a single linear pass rather than walking
-//! JSON structure, so both Claude image blocks and Codex stringified tool
-//! outputs are handled uniformly without parsing or allocating on clean lines.
-//! A matching header starts a streaming container walk. Replace the run
-//! only if the complete image occupies every decoded byte.
-//! For JPEG, FF D8 FF starts the walk regardless of the first segment type.
+//! Only complete image values in structured image blocks and data URIs qualify.
 
 use std::borrow::Cow;
 use std::io::Write as _;
@@ -17,19 +12,6 @@ use sha2::{Digest, Sha256};
 
 #[path = "mirror_image_container.rs"]
 mod container;
-
-const MIN_BASE64_LEN: usize = 1024;
-
-static B64_CHAR: [bool; 256] = {
-    let mut table = [false; 256];
-    let mut i = 0;
-    while i < 256 {
-        let b = i as u8;
-        table[i] = b.is_ascii_alphanumeric() || b == b'+' || b == b'/';
-        i += 1;
-    }
-    table
-};
 
 static KEEP_IMAGES: LazyLock<bool> = LazyLock::new(|| {
     std::env::var("CSR_MIRROR_KEEP_IMAGES")
@@ -111,70 +93,126 @@ fn write_marker(out: &mut Vec<u8>, format: &str, payload: &[u8]) {
     );
 }
 
-/// Strip base64-encoded image payloads (PNG, JPEG, GIF, WebP) from one
-/// transcript line, replacing each payload run with a JSON-safe marker.
-/// Returns `Cow::Borrowed(line)` unchanged when no image payload is found or
-/// when `CSR_MIRROR_KEEP_IMAGES=1` is set.
+#[derive(Clone, Copy, PartialEq)]
+enum Position {
+    Value,
+    ImageSource,
+    Base64Data,
+}
+
+/// The parser borrows each member value from the original line. Keep the
+/// spelling of every other token, including duplicate keys and large numbers.
+fn visit(
+    raw: &serde_json::value::RawValue,
+    position: Position,
+    depth: usize,
+    edits: &mut Vec<(usize, usize, Vec<u8>)>,
+) -> Option<()> {
+    use serde_json::value::RawValue;
+
+    let text = raw.get();
+    if depth > 128 {
+        return None;
+    }
+    match text.as_bytes()[0] {
+        b'{' => {
+            let mut parser = serde_json::Deserializer::from_str(text);
+            let members = serde::Deserializer::deserialize_map(&mut parser, Members).ok()?;
+            let mut types = members.iter().filter(|(key, _)| key == "type");
+            let kind = types
+                .next()
+                .and_then(|(_, v)| serde_json::from_str::<String>(v.get()).ok());
+            let kind = kind.as_deref().filter(|_| types.next().is_none());
+            let unique_source = members.iter().filter(|(k, _)| k == "source").count() == 1;
+            let unique_data = members.iter().filter(|(k, _)| k == "data").count() == 1;
+            for (key, child) in members {
+                let next = match (key.as_str(), kind) {
+                    ("source", Some("image")) if unique_source => Position::ImageSource,
+                    ("data", Some("base64"))
+                        if position == Position::ImageSource && unique_data =>
+                    {
+                        Position::Base64Data
+                    }
+                    _ => Position::Value,
+                };
+                visit(child, next, depth + 1, edits)?;
+            }
+        }
+        b'[' => {
+            for child in serde_json::from_str::<Vec<&RawValue>>(text).ok()? {
+                visit(child, Position::Value, depth + 1, edits)?;
+            }
+        }
+        b'"' => {
+            let value: Cow<str> = match serde_json::from_str::<&str>(text) {
+                Ok(borrowed) => Cow::Borrowed(borrowed),
+                Err(_) => Cow::Owned(serde_json::from_str(text).ok()?),
+            };
+            let uri = value
+                .strip_prefix("data:image/")
+                .and_then(|s| s.split_once(";base64,"));
+            let payload = match uri {
+                Some((_, payload)) => payload,
+                None if position == Position::Base64Data => &value,
+                None => return Some(()),
+            };
+            if let Some(format) = detect_format(payload.as_bytes()) {
+                if uri.is_some_and(|(subtype, _)| subtype != format) {
+                    return Some(());
+                }
+                let mut marker = vec![b'"'];
+                if uri.is_some() {
+                    write!(marker, "data:image/{format};base64,").ok()?;
+                }
+                write_marker(&mut marker, format, payload.as_bytes());
+                marker.push(b'"');
+                edits.push((text.as_ptr() as usize, text.len(), marker));
+            }
+        }
+        _ => {}
+    }
+    Some(())
+}
+
+struct Members;
+
+impl<'de> serde::de::Visitor<'de> for Members {
+    type Value = Vec<(String, &'de serde_json::value::RawValue)>;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a JSON object")
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut members = Vec::new();
+        while let Some(entry) = map.next_entry()? {
+            members.push(entry);
+        }
+        Ok(members)
+    }
+}
+
 pub fn strip_line(line: &[u8]) -> Cow<'_, [u8]> {
-    if keep_images() || line.len() < MIN_BASE64_LEN {
+    if keep_images() {
         return Cow::Borrowed(line);
     }
-
-    let n = line.len();
-    let mut i = 0usize;
-    let mut last = 0usize;
-    let mut out: Option<Vec<u8>> = None;
-
-    while i < n {
-        if !B64_CHAR[line[i] as usize] {
-            i += 1;
-            continue;
-        }
-        let start = i;
-        while i < n && B64_CHAR[line[i] as usize] {
-            i += 1;
-        }
-        let body_end = i;
-        if body_end - start + 2 < MIN_BASE64_LEN {
-            continue;
-        }
-        let mut pad_end = body_end;
-        while pad_end < n && pad_end - body_end < 2 && line[pad_end] == b'=' {
-            pad_end += 1;
-        }
-        if pad_end - start < MIN_BASE64_LEN {
-            continue;
-        }
-        // Any backslash right before a run can be a JSON escape (`\/` or a
-        // double-escaped `\\/` inside a nested JSON string); abstaining is a safe miss.
-        if start > 0 && matches!(line[start - 1], b'\\' | b'=') {
-            continue;
-        }
-        // Never strip a valid-looking prefix or suffix of a mispadded run.
-        if pad_end > body_end
-            && pad_end < n
-            && (line[pad_end] == b'=' || B64_CHAR[line[pad_end] as usize])
-        {
-            continue;
-        }
-        let Some(format) = detect_format(&line[start..pad_end]) else {
-            continue;
-        };
-
-        let buf = out.get_or_insert_with(|| Vec::with_capacity(n.min(64 * 1024)));
-        buf.extend_from_slice(&line[last..start]);
-        write_marker(buf, format, &line[start..pad_end]);
-        last = pad_end;
-        i = pad_end;
+    let Ok(root) = serde_json::from_slice::<&serde_json::value::RawValue>(line) else {
+        return Cow::Borrowed(line);
+    };
+    let mut edits = Vec::new();
+    if visit(root, Position::Value, 0, &mut edits).is_none() || edits.is_empty() {
+        return Cow::Borrowed(line);
     }
-
-    match out {
-        Some(mut buf) => {
-            buf.extend_from_slice(&line[last..]);
-            Cow::Owned(buf)
-        }
-        None => Cow::Borrowed(line),
+    let mut out = Vec::new();
+    let mut copied = 0;
+    for (address, len, marker) in edits {
+        let start = address - line.as_ptr() as usize;
+        out.extend_from_slice(&line[copied..start]);
+        out.extend_from_slice(&marker);
+        copied = start + len;
     }
+    out.extend_from_slice(&line[copied..]);
+    Cow::Owned(out)
 }
 
 #[cfg(test)]

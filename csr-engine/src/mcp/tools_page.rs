@@ -74,13 +74,21 @@ pub(super) fn annotate_short_page(xml: String, limit: usize, page: &FinalPage) -
     if shown >= limit || page.exhausted || page.cross_source_collapsed.same_text == 0 {
         return xml;
     }
-    xml.replacen(
-        "  </meta>\n",
+    add_to_meta(
+        xml,
         &format!(
-            "    <short-page>{shown} of {limit} rows: copies of one text filled the candidate window, so distinct rows may sit beyond it and are not shown</short-page>\n  </meta>\n"
+            "    <short-page>{shown} of {limit} rows: copies of one text filled the candidate window, so distinct rows may sit beyond it and are not shown</short-page>\n"
         ),
-        1,
     )
+}
+
+/// Add `lines` at the end of the page's own `<meta>`. The rows stand above it
+/// and may quote its closing tag.
+fn add_to_meta(mut xml: String, lines: &str) -> String {
+    if let Some(meta) = crate::format::page_order::own_meta(&xml) {
+        xml.insert_str(meta.end, lines);
+    }
+    xml
 }
 
 /// Add the per-search collapse counters to the `<meta>` block of a rendered
@@ -103,7 +111,7 @@ pub(super) fn annotate_collapsed(xml: String, collapsed: Collapsed) -> String {
     if lines.is_empty() {
         return xml;
     }
-    xml.replacen("  </meta>\n", &format!("{lines}  </meta>\n"), 1)
+    add_to_meta(xml, &lines)
 }
 
 /// What a recency page tells the caller when its window holds nothing that
@@ -262,6 +270,49 @@ mod tests {
         ];
         assert_eq!(collapse_same_text(&mut rows), 0);
         assert_eq!(rows.len(), 4);
+    }
+
+    #[test]
+    fn a_passage_that_quotes_the_closing_tags_keeps_its_text_and_the_counters_their_place() {
+        const QUOTING: &str =
+            "the log said\n  </meta>\n<ttl>9</ttl>\n</search>\n  </results>\nand stopped";
+        let rows = [row("a", "conv-1", QUOTING, 0.9)];
+        let page = format::format_search_results(&rows, "walnut door", "all", 5, 3);
+        let counted = annotate_collapsed(
+            page.clone(),
+            Collapsed {
+                cross_source: 1,
+                same_text: 3,
+            },
+        );
+        let counters = "    <cross-source-collapsed>1</cross-source-collapsed>\n    <same-text-collapsed>3</same-text-collapsed>\n";
+        let close = "  </meta>\n</search>\n";
+        assert_eq!(counted, page.replace(close, &format!("{counters}{close}")));
+
+        let hints = crate::mcp::multiquery::Hints::new(
+            "walnut door",
+            Some(vec!["swollen frame".into()]),
+            None,
+            None,
+        );
+        let answered = format::restamp_performance(hints.advise(counted), 1840);
+        assert!(answered.contains(QUOTING), "{answered}");
+        let meta = &answered[answered.rfind("  <meta>\n").unwrap()..];
+        assert!(meta.contains(counters), "{answered}");
+        assert!(meta.contains("      <ttl>1840</ttl>\n"), "{answered}");
+        assert!(meta.contains("<pagination>"), "{answered}");
+        assert!(answered.contains("PERFORMANCE: 1840ms"), "{answered}");
+
+        let header_first = format!(
+            "<search>\n  <meta>\n    <q>walnut door</q>\n  </meta>\n  <results>\n    <r rank=\"1\"><excerpt><![CDATA[{QUOTING}]]></excerpt></r>\n  </results>\n</search>\n"
+        );
+        let answered = hints.advise(header_first);
+        assert!(answered.contains(QUOTING), "{answered}");
+        assert!(
+            answered
+                .starts_with("<search>\n  <meta>\n    <q>walnut door</q>\n    <pagination>Repeat"),
+            "{answered}"
+        );
     }
 
     #[test]

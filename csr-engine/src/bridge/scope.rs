@@ -29,7 +29,7 @@ use serde_json::json;
 use super::item::{room_id, Origin, Provider};
 use super::store::{BridgeStore, SessionRecord};
 use crate::companion::{paths, private};
-use crate::extraction::repo_root::git_place_cached;
+use crate::extraction::repo_root::{git_place, git_place_cached};
 
 /// Consent switch file inside `<keep>` (`~/.claude-self-reflect/csr-companion/bridge.json`).
 pub const SWITCH: &str = "bridge.json";
@@ -40,9 +40,39 @@ const MAX_ANCESTOR_HOPS: usize = 16;
 /// Deadline for git room resolution inside hooks/MCP.
 const GIT_PLACE_BUDGET: Duration = Duration::from_millis(250);
 
+/// How long a vendor's hook waits for git to name the room of a folder.
+pub(super) const HOOK_ROOM_BUDGET: Duration = Duration::from_millis(150);
+
+/// When a room lookup that starts now and may take `budget` stops waiting for git.
+pub(super) fn room_deadline(budget: Duration) -> Instant {
+    #[cfg(test)]
+    let budget = TEST_ROOM_BUDGET.with(|c| c.get()).unwrap_or(budget);
+    Instant::now() + budget
+}
+
 #[cfg(test)]
 thread_local! {
     static TEST_KILL_SWITCH: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static TEST_ROOM_BUDGET: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) };
+}
+
+/// Thread-local stand-in for the budget of every room lookup: zero is a git that is late for each
+/// folder this process has not asked about before.
+#[cfg(test)]
+pub(super) struct RoomBudgetForTest(Option<Duration>);
+
+#[cfg(test)]
+impl RoomBudgetForTest {
+    pub(super) fn set(budget: Duration) -> Self {
+        Self(TEST_ROOM_BUDGET.with(|c| c.replace(Some(budget))))
+    }
+}
+
+#[cfg(test)]
+impl Drop for RoomBudgetForTest {
+    fn drop(&mut self) {
+        TEST_ROOM_BUDGET.with(|c| c.set(self.0));
+    }
 }
 
 /// Thread-local override of `CSR_NO_BRIDGE` for isolated parallel tests.
@@ -103,6 +133,27 @@ pub(crate) fn consented_vendors(keep: &Path) -> Vec<Provider> {
     }
 }
 
+/// A pane fingerprint only needs what the consent file says, once per changed file.
+/// Action paths continue to read their own consent directly.
+pub(crate) fn pane_consent(keep: &Path, cached: bool) -> Option<Vec<Provider>> {
+    if kill_switched() {
+        return None;
+    }
+    let path = keep.join(SWITCH);
+    let consent = if cached {
+        let kept = crate::companion::memo::parsed(&path, "bridge-pane-consent", paths::read_json);
+        if kept.is_null() {
+            // Retry transient read failures instead of holding an unreadable switch.
+            paths::read_json(&path)
+        } else {
+            return (kept["on"] == true).then(|| vendors_from(&kept));
+        }
+    } else {
+        paths::read_json(&path)
+    };
+    (consent["on"] == true).then(|| vendors_from(&consent))
+}
+
 /// Automatic capture and delivery require consent for the receiving vendor.
 pub(crate) fn is_provider_enabled(keep: &Path, provider: Provider) -> bool {
     !kill_switched() && consented_vendors(keep).contains(&provider)
@@ -125,6 +176,7 @@ pub fn set_enabled(keep: &Path, on: bool, from: &str, vendors: &[Provider]) -> R
         "vendors": vendor_names,
     });
     private::write_atomic(&keep.join(SWITCH), &body.to_string(), keep)?;
+    super::edit_spool::forget(keep, if on { vendors } else { &[] });
     Ok(())
 }
 
@@ -145,13 +197,19 @@ pub fn installed_vendors(home: &Path) -> Vec<Provider> {
     if crate::hooks::install_codex::codex_home(home).is_dir() || on_path("codex") {
         out.push(Provider::Codex);
     }
-    if super::setup_agy::is_agy_installed(home)
-        || on_path("agy")
-        || home.join(".local/bin/agy").is_file()
-    {
+    if super::setup_agy::is_agy_installed(home) {
         out.push(Provider::Agy);
     }
     out
+}
+
+/// Global host switches also suppress setup's Bridge writes for that host.
+pub(crate) fn host_setup_enabled(provider: Provider) -> bool {
+    match provider {
+        Provider::Codex => std::env::var_os("CSR_NO_CODEX_MCP").is_none_or(|v| v != "1"),
+        Provider::Agy => crate::companion::agy::enabled(),
+        _ => true,
+    }
 }
 
 /// Human-readable vendor names matching `installed_vendors` (for consent copy).
@@ -187,13 +245,62 @@ pub fn resolve_room(cwd: &Path, deadline: Instant) -> Option<(String, String)> {
 
 /// [`resolve_room`] against an explicit `<keep>` (tests point it at a temp dir).
 pub fn resolve_room_in(keep: &Path, cwd: &Path, deadline: Instant) -> Option<(String, String)> {
-    if let Some(place) = git_place_cached(cwd, deadline) {
-        return Some((
+    resolve_room_with(keep, cwd, deadline, |room, folder, _| (room, folder))
+}
+
+/// [`resolve_room_in`] with a fresh question to git, whatever this process remembers of `cwd`.
+pub(super) fn resolve_room_now(
+    keep: &Path,
+    cwd: &Path,
+    deadline: Instant,
+) -> Option<(String, String)> {
+    match git_place(cwd, deadline) {
+        Some(place) => Some((
             room_id(&place.common_dir),
             place.toplevel.to_string_lossy().into_owned(),
+        )),
+        None => folder_rooms::named_room(keep, cwd),
+    }
+}
+
+/// Resolve the same room for a human-facing sheet, retaining the canonical repository name
+/// (shared across linked worktrees) or the configured named folder.
+pub(crate) fn resolve_room_named_in(
+    keep: &Path,
+    cwd: &Path,
+    deadline: Instant,
+) -> Option<(String, String, String)> {
+    resolve_room_with(keep, cwd, deadline, |room, folder, name_path| {
+        let name = name_path
+            .unwrap_or(Path::new(&folder))
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or(&room)
+            .to_owned();
+        (room, folder, name)
+    })
+}
+
+fn resolve_room_with<T>(
+    keep: &Path,
+    cwd: &Path,
+    deadline: Instant,
+    found: impl FnOnce(String, String, Option<&Path>) -> T,
+) -> Option<T> {
+    if let Some(place) = git_place_cached(cwd, deadline) {
+        let common = Path::new(&place.common_dir);
+        let name_path = if common.file_name().is_some_and(|name| name == ".git") {
+            common.parent().unwrap_or(common)
+        } else {
+            common
+        };
+        return Some(found(
+            room_id(&place.common_dir),
+            place.toplevel.to_string_lossy().into_owned(),
+            Some(name_path),
         ));
     }
-    folder_rooms::named_room(keep, cwd)
+    folder_rooms::named_room(keep, cwd).map(|(room, folder)| found(room, folder, None))
 }
 
 /// Slice `chain` strictly above `pid` (its parent and earlier ancestors),
@@ -323,6 +430,18 @@ fn reuse_inherited_room(
         worktree: here.to_string_lossy().into_owned(),
         parent_root: Some(root),
     })
+}
+
+/// The parent's room a session outside any repository works in, by its own row.
+pub(super) fn inherited_room_for_session(
+    keep: &Path,
+    store: &BridgeStore,
+    sid: &str,
+    cwd: &Path,
+    deadline: Instant,
+) -> Option<(String, String)> {
+    let row = store.session_by_id(sid).ok().flatten()?;
+    reuse_inherited_room(keep, store, row, cwd, deadline).map(RoomBinding::into_location)
 }
 
 /// Tailer-side reuse also verifies the recorded process is still alive.
@@ -747,6 +866,9 @@ fn bind_mcp_core(
         //    (tracks `/clear` and `claude -c` immediately on the live PID).
         if let Some(dir) = claude_sessions_dir.filter(|_| use_claude_identity) {
             if let Some(cs) = crate::claude_sessions::session_of(dir, proc.pid) {
+                if store.opted_out_before_enrollment(&cs.session_id) {
+                    return unbound_after_leave();
+                }
                 if let Ok(Some(existing)) = store.session_by_id(&cs.session_id) {
                     if existing.left_at.is_some() {
                         return BindResult::Unbound {
@@ -870,6 +992,9 @@ fn bind_mcp_core(
     // 4. Claude's env may be stale after /clear and may be inherited by other agents.
     if use_claude_identity {
         if let Some(sid) = claude_env_sid.map(str::trim).filter(|s| !s.is_empty()) {
+            if store.opted_out_before_enrollment(sid) {
+                return unbound_after_leave();
+            }
             if let Ok(Some(existing)) = store.session_by_id(sid) {
                 if existing.left_at.is_some() {
                     return BindResult::Unbound {
@@ -920,6 +1045,13 @@ fn bind_mcp_core(
     }
 }
 
+fn unbound_after_leave() -> BindResult {
+    BindResult::Unbound {
+        reason: "This session left the bridge. Run `csr-engine companion bridge join` to rejoin."
+            .into(),
+    }
+}
+
 fn bind_codex_first_call(
     store: &BridgeStore,
     proc: &ProcInfo,
@@ -938,6 +1070,9 @@ fn bind_codex_first_call(
         || !is_agent_process_alive(proc.pid, Some(proc.started_at_us))
     {
         return unbound(UNBOUND_HELP);
+    }
+    if store.opted_out_before_enrollment(thread) {
+        return unbound_after_leave();
     }
     if store
         .with_conn(|conn| {
@@ -990,11 +1125,28 @@ fn bind_codex_first_call(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use std::process::Command;
 
-    pub(super) fn init_git_repo(dir: &Path) {
+    #[test]
+    fn pane_consent_observes_a_changed_switch_at_the_next_probe() {
+        let home = tempfile::tempdir().unwrap();
+        let _switch = KillSwitchForTest::set(false);
+        let path = home.path().join(SWITCH);
+        assert_eq!(pane_consent(home.path(), true), None);
+        std::fs::write(&path, r#"{"on":true,"vendors":["claude"]}"#).unwrap();
+        assert_eq!(
+            pane_consent(home.path(), true),
+            Some(vec![Provider::Claude])
+        );
+        std::fs::write(&path, r#"{"on":true,"vendors":["codex"]}"#).unwrap();
+        assert_eq!(pane_consent(home.path(), true), Some(vec![Provider::Codex]));
+        std::fs::write(&path, r#"{"on":false,"vendors":["codex"]}"#).unwrap();
+        assert_eq!(pane_consent(home.path(), true), None);
+    }
+
+    pub(in crate::bridge) fn init_git_repo(dir: &Path) {
         let mut cmd = Command::new("git");
         for (k, _) in std::env::vars_os() {
             if k.to_string_lossy().starts_with("GIT_") {
@@ -1008,6 +1160,63 @@ mod tests {
             .status()
             .unwrap()
             .success());
+    }
+
+    #[test]
+    fn named_room_identity_uses_the_common_git_name_in_linked_worktrees() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("project-name");
+        let wt = tmp.path().join("worker-checkout");
+        std::fs::create_dir(&repo).unwrap();
+        init_git_repo(&repo);
+        let git = |args: &[&str]| {
+            let mut cmd = Command::new("git");
+            for (key, _) in std::env::vars_os() {
+                if key.to_string_lossy().starts_with("GIT_") {
+                    cmd.env_remove(&key);
+                }
+            }
+            assert!(cmd
+                .current_dir(&repo)
+                .args(args)
+                .status()
+                .unwrap()
+                .success());
+        };
+        git(&[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "--allow-empty",
+            "-qm",
+            "fixture",
+        ]);
+        git(&[
+            "-c",
+            "core.hooksPath=/dev/null",
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            wt.to_str().unwrap(),
+        ]);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let main = resolve_room_named_in(tmp.path(), &repo, deadline).unwrap();
+        let linked = resolve_room_named_in(tmp.path(), &wt, deadline).unwrap();
+        assert_eq!(main.0, linked.0);
+        assert_eq!(main.2, "project-name");
+        assert_eq!(linked.2, main.2);
+        assert_eq!(Path::new(&linked.1), wt.canonicalize().unwrap());
+        assert_eq!(
+            resolve_room_in(tmp.path(), &wt, deadline),
+            Some((linked.0, linked.1))
+        );
     }
 
     #[test]
@@ -1148,6 +1357,68 @@ mod tests {
         assert_eq!(revived.agent_pid, Some(proc.pid));
         assert_eq!(revived.agent_started_at, Some(proc.started_at_us));
         assert_eq!(revived.left_at, None);
+    }
+
+    #[test]
+    fn codex_first_call_reopens_only_the_fresh_reaped_root_on_the_same_host() {
+        let tmp = tempfile::tempdir().unwrap();
+        let keep = tmp.path().join("keep");
+        set_enabled(&keep, true, "test", &[Provider::Codex]).unwrap();
+        let store = BridgeStore::open(&keep.join("bridge.db")).unwrap();
+        let proc = proc_info(std::process::id()).unwrap();
+        let repo = tmp.path().join("repo");
+        let other_repo = tmp.path().join("other");
+        for path in [&repo, &other_repo] {
+            std::fs::create_dir(path).unwrap();
+            init_git_repo(path);
+        }
+        let thread = "reopened-root";
+        let call = |cwd: &Path, now| {
+            bind_codex_first_call(&store, &proc, thread, now, || Some(cwd.to_owned()), true)
+        };
+        let row = || store.session_by_id(thread).unwrap().unwrap();
+        assert!(matches!(call(&repo, 10.), BindResult::Bound(_)));
+        let original = row();
+        // SessionEnd reaps the thread while the process hosting it stays live.
+        super::super::codex::host::end_session(&store, &keep, thread, 20.).unwrap();
+        assert!(!super::super::store::has_enrolled_marker(&keep, thread));
+        assert!(matches!(call(&repo, 20.), BindResult::Unbound { .. }));
+        assert!(matches!(call(&other_repo, 21.), BindResult::Unbound { .. }));
+        assert_eq!(row().left_at, Some(20.));
+
+        let set_binding = |worktree: &str, parent: Option<&str>, last_seen: f64| {
+            store
+                .with_conn(|conn| {
+                    conn.execute(
+                        "UPDATE bridge_sessions SET worktree = ?2, parent_root = ?3, last_seen = ?4
+                         WHERE session = ?1",
+                        rusqlite::params![thread, worktree, parent, last_seen],
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+        };
+        set_binding("/prior/worktree", None, 10.);
+        assert!(matches!(call(&repo, 21.), BindResult::Unbound { .. }));
+        set_binding(&original.worktree, Some("parent"), 10.);
+        assert!(matches!(call(&repo, 21.), BindResult::Unbound { .. }));
+        set_binding(&original.worktree, None, 23.);
+        assert!(matches!(call(&repo, 22.), BindResult::Unbound { .. }));
+
+        assert!(matches!(call(&repo, 24.), BindResult::Bound(_)));
+        let revived = row();
+        assert_eq!(revived.left_at, None);
+        assert_eq!(revived.last_seen, 24.);
+        assert_eq!(revived.agent_pid, original.agent_pid);
+        assert_eq!(revived.agent_started_at, original.agent_started_at);
+        assert_eq!(revived.room, original.room);
+        assert_eq!(revived.worktree, original.worktree);
+        assert!(super::super::store::has_enrolled_marker(&keep, thread));
+
+        store.mark_session_left(thread, 25.).unwrap();
+        assert!(matches!(call(&repo, 26.), BindResult::Unbound { .. }));
+        assert_eq!(row().left_at, Some(25.));
+        assert!(!super::super::store::has_enrolled_marker(&keep, thread));
     }
 
     #[test]

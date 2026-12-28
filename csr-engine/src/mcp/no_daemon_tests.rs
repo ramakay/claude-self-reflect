@@ -62,6 +62,7 @@ fn reflect() -> ReflectOnPastParams {
         limit: Some(5),
         min_score: Some(0.0),
         project: Some("all".into()),
+        ..Default::default()
     }
 }
 
@@ -87,6 +88,85 @@ async fn no_daemon_process_answers_at_once_and_says_so() {
         answer.contains("daemon lock and socket handshake"),
         "the keyword results are missing"
     );
+}
+
+#[tokio::test]
+async fn more_defaults_to_the_chunk_page_when_parts_cannot_answer() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let (_, server, _) = installed_agent(&tmp).await;
+    let params = |offset| {
+        Parameters(GetMoreResultsParams {
+            query: "socket handshake".into(),
+            offset,
+            limit: None,
+            min_score: None,
+            project: Some("all".into()),
+        })
+    };
+    let ordinary = text(server.get_more_results(params(None)).await);
+    assert!(
+        ordinary.contains("<offset>5</offset>") || ordinary.contains("No results at offset 5"),
+        "{ordinary}"
+    );
+    let explicit = text(server.get_more_results(params(Some(0))).await);
+    assert!(explicit.contains("<offset>0</offset>"), "{explicit}");
+}
+
+#[tokio::test]
+async fn multiquery_uses_hints_during_a_daemon_outage() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let (_, server, _) = installed_agent(&tmp).await;
+    let query = "unrelated original wording";
+    let alternate = "daemon lock and socket handshake";
+    let reflect_params = ReflectOnPastParams {
+        query: query.into(),
+        alternates: Some(vec![alternate.into()]),
+        project: Some("all".into()),
+        ..Default::default()
+    };
+    let reflect = text(server.reflect_on_past(Parameters(reflect_params)).await);
+    assert!(reflect.contains("<q>unrelated original wording</q>"));
+    assert!(reflect.contains(alternate));
+    let quick_params = QuickCheckParams {
+        query: query.into(),
+        alternates: Some(vec![alternate.into()]),
+        exact: Some(vec![alternate.into()]),
+        project: Some("all".into()),
+        ..Default::default()
+    };
+    let quick = text(server.quick_check(Parameters(quick_params)).await);
+    assert!(quick.contains("<found>true</found>"));
+    assert!(quick.contains(alternate));
+    let literal_query = QuickCheckParams {
+        query: "Did we discuss Bond-ZZHE87751?".into(),
+        exact: Some(vec![alternate.into()]),
+        project: Some("all".into()),
+        ..Default::default()
+    };
+    let missing = text(server.quick_check(Parameters(literal_query)).await);
+    assert!(missing.contains("<found>false</found>"));
+    assert!(!server.embeddings.is_loaded());
+}
+
+#[tokio::test]
+async fn multiquery_empty_normalized_hints_keep_the_query_only_response() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let (_, server, _) = installed_agent(&tmp).await;
+    let plain = text(server.reflect_on_past(Parameters(reflect())).await);
+    let mut duplicate = reflect();
+    duplicate.alternates = Some(vec!["  SOCKET   handshake ".into()]);
+    duplicate.exact = Some(vec![" ".into()]);
+    duplicate.when = Some(" ".into());
+    let same = text(server.reflect_on_past(Parameters(duplicate)).await);
+    assert_eq!(same, plain);
+    // A time that cannot be read adds the line that says so, and nothing else.
+    let mut unread = reflect();
+    unread.when = Some("unknown".into());
+    let told = text(server.reflect_on_past(Parameters(unread)).await);
+    let (before, note) = told.split_once("  <search_note>").expect("a note");
+    let (note, after) = note.split_once("</search_note>\n").unwrap();
+    assert!(note.contains("time in when was not understood"), "{note}");
+    assert_eq!(format!("{before}{after}"), plain);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -200,4 +280,43 @@ async fn a_socket_file_is_still_waited_for() {
         answer.contains("daemon restarting"),
         "the answer does not say the daemon is restarting"
     );
+}
+
+#[tokio::test]
+async fn passage_followup_refuses_keyword_fallback() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let (_, server, _) = installed_agent(&tmp).await;
+    let result = server
+        .reflect_on_past(Parameters(ReflectOnPastParams {
+            query: "unrelated original wording".into(),
+            alternates: Some(vec!["daemon lock and socket handshake".into()]),
+            passage_offset: Some(0),
+            project: Some("all".into()),
+            ..Default::default()
+        }))
+        .await;
+    let error = result.expect_err("keyword fallback must be refused for passage alternatives");
+    assert!(error.message.contains("passage alternatives unavailable"));
+}
+
+#[tokio::test]
+async fn inline_evidence_does_not_attach_to_keyword_fallback() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let (_, server, _) = installed_agent(&tmp).await;
+    let answer = text(
+        server
+            .reflect_on_past(Parameters(ReflectOnPastParams {
+                query: "unrelated original wording".into(),
+                alternates: Some(vec!["daemon lock and socket handshake".into()]),
+                include_evidence: Some(true),
+                project: Some("all".into()),
+                ..Default::default()
+            }))
+            .await,
+    );
+    assert!(
+        answer.contains("daemon lock and socket handshake"),
+        "{answer}"
+    );
+    assert!(!answer.contains("<secondary-evidence"), "{answer}");
 }

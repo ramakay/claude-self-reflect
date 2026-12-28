@@ -44,7 +44,12 @@ pub(crate) fn hook_files(home: &Path, codex_dir: &Path, vendors: &[Provider]) ->
 /// The MCP server and permissions files [`install_with_notice`] writes for `vendors` (agy only).
 pub(crate) fn mcp_files(home: &Path, vendors: &[Provider]) -> Vec<PathBuf> {
     if vendors.contains(&Provider::Agy) {
-        vec![setup_agy::mcp_file(home), setup_agy::settings_file(home)]
+        vec![
+            setup_agy::mcp_file(home),
+            setup_agy::settings_file(home),
+            setup_agy::permission_receipt(home),
+            setup_agy::permission_lock_path(home),
+        ]
     } else {
         Vec::new()
     }
@@ -73,6 +78,11 @@ pub(crate) fn install_with_notice(
     }
     if vendors.contains(&Provider::Agy) {
         match setup_agy::install_into(home, binary) {
+            Ok(report) if report.foreign_server => notice(&format!(
+                "Skipped agy bridge setup. A foreign '{}' server is registered in {}.",
+                setup_agy::AGY_MCP_NAME,
+                setup_agy::mcp_file(home).display()
+            )),
             Ok(_) => notice(setup_agy::AGY_RESTART_NOTICE),
             Err(error) => notice(&warning(&error)),
         }
@@ -155,7 +165,7 @@ mod tests {
         install_with_notice(
             home.path(),
             &home.path().join(".codex"),
-            Path::new("/fixture/csr-engine"),
+            &std::env::current_exe().unwrap(),
             &[Provider::Agy],
             |notice| {
                 notices.push(notice.to_owned());
@@ -182,7 +192,7 @@ mod tests {
             install_with_notice(
                 home.path(),
                 &home.path().join(".codex"),
-                Path::new("/fixture/csr-engine"),
+                &std::env::current_exe().unwrap(),
                 &[Provider::Agy],
                 |notice| {
                     notices.push(notice.to_owned());
@@ -211,7 +221,8 @@ mod tests {
         fs::write(codex.join("hooks.json"), "invalid fixture JSON").unwrap();
         let vendors = [Provider::Codex, Provider::Agy];
         let mut notices = Vec::new();
-        let binary = Path::new("/csr-engine-fixture");
+        let executable = std::env::current_exe().unwrap();
+        let binary = executable.as_path();
         install_with_notice(home.path(), &codex, binary, &vendors, |notice| {
             notices.push(notice.to_owned());
         });

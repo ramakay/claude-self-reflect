@@ -18,13 +18,13 @@ const ANCHOR_BYTES: u64 = 4096;
 /// parser and compressed prefix together. Check both ends of the consumed
 /// range to catch the usual in-place truncate-and-regrow case as well.
 #[derive(PartialEq)]
-struct Anchors {
+pub(super) struct Anchors {
     head: blake3::Hash,
     tail: blake3::Hash,
 }
 
 impl Anchors {
-    fn read(file: &File, end: u64) -> Result<Self> {
+    pub(super) fn read(file: &File, end: u64) -> Result<Self> {
         let mut head = vec![0; end.min(ANCHOR_BYTES) as usize];
         file.read_exact_at(&mut head, 0)?;
         let mut tail = vec![0; head.len()];
@@ -91,7 +91,9 @@ pub(super) fn capture(
     input.seek(SeekFrom::Start(offset))?;
     let mut writer = Writer::new(
         engine.data_dir(),
-        prefix.zip(old.as_ref().map(|(_, saved)| &saved.end)),
+        prefix
+            .zip(old.as_ref())
+            .map(|(file, (_, saved))| (file, &saved.end, &saved.end)),
     )?;
     let mut id = String::new();
     let mut end = offset;

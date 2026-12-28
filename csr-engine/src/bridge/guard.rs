@@ -4,6 +4,7 @@ use super::{
 };
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Value};
+use std::io::{Read, Write};
 use std::path::Path;
 
 // Shell expansions may change argv after validation. Require review when the
@@ -266,6 +267,7 @@ pub(super) fn observe_agy(keep: &Path, id: &str, line: &str) -> Result<()> {
         if fs2::FileExt::try_lock_exclusive(&writer).is_err() {
             return Ok(());
         }
+        let _writer = super::HeldFlock(writer);
         state::update_locked(keep, id, |run| {
             apply(keep, run, &reason);
             Ok(())
@@ -333,13 +335,33 @@ pub(super) fn check_seat_sandbox_bypass(line: &str) -> Result<()> {
 }
 
 pub fn hook(keep: &Path, provider: &str) {
-    if provider == "codex" && state::env_run_id().is_none() {
-        return;
+    let run_id = state::env_run_id();
+    let stdout = std::io::stdout();
+    let mut out = stdout.lock();
+    hook_io(
+        keep,
+        provider,
+        run_id.as_deref(),
+        std::io::stdin().lock(),
+        &mut out,
+    )
+    .expect("failed writing bridge guard decision");
+}
+
+fn hook_io(
+    keep: &Path,
+    provider: &str,
+    run_id: Option<&str>,
+    reader: impl Read,
+    writer: &mut impl Write,
+) -> std::io::Result<()> {
+    if provider == "codex" && run_id.is_none() {
+        return Ok(());
     }
     let check = (|| -> Result<()> {
-        let e: Value = serde_json::from_reader(std::io::stdin())?;
-        let id = state::env_run_id().context("missing run context")?;
-        let r = state::read(keep, &id)?;
+        let e: Value = serde_json::from_reader(reader)?;
+        let id = run_id.context("missing run context")?;
+        let r = state::read(keep, id)?;
         let c = config::load(keep, &config::repo_root(&r.worktree)?)?.config;
         let line = if matches!(provider, "claude" | "codex") {
             e.pointer("/tool_input/command")
@@ -363,8 +385,8 @@ pub fn hook(keep: &Path, provider: &str) {
         Ok(()) => ("ask", String::new()),
         Err(e) => ("deny", format!("bridge guard: {e:#}")),
     };
-    if provider == "codex" && decision != "deny" {
-        return;
+    if matches!(provider, "claude" | "codex") && decision != "deny" {
+        return Ok(());
     }
     let value = if matches!(provider, "claude" | "codex") {
         json!({"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":decision,"permissionDecisionReason":reason}})
@@ -373,7 +395,9 @@ pub fn hook(keep: &Path, provider: &str) {
     } else {
         json!({"decision":"ask"})
     };
-    println!("{value}");
+    writeln!(writer, "{value}")?;
+    writer.flush()?;
+    Ok(())
 }
 #[cfg(test)]
 mod tests {
@@ -615,6 +639,35 @@ max_live = 1
         assert_eq!(count_blockers(), 2);
     }
 
+    /// A program that another thread starts holds a copy of the state lock until
+    /// it runs. The next observation must still find that lock free.
+    #[test]
+    fn an_observation_lands_while_another_program_is_starting() {
+        use std::os::{fd::AsRawFd, unix::net::UnixStream, unix::process::CommandExt};
+
+        let (_tmp, keep, run) = agy_fixture();
+        let (mut forked, tell) = UnixStream::pair().unwrap();
+        let fd = tell.as_raw_fd();
+        let starting = state::update(&keep, &run.id, |_| {
+            let mut program = std::process::Command::new("true");
+            // SAFETY: `write` and `usleep` may both be called between fork and exec.
+            unsafe {
+                program.pre_exec(move || {
+                    libc::write(fd, b"x".as_ptr().cast(), 1);
+                    libc::usleep(900_000);
+                    Ok(())
+                });
+            }
+            let starting = std::thread::spawn(move || program.status());
+            forked.read_exact(&mut [0])?;
+            Ok(starting)
+        })
+        .unwrap();
+        observe_agy(&keep, &run.id, "zsh x.sh").unwrap();
+        assert!(state::read(&keep, &run.id).unwrap().unguarded);
+        assert!(starting.join().unwrap().unwrap().success());
+    }
+
     #[test]
     fn clear_observations_resets_file_so_replay_finds_nothing() {
         let (_tmp, keep, mut run) = agy_fixture();
@@ -689,5 +742,244 @@ max_live = 1
         );
         assert!(replayed_incident.published);
         assert_eq!(count_blockers(), 1);
+    }
+
+    fn hook_safety_fixture() -> (tempfile::TempDir, std::path::PathBuf, state::Run) {
+        let (tmp, keep, run) = agy_fixture();
+        let existing = std::fs::read_to_string(keep.join("bridge.toml")).unwrap();
+        let updated = existing.replacen(
+            "deny = [{ argv_prefix = [\"gh\"] }]",
+            "deny = [{ argv_contains = \"--no-verify\" }, { argv_prefix = [\"git\", \"push\"], unless_arg_prefix = \"studio:\" }, { argv_prefix = [\"gh\"] }, { env_assign = \"CSR_PRECOMMIT_PLAN\" }]",
+            1,
+        );
+        std::fs::write(keep.join("bridge.toml"), updated).unwrap();
+        (tmp, keep, run)
+    }
+
+    fn run_hook_io(keep: &Path, provider: &str, run_id: Option<&str>, payload: &str) -> String {
+        let mut out = Vec::new();
+        hook_io(keep, provider, run_id, payload.as_bytes(), &mut out).unwrap();
+        String::from_utf8(out).unwrap()
+    }
+
+    #[test]
+    fn hook_io_propagates_write_and_flush_failures_on_denial() {
+        struct FailWriter {
+            fail_flush: bool,
+        }
+        impl Write for FailWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                if self.fail_flush {
+                    Ok(buf.len())
+                } else {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "write failed",
+                    ))
+                }
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                if self.fail_flush {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "flush failed",
+                    ))
+                } else {
+                    Ok(())
+                }
+            }
+        }
+
+        let (_tmp, keep, run) = hook_safety_fixture();
+        let deny_payload = r#"{"tool_input":{"command":"git push origin main"}}"#;
+        let pass_payload = r#"{"tool_input":{"command":"git rev-parse HEAD"}}"#;
+
+        let write_err = hook_io(
+            &keep,
+            "claude",
+            Some(&run.id),
+            deny_payload.as_bytes(),
+            &mut FailWriter { fail_flush: false },
+        )
+        .unwrap_err();
+        assert_eq!(write_err.kind(), std::io::ErrorKind::BrokenPipe);
+
+        let flush_err = hook_io(
+            &keep,
+            "claude",
+            Some(&run.id),
+            deny_payload.as_bytes(),
+            &mut FailWriter { fail_flush: true },
+        )
+        .unwrap_err();
+        assert_eq!(flush_err.kind(), std::io::ErrorKind::BrokenPipe);
+
+        // Passing Claude commands emit no output and therefore succeed without writing.
+        hook_io(
+            &keep,
+            "claude",
+            Some(&run.id),
+            pass_payload.as_bytes(),
+            &mut FailWriter { fail_flush: false },
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn claude_hook_emits_nothing_on_pass_and_never_auto_approves() {
+        let (_tmp, keep, run) = hook_safety_fixture();
+        for cmd in [
+            "git rev-parse HEAD",
+            "git -C /w status",
+            "csr-engine companion bridge note ready-for-review /tmp/note.md",
+        ] {
+            let payload =
+                json!({"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": cmd}})
+                    .to_string();
+            let out = run_hook_io(&keep, "claude", Some(&run.id), &payload);
+            assert!(out.is_empty(), "expected empty output for {cmd}, got {out}");
+        }
+    }
+
+    #[test]
+    fn claude_hook_preserves_denials_and_malformed_input_fail_closed() {
+        let (_tmp, keep, run) = hook_safety_fixture();
+        for cmd in [
+            "git push origin main",
+            "git commit --no-verify -m x",
+            "gh pr create",
+            "CSR_PRECOMMIT_PLAN=1 git commit -m x",
+            "echo $(pkill -f foo)",
+            "cat a > b.rs",
+            "zsh x.sh",
+        ] {
+            let payload =
+                json!({"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": cmd}})
+                    .to_string();
+            let out = run_hook_io(&keep, "claude", Some(&run.id), &payload);
+            let v: Value = serde_json::from_str(&out).expect("deny output must be JSON");
+            assert_eq!(
+                v["hookSpecificOutput"]["hookEventName"], "PreToolUse",
+                "{cmd}"
+            );
+            assert_eq!(
+                v["hookSpecificOutput"]["permissionDecision"], "deny",
+                "{cmd}"
+            );
+            let reason = v["hookSpecificOutput"]["permissionDecisionReason"]
+                .as_str()
+                .unwrap();
+            assert!(reason.starts_with("bridge guard: "), "{cmd}: {reason}");
+        }
+
+        for (run_id, payload) in [
+            (Some(run.id.as_str()), ""),
+            (Some(run.id.as_str()), "{bad"),
+            (Some(run.id.as_str()), "{}"),
+            (Some(run.id.as_str()), r#"{"tool_input":{"command":42}}"#),
+            (
+                Some(run.id.as_str()),
+                r#"{"toolCall":{"args":{"CommandLine":"git status"}}}"#,
+            ),
+            (None, r#"{"tool_input":{"command":"git rev-parse HEAD"}}"#),
+            (
+                Some("00000000-0000-0000-0000-000000000000"),
+                r#"{"tool_input":{"command":"git rev-parse HEAD"}}"#,
+            ),
+        ] {
+            let out = run_hook_io(&keep, "claude", run_id, payload);
+            let v: Value =
+                serde_json::from_str(&out).expect("fail-closed deny output must be JSON");
+            assert_eq!(v["hookSpecificOutput"]["hookEventName"], "PreToolUse");
+            assert_eq!(v["hookSpecificOutput"]["permissionDecision"], "deny");
+            let reason = v["hookSpecificOutput"]["permissionDecisionReason"]
+                .as_str()
+                .unwrap();
+            assert!(reason.starts_with("bridge guard: "), "{payload}: {reason}");
+        }
+    }
+
+    #[test]
+    fn codex_and_agy_hook_contracts_remain_unchanged() {
+        let (_tmp, keep, mut run) = hook_safety_fixture();
+
+        // Codex without run context emits nothing even for denied or malformed payloads.
+        for payload in ["{bad", r#"{"tool_input":{"command":"gh pr create"}}"#] {
+            assert!(run_hook_io(&keep, "codex", None, payload).is_empty());
+        }
+
+        // Codex with run context emits nothing on pass, PreToolUse deny JSON on fail.
+        assert!(run_hook_io(
+            &keep,
+            "codex",
+            Some(&run.id),
+            r#"{"tool_input":{"command":"git rev-parse HEAD"}}"#,
+        )
+        .is_empty());
+        for payload in [
+            r#"{"tool_input":{"command":"gh pr create"}}"#,
+            r#"{"tool_input":{"command":"git push origin main"}}"#,
+            "{bad",
+        ] {
+            let out = run_hook_io(&keep, "codex", Some(&run.id), payload);
+            let v: Value = serde_json::from_str(&out).unwrap();
+            assert_eq!(v["hookSpecificOutput"]["hookEventName"], "PreToolUse");
+            assert_eq!(v["hookSpecificOutput"]["permissionDecision"], "deny");
+        }
+
+        // Agy emits {"decision":"ask"} on pass and {"decision":"deny",...} on fail/malformed/missing run.
+        let agy_pass = run_hook_io(
+            &keep,
+            "agy",
+            Some(&run.id),
+            r#"{"toolCall":{"args":{"CommandLine":"git rev-parse HEAD"}}}"#,
+        );
+        let agy_pass_val: Value = serde_json::from_str(&agy_pass).unwrap();
+        assert_eq!(agy_pass_val, json!({"decision": "ask"}));
+
+        for (rid, payload) in [
+            (
+                Some(run.id.as_str()),
+                r#"{"toolCall":{"args":{"CommandLine":"gh pr create"}}}"#,
+            ),
+            (
+                Some(run.id.as_str()),
+                r#"{"toolCall":{"args":{"CommandLine":"git push origin main"}}}"#,
+            ),
+            (Some(run.id.as_str()), "{bad"),
+            (
+                None,
+                r#"{"toolCall":{"args":{"CommandLine":"git rev-parse HEAD"}}}"#,
+            ),
+        ] {
+            let out = run_hook_io(&keep, "agy", rid, payload);
+            let v: Value = serde_json::from_str(&out).unwrap();
+            assert_eq!(v["decision"], "deny");
+            assert!(v["reason"].as_str().unwrap().starts_with("bridge guard: "));
+        }
+
+        // Agy seat sandbox bypass check still governs BypassSandbox=true.
+        run.seat = true;
+        state::save(&keep, &run).unwrap();
+        let seat_ok = run_hook_io(
+            &keep,
+            "agy",
+            Some(&run.id),
+            r#"{"toolCall":{"args":{"CommandLine":"csr-engine companion bridge ps","BypassSandbox":true}}}"#,
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(&seat_ok).unwrap(),
+            json!({"decision": "ask"})
+        );
+        let seat_deny = run_hook_io(
+            &keep,
+            "agy",
+            Some(&run.id),
+            r#"{"toolCall":{"args":{"CommandLine":"git status","BypassSandbox":true}}}"#,
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(&seat_deny).unwrap()["decision"],
+            "deny"
+        );
     }
 }

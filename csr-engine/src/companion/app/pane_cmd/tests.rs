@@ -67,6 +67,8 @@ struct Fake {
     data: Mutex<Option<Value>>,
     asked: Mutex<Vec<(String, String)>>,
     runs: Mutex<Vec<Vec<String>>>,
+    /// The session a panel shows and draws now.
+    drawn: Mutex<Option<String>>,
 }
 
 impl Fake {
@@ -76,6 +78,7 @@ impl Fake {
             data: Mutex::new(data),
             asked: Mutex::default(),
             runs: Mutex::default(),
+            drawn: Mutex::default(),
         })
     }
 
@@ -136,6 +139,10 @@ impl Outside for Fake {
 
     fn engine(&self) -> Option<String> {
         Some(ENGINE.into())
+    }
+
+    fn panel_draws(&self, sid: &str) -> bool {
+        self.drawn.lock().unwrap().as_deref() == Some(sid)
     }
 }
 
@@ -328,6 +335,20 @@ async fn session_start_in_herdr_no_status_line_old_pane_closed_new_split_watches
         [("/repo".to_string(), "sess-1".to_string())]
     );
     assert!(r.opened().is_empty());
+}
+
+/// A setting pressed on the panel reloads the plugin: the panel of this session stays as it is,
+/// and one of another session is still closed for a fresh one.
+#[tokio::test]
+async fn a_start_again_keeps_the_panel_that_shows_this_session() {
+    for (drawn, kept) in [("sess-1", true), ("sess-0", false)] {
+        let r = rig(true, true, shifts());
+        *r.outside.drawn.lock().unwrap() = Some(drawn.into());
+        r.started().await;
+        assert_eq!(r.outside.ran("close").is_none(), kept, "{drawn}");
+        assert_eq!(r.outside.ran("split").is_none(), kept, "{drawn}");
+        assert!(r.opened().is_empty(), "no second pane inside Claude Code");
+    }
 }
 
 #[tokio::test]

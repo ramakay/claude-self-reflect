@@ -8,14 +8,21 @@ use crate::{
 };
 use std::collections::BTreeSet;
 
+#[cfg(feature = "rune-native")]
+#[path = "receipt.rs"]
+pub(crate) mod receipt;
+
 pub(crate) fn clean(raw: &str) -> String {
+    clean_value(raw).unwrap_or_else(|| "Details withheld".into())
+}
+
+pub(crate) fn clean_value(raw: &str) -> Option<String> {
     sanitize::sanitize_body(raw, false)
         .ok()
         .map(|(s, _)| {
             item::truncate_utf8(&s.split_whitespace().collect::<Vec<_>>().join(" "), 240).to_owned()
         })
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "Details withheld".into())
 }
 
 pub(crate) fn percent_left(message: &str) -> Option<f64> {
@@ -58,7 +65,7 @@ pub(super) fn quota_group(provider: Provider, model: Option<&str>) -> &'static s
     }
 }
 
-fn agy_group_from_label(label_text: &str) -> Option<&'static str> {
+pub(in crate::bridge) fn agy_group_from_label(label_text: &str) -> Option<&'static str> {
     if let Some(group) = super::super::budget::agy_group(label_text) {
         return Some(group);
     }
@@ -80,7 +87,7 @@ fn agy_group_from_label(label_text: &str) -> Option<&'static str> {
 
 /// The meter a worker on `lane` draws on: the API credit for a `billing = "api"` lane, else the
 /// provider's own group.
-pub(super) fn quota_group_for_lane(
+pub(in crate::bridge) fn quota_group_for_lane(
     lane: &crate::bridge::schema::Lane,
     provider: Provider,
     model: Option<&str>,
@@ -128,6 +135,37 @@ pub(super) fn reading_for_lane_in(
     }
 }
 
+fn weekly_limits(cfg: Option<&Config>, group: &str) -> (f64, u64) {
+    cfg.and_then(|c| {
+        c.gates.values().find_map(|g| match g {
+            Gate::Reading {
+                group: grp,
+                window,
+                min_left_pct,
+                max_age_secs,
+            } if grp == group && window == "weekly" => Some((*min_left_pct, *max_age_secs)),
+            _ => None,
+        })
+    })
+    .unwrap_or_else(|| {
+        let default_floor = if group == gates::AGY_GEMINI {
+            15.0
+        } else {
+            10.0
+        };
+        (default_floor, 3_600)
+    })
+}
+
+pub(in crate::bridge) fn cached_codex_weekly(
+    cfg: Option<&Config>,
+    keep: &Path,
+    now: f64,
+) -> Option<f64> {
+    let (_, max_age) = weekly_limits(cfg, "Codex");
+    crate::bridge::capacity::codex_weekly_left(keep, max_age, now)
+}
+
 pub(super) fn reading_for_model(
     cfg: Option<&Config>,
     keep: &Path,
@@ -136,25 +174,7 @@ pub(super) fn reading_for_model(
     now: f64,
 ) -> QuotaReading {
     let group = quota_group(provider, model);
-    let (floor, max_age) = cfg
-        .and_then(|c| {
-            c.gates.values().find_map(|g| match g {
-                Gate::Reading {
-                    group: grp,
-                    window,
-                    min_left_pct,
-                    max_age_secs,
-                } if grp == group && window == "weekly" => Some((*min_left_pct, *max_age_secs)),
-                _ => None,
-            })
-        })
-        .unwrap_or_else(|| {
-            let default_floor = match provider {
-                Provider::Agy if group == gates::AGY_GEMINI => 15.0,
-                _ => 10.0,
-            };
-            (default_floor, 3_600)
-        });
+    let (floor, max_age) = weekly_limits(cfg, group);
     let weekly = gates::local_reading(keep, group, "weekly", max_age, now)
         .filter(|r| r.resets.is_none_or(|reset| reset > now));
     let five_hour_left_pct = if group == "Claude" {
@@ -207,9 +227,19 @@ pub(super) fn quotas(
     labels: &BTreeMap<String, String>,
     lead_gone: bool,
 ) -> Result<Quotas> {
-    quotas_with(cfg, keep, taker, labels, store::now_secs(), lead_gone)
+    quotas_with(
+        cfg,
+        keep,
+        taker,
+        labels,
+        store::now_secs(),
+        lead_gone,
+        false,
+    )
 }
 
+/// The meters for the daemon's check of each room's lead, once a minute. It may reuse what a gate
+/// command said (see [`shared_answer`]).
 pub(super) fn quotas_at(
     cfg: &Config,
     keep: &Path,
@@ -217,11 +247,53 @@ pub(super) fn quotas_at(
     labels: &BTreeMap<String, String>,
     now: f64,
 ) -> Result<Quotas> {
-    quotas_with(cfg, keep, taker, labels, now, false)
+    quotas_with(cfg, keep, taker, labels, now, false, true)
+}
+
+/// How long the daemon's lead check reuses what a gate command said.
+const ANSWER_SECS: f64 = 300.;
+
+/// A gate command's last answer and when it was asked, by keep folder and gate.
+type Answers = BTreeMap<(PathBuf, String), (f64, gates::Reading)>;
+
+/// What the gate command `name` says, asked at most once in [`ANSWER_SECS`] for all rooms: its
+/// meter belongs to the account, not to a room. Asked for each room at each check, the daemon ran
+/// the command about 5,000 times a day with five rooms. An answer without a percentage serves the
+/// rooms of one check only, so an unread meter is asked again at the next. A take or a launch
+/// always asks afresh.
+fn shared_answer(cfg: &Config, keep: &Path, name: &str, now: f64) -> Result<gates::Reading> {
+    static ANSWERS: std::sync::Mutex<Answers> = std::sync::Mutex::new(BTreeMap::new());
+    let answers = || {
+        ANSWERS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    };
+    let key = (keep.to_path_buf(), serde_json::to_string(&cfg.gates[name])?);
+    let last = answers().get(&key).cloned();
+    if let Some((at, reading)) = last {
+        let good_for = match percent_left(&reading.message) {
+            Some(_) => ANSWER_SECS,
+            None => 1.,
+        };
+        if (0.0..good_for).contains(&(now - at)) {
+            return Ok(reading);
+        }
+    }
+    // Asked with the map unlocked: the command can take seconds.
+    let reading = fresh_answer(cfg, keep, name)?;
+    answers().insert(key, (now, reading.clone()));
+    Ok(reading)
+}
+
+fn fresh_answer(cfg: &Config, keep: &Path, name: &str) -> Result<gates::Reading> {
+    gates::readings(cfg, keep, &[name.to_owned()], "lead handoff", "now")?
+        .pop()
+        .context("the gate command gave no reading")
 }
 
 /// `lead_gone`: the old lead is gone or absent, so an unknown meter does not refuse the take
-/// (NEWSESSION1). A known reading under the floor still does.
+/// (NEWSESSION1). A known reading under the floor still does. `reuse`: a gate command's recent
+/// answer will do.
 fn quotas_with(
     cfg: &Config,
     keep: &Path,
@@ -229,6 +301,7 @@ fn quotas_with(
     labels: &BTreeMap<String, String>,
     now: f64,
     lead_gone: bool,
+    reuse: bool,
 ) -> Result<Quotas> {
     let mut rows = Vec::new();
     let mut available = BTreeMap::new();
@@ -305,8 +378,11 @@ fn quotas_with(
                 Gate::Command {
                     argv, min_left_pct, ..
                 } => {
-                    let readings = gates::readings(cfg, keep, &[name], "lead handoff", "now")?;
-                    let reading = &readings[0];
+                    let reading = if reuse {
+                        shared_answer(cfg, keep, &name, now)?
+                    } else {
+                        fresh_answer(cfg, keep, &name)?
+                    };
                     let left = percent_left(&reading.message);
                     let floor = min_left_pct.or_else(|| command_floor(provider, argv));
                     (

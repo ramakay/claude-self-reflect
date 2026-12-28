@@ -31,7 +31,7 @@ use super::{
     },
     fleet::text::js_trim,
     guard, pane_cmd, setup_walk,
-    state::{config_row, config_rows, is_person, remember, update, Options, KEPT},
+    state::{config_row, config_rows, is_person, on_errand, remember, update, Options, KEPT},
 };
 use crate::companion::relay::dispatch::{handler, Ctx, Handler, Reply, Table, PRESS};
 use anyhow::Result;
@@ -147,7 +147,8 @@ fn on_hold() -> Handler {
 /// clears it, and an offer cleared that way was typed past.
 fn on_lifecycle() -> Handler {
     handler(|cx, _e| async move {
-        if view_row(&cx).is_none() {
+        // A dream CSR sent by itself is no prompt typed past the one on show.
+        if view_row(&cx).is_none() || on_errand(&cx) {
             return Ok(Reply::none());
         }
         let waiting = cx.kept(|b: &mut BandState| b.waiting);

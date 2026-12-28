@@ -170,6 +170,11 @@ fn seed_fable(paths: &Paths, now: f64, fable_pct: f64, of_week: f64, resets: f64
 }
 
 fn seed_agy(paths: &Paths, agy: &Value) {
+    // This integration target exercises written meter fixtures. Any attempted live probe
+    // is directed to a no-op binary before enabling the fixture reader.
+    std::env::set_var("CSR_AGY_BIN", "/usr/bin/false");
+    std::env::set_var("BROWSER", "/usr/bin/false");
+    std::env::remove_var("CSR_NO_AGY");
     write_json(&paths.keep.join("agy-usage.json"), agy);
     record_agy(&paths.keep, agy);
 }
@@ -280,7 +285,7 @@ fn screenshot_readings_give_four_vendor_lines_and_direction_toward_agy() {
     // DESIGN §5 A: the card's headline is the direction alone. The four pace lines under it are
     // gone; each vendor is a column of the chart with its pace mark (DESIGN §5 C).
     let head_text = dash.headline.as_ref().unwrap().0.clone();
-    assert!(head_text.contains("Send the bulk to agy"));
+    assert!(head_text.contains("Send big jobs to agy"));
     assert!(head_text.contains("95% weekly left"));
     assert!(!head_text.contains("runs out"));
     assert!(!head_text.contains("7D"));
@@ -296,7 +301,7 @@ fn screenshot_readings_give_four_vendor_lines_and_direction_toward_agy() {
     pane.pixels = false;
     let text_frame = pane.frame(35, 30, now).join("\n");
     set_cell_override(None);
-    assert!(text_frame.contains("Send the bulk to agy"));
+    assert!(text_frame.contains("Send big jobs to agy"));
     assert!(text_frame.contains("Vendors: % used"));
     assert!(text_frame.contains("Codex Weekly"));
     assert!(text_frame.contains("agy Gemini"));
@@ -348,15 +353,16 @@ fn agy_near_limit_directs_work_away_from_agy() {
         .find(|c| c["id"] == "limits")
         .unwrap();
     let title = limits_card["title"].as_str().unwrap();
-    assert!(!title.contains("bulk to agy"));
+    assert!(!title.contains("big jobs to agy"));
     assert!(title.contains("near its limit"));
     assert!(title.contains("Codex") || title.contains("Claude"));
 
     // When ALL read vendors are near or over their limits, direction warns and sends work nowhere.
-    seed_codex_rollout(&paths, now - 60., 92., now + 2. * DAY);
+    // Later than the reading above: the history keeps no second one of the same second.
+    seed_codex_rollout(&paths, now - 30., 92., now + 2. * DAY);
     record_codex(
         &paths.keep,
-        &json!({"at": now - 60., "percent": 92., "resets_at": now + 2. * DAY}),
+        &json!({"at": now - 30., "percent": 92., "resets_at": now + 2. * DAY}),
     );
     seed_claude(&paths, now, 90., now + 2. * 3600., 93., now + 2. * DAY);
     let json_all_hot = contract::pane_json(&paths, &json_cards_args(), SID, now);
@@ -367,9 +373,12 @@ fn agy_near_limit_directs_work_away_from_agy() {
         .find(|c| c["id"] == "limits")
         .unwrap();
     let hot_title = card_hot["title"].as_str().unwrap();
-    assert!(!hot_title.contains("bulk to agy"));
+    assert!(!hot_title.contains("big jobs to agy"));
     // Fable Table 1 row 46: the words of this variant, a full stop in place of the `;`.
-    assert!(hot_title.contains("Every vendor is near its limit. Hold other work until a reset."));
+    assert!(
+        hot_title.contains("Every plan is near its limit. Hold other work until a reset."),
+        "{hot_title}"
+    );
 }
 
 #[test]
@@ -448,7 +457,7 @@ fn unread_or_unknown_vendor_gets_no_head_line() {
     let dir2 = head2.lines().next().unwrap_or("");
     assert!(!dir2.contains("agy Gemini"));
     assert!(!dir2.contains("agy Claude/GPT"));
-    assert!(!dir2.contains("bulk to agy"));
+    assert!(!dir2.contains("big jobs to agy"));
     assert!(head2.contains("agyC ?") && head2.contains("agyG ?"));
     assert!(!head2.contains("agyG 50"));
     assert!(dash2.limits.iter().any(|l| l.code == "5H"));
@@ -535,7 +544,7 @@ fn direction_number_and_window_match_the_same_bucket() {
     // When agy Gemini only has a 5h bucket (no weekly bucket), the percentage and window label
     // both come from that 5 Hour bucket.
     let (_home2, paths2) = state_home("02-running");
-    seed_claude(&paths2, now, 12., now + 3.5 * 3600., 40., now + 4. * DAY);
+    seed_claude(&paths2, now, 12., now + 3.5 * 3600., 52., now + 4. * DAY);
     clear_codex_rollouts(&paths2);
     let agy_5h_only = json!({
         "at": now - 60.,

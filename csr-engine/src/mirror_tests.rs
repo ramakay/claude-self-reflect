@@ -66,6 +66,58 @@ fn append(path: &Path, bytes: &[u8]) {
     file.write_all(bytes).unwrap();
 }
 
+#[test]
+fn framed_output_preserves_both_image_member_names_on_readback() {
+    use crate::mirror_images::{fixtures::make_jpeg, strip_line, KeepImagesForTest};
+    use serde_json::{json, Value};
+
+    let _strip = KeepImagesForTest::set(false);
+    let rig = Rig::new();
+    let name = "framed.jsonl";
+    let image = make_jpeg(1600);
+    let uri = format!("data:image/jpeg;base64,{image}");
+    let encoded = json!(uri).to_string();
+    let omitted: String = serde_json::from_slice(&strip_line(encoded.as_bytes())).unwrap();
+    let marker = omitted.strip_prefix("data:image/jpeg;base64,").unwrap();
+    assert!(marker.starts_with("[image omitted"));
+    let members = json!({(&image): 1, (marker): 2, "data": image});
+    let header = "Exit code: 0\nOutput:\n";
+    let src = rig.source(name);
+    fs::write(&src, line(1, &format!("{header}{members}"))).unwrap();
+    assert!(matches!(
+        rig.mirror().sync_file(&src),
+        SyncOutcome::Appended { .. }
+    ));
+    let outer: Value = serde_json::from_slice(&rig.decoded(name)).unwrap();
+    let text = outer["message"]["content"].as_str().unwrap();
+    let inner: Value = serde_json::from_str(text.strip_prefix(header).unwrap()).unwrap();
+    assert_eq!(inner[&image], 1);
+    assert_eq!(inner[marker], 2);
+    assert_eq!(inner["data"], image);
+    assert_eq!(text, format!("{header}{members}"));
+}
+
+#[test]
+fn scrub_embedded_material_as_one_transcript_string() {
+    use serde_json::{json, Value};
+
+    let _scrub = crate::redact::DisabledForTest::set(false);
+    let pem = json!([
+        "-----BEGIN PRIVATE KEY-----",
+        "example-private-body",
+        "-----END PRIVATE KEY-----"
+    ])
+    .to_string();
+    let private = json!({"text": "before <private>example-private-body"}).to_string();
+    for embedded in [pem, private] {
+        let row = json!({"output": &embedded, "status": "ok"}).to_string();
+        let output: Value = serde_json::from_slice(&scrub_lines(row.as_bytes())).unwrap();
+        let expected = scrub_string(&embedded);
+        assert!(!expected.contains("example-private-body"));
+        assert_eq!(output, json!({"output": expected, "status": "ok"}));
+    }
+}
+
 fn line(n: usize, text: &str) -> String {
     serde_json::json!({"type": "user", "uuid": format!("u-{n}"), "message": {"content": text}})
         .to_string()

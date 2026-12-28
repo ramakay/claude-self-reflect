@@ -45,6 +45,12 @@ fn main() {
         .unwrap_or(false);
     println!("cargo:rustc-env=CSR_BUILD_GIT_SHA={sha}");
     println!("cargo:rustc-env=CSR_BUILD_GIT_DIRTY={dirty}");
+    // At each start macOS corrects every pointer in the program's data. With chained fixups it does so
+    // page by page, when a page is used: a start took 8.0 ms, not 8.9 (Mac Studio, 250 each), and a hook
+    // is mostly start. The linker chooses this format alone only when built for macOS 12 or later.
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        println!("cargo:rustc-link-arg-bins=-Wl,-fixup_chains");
+    }
 
     emit_git_reruns();
 }

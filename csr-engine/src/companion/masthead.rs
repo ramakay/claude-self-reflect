@@ -260,6 +260,10 @@ pub fn quota_slot(code: &str, window: &Value, now: f64) -> Value {
     let Some(used) = used else {
         return out;
     };
+    // Only a figure read apart from the session's own windows carries its time.
+    if window["at"].is_number() {
+        out["at"] = window["at"].clone();
+    }
     let resets = seconds_of(&window["resets_at"]);
     out["resets"] = json!(resets);
     if resets.is_some_and(|n| n <= now) {
@@ -503,7 +507,7 @@ pub fn gauges(
     // The Antigravity CLI's reading (agy.rs) and Claude's per-model weekly shares (claude_quota.rs)
     // ride with the account's windows and are the account's, so they are kept whichever windows
     // the session's own figures supplied.
-    for key in ["agy", "scoped"] {
+    for key in ["agy", "agy_login", "scoped"] {
         if limits[key].is_object() || limits[key].is_array() {
             g[key] = limits[key].clone();
         }

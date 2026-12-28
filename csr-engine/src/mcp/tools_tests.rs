@@ -280,6 +280,36 @@ async fn live_pipeline_page(live: Option<&str>, query: &str, limit: usize) -> St
     out
 }
 
+#[tokio::test]
+async fn a_search_logs_its_rows_under_the_callers_session() {
+    let (storage, search) = live_pipeline_fixture();
+    LIVE_SESSION_OVERRIDE.with(|cell| *cell.borrow_mut() = Some(LIVE.into()));
+    reflect_on_past_with_vec(
+        &storage,
+        &search,
+        &[1.0, 0.0, 0.0, 0.0],
+        "live session sink probe",
+        2,
+        0.1,
+        Some("all"),
+        0,
+        false,
+        ConsumptionMode::Off,
+        false,
+    )
+    .await
+    .unwrap();
+    LIVE_SESSION_OVERRIDE.with(|cell| *cell.borrow_mut() = None);
+    let sessions: Vec<String> = storage
+        .with_connection(|c| {
+            let mut q = c.prepare("SELECT DISTINCT session_id FROM retrieval_events")?;
+            let rows = q.query_map([], |r| r.get(0))?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
+        .unwrap();
+    assert_eq!(sessions, [LIVE]);
+}
+
 /// Quick check on cosines against `[1, 0, 0, 0]`: the live chat 0.90 and one
 /// other chat at `other_cosine`.
 async fn quick_check_with_live_chat(other_cosine: f32, self_cosine: f32) -> String {
@@ -570,10 +600,15 @@ async fn episode_fixture_page(
     )
     .await
     .unwrap();
-    match (page.find("<perf>"), page.find("</perf>")) {
+    let page = match (page.find("<perf>"), page.find("</perf>")) {
         (Some(start), Some(end)) => format!("{}{}", &page[..start], &page[end..]),
         _ => page,
-    }
+    };
+    // The header's line holds the same wall-clock time.
+    let timed = |line: &&str| line.starts_with("\u{26A1} PERFORMANCE: ");
+    page.split_inclusive('\n')
+        .filter(|line| !timed(&line.trim_end()))
+        .collect()
 }
 
 fn put_episode(storage: &Storage, conversation: &str, ordinal: i64, text: &str) {
@@ -1347,6 +1382,9 @@ mod explicit_tests;
 
 #[path = "tools_tests/mixed_tests.rs"]
 mod mixed_tests;
+
+#[path = "tools_tests/lexical_witness_tests.rs"]
+mod lexical_witness_tests;
 
 #[path = "tools_tests/f1b_status_tests.rs"]
 mod f1b_status_tests;

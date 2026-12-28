@@ -1,6 +1,6 @@
 {
   "name": "csr-pane",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "The Self-Reflect pane in Claude Code: the herdr pane's cards (the dreamer, Same page?, what should be a skill, memory or tool, where the work stands, the limits with what Self-Reflect saved) and this session's timeline, painted by the mod and alive as the numbers change. With or without herdr. Feeds from the installed csr-engine. Open it with /csr-pane.",
   "author": {
     "name": "ramakay"
@@ -63,7 +63,7 @@
     "pane": {
       "type": "string",
       "title": "Which pane",
-      "description": "One Self-Reflect pane per session. auto: inside herdr, where the herdr Self-Reflect pane runs (or is opening), this mod opens no pane by itself and draws no band; elsewhere it opens its pane. mod: always this pane. herdr: never by itself. /csr-pane always opens it.",
+      "description": "One Self-Reflect pane per session. auto: inside herdr, where the herdr Self-Reflect pane runs (or is opening), this mod opens no pane by itself; elsewhere it opens its pane. mod: always this pane. herdr: never by itself. /csr-pane always opens it. The band above the prompt is not drawn while a Self-Reflect pane for the session is in view.",
       "options": [
         "auto",
         "mod",

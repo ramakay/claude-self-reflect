@@ -66,6 +66,8 @@ pub(super) struct RoomLead {
     pub launchers: BTreeMap<String, Origin>,
     pub(super) since: f64,
     pub(super) ended: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ended_at: Option<f64>,
     closing_note: String,
     handoff: String,
     pending: bool,
@@ -255,7 +257,7 @@ fn take_lock(keep: &Path, room: &str, force: bool) -> Result<HeldFlock> {
     Ok(HeldFlock(lock))
 }
 
-fn path(keep: &Path, room: &str) -> PathBuf {
+pub(crate) fn path(keep: &Path, room: &str) -> PathBuf {
     keep.join("bridge-leads")
         .join(blake3::hash(room.as_bytes()).to_hex().as_str())
 }
@@ -289,7 +291,7 @@ pub(super) fn room_lock(keep: &Path, room: &str, try_only: bool) -> Result<HeldF
 }
 
 /// Bounded room lock for a hook claiming a handoff: one try plus at most one 2 ms retry.
-fn room_lock_fast(keep: &Path, room: &str) -> Result<HeldFlock> {
+pub(super) fn room_lock_fast(keep: &Path, room: &str) -> Result<HeldFlock> {
     let dir = keep.join("bridge-leads");
     private::ensure_dir(&dir, keep)?;
     let lock = run_state::lock(&path(keep, room).with_extension("lock"))?;
@@ -426,6 +428,9 @@ pub(crate) fn room_roles(
 }
 
 fn current_info(keep: &Path, lead: RoomLead) -> Option<LeadInfo> {
+    if super::independent::at_path(keep, &lead.lead.session).ok()? {
+        return None;
+    }
     // A Claude lead's model is what its own files say now; the stored snapshot may be older.
     let live = (lead.lead.provider == Provider::Claude)
         .then(|| identity::current_claude_model(keep, &lead.lead.session))
@@ -477,27 +482,6 @@ pub(super) struct Authority {
     pub term: u64,
 }
 
-fn mark_wanted_caller(keep: &Path, room: &str, db: Option<&BridgeStore>) {
-    let Some(db) = db else { return };
-    let scope::BindResult::Bound(caller) = scope::bind_mcp(db) else {
-        return;
-    };
-    if caller.room != room {
-        return;
-    }
-    let now = store::now_secs();
-    let Ok(_guard) = room_lock(keep, room, true) else {
-        return;
-    };
-    if let Ok(Some(mut state)) = record(keep, room) {
-        if state.lead.session != caller.origin.session {
-            state.wanted.retain(|_, ts| now - *ts <= 900.0);
-            state.wanted.insert(caller.origin.session, now);
-            let _ = save(keep, room, &state);
-        }
-    }
-}
-
 #[cfg(test)]
 thread_local! {
     /// Test-only stand-in for `CSR_LEAD_TERM`: the variable is process-wide, and setting it in
@@ -534,41 +518,41 @@ pub(super) fn launcher(keep: &Path, run: &Run) -> Origin {
         .unwrap_or_else(|| run.lead.clone())
 }
 
-fn check_term_fence(
-    hook_db: Option<&BridgeStore>,
-    room: &str,
-    state: Option<&RoomLead>,
-) -> Result<()> {
-    if let Some(raw_term) = lead_term_env().filter(|s| !s.trim().is_empty()) {
-        let env_term: u64 = raw_term.trim().parse().context("invalid CSR_LEAD_TERM")?;
-        let room_term = latest_room_term(hook_db, room, state);
-        if room_term > 0 && env_term != room_term {
-            bail!("This turn belongs to lead term {env_term}. The room is at term {room_term}.");
-        }
-    }
-    Ok(())
-}
-
 /// Existing shells can still operate legacy rooms. After a handoff, a
 /// supervisor command must come from the process enrolled as the new lead.
 pub(super) fn require_current(keep: &Path, room: &str) -> Result<Authority> {
     let state = record(keep, room)?;
     let db_path = store::default_path(keep);
-    let hook_db = db_path
-        .exists()
-        .then(|| BridgeStore::open_for_hook(&db_path).ok())
-        .flatten();
-    check_term_fence(hook_db.as_ref(), room, state.as_ref())?;
-    if state.as_ref().is_none_or(|s| s.handoff.is_empty()) {
+    let legacy = state.as_ref().is_none_or(|s| s.handoff.is_empty());
+    let hook_db = if legacy {
+        super::independent::authority_store(keep)
+            .context("Cannot verify bridge supervisor authority")?
+    } else {
+        db_path
+            .exists()
+            .then(|| BridgeStore::open_for_hook(&db_path).ok())
+            .flatten()
+    };
+    monitor::check_term_fence(hook_db.as_ref(), room, state.as_ref())?;
+    if legacy {
+        ensure!(
+            !super::independent::requested(),
+            "An independent session cannot act as lead."
+        );
+        if let Some(db) = &hook_db {
+            super::independent::require_eligible_caller(db, room)?;
+        }
         let term = latest_room_term(hook_db.as_ref(), room, state.as_ref());
         return Ok(Authority { term });
     }
     let state = state.expect("checked non-empty handoff");
     if state.ended {
-        mark_wanted_caller(keep, room, hook_db.as_ref());
+        super::independent::ended_lead_error(keep, room)?;
+        monitor::mark_wanted_caller(keep, room, hook_db.as_ref());
         bail!("This lead session ended. Take the lead first.");
     }
     let db = BridgeStore::open(&db_path)?;
+    super::independent::require_eligible(&db, &state.lead.session)?;
     let name = state
         .info
         .as_ref()
@@ -578,7 +562,7 @@ pub(super) fn require_current(keep: &Path, room: &str) -> Result<Authority> {
     if let Some((caller_room, caller_origin)) = CALLER_OVERRIDE.with(|c| c.borrow().clone()) {
         if !(caller_room == room && caller_origin.session == state.lead.session) {
             if caller_room == room && caller_origin.session != state.lead.session {
-                mark_wanted_caller(keep, room, Some(&db));
+                monitor::mark_wanted_caller(keep, room, Some(&db));
             }
             bail!("{name} is the room lead.");
         }
@@ -597,7 +581,7 @@ pub(super) fn require_current(keep: &Path, room: &str) -> Result<Authority> {
         && caller_has_ancestor(&session))
     {
         if caller.room == room && caller.origin.session != state.lead.session {
-            mark_wanted_caller(keep, room, Some(&db));
+            monitor::mark_wanted_caller(keep, room, Some(&db));
         }
         bail!("{name} is the room lead.");
     }
@@ -626,10 +610,15 @@ pub(super) fn require_run_control(keep: &Path, run: &Run) -> Result<RunControl> 
         .exists()
         .then(|| BridgeStore::open_for_hook(&db_path).ok())
         .flatten();
-    check_term_fence(hook_db.as_ref(), &run.room, state.as_ref())?;
+    monitor::check_term_fence(hook_db.as_ref(), &run.room, state.as_ref())?;
     if !run.seat {
         let owner = launcher(keep, run);
         if verified_origin(keep, &run.room).is_some_and(|caller| caller.session == owner.session) {
+            ensure!(
+                !super::independent::requested()
+                    && !super::independent::at_path(keep, &owner.session)?,
+                "An independent session cannot supervise a run."
+            );
             return Ok(RunControl {
                 term: latest_room_term(hook_db.as_ref(), &run.room, state.as_ref()),
                 is_launcher: true,
@@ -652,12 +641,12 @@ fn caller_has_ancestor(session: &super::store::SessionRecord) -> bool {
 }
 
 pub(super) fn require_cwd(keep: &Path, cwd: &Path) -> Result<Authority> {
-    if let Some((room, _)) = scope::resolve_room(
-        cwd,
-        std::time::Instant::now() + std::time::Duration::from_millis(150),
-    ) {
+    // Typed commands only, so git gets time. No answer is a refusal, not a room without a lead.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    if let Some((room, _)) = scope::resolve_room(cwd, deadline) {
         return require_current(keep, &room);
     }
+    ensure!(std::time::Instant::now() < deadline, "git did not answer.");
     Ok(Authority { term: 0 })
 }
 
@@ -667,6 +656,7 @@ fn new_record(lead: Origin, since: f64) -> RoomLead {
         info: None,
         since,
         ended: false,
+        ended_at: None,
         pending: false,
         handoff: String::new(),
         closing_note: String::new(),
@@ -706,8 +696,9 @@ pub(super) fn register_run(keep: &Path, run: &Run) -> Result<()> {
         None => legacy(&run_state::list(keep)?, &run.room)?
             .unwrap_or_else(|| new_record(run.lead.clone(), run.created)),
     };
-    room.room.clone_from(&run.room);
     let db = BridgeStore::open(&store::default_path(keep))?;
+    super::independent::require_eligible(&db, &room.lead.session)?;
+    room.room.clone_from(&run.room);
     room.info = Some(identity::load_with_keep(keep, &db, None, &room.lead)?);
     if is_new {
         let policy = policy::Policy::load(keep)?;
@@ -767,7 +758,10 @@ fn adopt_resumed_run_locked(keep: &Path, run: &mut Run) -> Result<()> {
     let Some(mut state) = record(keep, &run.room)? else {
         return Ok(());
     };
-    ensure!(!state.ended, "The room lead ended. Take the lead first.");
+    if state.ended {
+        super::independent::ended_lead_error(keep, &run.room)?;
+        bail!("The room lead ended. Take the lead first.");
+    }
     state
         .launchers
         .entry(run.id.clone())
@@ -868,7 +862,7 @@ fn refused_seat_taker_with_runs(keep: &Path, room: &str, session: &str, runs: &[
         && seat::seat_conversation_match_in_runs(keep, room, session, runs) != seat::SeatMatch::No
 }
 
-fn worker_session(runs: &[Run], session: &str, chain: &[scope::ProcInfo]) -> bool {
+pub(super) fn worker_session(runs: &[Run], session: &str, chain: &[scope::ProcInfo]) -> bool {
     runs.iter().any(|r| {
         r.conversation.as_deref() == Some(session)
             || chain.iter().any(|p| {
@@ -908,6 +902,10 @@ pub(crate) fn take_and_deliver(
         std::env::var_os("CSR_BRIDGE_RUN").is_none(),
         "Only the owner's interactive session can take the lead."
     );
+    ensure!(
+        !super::independent::requested(),
+        "An independent session cannot take the lead."
+    );
     let enrolled = db
         .session_by_id(&caller.origin.session)?
         .context("Enroll this session first.")?;
@@ -925,6 +923,7 @@ pub(crate) fn take_and_deliver(
     );
     let _take_lock = take_lock(keep, &caller.room, force)?;
     let guard = room_lock(keep, &caller.room, !force)?;
+    super::independent::require_eligible_bound(db, &caller.room, &caller.origin, chain)?;
     let runs = run_state::list(keep)?;
     ensure!(
         !worker_session(&runs, &caller.origin.session, chain),
@@ -1065,6 +1064,7 @@ pub(crate) fn take_and_deliver(
     #[cfg(test)]
     fire_take_before_second_lock_hook();
     let guard = room_lock(keep, &caller.room, !force)?;
+    super::independent::require_eligible_bound(db, &caller.room, &caller.origin, chain)?;
     let runs = run_state::list(keep)?;
     // Recheck after the unlocked preparation gap so a seat/worker run or seat file created
     // before the second lock acquisition cannot win a take.
@@ -1228,6 +1228,7 @@ impl Transfer<'_> {
             runs,
             mut prior,
         } = self;
+        super::independent::require_eligible(db, &caller.origin.session)?;
         let term = next_room_term(keep, db, &caller.room, prior.as_ref())?;
         let meta_reason = match &mode {
             TakeMode::Manual { meta, .. } | TakeMode::Automatic { meta, .. } => {
@@ -1293,7 +1294,7 @@ impl Transfer<'_> {
             None => ("unassigned".to_owned(), ""),
         };
         if let Some(previous) = &prior {
-            if previous.lead != caller.origin {
+            if previous.lead != caller.origin && !db.is_independent(&previous.lead.session)? {
                 state.demoted_notices.retain(|n| {
                     !(n.provider == previous.lead.provider && n.session == previous.lead.session)
                 });
@@ -1422,6 +1423,14 @@ pub(crate) fn publish_from_session(
     // Session-authored metadata cannot acknowledge a supervisor's question.
     if let Some(data) = req.data.as_object_mut() {
         data.remove("question");
+    }
+    // Preserve the author's addressing when the lead role is explicit.
+    // A session target takes precedence over the room-visible role.
+    if req.kind == ItemKind::Ask && req.data["to_role"] == "lead" {
+        return db.publish(req, Some(keep));
+    }
+    if super::goals::envelope::Declaration::parse(&req)?.is_some() {
+        return db.publish(req, Some(keep));
     }
     if !matches!(
         req.kind,
@@ -1604,7 +1613,14 @@ fn inject_inner(
             return InjectOutcome::NotDelivered;
         }
     };
-    let state = match claim_pending(keep, room, origin, notice) {
+    let db = match super::independent::read_store(keep) {
+        Ok(db) => db,
+        Err(e) => {
+            eprintln!("bridge: opening presence for handoff delivery: {e}");
+            return InjectOutcome::NotDelivered;
+        }
+    };
+    let state = match claim_pending(keep, db.as_ref(), room, origin, notice) {
         Ok(Some(state)) => state,
         Ok(None) => return InjectOutcome::NotDelivered,
         Err(e) => {
@@ -1622,7 +1638,7 @@ fn inject_inner(
                 });
             (block, inbox)
         }
-        PendingNotice::Demoted(_) => (demoted_notice(keep, &state), None),
+        PendingNotice::Demoted(_) => (monitor::demoted_notice(keep, &state), None),
     };
     if !write(&block) {
         if let PendingNotice::Demoted(term) = notice {
@@ -1676,6 +1692,9 @@ pub(crate) fn inject_mid_turn(
     now: f64,
     write: impl FnOnce(&str) -> bool,
 ) -> Option<bool> {
+    if matches!(db.is_independent(sid), Ok(true)) {
+        return None;
+    }
     let sess = db.session_by_id(sid).ok().flatten()?;
     let origin = Origin {
         provider: sess.provider,
@@ -1727,24 +1746,6 @@ fn pending_updates(
     Ok(Some((db, ids)))
 }
 
-fn demoted_notice(keep: &Path, state: &RoomLead) -> String {
-    let tz = config::repo_root(Path::new(&state.lead.worktree))
-        .ok()
-        .and_then(|root| config::load(keep, &root).ok())
-        .map(|loaded| loaded.config.defaults.timezone)
-        .unwrap_or_else(|| "America/Los_Angeles".to_owned());
-    let since_str = gates::short_clock_at(&tz, state.since);
-    let current_name = published_pane_name(keep, state.lead.provider, &state.lead.session);
-    let current_sid = item::short_sid(&state.lead.session);
-    let fallback = format!("{} {current_sid}", state.lead.provider.display_name());
-    let who = if current_name == fallback {
-        current_name
-    } else {
-        format!("{current_name} ({current_sid})")
-    };
-    format!("You no longer lead this room: {who} leads since {since_str}\n[[CSR:BRIDGE]]")
-}
-
 fn is_pending_for(s: &RoomLead, origin: &Origin) -> bool {
     s.pending && !s.ended && s.lead.session == origin.session && s.lead.provider == origin.provider
 }
@@ -1766,11 +1767,19 @@ fn pending_notice(s: &RoomLead, origin: &Origin, include_demotions: bool) -> Opt
 
 fn claim_pending(
     keep: &Path,
+    db: Option<&BridgeStore>,
     room: &str,
     origin: &Origin,
     notice: PendingNotice,
 ) -> Result<Option<RoomLead>> {
     let _guard = room_lock_fast(keep, room)?;
+    if db
+        .map(|db| db.is_independent(&origin.session))
+        .transpose()?
+        .unwrap_or(false)
+    {
+        return Ok(None);
+    }
     let Some(mut state) =
         record(keep, room)?.filter(|s| pending_notice(s, origin, true) == Some(notice))
     else {
@@ -1814,11 +1823,7 @@ fn restore_demoted_notice(keep: &Path, room: &str, origin: &Origin, term: u64) -
 }
 
 fn mark_briefed_if_present(db: &BridgeStore, sid: &str, now: f64) {
-    if super::standing::presence_mode(db, sid)
-        .ok()
-        .flatten()
-        .is_some()
-    {
+    if let Ok(Some(_)) = super::standing::presence_mode(db, sid) {
         let _ = db.mark_briefed(sid, now);
     }
 }
@@ -1838,6 +1843,9 @@ fn finish_manual_pickup(
         return Ok(());
     };
     let sid = &claimed.lead.session;
+    if db.is_independent(sid)? {
+        return Ok(());
+    }
     if flushed {
         mark_briefed_if_present(db, sid, now);
         if !db.has_pending_addressed(sid, now).unwrap_or(true) {
@@ -1897,6 +1905,7 @@ pub(crate) fn ended(keep: &Path, room: &str, sid: &str) -> Result<()> {
             }
         });
     state.ended = true;
+    state.ended_at = Some(store::now_secs());
     if state.pending {
         state.pending = false;
         state.pending_outcome = Some("cancelled_on_end".to_owned());
@@ -1950,6 +1959,7 @@ pub(crate) fn renew(keep: &Path, room: &str, origin: &Origin, now: f64) -> Resul
         return Ok(false);
     }
     state.ended = false;
+    state.ended_at = None;
     state.lease_until = None;
     state.lease_source = None;
     state.blocked_since = None;

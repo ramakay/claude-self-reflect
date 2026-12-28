@@ -22,6 +22,17 @@ default-filter = "not (binary(companion) | binary(companion_mapzoom))"
 filter = 'binary(pane_contract) | binary(companion_instrument)'
 slow-timeout = { period = "120s", terminate-after = 5 }
 
+# Tests that do a lot of work and check no speed. Without a GPU the picture tests draw hundreds of
+# panel frames in software. On an 8-core Linux machine on 27 Dec 2026 four of these ran past the
+# 180 seconds beside the other tests; the library one passed there in the one-process run.
+[[profile.ci.overrides]]
+filter = """
+binary(panel) | binary(rune_reference) | binary(joined_generation)
+| test(=storage::sidechain_provenance::relink_tests::relink_matches_full_after_each_import)
+| test(=storage::setup::tests::a_setup_that_ends_before_any_of_its_commits_is_finished_by_the_next_opening)
+"""
+slow-timeout = { period = "120s", terminate-after = 5 }
+
 [[profile.ci.overrides]]
 filter = """
 test(=codemap::fresh::tests::watcher_batch_rescans_an_edited_file_and_ignores_build_output)
@@ -30,6 +41,18 @@ test(=codemap::fresh::tests::watcher_batch_rescans_an_edited_file_and_ignores_bu
 | test(=retained_latency::thousand_event_latency_with_retained_history_decisions)
 """
 test-group = "serial-timing"
+
+# The three checks that hold a hook to 25 ms at the 99th percentile. They measure our code, so
+# nothing else runs beside them: on 24 Dec 2026 a host that slowed down during the run gave 43.9,
+# 25.7 and 25.0 ms beside seven other tests, and each passed 5 of 5 alone on that same host. The
+# 25 ms limit stays and there is no retry, so code that is too slow still fails.
+[[profile.ci.overrides]]
+filter = """
+test(=thousand_run_latency_miss_path_and_hit_path_under_25ms_p99)
+| test(=thousand_event_latency_source_to_pane_and_hook_budget)
+| test(=retained_latency::thousand_event_latency_with_retained_history_decisions)
+"""
+threads-required = "num-test-threads"
 
 [profile.ci-pacific]
 inherits = "ci"

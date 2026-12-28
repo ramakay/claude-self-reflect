@@ -1,8 +1,8 @@
 {
   "0": {
-    "key": "instrument:figure"
+    "key": "instrument:team"
   },
-  "1": {
+  "10": {
     "key": "instrument:figure"
   },
   "2": {
@@ -49,6 +49,9 @@
     "key": "instrument:figure"
   },
   "8": {
+    "key": "instrument:figure"
+  },
+  "9": {
     "key": "instrument:figure"
   }
 }

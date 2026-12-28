@@ -115,7 +115,16 @@ export type Exit = { exitCode: number; stderr: string; stdout: string }
 export type Run = (argv: readonly string[]) => string | Exit | null | Promise<string | Exit | null>
 export const answer: Run = argv => (argv.includes('--json') ? SUMMARY : FRAME_40)
 
-export type Extra = { hidden?: boolean; sets?: unknown[][]; opens?: number[]; fills?: string[] }
+export type Extra = {
+  hidden?: boolean
+  sets?: unknown[][]
+  opens?: number[]
+  fills?: string[]
+  /** When a file was last touched, by its path; 0 where not given. */
+  beat?: (path: string) => number
+  /** The test brings its own clock (`mock.clock`): the timers run. */
+  clock?: boolean
+}
 
 export function engine(
   on: Parameters<Parameters<typeof test>[1]>[1],
@@ -130,7 +139,9 @@ export function engine(
 
     return { value: undefined }
   })
-  on('fs.stat', () => ({ value: { kind: 'file', size: 1, mtimeMs: 0, isLink: false } }))
+  on('fs.stat', (_, e) => ({
+    value: { kind: 'file', size: 1, mtimeMs: extra.beat?.((e as { path: string }).path) ?? 0, isLink: false },
+  }))
   on('session.id', () => ({ value: 'sid-1' }))
   on('session.cwd', () => ({ value: '/repo' }))
   on('session.usage', () => ({ value: USAGE }))
@@ -149,9 +160,11 @@ export function engine(
     return { isFilled: true } as never
   })
   // Timers are refused: each test drives refreshes through /csr-pane.
-  on('clock.every', () => ({ deny: 'test' }))
-  on('clock.after', () => ({ deny: 'test' }))
-  on('clock.now', () => ({ value: Date.parse('2026-11-15T12:00:00Z') }))
+  if (!extra.clock) {
+    on('clock.every', () => ({ deny: 'test' }))
+    on('clock.after', () => ({ deny: 'test' }))
+    on('clock.now', () => ({ value: Date.parse('2026-11-15T12:00:00Z') }))
+  }
   on('process.run', async (_, e) => {
     const out = await run(e.argv)
 

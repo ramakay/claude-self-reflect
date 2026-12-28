@@ -15,6 +15,8 @@
 //!    - `post-tool-use` (Tier 1, verified on Codex 0.170.0): fast signal-file
 //!      stat on miss; `hookSpecificOutput.additionalContext` ≤ 512 B on hit.
 //!    - `stop` (Tier 2 urgent): once per turn when `!stop_hook_active`.
+//!    - `stop`, `pre-compact`, `post-compact` and `session-start` with the source `compact` also
+//!      drive the compactor (`companion::codex_compact`), with the bridge on or off.
 
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
@@ -27,16 +29,19 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use super::claude::{read_turn_key, relative_to_worktree, write_turn_key};
+use super::goals::duck::hook as duck;
+use super::host_memory::Memory;
 use super::item::{
     format_turn_body, truncate_utf8, turn_summary_from_prompt, BodyKind, ItemKind, Origin,
     Provider, Trust, TurnToolBrief,
 };
-use super::scope::{self, RoomBinding};
+use super::scope::{self, room_deadline, RoomBinding, HOOK_ROOM_BUDGET};
 use super::store::{self, BridgeStore, PublishRequest};
 use super::MAX_BODY_BYTES;
 use crate::companion::private;
 use crate::extraction::provenance::BRIDGE_SENTINEL;
 use crate::hooks::install_codex;
+use crate::hooks::post_tool_use::confirmed_edits::HOOK_EVENT;
 
 #[path = "codex_events.rs"]
 mod events;
@@ -44,12 +49,16 @@ mod events;
 mod helper;
 #[path = "codex_host.rs"]
 pub(crate) mod host;
+#[path = "codex_reader.rs"]
+pub(super) mod reader;
 
-const ROOM_BUDGET: Duration = Duration::from_millis(150);
 /// Enroll and tail rollouts written within the last 10 minutes only (prevents
 /// phantom peers from stale historical rollouts).
 const TAIL_MAX_AGE_SECS: f64 = 600.0;
 const TAIL_READ_BUDGET_BYTES: u64 = 4 * 1024 * 1024;
+/// What one pass gives git on top of a hook's time, all rollouts together. No person waits for a
+/// pass, and a git that always needs more than a hook's time would hold every note back.
+const TAIL_GIT_PATIENCE: Duration = Duration::from_secs(2);
 const MAX_ROLLOUT_LINE_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -62,10 +71,14 @@ pub struct CodexHookInput {
     pub prompt: Option<String>,
     pub tool_name: Option<String>,
     pub tool_input: Option<Value>,
+    pub tool_use_id: Option<String>,
+    pub tool_response: Option<Value>,
     pub stop_hook_active: Option<bool>,
     pub last_assistant_message: Option<String>,
     pub source: Option<String>,
     pub agent_id: Option<String>,
+    /// PreCompact and PostCompact: `manual` or `auto`.
+    pub trigger: Option<String>,
 }
 
 fn is_subagent_source(source: Option<&str>) -> bool {
@@ -284,7 +297,10 @@ pub fn tail_default() -> usize {
     let now = store::now_secs();
     let codex_dir = dirs::home_dir().map(|h| install_codex::codex_home(&h));
     match codex_dir {
-        Some(dir) if dir.is_dir() => tail_once(&keep, &dir, now).unwrap_or(0),
+        Some(dir) if dir.is_dir() => guarded_tail(&keep, &dir, now, true).unwrap_or_else(|error| {
+            tracing::debug!(error = %store::safe_err(&error), "Codex bridge poll deferred");
+            0
+        }),
         _ => {
             let db_path = store::default_path(&keep);
             if db_path.is_file() {
@@ -302,6 +318,30 @@ pub fn tail_default() -> usize {
 /// each file's items commit. Also reaps dead PID-bound sessions when `bridge.db`
 /// already exists. Returns the number of newly published items.
 pub fn tail_once(keep: &Path, codex_dir: &Path, now: f64) -> Result<usize> {
+    guarded_tail(keep, codex_dir, now, false)
+}
+
+fn guarded_tail(keep: &Path, codex_dir: &Path, now: f64, periodic: bool) -> Result<usize> {
+    if !scope::is_enabled(keep) {
+        return Ok(0);
+    }
+    let Some(_reader) = reader::claim(keep, codex_dir, periodic)? else {
+        return Ok(0);
+    };
+    tail_once_with_writer(
+        keep,
+        codex_dir,
+        now,
+        super::pane_seat::local_writer_is_open_at,
+    )
+}
+
+fn tail_once_with_writer(
+    keep: &Path,
+    codex_dir: &Path,
+    now: f64,
+    writer_is_open: impl Fn(&store::SessionRecord, &Path, Instant) -> bool,
+) -> Result<usize> {
     if !scope::is_enabled(keep) {
         return Ok(0);
     }
@@ -325,8 +365,23 @@ pub fn tail_once(keep: &Path, codex_dir: &Path, now: f64) -> Result<usize> {
     let runs = super::run_state::list(keep).unwrap_or_default();
     let mut total_published = 0usize;
     let mut remaining_budget = TAIL_READ_BUDGET_BYTES;
+    let mut patience = TAIL_GIT_PATIENCE;
 
-    for (path, file_meta) in files {
+    let mut deferred = 0usize;
+    'files: for (path, file_meta) in files {
+        // Store failures leave this file at its last committed offset. Still
+        // service other feeds before reporting the failure to the caller.
+        macro_rules! attempt {
+            ($res:expr) => {
+                match $res {
+                    Ok(value) => value,
+                    Err(_) => {
+                        deferred += 1;
+                        continue 'files;
+                    }
+                }
+            };
+        }
         if remaining_budget == 0 {
             break;
         }
@@ -335,9 +390,9 @@ pub fn tail_once(keep: &Path, codex_dir: &Path, now: f64) -> Result<usize> {
         let file_len = file_meta.len();
         let file_mtime = file_meta.mtime() as f64 + file_meta.mtime_nsec() as f64 / 1e9;
         // New file, rotated inode, or truncated file: restart at byte zero.
-        let saved = store
-            .rollout_cursor(&path_key)?
-            .filter(|saved| saved.inode == inode && file_len >= saved.offset);
+        let observed = store.rollout_cursor(&path_key)?;
+        let original = observed.as_ref().map(|c| (c.inode, c.offset));
+        let saved = observed.filter(|saved| saved.inode == inode && file_len >= saved.offset);
         let start_offset = saved.as_ref().map_or(0, |saved| saved.offset);
         if start_offset == file_len {
             continue;
@@ -354,7 +409,7 @@ pub fn tail_once(keep: &Path, codex_dir: &Path, now: f64) -> Result<usize> {
             match helper::tail(&store, keep, &path, &sp, &pos, now, &mut remaining_budget) {
                 Ok(Some((cursor, published))) => {
                     total_published += published;
-                    store.set_offset(&path_key, inode, cursor)?;
+                    store.advance_rollout(&path_key, original, inode, cursor, None)?;
                 }
                 Ok(None) => {}
                 Err(error) => {
@@ -369,7 +424,7 @@ pub fn tail_once(keep: &Path, codex_dir: &Path, now: f64) -> Result<usize> {
             RolloutMeta::default()
         };
         if header.subagent {
-            store.set_offset(&path_key, inode, file_len)?;
+            store.advance_rollout(&path_key, original, inode, file_len, None)?;
             continue;
         }
 
@@ -409,6 +464,8 @@ pub fn tail_once(keep: &Path, codex_dir: &Path, now: f64) -> Result<usize> {
         let mut latest_ctx: Option<(String, &'static str, i64)> = None;
         let mut dead_worker_checked = false;
         let mut dead_worker = false;
+        let mut enrolled_once = false;
+        let mut peer_came: Option<bool> = None;
 
         while remaining_budget > 0 {
             raw_buf.clear();
@@ -523,12 +580,20 @@ pub fn tail_once(keep: &Path, codex_dir: &Path, now: f64) -> Result<usize> {
             if scope::is_neon_workspace(keep, cwd_path) {
                 previous_binding = cached_room.take().or(previous_binding);
             } else if cached_room.is_none() {
-                let deadline = Instant::now() + ROOM_BUDGET;
+                let asked = Instant::now();
+                let deadline = room_deadline(HOOK_ROOM_BUDGET + patience);
                 cached_room = scope::resolve_room_in(keep, cwd_path, deadline)
                     .map(RoomBinding::direct)
                     .or_else(|| {
                         scope::verified_tail_room_for_session(keep, &store, sid, cwd_path, deadline)
                     });
+                if cached_room.is_none() && Instant::now() >= deadline {
+                    // Git was late. The room of this record is not known, so the next pass reads
+                    // it again. Past the cursor its edit would never be told.
+                    cursor = line_offset;
+                    break;
+                }
+                patience = patience.saturating_sub(asked.elapsed());
             }
             // Turn text and activity belong to the room that captured them.
             if previous_binding.is_some_and(|previous| {
@@ -554,27 +619,68 @@ pub fn tail_once(keep: &Path, codex_dir: &Path, now: f64) -> Result<usize> {
                 session: sid.to_string(),
                 worktree: worktree.clone(),
             };
-            if !matches!(
-                store::ensure_enrolled_in(
+            if !scope::is_provider_enabled(keep, Provider::Codex) {
+                break 'files;
+            }
+            let enrolled = (enrolled_once
+                && attempt!(reader::still_enrolled(
+                    &store,
+                    &origin,
+                    room,
+                    parent_root.as_deref(),
+                    file_mtime.min(now),
+                )))
+                || attempt!(store::ensure_enrolled_in(
                     &store,
                     room,
                     &origin,
                     None,
                     file_mtime.min(now),
                     parent_root.as_deref(),
-                ),
-                Ok(true)
-            ) {
-                continue;
+                ));
+            enrolled_once = enrolled;
+            if !enrolled {
+                if injected || parent_root.is_some() {
+                    continue;
+                }
+                let Some(started_at) = fresh_rollout_turn_start(&val, now) else {
+                    continue;
+                };
+                if !host::enroll_rollout_resume(
+                    &store,
+                    room,
+                    &origin,
+                    codex_dir,
+                    (&path, &file_meta),
+                    started_at,
+                    &writer_is_open,
+                )? {
+                    continue;
+                }
             }
             if injected {
                 continue;
             }
-            let has_peer = store.has_other_active_peer(room, sid, now).unwrap_or(false);
+            let has_peer = attempt!(store.has_other_active_peer(room, sid, now));
+            // An edit is told to a session that came while git was late: it reads the note when
+            // it is in the room.
+            let came = !has_peer
+                && *peer_came.get_or_insert_with(|| {
+                    let hook = super::edit_spool::Hook {
+                        keep,
+                        provider: Provider::Codex,
+                        session: sid,
+                        cwd: cwd_path,
+                        agent: None,
+                        now,
+                    };
+                    hook.waits_for_a_peer(&store, room)
+                });
             if rec_type == "turn_context" {
                 let _ = super::lead::observe_model(&store, &origin, payload["model"].as_str());
             }
-            let live = events::Room::new(&store, keep, room, &origin, now, has_peer);
+            let live =
+                events::Room::new(&store, keep, room, &origin, now, has_peer).peer_came(came);
 
             // Capture user prompt text for subscriber-gated `turn` items.
             if let Some(text) = events::user_prompt(&val) {
@@ -611,7 +717,7 @@ pub fn tail_once(keep: &Path, codex_dir: &Path, now: f64) -> Result<usize> {
                         if !recent_files.contains(&rel) {
                             recent_files.push(rel.clone());
                         }
-                        if has_peer {
+                        if has_peer || came {
                             let req = PublishRequest {
                                 room: room.clone(),
                                 origin: origin.clone(),
@@ -627,7 +733,7 @@ pub fn tail_once(keep: &Path, codex_dir: &Path, now: f64) -> Result<usize> {
                                 observed_at: now,
                                 ttl_secs: None,
                             };
-                            if store.publish(req, Some(keep)).is_ok_and(|o| o.created) {
+                            if attempt!(reader::publish_at_offset(&store, keep, req)) {
                                 total_published += 1;
                             }
                         }
@@ -677,7 +783,7 @@ pub fn tail_once(keep: &Path, codex_dir: &Path, now: f64) -> Result<usize> {
                             observed_at: now,
                             ttl_secs: None,
                         };
-                        if store.publish(req, Some(keep)).is_ok_and(|o| o.created) {
+                        if attempt!(reader::publish_at_offset(&store, keep, req)) {
                             total_published += 1;
                         }
                     }
@@ -754,7 +860,7 @@ pub fn tail_once(keep: &Path, codex_dir: &Path, now: f64) -> Result<usize> {
                     observed_at: now,
                     ttl_secs: None,
                 };
-                if store.publish(req, Some(keep)).is_ok_and(|o| o.created) {
+                if attempt!(reader::published(store.publish(req, Some(keep)))) {
                     total_published += 1;
                 }
             }
@@ -796,7 +902,7 @@ pub fn tail_once(keep: &Path, codex_dir: &Path, now: f64) -> Result<usize> {
                         observed_at: now,
                         ttl_secs: None,
                     };
-                    if store.publish(req, Some(keep)).is_ok_and(|o| o.created) {
+                    if attempt!(reader::published(store.publish(req, Some(keep)))) {
                         total_published += 1;
                     }
                 }
@@ -805,10 +911,34 @@ pub fn tail_once(keep: &Path, codex_dir: &Path, now: f64) -> Result<usize> {
 
         // Advance saved offset ONLY after all items from complete lines committed.
         let cwd = (!dead_worker).then_some(header.cwd.as_deref().unwrap_or(""));
-        store.set_rollout_cursor(&path_key, inode, cursor, cwd)?;
+        store.advance_rollout(&path_key, original, inode, cursor, cwd)?;
     }
 
+    if deferred > 0 {
+        tracing::warn!(
+            deferred,
+            total_published,
+            "Bridge will retry incomplete Codex rollouts"
+        );
+    }
     Ok(total_published)
+}
+
+fn fresh_rollout_turn_start(record: &Value, now: f64) -> Option<f64> {
+    let payload = &record["payload"];
+    if record["type"] != "event_msg"
+        || payload["type"] != "task_started"
+        || payload["turn_id"].as_str()?.trim().is_empty()
+    {
+        return None;
+    }
+    let started_at = payload["started_at"].as_f64().or_else(|| {
+        record["timestamp"]
+            .as_str()
+            .and_then(crate::companion::paths::epoch)
+    })?;
+    (started_at.is_finite() && (now - TAIL_MAX_AGE_SECS..=now).contains(&started_at))
+        .then_some(started_at)
 }
 
 fn extract_message_text(content: &Value) -> Option<String> {
@@ -830,14 +960,72 @@ fn extract_message_text(content: &Value) -> Option<String> {
     }
 }
 
+/// The events the compactor works from with the bridge off too: it is not part of the bridge.
+pub(super) const COMPACT_EVENTS: [&str; 3] = ["stop", "pre-compact", "post-compact"];
+
+/// The compactor's share of a main terminal thread's hook (`companion::codex_compact`). Nothing
+/// it does can fail the hook.
+fn compact_hook(event: &str, input: &CodexHookInput) {
+    use crate::companion::{codex_compact as compact, paths::Paths};
+    if !(COMPACT_EVENTS.contains(&event) || event == "session-start")
+        || input.agent_id.is_some()
+        || is_subagent_source(input.source.as_deref())
+        || host::mode(input) != store::Mode::Interactive
+    {
+        return;
+    }
+    let (Some(thread), Some(rollout)) = (&input.session_id, &input.transcript_path) else {
+        return;
+    };
+    let done = compact::on_hook(
+        &Paths::from_env(),
+        &compact::Event {
+            name: event,
+            thread,
+            turn: input.turn_id.as_deref(),
+            trigger: input.trigger.as_deref(),
+            source: input.source.as_deref(),
+            rollout: Path::new(rollout),
+        },
+        store::now_secs(),
+        &mut |files, turn| {
+            if let Err(error) = compact::spawn(files, compact::runner::By::Stop, turn) {
+                tracing::debug!(%error, "Codex compactor did not start");
+            }
+        },
+        &mut |note| write_context(&mut std::io::stdout(), "SessionStart", note),
+    );
+    if let Err(error) = done {
+        tracing::debug!(%error, "Codex compactor hook failed");
+    }
+}
+
 /// Entrypoint for `csr-engine companion bridge hook codex <event>` reading stdin.
-pub fn handle_hook_stdio(keep: &Path, event: &str) -> Result<()> {
-    if event != "session-start" && !scope::is_enabled(keep) {
+pub fn handle_hook_stdio(keep: &Path, event: &str, memory_enabled: bool) -> Result<()> {
+    let bridge = matches!(event, "session-start" | HOOK_EVENT) || scope::is_enabled(keep);
+    if !bridge && !memory_enabled && !COMPACT_EVENTS.contains(&event) && event != "stop-what-if" {
         return Ok(());
     }
     let mut raw = String::new();
     let _ = std::io::stdin().read_to_string(&mut raw);
     let input: CodexHookInput = serde_json::from_str(&raw).unwrap_or_default();
+    if matches!(event, "stop" | "stop-what-if")
+        && input.stop_hook_active != Some(true)
+        && input.agent_id.is_none()
+        && !is_subagent_source(input.source.as_deref())
+        && host::mode(&input) == store::Mode::Interactive
+    {
+        if let (Some(sid), Some(cwd)) = (input.session_id.as_deref(), input.cwd.as_deref()) {
+            let _ = crate::companion::neon::native::spawn_turn_end(Provider::Codex, sid, cwd);
+        }
+    }
+    if event == "stop-what-if" {
+        return Ok(());
+    }
+    compact_hook(event, &input);
+    if matches!(event, "pre-compact" | "post-compact") || (!bridge && !memory_enabled) {
+        return Ok(());
+    }
     if event == "session-start"
         && input.agent_id.is_none()
         && !is_subagent_source(input.source.as_deref())
@@ -850,18 +1038,60 @@ pub fn handle_hook_stdio(keep: &Path, event: &str) -> Result<()> {
             input.cwd.as_deref(),
         );
     }
-    let stdout = std::io::stdout();
-    let mut lock = stdout.lock();
+    let mut stdout = std::io::stdout();
     let chain = scope::ancestor_chain(scope::current_ppid());
-    let _ = handle_hook_with_chain_and_herdr(
+    let eligible = input.agent_id.is_none() && !is_subagent_source(input.source.as_deref());
+    let mut memory = (memory_enabled
+        && eligible
+        && (event == "prompt-submit"
+            || (event == "session-start" && input.source.as_deref() == Some("startup"))))
+    .then(|| {
+        Memory::new(
+            keep,
+            Provider::Codex,
+            crate::hooks::HookInput {
+                session_id: input.session_id.clone(),
+                cwd: input.cwd.clone(),
+                source: input.source.clone(),
+                transcript_path: input.transcript_path.clone(),
+                prompt: input.prompt.clone(),
+                prompt_id: input.turn_id.clone(),
+                ..Default::default()
+            },
+        )
+    })
+    .flatten();
+    // Finish lookup before reading pending Bridge items so recall cannot extend
+    // the interval between selecting a note and flushing its output.
+    let mut recall = (event == "prompt-submit")
+        .then(|| memory.take().and_then(|memory| memory.prepare_prompt(keep)))
+        .flatten();
+    let mut emit = |writer: &mut _, bridge: &str, line: Option<&str>| {
+        let mut output = |block: &str| {
+            !(block.is_empty() && line.is_none()) && write_prompt_answer(writer, block, line)
+        };
+        match recall.take() {
+            Some(recall) => recall.deliver(bridge, output),
+            None => output(bridge),
+        }
+    };
+    let _ = handle_hook_with_prompt_context(
         keep,
         event,
         &input,
         &chain,
         Some(&super::pane_seat::RealHerdr),
-        &mut lock,
+        &mut stdout,
         store::now_secs(),
+        &mut emit,
     );
+    if event == "prompt-submit" {
+        emit(&mut stdout, "", None);
+    } else if let Some(memory) = memory {
+        memory.session_start(keep, |block| {
+            write_context(&mut stdout, "SessionStart", block)
+        });
+    }
     Ok(())
 }
 
@@ -872,8 +1102,8 @@ fn resolve_codex_room(
     agent: Option<(u32, i64)>,
     chain: &[scope::ProcInfo],
     store: &mut Option<BridgeStore>,
+    deadline: Instant,
 ) -> Option<RoomBinding> {
-    let deadline = Instant::now() + ROOM_BUDGET;
     let path = Path::new(cwd);
     if let Some(found) = scope::resolve_room_in(keep, path, deadline) {
         return Some(RoomBinding::direct(found));
@@ -998,7 +1228,44 @@ pub(crate) fn handle_hook_with_chain_and_herdr(
     writer: &mut impl Write,
     now: f64,
 ) -> Result<bool> {
+    handle_hook_with_prompt_context(
+        keep,
+        event,
+        input,
+        chain,
+        herdr,
+        writer,
+        now,
+        write_prompt_answer,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_hook_with_prompt_context<W: Write>(
+    keep: &Path,
+    event: &str,
+    input: &CodexHookInput,
+    chain: &[scope::ProcInfo],
+    herdr: Option<&dyn super::pane_seat::Herdr>,
+    writer: &mut W,
+    now: f64,
+    // The block for the agent, and a line for the person.
+    mut emit: impl FnMut(&mut W, &str, Option<&str>) -> bool,
+) -> Result<bool> {
     let cwd = input.cwd.as_deref().filter(|c| !c.trim().is_empty());
+    if event == HOOK_EVENT
+        && !crate::hooks::host_memory_disabled()
+        && !crate::hooks::host_memory_settings::is_off(keep, Provider::Codex)
+        && std::env::var("CSR_DISABLE_RECURSIVE_HOOKS").as_deref() != Ok("1")
+        && input.tool_name.as_deref() == Some("apply_patch")
+        && input.agent_id.is_none()
+        && !is_subagent_source(input.source.as_deref())
+        && cwd.is_some_and(|c| !scope::is_neon_workspace(keep, Path::new(c)))
+    {
+        if let Err(error) = events::record_hook_edit(keep, input) {
+            eprintln!("CSR: recording completed Codex edit failed (non-fatal): {error}");
+        }
+    }
     if !scope::is_provider_enabled(keep, Provider::Codex)
         || input.agent_id.is_some()
         || is_subagent_source(input.source.as_deref())
@@ -1045,8 +1312,8 @@ pub(crate) fn handle_hook_with_chain_and_herdr(
             let room = recorded_room.or_else(|| {
                 cwd.filter(|cwd| !scope::is_neon_workspace(keep, Path::new(cwd)))
                     .and_then(|cwd| {
-                        scope::resolve_room_in(keep, Path::new(cwd), Instant::now() + ROOM_BUDGET)
-                            .map(|(r, _)| r)
+                        let deadline = room_deadline(HOOK_ROOM_BUDGET);
+                        scope::resolve_room_in(keep, Path::new(cwd), deadline).map(|(r, _)| r)
                     })
             });
             if let Some(room) = room {
@@ -1057,11 +1324,12 @@ pub(crate) fn handle_hook_with_chain_and_herdr(
         "session-start" => {
             if let Some(cwd) = cwd {
                 let mut store: Option<BridgeStore> = None;
+                let deadline = room_deadline(HOOK_ROOM_BUDGET);
                 if let Some(RoomBinding {
                     room,
                     worktree,
                     parent_root,
-                }) = resolve_codex_room(keep, sid, cwd, agent, chain, &mut store)
+                }) = resolve_codex_room(keep, sid, cwd, agent, chain, &mut store, deadline)
                 {
                     let store = match store {
                         Some(db) => db,
@@ -1089,9 +1357,24 @@ pub(crate) fn handle_hook_with_chain_and_herdr(
         "prompt-submit" => {
             write_turn_key(keep, sid, &turn_key);
             let mut store_opt = Some(BridgeStore::open_for_hook(&store::default_path(keep))?);
-            let resolved =
-                cwd.and_then(|c| resolve_codex_room(keep, sid, c, agent, chain, &mut store_opt));
+            let hook = super::edit_spool::Hook {
+                keep,
+                provider: Provider::Codex,
+                session: sid,
+                cwd: Path::new(cwd.unwrap_or_default()),
+                // The reader of its rollout enrolls a Codex thread.
+                agent: None,
+                now,
+            };
+            let deadline = room_deadline(HOOK_ROOM_BUDGET);
+            let resolved = cwd.and_then(|c| {
+                resolve_codex_room(keep, sid, c, agent, chain, &mut store_opt, deadline)
+            });
+            if resolved.is_none() && cwd.is_some() && Instant::now() >= deadline {
+                hook.came();
+            }
             let store = store_opt.expect("prompt-submit store preserved");
+            let mut person = None;
             if let Some(RoomBinding {
                 room,
                 worktree,
@@ -1104,6 +1387,8 @@ pub(crate) fn handle_hook_with_chain_and_herdr(
                     worktree,
                 };
                 if host::enroll_hook(&store, &room, &origin, agent, now, parent_root.as_deref())? {
+                    // Before the push below, which can then show an edit that a hook was late with.
+                    hook.file_here(&store, (&room, &origin.worktree));
                     let mut flushed = None;
                     let mode = host::mode(input);
                     if mode == store::Mode::Interactive {
@@ -1117,15 +1402,16 @@ pub(crate) fn handle_hook_with_chain_and_herdr(
                         input.prompt.as_deref(),
                         now,
                     );
+                    let human = mode == store::Mode::Interactive && !automated;
                     let delivered = super::brief::deliver_prompt(
                         keep,
                         &store,
                         &room,
                         &origin,
-                        (mode, mode == store::Mode::Interactive && !automated),
+                        (mode, human),
                         now,
                         |block| {
-                            let ok = write_prompt_context(writer, block);
+                            let ok = emit(writer, block, None);
                             flushed = Some(ok);
                             ok
                         },
@@ -1133,12 +1419,49 @@ pub(crate) fn handle_hook_with_chain_and_herdr(
                     if delivered || flushed.is_some() {
                         return Ok(flushed == Some(true));
                     }
+                    person = human.then(|| duck::Prompt {
+                        keep: keep.to_owned(),
+                        room,
+                        session: sid.to_owned(),
+                        provider: Provider::Codex,
+                        agent: agent.map(|(pid, _)| pid),
+                        turn: turn_key.clone(),
+                        transcript: input.transcript_path.as_deref().map(PathBuf::from),
+                        now,
+                    });
                 }
             }
-            let Some((block, ids)) = store.prepare_push(sid, now)? else {
+            let open = person
+                .as_ref()
+                .map(|prompt| prompt.tidy(&store, input.prompt.as_deref()));
+            let mut push = if person.is_some() && herdr.is_some() {
+                store.prepare_human_push(sid, now)?
+            } else {
+                store.prepare_push(sid, now)?
+            };
+            if let (Some(prompt), Some(herdr)) = (person, herdr) {
+                // `person`: a prompt of Codex's own terminal, which was seen to show the line.
+                let open = open.unwrap_or_default();
+                if let Some(plan) = prompt.plan(&store, push.as_ref(), open, herdr, true) {
+                    let dream = duck::Carrier {
+                        db: store,
+                        prompt,
+                        plan,
+                    };
+                    let Some(load) = dream.load("") else {
+                        return Ok(false);
+                    };
+                    let flushed = emit(writer, &load.block, Some(&load.line));
+                    if flushed {
+                        dream.delivered(&load);
+                    }
+                    return Ok(flushed);
+                }
+            }
+            let Some((block, ids)) = push.take() else {
                 return Ok(false);
             };
-            if !write_prompt_context(writer, &block) {
+            if !emit(writer, &block, None) {
                 return Ok(false);
             }
             let _ = store.mark_pushed(sid, &ids, now);
@@ -1147,7 +1470,7 @@ pub(crate) fn handle_hook_with_chain_and_herdr(
             }
             Ok(true)
         }
-        "post-tool-use" => {
+        "post-tool-use" | HOOK_EVENT => {
             let res = store::with_addressed_signal(keep, sid, || {
                 let store = BridgeStore::open_for_hook(&store::default_path(keep))?;
                 if let Some(flushed) =
@@ -1221,13 +1544,37 @@ pub(crate) fn handle_hook_with_chain_and_herdr(
     }
 }
 
+#[cfg(test)]
 fn write_prompt_context(writer: &mut impl Write, block: &str) -> bool {
+    write_prompt_answer(writer, block, None)
+}
+
+/// `line` is for the person: Codex shows it as a warning beside the prompt.
+fn write_prompt_answer(writer: &mut impl Write, block: &str, line: Option<&str>) -> bool {
+    let Some(line) = line else {
+        return write_context(writer, "UserPromptSubmit", block);
+    };
+    let mut payload = json!({"systemMessage": line});
+    if !block.is_empty() {
+        payload["hookSpecificOutput"] = json!({
+            "hookEventName": "UserPromptSubmit",
+            "additionalContext": block
+        });
+    }
+    writeln!(writer, "{payload}").is_ok() && writer.flush().is_ok()
+}
+
+fn write_context(writer: &mut impl Write, event: &str, block: &str) -> bool {
     let payload = json!({"hookSpecificOutput": {
-        "hookEventName": "UserPromptSubmit",
+        "hookEventName": event,
         "additionalContext": block
     }});
     writeln!(writer, "{payload}").is_ok() && writer.flush().is_ok()
 }
+
+#[cfg(test)]
+#[path = "codex_rollout_resume_tests.rs"]
+mod rollout_resume_tests;
 
 #[cfg(test)]
 mod prompt_output_tests {

@@ -24,6 +24,7 @@ use serde_json::Value;
 use super::events::{self, Room};
 use super::{is_injected_bridge_record, MAX_ROLLOUT_LINE_BYTES};
 use crate::bridge::agents::{self, valid_id, AgentKey, AgentRecord};
+use crate::bridge::edit_spool::Hook;
 use crate::bridge::item::{Origin, Provider};
 use crate::bridge::store::{BridgeStore, SessionRecord};
 
@@ -146,7 +147,17 @@ pub(super) fn tail(
         let has_peer = store
             .has_other_active_peer(&parent.room, &parent.session, now)
             .unwrap_or(false);
+        let hook = Hook {
+            keep,
+            provider: Provider::Codex,
+            session: &parent.session,
+            cwd: Path::new(&parent.worktree),
+            agent: None,
+            now,
+        };
+        let came = !has_peer && hook.waits_for_a_peer(store, &parent.room);
         let live = Room::new(store, keep, &parent.room, &origin, now, has_peer)
+            .peer_came(came)
             .for_agent(&sp.id, agents::item_tag(&rec));
         let (mut files, mut tools) = (Vec::new(), Vec::new());
         for (item, at, turn) in &batch.edits {

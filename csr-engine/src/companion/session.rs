@@ -114,6 +114,9 @@ pub struct Session {
 /// every one of the session's queries again. A card can show rows this much older than the
 /// database; a new transcript line, or a quiet database, needs no wait.
 pub const KEEP_ROWS_FOR: std::time::Duration = std::time::Duration::from_secs(30);
+/// How long a pane that keeps its reads (`keep_room_reads`) draws them past a new transcript
+/// line. One of them counts a table with no index on the session, on every line of a busy turn.
+const LINES_LAG: std::time::Duration = std::time::Duration::from_secs(10);
 /// The session's rows as `load` last read them: the database's `data_version` and the transcript
 /// lines read then, when, and `learned`, `gave`, `project`, `sessions`, `remembered`.
 struct KeptRows {
@@ -602,13 +605,15 @@ impl Session {
         s["transcript"] = json!(self.path.is_some());
         let version = db.filter(|_| self.keep_rows).and_then(Db::version);
         let lines = self.lines_read;
+        // A pane that keeps its reads also draws them past a new transcript line, for a while.
+        let lag = super::bridge_view::room_reads_kept().then_some(LINES_LAG);
         let kept = self.kept_rows.as_ref().filter(|k| {
             version.is_some_and(|v| k.version == v || k.at.elapsed() < KEEP_ROWS_FOR)
-                && k.lines == lines
+                && (k.lines == lines || lag.is_some_and(|lag| k.at.elapsed() < lag))
         });
         self.rows_expire = kept
-            .filter(|k| version != Some(k.version))
-            .map(|k| k.at + KEEP_ROWS_FOR);
+            .filter(|k| version != Some(k.version) || k.lines != lines)
+            .map(|k| k.at + lag.filter(|_| k.lines != lines).unwrap_or(KEEP_ROWS_FOR));
         if let Some(kept) = kept {
             for (key, row) in KEPT_ROWS.iter().zip(&kept.rows) {
                 s[*key] = row.clone();
@@ -630,10 +635,17 @@ impl Session {
                         session_id=? order by created_at",
                     &sid,
                 ),
-                "symbols": db.scalar(
-                    "select count(*) from code_nodes where last_session_id=?",
-                    &sid,
-                ),
+                // No page draws this count, and it walks the whole table: once is enough for a
+                // pane that keeps its reads.
+                "symbols": self
+                    .kept_rows
+                    .as_ref()
+                    .filter(|_| lag.is_some())
+                    .map(|k| k.rows[0]["symbols"].clone())
+                    .unwrap_or_else(|| db.scalar(
+                        "select count(*) from code_nodes where last_session_id=?",
+                        &sid,
+                    )),
                 "turns": db.query(
                     "select ts,kind,quote from intent_events where session_id=? \
                         order by ts",

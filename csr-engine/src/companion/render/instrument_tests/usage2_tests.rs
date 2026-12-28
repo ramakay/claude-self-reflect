@@ -161,7 +161,10 @@ fn milestone_t3_5_the_self_reflect_row_is_a_tap_through_on_the_usage_page() {
 fn milestone_t3_5_the_usage_popup_draws_its_roles_at_the_live_size() {
     let mut c = vendors_composition();
     c.csr_cost.uses = json!({
-        "dreamer": {"claude": {"looks": 204, "called": 0}, "neon": {"looks": 0}},
+        "activity": {"looks":{"latest":204,"previous":192,"change":12}, "usage_recorded":42,
+                     "dreams":{"latest":12,"previous":null,"change":null}},
+        "lost_found": {"latest":11,"previous":4,"change":7},
+        "dreamer": {"claude": {"looks": 204, "look_usage": 42}, "neon": {"looks": 0, "look_usage": 0}},
         "compactions": {"count": 0}, "narratives": [], "lookups": [], "routed": [],
         "injections": {"recap": {"count": 1, "bytes": 2400}, "memory": {"count": 0, "bytes": 0}},
     });
@@ -178,15 +181,18 @@ fn milestone_t3_5_the_usage_popup_draws_its_roles_at_the_live_size() {
         }),
         ..usage(false)
     };
-    let (_, m) = draw(&c, LIVE.0, LIVE.1, Theme::Dark, open, false).expect("draws");
-    let all = words(&m);
-    for want in [
-        crate::companion::csr_use::TITLE,
-        "Dreamer",
-        "Pane runner",
-        "primary role",
-    ] {
-        assert!(all.contains(want), "{want:?} not drawn: {all}");
+    for (w, h) in [LIVE, (35 * 16, 19 * 34)] {
+        let (_, m) = draw(&c, w, h, Theme::Dark, open, false).expect("draws");
+        let all = words(&m);
+        for want in [
+            crate::companion::csr_use::TITLE,
+            "Dreamer",
+            "42/204",
+            "Pane runner",
+            "primary role",
+        ] {
+            assert!(all.contains(want), "{want:?} not drawn at {w}x{h}: {all}");
+        }
     }
 }
 

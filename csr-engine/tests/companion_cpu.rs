@@ -522,6 +522,24 @@ fn a_story_lookup_is_remembered_until_the_database_moves() {
     assert_eq!(later.len(), 2, "and it sees the commit");
     db.remembered_query(sql, &params);
     assert_eq!(db.queries(), after_first + 2, "and not again");
+
+    // An answer that may be a little old stands past a commit, in a pane that keeps its reads
+    // and nowhere else.
+    let hold = Duration::from_secs(60);
+    let asked = |db: &Db| {
+        let before = db.queries();
+        // A write that changes nothing would not be a commit.
+        writer
+            .execute("update reflections set timestamp=timestamp||' '", [])
+            .unwrap();
+        assert_eq!(db.remembered_for(hold, sql, &params), later);
+        db.queries() - before
+    };
+    assert_eq!(asked(&db), 1);
+    csr_engine::companion::bridge_view::keep_room_reads(true);
+    assert_eq!(asked(&db), 0);
+    csr_engine::companion::bridge_view::keep_room_reads(false);
+    assert_eq!(asked(&db), 1);
 }
 
 /// The account's plan figures go away (an API key replaces the subscription): the transcripts'

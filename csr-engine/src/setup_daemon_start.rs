@@ -52,7 +52,9 @@ pub(super) fn daemon_report(run: &DaemonRun, engine: &Path) -> String {
                 + &manual
         }
         DaemonOutcome::Manual => {
-            "  No launchd on this system, so setup does not start the daemon.\n".to_owned() + &manual
+            "  No launchd on this system, so setup does not start the daemon.\n  Search builds its index while a coding agent session is open. A daemon also builds it between sessions.\n  Until you run it: no new Codex or agy sessions, no copies of their transcripts, no nightly backups and no check of old decisions against git.\n"
+                .to_owned()
+                + &manual
         }
         DaemonOutcome::Running { rewritten } => format!(
             "  Daemon agent {} and started: {label}\n  Stop it with: launchctl bootout gui/$(id -u)/{label}\n",

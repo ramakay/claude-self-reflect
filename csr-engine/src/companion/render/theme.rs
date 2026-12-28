@@ -1,5 +1,6 @@
 //! The pane's own colours, named once: the paper the cards sit on, the section inks, and the dark
 //! strip the masthead and its pill are drawn on. Every value is the pane's (text.rs, raster.rs).
+use super::instrument::tide_type;
 use super::text::Rgb;
 
 /// The pane's paper, and the paper of a note.
@@ -104,21 +105,39 @@ pub fn pick(large: f32, small: f32) -> f32 {
     }
 }
 pub fn row_title_size() -> f32 {
+    if tide_type::active() {
+        return tide_type::HEADING.pane_size();
+    }
     pick(ROW_TITLE_SIZE, TITLE_SIZE)
 }
 pub fn row_title_line() -> f32 {
+    if tide_type::active() {
+        return tide_type::HEADING.pane_line();
+    }
     pick(ROW_TITLE_LINE, TITLE_LINE)
 }
 pub fn row_body_size() -> f32 {
+    if tide_type::active() {
+        return tide_type::BODY.pane_size();
+    }
     pick(ROW_BODY_SIZE, BODY_SIZE)
 }
 pub fn row_body_line() -> f32 {
+    if tide_type::active() {
+        return tide_type::BODY.pane_line();
+    }
     pick(ROW_BODY_LINE, BODY_LINE)
 }
 pub fn row_caption_size() -> f32 {
+    if tide_type::active() {
+        return tide_type::CAPTION.pane_size();
+    }
     pick(ROW_CAPTION_SIZE, CAPTION_SIZE)
 }
 pub fn row_caption_line() -> f32 {
+    if tide_type::active() {
+        return tide_type::CAPTION.pane_line();
+    }
     pick(ROW_CAPTION_LINE, CAPTION_LINE)
 }
 pub fn row_chip_size() -> f32 {
@@ -308,6 +327,27 @@ impl Theme {
     }
     pub fn tokens(self) -> &'static Tokens {
         &SETS[self.0].1
+    }
+    /// The same page set as a journal: three inks, and one green for what was asked.
+    pub fn journal_tokens(self) -> Tokens {
+        let (ink, quiet, asked) = if self == Self::Light {
+            ([31, 35, 34, 255], [84, 92, 88, 255], [10, 101, 84, 255])
+        } else {
+            (
+                [234, 236, 233, 255],
+                [183, 190, 187, 255],
+                [127, 211, 186, 255],
+            )
+        };
+        Tokens {
+            ink,
+            quiet,
+            faint: quiet,
+            asked,
+            dream: quiet,
+            mint: asked,
+            ..*self.tokens()
+        }
     }
     pub fn toggle(&mut self) {
         self.0 = (self.0 + 1) % SETS.len();

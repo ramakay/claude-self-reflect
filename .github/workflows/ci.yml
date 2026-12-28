@@ -36,7 +36,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.101.0
         with:
           components: clippy, rustfmt
 
@@ -85,7 +85,7 @@ jobs:
       - name: Install fast linker
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends clang lld
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.100.0
 
       - uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
         with:
@@ -126,14 +126,14 @@ jobs:
         if: matrix.arch == 'x86'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: csr-engine-x86
+          name: ci-gate-csr-engine-x86
           path: csr-engine/target/gate/csr-engine
           retention-days: 1
 
   test-shard:
     name: test-shard (${{ matrix.arch }}, ${{ matrix.shard }}/${{ matrix.total }})
     needs: build-test
-    timeout-minutes: 20
+    timeout-minutes: 35
     strategy:
       fail-fast: false
       matrix:
@@ -141,19 +141,35 @@ jobs:
           - arch: x86
             os: ubuntu-24.04
             shard: 1
-            total: 2
+            total: 4
           - arch: x86
             os: ubuntu-24.04
             shard: 2
-            total: 2
+            total: 4
+          - arch: x86
+            os: ubuntu-24.04
+            shard: 3
+            total: 4
+          - arch: x86
+            os: ubuntu-24.04
+            shard: 4
+            total: 4
           - arch: arm
             os: ubuntu-24.04-arm
             shard: 1
-            total: 2
+            total: 4
           - arch: arm
             os: ubuntu-24.04-arm
             shard: 2
-            total: 2
+            total: 4
+          - arch: arm
+            os: ubuntu-24.04-arm
+            shard: 3
+            total: 4
+          - arch: arm
+            os: ubuntu-24.04-arm
+            shard: 4
+            total: 4
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
@@ -235,7 +251,7 @@ jobs:
       - name: Download csr-engine binary
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: csr-engine-x86
+          name: ci-gate-csr-engine-x86
           path: ${{ runner.temp }}/bin
 
       - name: Relay test cases on a fresh emit

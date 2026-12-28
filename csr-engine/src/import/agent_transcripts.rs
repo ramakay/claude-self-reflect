@@ -10,6 +10,7 @@ pub(crate) mod pane_source;
 #[cfg(test)]
 mod tests;
 mod watch;
+mod watch_facts;
 pub(crate) use watch::watch;
 
 pub(crate) fn source_note(path: &Path, home: Option<&Path>) -> Option<&'static str> {
@@ -24,7 +25,8 @@ pub(crate) fn source_note(path: &Path, home: Option<&Path>) -> Option<&'static s
         }),
         "agent-codex" => home.and_then(|h| {
             let suffix = format!("-{id}");
-            super::codex_rollout::discover_rollouts(&h.join(".codex/sessions"), |_| Ok(None))
+            let sessions = crate::hooks::install_codex::codex_home(h).join("sessions");
+            super::codex_rollout::discover_rollouts(&sessions, |_| Ok(None))
                 .ok()
                 .map(|files| {
                     files.iter().any(|f| {
@@ -140,7 +142,7 @@ where
     if mirror::mirror_disabled() {
         return Ok(());
     }
-    let mut frame = tempfile::NamedTempFile::new_in(data)?;
+    let mut frame = mirror::agent_temp(data)?;
     let mut encoder = zstd::stream::Encoder::new(frame.as_file_mut(), 3)?;
     encoder.include_checksum(true)?;
     let mut hash = blake3::Hasher::new();
@@ -165,7 +167,8 @@ where
         r.tail_hash == digest
             && mirror::transcripts_dir(data)
                 .join(format!("{rel}.zst"))
-                .is_file()
+                .metadata()
+                .is_ok_and(|m| m.is_file() && m.len() == r.zst_bytes)
     }) {
         return Ok(());
     }

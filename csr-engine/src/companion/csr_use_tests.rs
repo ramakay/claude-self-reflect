@@ -9,8 +9,10 @@ const DAY: f64 = 86400.;
 fn starts() -> Starts {
     Starts {
         claude: NOW - 2. * DAY,
-        codex: NOW - 3. * DAY,
-        gemini: NOW - 4. * DAY,
+        claude_rolling: false,
+        codex: Some(NOW - 3. * DAY),
+        gemini: Some(NOW - 4. * DAY),
+        agy_partners: None,
     }
 }
 
@@ -55,32 +57,277 @@ fn milestone_t3_5_tokens_are_fresh_cached_and_out_in_every_vendors_spelling() {
 
 #[test]
 fn milestone_t3_5_dreamer_and_compactions_are_counted_in_each_vendors_week() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = Paths::new(dir.path().into());
+    std::fs::create_dir_all(&paths.keep).unwrap();
+    let starts = Starts {
+        codex: Some(NOW - 6. * DAY),
+        agy_partners: Some(NOW - 5. * DAY),
+        ..starts()
+    };
     let usage = json!({"input_tokens": 100, "output_tokens": 50,
                        "cache_read_input_tokens": 1000, "cache_creation_input_tokens": 0});
-    let lines = vec![
-        // Claude's reader: two looks this week, one called a model; one look last week.
+    let lines = [
+        // Claude's reader: two look records, one with measured usage and one with no counters.
         json!({"kind": "look", "at": NOW - DAY, "usage": usage}),
-        json!({"kind": "look", "at": NOW - DAY, "usage": null}),
+        json!({"kind": "look", "at": NOW - DAY, "usage": {}}),
         json!({"kind": "look", "at": NOW - 9. * DAY, "usage": usage}),
-        // Neon: in Gemini's week (it began four days ago), one dream.
-        json!({"kind": "dream", "at": NOW - 3. * DAY, "reader": "neon", "usage": usage}),
+        json!({"kind": "looking", "at": NOW - DAY}),
+        json!({"kind": "look", "outcome": "started", "at": NOW - DAY}),
+        // The vendor pane writes a dream with the same usage as its terminal look.
+        json!({"kind": "dream", "id": "neon-offer", "at": NOW - 3. * DAY,
+               "session": "codex:demo", "reader": "neon", "outcome": "dream", "usage": usage}),
+        json!({"kind": "look", "at": NOW - 3. * DAY, "session": "codex:demo",
+               "reader": "neon", "outcome": "dream", "usage": usage}),
+        // The relay emits only a dream for a successful offer. Count its usage in the
+        // billing window even when it is outside the reader's look coverage.
+        json!({"kind": "dream", "id": "relay-offer", "at": NOW - DAY, "every": 41,
+               "reader": "neon", "usage": usage, "dreamer": "claude", "dreamer_usage": usage}),
+        json!({"kind": "dream", "id": "host-offer", "at": NOW - DAY, "every": 41,
+               "reader": "host", "tokens": "77"}),
+        // Codex began earlier than either Claude or Gemini. AGY partners have their own week.
+        json!({"kind": "look", "at": NOW - 6. * DAY, "reader": "codex-sol", "usage": usage}),
+        json!({"kind": "look", "at": NOW - 5. * DAY, "reader": "agy-claude", "usage": usage}),
         // Two compactions this week: one with the summarizer's usage, one from before it was kept.
-        json!({"kind": "compact", "at": NOW - DAY, "by": "ceiling", "ctx_before": 300_000,
+        json!({"kind": "compact", "event": "compact", "at": NOW - DAY, "by": "ceiling", "ctx_before": 300_000,
                "usage": usage}),
-        json!({"kind": "compact", "at": NOW - DAY, "by": "unattended", "ctx_before": 250_000,
+        json!({"kind": "compact", "event": "compact", "at": NOW - DAY, "by": "unattended", "ctx_before": 250_000,
                "usage": null}),
     ];
-    let (dreamer, compactions) = dream_log(&lines, starts());
+    let jsonl = lines
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+    std::fs::write(paths.keep.join("dreams.jsonl"), jsonl).unwrap();
+    let gathered = gather_now(&paths, None, starts, NOW);
+    let (dreamer, compactions) = (&gathered["dreamer"], &gathered["compactions"]);
     assert_eq!(dreamer["claude"]["looks"], 2);
-    assert_eq!(dreamer["claude"]["called"], 1);
+    assert_eq!(dreamer["claude"]["look_usage"], 1);
     assert_eq!(dreamer["claude"]["tokens"]["cached"], 1000);
+    assert_eq!(dreamer["claude"]["lump_tokens"], 77);
     assert_eq!(dreamer["neon"]["looks"], 1);
-    assert_eq!(dreamer["neon"]["called"], 1);
+    assert_eq!(dreamer["neon"]["look_usage"], 1);
+    assert_eq!(dreamer["neon"]["relay_usage"], 1);
+    assert_eq!(dreamer["neon"]["tokens"]["cached"], 2000);
+    assert_eq!(dreamer["claude_followup"]["calls"], 1);
+    assert_eq!(dreamer["claude_followup"]["tokens"]["cached"], 1000);
+    assert_eq!(dreamer["fallbacks"]["codex-sol"]["looks"], 1);
+    assert_eq!(dreamer["fallbacks"]["agy-claude"]["look_usage"], 1);
+    let activity = &gathered["activity"];
+    assert_eq!(
+        activity["looks"],
+        json!({"latest":5,"previous":1,"change":null})
+    );
+    assert_eq!(activity["usage_recorded"], 4);
+    assert_eq!(activity["dreams"]["latest"], 3);
     assert_eq!(compactions["count"], 2);
     assert_eq!(compactions["recorded"], 1);
     assert_eq!(compactions["ctx_before"], 550_000.);
     assert_eq!(compactions["by"]["ceiling"], 1);
     assert_eq!(compactions["tokens"]["out"], 50);
+    let week = super::super::value::week_value(
+        &paths,
+        &json!({"mode":"plan","start":starts.claude}),
+        &json!({"usd":0.}),
+        &Value::Null,
+    );
+    assert_eq!(
+        week["looks"], 4,
+        "weekly value still counts any usage object and both Claude relay rows"
+    );
+}
+
+#[test]
+fn reader_usage_requires_the_lanes_current_window_and_missing_logs_are_unknown() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = Paths::new(dir.path().into());
+    std::fs::create_dir_all(&paths.keep).unwrap();
+    let starts = Starts::of(
+        &json!({
+            "codex":{"week":{"resets_at": NOW - 1.}},
+            "limits":{"agy":{"groups":[
+                {"name":"Gemini Models","buckets":[{"window":"weekly","resets": NOW + 3. * DAY}]},
+                {"name":"Claude and GPT models","buckets":[
+                    {"window":"five_hour","resets": NOW + 60.},
+                    {"window":"weekly","resets": NOW + 2. * DAY}
+                ]}
+            ]}}
+        }),
+        NOW,
+    );
+    assert_eq!(starts.gemini, Some(NOW - 4. * DAY));
+    assert_eq!(starts.agy_partners, Some(NOW - 5. * DAY));
+    let missing = gather_now(&paths, None, starts, NOW);
+    assert!(missing["activity"]["looks"]["latest"].is_null());
+    assert!(missing["activity"]["usage_recorded"].is_null());
+    assert!(missing["dreamer"]["claude"].is_null());
+    assert!(missing["compactions"]["count"].is_null());
+
+    let look =
+        |reader, at| json!({"kind":"look","reader":reader,"at":at,"usage":{"input_tokens":0}});
+    let rows = [
+        look("neon", NOW - 4. * DAY),
+        look("neon", NOW - 4. * DAY - 1.),
+        look("agy-gpt", NOW - 5. * DAY),
+        look("agy-gpt", NOW - 5. * DAY - 1.),
+        look("codex-sol", NOW - DAY),
+    ];
+    let jsonl = rows
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+    std::fs::write(paths.keep.join("dreams.jsonl"), jsonl).unwrap();
+    let gathered = gather_now(&paths, None, starts, NOW);
+    assert_eq!(gathered["activity"]["usage_recorded"], 5);
+    assert_eq!(gathered["dreamer"]["neon"]["look_usage"], 1);
+    assert_eq!(gathered["dreamer"]["fallbacks"]["agy-gpt"]["look_usage"], 1);
+    assert!(gathered["dreamer"]["fallbacks"]["codex-sol"].is_null());
+    let no_windows = gather_now(&paths, None, Starts::of(&Value::Null, NOW), NOW);
+    assert!(no_windows["dreamer"]["neon"].is_null());
+    assert!(no_windows["dreamer"]["fallbacks"]["agy-gpt"].is_null());
+}
+
+#[test]
+fn usage_corrections_relay_usage_survives_unknown_finished_look_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = Paths::new(dir.path().into());
+    std::fs::create_dir_all(&paths.keep).unwrap();
+    let relay = |reader, id, usage| json!({"kind":"dream","id":id,"at":NOW - DAY,"every":41,"reader":reader,"usage":usage});
+    let rows = [
+        relay("neon", "r1", json!({"input_tokens":10})),
+        relay("agy-claude", "r2", Value::Null),
+        relay("agy-gpt", "r3", json!({"input_tokens":20})),
+    ];
+    std::fs::write(
+        paths.keep.join("dreams.jsonl"),
+        rows.map(|r| r.to_string()).join("\n"),
+    )
+    .unwrap();
+    let gathered = gather_now(
+        &paths,
+        None,
+        Starts {
+            agy_partners: Some(NOW - 5. * DAY),
+            ..starts()
+        },
+        NOW,
+    );
+    let dreamer = &gathered["dreamer"];
+    let neon = &dreamer["neon"];
+    let gpt = &dreamer["fallbacks"]["agy-gpt"];
+    for (reader, tokens) in [(neon, 10), (gpt, 20)] {
+        assert!(reader["looks"].is_null());
+        assert!(reader["look_usage"].is_null());
+        assert_eq!(reader["relay_usage"], 1);
+        assert_eq!(reader["tokens"]["fresh"], tokens);
+    }
+    assert!(dreamer["fallbacks"]["agy-claude"].is_null());
+    let mut composition = Composition::build(&json!({}), &json!({"id": "t35"}), NOW);
+    composition.csr_cost.uses = gathered;
+    let copy = view(&composition).plain_titled(TITLE);
+    assert!(copy.contains("finished look history unknown · 1 relay dream record with usage (M)"));
+    assert!(copy.contains("GPT via AGY: finished look history unknown"));
+    assert!(!copy.contains("Claude via AGY:"));
+    assert!(!copy.contains("0/0"));
+}
+
+#[test]
+fn usage_corrections_adjacent_windows_include_now_and_count_distinct_offers_per_week() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = Paths::new(dir.path().into());
+    std::fs::create_dir_all(&paths.keep).unwrap();
+    let older = NOW - 15. * DAY;
+    let prior = NOW - 13. * DAY;
+    let rows = [
+        json!({"kind":"batch","at":older,"dreams":[{"id":"a"}]}),
+        json!({"kind":"batch","at":prior,"dreams":[{"id":"a"},{"id":"b"}]}),
+        json!({"kind":"dream","at":prior,"id":"b"}),
+        json!({"kind":"dream","at":NOW - 7. * DAY,"id":"a"}),
+        json!({"kind":"dream","at":NOW,"id":"b"}),
+        json!({"kind":"dream","at":NOW + 1.,"id":"future"}),
+        json!({"kind":"look","at":NOW,"usage":{"input_tokens":10}}),
+        json!({"kind":"look","at":NOW + 1.,"usage":{"input_tokens":20}}),
+    ];
+    std::fs::write(
+        paths.keep.join("dreams.jsonl"),
+        rows.map(|r| r.to_string()).join("\n"),
+    )
+    .unwrap();
+    let got = gather_now(&paths, None, starts(), NOW);
+    assert_eq!(
+        got["activity"]["looks"],
+        json!({"latest":1,"previous":0,"change":1})
+    );
+    assert_eq!(got["activity"]["usage_recorded"], 1);
+    assert_eq!(got["dreamer"]["claude"]["look_usage"], 1);
+    assert_eq!(
+        got["activity"]["dreams"],
+        json!({"latest":2,"previous":2,"change":0})
+    );
+}
+
+#[test]
+fn compares_adjacent_elapsed_weeks_and_counts_distinct_done_receipts() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = Paths::new(dir.path().into());
+    std::fs::create_dir_all(&paths.keep).unwrap();
+    let day = |n: f64| NOW - n * DAY;
+    let look = |at| json!({"kind": "look", "at": at});
+    let log = [
+        look(day(15.)), // older than both windows, establishes earlier history
+        look(day(14.)), // start of previous window
+        look(day(7.)),  // start of latest window
+        look(day(1.)),
+        look(NOW + 1.),
+        json!({"kind": "batch", "at": day(10.), "reader": "neon", "dreams": [
+            {"id":"prior-a"}, {"id":"prior-b"}
+        ]}),
+        json!({"kind": "dream", "at": day(6.), "id": "prior-a"}),
+        json!({"kind": "dream", "at": day(7.), "id": "recent"}),
+        json!({"kind": "dream", "at": day(6.), "id": "recent"}),
+    ];
+    let write = |file: &str, rows: &[Value]| {
+        let text = rows
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(paths.keep.join(file), text).unwrap();
+    };
+    write("dreams.jsonl", &log);
+    let missing = gather_now(&paths, None, starts(), NOW);
+    assert_eq!(
+        missing["activity"]["looks"],
+        json!({"latest":2,"previous":1,"change":1})
+    );
+    assert_eq!(
+        missing["activity"]["dreams"],
+        json!({"latest":2,"previous":2,"change":0})
+    );
+    assert!(missing["lost_found"]["latest"].is_null());
+    let done = |at, sid| json!({"answer": "done", "key": "k", "sid": sid, "at": at, "quote": "private sample"});
+    write(
+        "lost-found.jsonl",
+        &[
+            json!({"answer":"sent","key":"d","at":day(20.)}),
+            done(day(10.), "a"),
+            done(day(4.), "a"),
+            done(day(3.), "a"),
+            done(day(2.), "b"),
+            json!({"answer":"done","key":"z","at":day(1.)}),
+            json!({"answer":"done","key":"z","sid":"a","at":day(1.)}),
+            done(NOW, "current-second"),
+            done(NOW + 1., "c"),
+        ],
+    );
+    let got = gather_now(&paths, None, starts(), NOW);
+    assert_eq!(
+        got["lost_found"],
+        json!({"latest":3,"previous":1,"change":2})
+    );
+    assert!(!got.to_string().contains("private sample"));
 }
 
 /// A bridge run under `d`'s home: its state and one log per `logs` entry; its id is its
@@ -129,7 +376,7 @@ fn milestone_t3_5_a_codex_workers_tokens_come_from_its_own_session_record() {
         record,
     )
     .unwrap();
-    let got = routed(&Paths::new(d.to_path_buf()), starts());
+    let got = routed(&Paths::new(d.to_path_buf()), starts(), NOW);
     assert_eq!(got[0]["lane"], "sol");
     assert_eq!(got[0]["runs"], 1);
     assert_eq!(got[0]["unread"], 0);
@@ -144,7 +391,10 @@ fn milestone_t3_5_one_gathering_serves_a_minute_of_frames_even_with_no_plan_week
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path();
     let paths = Paths::new(d.to_path_buf());
-    let s = starts();
+    let s = Starts {
+        codex: starts().codex,
+        ..Starts::of(&Value::Null, NOW)
+    };
     let first = gather(&paths, None, s, NOW, false);
     let log = r#"{"type":"turn.completed","usage":{"input_tokens":10,"cached_input_tokens":0,"output_tokens":1}}"#;
     run(d, "c9", "codex", "sol", "gpt-6.2-sol", NOW - DAY, &[log]);
@@ -169,6 +419,22 @@ fn milestone_t3_5_cards_json_reads_what_the_live_pane_kept_without_gathering_a_w
     assert_eq!(kept(&paths, NOW + 300.), got);
     // Stale after a quarter of an hour: "not gathered yet", never old figures as current.
     assert!(kept(&paths, NOW + 901.).is_null());
+}
+
+#[test]
+fn usage_corrections_a_reset_expires_kept_and_cached_billing_windows() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = Paths::new(dir.path().into());
+    std::fs::create_dir_all(&paths.keep).unwrap();
+    let reset = NOW + 1.;
+    let s = Starts {
+        codex: Some(reset - super::super::value::WEEK),
+        ..starts()
+    };
+    let first = gather(&paths, None, s, NOW, true);
+    assert_eq!(kept(&paths, NOW), first);
+    assert!(kept(&paths, reset).is_null());
+    assert!(gather(&paths, None, s, reset, false)["starts"]["codex"].is_null());
 }
 
 #[test]
@@ -223,7 +489,7 @@ fn milestone_t3_5_routed_runs_by_lane_and_vendor_from_each_runs_own_log() {
         NOW - DAY,
         &[],
     );
-    let got = routed(&Paths::new(d.to_path_buf()), starts());
+    let got = routed(&Paths::new(d.to_path_buf()), starts(), NOW);
     let lanes = got.as_array().unwrap();
     assert_eq!(lanes.len(), 2, "{got:#}");
     let neon = &lanes[0];
@@ -253,6 +519,127 @@ fn milestone_t3_5_routed_runs_by_lane_and_vendor_from_each_runs_own_log() {
 }
 
 #[test]
+fn usage_corrections_routed_roles_use_their_actual_windows() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = Paths::new(dir.path().into());
+    let rows = [
+        ("partner", "agy", "claude-opus-5-5-high", NOW - 4.5 * DAY),
+        ("partner-gpt", "agy", "agy-gpt-high", NOW - 4.5 * DAY),
+        ("gemini-outside", "agy", "gemini-pro", NOW - 4.5 * DAY),
+        ("gemini", "agy", "orchestrator-neon", NOW - 3. * DAY),
+        ("codex", "codex", "gpt-sol", NOW - 5.5 * DAY),
+        ("future", "agy", "gpt-high", NOW + 1.),
+    ];
+    for (id, provider, model, at) in rows {
+        run(dir.path(), id, provider, id, model, at, &[]);
+    }
+    let windows = Starts {
+        gemini: Some(NOW - 3. * DAY),
+        agy_partners: Some(NOW - 5. * DAY),
+        codex: Some(NOW - 6. * DAY),
+        ..starts()
+    };
+    let lanes = |windows| {
+        gather_now(&paths, None, windows, NOW)["routed"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["lane"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        lanes(windows),
+        ["codex", "gemini", "partner", "partner-gpt"]
+    );
+    assert_eq!(
+        lanes(Starts {
+            codex: Some(NOW - 8. * DAY),
+            gemini: None,
+            ..windows
+        }),
+        ["partner", "partner-gpt"]
+    );
+}
+
+#[test]
+fn usage_corrections_labels_claude_rolling_activity_and_unknown_routed_windows() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = Paths::new(dir.path().into());
+    std::fs::create_dir_all(&paths.keep).unwrap();
+    let rows = [
+        json!({"kind":"look","at":NOW - 8. * DAY,"usage":{"input_tokens":100}}),
+        json!({"kind":"look","at":NOW - 7. * DAY,"usage":{"input_tokens":10}}),
+        json!({"kind":"compact","event":"compact","at":NOW + 1.,"usage":{"input_tokens":20}}),
+    ];
+    std::fs::write(
+        paths.keep.join("dreams.jsonl"),
+        rows.map(|r| r.to_string()).join("\n"),
+    )
+    .unwrap();
+    let mut data = json!({"limits": {}, "claude_fields": {}});
+    super::super::value::week_data(
+        (&paths, None, false),
+        (&mut None, &mut None),
+        &mut data,
+        NOW,
+    );
+    assert_eq!(data["plan"]["mode"], "api");
+    let gathered = &data["value"]["uses"];
+    assert_eq!(gathered["starts"]["claude"], NOW - 7. * DAY);
+    assert_eq!(gathered["starts"]["claude_rolling"], true);
+    assert_eq!(gathered["dreamer"]["claude"]["tokens"]["fresh"], 10);
+    assert_eq!(gathered["compactions"]["count"], 0);
+    let mut composition = Composition::build(&json!({}), &json!({"id": "t35"}), NOW);
+    composition.csr_cost.uses = gathered.clone();
+    let copy = view(&composition).plain_titled(TITLE);
+    assert!(copy.contains("Claude reader · last 7 days"));
+    assert!(copy.contains("Bridge run totals unknown"));
+    assert!(copy.contains("Weekly windows unknown: Codex, Gemini, Claude/GPT via AGY"));
+    assert!(!copy.contains("No bridge runs"));
+
+    let meter = |reset| json!({"limits":{"seven_day":{"resets_at": reset}}});
+    let expired = Starts::of(&meter(NOW), NOW);
+    assert_eq!(expired.claude, NOW - 7. * DAY);
+    assert!(expired.claude_rolling);
+    let current = Starts::of(&meter(NOW + 5. * DAY), NOW);
+    assert_eq!(current.claude, NOW - 2. * DAY);
+    assert!(!current.claude_rolling);
+}
+
+#[test]
+fn usage_corrections_popup_database_metrics_exclude_future_receipts() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("usage.db");
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute_batch(
+        "create table narrative_usage (ts, call_site, input_tokens, output_tokens, \
+         cache_read_tokens, cache_creation_tokens);
+         create table retrieval_events (retrieved_at, hook_phase, session_id);",
+    )
+    .unwrap();
+    for (ts, count) in [
+        (format!("{}.000Z", sqlite_time(NOW)), 10),
+        (format!("{}.001Z", sqlite_time(NOW)), 100),
+        (format!("{}Z", sqlite_time(NOW + 1.)), 1000),
+    ] {
+        conn.execute(
+            "insert into narrative_usage values (?1, 'story', ?2, 0, 0, 0)",
+            rusqlite::params![ts, count],
+        )
+        .unwrap();
+        conn.execute(
+            "insert into retrieval_events values (?1, 'mcp_search', 'demo')",
+            rusqlite::params![ts],
+        )
+        .unwrap();
+    }
+    let db = Db::open_path(&path).unwrap();
+    let start = NOW - DAY;
+    assert_eq!(narratives(&db, start, NOW)[0]["tokens"]["fresh"], 10);
+    assert_eq!(lookups(&db, start, NOW)[0]["items"], 1);
+}
+
+#[test]
 fn milestone_t3_5_injections_count_each_prompt_once_from_the_hooks_log() {
     let dir = tempfile::tempdir().unwrap();
     let log = dir.path().join("hook-timing.log");
@@ -262,10 +649,11 @@ fn milestone_t3_5_injections_count_each_prompt_once_from_the_hooks_log() {
         "2027-01-14T10:01:00Z CSR hook prompt-submit [p]: prompt_id=a1 injected=1000 decided=block",
         "2027-01-14T10:01:00Z CSR hook prompt-submit [p]: prompt_id=a1 injected=1000 decided=block",
         "2027-01-14T10:02:00Z CSR hook prompt-submit [p]: prompt_id=b2 injected=0 decided=abstain",
+        "2027-01-16T00:00:00Z CSR session-start inject [p]: stories=1 sessions=1 stdout=3000B",
     ];
     std::fs::write(&log, lines.join("\n")).unwrap();
     // 2027-01-12T00:00:00Z
-    let got = injections(&log, 1_799_712_000.);
+    let got = injections(&log, 1_799_712_000., NOW);
     assert_eq!(got["recap"], json!({"count": 1, "bytes": 2400}));
     assert_eq!(got["memory"], json!({"count": 1, "bytes": 1000}));
     assert_eq!(got["partial"], false);
@@ -273,9 +661,13 @@ fn milestone_t3_5_injections_count_each_prompt_once_from_the_hooks_log() {
 
 fn uses() -> Value {
     json!({
-        "dreamer": {"claude": {"looks": 204, "called": 0, "tokens": {"fresh": 0, "cached": 0, "out": 0}},
-                    "neon": {"looks": 51, "dreams": 12, "called": 51,
-                             "tokens": {"fresh": 1_025_767, "cached": 273_696, "out": 380_491}}},
+        "activity": {"looks":{"latest": 255, "previous": 200, "change": 55}, "usage_recorded": 51,
+                     "dreams":{"latest": 12, "previous": 8, "change": 4}},
+        "lost_found": {"latest": 5, "previous": 3, "change": 2},
+        "dreamer": {"claude": {"looks": 204, "look_usage": 0, "tokens": null},
+                    "neon": {"looks": 51, "look_usage": 51,
+                             "tokens": {"fresh": 1_025_767, "cached": 273_696, "out": 380_491}},
+                    "fallbacks":{"codex-sol":{"looks":2,"look_usage":1}}},
         "compactions": {"count": 16, "by": {"ceiling": 10, "unattended": 4, "countdown": 2},
                         "ctx_before": 4_634_303., "recorded": 0, "tokens": null},
         "narratives": [{"site": "story", "calls": 17,
@@ -301,6 +693,7 @@ fn milestone_t3_5_the_popup_puts_dreamer_and_pane_runner_first_and_never_shows_a
         [
             "Dreamer",
             "Pane runner",
+            "Recorded activity",
             "Narratives",
             "Compactions CSR started",
             "Injections",
@@ -313,8 +706,12 @@ fn milestone_t3_5_the_popup_puts_dreamer_and_pane_runner_first_and_never_shows_a
     assert_eq!(v.sections[1].meta, "primary role");
     let plain = v.plain_titled(TITLE);
     for want in [
-        "Claude reader: 204 looks, none called a model (M)",
-        "Neon on Gemini: 51 looks · 1M fresh · 274k cached · 380k out (M)",
+        "7d usage coverage: 51/255 finished look records (M)",
+        "Claude reader: 0/204 finished look records with usage (M)",
+        "Neon on Gemini: 51/51 finished look records with usage (M) · 1M fresh · 274k cached · 380k out",
+        "Codex Sol: 1/2 finished look records with usage (M)",
+        "Distinct dreams offered: 12 / 8 · change +4",
+        "Lost & Found · guessed done: 5 / 3 · change +2",
         "No model calls",
         "Summarizer: not recorded",
         "Session start: 23 recaps · ~11k tokens (E: 4 bytes a token)",
@@ -328,6 +725,8 @@ fn milestone_t3_5_the_popup_puts_dreamer_and_pane_runner_first_and_never_shows_a
     let d = data(&c);
     assert_eq!(d["title"], TITLE);
     assert_eq!(d["sections"][1]["heading"], "Pane runner");
+    assert_eq!(d["metrics"]["activity"]["usage_recorded"], 51);
+    assert_eq!(d["metrics"]["lost_found"]["change"], 2);
 }
 
 #[test]

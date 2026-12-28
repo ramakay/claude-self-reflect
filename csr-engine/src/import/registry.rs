@@ -70,6 +70,28 @@ fn file_identity(metadata: &std::fs::Metadata) -> u64 {
     metadata.creation_time()
 }
 
+/// Set once stored rows carry the name the shared project rule gives.
+const META_PROJECT_RULE: &str = "session_registry_project_repair_v1";
+
+/// Older builds stored the last part of the session's folder, and the upsert
+/// never rewrites a name. The history file still holds each folder; a session
+/// it no longer lists keeps its row.
+fn rename_stored_projects(storage: &Storage, history_path: &Path) -> Result<()> {
+    if storage.get_meta(META_PROJECT_RULE)?.is_some() {
+        return Ok(());
+    }
+    let sessions = read_parse_from_offset(history_path, 0)?.sessions;
+    storage.with_transaction(|tx| {
+        let mut rename = tx.prepare(
+            "UPDATE session_registry SET project = ?1 WHERE session_id = ?2 AND project <> ?1",
+        )?;
+        for row in sessions.values() {
+            rename.execute([&row.project, &row.session_id])?;
+        }
+        queries::set_meta(tx, META_PROJECT_RULE, "done")
+    })
+}
+
 /// Incrementally ingest `~/.claude/history.jsonl` into `session_registry`.
 ///
 /// Called ONLY from the daemon loop (single writer) — never from setup or
@@ -84,6 +106,7 @@ pub fn ingest_history(storage: &Storage, history_path: &Path) -> Result<IngestSt
     if !history_path.exists() {
         return Ok(IngestStats::default());
     }
+    rename_stored_projects(storage, history_path)?;
 
     let metadata = std::fs::metadata(history_path)?;
     let file_size = metadata.len();
@@ -282,11 +305,8 @@ fn history_row(value: &serde_json::Value) -> Option<SessionRegistryRow> {
         return None;
     }
 
-    let project = Path::new(project_path)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or(project_path)
-        .to_string();
+    let project = crate::search::cross_project::resolve_project_from_cwd(project_path)
+        .unwrap_or_else(|| project_path.to_string());
 
     // An unrepresentable timestamp must be a parse error, not the Unix epoch —
     // epoch wins every earliest-first_ts comparison and poisons the session
@@ -387,6 +407,40 @@ mod tests {
                 .map_err(Into::into)
             })
             .unwrap()
+    }
+
+    #[test]
+    fn a_session_in_a_subfolder_is_filed_under_its_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let hist = dir.path().join("history.jsonl");
+        let l1 = history_line("a", 1_721_000_000_000, "/Users/x/projects/foo/bar", "s1");
+        let l2 = history_line("b", 1_721_000_000_100, "/Users/x/build/handed", "s2");
+        write_history(&hist, &[&l1, &l2]);
+        let storage = Storage::open_memory().unwrap();
+        ingest_history(&storage, &hist).unwrap();
+        assert_eq!(registry_row(&storage, "s1").unwrap().0, "foo");
+        assert_eq!(registry_row(&storage, "s2").unwrap().0, "handed");
+
+        // Rows stored under the last part are renamed once, from the history.
+        storage
+            .with_transaction(|tx| {
+                tx.execute(
+                    "UPDATE session_registry SET project = 'bar' WHERE session_id = 's1'",
+                    [],
+                )?;
+                tx.execute(
+                    "INSERT INTO session_registry (session_id, project, first_ts, last_ts, prompt_count)
+                     VALUES ('unlisted', 'bar', '2026-01-01', '2026-01-01', 1)",
+                    [],
+                )?;
+                tx.execute("DELETE FROM meta WHERE key = ?1", [META_PROJECT_RULE])?;
+                Ok(())
+            })
+            .unwrap();
+        ingest_history(&storage, &hist).unwrap();
+        assert_eq!(registry_row(&storage, "s1").unwrap().0, "foo");
+        assert_eq!(registry_row(&storage, "unlisted").unwrap().0, "bar");
+        assert_eq!(sum_prompt_count(&storage), 3);
     }
 
     #[test]

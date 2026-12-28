@@ -1,3 +1,4 @@
+use super::watch_facts::Facts;
 use super::{agy, capture, codex_tail};
 use crate::engine::Engine;
 use notify::{RecursiveMode, Watcher};
@@ -74,9 +75,42 @@ fn stamp(path: &Path) -> Option<(String, String)> {
 
 fn roots(home: &Path) -> [PathBuf; 2] {
     [
-        home.join(".codex/sessions"),
+        crate::hooks::install_codex::codex_home(home).join("sessions"),
         home.join(".gemini/antigravity-cli/conversations"),
     ]
+}
+
+fn changed_paths(engine: &Engine, mut paths: BTreeSet<PathBuf>) -> BTreeSet<PathBuf> {
+    let facts = match Facts::read(engine) {
+        Ok(facts) => facts,
+        Err(error) => {
+            tracing::warn!(%error, "agent sweep facts unavailable; checking individually");
+            return paths;
+        }
+    };
+    let codex_disabled = crate::daemon::codex_import_disabled();
+    paths.retain(|path| {
+        let agy = path.extension().is_some_and(|e| e == "db");
+        if !agy && codex_disabled {
+            return false;
+        }
+        if path.extension().is_some_and(|e| e == "zst") && path.with_extension("").is_file() {
+            return false;
+        }
+        let Some((mut legacy, identity)) = stamp(path) else {
+            return true;
+        };
+        if agy {
+            let Some(policy) = facts.policy(path) else {
+                return true;
+            };
+            legacy.push_str(":wire-text-v1:");
+            legacy.push_str(policy);
+        }
+        let version = format!("{legacy}{identity}");
+        facts.stored(path) != Some(version.as_str())
+    });
+    paths
 }
 
 enum Cursor {
@@ -131,6 +165,8 @@ impl Capture {
                     _ => None,
                 };
                 if !agy::capture(engine, path, &mut cursor)? {
+                    // A reader's own session: remember the skip, or it is opened again each pass.
+                    engine.storage().set_meta(&key, &version)?;
                     return Ok(false);
                 }
                 cursor.map(|cursor| Cursor::Agy(Box::new(cursor)))
@@ -181,7 +217,7 @@ pub(crate) fn sweep(engine: &Engine, home: &Path) -> anyhow::Result<usize> {
     let mut count = 0;
     let mut errors = 0;
     let mut capture = Capture::default();
-    for path in pending {
+    for path in changed_paths(engine, pending) {
         match capture.process(engine, &path) {
             Ok(true) => count += 1,
             Ok(false) => {}
@@ -304,7 +340,7 @@ fn run_capture(
                 }
                 discover(root, &mut discovered);
             }
-            for path in discovered {
+            for path in changed_paths(engine, discovered) {
                 pending.add(path, now, false);
             }
             capture

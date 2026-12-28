@@ -1,3 +1,4 @@
+claude-sess
 ☾ Turn dreams on.
 dreamer 9k of 40k
 powered by Claude
@@ -22,7 +23,6 @@ Bridge · Claude 0 · Codex 1 · agy 0 · 0 for Claude
 Claude Code (Sonnet) · this session · context 19%
 Codex · +1 more · idle
 Bridge off · w turns it on
-
 
 
 

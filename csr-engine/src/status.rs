@@ -15,43 +15,12 @@ use crate::storage::Storage;
 #[path = "dream_state.rs"]
 pub(crate) mod dream_state;
 
-#[derive(Serialize)]
-pub struct LegacyIndexStatus {
-    pub path: String,
-    pub size_bytes: u64,
-    pub note: &'static str,
-}
-
-fn legacy_index_status(db_path: &Path) -> Option<LegacyIndexStatus> {
-    fn directory_bytes(path: &Path) -> u64 {
-        std::fs::read_dir(path)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .map(|entry| {
-                let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
-                    return 0;
-                };
-                if meta.is_dir() {
-                    directory_bytes(&entry.path())
-                } else if meta.is_file() {
-                    meta.len()
-                } else {
-                    0
-                }
-            })
-            .fold(0u64, u64::saturating_add)
-    }
-    let path = db_path.parent()?.join("index");
-    if !path.is_dir() {
-        return None;
-    }
-    Some(LegacyIndexStatus {
-        size_bytes: directory_bytes(&path),
-        path: path.display().to_string(),
-        note: "Legacy cache can be removed once no 10.0-or-older csr-engine runs.",
-    })
-}
+#[path = "status/legacy_index.rs"]
+mod legacy_index;
+use legacy_index::legacy_index_status;
+pub use legacy_index::LegacyIndexStatus;
+#[path = "status/message_parts.rs"]
+mod message_parts;
 
 /// Status data gathered from SQLite and disk.
 #[derive(Serialize)]
@@ -67,6 +36,7 @@ pub struct StatusReport {
     pub csr_self_suppressed: i64,
     pub csr_tool_blocks_suppressed: i64,
     pub csr_hook_wrappers_scrubbed: i64,
+    pub skill_bodies_suppressed: i64,
     /// Why the code-graph drain last failed (it lists projects that failed or a
     /// lock that cannot be opened); `None` while it runs clean.
     pub graph_drain_error: Option<String>,
@@ -97,6 +67,7 @@ pub struct StatusReport {
     pub newest_chunk: Option<String>,
     pub db_size_bytes: u64,
     pub legacy_index: Option<LegacyIndexStatus>,
+    pub message_parts: Option<message_parts::MessagePartsStatus>,
     pub db_path: String,
     /// None until an integrity verdict has been cached or --deep has scanned.
     pub healthy: Option<bool>,
@@ -262,26 +233,8 @@ pub struct DreamVerdictTotals {
     pub reinstated: i64,
 }
 
-/// What the shared secret scrubber has redacted from imported text.
-#[derive(Serialize, Debug, Default, PartialEq)]
-pub struct SecretsRedactedStatus {
-    pub total: i64,
-    /// Non-zero kinds only, e.g. `{"github_token": 3}`.
-    pub by_kind: std::collections::BTreeMap<String, i64>,
-    /// `CSR_NO_SECRET_SCRUB=1` is set in the reporting process.
-    pub disabled: bool,
-}
-
-impl SecretsRedactedStatus {
-    fn read(storage: &Storage) -> Self {
-        let (total, by_kind) = storage.get_secrets_redacted().unwrap_or_default();
-        Self {
-            total,
-            by_kind: by_kind.into_iter().collect(),
-            disabled: crate::redact::scrub_disabled(),
-        }
-    }
-}
+mod suppressed;
+pub use suppressed::SecretsRedactedStatus;
 
 /// Conversations whose chunk rows predate the secret scrubber. Import never
 /// rewrites those rows: it resumes after the last message they cover.
@@ -1236,10 +1189,10 @@ pub fn handle(
         let note = report.provenance_coverage.basis.note();
         crate::companion::ysk::eprint_status(db_path, projects_dir, note);
         let (json, line) = crate::telemetry::prompt_delivery::status_with_line(&report)?;
-        eprintln!("{line}");
+        message_parts::eprint_lines(&line, report.message_parts.as_ref());
+        crate::tail_heal::eprint_status(db_path);
         println!("{json}");
     }
-
     Ok(())
 }
 
@@ -1340,6 +1293,7 @@ fn gather_status_with(
             csr_self_suppressed: 0,
             csr_tool_blocks_suppressed: 0,
             csr_hook_wrappers_scrubbed: 0,
+            skill_bodies_suppressed: 0,
             graph_drain_error: None,
             secrets_redacted: SecretsRedactedStatus::default(),
             mirror: MirrorStatus::default(),
@@ -1363,6 +1317,7 @@ fn gather_status_with(
             newest_chunk: None,
             db_size_bytes: 0,
             legacy_index: legacy_index_status(db_path),
+            message_parts: None,
             db_path: db_path.to_string_lossy().to_string(),
             healthy: None,
             fts_dangling_rowids: None,
@@ -1403,6 +1358,7 @@ fn gather_status_with(
     let csr_self_suppressed = storage.get_csr_self_suppressed().unwrap_or(0);
     let csr_tool_blocks_suppressed = storage.get_csr_tool_blocks_suppressed().unwrap_or(0);
     let csr_hook_wrappers_scrubbed = storage.get_csr_hook_wrappers_scrubbed().unwrap_or(0);
+    let skill_bodies_suppressed = suppressed::skill_bodies(&storage);
     let graph_drain_error = storage
         .get_meta(crate::extraction::graph_drain::ERROR_KEY)
         .ok()
@@ -1519,6 +1475,7 @@ fn gather_status_with(
         csr_self_suppressed,
         csr_tool_blocks_suppressed,
         csr_hook_wrappers_scrubbed,
+        skill_bodies_suppressed,
         graph_drain_error,
         secrets_redacted,
         mirror,
@@ -1544,6 +1501,7 @@ fn gather_status_with(
         } else {
             legacy_index_status(db_path)
         },
+        message_parts: (!compact).then(|| message_parts::gather(db_path)).flatten(),
         db_path: db_path.to_string_lossy().to_string(),
         healthy,
         fts_dangling_rowids,
@@ -1562,7 +1520,7 @@ fn gather_status_with(
 }
 
 #[path = "status/provenance.rs"]
-mod provenance;
+pub(crate) mod provenance;
 use provenance::{cached_provenance_coverage, full_provenance_coverage, ProvenanceBasis};
 pub use provenance::{refresh_provenance_cache, PROVENANCE_CACHE_META_KEY};
 
@@ -2807,6 +2765,7 @@ mod tests {
             csr_self_suppressed: 0,
             csr_tool_blocks_suppressed: 0,
             csr_hook_wrappers_scrubbed: 0,
+            skill_bodies_suppressed: 0,
             graph_drain_error: None,
             secrets_redacted: SecretsRedactedStatus::default(),
             mirror: MirrorStatus::default(),
@@ -2829,6 +2788,7 @@ mod tests {
             newest_chunk: None,
             db_size_bytes: 100_000_000,
             legacy_index: None,
+            message_parts: None,
             db_path: "/tmp/test.db".to_string(),
             healthy: Some(true),
             fts_dangling_rowids: Some(0),
@@ -3831,9 +3791,11 @@ mod tests {
         let storage = Storage::open(&db_path).unwrap();
         storage.set_meta("csr_tool_blocks_suppressed", "4").unwrap();
         storage.set_meta("csr_hook_wrappers_scrubbed", "2").unwrap();
+        storage.set_meta("skill_bodies_suppressed", "7").unwrap();
 
         let value =
             serde_json::to_value(gather_status(&db_path, &projects_dir, false).unwrap()).unwrap();
+        assert_eq!(value["skill_bodies_suppressed"], 7);
         assert_eq!(value["csr_tool_blocks_suppressed"], 4);
         assert_eq!(value["csr_hook_wrappers_scrubbed"], 2);
         assert_eq!(value["csr_self_suppressed"], 6);

@@ -8,6 +8,7 @@ use serde_json::{json, Value};
 use std::{
     fs::{self, File, FileTimes, OpenOptions},
     io::{Read, Write},
+    os::unix::{fs::MetadataExt, process::ExitStatusExt},
     path::{Path, PathBuf},
     sync::{atomic::AtomicBool, atomic::Ordering, Arc},
     time::{Duration, Instant, SystemTime},
@@ -48,6 +49,369 @@ fn text(path: &Path) -> String {
         .read_to_string(&mut out)
         .unwrap();
     out
+}
+
+#[test]
+fn quiet_sweep_reads_eligibility_once_for_four_thousand_databases() {
+    let _enabled = crate::bridge::scope::KillSwitchForTest::set(false);
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let vendor = home.join(".gemini/antigravity-cli/conversations");
+    let data = tmp.path().join("data");
+    let keep = data.join("csr-companion");
+    fs::create_dir_all(&vendor).unwrap();
+    fs::create_dir_all(&keep).unwrap();
+    fs::write(keep.join("bridge.json"), r#"{"on":true}"#).unwrap();
+    let bridge = rusqlite::Connection::open(keep.join("bridge.db")).unwrap();
+    bridge
+        .execute_batch("CREATE TABLE bridge_sessions(session TEXT, provider TEXT)")
+        .unwrap();
+    let engine = Engine::new(&data.join("csr-engine.db"), &home.join("projects")).unwrap();
+    engine
+        .storage()
+        .with_transaction(|tx| {
+            for n in 0..4000 {
+                let path = vendor.join(format!("quiet-{n}.db"));
+                File::create(&path)?;
+                let (legacy, identity) = super::stamp(&path).unwrap();
+                crate::storage::queries::set_meta(
+                    tx,
+                    &format!("agent_capture:{}", path.display()),
+                    &format!("{legacy}:wire-text-v1:mirror{identity}"),
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    super::agy::POLICY_IO.with(|c| c.set((0, 0)));
+    assert_eq!(super::sweep(&engine, &home).unwrap(), 0);
+    let (opens, reads) = super::agy::POLICY_IO.with(|c| c.get());
+    println!("QUIET_SWEEP bridge_opens={opens} vendor_reads={reads}");
+    assert!(opens <= 1, "bridge opens {opens}");
+    assert_eq!(reads, 0);
+}
+
+// Opening a closed agy session made side files, and those woke the watcher. For the sessions
+// it skips (the panel reader's own) that never ended: 2,709 opens a minute for 214 files.
+#[test]
+fn a_closed_agy_session_is_read_once_and_nothing_is_left_beside_it() {
+    let _enabled = crate::bridge::scope::KillSwitchForTest::set(false);
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home #1? %20");
+    let vendor = home.join(".gemini/antigravity-cli/conversations");
+    let data = tmp.path().join("data");
+    let own = data.join("csr-companion/neon/work");
+    fs::create_dir_all(&vendor).unwrap();
+    fs::create_dir_all(&own).unwrap();
+    let engine = Engine::new(&data.join("csr-engine.db"), &home.join("projects")).unwrap();
+    for (name, workspace) in [("own", own.as_path()), ("theirs", tmp.path())] {
+        let path = vendor.join(format!("{name}.db"));
+        drop(super::super::tests::fixture(
+            &path,
+            workspace,
+            "Read me once.",
+        ));
+        assert!(!path.with_extension("db-wal").exists());
+    }
+    let made = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = made.clone();
+    let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+        seen.lock().unwrap().extend(event.unwrap().paths);
+    })
+    .unwrap();
+    notify::Watcher::watch(&mut watcher, &vendor, notify::RecursiveMode::NonRecursive).unwrap();
+    // macOS also reports what was made just before the watch began: the side files of the
+    // fixture. Events come in order, so all of those are in once this file is seen.
+    let wait_for = |found: &dyn Fn(&PathBuf) -> bool| {
+        (0..100).any(|_| {
+            std::thread::sleep(Duration::from_millis(100));
+            made.lock().unwrap().iter().any(found)
+        })
+    };
+    fs::write(vendor.join("begin.mark"), "x").unwrap();
+    assert!(wait_for(&|p| p.ends_with("begin.mark")));
+    made.lock().unwrap().clear();
+    super::agy::POLICY_IO.with(|c| c.set((0, 0)));
+    for _ in 0..3 {
+        super::sweep(&engine, &home).unwrap();
+        // The loop guard reads a live session once a second.
+        let mut steps = 0;
+        super::agy::loop_steps(&vendor.join("theirs.db"), None, |_, _| steps += 1).unwrap();
+        assert_eq!(steps, 1);
+    }
+    assert_eq!(super::agy::POLICY_IO.with(|c| c.get()).1, 2);
+    std::thread::sleep(Duration::from_millis(500));
+    let side = |p: &PathBuf| p.to_string_lossy().contains(".db-");
+    assert_eq!(made.lock().unwrap().iter().find(|p| side(p)), None);
+    // The control: a plain read-only open does make them, and this watcher does see it.
+    let plain = rusqlite::Connection::open_with_flags(
+        vendor.join("theirs.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    plain
+        .query_row("SELECT count(*) FROM steps", [], |r| r.get::<_, i64>(0))
+        .unwrap();
+    assert!(wait_for(&side));
+}
+
+// The builds with that loop left side files behind. The live watcher must come to rest on them.
+#[test]
+fn the_watcher_comes_to_rest_on_agy_sessions_that_already_have_side_files() {
+    let _enabled = crate::bridge::scope::KillSwitchForTest::set(false);
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().canonicalize().unwrap().join("home");
+    let vendor = home.join(".gemini/antigravity-cli/conversations");
+    let data = tmp.path().join("data");
+    let own = data.join("csr-companion/neon/work");
+    fs::create_dir_all(&vendor).unwrap();
+    fs::create_dir_all(&own).unwrap();
+    let engine = Engine::new(&data.join("csr-engine.db"), &home.join("projects")).unwrap();
+    for (name, workspace) in [("own", own.as_path()), ("theirs", tmp.path())] {
+        let path = vendor.join(format!("{name}.db"));
+        drop(super::super::tests::fixture(
+            &path,
+            workspace,
+            "Read me once.",
+        ));
+        File::create(path.with_extension("db-wal")).unwrap();
+    }
+    let run = |seconds| {
+        super::agy::POLICY_IO.with(|c| c.set((0, 0)));
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                std::thread::sleep(Duration::from_secs(seconds));
+                stop.store(true, Ordering::Relaxed);
+            });
+            run_capture(&engine, &home, &stop, true, Duration::from_secs(1));
+        });
+        super::agy::POLICY_IO.with(|c| c.get()).1
+    };
+    let first = run(6);
+    assert!((2..=6).contains(&first), "reads while settling: {first}");
+    assert_eq!(run(4), 0, "reads after settling; first run {first}");
+}
+
+fn full_text(path: &Path) -> String {
+    let mut full = String::new();
+    codex_rows(path, &mut |row| {
+        crate::import::agent_transcripts::write_mirror_row(row, |bytes| {
+            full.push_str(std::str::from_utf8(bytes).unwrap());
+            Ok(())
+        })
+    })
+    .unwrap();
+    full
+}
+
+fn assert_snapshot(engine: &Engine, target: &Path, source: &Path) {
+    let expected = full_text(source);
+    let (mut reader, failure) = mirror::open_transcript_checked(target).unwrap();
+    let mut actual = String::new();
+    reader.read_to_string(&mut actual).unwrap();
+    assert!(failure.lock().unwrap().is_none());
+    assert_eq!(actual, expected);
+    let row = engine
+        .storage()
+        .mirror_row(CODEX_REL.strip_suffix(".zst").unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        row.tail_hash,
+        blake3::hash(expected.as_bytes()).to_hex().as_str()
+    );
+    assert_eq!(row.source_bytes, expected.len() as u64);
+    assert_eq!(row.zst_bytes, fs::metadata(target).unwrap().len());
+    assert_eq!(fs::metadata(target).unwrap().mode() & 0o777, 0o600);
+}
+
+fn written_bytes() -> u64 {
+    #[cfg(target_os = "macos")]
+    unsafe {
+        let mut usage = std::mem::zeroed::<libc::rusage_info_v3>();
+        assert_eq!(
+            libc::proc_pid_rusage(
+                libc::getpid(),
+                libc::RUSAGE_INFO_V3,
+                (&mut usage as *mut libc::rusage_info_v3).cast()
+            ),
+            0
+        );
+        usage.ri_diskio_byteswritten
+    }
+    #[cfg(target_os = "linux")]
+    {
+        fs::read_to_string("/proc/self/io")
+            .unwrap()
+            .lines()
+            .find_map(|line| line.strip_prefix("write_bytes: "))
+            .unwrap()
+            .parse()
+            .unwrap()
+    }
+}
+
+/// Run alone: the OS counter covers every thread in the test process.
+#[test]
+#[ignore = "isolated process write-counter regression"]
+fn large_codex_tail_writes_only_new_text() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data = tmp.path();
+    let engine = Engine::new(&data.join("csr-engine.db"), &data.join("projects")).unwrap();
+    let path = data.join("rollout-test-tail-fixture.jsonl");
+    let target = mirror::transcripts_dir(data).join(CODEX_REL);
+    let mut source = std::io::BufWriter::new(File::create(&path).unwrap());
+    source
+        .write_all(rows(&[header("tail-fixture")]).as_bytes())
+        .unwrap();
+    let mut seed = 4815162342u64;
+    let mut payload = || {
+        (0..32768)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                char::from(b'A' + (seed % 26) as u8)
+            })
+            .collect::<String>()
+    };
+    for _ in 0..3200 {
+        source
+            .write_all(rows(&[row("user", &payload())]).as_bytes())
+            .unwrap();
+    }
+    source.flush().unwrap();
+    drop(source);
+    let mut capture = Capture::default();
+    assert!(capture.process(&engine, &path).unwrap());
+    let size = fs::metadata(&target).unwrap().len();
+    assert!(size >= 50 * 1024 * 1024, "compressed size {size}");
+    let mut expected = text(&target);
+    let mut maximum = 0;
+    for step in 0..20 {
+        append(&path, rows(&[row("user", &payload()[..4096])]).as_bytes());
+        let before = written_bytes();
+        assert!(capture.process(&engine, &path).unwrap());
+        let delta = written_bytes() - before;
+        println!("MIRROR_IO step={step} compressed={size} written={delta}");
+        maximum = maximum.max(delta);
+        let actual = text(&target);
+        assert!(actual.starts_with(&expected));
+        expected = actual;
+        let row = engine
+            .storage()
+            .mirror_row(CODEX_REL.strip_suffix(".zst").unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            row.tail_hash,
+            blake3::hash(expected.as_bytes()).to_hex().as_str()
+        );
+        assert_eq!(row.source_bytes, expected.len() as u64);
+        assert_eq!(expected, full_text(&path));
+    }
+    assert!(maximum < 2 * 1024 * 1024, "maximum writes {maximum}");
+}
+
+#[test]
+#[ignore = "child process for append crash regression"]
+fn killed_mirror_writer() {
+    let data = PathBuf::from(std::env::var_os("CSR_TEST_AGENT_APPEND_DIR").unwrap());
+    let stage = std::env::var("CSR_TEST_AGENT_APPEND_STAGE").unwrap();
+    let engine = Engine::new(&data.join("csr-engine.db"), &data.join("projects")).unwrap();
+    let path = data.join("rollout-test-tail-fixture.jsonl");
+    let mut capture = Capture::default();
+    fs::write(
+        &path,
+        rows(&[header("tail-fixture"), row("user", "Before update.")]),
+    )
+    .unwrap();
+    assert!(capture.process(&engine, &path).unwrap());
+    append(&path, rows(&[row("assistant", "After update.")]).as_bytes());
+    if stage == "renamed" {
+        capture = Capture::default();
+    }
+    std::env::set_var("CSR_TEST_AGENT_APPEND_CRASH", stage);
+    capture.process(&engine, &path).unwrap();
+    panic!("did not reach requested crash point");
+}
+
+#[test]
+fn next_watch_pass_repairs_killed_append_and_rename() {
+    let test = format!(
+        "{}::killed_mirror_writer",
+        module_path!().split_once("::").unwrap().1
+    );
+    for stage in [
+        "before-frame",
+        "half-frame",
+        "frame-written",
+        "append-committed",
+        "renamed",
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored", "--exact", &test, "--test-threads=1"])
+            .env("CSR_TEST_AGENT_APPEND_DIR", data)
+            .env("CSR_TEST_AGENT_APPEND_STAGE", stage)
+            .status()
+            .unwrap();
+        assert_eq!(status.signal(), Some(libc::SIGKILL), "{stage}");
+        let path = data.join("rollout-test-tail-fixture.jsonl");
+        let target = mirror::transcripts_dir(data).join(CODEX_REL);
+        let visible = text(&target);
+        assert!(visible.contains("Before update."));
+        assert_eq!(
+            visible.contains("After update."),
+            matches!(stage, "append-committed" | "renamed")
+        );
+        let engine = Engine::new(&data.join("csr-engine.db"), &data.join("projects")).unwrap();
+        assert!(Capture::default().process(&engine, &path).unwrap());
+        assert_snapshot(&engine, &target, &path);
+        assert!(!target.with_extension("zst.pending").exists());
+        assert!(!fs::read_dir(data).unwrap().flatten().any(|entry| entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".agent-mirror-")));
+    }
+}
+
+#[test]
+fn old_snapshot_is_extended_and_an_open_reader_keeps_its_boundary() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data = tmp.path();
+    let engine = Engine::new(&data.join("csr-engine.db"), &data.join("projects")).unwrap();
+    let path = data.join("rollout-test-tail-fixture.jsonl");
+    let target = mirror::transcripts_dir(data).join(CODEX_REL);
+    fs::write(
+        &path,
+        rows(&[header("tail-fixture"), row("user", "Legacy snapshot.")]),
+    )
+    .unwrap();
+    // The old single-frame writer has no rollback marker or in-memory cursor.
+    crate::import::agent_transcripts::capture_codex(
+        engine.storage(),
+        data,
+        engine.projects_dir(),
+        &path,
+    )
+    .unwrap();
+    let mut capture = Capture::default();
+    append(&path, rows(&[row("assistant", "First update.")]).as_bytes());
+    assert!(capture.process(&engine, &path).unwrap());
+    assert_snapshot(&engine, &target, &path);
+    let inode = fs::metadata(&target).unwrap().ino();
+    let mut reader = mirror::open_transcript(&target).unwrap();
+    let before = text(&target);
+    append(&path, rows(&[row("user", "Second update.")]).as_bytes());
+    assert!(capture.process(&engine, &path).unwrap());
+    assert_eq!(fs::metadata(&target).unwrap().ino(), inode);
+    let mut old = String::new();
+    reader.read_to_string(&mut old).unwrap();
+    assert_eq!(old, before);
+    assert_snapshot(&engine, &target, &path);
 }
 
 #[test]

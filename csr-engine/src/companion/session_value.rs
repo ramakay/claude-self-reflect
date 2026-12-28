@@ -114,16 +114,21 @@ impl Log {
     }
 }
 
-/// This session's rows of `dreams.jsonl`, kept while the file stays as it was (`memo`).
+/// This session's rows of `dreams.jsonl`, as read so far (`memo::grown`).
 pub fn log_of(paths: &Paths, sid: &str) -> Log {
     if sid.is_empty() {
         return Log::default();
     }
     let path = paths.keep.join("dreams.jsonl");
-    let kept = super::memo::parsed(&path, &format!("session value of {sid}"), |path| {
-        let mut log = Log::default();
-        super::tail::scan(path, |r| log.add(&r, sid));
-        log
+    let what = format!("session value of {sid}");
+    let mine = memchr::memmem::Finder::new(sid);
+    let kept = super::memo::grown(&path, &what, |log: &mut Log, line| {
+        // Most lines are another session's, and need no parse to say so.
+        if mine.find(line).is_some() {
+            if let Ok(row) = sonic_rs::from_slice(line) {
+                log.add(&row, sid);
+            }
+        }
     });
     (*kept).clone()
 }

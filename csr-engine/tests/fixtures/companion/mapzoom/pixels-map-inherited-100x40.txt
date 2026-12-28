@@ -25,7 +25,7 @@
 [48;2;18;20;23m[38;2;242;244;246m                                                                                                    [0m
 [48;2;18;20;23m[38;2;242;244;246m                                                                                                    [0m
 [48;2;18;20;23m[38;2;242;244;246m                                                                                                    [0m
-[48;2;18;20;23m[38;2;242;244;246m                                                                                                    [0m
+[48;2;18;20;23m[38;2;242;244;246mclaude-sess                                                                                         [0m
 [48;2;18;20;23m[38;2;242;244;246mChanges                                                                                             [0m
 [48;2;18;20;23m[38;2;242;244;246m4 changes, each with what it replaced.                                                              [0m
 [48;2;18;20;23m[38;2;242;244;246m~ csr-engine/src/companion/reader.rs · read — The reader streams chunks and stops at the byte       [0m

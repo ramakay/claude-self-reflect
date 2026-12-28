@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 620" width="960" height="620" role="img" aria-labelledby="t d">
+<title id="t">The Bridge</title>
+<desc id="d">One room per repository, with one lead and other members. A note from one agent to another is kept in a local database and reaches the other agent at its next prompt. An urgent note can hold a Claude Code turn open once.</desc>
+<defs><filter id="raise" filterUnits="userSpaceOnUse" x="0" y="0" width="960" height="620" color-interpolation-filters="sRGB"><feDropShadow in="SourceGraphic" dx="5" dy="5" stdDeviation="6" flood-color="#080706" flood-opacity="0.75" result="a"/><feDropShadow in="SourceGraphic" dx="-5" dy="-5" stdDeviation="5" flood-color="#4A4640" flood-opacity="0.75" result="b"/><feMerge><feMergeNode in="b"/><feMergeNode in="a"/><feMergeNode in="SourceGraphic"/></feMerge></filter><filter id="sink" filterUnits="userSpaceOnUse" x="0" y="0" width="960" height="620" color-interpolation-filters="sRGB"><feFlood flood-color="#080706" flood-opacity="0.85"/><feComposite in2="SourceAlpha" operator="out"/><feOffset dx="4" dy="4"/><feGaussianBlur stdDeviation="4"/><feComposite in2="SourceAlpha" operator="in" result="a"/><feFlood flood-color="#4A4640" flood-opacity="0.75"/><feComposite in2="SourceAlpha" operator="out"/><feOffset dx="-4" dy="-4"/><feGaussianBlur stdDeviation="4"/><feComposite in2="SourceAlpha" operator="in" result="b"/><feMerge><feMergeNode in="SourceGraphic"/><feMergeNode in="a"/><feMergeNode in="b"/></feMerge></filter><linearGradient id="lit" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#FF9060"/><stop offset="1" stop-color="#FE6E3E"/></linearGradient></defs>
+<rect x="24" y="24" width="912" height="572" rx="26" fill="#1B1A18" filter="url(#sink)"/>
+<rect x="330" y="90" width="300" height="112" rx="20" fill="#262421" filter="url(#raise)"/>
+<rect x="52" y="290" width="180" height="112" rx="20" fill="#262421" filter="url(#raise)"/>
+<rect x="728" y="290" width="180" height="112" rx="20" fill="#262421" filter="url(#raise)"/>
+<rect x="316" y="284" width="260" height="124" rx="20" fill="#262421" filter="url(#raise)"/>
+<rect x="52" y="456" width="300" height="112" rx="20" fill="#1B1A18" filter="url(#sink)"/>
+<rect x="688" y="456" width="220" height="112" rx="20" fill="url(#lit)" filter="url(#raise)"/>
+<path d="M630 146L806 146Q818 146 818 158L818 290" fill="none" stroke="#857F75" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M330 146L154 146Q142 146 142 158L142 290" fill="none" stroke="#857F75" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M232 346L310 346" fill="none" stroke="#FE6E3E" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"/><path d="M304 352L310 346L304 340" fill="none" stroke="#FE6E3E" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"/><circle cx="232" cy="346" r="4.5" fill="#FE6E3E"/>
+<path d="M576 346L722 346" fill="none" stroke="#FE6E3E" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"/><path d="M716 352L722 346L716 340" fill="none" stroke="#FE6E3E" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M818 402L818 450" fill="none" stroke="#FE6E3E" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"/><path d="M812 444L818 450L824 444" fill="none" stroke="#FE6E3E" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="52" y="61.6" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="22" font-weight="640" fill="#F0EFEB" text-anchor="start">One room per repository</text>
+<text x="480" y="122.8" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="21" font-weight="640" fill="#FF9060" text-anchor="middle">Lead</text>
+<text x="480" y="154" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="20" font-weight="400" fill="#F0EFEB" text-anchor="middle">Claude Code</text>
+<text x="480" y="184.4" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="18" font-weight="400" fill="#C3BFB7" text-anchor="middle">one at most, chosen by score</text>
+<text x="142" y="339.6" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="22" font-weight="640" fill="#F0EFEB" text-anchor="middle">Codex</text>
+<text x="142" y="366.4" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="18" font-weight="400" fill="#C3BFB7" text-anchor="middle">member</text>
+<text x="818" y="339.6" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="22" font-weight="640" fill="#F0EFEB" text-anchor="middle">agy</text>
+<text x="818" y="366.4" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="18" font-weight="400" fill="#C3BFB7" text-anchor="middle">member</text>
+<text x="446" y="327.3" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="20" font-weight="640" fill="#F0EFEB" text-anchor="middle">Kept on your machine</text>
+<text x="446" y="353.7" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="18" font-weight="400" fill="#C3BFB7" text-anchor="middle">bridge.db, secrets</text>
+<text x="446" y="377.1" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="18" font-weight="400" fill="#C3BFB7" text-anchor="middle">removed first</text>
+<text x="272" y="326.4" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="18" font-weight="640" fill="#FF9060" text-anchor="middle">A note</text>
+<text x="650" y="326.4" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="18" font-weight="640" fill="#FF9060" text-anchor="middle">Next prompt</text>
+<text x="650" y="376.4" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="18" font-weight="400" fill="#C3BFB7" text-anchor="middle">a short push</text>
+<text x="202" y="505" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="20" font-weight="640" fill="#F0EFEB" text-anchor="middle">Kinds of note</text>
+<text x="202" y="531.4" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="18" font-weight="400" fill="#C3BFB7" text-anchor="middle">ask, answer, task, decision…</text>
+<text x="798" y="492.4" font-family='ui-monospace, Menlo, monospace' font-size="18" font-weight="700" fill="#1B231F" text-anchor="middle">csr_bridge_pull</text>
+<text x="798" y="526.4" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="18" font-weight="400" fill="#1B231F" text-anchor="middle">reads the whole note</text>
+</svg>

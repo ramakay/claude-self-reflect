@@ -26,8 +26,11 @@ use crate::companion::private;
 const MAX_WAKE_BYTES: usize = 4096;
 const HOUR_SECS: f64 = 3600.0;
 
-pub(crate) const SEAT_DISABLED_MSG: &str =
-    "the headless lead seat is not available in 10.1.5; remove the job line";
+pub(crate) const SEAT_DISABLED_MSG: &str = concat!(
+    "the headless lead seat is not available in ",
+    env!("CARGO_PKG_VERSION"),
+    "; remove the job line"
+);
 
 #[cfg(test)]
 thread_local! {
@@ -340,6 +343,7 @@ pub(crate) fn take_with_projects(
     let _seat_guard = seat_lock(keep, &run.room)?;
 
     let db = BridgeStore::open(&store::default_path(keep))?;
+    super::super::independent::require_eligible(&db, sid)?;
     let now = store::now_secs();
     let origin = Origin {
         provider: run.provider,
@@ -513,7 +517,7 @@ pub(crate) fn take_with_projects(
         .unwrap_or("");
     let to_name = super::published_pane_name(keep, origin.provider, sid);
     if let Some(previous) = &prior {
-        if previous.lead != origin {
+        if previous.lead != origin && !db.is_independent(&previous.lead.session)? {
             state.demoted_notices.retain(|n| {
                 !(n.provider == previous.lead.provider && n.session == previous.lead.session)
             });
@@ -770,6 +774,10 @@ pub(crate) fn seat_conversation_match_in_runs(
 /// Resolve `"lead"` target to the room's current lead session ID.
 pub(crate) fn resolve_lead_target(keep: &Path, room: &str) -> Result<String> {
     let rec = record(keep, room)?.context("no lead recorded for this room")?;
+    anyhow::ensure!(
+        !super::super::independent::at_path(keep, &rec.lead.session)?,
+        "The room lead is now independent."
+    );
     Ok(rec.lead.session)
 }
 

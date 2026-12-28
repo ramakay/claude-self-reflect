@@ -1,8 +1,47 @@
 use super::*;
 
+pub(super) fn retain_host_results(
+    storage: &crate::storage::Storage,
+    cwd: &Path,
+    results: &mut Vec<RawResult>,
+) {
+    fn sessions(result: &RawResult) -> impl Iterator<Item = &str> {
+        result.conversation_id.as_deref().into_iter().chain(
+            result
+                .tags
+                .iter()
+                .filter_map(|tag| tag.strip_prefix("conv_")),
+        )
+    }
+    let ids: Vec<_> = results
+        .iter()
+        .flat_map(sessions)
+        .map(str::to_owned)
+        .collect();
+    let local = crate::hooks::host_scope::verified(storage, cwd, &ids);
+    results.retain(|result| {
+        let mut sessions = sessions(result).peekable();
+        sessions.peek().is_some() && sessions.all(|sid| local.contains(sid))
+    });
+}
+
+pub(super) fn verified_episodes(
+    storage: &crate::storage::Storage,
+    cwd: &Path,
+    episodes: &[(crate::hooks::stop::Episode, String)],
+) -> HashSet<String> {
+    let ids: Vec<_> = episodes
+        .iter()
+        .map(|(ep, _)| ep.session_id.clone())
+        .collect();
+    crate::hooks::host_scope::verified(storage, cwd, &ids)
+}
+
 /// Evidence from the gates that actually ran, not index population.
 #[derive(Default)]
 pub(super) struct SearchEvidence {
+    /// Codex and agy: a reflection without a project tag has no proven origin.
+    pub needs_project_tag: bool,
     pub below_floor: bool,
     pub above_floor: bool,
     pub lookalike: bool,
@@ -84,7 +123,7 @@ pub(super) async fn hybrid_chunk_candidates(
 ) -> (Vec<crate::search::SearchResult>, HashSet<String>) {
     use crate::search::hybrid::{self, SearchMode};
 
-    let semantic = if mode == SearchMode::Fts {
+    let semantic = if mode == SearchMode::Fts || stages::expired() {
         Vec::new()
     } else {
         let wait = stages::time(Stage::IndexWait);
@@ -529,7 +568,8 @@ pub(super) async fn search_reflections_with_vec(
             if !project.is_empty() {
                 let project_tag = format!("project_{}", project);
                 let has_project_tags = tags.iter().any(|t| t.starts_with("project_"));
-                if has_project_tags && !tags.contains(&project_tag) {
+                if (has_project_tags || evidence.needs_project_tag) && !tags.contains(&project_tag)
+                {
                     evidence.other_filter = true;
                     continue;
                 }

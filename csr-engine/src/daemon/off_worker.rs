@@ -2,9 +2,9 @@
 //! async workers.
 //!
 //! The daemon's `Storage` is one `Mutex<Connection>`, and blocking-pool jobs
-//! hold it for whole statements: the extraction tick's
-//! `get_unenriched_conversations` reads every chunk row, 0.6 s warm and about
-//! 20 s cold on a 13 GB store. A task that takes the same mutex on a tokio
+//! hold it for whole statements: the mirror's `mirror_rows` and the graph
+//! drain's `rank_rows` run for seconds on a multi-GB store that is not in
+//! memory. A task that takes the same mutex on a tokio
 //! worker parks that worker for the whole wait. The daemon runs 4 workers, and
 //! the idle gates alone ask for `last_activity_at` every 10 s from several
 //! loops, so a few parked waiters leave the prompt socket's accept loop no

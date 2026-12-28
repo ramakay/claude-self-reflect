@@ -17,6 +17,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use super::{
+    duck_verdict,
     fleet::format_age,
     item::Provider,
     lead::{self, report::clean},
@@ -72,6 +73,16 @@ pub struct FeedRow {
     pub ask_age_secs: Option<f64>,
     #[serde(skip)]
     pub answer_id: Option<String>,
+    #[serde(skip)]
+    pub session: Option<String>,
+    #[serde(skip)]
+    pub recipient: Option<String>,
+    #[serde(skip)]
+    pub item_id: Option<String>,
+    #[serde(skip)]
+    pub agent_name: Option<String>,
+    #[serde(skip)]
+    pub agent_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -125,6 +136,10 @@ struct SessionMeta {
 
 struct PendingRow {
     session: Option<String>,
+    recipient: Option<String>,
+    item_id: Option<String>,
+    agent_name: Option<String>,
+    agent_id: Option<String>,
     provider_raw: String,
     who_override: Option<String>,
     model_override: Option<String>,
@@ -221,7 +236,14 @@ struct RawItem {
     summary: String,
     data: Value,
     caused_by: Option<String>,
+    to_session: Option<String>,
     observed_at: f64,
+}
+
+impl RawItem {
+    fn addressed_ask(&self) -> bool {
+        self.kind == "ask" && (self.to_session.is_some() || self.data["to_role"] == "lead")
+    }
 }
 
 fn json_str_raw<'a>(v: &'a Value, keys: &[&str]) -> Option<&'a str> {
@@ -442,6 +464,94 @@ fn find_answer<'a>(
     None
 }
 
+fn linked_lead_answers(
+    items: &[RawItem],
+    current: Option<&lead::RoomLead>,
+    terms: &[super::store_lead::LeadTermRow],
+    now: f64,
+) -> HashMap<String, AnswerRef> {
+    let asks: HashMap<_, _> = items
+        .iter()
+        .filter(|item| item.addressed_ask())
+        .map(|item| (item.id.as_str(), item))
+        .collect();
+    let mut answers = HashMap::new();
+    for answer in items.iter().filter(|item| {
+        matches!(item.kind.as_str(), "answer" | "decision") && item.observed_at <= now
+    }) {
+        let parent = answer.caused_by.as_deref();
+        let reply = answer.data["in_reply_to"].as_str();
+        for link in [parent, reply.filter(|reply| Some(*reply) != parent)]
+            .into_iter()
+            .flatten()
+        {
+            let Some(ask) = asks.get(link) else {
+                continue;
+            };
+            if answer.seq <= ask.seq
+                || answer.observed_at < ask.observed_at
+                || answer.origin_session == ask.origin_session
+                || answer
+                    .to_session
+                    .as_ref()
+                    .is_some_and(|recipient| recipient != &ask.origin_session)
+            {
+                continue;
+            }
+            let expected = ask.to_session.as_deref().or_else(|| {
+                if let Some(lead) = current.filter(|lead| answer.observed_at >= lead.since) {
+                    Some(lead.lead.session.as_str())
+                } else {
+                    terms
+                        .iter()
+                        .rev()
+                        .find(|term| {
+                            term.at <= answer.observed_at
+                                && current.is_none_or(|lead| term.term < lead.term)
+                        })
+                        .map(|term| term.session.as_str())
+                }
+            });
+            if expected == Some(answer.origin_session.as_str()) {
+                answers.entry(ask.id.clone()).or_insert_with(|| AnswerRef {
+                    id: answer.id.clone(),
+                    observed_at: answer.observed_at,
+                });
+            }
+        }
+    }
+    answers
+}
+
+fn numbered_replies(conn: &Connection, room: &str, now: f64) -> Result<HashMap<String, AnswerRef>> {
+    // The worker protocol records a receipt keyed by run and question. The
+    // reply can come from the new lead and link to the task instead of the ask.
+    let mut stmt = conn.prepare(
+        "SELECT q.item, reply.id, reply.observed_at
+         FROM bridge_run_questions q
+         JOIN bridge_items ask ON ask.id = q.item
+         JOIN bridge_run_items r ON r.run = q.run AND r.kind = 'answer' AND r.seq > ask.seq
+         JOIN bridge_items reply ON reply.id = r.item AND reply.observed_at = q.answered_at
+         JOIN bridge_participants p ON p.run = q.run AND p.session = reply.origin_session
+                                  AND p.role = 'lead'
+         WHERE ask.room = ?1 AND reply.room = ?1 AND ask.expires_at > ?2 AND reply.expires_at > ?2
+           AND reply.observed_at BETWEEN ask.observed_at AND ?2
+           AND reply.origin_session != ask.origin_session AND reply.to_session = ask.origin_session
+           AND json_extract(reply.data, '$.question') = q.number
+         ORDER BY reply.seq DESC",
+    )?;
+    let rows = stmt.query_map(params![room, now], |row| {
+        Ok((
+            row.get(0)?,
+            AnswerRef {
+                id: row.get(1)?,
+                observed_at: row.get(2)?,
+            },
+        ))
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
 fn push_run_events(
     keep: &Path,
     runs: &[&Run],
@@ -476,6 +586,10 @@ fn push_run_events(
         if r.created > 0.0 && since_ts.is_none_or(|s| r.created >= s) {
             rows.push(PendingRow {
                 session: r.conversation.clone(),
+                recipient: None,
+                item_id: None,
+                agent_name: None,
+                agent_id: None,
                 provider_raw: vendor.clone(),
                 who_override: Some(who.clone()),
                 model_override: Some(model.clone()),
@@ -501,6 +615,10 @@ fn push_run_events(
             if since_ts.is_none_or(|s| ready_at >= s) {
                 rows.push(PendingRow {
                     session: r.conversation.clone(),
+                    recipient: None,
+                    item_id: None,
+                    agent_name: None,
+                    agent_id: None,
                     provider_raw: vendor.clone(),
                     who_override: Some(who.clone()),
                     model_override: Some(model.clone()),
@@ -547,6 +665,10 @@ fn push_run_events(
                 };
                 rows.push(PendingRow {
                     session: r.conversation.clone(),
+                    recipient: None,
+                    item_id: None,
+                    agent_name: None,
+                    agent_id: None,
                     provider_raw: vendor,
                     who_override: Some(who),
                     model_override: Some(model),
@@ -614,17 +736,23 @@ pub fn collect(
     let mut owed_count: usize = 0;
 
     if let Some(store) = db {
-        let (items, folded_raw, ask_parents) = store.with_conn(|conn| {
+        let (items, folded_raw, ask_parents, numbered) = store.with_conn(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT seq, id, origin_session, origin_provider, kind, summary, data, caused_by, observed_at
+                "SELECT seq, id, origin_session, origin_provider, kind, summary, data, caused_by,
+                        observed_at, to_session
                  FROM bridge_items
                  WHERE room = ?1 AND expires_at > ?2
                    AND kind IN ('decision', 'task', 'ask', 'answer', 'blocker', 'waiting_on')
+                   AND NOT (kind = 'ask' AND trust = 'observed'
+                            AND json_type(data, '$.lead_role_ask_id') IS 'text')
+                   AND origin_session NOT IN (?4, ?5)
                    AND (?3 IS NULL OR observed_at >= ?3)
                  ORDER BY observed_at ASC, seq ASC",
             )?;
+            // A dream is between the Duck and one agent, and its words are for that agent.
+            let (duck, pane) = (duck_verdict::SENDER, duck_verdict::PANE_SENDER);
             let items = stmt
-                .query_map(params![room, now, since_ts], |r| {
+                .query_map(params![room, now, since_ts, duck, pane], |r| {
                     let raw_data: String = r.get(6)?;
                     let data: Value = serde_json::from_str(&raw_data).unwrap_or(Value::Null);
                     Ok(RawItem {
@@ -637,6 +765,7 @@ pub fn collect(
                         data,
                         caused_by: r.get(7)?,
                         observed_at: r.get(8)?,
+                        to_session: r.get(9)?,
                     })
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -666,7 +795,12 @@ pub fn collect(
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             let ask_parents = thread_ask_parents(conn, &items)?;
-            Ok((items, folded_rows, ask_parents))
+            Ok((
+                items,
+                folded_rows,
+                ask_parents,
+                numbered_replies(conn, room, now)?,
+            ))
         })?;
 
         let mut folded_by_session: HashMap<String, (String, usize, usize, f64, f64)> =
@@ -711,6 +845,9 @@ pub fn collect(
             });
         }
 
+        let lead_terms = store.list_lead_terms(room).unwrap_or_default();
+        let current_lead = lead::record(keep, room).ok().flatten();
+        let linked = linked_lead_answers(&items, current_lead.as_ref(), &lead_terms, now);
         let mut ans_by_caused: HashMap<String, Vec<AnswerRef>> = HashMap::new();
         let mut ans_by_thread: HashMap<String, Vec<AnswerRef>> = HashMap::new();
         let mut ans_by_question: HashMap<(String, i64), Vec<AnswerRef>> = HashMap::new();
@@ -772,9 +909,12 @@ pub fn collect(
 
             let (state_raw, proof_raw, latency_secs, ask_age_secs, answer_id) =
                 if item.kind == "ask" {
-                    if let Some(ans) =
+                    let answer = if item.addressed_ask() {
+                        linked.get(&item.id).or_else(|| numbered.get(&item.id))
+                    } else {
                         find_answer(item, &ans_by_caused, &ans_by_thread, &ans_by_question)
-                    {
+                    };
+                    if let Some(ans) = answer {
                         let latency = (ans.observed_at - item.observed_at).max(0.0);
                         ask_latencies.push(latency);
                         (
@@ -815,6 +955,13 @@ pub fn collect(
 
             pending.push(PendingRow {
                 session: Some(item.origin_session.clone()),
+                recipient: item.to_session.clone(),
+                item_id: Some(item.id.clone()),
+                agent_name: item.data["agent"]["desc"]
+                    .as_str()
+                    .or_else(|| item.data["agent"]["type"].as_str())
+                    .map(str::to_owned),
+                agent_id: item.data["agent"]["id"].as_str().map(str::to_owned),
                 provider_raw: item.origin_provider.clone(),
                 who_override: None,
                 model_override: None,
@@ -832,7 +979,6 @@ pub fn collect(
             });
         }
 
-        let lead_terms = store.list_lead_terms(room).unwrap_or_default();
         let mut lead_seq: i64 = -1_000_000;
         for term in lead_terms {
             if since_ts.is_some_and(|s| term.at < s) {
@@ -846,6 +992,10 @@ pub fn collect(
                 .filter(|m| !m.is_empty());
             pending.push(PendingRow {
                 session: Some(term.session.clone()),
+                recipient: None,
+                item_id: None,
+                agent_name: None,
+                agent_id: None,
                 provider_raw: term.provider.as_str().to_owned(),
                 who_override: None,
                 model_override,
@@ -917,6 +1067,11 @@ pub fn collect(
             sort_seq: p.sort_seq,
             ask_age_secs: p.ask_age_secs,
             answer_id: p.answer_id,
+            session: p.session,
+            recipient: p.recipient,
+            item_id: p.item_id,
+            agent_name: p.agent_name,
+            agent_id: p.agent_id,
         });
     }
 

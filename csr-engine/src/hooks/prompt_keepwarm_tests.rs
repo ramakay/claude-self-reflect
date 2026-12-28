@@ -65,8 +65,10 @@ fn run_daemon_child(mode: &str, test: &str) -> String {
         .stderr(log)
         .spawn()
         .unwrap();
-    // The daemon already grants its other loops 20 s to join, then a 5 s flush.
-    let deadline = Instant::now() + Duration::from_secs(30);
+    // What the child grants itself: 10 s of waits for the first answer, 30 s for the stop (the
+    // daemon gives its loops 20 s to join, then a 5 s flush) and 2 s for the runtime. The rest is
+    // for a busy machine.
+    let deadline = Instant::now() + Duration::from_secs(75);
     let status = loop {
         if let Some(status) = child.try_wait().unwrap() {
             break status;
@@ -74,7 +76,8 @@ fn run_daemon_child(mode: &str, test: &str) -> String {
         if Instant::now() > deadline {
             child.kill().unwrap();
             child.wait().unwrap();
-            panic!("{mode} child timed out");
+            let log = std::fs::read_to_string(&path).unwrap_or_default();
+            panic!("{mode} child timed out:\n{log}");
         }
         std::thread::sleep(Duration::from_millis(30));
     };

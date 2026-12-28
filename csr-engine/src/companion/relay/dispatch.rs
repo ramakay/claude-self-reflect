@@ -15,12 +15,12 @@
 //! An unknown key, or a key with no handler, answers `{}`: the relay passes the call through.
 
 use super::{
-    host::{parse_results, BoxFuture, Clock, Host, Hub},
+    host::{parse_results, BoxFuture, Clock, Host, Hub, RelayHost},
     manifest::{self, Shape},
     session::{Ext, SessionRef, Sessions},
     timers::{HubTimers, TimerWork, Timers},
 };
-use crate::companion::{store::Store, wake};
+use crate::companion::{app::compactor, store::Store, wake};
 use anyhow::Result;
 use serde_json::{json, Map, Value};
 use std::{
@@ -500,6 +500,9 @@ impl App {
 
     /// One request from the relay. `/step` carries no `sid`; the rest open their session here.
     pub async fn handle(self: &Arc<Self>, path: &str, body: &Value) -> Value {
+        if path == "/panel" {
+            return self.panel(body).await;
+        }
         self.check_version(body);
         if path == "/step" {
             let id = body.get("id").and_then(Value::as_str).unwrap_or("");
@@ -660,6 +663,30 @@ impl App {
         }
         self.converse(PRESS, Shape::Start, false, entries, e, None, at)
             .await
+    }
+
+    /// What a companion panel asks of a session of this engine: its compactor answers. Not a
+    /// request of the relay: it opens no session, and its host calls go out as pushed lines.
+    async fn panel(&self, body: &Value) -> Value {
+        let sid = body["sid"].as_str().unwrap_or("");
+        let found = (self.sessions.lock().unwrap_or_else(|e| e.into_inner())).get(sid);
+        let Some(session) = found else {
+            return json!({ "known": false });
+        };
+        let cwd = session.lock().map(|s| s.cwd.clone()).unwrap_or_default();
+        let cx_of = self.cx_maker(Request {
+            sid: sid.to_string(),
+            cwd,
+            session,
+            events: self.events.load(Ordering::Relaxed),
+            respawn: false,
+        });
+        let ask = body.clone();
+        let work = move |host: Arc<RelayHost>| -> BoxFuture<Value> {
+            let cx = cx_of(host, "");
+            Box::pin(async move { compactor::panel::answer(&cx, &ask).await })
+        };
+        self.hub.converse(work).await
     }
 
     fn cx_maker(&self, at: Request) -> impl FnOnce(Arc<dyn Host>, &str) -> Ctx + Send + 'static {

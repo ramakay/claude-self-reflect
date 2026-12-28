@@ -25,6 +25,33 @@ fn measured(age: chrono::Duration) -> String {
     (chrono::Utc::now() - age).to_rfc3339()
 }
 
+/// The daemon's hourly counts are those of `--deep`. On a large store the mean tool share is not
+/// measured, and status then says so instead of showing the last one as new.
+#[test]
+fn the_hourly_counts_are_the_live_ones_and_a_mean_that_was_not_measured_is_not_shown() {
+    let _guard = crate::daemon::dream_cadence::env_test_guard();
+    let (_dir, db_path, projects_dir) = seeded_db();
+    let live = gather(&db_path, &projects_dir, true, Scope::Full).provenance_coverage;
+    let storage = Storage::open(&db_path).unwrap();
+    for (up_to, mean) in [
+        (LIVE_TOTAL, live.tool_result_share_mean),
+        (LIVE_TOTAL - 1, None),
+    ] {
+        // The last measurement holds a mean of 0.5.
+        store_row(&db_path, &measured(chrono::Duration::minutes(40)));
+        provenance::refresh_with_mean_up_to(&storage, &storage, up_to).unwrap();
+        let shown = gather(&db_path, &projects_dir, false, Scope::Full).provenance_coverage;
+        assert_eq!(shown.tool_result_share_mean, mean);
+        let counts = |c: &ProvenanceCoverageStatus| {
+            (
+                [c.chunks_with_spans, c.chunks_unknown, c.chunks_total],
+                [c.source_missing, c.source_unparsed, c.source_unmatched],
+            )
+        };
+        assert_eq!(counts(&shown), counts(&live));
+    }
+}
+
 /// The slow part of status is the two provenance scans. A plain full status
 /// must read the stored row, name when it was measured, and still fill the
 /// per-family artifact histogram from the small tables. The old gather ran

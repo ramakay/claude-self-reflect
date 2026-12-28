@@ -176,11 +176,19 @@ pub const LOCAL_ONLY_TOOLS: &[&str] = &[
     "TaskList",
 ];
 
+/// Text Claude Code wrote into the user channel itself (`isMeta: true`): a
+/// command caveat, an image marker, a reminder, a tool's guide, a
+/// coordinator's message. Nobody typed it and some of it is free-form, so it
+/// is outside text: it never carries a person's authority, and it lowers the
+/// running floor for the assistant text after it like any tool result.
+pub const HARNESS_CHANNEL: &str = "harness_message";
+
 /// Fixed platform-observed channel rules. Tool and assistant channels are
 /// handled beside this table because their tier depends on a tool name or the
 /// running context floor.
 pub const CHANNEL_TIER_RULES: &[(&str, TrustTier)] = &[
     ("user_message", TrustTier::UserHistory),
+    (HARNESS_CHANNEL, TrustTier::External),
     ("codex_user", TrustTier::UserHistory),
     ("plan_file", TrustTier::TrustedTool),
     ("reflection", TrustTier::Unknown),

@@ -8,13 +8,23 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, Result};
-use chrono::{DateTime, Utc};
 
 use crate::engine::Engine;
 use crate::import::scrub::is_database_busy;
 use crate::import::{ConversationChunk, CsrSuppressionStats};
 use crate::provenance::{ChunkEvidence, ChunkProvenance, ProvenanceEvent, TrustTier};
 use crate::storage::Storage;
+
+#[path = "codex_replay.rs"]
+mod replay;
+#[path = "codex_stamps.rs"]
+mod stamps;
+use stamps::file_mtime;
+pub(super) use stamps::rollout_stem;
+
+#[cfg(test)]
+#[path = "codex_replay_tests.rs"]
+mod replay_tests;
 
 const ROLLOUT_EMBED_BATCH_SIZE: usize = 32;
 /// How many times one rollout is re-attempted after SQLite reports the database
@@ -46,6 +56,8 @@ pub(crate) struct ParsedRollout {
 
 #[derive(Debug, Clone)]
 struct RolloutMetadata {
+    parent: Option<String>,
+    verified: Option<blake3::Hash>,
     conversation_id: String,
     project_name: String,
     timestamp: String,
@@ -84,13 +96,6 @@ pub(crate) struct RolloutImportStats {
     pub csr_tool_blocks_suppressed: usize,
     pub csr_hook_wrappers_scrubbed: usize,
     pub harness_context_stripped: usize,
-}
-
-pub(super) fn rollout_stem(path: &Path) -> Option<&str> {
-    let name = path.file_name()?.to_str()?;
-    name.strip_suffix(".jsonl")
-        .or_else(|| name.strip_suffix(".jsonl.zst"))?
-        .strip_prefix("rollout-")
 }
 
 /// Recursively discover changed plain or zstd rollouts. A missing vendor root
@@ -171,12 +176,6 @@ where
     Ok(out)
 }
 
-fn file_mtime(path: &Path) -> Option<String> {
-    let modified = path.metadata().ok()?.modified().ok()?;
-    let datetime: DateTime<Utc> = modified.into();
-    Some(datetime.to_rfc3339())
-}
-
 /// Parse one rollout. `Ok(None)` means it vanished between discovery and open.
 #[cfg(test)]
 pub(crate) fn parse_rollout(path: &Path) -> Result<Option<ParsedRollout>> {
@@ -204,8 +203,12 @@ pub(super) fn mirror_messages(
     path: &Path,
     emit: impl FnMut(serde_json::Value) -> Result<()>,
 ) -> Result<Option<(String, String)>> {
-    Ok(visit_rollout_messages(path, emit)?
-        .map(|(meta, _)| (meta.conversation_id, meta.project_name)))
+    let mut reader = RolloutReader::new();
+    reader.replay = replay::Replay::Preserve;
+    Ok(
+        visit_rollout_messages_inner(path, reader, true, None, emit)?
+            .map(|(meta, _)| (meta.conversation_id, meta.project_name)),
+    )
 }
 
 fn visit_rollout_messages<F>(
@@ -215,7 +218,20 @@ fn visit_rollout_messages<F>(
 where
     F: FnMut(serde_json::Value) -> Result<()>,
 {
-    visit_rollout_messages_inner(path, true, None, visit)
+    visit_rollout_messages_inner(path, RolloutReader::new(), true, None, visit)
+}
+
+/// [`visit_rollout_messages`] for the message-part index: base64 payloads go
+/// before the sanitizer reads them, and a readable summary of reasoning comes
+/// as a row marked `_csr_thinking`, which the chunk importer never sees.
+fn visit_messages_with_thinking<F>(path: &Path, visit: F) -> Result<()>
+where
+    F: FnMut(serde_json::Value) -> Result<()>,
+{
+    let mut reader = RolloutReader::new();
+    reader.for_parts = true;
+    visit_rollout_messages_inner(path, reader, true, None, visit)?;
+    Ok(())
 }
 
 /// `limit` reads only the first that many bytes, for a caller that took the
@@ -224,12 +240,13 @@ pub(super) fn visit_raw_rollout_messages<F>(path: &Path, limit: Option<u64>, vis
 where
     F: FnMut(serde_json::Value) -> Result<()>,
 {
-    visit_rollout_messages_inner(path, false, limit, visit)?;
+    visit_rollout_messages_inner(path, RolloutReader::new(), false, limit, visit)?;
     Ok(())
 }
 
 fn visit_rollout_messages_inner<F>(
     path: &Path,
+    mut state: RolloutReader,
     sanitize: bool,
     limit: Option<u64>,
     mut visit: F,
@@ -252,14 +269,17 @@ where
     } else {
         Box::new(BufReader::new(source))
     };
-    let mut state = RolloutReader::new();
     state.read_rows(path, &mut *reader, compressed, sanitize, None, &mut visit)?;
+    if state.reader_workspace() {
+        return Ok(None);
+    }
     Ok(Some(state.finish(path)))
 }
 
 /// Parser state carried across complete JSONL records, including Codex's
 /// session envelope and the shared sanitizer's tool-call tracking.
 pub(super) struct RolloutReader {
+    replay: replay::Replay,
     conversation_id: Option<String>,
     cwd: Option<String>,
     timestamp: Option<String>,
@@ -268,11 +288,22 @@ pub(super) struct RolloutReader {
     summary: Option<String>,
     is_subagent: bool,
     sanitizer: super::CsrMessageSanitizer,
+    /// Read for the message-part index (see [`visit_messages_with_thinking`]).
+    for_parts: bool,
 }
 
 impl RolloutReader {
+    fn reader_workspace(&self) -> bool {
+        self.cwd.as_deref().is_some_and(|cwd| {
+            crate::bridge::scope::is_neon_workspace(
+                &crate::companion::private::default_root(),
+                Path::new(cwd),
+            )
+        })
+    }
     pub(super) fn new() -> Self {
         Self {
+            replay: replay::Replay::default(),
             conversation_id: None,
             cwd: None,
             timestamp: None,
@@ -281,6 +312,7 @@ impl RolloutReader {
             summary: None,
             is_subagent: false,
             sanitizer: super::CsrMessageSanitizer::for_chunks(),
+            for_parts: false,
         }
     }
 
@@ -291,7 +323,11 @@ impl RolloutReader {
         start: u64,
         mut visit: impl FnMut(serde_json::Value) -> Result<()>,
     ) -> Result<(String, u64)> {
+        self.replay = replay::Replay::Preserve;
         let end = self.read_rows(path, reader, false, true, Some(start), &mut visit)?;
+        if self.reader_workspace() {
+            return Ok((String::new(), 0));
+        }
         Ok((self.id(path).to_owned(), end))
     }
 
@@ -315,6 +351,9 @@ impl RolloutReader {
                 Ok(bytes) => bytes,
                 Err(error) if compressed => {
                     return Err(error).context("decoding compressed Codex rollout");
+                }
+                Err(error) if live_offset.is_some() => {
+                    return Err(error).context("reading live Codex rollout");
                 }
                 Err(_) => {
                     anyhow::ensure!(sanitize, "cannot read rollout source");
@@ -340,7 +379,7 @@ impl RolloutReader {
             if line.trim().is_empty() {
                 continue;
             }
-            let value: serde_json::Value = match sonic_rs::from_str(line) {
+            let mut value: serde_json::Value = match sonic_rs::from_str(line) {
                 Ok(value) => value,
                 Err(_) => {
                     anyhow::ensure!(sanitize, "cannot parse rollout source");
@@ -348,6 +387,7 @@ impl RolloutReader {
                     continue;
                 }
             };
+            let inherited = self.replay.inherited(&mut value, line_start);
             self.timestamp = self
                 .timestamp
                 .take()
@@ -362,6 +402,9 @@ impl RolloutReader {
                         .or_else(|| string_at(payload, &["id"]))
                         .or_else(|| string_at(payload, &["session_id"]));
                     self.cwd = self.cwd.take().or_else(|| string_at(payload, &["cwd"]));
+                    if self.reader_workspace() {
+                        return Ok(byte_offset);
+                    }
                     self.timestamp = self
                         .timestamp
                         .take()
@@ -385,6 +428,10 @@ impl RolloutReader {
                         &mut self.schema_misses,
                         &mut self.harness_context_stripped,
                     );
+                    if self.for_parts {
+                        message_parts::keep_arguments(&value, &mut line_messages);
+                        line_messages.extend(message_parts::thinking_message(&value));
+                    }
                 }
                 Some("event_msg") => {
                     parse_event_message(&value, &mut line_messages, &mut self.schema_misses)
@@ -445,16 +492,23 @@ impl RolloutReader {
                 }
             }
             for mut message in line_messages {
+                if inherited {
+                    message["_csr_inherited"] = true.into();
+                } else if self.replay.after_parent() {
+                    message["_csr_fork_context"] = true.into();
+                }
                 message["_csr_receipt_ref"] =
                     serde_json::Value::String(format!("{}#byte={line_start}", path.display()));
+                if self.for_parts {
+                    crate::parts::cut::strip_base64(&mut message);
+                }
                 if sanitize {
                     super::sanitize_message_for_search(&mut message, &mut self.sanitizer);
                 }
                 if self.summary.is_none()
                     && message.get("type").and_then(serde_json::Value::as_str) == Some("user")
                 {
-                    self.summary =
-                        Some(super::extract_message_text(&message)).filter(|text| !text.is_empty());
+                    self.summary = rollout_preview(&message);
                 }
                 visit(message)?;
             }
@@ -472,16 +526,16 @@ impl RolloutReader {
     }
 
     fn finish(self, path: &Path) -> (RolloutMetadata, RolloutStreamOutcome) {
+        // The name a search from this folder looks under first.
         let project_name = self
             .cwd
             .as_deref()
-            .and_then(|cwd| Path::new(cwd).file_name())
-            .and_then(|name| name.to_str())
-            .map(crate::import::normalize_project_name)
-            .filter(|name| !name.is_empty())
+            .and_then(crate::search::cross_project::resolve_project_from_cwd)
             .unwrap_or_else(|| "_unscoped".to_string());
         (
             RolloutMetadata {
+                parent: self.replay.parent(),
+                verified: None,
                 conversation_id: format!("codex:{}", self.id(path)),
                 project_name,
                 timestamp: self
@@ -860,6 +914,8 @@ impl AgentChunker {
         rows: &[serde_json::Value],
     ) -> Result<Vec<(ConversationChunk, ChunkEvidence)>> {
         let meta = RolloutMetadata {
+            parent: None,
+            verified: None,
             conversation_id: id.into(),
             project_name: project.into(),
             timestamp: timestamp.into(),
@@ -899,6 +955,13 @@ where
     F: FnMut(ConversationChunk, ChunkEvidence) -> Result<()>,
 {
     const BUDGET: usize = 900;
+    if message
+        .get("_csr_fork_context")
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
+    {
+        *running_floor = Some(TrustTier::Unknown);
+    }
     super::register_tool_uses(message, tool_names);
     let text = super::extract_message_text(message);
     let tool_context = super::extract_tool_context(message);
@@ -1021,9 +1084,21 @@ where
     Ok(())
 }
 
+// This preview is copied to every chunk. Match the Claude timeline preview,
+// including on summary-only repairs. The message itself is chunked in full.
+fn rollout_preview(message: &serde_json::Value) -> Option<String> {
+    let text = super::extract_message_text(message);
+    if text.len() > 200 {
+        return Some(format!("{}...", &text[..text.floor_char_boundary(200)]));
+    }
+    (!text.is_empty()).then_some(text)
+}
+
 #[cfg(test)]
 fn rollout_chunks(parsed: &ParsedRollout) -> Vec<ConversationChunk> {
     let metadata = RolloutMetadata {
+        parent: None,
+        verified: None,
         conversation_id: parsed.conversation_id.clone(),
         project_name: parsed.project_name.clone(),
         timestamp: parsed.timestamp.clone(),
@@ -1031,8 +1106,7 @@ fn rollout_chunks(parsed: &ParsedRollout) -> Vec<ConversationChunk> {
             .messages
             .iter()
             .find(|message| message.get("type").and_then(serde_json::Value::as_str) == Some("user"))
-            .map(super::extract_message_text)
-            .filter(|text| !text.is_empty()),
+            .and_then(rollout_preview),
         is_subagent: parsed.is_subagent,
     };
     let mut chunks = Vec::new();
@@ -1077,7 +1151,7 @@ where
     let mut event_seq = 0usize;
     let mut tool_names = std::collections::HashMap::new();
     let mut floor = None;
-    let Some((streamed_metadata, mut outcome)) = visit_rollout_messages(path, |message| {
+    let Some((streamed_metadata, mut outcome)) = replay::stream(path, metadata, |message| {
         visit_rollout_message_chunks(
             metadata,
             &message,
@@ -1176,9 +1250,10 @@ fn import_rollouts(
     on_progress: &mut dyn FnMut(progress::ImportProgress),
 ) -> Result<RolloutImportStats> {
     let storage = engine.storage();
+    let stamps = stamps::under(storage, root)?;
     let files = discover_rollouts_in(
         root,
-        &mut |key| storage.get_import_state_mtime(key),
+        &mut |key| Ok(stamps.get(key).cloned()),
         include_archives,
     )?;
     let mut stats = RolloutImportStats {
@@ -1263,97 +1338,21 @@ fn import_rollout_with_retries_reporting(
     }
 }
 
-/// `Ok(None)` means the rollout vanished between discovery and reading it,
-/// which is routine: Codex deletes session files aggressively.
-fn import_rollout(
-    engine: &Engine,
-    file: &RolloutFile,
-    on_batch: &mut dyn FnMut(usize),
-) -> Result<Option<RolloutStreamOutcome>> {
-    let _operation = engine.storage().operation_lock()?;
-    let mut written = 0usize;
-    let storage = engine.storage();
-    let Some(metadata) = scan_rollout_metadata(&file.path)? else {
-        return Ok(None);
-    };
-    let old_ids = storage.get_chunk_ids_for_conversation(&metadata.conversation_id)?;
-    storage.delete_chunks_for_conversation(&metadata.conversation_id)?;
-    if !old_ids.is_empty() {
-        let mut index = engine.search().blocking_write();
-        for id in old_ids {
-            index.remove_chunk(&id);
-        }
-    }
-    let outcome = stream_rollout_chunk_batches(
-        &file.path,
-        &metadata,
-        ROLLOUT_EMBED_BATCH_SIZE,
-        |chunks, evidence| {
-            let texts = chunks
-                .iter()
-                .map(|chunk| chunk.content.as_str())
-                .collect::<Vec<_>>();
-            let embeddings = engine.embeddings().embed(&texts)?;
-            // SQLite first, the index after, as `Engine::import_file` does: a
-            // waiting writer blocks every new prompt reader, so the write guard
-            // must not be held across a storage call. Holding it here for a
-            // 32-row batch made a prompt wait 4.4 s for the index (2026-11-16).
-            let fence = storage.change_fence()?;
-            let mut stored = Vec::with_capacity(chunks.len());
-            let mut failure = None;
-            for ((chunk, chunk_evidence), embedding) in chunks.iter().zip(evidence).zip(embeddings)
-            {
-                let written = (|| -> Result<()> {
-                    storage.insert_chunk_with_source(chunk, &embedding, "codex_rollout")?;
-                    storage.insert_chunk_provenance(
-                        &chunk.id,
-                        &ChunkProvenance {
-                            author: chunk.author,
-                            source_conv_id: metadata.conversation_id.clone(),
-                            supersedes: None,
-                        },
-                    )?;
-                    storage.replace_chunk_evidence(chunk_evidence)
-                })();
-                if let Err(error) = written {
-                    failure = Some(error);
-                    break;
-                }
-                stored.push((chunk.id.clone(), embedding));
-            }
-            let mut index = engine.search().blocking_write();
-            if !index.defers_to_sync(false, fence) {
-                for (id, embedding) in stored {
-                    index.insert_chunk(id, embedding);
-                }
-            }
-            drop(index);
-            if failure.is_none() {
-                written += chunks.len();
-                on_batch(written);
-            }
-            failure.map_or(Ok(()), Err)
-        },
-    )?;
-    storage.bump_aux_counter_by("codex_rollout", outcome.schema_misses)?;
-    // Same convention as the schema-miss counter above (aux `meta` counter,
-    // surfaced next to it in status via `get_aux_counters`), distinctly
-    // namespaced so a redacted-harness-item count is never conflated with a
-    // parse failure.
-    storage.bump_aux_counter_by(
-        "codex_harness_context_stripped",
-        outcome.harness_context_stripped,
-    )?;
-    let key = file.path.to_string_lossy();
-    storage.upsert_import_state_explicit(
-        &key,
-        &metadata.conversation_id,
-        outcome.chunks,
-        &file.mtime,
-    )?;
-    storage.record_secrets_redacted(&key, &outcome.suppression.secrets)?;
-    Ok(Some(outcome))
+/// The id of the chunk with running number `at` in any conversation.
+pub(crate) fn chunk_id(conversation_id: &str, at: usize) -> String {
+    super::generate_chunk_id(conversation_id, at)
 }
+
+#[path = "codex_rollout_delta.rs"]
+mod delta;
+#[path = "message_key.rs"]
+pub(crate) mod message_key;
+#[path = "message_parts.rs"]
+pub(crate) mod message_parts;
+pub(super) use delta::dirty_rows;
+use delta::import_rollout;
+#[path = "session_project_repair.rs"]
+pub(crate) mod project_repair;
 
 /// Meta key guarding [`restamp_codex_chunk_timestamps`]. Present once the
 /// backfill has run to completion (`conversations_unmatched == 0 &&
@@ -1543,7 +1542,7 @@ pub fn restamp_codex_chunk_timestamps(storage: &Storage) -> Result<RestampStats>
             stats.conversations_pending_import += 1;
             continue;
         }
-        let Some(metadata) = scan_rollout_metadata(path)? else {
+        let Some(metadata) = replay::scan(storage, path)? else {
             // Vanished between the exists() check and open — same bucket as
             // "missing": nothing to fix, not fabricated.
             stats.conversations_missing_file += 1;

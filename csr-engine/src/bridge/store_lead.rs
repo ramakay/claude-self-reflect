@@ -469,7 +469,7 @@ pub(crate) fn compute_stats(
     }
 
     let avg_handoff_tokens =
-        (handoff_samples > 0).then(|| handoff_total_tokens as f64 / handoff_samples as f64);
+        (handoff_samples > 0).then_some(handoff_total_tokens as f64 / handoff_samples as f64);
     let handoff_cache_read_share = (handoff_samples > 0 && handoff_total_tokens > 0)
         .then(|| (handoff_total_cache_read as f64 / handoff_total_tokens as f64).clamp(0.0, 1.0));
 

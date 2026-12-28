@@ -14,6 +14,11 @@ use std::{
     sync::LazyLock,
 };
 
+#[path = "dream_lessons.rs"]
+pub mod dream_lessons;
+#[path = "dream_rules.rs"]
+pub mod dream_rules;
+
 #[derive(Clone, Debug)]
 pub struct Past {
     pub at: f64,
@@ -223,8 +228,22 @@ pub fn dream_rows(dreams: &[Value]) -> Vec<String> {
             .filter(|s| !s.is_empty())
             .map(|s| format!(" {}", recall::quoted(s, dream_verdict::MAX_WORDS_CHARS)))
             .unwrap_or_default();
+        // The agent's own answer to a dream it was sent stands beside the person's, never for it.
+        let agent = match d["verdict"]["verdict"].as_str() {
+            Some(verdict) => format!(
+                " The agent answered {}{}: {}",
+                verdict.replace('_', " "),
+                if d["verdict"]["receipt"]["changed"] == true {
+                    ", and it led to a change"
+                } else {
+                    ""
+                },
+                recall::quoted(string(&d["verdict"]["reason"]), 200)
+            ),
+            None => String::new(),
+        };
         format!(
-            "- {}: {} [{label}{said}]{premise}{words}",
+            "- {}: {} [{label}{said}]{premise}{words}{agent}",
             recall::date(num(&d["at"]), "%m-%d"),
             recall::quoted(string(&d["line"]), 200),
         )
@@ -261,6 +280,7 @@ pub fn feedback_rows(paths: &Paths, root: &str, now: f64) -> Vec<String> {
     log.poll(paths);
     let dreams = log.dreams(root);
     out.extend(dream_rows(&dreams[..dreams.len().min(8)]));
+    out.extend(dream_lessons::rows(&dreams, now));
     let premises = dream_verdict::load_refuted_premises(paths, root, now);
     out.extend(refuted_premise_rows(&premises, now));
     out

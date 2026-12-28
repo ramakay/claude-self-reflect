@@ -30,7 +30,7 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 /// A worker run stays on the sheet this long after it ends.
@@ -55,7 +55,7 @@ pub const ROLE_PEER: &str = "peer";
 pub struct TeamMember {
     /// The name the owner and the agents use.
     pub name: String,
-    /// Where the name came from: `registry`, `rename`, `ai_title`, `thread_name`, `title`,
+    /// Where the name came from: `registry`, `pinned`, `rename`, `ai_title`, `thread_name`, `title`,
     /// `agent_name`, `dream`, `run_label` or `fallback`.
     pub name_source: String,
     /// `claude`, `codex` or `agy`.
@@ -80,6 +80,9 @@ pub struct TeamMember {
     /// The name the SendMessage tool reaches this session by (Claude Code only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub send_name: Option<String>,
+    /// Handle and address classification from this roster's own registry observation.
+    #[serde(skip)]
+    pub claude_handle: Option<ClaudeHandle>,
     /// What the masthead and the sheet show (`work_name::attach`); never in the JSON.
     #[serde(skip)]
     pub shown: Option<crate::companion::work_name::Shown>,
@@ -252,8 +255,8 @@ pub fn sanitize_dream_name(raw: &str) -> Option<String> {
 
 /// Write a sanitized dreamer-given session name to `<keep>/session-names/<sid>.json`.
 pub fn write_dream_name(keep: &Path, session: &str, name: &str, at: f64) -> std::io::Result<bool> {
-    let sid = bare(session);
-    if !crate::companion::paths::valid_id(sid) {
+    let sid = session;
+    if !crate::companion::paths::valid_session_id(sid) {
         return Ok(false);
     }
     let Some(clean) = sanitize_dream_name(name) else {
@@ -274,8 +277,8 @@ pub fn write_dream_name(keep: &Path, session: &str, name: &str, at: f64) -> std:
 pub fn dream_session_name(home: &Path, session: &str) -> Option<String> {
     type DreamNameCache = HashMap<PathBuf, ((SystemTime, u64), Option<String>)>;
     static CACHE: OnceLock<Mutex<DreamNameCache>> = OnceLock::new();
-    let sid = bare(session);
-    if !crate::companion::paths::valid_id(sid) {
+    let sid = session;
+    if !crate::companion::paths::valid_session_id(sid) {
         return None;
     }
     let path = home
@@ -322,7 +325,7 @@ fn tail4(session: &str) -> String {
     tail.into_iter().collect()
 }
 
-/// The fallback name: `claude-1a2b`, `codex-9f3c` or `neon-1a2b`. Claude and agy ids are random
+/// The fallback name: `claude-1a2b`, `codex-9f3c` or `agy-1a2b`. Claude and agy ids are random
 /// from the first character, so the name takes the first four. Codex ids are UUIDv7: the first
 /// characters are the clock (every Codex session of a few days begins `01a2`), so the name takes
 /// the last four, which are random bits.
@@ -330,7 +333,7 @@ pub fn fallback_name(provider: Provider, session: &str) -> String {
     let (word, id) = match provider {
         Provider::Claude => ("claude", short4(session)),
         Provider::Codex => ("codex", tail4(session)),
-        Provider::Agy => ("neon", short4(session)),
+        Provider::Agy => ("agy", short4(session)),
     };
     format!("{word}-{id}")
 }
@@ -406,17 +409,18 @@ fn transcript_titles_cache() -> &'static Mutex<TranscriptTitlesCache> {
     CACHE.get_or_init(Default::default)
 }
 
+fn claude_projects(keep: &Path) -> Option<PathBuf> {
+    let home = home_of(keep);
+    (!home.as_os_str().is_empty()).then(|| home.join(".claude/projects"))
+}
+
 fn find_claude_transcript(keep: &Path, session: &str) -> Option<PathBuf> {
     if !crate::companion::paths::valid_id(session) {
         return None;
     }
     #[cfg(test)]
     TRANSCRIPT_DIR_WALKS.with(|c| c.set(c.get() + 1));
-    let home = home_of(keep);
-    let mut dirs = Vec::new();
-    if !home.as_os_str().is_empty() {
-        dirs.push(home.join(".claude/projects"));
-    }
+    let mut dirs: Vec<_> = claude_projects(keep).into_iter().collect();
     if let Some(data) = keep.parent() {
         let p = data.join("projects");
         if !dirs.contains(&p) {
@@ -500,6 +504,24 @@ fn read_transcript_tail(
         actual_start
     };
     Some((next_offset, titles))
+}
+
+/// A fresh prompt hook already has the viewer's transcript path. Use the same
+/// bounded window as a cold CLI lookup without walking the projects directory.
+fn prompt_transcript_rename(keep: &Path, path: &Path, session: &str) -> Option<String> {
+    let path = path.canonicalize().ok()?;
+    if path.extension()?.to_str()? != "jsonl"
+        || path.file_stem()?.to_str()? != session
+        || !path.starts_with(claude_projects(keep)?.canonicalize().ok()?)
+    {
+        return None;
+    }
+    let meta = std::fs::metadata(&path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let (_, (rename, _)) = read_transcript_tail(&path, 0, meta.len(), (None, None))?;
+    rename
 }
 
 fn claude_transcript_titles_inner(
@@ -591,21 +613,21 @@ fn name_of_in_keep_inner(
     allow_walk: bool,
 ) -> (String, &'static str) {
     let home = home_of(keep);
-    if provider == Provider::Claude
-        && titles.rename.is_none()
-        && titles.ai_title.is_none()
-        && claude_registry_name(&home, session).is_none()
-    {
-        let (rename, ai_title) = claude_transcript_titles_inner(keep, session, allow_walk);
-        return name_of(
-            &home,
-            provider,
-            session,
+    if provider == Provider::Claude {
+        let first = claude_registry_name(&home, session);
+        let cached;
+        let titles = if first.is_none() && titles.rename.is_none() && titles.ai_title.is_none() {
+            cached = claude_transcript_titles_inner(keep, session, allow_walk);
             Titles {
-                rename: rename.as_deref(),
-                ai_title: ai_title.as_deref(),
-            },
-        );
+                rename: cached.0.as_deref(),
+                ai_title: cached.1.as_deref(),
+            }
+        } else {
+            titles
+        };
+        return release_claude_name(first, titles)
+            .or_else(|| dream_session_name(&home, session).map(|n| (n, "dream")))
+            .unwrap_or_else(|| (fallback_name(provider, session), "fallback"));
     }
     name_of(&home, provider, session, titles)
 }
@@ -631,6 +653,26 @@ pub(crate) fn name_of_in_keep_cached(
     name_of_in_keep_inner(keep, provider, session, titles, false)
 }
 
+fn release_claude_name(
+    first: Option<String>,
+    titles: Titles<'_>,
+) -> Option<(String, &'static str)> {
+    first
+        .map(|name| (name, "registry"))
+        .or_else(|| {
+            titles
+                .rename
+                .and_then(clean_name)
+                .map(|name| (name, "rename"))
+        })
+        .or_else(|| {
+            titles
+                .ai_title
+                .and_then(clean_name)
+                .map(|name| (name, "ai_title"))
+        })
+}
+
 /// A session's name and where it came from. Never fails.
 pub fn name_of(
     home: &Path,
@@ -639,20 +681,25 @@ pub fn name_of(
     titles: Titles<'_>,
 ) -> (String, &'static str) {
     let found = match provider {
-        Provider::Claude => claude_registry_name(home, session)
-            .map(|n| (n, "registry"))
-            .or_else(|| titles.rename.and_then(clean_name).map(|n| (n, "rename")))
-            .or_else(|| {
-                titles
-                    .ai_title
-                    .and_then(clean_name)
-                    .map(|n| (n, "ai_title"))
-            }),
+        Provider::Claude => release_claude_name(claude_registry_name(home, session), titles),
         Provider::Codex => codex_thread_name(home, session).map(|n| (n, "thread_name")),
         Provider::Agy => agy_title(home, session),
     };
+    name_with_fallback(home, provider, session, found)
+}
+
+fn name_with_fallback(
+    home: &Path,
+    provider: Provider,
+    session: &str,
+    found: Option<(String, &'static str)>,
+) -> (String, &'static str) {
     found
-        .or_else(|| dream_session_name(home, session).map(|n| (n, "dream")))
+        .or_else(|| {
+            dream_session_name(home, &dream_session_key(provider, session))
+                .or_else(|| dream_session_name(home, bare(session)))
+                .map(|n| (n, "dream"))
+        })
         .unwrap_or_else(|| (fallback_name(provider, session), "fallback"))
 }
 
@@ -662,10 +709,16 @@ fn stamp(path: &Path) -> Option<(SystemTime, u64)> {
     Some((meta.modified().ok()?, meta.len()))
 }
 
-/// What one Claude Code session file says: `(sessionId, name, derived)`, or `None` for a miss.
-/// `derived` is `nameSource == "derived"` exactly (Claude Code's own name); a missing or other
-/// value is a name the user set.
-type ClaudeEntry = Option<(String, String, bool)>;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClaudeNameSource {
+    User(Option<i64>),
+    Derived(Option<i64>),
+    Auto,
+    Other,
+}
+
+/// What one Claude Code session file says: `(sessionId, name, source)`, or `None` for a miss.
+type ClaudeEntry = Option<(String, String, ClaudeNameSource)>;
 
 #[derive(Default)]
 struct ClaudeCache {
@@ -681,13 +734,26 @@ fn parse_claude_session(raw: &[u8]) -> ClaudeEntry {
     let v: serde_json::Value = serde_json::from_slice(raw).ok()?;
     let sid = v["sessionId"].as_str().filter(|s| !s.is_empty())?;
     let name = v["name"].as_str().and_then(clean_name)?;
-    Some((sid.to_owned(), name, v["nameSource"] == "derived"))
+    let revision = v["nameSince"].as_i64().filter(|r| *r >= 0);
+    let source = match v["nameSource"].as_str() {
+        Some("user") => ClaudeNameSource::User(revision),
+        Some("derived") => ClaudeNameSource::Derived(revision),
+        Some("auto") => ClaudeNameSource::Auto,
+        _ => ClaudeNameSource::Other,
+    };
+    Some((sid.to_owned(), name, source))
 }
 
-/// Every `<pid>.json` in `<home>/.claude/sessions`, read again only when it changed:
-/// `(path, entry)`. Files that vanished leave the cache.
+fn claude_registry_dir(home: &Path) -> PathBuf {
+    std::env::var_os("CLAUDE_CONFIG_DIR")
+        .filter(|d| !d.is_empty())
+        .map_or_else(|| home.join(".claude"), PathBuf::from)
+        .join("sessions")
+}
+
+/// Re-read changed registry files and drop vanished files from the cache.
 fn claude_entries(home: &Path) -> Vec<(PathBuf, (SystemTime, u64), ClaudeEntry)> {
-    let dir = home.join(".claude/sessions");
+    let dir = claude_registry_dir(home);
     let Ok(read) = std::fs::read_dir(&dir) else {
         return vec![];
     };
@@ -733,8 +799,14 @@ pub fn claude_name_derived(home: &Path, session: &str) -> bool {
     claude_entries(home)
         .into_iter()
         .filter_map(|(_, _, e)| e)
-        .any(|(sid, _, derived)| sid == session && derived)
+        .any(|(sid, _, source)| sid == session && matches!(source, ClaudeNameSource::Derived(_)))
 }
+
+#[path = "session_handles.rs"]
+mod session_handles;
+pub use session_handles::ClaudeHandle;
+pub(crate) use session_handles::NameLookup;
+pub(crate) use session_handles::{apply_to_roster, capture_claude_handle};
 
 /// Session files under `<claude_dir>/sessions` that do not parse or carry no `sessionId` and
 /// `name`, counted once per file per process: Claude Code rewrites these files on every status
@@ -768,11 +840,11 @@ pub fn count_claude_name_misses(storage: &crate::storage::Storage, claude_dir: &
 #[derive(Default)]
 struct CodexCache {
     at: Option<(PathBuf, (SystemTime, u64))>,
-    names: HashMap<String, String>,
+    names: Arc<HashMap<String, String>>,
 }
 
-/// The Codex thread name for `id`, from `<home>/.codex/session_index.jsonl`.
-pub fn codex_thread_name(home: &Path, id: &str) -> Option<String> {
+/// One roster observes one index version. The next roster still checks the file's stamp.
+fn codex_thread_names(home: &Path) -> Option<Arc<HashMap<String, String>>> {
     static CACHE: OnceLock<Mutex<CodexCache>> = OnceLock::new();
     let path = home.join(".codex/session_index.jsonl");
     let now = stamp(&path)?;
@@ -795,9 +867,24 @@ pub fn codex_thread_name(home: &Path, id: &str) -> Option<String> {
             }
         }
         cache.at = Some((path, now));
-        cache.names = names;
+        cache.names = Arc::new(names);
     }
-    cache.names.get(id).cloned()
+    Some(Arc::clone(&cache.names))
+}
+
+/// The Codex thread name for `id`, from `<home>/.codex/session_index.jsonl`.
+pub fn codex_thread_name(home: &Path, id: &str) -> Option<String> {
+    codex_thread_names(home)?.get(id).cloned()
+}
+
+/// The current Codex lead's ID and live title, for panes viewing another session in the room.
+pub(crate) fn codex_lead_title(keep: &Path, room: &str) -> Option<(String, Option<String>)> {
+    let lead = lead::record(keep, room).ok()??.lead;
+    if lead.provider != Provider::Codex {
+        return None;
+    }
+    let title = codex_thread_name(&home_of(keep), &lead.session);
+    Some((lead.session, title))
 }
 
 /// The agy conversation title (then agent name) for `id`, opened read-only.
@@ -850,6 +937,9 @@ fn read_agy_title(path: &Path, id: &str) -> Option<(String, &'static str)> {
 /// The model family a model id names, for the sheet and the node map.
 pub(crate) fn model_word(model: &str) -> String {
     let lower = model.to_ascii_lowercase();
+    if lower.contains("orchestrator") && lower.contains("neon") {
+        return "Neon Orchestrator".into();
+    }
     [
         "Orchestrator",
         "Neon",
@@ -860,6 +950,11 @@ pub(crate) fn model_word(model: &str) -> String {
         "Sonnet",
         "Haiku",
         "Fable",
+        "Hydrogen",
+        "Carbon",
+        "Argon",
+        "Mini",
+        "Flash",
     ]
     .into_iter()
     .find(|w| lower.contains(&w.to_ascii_lowercase()))
@@ -927,16 +1022,61 @@ fn codex_ctx(db: &BridgeStore, room: &str, now: f64) -> HashMap<String, (f64, f6
 
 // `standing::active_turns` owns the shared open-turn definition for `team` and `election`.
 
-/// Two spellings of one folder (`/var/...` and `/private/var/...`) are the same worktree.
-fn same_dir(a: &str, b: &str) -> bool {
-    let real = |p: &str| std::fs::canonicalize(p).unwrap_or_else(|_| PathBuf::from(p));
-    a == b || real(a) == real(b)
+/// Compare each distinct worktree with the room's root once per build. Identical spellings
+/// need no filesystem lookup; equivalent spellings (e.g. `/var` and `/private/var`) still match.
+struct WorktreeMatches<'a> {
+    root: &'a str,
+    canonical_root: Option<PathBuf>,
+    compared: HashMap<String, bool>,
+}
+
+impl<'a> WorktreeMatches<'a> {
+    fn new(root: &'a str) -> Self {
+        Self {
+            root,
+            canonical_root: None,
+            compared: HashMap::new(),
+        }
+    }
+
+    fn same_dir(&mut self, path: &str) -> bool {
+        if path == self.root {
+            return true;
+        }
+        if let Some(&same) = self.compared.get(path) {
+            return same;
+        }
+        let real = |p: &str| std::fs::canonicalize(p).unwrap_or_else(|_| PathBuf::from(p));
+        let root = self.root;
+        let canonical = self.canonical_root.get_or_insert_with(|| real(root));
+        let same = real(path).as_path() == canonical.as_path();
+        self.compared.insert(path.to_owned(), same);
+        same
+    }
 }
 
 /// Strip the pane's `codex:`/`agy:` prefix from a session id.
 pub fn bare(session: &str) -> &str {
     crate::companion::paths::vendor_session(session).map_or(session, |(_, id)| id)
 }
+
+pub(crate) fn dream_session_key(provider: Provider, session: &str) -> std::borrow::Cow<'_, str> {
+    if provider == Provider::Claude || crate::companion::paths::vendor_session(session).is_some() {
+        session.into()
+    } else {
+        format!("{}:{session}", provider.as_str()).into()
+    }
+}
+
+/// The term, the lead, who led before, a worker, and an election: when, and whether it is over.
+#[cfg(feature = "rune-native")]
+pub type LeadReceipt = (
+    u64,
+    String,
+    Option<String>,
+    Option<String>,
+    Option<(f64, bool)>,
+);
 
 /// Everything the roster needs that the caller already knows about the asking session.
 #[derive(Debug, Clone, Copy, Default)]
@@ -984,6 +1124,7 @@ pub struct RunRow {
 /// What a session's own files say, read at the edge: its name, context use and model.
 #[derive(Debug, Clone, Default)]
 pub struct Facts {
+    pub claude_handle: Option<ClaudeHandle>,
     pub name: String,
     pub name_source: &'static str,
     pub ctx_percent: Option<u32>,
@@ -1013,7 +1154,47 @@ pub fn roster(
     viewer: Viewer<'_>,
     now: f64,
 ) -> Result<Vec<TeamMember>> {
-    roster_with_walk(keep, db, room, viewer, now, true)
+    roster_for_view(keep, db, room, viewer, now, true)
+}
+
+pub(crate) fn roster_for_view(
+    keep: &Path,
+    db: &BridgeStore,
+    room: &str,
+    viewer: Viewer<'_>,
+    now: f64,
+    observe: bool,
+) -> Result<Vec<TeamMember>> {
+    roster_with_walk(
+        &NameLookup::with_transcripts(keep, observe),
+        db,
+        room,
+        viewer,
+        now,
+        true,
+    )
+}
+
+/// The pane has already read the registry for its Bridge card. Use that same snapshot for
+/// the team instead of reading every run a second time.
+pub(crate) fn roster_for_view_with_runs(
+    keep: &Path,
+    db: &BridgeStore,
+    room: &str,
+    viewer: Viewer<'_>,
+    now: f64,
+    observe: bool,
+    runs: &run_state::ViewRuns,
+) -> Result<Vec<TeamMember>> {
+    roster_with_runs(
+        &NameLookup::with_transcripts(keep, observe),
+        db,
+        room,
+        viewer,
+        now,
+        true,
+        Some(runs),
+    )
 }
 
 /// Cache-only variant of [`roster`] for hot hook paths: never walks transcript dirs.
@@ -1024,17 +1205,30 @@ pub(crate) fn roster_cached(
     viewer: Viewer<'_>,
     now: f64,
 ) -> Result<Vec<TeamMember>> {
-    roster_with_walk(keep, db, room, viewer, now, false)
+    roster_with_walk(&NameLookup::new(keep), db, room, viewer, now, false)
 }
 
-fn roster_with_walk(
-    keep: &Path,
+pub(super) fn roster_with_walk(
+    lookup: &NameLookup<'_>,
     db: &BridgeStore,
     room: &str,
     viewer: Viewer<'_>,
     now: f64,
     allow_walk: bool,
 ) -> Result<Vec<TeamMember>> {
+    roster_with_runs(lookup, db, room, viewer, now, allow_walk, None)
+}
+
+fn roster_with_runs(
+    lookup: &NameLookup<'_>,
+    db: &BridgeStore,
+    room: &str,
+    viewer: Viewer<'_>,
+    now: f64,
+    allow_walk: bool,
+    runs: Option<&run_state::ViewRuns>,
+) -> Result<Vec<TeamMember>> {
+    let keep = lookup.keep;
     let me = bare(viewer.session);
     let peers = db
         .with_conn(|c| store::room_peers(c, room, now))?
@@ -1063,15 +1257,27 @@ fn roster_with_walk(
         None
     };
     let codex = codex_ctx(db, room, now);
-    let runs = run_state::list(keep)
-        .unwrap_or_default()
-        .into_iter()
+    let owned;
+    let rows: &[run_state::Run] = match runs {
+        Some(runs) => runs,
+        None => {
+            owned = run_state::list(keep).unwrap_or_default();
+            &owned
+        }
+    };
+    let runs = rows
+        .iter()
         .filter(|r| r.room == room)
         .filter_map(|r| {
-            let live = lead::in_progress(&r);
+            let live = lead::in_progress(r);
             let fresh = live
-                || stamp(&run_state::registry(keep).join(&r.id).join("state.json"))
-                    .and_then(|(at, _)| at.elapsed().ok())
+                || runs
+                    .and_then(|view| view.modified.get(&r.id).copied())
+                    .unwrap_or_else(|| {
+                        stamp(&run_state::registry(keep).join(&r.id).join("state.json"))
+                            .map(|(at, _)| at)
+                    })
+                    .and_then(|at| at.elapsed().ok())
                     .is_some_and(|age| age.as_secs_f64() < ENDED_RUN_SECS);
             fresh.then(|| RunRow {
                 session: r.conversation.clone().unwrap_or_else(|| r.id.clone()),
@@ -1084,13 +1290,13 @@ fn roster_with_walk(
                             &r.task_key,
                         )
                     }),
-                    id: r.id,
-                    label: r.label,
-                    lane: r.lane,
+                    id: r.id.clone(),
+                    label: r.label.clone(),
+                    lane: r.lane.clone(),
                 },
                 provider: r.provider,
                 worktree: r.worktree.to_string_lossy().into_owned(),
-                model: r.model,
+                model: r.model.clone(),
                 live,
             })
         })
@@ -1101,8 +1307,23 @@ fn roster_with_walk(
         runs,
         busy: super::standing::active_turns(db, room, now).unwrap_or_default(),
     };
+    let home = home_of(keep);
+    let codex_titles = std::cell::OnceCell::new();
     let facts = |provider: Provider, session: &str, titles: Titles<'_>| {
-        let (name, source) = name_of_in_keep_inner(keep, provider, session, titles, allow_walk);
+        let ((name, source), claude_handle) = if provider == Provider::Claude {
+            let (address, handle) = lookup.claude(session, titles);
+            (address, Some(handle))
+        } else if provider == Provider::Codex {
+            let found = codex_titles
+                .get_or_init(|| codex_thread_names(&home))
+                .as_ref()
+                .and_then(|names| names.get(session))
+                .cloned()
+                .map(|name| (name, "thread_name"));
+            (name_with_fallback(&home, provider, session, found), None)
+        } else {
+            (name_of(&home, provider, session, titles), None)
+        };
         let (ctx_percent, model) = match provider {
             Provider::Claude => (
                 claude_ctx(keep, session, now),
@@ -1126,6 +1347,7 @@ fn roster_with_walk(
             Provider::Agy => (None, None),
         };
         Facts {
+            claude_handle,
             name,
             name_source: source,
             ctx_percent,
@@ -1135,7 +1357,8 @@ fn roster_with_walk(
     Ok(build(&input, viewer, &facts))
 }
 
-/// The roster from its inputs alone: no IO. `facts` names a session and reads its context.
+/// The roster from its inputs and per-build worktree comparisons. `facts` names a session and
+/// reads its context.
 pub fn build(
     input: &RosterInput,
     viewer: Viewer<'_>,
@@ -1148,10 +1371,11 @@ pub fn build(
         .iter()
         .map(|p| p.worktree.as_str())
         .min_by_key(|w| w.len())
-        .unwrap_or("")
-        .to_owned();
+        .unwrap_or("");
+    let mut worktrees = WorktreeMatches::new(root);
+    let mut positions = HashMap::<String, usize>::new();
     let mut out: Vec<TeamMember> = Vec::new();
-    let member = |provider: Provider, session: &str, worktree: &str, model: Option<&str>| {
+    let mut member = |provider: Provider, session: &str, worktree: &str, model: Option<&str>| {
         let you = !me.is_empty() && session == me;
         let titles = if you {
             viewer.titles
@@ -1159,6 +1383,7 @@ pub fn build(
             Titles::default()
         };
         let Facts {
+            claude_handle,
             name,
             name_source: source,
             ctx_percent,
@@ -1173,6 +1398,7 @@ pub fn build(
             .filter(|m| !m.trim().is_empty())
             .or_else(|| model.map(str::to_owned));
         TeamMember {
+            claude_handle,
             send_name: (source == "registry").then(|| name.clone()),
             name,
             name_source: source.into(),
@@ -1188,7 +1414,7 @@ pub fn build(
                 "idle"
             }
             .into(),
-            worktree: if worktree.is_empty() || same_dir(worktree, &root) {
+            worktree: if worktree.is_empty() || worktrees.same_dir(worktree) {
                 String::new()
             } else {
                 worktree.to_owned()
@@ -1197,39 +1423,45 @@ pub fn build(
             shown: None,
         }
     };
-    let add = |out: &mut Vec<TeamMember>,
-               provider: Provider,
-               session: &str,
-               worktree: &str,
-               model: Option<&str>| {
-        if !session.is_empty() && !out.iter().any(|m| m.session == session) {
-            out.push(member(provider, session, worktree, model));
+    let mut add = |out: &mut Vec<TeamMember>,
+                   provider: Provider,
+                   session: &str,
+                   worktree: &str,
+                   model: Option<&str>| {
+        if session.is_empty() {
+            return None;
         }
+        if let Some(&index) = positions.get(session) {
+            return Some(index);
+        }
+        let index = out.len();
+        out.push(member(provider, session, worktree, model));
+        positions.insert(session.to_owned(), index);
+        Some(index)
     };
     if let Some((lead, model)) = &input.lead {
-        add(
+        if let Some(index) = add(
             &mut out,
             lead.provider,
             &lead.session,
             &lead.worktree,
             model.as_deref(),
-        );
-        if let Some(m) = out.iter_mut().find(|m| m.session == lead.session) {
-            m.role = ROLE_LEAD.into();
+        ) {
+            out[index].role = ROLE_LEAD.into();
         }
     }
     for p in &input.peers {
-        add(&mut out, p.provider, &p.session, &p.worktree, None);
+        let _ = add(&mut out, p.provider, &p.session, &p.worktree, None);
     }
     for row in &input.runs {
-        add(
+        if let Some(index) = add(
             &mut out,
             row.provider,
             &row.session,
             &row.worktree,
             Some(&row.model),
-        );
-        if let Some(m) = out.iter_mut().find(|m| m.session == row.session) {
+        ) {
+            let m = &mut out[index];
             if m.role != ROLE_LEAD {
                 m.role = ROLE_WORKER.into();
             }
@@ -1246,7 +1478,7 @@ pub fn build(
     // The asking session is in its own team, enrolled or not.
     if !me.is_empty() && !out.iter().any(|m| m.you) {
         let provider = viewer.provider_or_prefix();
-        add(&mut out, provider, me, "", None);
+        let _ = add(&mut out, provider, me, "", None);
     }
     sort(&mut out);
     out
@@ -1269,10 +1501,23 @@ pub fn sort(members: &mut [TeamMember]) {
 
 /// The asking session alone: its team when the bridge is off or it is in no room.
 pub fn solo(home: &Path, viewer: Viewer<'_>) -> TeamMember {
+    solo_for_view(home, viewer, true)
+}
+
+pub(crate) fn solo_for_view(home: &Path, viewer: Viewer<'_>, observe: bool) -> TeamMember {
     let provider = viewer.provider_or_prefix();
     let session = bare(viewer.session);
-    let (name, source) = name_of(home, provider, session, viewer.titles);
+    let ((name, source), claude_handle) = if provider == Provider::Claude {
+        let keep = home.join(".claude-self-reflect/csr-companion");
+        let entries = session_handles::registry(home);
+        let (address, handle) =
+            session_handles::names(&keep, &entries, session, viewer.titles, false, observe);
+        (address, Some(handle))
+    } else {
+        (name_of(home, provider, session, viewer.titles), None)
+    };
     TeamMember {
+        claude_handle,
         send_name: (source == "registry").then(|| name.clone()),
         name,
         name_source: source.into(),
@@ -1330,7 +1575,7 @@ pub fn copy_text(members: &[TeamMember]) -> String {
     out
 }
 
-/// `csr-engine companion bridge team [--json]`: the room's team for `cwd`. Reads only.
+/// Show the room team and remember any newer Claude handles it observes.
 pub fn run_cli(keep: &Path, cwd: Option<&Path>, session: Option<&str>, json: bool) -> Result<()> {
     let now = store::now_secs();
     let dir = cwd
@@ -1361,11 +1606,12 @@ pub fn run_cli(keep: &Path, cwd: Option<&Path>, session: Option<&str>, json: boo
             viewer.provider = Some(rec.provider);
         }
     }
-    let members = match (&room, &db) {
+    let mut members = match (&room, &db) {
         (Some(room), Some(db)) => roster(keep, db, room, viewer, now)?,
         _ if !viewer.session.is_empty() => vec![solo(&home_of(keep), viewer)],
         _ => vec![],
     };
+    apply_to_roster(&mut members);
     if json {
         let out = serde_json::json!({
             "room": room,

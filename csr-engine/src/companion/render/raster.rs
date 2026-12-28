@@ -253,71 +253,6 @@ impl Canvas {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn lab_blend_and_readability_match_the_pane() {
-        assert_eq!(
-            blend(
-                crate::companion::render::theme::SWATCH_1,
-                crate::companion::render::theme::SWATCH_2,
-                0.
-            ),
-            crate::companion::render::theme::SWATCH_1
-        );
-        assert_eq!(
-            readable(
-                crate::companion::render::theme::SWATCH_3,
-                crate::companion::render::theme::SWATCH_4,
-                4.5
-            ),
-            crate::companion::render::theme::SWATCH_5
-        );
-        assert!(
-            (contrast(
-                crate::companion::render::theme::SWATCH_6,
-                crate::companion::render::theme::SWATCH_7
-            ) - 21.)
-                .abs()
-                < 0.001
-        );
-    }
-    #[test]
-    fn canvas_encodes_straight_alpha_and_missing_fonts_draw_nothing() {
-        let mut c = Canvas::new(4, 2, (16, 34)).unwrap();
-        c.rect([0., 0., 5., 5.], crate::companion::render::theme::SWATCH_8);
-        let before = c.pixmap.clone();
-        c.text(
-            &Fonts::default(),
-            "test",
-            (0., 0.),
-            17.,
-            (false, "la", crate::companion::render::theme::SWATCH_6),
-        );
-        assert_eq!(c.pixmap.data(), before.data());
-        let decoded = image::load_from_memory(&png(&c.pixmap).unwrap())
-            .unwrap()
-            .to_rgba8();
-        assert_eq!(decoded.dimensions(), (64, 68));
-        assert_eq!(
-            decoded.get_pixel(1, 1).0,
-            crate::companion::render::theme::SWATCH_9
-        );
-        assert!(Canvas::new(usize::MAX, 2, (16, 34)).is_none());
-    }
-    #[test]
-    fn an_owned_picture_encodes_to_the_same_png() {
-        let mut pm = Pixmap::new(37, 11).unwrap();
-        for (i, px) in pm.pixels_mut().iter_mut().enumerate() {
-            let a = (i * 7 % 256) as u8;
-            let c = |k: usize| ((i * k) % 256) as u8 % a.max(1);
-            *px = tiny_skia::PremultipliedColorU8::from_rgba(c(3), c(5), c(11), a).unwrap();
-        }
-        assert_eq!(png(&pm).unwrap(), png_owned(pm).unwrap());
-    }
-}
-
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SessionFacts {
     pub prompts: Vec<f64>,
@@ -1439,4 +1374,69 @@ pub fn logo(cell: Cell, ground: Rgb) -> Option<Pixmap> {
         );
     }
     Some(c.pixmap)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn lab_blend_and_readability_match_the_pane() {
+        assert_eq!(
+            blend(
+                crate::companion::render::theme::SWATCH_1,
+                crate::companion::render::theme::SWATCH_2,
+                0.
+            ),
+            crate::companion::render::theme::SWATCH_1
+        );
+        assert_eq!(
+            readable(
+                crate::companion::render::theme::SWATCH_3,
+                crate::companion::render::theme::SWATCH_4,
+                4.5
+            ),
+            crate::companion::render::theme::SWATCH_5
+        );
+        assert!(
+            (contrast(
+                crate::companion::render::theme::SWATCH_6,
+                crate::companion::render::theme::SWATCH_7
+            ) - 21.)
+                .abs()
+                < 0.001
+        );
+    }
+    #[test]
+    fn canvas_encodes_straight_alpha_and_missing_fonts_draw_nothing() {
+        let mut c = Canvas::new(4, 2, (16, 34)).unwrap();
+        c.rect([0., 0., 5., 5.], crate::companion::render::theme::SWATCH_8);
+        let before = c.pixmap.clone();
+        c.text(
+            &Fonts::default(),
+            "test",
+            (0., 0.),
+            17.,
+            (false, "la", crate::companion::render::theme::SWATCH_6),
+        );
+        assert_eq!(c.pixmap.data(), before.data());
+        let decoded = image::load_from_memory(&png(&c.pixmap).unwrap())
+            .unwrap()
+            .to_rgba8();
+        assert_eq!(decoded.dimensions(), (64, 68));
+        assert_eq!(
+            decoded.get_pixel(1, 1).0,
+            crate::companion::render::theme::SWATCH_9
+        );
+        assert!(Canvas::new(usize::MAX, 2, (16, 34)).is_none());
+    }
+    #[test]
+    fn an_owned_picture_encodes_to_the_same_png() {
+        let mut pm = Pixmap::new(37, 11).unwrap();
+        for (i, px) in pm.pixels_mut().iter_mut().enumerate() {
+            let a = (i * 7 % 256) as u8;
+            let c = |k: usize| ((i * k) % 256) as u8 % a.max(1);
+            *px = tiny_skia::PremultipliedColorU8::from_rgba(c(3), c(5), c(11), a).unwrap();
+        }
+        assert_eq!(png(&pm).unwrap(), png_owned(pm).unwrap());
+    }
 }

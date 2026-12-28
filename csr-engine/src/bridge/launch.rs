@@ -9,12 +9,20 @@ use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Value};
 use std::{
     fs::{self, OpenOptions},
-    io::{BufRead, BufReader, Read, Write},
-    os::unix::process::CommandExt,
+    io::{BufRead, BufReader, Read, Seek, SeekFrom, Write},
+    os::unix::{fs::OpenOptionsExt, process::CommandExt},
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
 use uuid::Uuid;
+
+#[path = "architecture_approval.rs"]
+mod architecture_approval;
+pub(super) use architecture_approval::approve_architecture;
+#[path = "rework.rs"]
+mod rework;
+#[path = "worker_routing.rs"]
+mod worker_routing;
 
 pub fn expand(s: &str, r: &Run) -> String {
     s.replace("{worktree}", &r.worktree.to_string_lossy())
@@ -52,7 +60,7 @@ fn check_env(w: &Path, root: &Path) -> Result<()> {
     }
     Ok(())
 }
-pub(super) fn model(l: &Lane) -> Result<String> {
+pub(crate) fn model(l: &Lane) -> Result<String> {
     let m = match &l.model {
         Model::Literal(s) => super::api_lane::literal_model(l, s),
         Model::Resolve { resolve } => {
@@ -84,6 +92,65 @@ fn unguarded(lane: &Lane) -> Result<bool> {
     )?;
     Ok(false)
 }
+
+/// Only ordinary plan workers are candidates for an unnamed launch. Codex lanes
+/// must have a provably Sol model; unresolved models and paid/design lanes need
+/// an explicit selection. Legacy bridge consent supported the old Sol default.
+pub(super) fn helper_consented(keep: &Path, name: &str, lane: &Lane) -> bool {
+    if !scope::is_enabled(keep) {
+        return false;
+    }
+    let provider = super::fleet::schema_provider(&lane.provider);
+    let consent = scope::consented_vendors(keep);
+    let enabled = if consent.is_empty() {
+        // An explicit empty list differs from a legacy switch with no vendor
+        // field at all. Only the latter had the historical Sol default.
+        let switch = crate::companion::paths::read_json(&keep.join(scope::SWITCH));
+        switch.get("vendors").is_none() && name == "sol" && provider == item::Provider::Codex
+    } else {
+        consent.contains(&provider)
+    };
+    enabled && !super::api_lane::is_api(lane) && lane.job != Some(super::routing::Job::Lead)
+}
+
+pub(super) fn automatic_worker_allowed(keep: &Path, name: &str, lane: &Lane, model: &str) -> bool {
+    helper_consented(keep, name, lane) && automatic_model_allowed(name, lane, model)
+}
+
+pub(super) fn automatic_model_allowed(name: &str, lane: &Lane, model: &str) -> bool {
+    let provider = super::fleet::schema_provider(&lane.provider);
+    if provider != item::Provider::Codex {
+        return true;
+    }
+    !worker_routing::requires_architecture(provider, name, lane, model, false)
+        && worker_routing::check_default(provider, lane, model, false).is_ok()
+        && worker_routing::effort(provider, name, lane, model, false).is_ok()
+}
+
+pub(super) fn needs_owner_yes(name: &str, lane: &Lane, model: &str) -> bool {
+    worker_routing::requires_architecture(
+        super::fleet::schema_provider(&lane.provider),
+        name,
+        lane,
+        model,
+        false,
+    )
+}
+
+pub(super) fn architecture_offer_allowed(
+    keep: &Path,
+    name: &str,
+    lane: &Lane,
+    model: &str,
+) -> bool {
+    helper_consented(keep, name, lane) && architecture_model_allowed(name, lane, model)
+}
+
+pub(super) fn architecture_model_allowed(name: &str, lane: &Lane, model: &str) -> bool {
+    needs_owner_yes(name, lane, model)
+        && worker_routing::check_architecture_lane(lane, model).is_ok()
+}
+
 pub fn create(
     keep: &Path,
     w: &Path,
@@ -95,15 +162,33 @@ pub fn create(
     let source = new_tree.map_or(w, |(root, _, _)| root);
     let root = config::repo_root(source)?;
     let c = config::load(keep, &root)?.config;
-    let l = c.lanes.get(&options.lane).context("unknown lane")?;
+    let (room, lead) = state::identity(source, keep, options.lead.as_deref())?;
+    let auth = super::lead::require_current(keep, &room)?;
+    let offer = super::routing::fresh_offer(
+        keep,
+        &c,
+        &room,
+        &lead.session,
+        options.label.as_deref(),
+        options.lane.as_deref(),
+        store::now_secs(),
+    );
+    ensure!(
+        options.lane.is_some() || !offer.as_ref().is_some_and(|c| c.needs_yes),
+        "{}: select the named architecture helper explicitly and ask the owner first",
+        architecture_approval::REFUSAL
+    );
+    let lane_name = options
+        .lane
+        .as_deref()
+        .or_else(|| offer.as_ref().and_then(|choice| choice.lane.as_deref()))
+        .context("no eligible worker lane; check Bridge routing, consent and gates")?;
+    let l = c.lanes.get(lane_name).context("unknown lane")?;
     let is_seat = super::lead::seat::seat_enabled() && l.job == Some(super::routing::Job::Lead);
-    let unguarded = unguarded(l)?;
     let text = super::sanitize::scrub_bridge_text(&fs::read_to_string(&options.brief)?)?.0;
     let kit = &c.kits[&l.kit];
     let rules = fs::read_to_string(&kit.rules)?;
     let kickoff = fs::read_to_string(&kit.kickoff)?;
-    let (room, lead) = state::identity(source, keep, options.lead.as_deref())?;
-    let auth = super::lead::require_current(keep, &room)?;
     let key = Uuid::new_v4().to_string();
     let id = state::run_id(&room, &lead, &key);
     let run_root = if l.provider == Provider::Agy {
@@ -140,6 +225,46 @@ pub fn create(
         check_env(&directory, &top)?;
     }
     let resolved_model = model(l)?;
+    let provider = super::fleet::schema_provider(&l.provider);
+    worker_routing::effort(provider, lane_name, l, &resolved_model, is_seat)?;
+    let architecture =
+        worker_routing::requires_architecture(provider, lane_name, l, &resolved_model, is_seat);
+    if architecture {
+        ensure!(
+            options.lane.is_some() && new_tree.is_none() && options.rework_of.is_none(),
+            "{}: request an explicit design lane and an existing worktree. Use Sol for rework.",
+            architecture_approval::REFUSAL
+        );
+        worker_routing::check_architecture_lane(l, &resolved_model)
+            .context(architecture_approval::REFUSAL)?;
+    }
+    if options.lane.is_none() {
+        ensure!(
+            automatic_worker_allowed(keep, lane_name, l, &resolved_model)
+                && offer
+                    .as_ref()
+                    .and_then(|choice| choice.call)
+                    .is_none_or(|call| super::routing::supports_call(
+                        keep,
+                        l,
+                        &resolved_model,
+                        call
+                    )),
+            "default worker requires an eligible, consented plan lane"
+        );
+        if provider == item::Provider::Codex {
+            worker_routing::check_default(provider, l, &resolved_model, is_seat)?;
+        }
+    }
+    let unguarded_lane = if architecture { false } else { unguarded(l)? };
+    let rework_task = if let Some(prior) = options.rework_of.as_deref() {
+        ensure!(!is_seat, "a lead seat cannot be rework");
+        let task = rework::resolve(keep, &room, prior)?;
+        rework::preflight(keep, &task, None)?;
+        Some(task)
+    } else {
+        None
+    };
     if is_seat {
         let policy = super::lead::policy::Policy::load(keep)?;
         let facts = super::lead::eligible::ModelFacts {
@@ -151,7 +276,7 @@ pub fn create(
         ensure!(
             judgment.eligible && judgment.class == Some(super::lead::eligible::Class::Lead),
             "seat lane {} cannot lead: {}",
-            options.lane,
+            lane_name,
             judgment.reason
         );
     }
@@ -163,10 +288,10 @@ pub fn create(
     let r = Run {
         supervisor: None,
         id,
-        lane: options.lane.clone(),
+        lane: lane_name.to_owned(),
         label: super::sanitize::scrub_bridge_text(&super::api_lane::label(
             l,
-            &options.lane,
+            lane_name,
             options.label.as_deref(),
         ))?
         .0,
@@ -176,11 +301,7 @@ pub fn create(
         lead,
         task_key: key,
         conversation: None,
-        provider: match l.provider {
-            Provider::Agy => item::Provider::Agy,
-            Provider::Codex => item::Provider::Codex,
-            Provider::Claude => item::Provider::Claude,
-        },
+        provider,
         model: resolved_model,
         created: store::now_secs(),
         pid: 0,
@@ -192,7 +313,7 @@ pub fn create(
         sandbox_bypasses: Default::default(),
         last_item: String::new(),
         grants: Vec::new(),
-        unguarded,
+        unguarded: unguarded_lane,
         guard_incident: None,
         budget: options.budget.or(l.budget).map(super::budget::Budget::new),
         before: vec![],
@@ -202,6 +323,21 @@ pub fn create(
         seat: is_seat,
         lead_term,
     };
+    if architecture {
+        let authorize = || -> Result<()> {
+            let inputs = architecture_approval::Inputs {
+                brief: &text,
+                rules: &rules,
+                kickoff: &kickoff,
+                message: None,
+            };
+            let (request, _) = architecture_approval::Request::prepare(keep, &r, &c, inputs)?;
+            request.approval(keep, &root, &r.worktree)?;
+            unguarded(l)?;
+            Ok(())
+        };
+        authorize().context(architecture_approval::REFUSAL)?;
+    }
     if let Some((root, branch, rev)) = new_tree {
         command(&c, &r, "")?;
         grants(&c, &r)?;
@@ -247,7 +383,12 @@ pub fn create(
     {
         writeln!(file, "\n/.csr/bridge-runs/")?;
     }
-    state::write(&r, "brief.md", &text)?;
+    let brief = if architecture {
+        text
+    } else {
+        super::goal_consumers::managed(keep, &r, &text)
+    };
+    state::write(&r, "brief.md", &brief)?;
     let contact=format!("The lead is {} session {}. Work in {}. Read {}. Use csr-engine companion bridge ask and note to contact the lead.",r.lead.provider.as_str(),r.lead.session,r.worktree.display(),r.directory.join("brief.md").display());
     for (dest, contents) in [("RULES.md", rules), ("KICKOFF.md", kickoff)] {
         let mut body = format!("{}\n\n{contact}\n", expand(&contents, &r));
@@ -283,9 +424,13 @@ pub fn create(
         );
         state::write(&r, "LOCAL.md", &guide)?;
     }
+    if let Some(task) = rework_task {
+        rework::link(keep, &r, &task)?;
+    }
     if r.seat {
         state::save(keep, &r)?;
     } else {
+        super::helper_assignment::record(keep, &r, offer.as_ref(), options.lane.is_some())?;
         super::lead::register_run(keep, &r)?;
     }
     Ok(r)
@@ -368,6 +513,7 @@ pub(crate) fn create_seat_for_election(
         "lane {lane_name} is not a lead seat"
     );
     let resolved_model = model(l)?;
+    let unguarded = unguarded(l)?;
     let policy = super::lead::policy::Policy::load(keep)?;
     let judgment = super::lead::eligible::judge(
         &policy,
@@ -382,7 +528,6 @@ pub(crate) fn create_seat_for_election(
         "seat lane {lane_name} cannot lead: {}",
         judgment.reason
     );
-    let unguarded = unguarded(l)?;
     let kit = &c.kits[&l.kit];
     let rules = fs::read_to_string(&kit.rules)?;
     let kickoff = fs::read_to_string(&kit.kickoff)?;
@@ -452,7 +597,11 @@ pub(crate) fn create_seat_for_election(
     for folder in ["inbox", "outbox", "log", "evidence"] {
         private::ensure_dir(&r.directory.join(folder), &r.directory)?;
     }
-    state::write(&r, "brief.md", brief_text)?;
+    state::write(
+        &r,
+        "brief.md",
+        &super::goal_consumers::managed(keep, &r, brief_text),
+    )?;
     let contact = format!(
         "The lead is {} session {}. Work in {}. Read {}. Use csr-engine companion bridge ask and note to contact the lead.",
         r.lead.provider.as_str(),
@@ -532,6 +681,7 @@ pub(crate) fn create_seat_recovery(
         "unsafe run root"
     );
     let brief_text = fs::read_to_string(prior.directory.join("brief.md"))
+        .map(|text| super::goal_consumers::owner_brief(prior, text))
         .unwrap_or_else(|_| format!("Lead seat recovery ({reason}) for room {}.", prior.room));
     let r = Run {
         supervisor: None,
@@ -569,7 +719,11 @@ pub(crate) fn create_seat_recovery(
     for folder in ["inbox", "outbox", "log", "evidence"] {
         private::ensure_dir(&r.directory.join(folder), &r.directory)?;
     }
-    state::write(&r, "brief.md", &brief_text)?;
+    state::write(
+        &r,
+        "brief.md",
+        &super::goal_consumers::managed(keep, &r, &brief_text),
+    )?;
     let contact = format!(
         "The lead is {} session {}. Work in {}. Read {}. Use csr-engine companion bridge ask and note to contact the lead.",
         r.lead.provider.as_str(),
@@ -590,16 +744,22 @@ pub(crate) fn create_seat_recovery(
 }
 
 pub fn detached(keep: &Path, r: &Run, message: Option<String>) -> Result<()> {
+    detach(keep, r, message, false)
+}
+
+pub(super) fn detach(keep: &Path, r: &Run, message: Option<String>, rework: bool) -> Result<()> {
     let mut cmd = Command::new(std::env::current_exe()?);
-    cmd.args(["companion", "bridge", "supervise", &r.id])
-        .current_dir(&r.worktree)
+    cmd.args(["companion", "bridge", "supervise", &r.id]);
+    if rework {
+        cmd.arg("--rework");
+    }
+    let log = r.directory.join("log/supervisor.log");
+    let writer = private::open_private(&log, true, &r.directory)?;
+    let offset = writer.metadata()?.len();
+    cmd.current_dir(&r.worktree)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(private::open_private(
-            &r.directory.join("log/supervisor.log"),
-            true,
-            &r.directory,
-        )?);
+        .stderr(writer);
     unsafe {
         cmd.pre_exec(|| {
             if libc::setsid() < 0 {
@@ -610,21 +770,13 @@ pub fn detached(keep: &Path, r: &Run, message: Option<String>) -> Result<()> {
         });
     }
     let mut child = cmd.spawn()?;
-    serde_json::to_writer(child.stdin.take().unwrap(), &message)?;
+    // A supervisor that stops before it reads this closes the pipe; its log says why, below.
+    let told = serde_json::to_writer(child.stdin.take().unwrap(), &message);
     let mut ack = String::new();
     BufReader::new(child.stdout.take().unwrap()).read_line(&mut ack)?;
     if ack.trim().is_empty() {
         let _ = child.wait();
-        // Older attempts may have persisted diagnostics before the scrub.
-        let mut bytes = Vec::new();
-        fs::File::open(r.directory.join("log/supervisor.log"))?
-            .take(4097)
-            .read_to_end(&mut bytes)?;
-        let reason = if bytes.len() <= 4096 {
-            super::sanitize::scrub_bridge_text(&String::from_utf8_lossy(&bytes))?.0
-        } else {
-            "supervisor diagnostic exceeds limit".into()
-        };
+        let reason = supervisor_diagnostic(&log, offset)?;
         state::update(keep, &r.id, |run| {
             if run.attempt == 0 {
                 run.state = "error".into();
@@ -638,8 +790,36 @@ pub fn detached(keep: &Path, r: &Run, message: Option<String>) -> Result<()> {
             reason.lines().last().unwrap_or("supervisor exited")
         )
     }
+    told?;
     print!("{ack}");
     Ok(())
+}
+
+fn supervisor_diagnostic(log: &Path, offset: u64) -> Result<String> {
+    const LIMIT: u64 = 4096;
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(log)?;
+    let end = file.metadata()?.len();
+    let start = offset.max(end.saturating_sub(LIMIT));
+    file.seek(SeekFrom::Start(start))?;
+    let mut bytes = Vec::new();
+    file.take(end.saturating_sub(start))
+        .read_to_end(&mut bytes)?;
+    let lines = if start > offset {
+        bytes
+            .iter()
+            .position(|byte| *byte == b'\n')
+            .map_or(&[][..], |index| &bytes[index + 1..])
+    } else {
+        &bytes
+    };
+    let reason = super::sanitize::scrub_bridge_text(&String::from_utf8_lossy(lines))?.0;
+    if reason.trim().is_empty() {
+        return Ok("supervisor exited without a complete diagnostic".into());
+    }
+    Ok(reason.trim_end().to_owned())
 }
 
 fn grants(c: &Config, r: &Run) -> Result<Vec<String>> {
@@ -734,7 +914,7 @@ fn settings(c: &Config, r: &Run) -> Result<()> {
     Ok(())
 }
 
-pub fn command(c: &Config, r: &Run, prompt: &str) -> Result<Command> {
+fn command(c: &Config, r: &Run, prompt: &str) -> Result<Command> {
     let l = &c.lanes[&r.lane];
     let mut cmd = Command::new(&l.binary);
     cmd.current_dir(&r.worktree);
@@ -814,10 +994,12 @@ pub fn command(c: &Config, r: &Run, prompt: &str) -> Result<Command> {
             if !l.args.iter().any(|arg| arg == "--json") {
                 cmd.arg("--json");
             }
-            cmd.args(["-m", &r.model])
-                .args(&l.args)
-                .arg("--")
-                .arg(prompt);
+            cmd.args(["-m", &r.model]);
+            if let Some(effort) = worker_routing::effort(r.provider, &r.lane, l, &r.model, r.seat)?
+            {
+                cmd.args(["-c", &format!("model_reasoning_effort=\"{effort}\"")]);
+            }
+            cmd.args(&l.args).arg("--").arg(prompt);
         }
     }
     for a in cmd.get_args().take(cmd.get_args().len().saturating_sub(1)) {
@@ -830,6 +1012,7 @@ pub fn command(c: &Config, r: &Run, prompt: &str) -> Result<Command> {
     Ok(cmd)
 }
 
+#[cfg(test)]
 fn capture(
     keep: &Path,
     r: &Run,
@@ -838,6 +1021,18 @@ fn capture(
     clean_event: &Value,
     watch: &mut super::read_watch::ReadWatch,
     config: &Config,
+) -> Result<()> {
+    capture_attempt(keep, r, bound, (event, clean_event), watch, config, None)
+}
+
+fn capture_attempt(
+    keep: &Path,
+    r: &Run,
+    bound: &mut bool,
+    (event, clean_event): (&Value, &Value),
+    watch: &mut super::read_watch::ReadWatch,
+    config: &Config,
+    approved_brief: Option<&str>,
 ) -> Result<()> {
     if r.seat {
         ensure!(
@@ -867,13 +1062,20 @@ fn capture(
             );
             state::update(keep, id, |r| {
                 r.conversation = Some(sid.into());
-                r.last_item = state::emit(
-                    keep,
-                    r,
-                    item::ItemKind::Task,
-                    &fs::read_to_string(r.directory.join("brief.md"))?,
-                    false,
-                )?;
+                let brief = match approved_brief {
+                    Some(brief) => Ok(std::borrow::Cow::Borrowed(brief)),
+                    None => fs::read_to_string(r.directory.join("brief.md"))
+                        .map(std::borrow::Cow::Owned),
+                };
+                match brief {
+                    Ok(brief) => {
+                        r.last_item = state::emit(keep, r, item::ItemKind::Task, &brief, false)?;
+                    }
+                    Err(e) if r.attempt > 1 && e.kind() == std::io::ErrorKind::NotFound => {
+                        eprintln!("bridge: brief.md missing on resume for {id}");
+                    }
+                    Err(e) => return Err(e.into()),
+                }
                 super::guard::replay_observations(keep, r);
                 super::guard::publish_incident(keep, r);
                 Ok(())
@@ -1024,21 +1226,151 @@ fn gate_names(c: &Config, lane: &Lane, r: &Run, keep: &Path) -> Vec<String> {
     }
     names
 }
-pub fn supervise(keep: &Path, id: &str, message: Option<String>) -> Result<()> {
-    let mut r = state::read(keep, id)?;
+pub(super) fn check_resume_approval(
+    keep: &Path,
+    r: &Run,
+    message: Option<&str>,
+    rework: bool,
+) -> Result<()> {
+    if r.provider != item::Provider::Codex || r.seat {
+        return Ok(());
+    }
+    let root = config::repo_root(&r.worktree)?;
+    let c = config::load(keep, &root)?.config;
+    architecture_attempt(keep, &root, r, &c, message, rework)?;
+    Ok(())
+}
+
+pub(super) fn preflight_resume_rework(keep: &Path, r: &Run) -> Result<()> {
+    super::lead::require_current(keep, &r.room)?;
     ensure!(
-        !r.seat || super::lead::seat::seat_enabled(),
+        !r.seat && r.attempt > 0,
+        "rework resume requires a prior worker attempt"
+    );
+    let attempt = r
+        .attempt
+        .checked_add(1)
+        .context("run attempt counter exhausted")?;
+    rework::preflight(
+        keep,
+        &rework::resolve(keep, &r.room, &r.id)?,
+        Some((r, attempt)),
+    )
+}
+
+pub(super) fn check_steer(keep: &Path, r: &Run) -> Result<()> {
+    if r.provider != item::Provider::Codex || r.seat {
+        return Ok(());
+    }
+    let c = config::load(keep, &config::repo_root(&r.worktree)?)?.config;
+    let lane = c.lanes.get(&r.lane).context("lane removed")?;
+    ensure!(
+        !worker_routing::requires_architecture(r.provider, &r.lane, lane, &r.model, r.seat),
+        "architecture runs require owner-approved resume --text or --message for new instructions"
+    );
+    Ok(())
+}
+
+pub(super) fn check_grant_approval(keep: &Path, r: &Run, c: &Config, root: &Path) -> Result<()> {
+    if r.provider != item::Provider::Codex || r.seat {
+        return Ok(());
+    }
+    if architecture_attempt(keep, root, r, c, None, false)?.is_some() {
+        unguarded(&c.lanes[&r.lane]).context(architecture_approval::REFUSAL)?;
+    }
+    Ok(())
+}
+
+fn architecture_attempt(
+    keep: &Path,
+    root: &Path,
+    r: &Run,
+    c: &Config,
+    message: Option<&str>,
+    rework: bool,
+) -> Result<Option<(architecture_approval::Approval, String, String)>> {
+    let lane = c.lanes.get(&r.lane).context("lane removed")?;
+    if !worker_routing::requires_architecture(r.provider, &r.lane, lane, &r.model, r.seat) {
+        return Ok(None);
+    }
+    let authorize = || -> Result<_> {
+        ensure!(!rework, "use Sol for rework");
+        worker_routing::check_architecture_lane(lane, &r.model)?;
+        let kit = &c.kits[&lane.kit];
+        let brief =
+            super::sanitize::scrub_bridge_text(&fs::read_to_string(r.directory.join("brief.md"))?)?
+                .0;
+        let rules = fs::read_to_string(&kit.rules)?;
+        let kickoff = fs::read_to_string(&kit.kickoff)?;
+        let inputs = architecture_approval::Inputs {
+            brief: &brief,
+            rules: &rules,
+            kickoff: &kickoff,
+            message,
+        };
+        let (request, prompt) = architecture_approval::Request::prepare(keep, r, c, inputs)?;
+        let approval = request.approval(keep, root, &r.worktree)?;
+        Ok((approval, prompt, brief))
+    };
+    authorize()
+        .map(Some)
+        .context(architecture_approval::REFUSAL)
+}
+
+pub fn supervise(keep: &Path, id: &str, message: Option<String>, rework: bool) -> Result<()> {
+    let run = state::read(keep, id)?;
+    ensure!(
+        !run.seat || super::lead::seat::seat_enabled(),
         "{}",
         super::lead::seat::SEAT_DISABLED_MSG
     );
     ensure!(scope::is_enabled(keep), "bridge is disabled");
+    let mut holder = state::holder(&run.worktree)?;
+    // A short attempt may have finished between reading state and taking the worktree lock.
+    let mut r = state::read(keep, id)?;
+    if rework {
+        super::lead::require_current(keep, &r.room)?;
+        ensure!(
+            !r.seat && r.attempt > 0,
+            "rework resume requires a prior worker attempt"
+        );
+    }
     let root = config::repo_root(&r.worktree)?;
     let c = config::load(keep, &root)?.config;
     let lane = c.lanes.get(&r.lane).context("lane removed")?;
+    let defaulted = r.attempt == 0 && super::helper_assignment::defaulted(keep, &r)?;
+    if defaulted {
+        ensure!(
+            automatic_worker_allowed(keep, &r.lane, lane, &r.model)
+                && super::helper_assignment::default_call(keep, &r)?
+                    .is_none_or(|call| super::routing::supports_call(keep, lane, &r.model, call)),
+            "offered worker is no longer eligible or consented"
+        );
+    }
+    worker_routing::effort(r.provider, &r.lane, lane, &r.model, r.seat)?;
+    let architecture = architecture_attempt(keep, &root, &r, &c, message.as_deref(), rework)?;
     r.unguarded = unguarded(lane)?;
-    let mut holder = state::holder(&r.worktree)?;
+    // Before the start lock: the answer can take a while when the network is slow.
+    let quiet = if lane.provider == Provider::Agy {
+        let mut ask = Command::new(&lane.binary);
+        ask.current_dir(&r.directory);
+        for key in &lane.env_unset {
+            ask.env_remove(key);
+        }
+        crate::companion::agy_login::before_run(ask, keep)?
+    } else {
+        Vec::new()
+    };
     let global = state::lock(&state::registry(keep).join("start.lock"))?;
     fs2::FileExt::lock_exclusive(&global)?;
+    if defaulted {
+        ensure!(
+            automatic_worker_allowed(keep, &r.lane, lane, &r.model)
+                && super::helper_assignment::default_call(keep, &r)?
+                    .is_none_or(|call| super::routing::supports_call(keep, lane, &r.model, call)),
+            "offered worker is no longer eligible or consented"
+        );
+    }
     check_capacity(&c, lane, &r, keep)?;
     ensure!(
         r.attempt == 0 || r.conversation.is_some(),
@@ -1057,29 +1389,49 @@ pub fn supervise(keep: &Path, id: &str, message: Option<String>) -> Result<()> {
         budget.prepare(keep, &c, lane, r.provider, &r.model, &r.before)?;
     }
     settings(&c, &r)?;
-    let prompt = match message {
-        Some(s) => s,
-        None if r.attempt > 0 => "Continue from the brief and inbox.".into(),
-        None => fs::read_to_string(r.directory.join("KICKOFF.md"))?,
+    let (approval, mut prompt, approved_brief) = match architecture {
+        Some((approval, prompt, brief)) => (Some(approval), prompt, Some(brief)),
+        None => {
+            let prompt = match message {
+                Some(s) => s,
+                None if r.attempt > 0 => "Continue from the brief and inbox.".into(),
+                None => fs::read_to_string(r.directory.join("KICKOFF.md"))?,
+            };
+            (None, super::sanitize::scrub_bridge_text(&prompt)?.0, None)
+        }
     };
-    let mut prompt = super::sanitize::scrub_bridge_text(&prompt)?.0;
-    if r.state == "stalled-background" {
+    if approval.is_none() && r.state == "stalled-background" {
         prompt.push_str("\nThe previous agy run stalled waiting on a background task. Its output was lost. Run long commands in the foreground with a long timeout.");
     }
-    r.attempt += 1;
-    let log = r.directory.join(format!("log/agent-{}.jsonl", r.attempt));
+    let attempt = r
+        .attempt
+        .checked_add(1)
+        .context("run attempt counter exhausted")?;
+    let log = r.directory.join(format!("log/agent-{attempt}.jsonl"));
     let mut log_file = private::open_private(&log, false, &r.directory)?;
     let mut cmd = command(&c, &r, &prompt)?;
+    cmd.envs(quiet);
     let mut err_file =
         private::open_private(&r.directory.join("log/agent.stderr"), true, &r.directory)?;
+    rework::admit(keep, &r, rework, attempt)?;
+    r.attempt = attempt;
     let codex_usage = loop_guard::CodexUsage::before_start(&r);
     r.guard_incident = None;
     super::guard::clear_observations(keep, id)?;
+    if let Some(approval) = approval {
+        approval
+            .recheck_launch(&r)
+            .and_then(|()| approval.spend(&r.id))
+            .context(architecture_approval::REFUSAL)?;
+    }
     let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
+    if let Err(error) = super::helper_assignment::started(keep, &r, store::now_secs()) {
+        tracing::debug!(error = %store::safe_err(&error), "helper assignment start skipped");
+    }
     // An API worker is on the api-lanes ledger: a live file while it runs, one row when it ends.
     let api = super::api_lane::is_api(lane)
         .then(|| (store::now_secs(), super::api_ledger::dir()))
@@ -1103,6 +1455,7 @@ pub fn supervise(keep: &Path, id: &str, message: Option<String>) -> Result<()> {
         {
             let state_guard = state::lock(&state::control(keep, id)?.join("state.lock"))?;
             fs2::FileExt::lock_exclusive(&state_guard)?;
+            let _state_guard = super::HeldFlock(state_guard);
             state::save(keep, &r)?;
         }
         state::mark_holder(&mut holder, &r)?;
@@ -1133,7 +1486,15 @@ pub fn supervise(keep: &Path, id: &str, message: Option<String>) -> Result<()> {
                     let clean = scrub.event(event)?;
                     serde_json::to_writer(&mut log_file, &clean)?;
                     writeln!(log_file)?;
-                    capture(keep, &r, &mut bound, event, &clean, &mut watch, &c)?;
+                    capture_attempt(
+                        keep,
+                        &r,
+                        &mut bound,
+                        (event, &clean),
+                        &mut watch,
+                        &c,
+                        approved_brief.as_deref(),
+                    )?;
                     clean != *event
                 } else {
                     let clean = scrub.text(line)?;

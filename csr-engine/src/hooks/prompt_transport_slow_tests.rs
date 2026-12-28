@@ -5,6 +5,45 @@
 use super::tests::{fixture, fixture_over, input, ready, warm};
 use super::*;
 
+#[tokio::test]
+#[allow(clippy::await_holding_lock)] // Serializes process-wide policy environment during this test.
+async fn absent_and_stale_daemons_fail_open_and_stale_socket_recovers() {
+    let _env = crate::daemon::dream_cadence::env_test_guard();
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("csr-engine.db");
+    let ask = || request(&db, dir.path(), input(dir.path()));
+    assert!(ask().await.is_none());
+    let bound = BoundSocket::bind(dir.path()).unwrap();
+    // A second server must not steal an active endpoint.
+    assert!(BoundSocket::bind(dir.path()).is_err());
+    drop(bound);
+    let stale = std::os::unix::net::UnixListener::bind(socket_path(dir.path())).unwrap();
+    drop(stale);
+    assert!(ask().await.is_none());
+    let recovered = BoundSocket::bind(dir.path()).unwrap();
+    drop(recovered);
+    // Prime the renderer in-process first: the request below measures the
+    // endpoint's recovery, not a cold first render against the budget.
+    let engine = fixture(dir.path());
+    super::super::prompt_submit::render_uncommitted(&input(dir.path()), &engine, dir.path())
+        .await
+        .unwrap();
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let server = spawn_for_daemon(engine, shutdown.clone());
+    ready(dir.path()).await;
+    // The client's wait only guards against a hang here. The daemon still
+    // holds the request to its own deadline, at most PROCESS_BUDGET.
+    let input = input(dir.path());
+    let wait = Duration::from_secs(10);
+    let answer = exchange(&db, dir.path(), Kind::Prompt, input, wait, |_| true).await;
+    assert!(
+        matches!(&answer, Socket::Answered(text, _) if text.contains("CSR PICKUP")),
+        "{answer:?}"
+    );
+    shutdown.store(true, Ordering::SeqCst);
+    server.await.unwrap();
+}
+
 /// The slow-answer lines in this process's timing log for `prompt_id`.
 fn slow_lines(prompt_id: &str) -> Vec<String> {
     let Some(path) = crate::telemetry::default_log_path() else {

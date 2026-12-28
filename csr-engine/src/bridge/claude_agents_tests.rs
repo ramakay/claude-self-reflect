@@ -3,6 +3,7 @@ use crate::bridge::claude::{
     deliver_mid_turn_at, on_post_tool_use_at, read_turn_key, write_turn_key,
 };
 use std::process::Command;
+use std::time::Duration;
 
 const NOW: f64 = 1_800_000_000.0;
 const LEAD: &str = "9f6a7e2a-8e85-4596-9174-b52bbfc07a79";

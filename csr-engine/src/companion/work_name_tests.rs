@@ -227,8 +227,13 @@ fn only_name_source_derived_counts_as_derived_in_the_registry() {
         team::Titles::default(),
     );
     assert_eq!((name.as_str(), source), ("csr-engine-50", "registry"));
-    let mut members = vec![member("csr-engine-50", "registry")];
-    members[0].session = ids[0].into();
+    let mut members = vec![team::solo(
+        home,
+        team::Viewer {
+            session: ids[0],
+            ..Default::default()
+        },
+    )];
     attach(&keep, &mut members, T0 + 60.);
     assert_eq!(
         display_name(&members[0]),

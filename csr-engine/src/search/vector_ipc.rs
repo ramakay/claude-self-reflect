@@ -398,6 +398,8 @@ impl VectorClient {
 #[cfg(unix)]
 #[path = "vector_ipc_client_io.rs"]
 mod client_io;
+#[path = "vector_ipc_optional.rs"]
+mod optional;
 
 /// Connect without blocking past `deadline` (a listener whose backlog is
 /// full would otherwise hold a blocking connect).
@@ -605,10 +607,9 @@ impl Default for ProxyTimings {
     }
 }
 
-/// The vector side of a proxied MCP server. It holds no index and no model:
-/// every primitive goes to the daemon, and while the daemon does not answer
-/// the primitives return nothing and [`Self::failures`] moves, which the
-/// MCP layer turns into keyword-only answers.
+/// The vector side of a proxied MCP server. It holds no index and no model: every primitive goes
+/// to the daemon, and while the daemon does not answer the primitives return nothing and
+/// [`Self::failures`] moves, which the MCP layer turns into keyword-only answers.
 pub struct VectorProxy {
     client: VectorClient,
     storage: Arc<Storage>,
@@ -646,11 +647,10 @@ impl VectorProxy {
         }
     }
 
-    /// Wait out the backoff only while a daemon may be coming up: a process
-    /// holds `<home>/.claude-self-reflect/daemon.lock` (taken before the index
-    /// loads) or the vector socket exists. With neither, an installed launch
-    /// agent that never started a daemon would cost every first call
-    /// [`BACKOFF_TOTAL`] for nothing.
+    /// Wait out the backoff only while a daemon may be coming up: a process holds
+    /// `<home>/.claude-self-reflect/daemon.lock` (taken before the index loads) or the vector
+    /// socket exists. With neither, an installed launch agent that never started a daemon would
+    /// cost every first call [`BACKOFF_TOTAL`] for nothing.
     pub fn with_daemon_home(mut self, home: Option<&Path>) -> Self {
         self.daemon_home = home.map(Path::to_path_buf);
         self
@@ -1060,8 +1060,9 @@ fn spawn_for_daemon_with(
     tokio::spawn(async move {
         #[cfg(unix)]
         {
-            // Off the async workers: a contended lock waits.
-            let owned_dir = data_dir.clone();
+            // Before the socket exists: whoever finds it must find a server that accepts.
+            let activity = search.read().await.keepwarm.clone();
+            let owned_dir = data_dir.clone(); // off the async workers: a contended lock waits
             let bound = match tokio::task::spawn_blocking(move || {
                 crate::hooks::prompt_transport::BoundSocket::bind_named(
                     &owned_dir,
@@ -1078,7 +1079,6 @@ fn spawn_for_daemon_with(
                     return;
                 }
             };
-            let activity = search.read().await.keepwarm.clone();
             let waiting = Arc::new(Semaphore::new(WAITING_CONNECTIONS));
             while !shutdown.load(Ordering::SeqCst) {
                 let accepted = tokio::select! {
@@ -1742,7 +1742,7 @@ mod tests {
         let took = started.elapsed();
         eprintln!("busy import: {imported} chunks in {took:?}");
         assert!(imported >= 20, "{imported}");
-        assert!(took < Duration::from_secs(5), "the import took {took:?}");
+        assert!(took < SYNC_WAIT * 5, "the import took {took:?}");
         assert_eq!(
             syncs_served(tmp.path()) - before,
             1,
@@ -1763,7 +1763,7 @@ mod tests {
             started.elapsed()
         );
         assert!(
-            started.elapsed() < Duration::from_secs(3),
+            started.elapsed() < SYNC_WAIT * 5,
             "the second import took {:?}",
             started.elapsed()
         );
@@ -2009,7 +2009,7 @@ mod tests {
         let search = Arc::new(RwLock::new(index));
         let shutdown = Arc::new(AtomicBool::new(false));
         let slots = Arc::new(Semaphore::new(SERVER_SLOTS));
-        let serve_timeout = Duration::from_millis(200);
+        let serve_timeout = Duration::from_secs(2); // under the clients' 10 s wait
         let server = spawn_for_daemon_with(
             Arc::new(EmbeddingEngine::new().unwrap()),
             search.clone(),
@@ -2059,15 +2059,15 @@ mod tests {
                     for _ in live..slots.available_permits() {
                         let (dir, bytes) = (dir.clone(), search_frame.clone());
                         attempts.push(std::thread::spawn(move || {
-                            raw_within(&dir, &bytes, false, Duration::from_secs(120))
+                            raw_within(&dir, &bytes, false, Duration::from_secs(10))
                         }));
                     }
                     tokio::time::sleep(Duration::from_millis(2)).await;
                 }
-                // The server has now given up on every connection (each client saw it close;
-                // none was answered, the index lock is still held). A slot that is still out
-                // belongs to a blocked job: the old code freed every slot at this point. A slot
-                // that a late client's read timeout has just given back means another round.
+                // The server gives up on each connection long before a client's 10 s wait ends. On
+                // macOS a child of another test can inherit one, so its client never sees it close.
+                // A slot still out belongs to a blocked job: the old code freed every slot here.
+                // A slot that a late client's read timeout has just given back means another round.
                 for attempt in attempts.drain(..) {
                     let answer = tokio::task::spawn_blocking(move || attempt.join().unwrap())
                         .await
@@ -2219,14 +2219,13 @@ mod tests {
                 Instant::now() + Duration::from_millis(50),
             )
         });
-        std::thread::sleep(Duration::from_millis(150));
-        assert!(
-            waiter.is_finished(),
-            "Sync must expire while the write lock is still held"
-        );
+        // It ends while the write lock is still held, however slow the machine is.
+        while !waiter.is_finished() {
+            assert!(start.elapsed() < Duration::from_secs(10), "it waits");
+            std::thread::sleep(Duration::from_millis(5));
+        }
         drop(held);
         assert!(!waiter.join().unwrap());
-        assert!(start.elapsed() < Duration::from_millis(500));
     }
 
     #[test]

@@ -23,10 +23,10 @@ use super::{
     cli::PaneArgs,
     herdr_events,
     paths::Paths,
+    pid_file::PidFile,
     send,
     sleep_log::{Asked, Decision, Journal, Probe},
-    wake,
-    watch::{self, PidFile},
+    wake, watch,
 };
 use crossterm::{
     event::{
@@ -981,8 +981,8 @@ pub fn run(paths: Paths, args: &PaneArgs) -> anyhow::Result<()> {
                 why = "vendor transcript changed".into();
                 break;
             }
-            if let Some(path) = &pid_file.path {
-                watch::touch(path);
+            if let Some(record) = &pid_file.record {
+                record.beat();
             }
             let seen = tail.look(transcript.as_deref());
             if let Some(said) = seen.cause() {
@@ -1959,21 +1959,7 @@ mod tests {
     }
     #[test]
     fn a_resting_pane_keeps_its_pid_file_fresh() {
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("s.json");
-        std::fs::write(&file, "{}").unwrap();
-        let old = SystemTime::now() - Duration::from_secs(3600);
-        std::fs::File::options()
-            .write(true)
-            .open(&file)
-            .unwrap()
-            .set_modified(old)
-            .unwrap();
-        watch::touch(&file);
-        let age = SystemTime::now()
-            .duration_since(std::fs::metadata(&file).unwrap().modified().unwrap())
-            .unwrap();
-        assert!(age < Duration::from_secs(5), "{age:?}");
+        // What one beat does is tested with the record (`pid_file.rs`).
         // Often enough that nothing reading the file's age takes it for dead: the ordinary
         // heartbeat stops at 120 s.
         assert!(BEAT * 4 < Duration::from_secs(120));

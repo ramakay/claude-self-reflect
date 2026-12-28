@@ -374,13 +374,13 @@ fn prepare_in_snapshot(conn: &Connection, schema: &str, dangling: &[i64]) -> Res
 
 fn rebuild(conn: &Connection) -> Result<()> {
     conn.execute_batch("SAVEPOINT csr_fts_repair_rebuild")?;
-    match conn.execute("INSERT INTO chunks_fts(chunks_fts) VALUES ('rebuild')", []) {
-        Ok(_) => conn.execute_batch("RELEASE csr_fts_repair_rebuild")?,
+    match super::rebuild_chunks_fts(conn) {
+        Ok(()) => conn.execute_batch("RELEASE csr_fts_repair_rebuild")?,
         Err(error) => {
             let _ = conn.execute_batch(
                 "ROLLBACK TO csr_fts_repair_rebuild; RELEASE csr_fts_repair_rebuild",
             );
-            return Err(error.into());
+            return Err(error);
         }
     }
     Ok(())

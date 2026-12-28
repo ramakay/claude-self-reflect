@@ -309,17 +309,20 @@ fn all_five_pools_read_left_and_json_stays_unchanged() {
         "at": NOW - 10.,
         "groups": [
             {"name": "Claude and GPT models", "buckets": [{"window": "weekly", "left": 0.82, "resets": NOW + 86_400.}]},
-            {"name": "Gemini Models", "buckets": [{"window": "weekly", "left": 0.88, "resets": NOW + 86_400.}]}
+            {"name": "Gemini Models", "buckets": [
+                {"window": "weekly", "left": 0.3079, "resets": NOW + 86_400.},
+                {"window": "5h", "left": 0.9937, "resets": NOW + 3600.}]}
         ]
     });
     std::fs::write(dir.path().join("agy-usage.json"), agy.to_string()).unwrap();
     let api = lanes(23.80, 0.);
     let c = read(dir.path(), Some(api.path()), None);
     assert!(c.line().as_deref() == Some(
-            "Left: Claude plan 92% · agy Claude/GPT 82% · agy Gemini 88% · Codex 31% · API $23.80"
+            "Left: Claude plan 92% · agy Claude/GPT 82% · agy Gemini 31% wk · 99% 5h · Codex 31% · API $23.80"
         ), "room capacity display");
     assert!(
-        c.pane_line().as_deref() == Some("Left: plan 92 · agyC 82 · agyG 88 · Cx 31 · API $23.80"),
+        c.pane_line().as_deref()
+            == Some("Left: plan 92 · agyC 82 · agyG wk31/5h99 · Cx 31 · API $23.80"),
         "room capacity display"
     );
     let json = serde_json::to_value(c).unwrap();
@@ -331,6 +334,21 @@ fn all_five_pools_read_left_and_json_stays_unchanged() {
         .collect();
     keys.sort_unstable();
     assert!(keys == ["agy", "api", "plan"], "room capacity display");
+}
+
+#[test]
+fn only_the_current_five_hour_bucket_still_produces_a_capacity_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let agy = serde_json::json!({"at": NOW, "groups": [{
+        "name": "Gemini Models", "buckets": [
+            {"window": "weekly", "left": 0.3079, "resets": NOW},
+            {"window": "5h", "left": 0.9937, "resets": NOW + 60.}
+        ]
+    }]});
+    std::fs::write(dir.path().join("agy-usage.json"), agy.to_string()).unwrap();
+    let c = read(dir.path(), None, None);
+    assert!(c.line().unwrap().contains("agy Gemini 99% 5h · Codex"));
+    assert!(c.pane_line().unwrap().contains("agyG 5h99 · Cx"));
 }
 
 #[test]

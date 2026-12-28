@@ -77,10 +77,8 @@ pub(crate) fn loop_steps(
     // Resolve the parent but keep SQLite's no-follow check on the database.
     let parent = path.parent().context("agy transcript has no parent")?;
     let name = path.file_name().context("agy transcript has no filename")?;
-    let db = Connection::open_with_flags(
-        parent.canonicalize()?.join(name),
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    )?;
+    let path = parent.canonicalize()?.join(name);
+    let db = open(&path, OpenFlags::SQLITE_OPEN_NOFOLLOW)?;
     db.busy_timeout(std::time::Duration::from_millis(50))?;
     let mut stmt = db.prepare(
         "select idx, step_payload from steps where step_type=15
@@ -137,6 +135,8 @@ fn enrolled(keep: &Path, id: &str) -> bool {
     if !scope::is_enabled(keep) {
         return false;
     }
+    #[cfg(test)]
+    note_policy_open();
     Connection::open_with_flags(store::default_path(keep), OpenFlags::SQLITE_OPEN_READ_ONLY)
         .ok()
         .and_then(|db| {
@@ -185,17 +185,21 @@ pub(crate) fn indexed(db: &Storage, projects: &Path, workspace: &Path) -> Result
         return Ok(false);
     }
     for path in workspace.ancestors().take_while(|p| p.parent().is_some()) {
-        let root = path.to_string_lossy();
-        let folder = projects.join(root.replace('/', "-"));
-        let prefix = format!("{}/", folder.display());
-        let hit=db.with_connection(|con|Ok(con.query_row(
-            "select exists(select 1 from code_nodes where repo_root=?1) or exists(select 1 from import_state where file_path>=?2 and file_path<?3)",
-            rusqlite::params![root,prefix,format!("{}0",folder.display())],|row|row.get::<_,bool>(0))?))?;
+        let hit = db.with_connection(|con| indexed_ancestor(con, projects, path))?;
         if hit {
             return Ok(true);
         }
     }
     Ok(false)
+}
+
+pub(super) fn indexed_ancestor(con: &Connection, projects: &Path, path: &Path) -> Result<bool> {
+    let root = path.to_string_lossy();
+    let folder = projects.join(root.replace('/', "-"));
+    let prefix = format!("{}/", folder.display());
+    Ok(con.prepare_cached(
+        "select exists(select 1 from code_nodes where repo_root=?1) or exists(select 1 from import_state where file_path>=?2 and file_path<?3)",
+    )?.query_row(rusqlite::params![root,prefix,format!("{}0",folder.display())], |row| row.get::<_,bool>(0))?)
 }
 
 struct Session {
@@ -242,8 +246,32 @@ fn decode(kind: i64, payload: &[u8], sanitizer: &mut RowSanitizer) -> Decoded {
     }
 }
 
+/// Even a read-only open makes a `-wal` and a `-shm` beside a closed database. The watcher
+/// sees them and reads the session again, without end. A database in WAL mode (bytes 18 and
+/// 19 are 2) without a `-wal` is open nowhere, so SQLite can take it as it lies. A write that
+/// starts meanwhile is a new event.
+fn open(path: &Path, more: OpenFlags) -> Result<Connection> {
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | more;
+    if !path.with_extension("db-wal").exists() {
+        let mut head = [0; 20];
+        fs::File::open(path).and_then(|mut f| std::io::Read::read_exact(&mut f, &mut head))?;
+        let url = reqwest::Url::from_file_path(path);
+        if let (Ok(mut url), [2, 2]) = (url, &head[18..]) {
+            url.set_query(Some("immutable=1"));
+            let flags = flags | OpenFlags::SQLITE_OPEN_URI;
+            return Ok(Connection::open_with_flags(url.as_str(), flags)?);
+        }
+    }
+    Ok(Connection::open_with_flags(path, flags)?)
+}
+
 fn read(path: &Path, allowed: impl FnOnce(&Path) -> Result<bool>) -> Result<Option<Session>> {
-    let mut db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    #[cfg(test)]
+    POLICY_IO.with(|c| {
+        let (opens, reads) = c.get();
+        c.set((opens, reads + 1));
+    });
+    let mut db = open(path, OpenFlags::empty())?;
     db.busy_timeout(std::time::Duration::from_millis(150))?;
     let tx = db.transaction()?;
     let meta: Vec<u8> = tx.query_row(
@@ -290,6 +318,19 @@ fn read(path: &Path, allowed: impl FnOnce(&Path) -> Result<bool>) -> Result<Opti
         }
     }
     Ok(Some(session))
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static POLICY_IO: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+#[cfg(test)]
+pub(super) fn note_policy_open() {
+    POLICY_IO.with(|c| {
+        let (opens, reads) = c.get();
+        c.set((opens + 1, reads));
+    });
 }
 
 pub(super) fn pane_rows(path: &Path, keep: &Path) -> Result<Vec<Value>> {
@@ -364,12 +405,12 @@ fn mirror(
                 // matches and falls before the new tail, its frame can be kept.
                 if previous.rows.len() <= reusable && previous.rows.len() <= session.mutable_from {
                     start = previous.rows.len();
-                    prefix = Some((file, &snapshot.saved.end));
+                    prefix = Some((file, &snapshot.saved.end, &snapshot.saved.end));
                 } else if previous.mutable_from <= reusable
                     && previous.mutable_from <= session.mutable_from
                 {
                     start = previous.mutable_from;
-                    prefix = Some((file, &snapshot.stable));
+                    prefix = Some((file, &snapshot.stable, &snapshot.saved.end));
                 }
             }
         }
@@ -404,7 +445,11 @@ pub(super) fn capture(engine: &Engine, path: &Path, prior: &mut Option<Cursor>) 
         .context("invalid agy path")?;
     let storage = engine.storage();
     let keep = engine.data_dir().join("csr-companion");
-    let result = read(path, |_| Ok(true));
+    // The reader's own conversation belongs to agy, not to CSR's session library. Refuse it from
+    // the workspace envelope before decoding any of its session text or writing a mirror.
+    let result = read(path, |workspace| {
+        Ok(!scope::is_neon_workspace(&keep, workspace))
+    });
     let session = match result {
         Ok(Some(session)) => session,
         Ok(None) => return Ok(false),
@@ -462,9 +507,9 @@ pub(super) fn capture(engine: &Engine, path: &Path, prior: &mut Option<Cursor>) 
     {
         let project = session
             .workspace
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("_unscoped");
+            .to_str()
+            .and_then(crate::search::cross_project::resolve_project_from_cwd)
+            .unwrap_or_else(|| "_unscoped".to_string());
         let previous = prior
             .as_ref()
             .filter(|old| old.session.workspace == session.workspace)
@@ -474,7 +519,7 @@ pub(super) fn capture(engine: &Engine, path: &Path, prior: &mut Option<Cursor>) 
             engine,
             path,
             &sid,
-            project,
+            &project,
             &session.rows,
             session.mutable_from,
             previous,

@@ -27,7 +27,7 @@ use super::{read_watermark, verify_files};
 use crate::storage::Storage;
 
 /// How long the previous generation is kept after the current one began
-/// serving (wall time, scaled by the soak clock like the hourly verify).
+/// serving (wall time, scaled by the soak clock like the periodic verify).
 pub const PREVIOUS_GRACE_SECS: i64 = 3600;
 
 /// What one [`sweep`] removed.

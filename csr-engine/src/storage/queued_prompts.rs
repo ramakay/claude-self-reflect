@@ -122,6 +122,7 @@ impl super::Storage {
                     ],
                 )?;
             }
+            super::sidechain_provenance::drain_import(tx, &write.conversation_id)?;
             Ok(true)
         })
     }

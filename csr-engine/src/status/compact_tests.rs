@@ -115,7 +115,7 @@ fn compact_status_reads_provenance_from_the_daemon_row_and_prints_the_same_line(
     assert!(!format_compact(&before, 0).contains("prov "));
 
     let storage = Storage::open(&db_path).unwrap();
-    refresh_provenance_cache(&storage).unwrap();
+    refresh_provenance_cache(&storage, &storage).unwrap();
     assert!(storage
         .get_meta(PROVENANCE_CACHE_META_KEY)
         .unwrap()

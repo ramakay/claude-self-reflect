@@ -1,5 +1,5 @@
 //! Four cached flash frames and a one-second cooldown shared by the whole pane.
-use super::super::bridge_view::{children, BridgeLane, BridgeRow, BridgeSnapshot};
+use super::super::bridge_view::{children, BridgeLane, BridgeNode, BridgeRow, BridgeSnapshot};
 use super::super::render::{
     bridge_card, bridge_section,
     instrument::{Composition, DRILL_LINE},
@@ -94,6 +94,8 @@ fn path_point(path: [Point; 4], fraction: f32) -> Point {
 struct Events {
     incoming: Option<BridgeRow>,
     lanes: Vec<BridgeLane>,
+    /// The other sessions it came from: this pane's own turns are no news to its reader.
+    from: Vec<String>,
 }
 
 impl Events {
@@ -109,16 +111,29 @@ impl Events {
                 .as_ref()
                 .is_none_or(|p| p.id != r.id && p.observed_at <= r.observed_at)
         }) {
+            self.from.push(row.origin_session.clone());
             self.incoming = Some(row);
         }
         let joining = !scene.shows_nodes();
         for node in &bridge.card.nodes {
-            let old = scene.bridge.card.nodes.iter().find(|n| n.lane == node.lane);
+            // The same node, not only one of its lane: two Codex sessions are two nodes, and the
+            // second compared with the first looked new at every draw. Neon is one node, whichever
+            // sessions it reads.
+            let same = |n: &&BridgeNode| {
+                n.lane == node.lane
+                    && (n.lane == BridgeLane::Neon
+                        || n.sessions.is_empty() && node.sessions.is_empty()
+                        || n.sessions.iter().any(|sid| node.sessions.contains(sid)))
+            };
+            let old = scene.bridge.card.nodes.iter().find(same);
             let appeared = joining
                 && node.lane != BridgeLane::Neon
                 && old.is_none_or(|n| node.sessions.iter().any(|sid| !n.sessions.contains(sid)));
             let active = node.event_id.is_some()
                 && old.and_then(|n| n.event_id.as_ref()) != node.event_id.as_ref();
+            if (appeared || active) && !node.is_self {
+                self.from.extend(node.sessions.iter().cloned());
+            }
             if (appeared || active) && !self.lanes.contains(&node.lane) {
                 self.lanes.push(node.lane);
             }
@@ -132,6 +147,8 @@ struct Flight {
     overlays: Vec<Placement>,
     path: Option<[Point; 4]>,
     rings: Vec<Point>,
+    #[cfg_attr(not(feature = "rune-native"), allow(dead_code))]
+    from: Vec<String>,
     radius: f32,
     color: [u8; 4],
     cell: (u32, u32),
@@ -226,6 +243,30 @@ impl Arrival {
 }
 
 impl Pane {
+    /// Repaint a read-only native navigation from the most recent complete room/session frame.
+    /// Do not advance the data gate; the next ordinary refresh still observes new data.
+    #[cfg(feature = "rune-native")]
+    pub fn native_navigation_frame(&mut self, cols: usize, rows: usize) -> Option<Vec<String>> {
+        if !self.native || self.view != "main" || self.popup.is_some() {
+            return None;
+        }
+        let (sid, root, size, composition) = self.native_navigation.as_ref()?;
+        if sid != &self.sid || root != &self.root || *size != (cols, rows) {
+            return None;
+        }
+        if composition.bridge.enabled != crate::bridge::scope::is_enabled(&self.paths.keep) {
+            return None;
+        }
+        let composition = composition.clone();
+        self.placed.clear();
+        self.hits.clear();
+        self.surface = None;
+        self.arrival.clear_view();
+        self.arrival.scene = None;
+        let offer = self.bridge_offer.clone();
+        Some(self.bridge_frame(&composition, offer, cols, rows))
+    }
+
     pub(super) fn set_bridge_keys(&mut self, bridge: &BridgeSnapshot) {
         self.waiting = bridge
             .card
@@ -276,6 +317,12 @@ impl Pane {
             .flight
             .as_ref()
             .map_or(&[], |f| f.overlays.as_slice())
+    }
+
+    /// Whose arrival is on show now: the other sessions a face rings in its own way.
+    #[cfg(feature = "rune-native")]
+    pub fn arrival_from(&self) -> &[String] {
+        self.arrival.flight.as_ref().map_or(&[], |f| &f.from)
     }
 
     pub fn bridge_bands(&self) -> bool {
@@ -371,6 +418,7 @@ impl Pane {
             overlays: Vec::new(),
             path,
             rings,
+            from: events.from,
             radius: 6. * scale,
             color: self.theme.tokens().asked,
             cell: scene.cell,

@@ -22,6 +22,9 @@ use csr_engine::storage::Storage;
 
 struct ChildGuard(std::process::Child);
 
+#[path = "support/bridge_goal_declarations.rs"]
+mod goal_declarations;
+
 #[path = "support/lead_handoff.rs"]
 mod lead_handoff;
 

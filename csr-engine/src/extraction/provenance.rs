@@ -171,13 +171,17 @@ pub const LEARNT_SENTINEL: &str = "[[CSR:LEARNT]]";
 /// re-imported as new user or assistant observations.
 pub const BRIDGE_SENTINEL: &str = "[[CSR:BRIDGE]]";
 
+/// Marks memory injected in a host-owned developer or system message.
+pub const HOST_MEMORY_SENTINEL: &str = "[[CSR:HOST-MEMORY]]";
+
 /// Every machine-owned sentinel whose presence rejects the text outright.
-pub(crate) const MACHINE_SENTINELS: [&str; 6] = [
+pub(crate) const MACHINE_SENTINELS: [&str; 7] = [
     RECAP_SENTINEL,
     DREAM_SENTINEL,
     LESSONS_SENTINEL,
     LEARNT_SENTINEL,
     BRIDGE_SENTINEL,
+    HOST_MEMORY_SENTINEL,
     crate::transcript::receipt::SENTINEL,
 ];
 

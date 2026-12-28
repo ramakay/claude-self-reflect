@@ -1,0 +1,67 @@
+name: Stage release assets
+description: Download and verify the platform archives and npm package for this run
+inputs:
+  version:
+    description: Package version produced by the release plan
+    required: true
+runs:
+  using: composite
+  steps:
+    - uses: actions/download-artifact@v4
+      with:
+        pattern: release-binary-*
+        path: release-assets
+        merge-multiple: true
+    - uses: actions/download-artifact@v4
+      with:
+        name: npm-package
+        path: release-assets
+    - name: Verify checksums and archive layout
+      shell: bash
+      working-directory: release-assets
+      env:
+        VERSION: ${{ inputs.version }}
+      run: |
+        set -euo pipefail
+        targets=(aarch64-apple-darwin x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu)
+        archives=(*.tar.gz)
+        if [[ ${#archives[@]} != ${#targets[@]} ]]; then
+          echo '::error::Unexpected number of platform archives'
+          exit 1
+        fi
+        : > checksums.txt
+        for target in "${targets[@]}"; do
+          archive="csr-engine-${target}.tar.gz"
+          checksum=$(cat "checksums-${target}.txt")
+          hash=${checksum%% *}
+          if [[ ! "$hash" =~ ^[0-9a-f]{64}$ || "$checksum" != "$hash  $archive" ]]; then
+            echo "::error::Invalid checksum entry for ${archive}"
+            exit 1
+          fi
+          printf '%s\n' "$checksum" >> checksums.txt
+        done
+        shasum -a 256 -c checksums.txt
+
+        extracted=$(mktemp -d)
+        trap 'rm -rf "$extracted"' EXIT
+        expected=$(printf '%s\n' csr-engine LICENSE NOTICE THIRD_PARTY_LICENSES.txt | LC_ALL=C sort)
+        for target in "${targets[@]}"; do
+          archive="csr-engine-${target}.tar.gz"
+          listing=$(tar -tzf "$archive" | LC_ALL=C sort)
+          if [[ "$listing" != "$expected" ]]; then
+            echo "::error::Unexpected archive layout in ${archive}"
+            exit 1
+          fi
+          mkdir "$extracted/$target"
+          tar -xzf "$archive" -C "$extracted/$target"
+          [[ -f "$extracted/$target/csr-engine" && -x "$extracted/$target/csr-engine" ]]
+        done
+
+        npm_archive="claude-self-reflect-${VERSION}.tgz"
+        listing=$(tar -tzf "$npm_archive")
+        for member in package/package.json package/LICENSE package/NOTICE package/THIRD_PARTY_LICENSES.txt package/installer/postinstall.js; do
+          if ! grep -Fxq "$member" <<< "$listing"; then
+            echo "::error::${member} missing from ${npm_archive}"
+            exit 1
+          fi
+        done

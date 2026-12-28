@@ -214,11 +214,15 @@ pub struct Limit {
     /// The vendor's meter has no current reading: `used` means nothing and is drawn as "?",
     /// never as 0 (vendor_meter.rs).
     pub unknown: bool,
+    /// Why there is no reading, when CSR knows: "signed out" (agy_login.rs).
+    pub why: String,
 }
 
-/// What a column says of itself: its percent, or "unknown".
+/// What a column says of itself: its percent, why there is none, or "unknown".
 pub fn used_text(l: &Limit) -> String {
-    if l.unknown {
+    if l.unknown && !l.why.is_empty() {
+        l.why.clone()
+    } else if l.unknown {
         "unknown".into()
     } else {
         format!("{:.0}%", l.used.round())
@@ -349,6 +353,21 @@ pub fn limits(c: &Composition) -> Vec<Limit> {
             ));
         }
     }
+    // One sign-in serves all of agy's groups, so the first one says how to put it right.
+    let login = array(&c.figure["agy_login"]);
+    if let [why, fix] = login.iter().map(string).collect::<Vec<_>>()[..] {
+        let unread = out
+            .iter_mut()
+            .filter(|l| l.unknown && l.group.starts_with("agy"));
+        for (i, limit) in unread.enumerate() {
+            limit.why = why.to_owned();
+            limit.line = if i == 0 {
+                format!("Gemini: {why} · {fix}")
+            } else {
+                String::new()
+            };
+        }
+    }
     out
 }
 
@@ -380,6 +399,11 @@ fn claude_limits(c: &Composition) -> Vec<Limit> {
         .or_else(|| g["outlook"]["at"].as_f64())
         .or_else(|| g["ctx"]["at"].as_f64())
         .filter(|t| *t > 0.);
+    // A window read apart from the others carries its own time in the quota.
+    let own_at = |code: &serde_json::Value| {
+        let quota = array(&g["quotas"]).iter().find(|q| q["code"] == *code)?;
+        quota["at"].as_f64().filter(|t| *t > 0.)
+    };
     if let Some(windows) = g["outlook"]["windows"].as_array() {
         return windows
             .iter()
@@ -392,9 +416,8 @@ fn claude_limits(c: &Composition) -> Vec<Limit> {
                 line: string(&w["line"]).to_owned(),
                 group: "Claude".into(),
                 label: string(&w["name"]).to_owned(),
-                parts: vec![],
-                at: w["at"].as_f64().filter(|t| *t > 0.).or(claude_at),
-                unknown: false,
+                at: own_at(&w["code"]).or(claude_at),
+                ..Limit::default()
             })
             .collect();
     }
@@ -421,13 +444,11 @@ fn claude_limits(c: &Composition) -> Vec<Limit> {
                 name: name.to_owned(),
                 used,
                 sev: sev_for(used),
-                tick: None,
                 line: format!("{}% used{left}", used.round() as i64),
                 group: "Claude".into(),
                 label: name.to_owned(),
-                parts: vec![],
                 at: q["at"].as_f64().filter(|t| *t > 0.).or(claude_at),
-                unknown: false,
+                ..Limit::default()
             }
         })
         .collect()
@@ -491,7 +512,7 @@ pub(super) fn csr_parts_for_session(
             Some(share / 100.),
         ));
     }
-    if claude && out.is_empty() && c.csr_cost.uses.is_object() {
+    if out.is_empty() && c.csr_cost.uses.is_object() {
         // Nothing measured for the session yet: the row still opens what Self-Reflect used.
         out.push(("→".into(), "What it used, by role".into(), None));
     }
@@ -836,6 +857,8 @@ pub fn herdr_pane_live(paths: &super::paths::Paths, sid: &str) -> bool {
 
 /// The keys only `--json --cards` adds. Plain `--json` is the summary and `schema`.
 pub const CARD_KEYS: [&str; 5] = ["cards", "csr_row", "context", "herdr_pane_live", "csr_use"];
+/// And, for a Codex session only, its compactor's state (`codex_compact::view`).
+pub const CODEX_COMPACT: &str = "codex_compact";
 
 /// What the contract adds to `--json`.
 #[derive(Debug, Serialize)]
@@ -851,6 +874,9 @@ pub struct Contract {
     /// "What Self-Reflect used": the Self-Reflect row's tap-through as data (csr_use.rs).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub csr_use: Option<serde_json::Value>,
+    /// A Codex session's compactor, its actions with it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub codex_compact: Option<serde_json::Value>,
 }
 
 /// The contract for a composition.
@@ -862,6 +888,7 @@ pub fn contract(c: &Composition) -> Contract {
         context: context(c),
         herdr_pane_live: None,
         csr_use: None,
+        codex_compact: None,
     }
 }
 
@@ -888,6 +915,11 @@ pub fn pane_json(
         let mut out = contract(&composition);
         out.herdr_pane_live = Some(herdr_pane_live(paths, sid));
         out.csr_use = Some(super::csr_use::data(&composition));
+        let compact = super::codex_compact::view(paths, sid, now);
+        if compact.is_object() {
+            out.cards.push(super::codex_compact::card(&compact));
+            out.codex_compact = Some(compact);
+        }
         Some(out)
     });
     let opened;

@@ -10,6 +10,27 @@ use crate::companion::render::{
 };
 use serde_json::{json, Value};
 
+fn usage_head(c: &Composition) -> Option<contract::UsageHead> {
+    if super::limits_chart::stale_week(c) {
+        return Some(contract::UsageHead {
+            lines: Vec::new(),
+            direction: "Only fresh readings show a forecast.".into(),
+            direction_sev: "quiet".into(),
+            sev: "quiet".into(),
+            claude_models: None,
+        });
+    }
+    contract::usage_head(c)
+}
+
+fn headline(c: &Composition) -> Option<(String, String)> {
+    if super::limits_chart::stale_week(c) {
+        None
+    } else {
+        contract::headline(c)
+    }
+}
+
 pub(super) struct HeadPlan {
     pub(super) lines: Vec<(String, String)>,
     pub(super) dir_lines: Vec<String>,
@@ -31,7 +52,7 @@ pub(super) fn plan_head(
     c: &Composition,
     t: &Tokens,
 ) -> (Vec<String>, String, Option<HeadPlan>) {
-    if let Some(uh) = contract::usage_head(c) {
+    if let Some(uh) = usage_head(c) {
         let st = sans(theme::row_body_size(), t.bold);
         let mut dir_lines = f.wrap(&uh.direction, st, IW);
         // The advice for a plan under its floor (`bridge::capacity`) names where Claude work can
@@ -59,7 +80,7 @@ pub(super) fn plan_head(
             }),
         );
     }
-    match contract::headline(c) {
+    match headline(c) {
         Some((text, sev)) => (
             f.wrap(&text, dash_heading(t), IW)
                 .into_iter()
@@ -251,6 +272,15 @@ pub(super) fn with_layout(mut figure: Value, rings: &Value, data: &Value) -> Val
     if figure["ctx"].is_object() && native_window.as_f64().is_some_and(|w| w > 0.) {
         figure["ctx"]["window"] = native_window.clone();
     }
+    // When Claude's windows were read: this session's, else the account's, as `gauges` picks
+    // them. Whole minutes: the figure is part of the draw key.
+    let own = data["claude_fields"]["rate_limits"]
+        .as_object()
+        .is_some_and(|rates| !rates.is_empty());
+    let read = &data[if own { "claude_at" } else { "limits_at" }];
+    if let Some(at) = read.as_f64().filter(|at| *at > 0.) {
+        figure["at"] = json!((at / 60.).floor() * 60.);
+    }
     figure
 }
 
@@ -405,17 +435,22 @@ pub(super) fn vendor_rows(c: &Composition) -> Option<Vec<String>> {
         return None;
     }
     // The limit warning is every vendor's (forecast.rs `headline` or `forecast_head`), in a Codex or agy session too.
-    let mut rows: Vec<String> = if let Some(uh) = contract::usage_head(c) {
+    let mut rows: Vec<String> = if let Some(uh) = usage_head(c) {
         let mut out = vec![uh.direction];
         out.extend(uh.lines.into_iter().map(|l| l.text));
         out
     } else {
-        contract::headline(c).map(|h| h.0).into_iter().collect()
+        headline(c).map(|h| h.0).into_iter().collect()
     };
     rows.push("Context and compaction are available in Claude sessions.".to_string());
     rows.extend(api_text(c));
-    rows.extend(home_meters::text_lines(c.bridge.card.weekly, None, c.now));
-    rows.extend(super::limits_chart::text_lines(&c.figure, c.now));
+    rows.extend(home_meters::text_lines(
+        c.bridge.card.weekly,
+        c.bridge.card.gemini(),
+        None,
+        c.now,
+    ));
+    rows.extend(super::limits_chart::text_lines(c));
     if rows.iter().any(|l| l.contains('*')) {
         rows.push(super::dashboard::FOOTNOTE.to_owned());
     }
@@ -441,7 +476,7 @@ pub(super) fn draw_vendor(
     let mut cap_y = y + P + theme::row_title_line() + S2;
     let cap_st = sans(theme::row_caption_size(), t.regular);
     // The limit warning is every vendor's (forecast.rs `headline` or `forecast_head`), here as on Claude's page.
-    if let Some(uh) = contract::usage_head(data) {
+    if let Some(uh) = usage_head(data) {
         let dir_st = sans(theme::row_caption_size(), t.bold);
         let dir_ink = if uh.direction_sev == "ok" {
             t.ink
@@ -474,7 +509,7 @@ pub(super) fn draw_vendor(
             cap_y += theme::row_caption_line();
         }
         cap_y += S2;
-    } else if let Some((text, sev)) = contract::headline(data) {
+    } else if let Some((text, sev)) = headline(data) {
         single(
             c,
             f,
@@ -532,7 +567,11 @@ pub(super) fn draw_vendor(
     let plotted = n > 0 && avail - home_meters::min_height(None) >= least;
     let meters_h = if plotted {
         home_meters::min_height(None)
-            .max(avail * 0.4)
+            .max(if super::material() {
+                (avail * 0.46).min(198.)
+            } else {
+                avail * 0.4
+            })
             .min(avail - least)
     } else {
         avail
@@ -541,6 +580,7 @@ pub(super) fn draw_vendor(
         c,
         f,
         data.bridge.card.weekly,
+        data.bridge.card.gemini(),
         None,
         data.now,
         [IX, meters_y, IW, meters_h],
@@ -598,12 +638,12 @@ pub(super) fn rows(c: &Composition, cols: usize, open: Open, show_figure: bool) 
     // The card's words, in the card's order: the direction (the pace lines are the vendor rows
     // below, as the columns' marks are on the card), API lanes, the figure's facts, the vendors,
     // the rings, Needs you and the one footnote.
-    let mut lines = if let Some(uh) = contract::usage_head(c) {
+    let mut lines = if let Some(uh) = usage_head(c) {
         let mut out = wrap(&uh.direction);
         out.extend(uh.claude_models.iter().flat_map(|line| wrap(line)));
         out
     } else {
-        contract::headline(c).map_or_else(Vec::new, |(s, _)| wrap(&s))
+        headline(c).map_or_else(Vec::new, |(s, _)| wrap(&s))
     };
     for row in api_text(c) {
         lines.extend(wrap(&row));

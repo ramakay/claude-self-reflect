@@ -97,19 +97,38 @@ fn parse_line(line: &str) -> Option<(String, Sample)> {
     ))
 }
 
-/// The last line the file holds for `kind`, read from its end.
-pub(crate) fn last_of(path: &Path, kind: &str) -> Option<Sample> {
+fn tail(path: &Path) -> Option<String> {
     use std::io::{Read, Seek, SeekFrom};
     let mut file = std::fs::File::open(path).ok()?;
     let len = file.metadata().ok()?.len();
     file.seek(SeekFrom::Start(len.saturating_sub(TAIL))).ok()?;
     let mut text = String::new();
     file.read_to_string(&mut text).ok()?;
-    text.lines()
+    Some(text)
+}
+
+/// The last line the file holds for `kind`, read from its end.
+pub(crate) fn last_of(path: &Path, kind: &str) -> Option<Sample> {
+    tail(path)?
+        .lines()
         .rev()
         .filter_map(parse_line)
         .find(|(k, _)| k == kind)
         .map(|(_, s)| s)
+}
+
+/// A page may need several missing windows. Read the same tail once and keep the
+/// newest line for each kind, with the same bounds and ordering as `last_of`.
+pub(crate) fn last_by_kind(path: &Path) -> std::rc::Rc<HashMap<String, Sample>> {
+    super::memo::parsed(path, "latest quota tail", |path| {
+        let mut latest = HashMap::new();
+        if let Some(text) = tail(path) {
+            for (kind, sample) in text.lines().rev().filter_map(parse_line) {
+                latest.entry(kind).or_insert(sample);
+            }
+        }
+        latest
+    })
 }
 
 /// What each process last wrote or saw per file and window, so a steady reading costs no file
@@ -122,9 +141,9 @@ pub(super) fn should_record(at: f64, last_at: f64, same: bool) -> bool {
 }
 
 /// Append the readings of `rate_limits` (the masthead's `{five_hour: {used_percentage,
-/// resets_at}}` shape) taken at `at`. A window without both a percentage and a reset time is
-/// skipped. A reading equal to the window's last line, or too soon after it to say more, is not
-/// written.
+/// resets_at}}` shape) taken at `at`, or at the window's own `at` when it carries one. A window
+/// without both a percentage and a reset time is skipped. A reading equal to the window's last
+/// line, or too soon after it to say more, is not written.
 pub fn record(keep: &Path, at: f64, rate_limits: &Value) {
     for (_, kind, _) in WINDOWS {
         let window = &rate_limits[kind];
@@ -136,6 +155,7 @@ pub fn record(keep: &Path, at: f64, rate_limits: &Value) {
         ) else {
             continue;
         };
+        let at = window["at"].as_f64().unwrap_or(at);
         record_one(keep, at, kind, used, resets);
     }
 }
@@ -166,39 +186,52 @@ pub(super) fn record_one(keep: &Path, at: f64, kind: &str, used: f64, resets: f6
     }
 }
 
-/// Every line of the file in the last nine days, by window kind. The parse is kept until the file
-/// changes, so a frame that asks again reads nothing.
-pub(super) fn history(keep: &Path, now: f64) -> Vec<(String, Sample)> {
-    type Hit = (std::time::SystemTime, u64, Vec<(String, Sample)>);
-    static CACHE: LazyLock<Mutex<HashMap<PathBuf, Hit>>> =
-        LazyLock::new(|| Mutex::new(HashMap::new()));
-    let path = keep.join(FILE);
-    let Ok(stat) = std::fs::metadata(&path) else {
-        return vec![];
+/// Readings in the forecast window, with each kind stored once.
+#[derive(Default)]
+struct Kept {
+    kinds: Vec<String>,
+    rows: Vec<(usize, Sample)>,
+}
+/// Every line of the file in the last nine days, by window kind. What was read is kept
+/// (`memo::grown`), so a frame that asks again reads nothing, and after a new line only that one.
+pub(crate) fn history(keep: &Path, now: f64) -> Vec<(String, Sample)> {
+    // Keep enough for any query this UTC day. Rebuild once when the day
+    // changes, including on clock rollback. The exact cutoff still applies below.
+    let day = (now / 86400.).floor();
+    let start = day * 86400. - KEEP_FOR;
+    let take = |kept: &mut Kept, line: &[u8]| {
+        let line = std::str::from_utf8(line).ok().and_then(parse_line);
+        let Some((kind, sample)) = line else {
+            return;
+        };
+        if sample.at <= start {
+            return;
+        }
+        let at = kept.kinds.iter().position(|k| *k == kind);
+        let at = at.unwrap_or_else(|| {
+            kept.kinds.push(kind);
+            kept.kinds.len() - 1
+        });
+        kept.rows.push((at, sample));
     };
-    let Ok(modified) = stat.modified() else {
-        return vec![];
-    };
-    let Ok(mut cache) = CACHE.lock() else {
-        return vec![];
-    };
-    if cache
-        .get(&path)
-        .is_none_or(|hit| hit.0 != modified || hit.1 != stat.len())
-    {
-        let rows = std::fs::read_to_string(&path)
-            .unwrap_or_default()
-            .lines()
-            .filter_map(parse_line)
-            .collect();
-        cache.insert(path.clone(), (modified, stat.len(), rows));
-    }
-    cache[&path]
-        .2
+    let kept = super::memo::grown_in(&keep.join(FILE), "history", day as i64, take);
+    kept.rows
         .iter()
         .filter(|(_, s)| now - s.at < KEEP_FOR)
-        .cloned()
+        .map(|(kind, s)| (kept.kinds[*kind].clone(), *s))
         .collect()
+}
+
+/// The same pace used in the usage lanes, for a Bridge quota reading.
+pub(crate) fn window_forecast(
+    rows: &[(String, Sample)],
+    kind: &str,
+    len: f64,
+    used: f64,
+    resets: f64,
+    now: f64,
+) -> Option<Estimate> {
+    Row::of(rows, kind, kind, kind, len, used, resets, now)?.estimate
 }
 
 /// What the windows' own readings say about where one window ends.
@@ -233,7 +266,7 @@ pub fn estimate(
         return None;
     }
     let elapsed = 1. - left / len;
-    let live = (elapsed >= 0.01 && (seen >= 2 || elapsed >= 0.05)).then(|| used / elapsed);
+    let live = (elapsed >= 0.01 && (seen >= 2 || elapsed >= 0.05)).then_some(used / elapsed);
     let typical = median(peaks);
     let (reach, blended) = match (live, typical) {
         (Some(live), Some(typical)) => {
@@ -246,7 +279,7 @@ pub fn estimate(
     };
     let reach = reach.max(used);
     let runs_out = (reach >= 100. && used < 100.)
-        .then(|| now + (100. - used) / (reach - used) * left)
+        .then_some(now + (100. - used) / (reach - used) * left)
         .filter(|at| *at < resets);
     Some(Estimate {
         at_reset: reach,
@@ -713,6 +746,29 @@ pub(super) fn outlook_with(keep: &Path, rate_limits: &Value, account: &Value, no
     outlook_with_for(keep, rate_limits, account, now, Provider::Claude)
 }
 
+/// A second refresh in the same minute uses the same forecast inputs. Keep a single result for
+/// this thread, and still read capacity and the history stamp on every refresh.
+#[derive(PartialEq)]
+struct OutlookKey {
+    keep: PathBuf,
+    history: Option<super::gate::Stamp>,
+    rates: Value,
+    account: Value,
+    now: f64,
+    viewer: Provider,
+    capacity: crate::bridge::capacity::Capacity,
+}
+
+thread_local! {
+    static OUTLOOK: std::cell::RefCell<Option<(OutlookKey, Value)>> = const {
+        std::cell::RefCell::new(None)
+    };
+}
+#[cfg(test)]
+thread_local! {
+    pub(super) static OUTLOOK_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub(super) fn outlook_with_for(
     keep: &Path,
     rate_limits: &Value,
@@ -720,6 +776,35 @@ pub(super) fn outlook_with_for(
     now: f64,
     viewer: Provider,
 ) -> Value {
+    let key = OutlookKey {
+        keep: keep.to_owned(),
+        history: super::gate::Stamp::of(&keep.join(FILE)),
+        rates: rate_limits.clone(),
+        account: account.clone(),
+        now,
+        viewer,
+        capacity: crate::bridge::capacity::read(None, keep, now),
+    };
+    OUTLOOK.with_borrow_mut(|kept| {
+        if let Some((_, value)) = kept.as_ref().filter(|(old, _)| *old == key) {
+            return value.clone();
+        }
+        let value = build_outlook(keep, rate_limits, account, now, viewer, &key.capacity);
+        *kept = Some((key, value.clone()));
+        value
+    })
+}
+
+fn build_outlook(
+    keep: &Path,
+    rate_limits: &Value,
+    account: &Value,
+    now: f64,
+    viewer: Provider,
+    capacity: &crate::bridge::capacity::Capacity,
+) -> Value {
+    #[cfg(test)]
+    OUTLOOK_BUILDS.set(OUTLOOK_BUILDS.get() + 1);
     let rows = history(keep, now);
     let mut windows = vec![];
     for (code, kind, len) in WINDOWS {
@@ -750,7 +835,7 @@ pub(super) fn outlook_with_for(
     let head = headline_for(&windows, &read, now, viewer);
     let multi_head = super::forecast_head::with_claude_models(
         super::forecast_head::build(&windows, &vendors, now),
-        &crate::bridge::capacity::read(None, keep, now),
+        capacity,
     );
     json!({
         "headline": head.map(|(text, sev)| json!({"text": text, "sev": sev})),
@@ -768,6 +853,59 @@ mod tests {
 
     const LEN: f64 = 18000.;
     const RESETS: f64 = 1_800_018_000.;
+
+    #[test]
+    fn the_cached_quota_tail_matches_single_window_reads_and_updates_on_append() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(FILE);
+        record_one(dir.path(), RESETS - 90., "five_hour", 9., RESETS);
+        record_one(dir.path(), RESETS - 80., "seven_day", 20., RESETS);
+        record_one(dir.path(), RESETS - 70., "five_hour", 10., RESETS);
+        let first = last_by_kind(&file);
+        for kind in ["five_hour", "seven_day", "missing"] {
+            assert_eq!(first.get(kind).copied(), last_of(&file, kind));
+        }
+        assert!(std::rc::Rc::ptr_eq(&first, &last_by_kind(&file)));
+        record_one(dir.path(), RESETS - 60., "seven_day", 21., RESETS);
+        let next = last_by_kind(&file);
+        assert!(!std::rc::Rc::ptr_eq(&first, &next));
+        assert_eq!(next.get("seven_day").unwrap().used, 21.);
+    }
+
+    #[test]
+    fn forecast_cache_leaves_old_days_on_disk() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE);
+        let mut file = std::fs::File::create(&path).unwrap();
+        let day = 86_400.;
+        let now = day * 100.;
+        let append = |file: &mut std::fs::File, at| {
+            let sample = Sample {
+                at,
+                used: 1.,
+                resets: RESETS,
+            };
+            writeln!(file, "{}", line_of("five_hour", &sample)).unwrap();
+        };
+        for i in 0..60 {
+            append(&mut file, now - day * f64::from(i));
+        }
+        let held = || {
+            super::super::memo::cached_log::<Kept>(&path, "history")
+                .rows
+                .len()
+        };
+        assert_eq!(history(dir.path(), now).len(), 9);
+        assert_eq!(held(), 9);
+        append(&mut file, now + 60.);
+        assert_eq!(history(dir.path(), now + 60.).len(), 10);
+        assert_eq!(held(), 10);
+        assert!(history(dir.path(), now + day * 12.).is_empty());
+        assert_eq!(held(), 0);
+        // Earlier as-of queries must still see the original readings.
+        assert_eq!(history(dir.path(), now).len(), 10);
+    }
 
     /// The moment `share` of the window has gone.
     fn at(share: f64) -> f64 {

@@ -16,7 +16,9 @@ pub fn handle(apply: bool) -> Result<()> {
 
     if apply {
         let notes = apply_to_settings(&config)?;
-        println!("CSR: Hooks installed to ~/.claude/settings.json");
+        if let Some(path) = default_settings_path() {
+            println!("Claude Code: local hooks installed in {} for recall, opening recap and edit tracking. Turn them off by removing CSR entries in Claude Code /hooks.", path.display());
+        }
         for note in notes {
             println!("{note}");
         }

@@ -1,20 +1,16 @@
-import { readFileSync, readdirSync } from 'node:fs'
+import { existsSync, readFileSync, readdirSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { join, relative } from 'node:path'
 import { headingId, navigation, redirects } from '../src/content/index.js'
 
 const root = fileURLToPath(new URL('../../', import.meta.url))
 const content = join(root, 'docs-site/src/content')
-const retired = [
-  'why-csr', 'btw-these-too', 'upgrading', 'search-strategies', 'companion-views',
-  'structure', 'enrichment', 'changelog', 'report-card', 'how-the-companion-thinks',
-]
+const retired = []
 const entries = navigation.flatMap(group => group.items.map(item => item.href))
 const routes = new Set(entries)
 const sections = new Map()
 const sources = new Map()
 const faults = []
-const home = '/docs/features'
 
 function read(file) {
   return readFileSync(file, 'utf8').replaceAll('\r\n', '\n')
@@ -44,7 +40,7 @@ function markdownFiles(dir) {
   })
 }
 
-if (entries.length !== 16) faults.push(`navigation has ${entries.length} entries, expected 16`)
+if (entries.length !== 28) faults.push(`navigation has ${entries.length} entries, expected 28`)
 for (const path of routes) {
   if (entries.indexOf(path) !== entries.lastIndexOf(path)) faults.push(`duplicate navigation entry ${path}`)
 }
@@ -78,10 +74,10 @@ for (const slug of retired) {
 function checkRoute(target, source) {
   const fragment = target.indexOf('#')
   const route = target.split(/[?#]/)[0]
-  const path = route === '/' ? home : route
   const anchor = fragment < 0 ? '' : target.slice(fragment + 1)
-  if (!routes.has(path) || !sections.has(path)) faults.push(`${source}: missing page ${path}`)
-  else if (anchor && !sections.get(path).has(anchor)) faults.push(`${source}: missing section ${target}`)
+  if (route === '/' && !anchor) return
+  if (!routes.has(route) || !sections.has(route)) faults.push(`${source}: missing page ${route}`)
+  else if (anchor && !sections.get(route).has(anchor)) faults.push(`${source}: missing section ${target}`)
 }
 
 for (const [from, to] of Object.entries(redirects)) checkRoute(to, from)
@@ -116,6 +112,24 @@ for (const [name, source] of sources) {
       checkRoute(redirect ?? target, location)
     }
   }
+}
+
+// Every picture a page names must be there, in each form the page can ask for (see Picture in DocPage.jsx).
+const pictures = join(root, 'docs-site/public')
+for (const [name, source] of sources) {
+  if (!name.startsWith('docs-site/src/content/')) continue
+  for (const [, src] of source.matchAll(/!\[[^\]]*\]\(([^\s)]+)/g)) {
+    const drawing = /^images\/diagrams\/([\w-]+)\.svg$/.exec(src)?.[1]
+    const panel = /^images\/pane\/(panel-[\w-]+)\.webp$/.exec(src)?.[1]
+    const files = panel ? ['light', 'dark'].map(form => `images/pane/${panel}-${form}.webp`) : !drawing ? [src] : ['light', 'dark', 'phone-light', 'phone-dark'].map(form => `images/diagrams/${drawing}-${form}.svg`)
+    for (const file of files) if (!existsSync(join(pictures, file))) faults.push(`${name}: no picture ${file}`)
+  }
+}
+
+// The docs and the homepage share one set of colours.
+const tokens = file => /\/\* tokens:[\s\S]*?\/\* \/tokens \*\//.exec(read(join(root, file)))?.[0]
+if (!tokens('site/assets/site.css') || tokens('site/assets/site.css') !== tokens('docs-site/src/tokens.css')) {
+  faults.push('tokens: site/assets/site.css and docs-site/src/tokens.css differ')
 }
 
 for (const fault of faults) console.error(fault)

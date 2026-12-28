@@ -1,64 +1,60 @@
 export const navigation = [
   {
     label: 'Start',
-    icon: 'Book',
     items: [
-      { label: 'Start here', href: '/docs/features' },
-      { label: 'Install, upgrade or remove', href: '/docs/installation' },
-      { label: 'Read your first turn', href: '/docs/quickstart' },
+      { label: 'Why Self-Reflect', href: '/docs/why-csr' },
+      { label: 'Quick start', href: '/docs/quickstart' },
+      { label: 'Installation', href: '/docs/installation' },
+      { label: 'Features', href: '/docs/features' },
+      { label: 'Recover a turn', href: '/docs/recovery' },
+      { label: 'What’s new in 10.1', href: '/docs/whats-new' },
     ],
   },
   {
-    label: 'Do the work',
-    icon: 'Zap',
+    label: 'How it works',
     items: [
-      { label: 'Recover interrupted work', href: '/docs/recovery' },
-      { label: 'Find a turn', href: '/docs/search' },
-      { label: 'Hand off work', href: '/docs/bridge' },
-      { label: 'Read the pane', href: '/docs/companion' },
-    ],
-  },
-  {
-    label: 'Understand',
-    icon: 'Compass',
-    items: [
-      { label: 'Privacy and spend', href: '/docs/privacy' },
-      { label: 'Trace capture and indexing', href: '/docs/architecture' },
-      { label: 'Hooks by host', href: '/docs/hooks' },
+      { label: 'Architecture', href: '/docs/architecture' },
+      { label: 'Search', href: '/docs/search' },
+      { label: 'Search benchmarks', href: '/docs/recall-eval' },
+      { label: 'Hooks', href: '/docs/hooks' },
+      { label: 'The Bridge', href: '/docs/bridge' },
+      { label: 'Companion', href: '/docs/companion' },
+      { label: 'Which view to use', href: '/docs/companion-views' },
+      { label: 'Compaction', href: '/docs/compaction' },
+      { label: 'How the companion thinks', href: '/docs/how-the-companion-thinks' },
+      { label: 'Enrichment pipeline', href: '/docs/enrichment' },
     ],
   },
   {
     label: 'Reference',
-    icon: 'Wrench',
     items: [
-      { label: 'Command reference', href: '/docs/cli' },
-      { label: 'Tool reference', href: '/docs/mcp-tools' },
-      { label: 'Operator settings', href: '/docs/configuration' },
+      { label: 'MCP tools', href: '/docs/mcp-tools' },
+      { label: 'Command line', href: '/docs/cli' },
+      { label: 'Configuration', href: '/docs/configuration' },
+      { label: 'Privacy and remote calls', href: '/docs/privacy' },
     ],
   },
   {
-    label: 'Help',
-    icon: 'Users',
+    label: 'Guides',
     items: [
-      { label: 'Troubleshoot a problem', href: '/docs/troubleshooting' },
-      { label: 'Release evidence', href: '/docs/whats-new' },
-      { label: 'Contribute', href: '/docs/dev-setup' },
+      { label: 'Search strategies', href: '/docs/search-strategies' },
+      { label: 'Upgrading', href: '/docs/upgrading' },
+      { label: 'Troubleshooting', href: '/docs/troubleshooting' },
+      { label: 'btw, these too', href: '/docs/btw-these-too' },
+      { label: 'What we’re working on', href: '/docs/report-card' },
+      { label: 'Changelog', href: '/docs/changelog' },
+    ],
+  },
+  {
+    label: 'Contributing',
+    items: [
+      { label: 'Development setup', href: '/docs/dev-setup' },
+      { label: 'Project structure', href: '/docs/structure' },
     ],
   },
 ]
 
-export const redirects = {
-  '/docs/why-csr': '/docs/features#read-back-a-decision',
-  '/docs/btw-these-too': '/docs/features#explore-tools-and-controls',
-  '/docs/upgrading': '/docs/installation#upgrade-within-10x',
-  '/docs/search-strategies': '/docs/search#start-with-a-clue',
-  '/docs/companion-views': '/docs/companion#choose-a-view',
-  '/docs/structure': '/docs/architecture#find-the-source-modules',
-  '/docs/enrichment': '/docs/architecture#follow-the-enrichment-stages',
-  '/docs/changelog': '/docs/whats-new#read-the-release-history',
-  '/docs/report-card': '/docs/whats-new#compare-the-measurements',
-  '/docs/how-the-companion-thinks': '/docs/privacy#check-live-companion-looks',
-}
+export const redirects = {}
 
 export function headingId(text) {
   return text.toLowerCase().replace(/[^a-z0-9 -]/g, '').trim().replace(/\s+/g, '-')

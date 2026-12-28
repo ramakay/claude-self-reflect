@@ -26,8 +26,10 @@ fn ok(o: Output) -> String {
     String::from_utf8(o.stdout).unwrap()
 }
 
+/// A stand-in program; as agy it answers `login --status` with "signed in".
 fn script(path: &Path, body: &str) {
-    exec_script::write_executable(path, format!("#!/bin/sh\nset -eu\n{body}\n"));
+    let signed_in = r#"[ "${1-}" != login ] || exit 0"#;
+    exec_script::write_executable(path, format!("#!/bin/sh\nset -eu\n{signed_in}\n{body}\n"));
 }
 
 struct ElectionFixture {
@@ -282,6 +284,62 @@ impl Drop for LiveProvider {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+#[test]
+fn term_71_closed_helper_returns_the_idle_room_to_its_previous_live_lead() {
+    let f = ElectionFixture::new_seat_free(true);
+    let now = store::now_secs();
+    f.write_quotas(now, 0.80, 40.0);
+    let claude = LiveProvider::spawn(&f.root, "claude");
+    let helper = LiveProvider::spawn(&f.root, "agy");
+    let db = BridgeStore::open(&store::default_path(&f.keep)).unwrap();
+    let previous = Origin {
+        provider: Provider::Claude,
+        session: "previous-lead".into(),
+        worktree: f.worktree.clone(),
+    };
+    let mistaken = Origin {
+        provider: Provider::Agy,
+        session: "term-71-helper".into(),
+        worktree: f.worktree.clone(),
+    };
+    for (origin, live) in [(&previous, &claude), (&mistaken, &helper)] {
+        store::explicit_join(
+            &db,
+            &f.room,
+            origin,
+            Some((live.info.pid, live.info.started_at_us)),
+            now,
+        )
+        .unwrap();
+        db.note_presence(&origin.session, Mode::Interactive, true, now)
+            .unwrap();
+    }
+    fs::create_dir_all(f.keep.join("usage")).unwrap();
+    fs::write(
+        f.keep.join("usage/previous-lead.json"),
+        json!({"at":now,"model":{"id":"claude-opus-5-5"}}).to_string(),
+    )
+    .unwrap();
+    fs::create_dir_all(f.lead_record_path().parent().unwrap()).unwrap();
+    fs::write(
+        f.lead_record_path(),
+        json!({
+            "lead": mistaken, "room": f.room, "since": now - 120., "checked_at": now - 120.,
+            "ended": false, "closing_note": "", "handoff": "", "pending": false,
+            "announced": true, "launchers": {}, "term": 71, "mode": "interactive",
+            "previous": [previous.session]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    drop(db);
+    drop(helper);
+    f.call(&["lead", "poll", "--now", &(now + 10.).to_string()]);
+    let state: Value = serde_json::from_slice(&fs::read(f.lead_record_path()).unwrap()).unwrap();
+    assert_eq!(state["lead"]["session"], previous.session);
+    assert_eq!(state["term"], 72);
 }
 
 #[test]

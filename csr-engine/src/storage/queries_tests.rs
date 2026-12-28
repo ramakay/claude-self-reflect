@@ -238,3 +238,62 @@ mod mixed_tests;
 
 #[path = "queries_tests/recent_tests.rs"]
 mod recent_tests;
+
+#[test]
+fn rollout_stamp_does_not_read_the_import_row() {
+    let conn = mem();
+    while crate::storage::sidechain_provenance::install_step(&conn).unwrap() {}
+    upsert_import_state_explicit(&conn, "file", "codex:s", 1, "old").unwrap();
+    assert_eq!(
+        get_import_state_mtime(&conn, "file").unwrap().as_deref(),
+        Some("old")
+    );
+    upsert_import_state_explicit(&conn, "file", "codex:s", 2, "new").unwrap();
+    assert_eq!(
+        get_import_state_mtime(&conn, "file").unwrap().as_deref(),
+        Some("new")
+    );
+    assert_eq!(get_import_state_mtime(&conn, "missing").unwrap(), None);
+    let plan: String = conn
+        .query_row(
+            &format!("EXPLAIN QUERY PLAN {IMPORT_STAMP}"),
+            ["file"],
+            |r| r.get(3),
+        )
+        .unwrap();
+    assert!(plan.contains("COVERING INDEX"), "{plan}");
+    let conn = mem();
+    upsert_import_state_explicit(&conn, "file", "codex:s", 2, "new").unwrap();
+    assert_eq!(
+        get_import_state_mtime(&conn, "file").unwrap().as_deref(),
+        Some("new")
+    );
+}
+
+#[test]
+fn panel_session_lookups_do_not_scan_other_sessions() {
+    let conn = mem();
+    while crate::storage::sidechain_provenance::install_step(&conn).unwrap() {}
+    for query in [
+        "SELECT count(*) FROM code_nodes WHERE last_session_id=?1",
+        "SELECT delivered_at FROM correction_deliveries WHERE target_session_id=?1",
+        "SELECT delivered_at FROM dream_deliveries WHERE session_id=?1",
+        "SELECT r.id FROM resolution_ledger r JOIN provenance_events pe ON pe.event_id=r.event_id
+         WHERE r.source='user_confirmed' AND r.event_id IS NOT NULL AND pe.conversation_id=?1
+         AND r.id=(SELECT MAX(latest.id) FROM resolution_ledger latest
+          WHERE latest.chunk_id=r.chunk_id AND latest.source='user_confirmed') ORDER BY r.id DESC",
+    ] {
+        let mut statement = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {query}"))
+            .unwrap();
+        let plan = statement
+            .query_map(["s"], |r| r.get::<_, String>(3))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert!(
+            !plan.iter().any(|s| s.starts_with("SCAN ")),
+            "{query}: {plan:?}"
+        );
+    }
+}

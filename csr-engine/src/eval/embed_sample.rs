@@ -332,11 +332,11 @@ fn write_json(path: &Path, v: &Value) -> Result<()> {
     Ok(())
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn sha256_file(path: &Path) -> Result<String> {
+pub(crate) fn sha256_file(path: &Path) -> Result<String> {
     let mut f = File::open(path).with_context(|| format!("open {}", path.display()))?;
     let mut h = Sha256::new();
     let mut buf = vec![0u8; 1 << 20];
@@ -452,9 +452,14 @@ pub fn run_sample(cfg: SampleConfig) -> Result<Value> {
     let started = Instant::now();
     let mut done = 0usize;
     let mut last_logged = 0usize;
+    let window = match &backend {
+        Backend::Onnx(_) => cfg.batch.saturating_mul(8),
+        Backend::MiniLm(_) => cfg.batch,
+    }
+    .min(total);
     while done < total {
-        let mut batch: Vec<SampleRow> = Vec::with_capacity(cfg.batch);
-        while batch.len() < cfg.batch && done + batch.len() < total {
+        let mut batch: Vec<SampleRow> = Vec::with_capacity(window);
+        while batch.len() < window && done + batch.len() < total {
             let Some((i, line)) = lines.next() else { break };
             let line = line?;
             if line.trim().is_empty() {
@@ -472,22 +477,17 @@ pub fn run_sample(cfg: SampleConfig) -> Result<Value> {
         if batch.is_empty() {
             break;
         }
-        // Sort by length inside the batch so padding is small; rows are
-        // written back in input order.
-        let mut order: Vec<usize> = (0..batch.len()).collect();
-        order.sort_by_key(|i| batch[*i].text.len());
-        let texts: Vec<&str> = order.iter().map(|i| batch[*i].text.as_str()).collect();
-        let sorted_rows = backend.embed(&texts, Kind::Doc)?;
-        if sorted_rows.len() != batch.len() {
+        let texts: Vec<&str> = batch.iter().map(|row| row.text.as_str()).collect();
+        let rows = match &backend {
+            Backend::Onnx(model) => model.embed_window(&texts, Kind::Doc, cfg.batch)?,
+            Backend::MiniLm(_) => backend.embed(&texts, Kind::Doc)?,
+        };
+        if rows.len() != batch.len() {
             bail!(
                 "embedder returned {} rows for {} texts",
-                sorted_rows.len(),
+                rows.len(),
                 batch.len()
             );
-        }
-        let mut rows: Vec<Vec<f32>> = vec![Vec::new(); batch.len()];
-        for (pos, i) in order.iter().enumerate() {
-            rows[*i] = sorted_rows[pos].clone();
         }
         for (r, row) in rows.iter().enumerate() {
             if row.len() < *cfg.dims.iter().max().unwrap_or(&0) {

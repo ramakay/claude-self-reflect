@@ -1,0 +1,52 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 360 1012" width="360" height="1012" role="img" aria-labelledby="t d">
+<title id="t">Hooks in one session</title>
+<desc id="d">The seven events of a Claude Code session in time order and the eight hooks on them. Two events put memory in front of the agent. Codex and agy get three of these by default.</desc>
+<defs><filter id="raise" filterUnits="userSpaceOnUse" x="0" y="0" width="360" height="1012" color-interpolation-filters="sRGB"><feDropShadow in="SourceGraphic" dx="4" dy="4" stdDeviation="5" flood-color="#A29D94" flood-opacity="0.42" result="a"/><feDropShadow in="SourceGraphic" dx="-4" dy="-4" stdDeviation="4" flood-color="#FFFFFF" flood-opacity="0.9" result="b"/><feMerge><feMergeNode in="b"/><feMergeNode in="a"/><feMergeNode in="SourceGraphic"/></feMerge></filter><filter id="sink" filterUnits="userSpaceOnUse" x="0" y="0" width="360" height="1012" color-interpolation-filters="sRGB"><feFlood flood-color="#A29D94" flood-opacity="0.52"/><feComposite in2="SourceAlpha" operator="out"/><feOffset dx="4" dy="4"/><feGaussianBlur stdDeviation="4"/><feComposite in2="SourceAlpha" operator="in" result="a"/><feFlood flood-color="#FFFFFF" flood-opacity="0.9"/><feComposite in2="SourceAlpha" operator="out"/><feOffset dx="-4" dy="-4"/><feGaussianBlur stdDeviation="4"/><feComposite in2="SourceAlpha" operator="in" result="b"/><feMerge><feMergeNode in="SourceGraphic"/><feMergeNode in="a"/><feMergeNode in="b"/></feMerge></filter><linearGradient id="lit" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#FF9060"/><stop offset="1" stop-color="#FE6E3E"/></linearGradient></defs>
+<rect x="46" y="20" width="298" height="100" rx="18" fill="#F0EFEB" filter="url(#raise)"/>
+<rect x="46" y="136" width="298" height="100" rx="18" fill="#F0EFEB" filter="url(#raise)"/>
+<rect x="46" y="252" width="298" height="100" rx="18" fill="#F0EFEB" filter="url(#raise)"/>
+<rect x="46" y="368" width="298" height="100" rx="18" fill="#F0EFEB" filter="url(#raise)"/>
+<rect x="46" y="484" width="298" height="100" rx="18" fill="#F0EFEB" filter="url(#raise)"/>
+<rect x="46" y="600" width="298" height="100" rx="18" fill="#F0EFEB" filter="url(#raise)"/>
+<rect x="46" y="716" width="298" height="100" rx="18" fill="#F0EFEB" filter="url(#raise)"/>
+<rect x="46" y="832" width="298" height="100" rx="18" fill="#F0EFEB" filter="url(#raise)"/>
+<path d="M24 70L24 882" fill="none" stroke="#8B877F" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="60" y="46.6" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="17" font-weight="640" fill="#1B231F" text-anchor="start">SessionStart</text>
+<text x="60" y="71" font-family='ui-monospace, Menlo, monospace' font-size="15" font-weight="400" fill="#4C4F4A" text-anchor="start">session-start</text>
+<text x="60" y="100" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="15" font-weight="400" fill="#1B231F" text-anchor="start">Shows the opening recap</text>
+<text x="330" y="71" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="15" font-weight="400" fill="#4C4F4A" text-anchor="end">Codex · agy</text>
+<circle cx="24" cy="70" r="8" fill="#FE6E3E"/>
+<text x="60" y="162.6" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="17" font-weight="640" fill="#1B231F" text-anchor="start">SessionStart</text>
+<text x="60" y="187" font-family='ui-monospace, Menlo, monospace' font-size="15" font-weight="400" fill="#4C4F4A" text-anchor="start">session-briefing</text>
+<text x="60" y="216" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="15" font-weight="400" fill="#1B231F" text-anchor="start">Writes a briefing for next time</text>
+<circle cx="24" cy="186" r="5.5" fill="#F0EFEB" stroke="#8B877F" stroke-width="2"/>
+<text x="60" y="278.6" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="17" font-weight="640" fill="#1B231F" text-anchor="start">UserPromptSubmit</text>
+<text x="60" y="303" font-family='ui-monospace, Menlo, monospace' font-size="15" font-weight="400" fill="#4C4F4A" text-anchor="start">prompt-submit</text>
+<text x="60" y="332" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="15" font-weight="400" fill="#1B231F" text-anchor="start">Recalls related past work</text>
+<text x="330" y="303" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="15" font-weight="400" fill="#4C4F4A" text-anchor="end">Codex · agy</text>
+<circle cx="24" cy="302" r="8" fill="#FE6E3E"/>
+<text x="60" y="394.6" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="17" font-weight="640" fill="#1B231F" text-anchor="start">PostToolUse</text>
+<text x="60" y="419" font-family='ui-monospace, Menlo, monospace' font-size="15" font-weight="400" fill="#4C4F4A" text-anchor="start">post-tool-use</text>
+<text x="60" y="448" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="15" font-weight="400" fill="#1B231F" text-anchor="start">Records edited files</text>
+<text x="330" y="419" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="15" font-weight="400" fill="#4C4F4A" text-anchor="end">Codex · agy</text>
+<circle cx="24" cy="418" r="5.5" fill="#F0EFEB" stroke="#8B877F" stroke-width="2"/>
+<text x="60" y="510.6" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="17" font-weight="640" fill="#1B231F" text-anchor="start">Stop</text>
+<text x="60" y="535" font-family='ui-monospace, Menlo, monospace' font-size="15" font-weight="400" fill="#4C4F4A" text-anchor="start">stop</text>
+<text x="60" y="564" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="15" font-weight="400" fill="#1B231F" text-anchor="start">Imports the turn, writes a summary</text>
+<circle cx="24" cy="534" r="5.5" fill="#F0EFEB" stroke="#8B877F" stroke-width="2"/>
+<text x="60" y="626.6" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="17" font-weight="640" fill="#1B231F" text-anchor="start">PreCompact</text>
+<text x="60" y="651" font-family='ui-monospace, Menlo, monospace' font-size="15" font-weight="400" fill="#4C4F4A" text-anchor="start">precompact</text>
+<text x="60" y="680" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="15" font-weight="400" fill="#1B231F" text-anchor="start">Saves an anchor before compaction</text>
+<circle cx="24" cy="650" r="5.5" fill="#F0EFEB" stroke="#8B877F" stroke-width="2"/>
+<text x="60" y="742.6" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="17" font-weight="640" fill="#1B231F" text-anchor="start">PostCompact</text>
+<text x="60" y="767" font-family='ui-monospace, Menlo, monospace' font-size="15" font-weight="400" fill="#4C4F4A" text-anchor="start">post-compact</text>
+<text x="60" y="796" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="15" font-weight="400" fill="#1B231F" text-anchor="start">Stores the compaction summary</text>
+<circle cx="24" cy="766" r="5.5" fill="#F0EFEB" stroke="#8B877F" stroke-width="2"/>
+<text x="60" y="858.6" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="17" font-weight="640" fill="#1B231F" text-anchor="start">SessionEnd</text>
+<text x="60" y="883" font-family='ui-monospace, Menlo, monospace' font-size="15" font-weight="400" fill="#4C4F4A" text-anchor="start">session-end</text>
+<text x="60" y="912" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="15" font-weight="400" fill="#1B231F" text-anchor="start">Final import and session story</text>
+<circle cx="24" cy="882" r="5.5" fill="#F0EFEB" stroke="#8B877F" stroke-width="2"/>
+<circle cx="26" cy="962" r="8" fill="#FE6E3E"/>
+<text x="46" y="966" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="15" font-weight="400" fill="#4C4F4A" text-anchor="start">puts memory in front of the agent</text>
+<text x="46" y="994" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="15" font-weight="400" fill="#4C4F4A" text-anchor="start">Codex, agy: default</text>
+</svg>

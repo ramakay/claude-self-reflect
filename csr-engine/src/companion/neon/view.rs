@@ -38,8 +38,10 @@ pub(super) struct Cursor {
 #[derive(Default)]
 struct Window {
     lines: VecDeque<String>,
+    asked: VecDeque<String>,
     size: usize,
     full: bool,
+    model_steps: u64,
 }
 
 impl Window {
@@ -68,6 +70,94 @@ pub(super) struct View {
     pub text: String,
     pub cursor: Cursor,
     pub resumed: bool,
+    pub asked: VecDeque<String>,
+    pub reply_digest: blake3::Hash,
+    pub settled: bool,
+    pub reply_last: bool,
+    pub model_steps: u64,
+}
+
+impl View {
+    /// The agy mirror can omit tool-result rows. For a native session require a closing reply
+    /// and a quiet database. Codex's live rollout carries explicit start and completion events.
+    pub(super) fn settled_for(
+        &self,
+        provider: crate::bridge::item::Provider,
+        sources: &[std::path::PathBuf],
+        now: f64,
+    ) -> bool {
+        use crate::bridge::item::Provider;
+        match provider {
+            Provider::Codex => {
+                self.settled
+                    && sources
+                        .iter()
+                        .filter(|p| p.extension().is_some_and(|ext| ext == "jsonl") && p.is_file())
+                        .all(|p| codex_turn_ended(p))
+            }
+            Provider::Agy => {
+                self.reply_last
+                    && sources
+                        .iter()
+                        .filter(|p| {
+                            p.extension()
+                                .is_some_and(|ext| ext == "db" || ext == "db-wal")
+                                && p.is_file()
+                        })
+                        .all(|p| {
+                            p.metadata()
+                                .ok()
+                                .and_then(|m| m.modified().ok())
+                                .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
+                                .is_some_and(|at| now - at.as_secs_f64() >= 15.)
+                        })
+            }
+            Provider::Claude => false,
+        }
+    }
+}
+
+fn codex_turn_ended(path: &Path) -> bool {
+    latest_codex_event(path, |payload| match payload["type"].as_str()? {
+        "task_started" => Some(false),
+        "task_complete" => Some(true),
+        _ => None,
+    })
+    .unwrap_or(false)
+}
+
+fn latest_codex_event<T>(path: &Path, mut pick: impl FnMut(&Value) -> Option<T>) -> Option<T> {
+    let mut file = File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    let start = len.saturating_sub(256 * 1024);
+    file.seek(SeekFrom::Start(start)).ok()?;
+    let mut bytes = vec![];
+    file.take(len - start).read_to_end(&mut bytes).ok()?;
+    bytes.rsplit(|b| *b == b'\n').find_map(|line| {
+        let row: Value = serde_json::from_slice(line).ok()?;
+        (row["type"] == "event_msg")
+            .then(|| pick(&row["payload"]))
+            .flatten()
+    })
+}
+
+/// Codex reports cumulative and most recent model spend. A vendor mirror may lack this event.
+pub(super) fn codex_usage(sources: &[std::path::PathBuf]) -> Option<(f64, f64)> {
+    sources
+        .iter()
+        .filter(|p| p.extension().is_some_and(|ext| ext == "jsonl"))
+        .find_map(|path| {
+            latest_codex_event(path, |payload| {
+                if payload["type"] != "token_count" {
+                    return None;
+                }
+                let info = &payload["info"];
+                Some((
+                    info["total_token_usage"]["total_tokens"].as_u64()? as f64,
+                    info["last_token_usage"]["total_tokens"].as_u64()? as f64,
+                ))
+            })
+        })
 }
 
 // Tool arguments sometimes contain message blocks themselves (for example a
@@ -145,8 +235,26 @@ pub(super) fn read(path: &Path, previous: Option<&Cursor>) -> io::Result<View> {
             }
         }
         if previous.is_some() || start == 0 || boundary || window.full || span == MAX_RAW {
+            let mut replies = blake3::Hasher::new();
+            for line in &window.lines {
+                if !line.starts_with("Turn ") {
+                    replies.update(line.as_bytes());
+                }
+            }
             return Ok(View {
+                settled: tools.is_empty()
+                    && window
+                        .lines
+                        .back()
+                        .is_some_and(|line| line.starts_with("Assistant: ")),
+                reply_last: window
+                    .lines
+                    .back()
+                    .is_some_and(|line| line.starts_with("Assistant: ")),
+                model_steps: window.model_steps,
                 text: window.lines.into_iter().collect(),
+                asked: window.asked,
+                reply_digest: replies.finalize(),
                 cursor: Cursor {
                     end,
                     digest: anchor(&mut file, end)?,
@@ -191,6 +299,9 @@ fn add_row(row: &Value, tools: &mut HashSet<String>, turn: &mut usize, window: &
         return;
     }
     let content = &row["message"]["content"];
+    if !user && !content.is_null() {
+        window.model_steps += 1;
+    }
     let mut first = true;
     let mut text = |s: &str, window: &mut Window| {
         if summary {
@@ -201,6 +312,10 @@ fn add_row(row: &Value, tools: &mut HashSet<String>, turn: &mut usize, window: &
                 if first {
                     *turn += 1;
                     first = false;
+                    if window.asked.len() == 3 {
+                        window.asked.pop_front();
+                    }
+                    window.asked.push_back(own.chars().take(2048).collect());
                 }
                 window.push(&format!("Turn {turn} user"), &own, CAP);
             }
@@ -255,6 +370,22 @@ fn add_row(row: &Value, tools: &mut HashSet<String>, turn: &mut usize, window: &
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn native_codex_requires_a_completed_turn_and_reads_real_spend_fields() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("fixture.jsonl");
+        let token = serde_json::json!({"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"total_tokens":4000},"last_token_usage":{"total_tokens":300}}}});
+        let started = serde_json::json!({"type":"event_msg","payload":{"type":"task_started"}});
+        let completed = serde_json::json!({"type":"event_msg","payload":{"type":"task_complete"}});
+        std::fs::write(&path, format!("{token}\n{started}\n")).unwrap();
+        assert!(!codex_turn_ended(&path));
+        assert_eq!(
+            codex_usage(std::slice::from_ref(&path)),
+            Some((4000., 300.))
+        );
+        std::fs::write(&path, format!("{token}\n{started}\n{completed}\n")).unwrap();
+        assert!(codex_turn_ended(&path));
+    }
     use std::{
         io::Write,
         time::{Duration, Instant},

@@ -230,13 +230,10 @@ fn make_limit(group: &str, code: &str, label: &str, used: f64, at: Option<f64>) 
         } else {
             "mint".into()
         },
-        tick: None,
-        line: String::new(),
         group: group.to_string(),
         label: label.to_string(),
-        parts: Vec::new(),
         at,
-        unknown: false,
+        ..Limit::default()
     }
 }
 
@@ -1701,7 +1698,7 @@ fn security_secret_canaries_opt_in_bodies_echo_guard_and_mute() {
     );
 }
 
-/// Gate (5): Meter handoff offer — Fable 100% + agy Gemini < 75% fresh -> 1
+/// Gate (5): Meter handoff offer — Fable 100% + agy Gemini <= 75% fresh -> 1
 /// offer; stale (> 600 s) or undated -> 0 offers; accepting publishes a `task`
 /// without unprompted turns.
 #[test]
@@ -1766,14 +1763,14 @@ fn meter_handoff_offer_fresh_and_stale_gate() {
     ];
     assert!(evaluate_handoff_offer(&undated, now).is_none());
 
-    // Target at 75% (not strictly under 75%) -> 0 offers.
+    // Target above 75% has less than 25 points left -> 0 offers.
     let busy_target = vec![
         make_limit("Claude", "FABLE7D", "Fable", 100.0, Some(now - 30.0)),
         make_limit(
             "agy Gemini",
             "AGY-GEMINI-7D",
             "Weekly",
-            75.0,
+            75.01,
             Some(now - 30.0),
         ),
     ];
@@ -1782,9 +1779,12 @@ fn meter_handoff_offer_fresh_and_stale_gate() {
     // Both readings at exactly 600 seconds are fresh. The separate agy
     // Claude/GPT bucket cannot qualify or disqualify the Gemini offer.
     for claude_gpt_used in [0.0, 100.0] {
-        for (gemini_used, age, expected) in
-            [(74.99, 600.0, 1), (75.0, 600.0, 0), (74.99, 600.01, 0)]
-        {
+        for (gemini_used, age, expected) in [
+            (74.99, 600.0, 1),
+            (75.0, 600.0, 1),
+            (75.01, 600.0, 0),
+            (74.99, 600.01, 0),
+        ] {
             let limits = [
                 make_limit("Claude", "FABLE7D", "Fable", 100.0, Some(now - 600.0)),
                 make_limit(
@@ -1806,7 +1806,7 @@ fn meter_handoff_offer_fresh_and_stale_gate() {
             assert_eq!(usize::from(offers.is_some()), expected);
             if let Some(offer) = offers {
                 assert_eq!(offer.target_provider, Provider::Agy);
-                assert_eq!(offer.target_label, "agy Gemini");
+                assert_eq!(offer.target_label, "Gemini");
                 assert_eq!(offer.target_used_pct, gemini_used);
             }
             eprintln!(
@@ -1818,7 +1818,7 @@ fn meter_handoff_offer_fresh_and_stale_gate() {
     // Accepting the fresh offer publishes a `task` addressed to the enrolled agy peer.
     let accepted = bridge_view::accept_handoff_offer(&keep, &repo, "claude-m", &offer, now + 1.0)
         .expect("accept_handoff_offer should succeed");
-    assert!(accepted.to_lowercase().contains("agy") || accepted.to_lowercase().contains("handoff"));
+    assert_eq!(accepted, "Handed off to Gemini via the bridge.");
     let pulled = store
         .pull_list("agy-m", &room, None, Some(&[ItemKind::Task]), 10, now + 2.0)
         .unwrap();

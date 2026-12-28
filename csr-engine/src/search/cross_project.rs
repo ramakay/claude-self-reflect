@@ -21,11 +21,25 @@ fn is_alias_at_root(
     projects_root: &Path,
     is_dir: impl Fn(PathBuf) -> bool,
 ) -> bool {
-    derived
-        .strip_prefix(base)
-        .is_some_and(|suffix| suffix.starts_with('-') && suffix.len() > 1)
+    let extends = |name: &str| {
+        derived
+            .strip_prefix(name)
+            .is_some_and(|suffix| suffix.starts_with('-') && suffix.len() > 1)
+    };
+    // Claude Code writes `my_app/sub` as `my-app-sub`, unless that is a
+    // subfolder of a real `my-app`.
+    let encoded = encode_project_folder(base);
+    (extends(base) || (extends(&encoded) && !is_dir(projects_root.join(&encoded))))
         && is_dir(projects_root.join(base))
         && !is_dir(projects_root.join(derived))
+}
+
+/// Whether one name is what Claude Code makes of the other: its folder names
+/// turn `my_app` and `my.app` into `my-app`, while a Codex or agy session keeps
+/// the folder's own name. Two names that only encode alike stay apart. They are
+/// one project unless both folders exist.
+fn is_encoded_twin(current: &str, candidate: &str) -> bool {
+    encode_project_folder(current) == candidate || encode_project_folder(candidate) == current
 }
 
 fn same_project_family_at_root_with(
@@ -34,7 +48,10 @@ fn same_project_family_at_root_with(
     projects_root: &Path,
     is_dir: impl Fn(PathBuf) -> bool + Copy,
 ) -> bool {
+    let both_exist =
+        || is_dir(projects_root.join(current)) && is_dir(projects_root.join(candidate));
     current == candidate
+        || (is_encoded_twin(current, candidate) && !both_exist())
         || is_alias_at_root(current, candidate, projects_root, is_dir)
         || is_alias_at_root(candidate, current, projects_root, is_dir)
 }
@@ -62,6 +79,7 @@ pub(crate) fn same_project_family_at_cached_root(
     projects_root: &Path,
 ) -> bool {
     same_project_family_at_root_with(current, candidate, projects_root, cached_is_dir)
+        || both_name_client_folder(current, candidate)
 }
 
 /// Whether two stored project namespaces identify the same on-disk project.
@@ -69,14 +87,38 @@ pub(crate) fn same_project_family_at_cached_root(
 /// A hyphenated namespace is an alias only when the shorter project directory
 /// exists under `~/projects` and the longer name does not. This keeps genuine
 /// sibling repositories such as `anukriti-meta-campaigns` separate.
+///
+/// The names of the folder this server works in are one project too. Outside
+/// `~/projects` Claude Code files `~/code/foo` as `-Users-n-code-foo` and Codex
+/// files it as `foo`; a scope on one would hide the other host's sessions.
 pub fn same_project_family(current: &str, candidate: &str) -> bool {
-    if current == candidate {
-        return true;
-    }
-    let Some(projects_root) = projects_root() else {
-        return false;
-    };
-    same_project_family_at_cached_root(current, candidate, &projects_root)
+    same_named_project(current, candidate) || both_name_client_folder(current, candidate)
+}
+
+/// [`same_project_family`] without the names of the server's own folder.
+fn same_named_project(current: &str, candidate: &str) -> bool {
+    current == candidate
+        || projects_root().is_some_and(|root| {
+            same_project_family_at_root_with(current, candidate, &root, cached_is_dir)
+        })
+}
+
+/// Whether both are names the client's folder has in storage, one per host, and
+/// Claude's is the whole path. Under `~/projects` it is a short name that can
+/// be another repository's too (`repo/sub` and `repo-sub`).
+fn both_name_client_folder(current: &str, candidate: &str) -> bool {
+    #[cfg(not(test))]
+    let dir = resolve_client_dir();
+    // Never the folder or the environment the tests run in.
+    #[cfg(test)]
+    let dir = TEST_CLIENT_DIR.with(|slot| slot.borrow().clone());
+    dir.is_some_and(|dir| {
+        let names = candidate_default_scope_names(&dir);
+        names.last().is_some_and(|claude| claude.starts_with('-'))
+            && [current, candidate]
+                .iter()
+                .all(|name| names.iter().any(|known| known == name))
+    })
 }
 
 /// `~/projects`, the directory alias resolution looks under.
@@ -91,6 +133,8 @@ fn projects_root() -> Option<PathBuf> {
 #[cfg(test)]
 thread_local! {
     static TEST_PROJECTS_ROOT: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+    static TEST_CLIENT_DIR: std::cell::RefCell<Option<String>> =
         const { std::cell::RefCell::new(None) };
 }
 
@@ -222,30 +266,97 @@ pub fn resolve_current_project() -> Option<String> {
     resolve_project_from_cwd(&cwd)
 }
 
-/// [`resolve_client_dir`] with the two env lookups passed in as a closure —
-/// the seam a test uses to pin `MCP_CLIENT_CWD`/`CLAUDE_PROJECT_DIR`
-/// precedence and the empty-value filter without mutating process env vars,
-/// which race with every other test in this binary running in the same
-/// process.
-pub(crate) fn resolve_client_dir_from(get: impl Fn(&str) -> Option<String>) -> Option<String> {
-    get("MCP_CLIENT_CWD")
-        .filter(|v| !v.is_empty())
-        .or_else(|| get("CLAUDE_PROJECT_DIR").filter(|v| !v.is_empty()))
+/// The stdio MCP server's own working directory, when it can name a project.
+/// Only [`record_server_folder`] sets it, so the daemon, the companion, the
+/// CLI and the tests never take a scope from the folder they run in.
+static SERVER_FOLDER: OnceLock<Option<String>> = OnceLock::new();
+
+/// Remember the folder this stdio MCP server runs in. Codex and agy start the
+/// server in the project but set neither env var [`resolve_client_dir`] reads.
+pub(crate) fn record_server_folder() {
+    let _ = SERVER_FOLDER.set(server_folder_from(
+        std::env::current_dir(),
+        dirs::home_dir().map(real_path).as_deref(),
+        &temp_roots(),
+    ));
 }
 
-/// Resolve the MCP client's working directory: `MCP_CLIENT_CWD` first (what
-/// a spec-following MCP client sets), falling back to `CLAUDE_PROJECT_DIR`.
+/// The path as `current_dir` would report it (symlinks resolved).
+fn real_path(path: PathBuf) -> PathBuf {
+    std::fs::canonicalize(&path).unwrap_or(path)
+}
+
+fn temp_roots() -> Vec<PathBuf> {
+    // macOS reports `/tmp` as `/private/tmp` and `$TMPDIR` under
+    // `/private/var/folders`.
+    let mut roots: Vec<PathBuf> = [
+        "/tmp",
+        "/private/tmp",
+        "/var/tmp",
+        "/private/var/tmp",
+        "/var/folders",
+        "/private/var/folders",
+    ]
+    .iter()
+    .map(PathBuf::from)
+    .collect();
+    roots.push(std::env::temp_dir());
+    roots.push(real_path(std::env::temp_dir()));
+    roots
+}
+
+/// The server folder as a client directory, or `None` for a folder that holds
+/// many projects or none: `/`, the home folder or one above it, `projects`, a
+/// temporary folder, or a folder that no longer exists. Storage cannot filter
+/// these: the user name, `projects` and `tmp` are stored project names on real
+/// installs.
+fn server_folder_from(
+    current: std::io::Result<PathBuf>,
+    home: Option<&Path>,
+    temp_roots: &[PathBuf],
+) -> Option<String> {
+    let folder = current.ok()?;
+    let name = folder.file_name()?;
+    let holds_home = home.is_some_and(|home| home.starts_with(&folder));
+    let temporary = temp_roots.iter().any(|root| folder.starts_with(root));
+    if holds_home || temporary || name.eq_ignore_ascii_case("projects") {
+        return None;
+    }
+    folder.into_os_string().into_string().ok()
+}
+
+/// [`resolve_client_dir`] with the env lookups passed in as a closure and the
+/// server folder as a value — the seam a test uses to pin precedence and the
+/// blank-value filter without mutating process env vars or the working
+/// directory, which race with every other test in this binary.
+pub(crate) fn resolve_client_dir_from(
+    get: impl Fn(&str) -> Option<String>,
+    server_folder: Option<&str>,
+) -> Option<String> {
+    let set = |key| get(key).filter(|v| !v.trim().is_empty());
+    set("MCP_CLIENT_CWD")
+        .or_else(|| set("CLAUDE_PROJECT_DIR"))
+        .or_else(|| server_folder.map(str::to_string))
+}
+
+/// Resolve the MCP client's working directory for the default scope:
+/// `MCP_CLIENT_CWD` first (what a spec-following MCP client sets), then
+/// `CLAUDE_PROJECT_DIR`, then the folder the stdio server runs in (see
+/// [`record_server_folder`]).
 ///
 /// Claude Code's stdio MCP transport never sets `MCP_CLIENT_CWD` — verified
 /// live against running `csr-engine` server processes launched by Claude
 /// Code, which had `CLAUDE_PROJECT_DIR` set and no `MCP_CLIENT_CWD` at all —
 /// so [`resolve_current_project`] alone always resolved to `None` there and
 /// every unscoped search ran as `project=all`. Claude Code does set
-/// `CLAUDE_PROJECT_DIR` on every MCP server process it spawns. An empty
+/// `CLAUDE_PROJECT_DIR` on every MCP server process it spawns. A blank
 /// value from either variable (`VAR=`) is treated as absent so a blank
 /// export can't silently opt a session into a bogus scope.
 pub fn resolve_client_dir() -> Option<String> {
-    resolve_client_dir_from(|key| std::env::var(key).ok())
+    resolve_client_dir_from(
+        |key| std::env::var(key).ok(),
+        SERVER_FOLDER.get().and_then(Option::as_deref),
+    )
 }
 
 /// Every plausible stored-project name for a client directory `dir`: the
@@ -261,7 +372,7 @@ pub fn resolve_client_dir() -> Option<String> {
 /// returns the raw last path component, unnormalized, which matches no
 /// stored project. Both candidates are returned so the caller can verify
 /// each against what is actually in storage before picking one.
-fn candidate_default_scope_names(dir: &str) -> Vec<String> {
+pub(crate) fn candidate_default_scope_names(dir: &str) -> Vec<String> {
     let mut candidates = Vec::new();
     if let Some(heuristic) = resolve_project_from_cwd(dir) {
         candidates.push(heuristic);
@@ -281,7 +392,8 @@ fn candidate_default_scope_names(dir: &str) -> Vec<String> {
 /// perfect match — family widening happens later in `SearchProjectScope` —
 /// this only rejects a candidate certain to match nothing, which is what
 /// used to leave every unscoped Claude Code search empty for a repo outside
-/// `~/projects` (see [`candidate_default_scope_names`]).
+/// `~/projects` (see [`candidate_default_scope_names`]). A name stored only in
+/// Claude's spelling is not accepted here: the next candidate is that spelling.
 fn resolve_verified_default_scope_project_via(
     dir: &str,
     known_projects: &[String],
@@ -290,9 +402,10 @@ fn resolve_verified_default_scope_project_via(
     candidate_default_scope_names(dir)
         .into_iter()
         .find(|candidate| {
-            known_projects
-                .iter()
-                .any(|known| is_family(candidate, known))
+            known_projects.iter().any(|known| {
+                candidate == known
+                    || (is_family(candidate, known) && !is_encoded_twin(candidate, known))
+            })
         })
 }
 
@@ -311,7 +424,7 @@ pub(crate) fn resolve_verified_default_scope_project_at_root(
 
 /// The project an *omitted* `project` argument should default to, verified
 /// against `known_projects` (normally `Storage::list_project_names`):
-/// `None` when neither env var is set (or set to an empty string), or when
+/// `None` when [`resolve_client_dir`] found no directory, or when
 /// neither candidate name in [`candidate_default_scope_names`] matches a
 /// known project or its family — the caller then falls back to
 /// `project=all` rather than a scope certain to be empty.
@@ -319,7 +432,7 @@ pub fn resolve_verified_default_scope_project(
     dir: &str,
     known_projects: &[String],
 ) -> Option<String> {
-    resolve_verified_default_scope_project_via(dir, known_projects, same_project_family)
+    resolve_verified_default_scope_project_via(dir, known_projects, same_named_project)
 }
 
 /// Normalize a project scope parameter.
@@ -393,48 +506,156 @@ mod tests {
     // injected closure so nothing here mutates process env vars (which race
     // with every other test in this binary).
 
+    /// Env lookups that answer `MCP_CLIENT_CWD` and `CLAUDE_PROJECT_DIR`.
+    fn env<'a>(
+        mcp: Option<&'a str>,
+        claude: Option<&'a str>,
+    ) -> impl Fn(&str) -> Option<String> + 'a {
+        move |key| match key {
+            "MCP_CLIENT_CWD" => mcp.map(str::to_string),
+            "CLAUDE_PROJECT_DIR" => claude.map(str::to_string),
+            _ => None,
+        }
+    }
+
     #[test]
     fn resolve_client_dir_from_prefers_mcp_client_cwd_when_both_are_set() {
-        let dir = resolve_client_dir_from(|key| match key {
-            "MCP_CLIENT_CWD" => Some("/Users/n/projects/X".to_string()),
-            "CLAUDE_PROJECT_DIR" => Some("/Users/n/projects/Y".to_string()),
-            _ => None,
-        });
+        let dir = resolve_client_dir_from(
+            env(Some("/Users/n/projects/X"), Some("/Users/n/projects/Y")),
+            None,
+        );
         assert_eq!(dir, Some("/Users/n/projects/X".to_string()));
     }
 
-    /// Revert the `.filter(|v| !v.is_empty())` on the `MCP_CLIENT_CWD` branch
-    /// and this fails: `MCP_CLIENT_CWD=''` would short-circuit `or_else` and
-    /// return `Some("")` instead of falling through to `CLAUDE_PROJECT_DIR`.
+    #[test]
+    fn either_env_var_wins_over_the_server_folder() {
+        let folder = Some("/Users/n/projects/folder");
+        for get in [
+            env(Some("/Users/n/projects/X"), None),
+            env(None, Some("/Users/n/projects/X")),
+        ] {
+            assert_eq!(
+                resolve_client_dir_from(get, folder),
+                Some("/Users/n/projects/X".to_string())
+            );
+        }
+    }
+
+    #[test]
+    fn server_folder_is_used_when_the_env_vars_are_missing_or_blank() {
+        let folder = "/Users/n/projects/folder";
+        for value in [None, Some(""), Some("  ")] {
+            assert_eq!(
+                resolve_client_dir_from(env(value, value), Some(folder)),
+                Some(folder.to_string()),
+                "env value {value:?}"
+            );
+        }
+    }
+
+    /// The names a real install stores for the folders that must stay `all`.
+    fn names_stored_for_wide_folders() -> Vec<String> {
+        [
+            "-",
+            "n",
+            "-Users-n",
+            "Users",
+            "projects",
+            "-Users-n-projects",
+            "tmp",
+            "-private-tmp",
+            "scratch",
+            "app",
+        ]
+        .map(String::from)
+        .to_vec()
+    }
+
+    /// The default scope a server started in `current` gets with no env vars.
+    fn scope_from_folder(current: std::io::Result<PathBuf>) -> (Option<String>, String) {
+        let temps = [PathBuf::from("/private/tmp"), PathBuf::from("/tmp")];
+        let folder = server_folder_from(current, Some(Path::new("/Users/n")), &temps);
+        let dir = resolve_client_dir_from(env(None, None), folder.as_deref());
+        normalize_project_scope_with(
+            None,
+            dir.as_deref(),
+            &names_stored_for_wide_folders(),
+            Some(Path::new("/Users/n/projects")),
+        )
+    }
+
+    #[test]
+    fn a_project_folder_and_its_subfolder_scope_to_the_project() {
+        for folder in ["/Users/n/projects/app", "/Users/n/projects/app/engine"] {
+            assert_eq!(
+                scope_from_folder(Ok(PathBuf::from(folder))),
+                (Some("app".to_string()), "app".to_string()),
+                "{folder}"
+            );
+        }
+    }
+
+    #[test]
+    fn wide_temporary_and_unknown_server_folders_stay_all() {
+        for folder in [
+            "/",
+            "/Users",
+            "/Users/n",
+            "/Users/n/projects",
+            "/Volumes/disk/Projects",
+            "/tmp",
+            "/private/tmp",
+            "/private/tmp/scratch",
+            "/Users/n/code/never-indexed",
+        ] {
+            assert_eq!(
+                scope_from_folder(Ok(PathBuf::from(folder))),
+                (None, "all".to_string()),
+                "{folder}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_deleted_server_folder_stays_all() {
+        let gone = std::io::Error::from(std::io::ErrorKind::NotFound);
+        assert_eq!(scope_from_folder(Err(gone)), (None, "all".to_string()));
+    }
+
+    #[test]
+    fn explicit_all_ignores_the_server_folder() {
+        let (project, label) = normalize_project_scope_with(
+            Some("all"),
+            Some("/Users/n/projects/app"),
+            &["app".to_string()],
+            Some(Path::new("/Users/n/projects")),
+        );
+        assert_eq!((project, label.as_str()), (None, "all"));
+    }
+
+    #[test]
+    fn temp_roots_cover_the_system_temp_folder_as_current_dir_reports_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = std::fs::canonicalize(dir.path()).unwrap();
+        assert_eq!(server_folder_from(Ok(real), None, &temp_roots()), None);
+    }
+
+    /// Revert the blank-value filter in `resolve_client_dir_from` and this
+    /// fails: `MCP_CLIENT_CWD=''` would win over `CLAUDE_PROJECT_DIR`.
     #[test]
     fn resolve_client_dir_from_empty_mcp_client_cwd_falls_back_to_claude_project_dir() {
-        let dir = resolve_client_dir_from(|key| match key {
-            "MCP_CLIENT_CWD" => Some(String::new()),
-            "CLAUDE_PROJECT_DIR" => Some("/Users/n/projects/X".to_string()),
-            _ => None,
-        });
+        let dir = resolve_client_dir_from(env(Some(""), Some("/Users/n/projects/X")), None);
         assert_eq!(dir, Some("/Users/n/projects/X".to_string()));
     }
 
-    /// Revert the `.filter(|v| !v.is_empty())` on the `CLAUDE_PROJECT_DIR`
-    /// branch and this fails: it would return `Some("")` instead of `None`,
-    /// which `resolve_verified_default_scope_project` would then try (and
-    /// fail) to resolve as a real directory instead of falling back to
-    /// `project=all`.
     #[test]
     fn resolve_client_dir_from_both_empty_is_none() {
-        let dir = resolve_client_dir_from(|key| match key {
-            "MCP_CLIENT_CWD" => Some(String::new()),
-            "CLAUDE_PROJECT_DIR" => Some(String::new()),
-            _ => None,
-        });
-        assert_eq!(dir, None);
+        assert_eq!(resolve_client_dir_from(env(Some(""), Some("")), None), None);
     }
 
     #[test]
     fn resolve_client_dir_from_neither_set_is_none() {
-        let dir = resolve_client_dir_from(|_| None);
-        assert_eq!(dir, None);
+        assert_eq!(resolve_client_dir_from(env(None, None), None), None);
     }
 
     #[test]
@@ -485,6 +706,62 @@ mod tests {
             projects.path(),
             |path| path.is_dir()
         ));
+    }
+
+    /// Claude Code files `my_app` as `my-app`, Codex and agy as `my_app`. The
+    /// first Codex session filed as `my_app` must not hide Claude's history.
+    #[test]
+    fn a_project_and_its_claude_folder_name_are_one_family() {
+        let projects = tempfile::tempdir().unwrap();
+        std::fs::create_dir(projects.path().join("my_app")).unwrap();
+        let family = |a: &str, b: &str| {
+            assert_eq!(
+                same_project_family_at_root(a, b, projects.path()),
+                same_project_family_at_root(b, a, projects.path()),
+            );
+            same_project_family_at_root(a, b, projects.path())
+        };
+        assert!(family("my_app", "my-app"));
+        assert!(family("my.app", "my-app"));
+        assert!(family("my_app", "my-app-sub"));
+        assert!(!family("my_app", "my-application"));
+        // Both encode to `--`, and neither is the other's encoded name.
+        assert!(!family("项目", "测试"));
+        assert!(!family("my_app", "my.app"));
+
+        let known = ["my-app", "my_app"].map(str::to_string);
+        let scope = resolve_verified_default_scope_project_at_root(
+            "/Users/n/projects/my_app/sub",
+            &known,
+            projects.path(),
+        );
+        assert_eq!(scope.as_deref(), Some("my_app"));
+
+        // Two real repositories stay two, and so do their subfolders.
+        std::fs::create_dir(projects.path().join("my-app")).unwrap();
+        assert!(!family("my_app", "my-app"));
+        assert!(!family("my_app", "my-app-sub"));
+        assert!(family("my-app", "my-app-sub"));
+    }
+
+    /// Outside `~/projects` the two hosts' names share no spelling at all.
+    #[test]
+    fn the_names_of_the_servers_own_folder_are_one_family() {
+        let family_from = |dir: Option<&str>, a: &str, b: &str| {
+            TEST_CLIENT_DIR.with(|slot| *slot.borrow_mut() = dir.map(str::to_string));
+            let answer = (same_project_family(a, b), same_project_family(b, a));
+            TEST_CLIENT_DIR.with(|slot| *slot.borrow_mut() = None);
+            assert_eq!(answer.0, answer.1);
+            answer.0
+        };
+        let (codex, claude) = ("foo", "-Users-n-code-foo");
+        let folder = Some("/Users/n/code/foo");
+        assert!(!family_from(None, codex, claude));
+        assert!(family_from(folder, codex, claude));
+        assert!(!family_from(folder, codex, "-Users-n-other-foo"));
+        // `repo-sub` can be a repository beside `repo`.
+        let sub = Some("/Users/n/projects/repo/sub");
+        assert!(!family_from(sub, "repo", "repo-sub"));
     }
 
     #[test]

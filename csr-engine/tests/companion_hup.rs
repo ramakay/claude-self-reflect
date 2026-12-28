@@ -6,6 +6,8 @@
 #![cfg(unix)]
 #[path = "support/exec_script.rs"]
 mod exec_script;
+#[path = "support/goal_pane_pty.rs"]
+mod goal_pane;
 #[path = "support/spawn_retry.rs"]
 mod spawn_retry;
 use std::{
@@ -116,11 +118,26 @@ impl Pane {
         Self::start_in(tempfile::tempdir().unwrap(), controlling, envs)
     }
     fn start_in(home: tempfile::TempDir, controlling: bool, envs: &[(&str, &str)]) -> Self {
+        Self::start_at(
+            home,
+            controlling,
+            envs,
+            Path::new(env!("CARGO_MANIFEST_DIR")),
+            80,
+        )
+    }
+    fn start_at(
+        home: tempfile::TempDir,
+        controlling: bool,
+        envs: &[(&str, &str)],
+        repo: &Path,
+        cols: u16,
+    ) -> Self {
         let spawning = SPAWN.lock().unwrap_or_else(|e| e.into_inner());
         let (mut master, mut slave) = (0, 0);
         let mut size = libc::winsize {
             ws_row: 30,
-            ws_col: 80,
+            ws_col: cols,
             ws_xpixel: 0,
             ws_ypixel: 0,
         };
@@ -143,6 +160,8 @@ impl Pane {
         command
             .env("HOME", home.path())
             .env("TERM_PROGRAM", "kitty")
+            // The same loop runs both panels; `companion_panel.rs` runs the picture one.
+            .env("CSR_COMPANION_RENDERER", "classic")
             .env_remove("CSR_COMPANION_PIXELS")
             .env_remove("CSR_PANE_HERDR_EVENTS")
             .env_remove("HERDR_SOCKET_PATH")
@@ -151,7 +170,7 @@ impl Pane {
                 "companion",
                 "pane",
                 "--repo",
-                env!("CARGO_MANIFEST_DIR"),
+                repo.to_str().unwrap(),
                 "--watch",
                 "--sid",
                 SID,

@@ -55,18 +55,31 @@ impl Saved {
 pub(super) struct Writer {
     frame: NamedTempFile,
     end: Boundary,
+    resume: Option<(File, Boundary, bool)>,
 }
 
 impl Writer {
-    pub(super) fn new(data: &Path, prefix: Option<(File, &Boundary)>) -> Result<Self> {
-        let mut frame = NamedTempFile::new_in(data)?;
+    pub(super) fn new(data: &Path, prefix: Option<(File, &Boundary, &Boundary)>) -> Result<Self> {
+        let mut frame = mirror::agent_temp(data)?;
         let mut end = Boundary::default();
-        if let Some((old, boundary)) = prefix {
-            let copied = io::copy(&mut old.take(boundary.compressed), frame.as_file_mut())?;
-            ensure!(copied == boundary.compressed, "short vendor mirror prefix");
+        let mut resume = None;
+        if let Some((old, boundary, installed)) = prefix {
+            ensure!(
+                old.metadata()?.len() == installed.compressed,
+                "vendor mirror changed"
+            );
+            let append = boundary.compressed == installed.compressed;
+            if !append {
+                // Agy amended an already mirrored step. Keep the stable
+                // prefix and replace the changed suffix atomically.
+                let copied = io::copy(&mut (&old).take(boundary.compressed), frame.as_file_mut())?;
+                ensure!(copied == boundary.compressed, "short vendor mirror prefix");
+            }
+            // Recheck this exact inode and row under the writer locks at commit.
+            resume = Some((old, installed.clone(), append));
             end = boundary.clone();
         }
-        Ok(Self { frame, end })
+        Ok(Self { frame, end, resume })
     }
 
     pub(super) fn encode(
@@ -76,6 +89,11 @@ impl Writer {
         let mut encoder = zstd::stream::Encoder::new(self.frame.as_file_mut(), 3)?;
         encoder.include_checksum(true)?;
         let start = self.end.uncompressed;
+        let base = self
+            .resume
+            .as_ref()
+            .filter(|(_, _, append)| *append)
+            .map_or(0, |(_, b, _)| b.compressed);
         feed(&mut |row| {
             write_mirror_row(row, |part| {
                 encoder.write_all(part)?;
@@ -87,13 +105,15 @@ impl Writer {
         if start == self.end.uncompressed && self.end.compressed > 0 {
             // An empty tail adds no data and does not need its own frame.
             drop(encoder);
-            self.frame.as_file_mut().set_len(self.end.compressed)?;
             self.frame
                 .as_file_mut()
-                .seek(SeekFrom::Start(self.end.compressed))?;
+                .set_len(self.end.compressed - base)?;
+            self.frame
+                .as_file_mut()
+                .seek(SeekFrom::Start(self.end.compressed - base))?;
         } else {
             encoder.finish()?;
-            self.end.compressed = self.frame.as_file().metadata()?.len();
+            self.end.compressed = base + self.frame.as_file().metadata()?.len();
         }
         Ok(self.end.clone())
     }
@@ -127,9 +147,34 @@ impl Writer {
 
     pub(super) fn install(self, engine: &Engine, rel: &str) -> Result<Saved> {
         let digest = self.end.hash.finalize().to_hex().to_string();
-        let meta = self.frame.as_file().metadata()?;
-        mirror::Mirror::new(engine.storage(), engine.data_dir(), engine.projects_dir())
-            .install_agent(rel, self.frame, self.end.uncompressed, digest)?;
+        let mirror =
+            mirror::Mirror::new(engine.storage(), engine.data_dir(), engine.projects_dir());
+        let meta = if let Some((file, boundary, append)) = &self.resume {
+            let meta = if *append {
+                file.metadata()?
+            } else {
+                self.frame.as_file().metadata()?
+            };
+            let prior_hash = boundary.hash.finalize().to_hex();
+            mirror.install_agent_update(
+                rel,
+                self.frame,
+                self.end.uncompressed,
+                digest,
+                Some(mirror::AgentPrefix {
+                    file,
+                    compressed: boundary.compressed,
+                    uncompressed: boundary.uncompressed,
+                    hash: prior_hash.as_str(),
+                    append: *append,
+                }),
+            )?;
+            meta
+        } else {
+            let meta = self.frame.as_file().metadata()?;
+            mirror.install_agent(rel, self.frame, self.end.uncompressed, digest)?;
+            meta
+        };
         Ok(Saved {
             end: self.end,
             file_id: (meta.dev(), meta.ino()),

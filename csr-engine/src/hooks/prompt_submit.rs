@@ -227,6 +227,7 @@ pub(super) async fn prepare_with_receipts_mode(
         text: String::new(),
         reason: None,
         effects: PendingEffects {
+            trial_line: None,
             reason: None,
             storage: engine.storage().clone(),
             receipts,
@@ -265,7 +266,10 @@ struct PendingImpression {
     items: Vec<ExposureItem>,
 }
 
+#[path = "trial.rs"]
+mod trial;
 struct PendingEffects {
+    trial_line: Option<String>,
     reason: Option<super::prompt_log::DecisionReason>,
     /// Where the render read. Exposure rows go here and are dropped, not
     /// waited for, when the database is busy.
@@ -334,6 +338,9 @@ impl PendingEffects {
     }
 
     fn commit_retrievals(&mut self) {
+        if let Some(line) = self.trial_line.take() {
+            crate::telemetry::append_timing_line(&line);
+        }
         for (id, source, session) in self.retrievals.drain(..) {
             let _ = self
                 .receipts
@@ -399,7 +406,8 @@ async fn handle_inner(
     match h_early_exit_for(source, pasted) {
         Some(EarlyExit::Silent) => return Ok(()),
         Some(EarlyExit::LineagePickup) => {
-            if let Some((ep, age)) = pick_lineage_episode(engine, cwd, prompt) {
+            if let Some((ep, age)) = pick_lineage_episode(engine, cwd, prompt, host_session(input))
+            {
                 emit_pickup(
                     output,
                     &ep,
@@ -475,7 +483,9 @@ async fn handle_classified_intent(
         match intent {
             crate::hooks::intent::Intent::Continue => {
                 classified_intent = "continue";
-                if let Some((ep, age)) = pick_lineage_episode(engine, cwd, prompt) {
+                if let Some((ep, age)) =
+                    pick_lineage_episode(engine, cwd, prompt, host_session(input))
+                {
                     emit_pickup(
                         output,
                         &ep,
@@ -498,7 +508,9 @@ async fn handle_classified_intent(
             }
             crate::hooks::intent::Intent::StateRecall => {
                 classified_intent = "state_recall";
-                if let Some((ep, age)) = pick_lineage_episode(engine, cwd, prompt) {
+                if let Some((ep, age)) =
+                    pick_lineage_episode(engine, cwd, prompt, host_session(input))
+                {
                     emit_pickup(
                         output,
                         &ep,
@@ -551,6 +563,7 @@ async fn handle_classified_intent(
                     &current_project,
                     input.session_id.as_deref(),
                     prompt,
+                    input.host_memory.then_some(cwd),
                 )
                 .await;
                 if let Some((ep, age, _score)) = &corr {
@@ -623,10 +636,13 @@ async fn handle_content(
     // line, never repeated (see `hooks::dream_match`). Runs before the
     // anchor-overlap pointer below because a receipted conclusion outranks a
     // "was modified recently" pointer, and both are one line.
-    if let Some(project) = resolve_project_from_cwd(&cwd.to_string_lossy()) {
+    let project_features = (!input.host_memory)
+        .then(|| resolve_project_from_cwd(&cwd.to_string_lossy()))
+        .flatten();
+    if let Some(project) = &project_features {
         if let Some((dream_id, line)) = crate::hooks::dream_match::injection_with_id_for_prompt(
             engine.storage(),
-            &project,
+            project,
             prompt,
             input.session_id.as_deref(),
         ) {
@@ -637,7 +653,7 @@ async fn handle_content(
             effects.reason = Some(super::prompt_log::DecisionReason::OnTopic);
             effects.record_impression(
                 input.session_id.as_deref(),
-                &project,
+                project,
                 "prompt_submit",
                 Some(prompt),
                 Some(query_vec),
@@ -661,8 +677,8 @@ async fn handle_content(
     }
 
     // Symbol-overlap gate: prompt names an anchored function → one-line pointer
-    if let Some(project) = resolve_project_from_cwd(&cwd.to_string_lossy()) {
-        if let Ok(rows) = engine.storage().get_project_anchors(&project, 200) {
+    if let Some(project) = &project_features {
+        if let Ok(rows) = engine.storage().get_project_anchors(project, 200) {
             let names: Vec<(String, String)> =
                 rows.into_iter().map(|(sid, a)| (sid, a.name)).collect();
             if let Some((sid, name)) = symbol_overlap(prompt, &names) {
@@ -670,7 +686,7 @@ async fn handle_content(
                 effects.reason = Some(super::prompt_log::DecisionReason::OnTopic);
                 effects.record_impression(
                     input.session_id.as_deref(),
-                    &project,
+                    project,
                     "prompt_submit",
                     Some(prompt),
                     Some(query_vec),
@@ -712,7 +728,10 @@ async fn handle_content(
     // rewritten to "failed approach don't retry: ..."), which the upstream
     // comment above keeps deliberately separate from the main query vector.
     // Set CSR_NO_ANTI_PATTERNS=1 to trade that recall for latency.
-    let anti_matches = if std::env::var("CSR_NO_ANTI_PATTERNS").as_deref() == Ok("1") {
+    let anti_matches = if input.host_memory
+        || std::env::var("CSR_NO_ANTI_PATTERNS").as_deref() == Ok("1")
+        || stages::expired()
+    {
         Vec::new()
     } else {
         anti_pattern::find_anti_pattern_matches(storage, embeddings, search, prompt, 0.5, 2).await
@@ -756,6 +775,7 @@ async fn handle_content(
                 &current_project,
                 input.session_id.as_deref(),
                 prompt,
+                input.host_memory.then_some(cwd),
             )
             .await
         }
@@ -778,7 +798,10 @@ async fn handle_content(
 
     // 2. Search chunks (past conversations) — scoped to current project
     // Over-fetch to compensate for project filtering (Codex M-1 fix)
-    let mut evidence = SearchEvidence::default();
+    let mut evidence = SearchEvidence {
+        needs_project_tag: input.host_memory,
+        ..Default::default()
+    };
     let chunk_results = search_chunks_with_vec(
         engine,
         prompt,
@@ -811,6 +834,9 @@ async fn handle_content(
     let mut raw_results: Vec<RawResult> = Vec::new();
     raw_results.extend(chunk_results);
     raw_results.extend(reflection_results);
+    if input.host_memory {
+        retain_host_results(storage, cwd, &mut raw_results);
+    }
     // The session each candidate came from: a chunk's conversation, a derived
     // reflection's `conv_` tag. Ranking drops tags, so record it here.
     let source_conversation: HashMap<String, String> = raw_results
@@ -859,32 +885,13 @@ async fn handle_content(
         &ancestry_releases,
     );
 
-    // 4b. Apply outcome-scored multiplier (v9: learning from past injection effectiveness)
-    {
-        let memory_ids: Vec<&str> = scored
-            .iter()
-            .filter_map(|r| r.memory_id.as_deref())
-            .collect();
-        if let Ok(stats) = storage.get_outcome_stats_batch(&memory_ids) {
-            for result in &mut scored {
-                if let Some(ref mid) = result.memory_id {
-                    if let Some(&(successes, failures)) = stats.get(mid) {
-                        result.final_score = predictor::apply_outcome_multiplier(
-                            result.final_score,
-                            successes,
-                            failures,
-                        );
-                    }
-                }
-            }
-            // Re-sort after outcome adjustment
-            scored.sort_by(|a, b| {
-                b.final_score
-                    .partial_cmp(&a.final_score)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            });
-        }
-    }
+    // 4b. The pick-up boost from past sessions: off unless CSR_OUTCOME_BOOST=1.
+    let boost = std::env::var("CSR_OUTCOME_BOOST").ok();
+    predictor::apply_outcome_boost(
+        &mut scored,
+        predictor::outcome_boost_opted_in(boost.as_deref()),
+        |ids| storage.get_outcome_stats_batch(ids).ok(),
+    );
 
     if let Some(trained) = crate::search::trained_rerank::rerank_prompt_with_latest(
         storage,
@@ -898,7 +905,7 @@ async fn handle_content(
     let mut review_items: Vec<InjectionItem> = Vec::new();
 
     // 5a. Code evolution for files mentioned in prompt (scoped by project, Codex M-3)
-    for file in current_files.iter().take(3) {
+    for file in current_files.iter().filter(|_| !input.host_memory).take(3) {
         if let Ok(evolutions) = storage.get_recent_code_evolution(file, &current_project, 3) {
             if !evolutions.is_empty() {
                 let summary = format_evolution_summary(file, &evolutions);
@@ -923,11 +930,12 @@ async fn handle_content(
     // Opt-out: graph slices issue one SQLite query per qualifying prompt token
     // (now bounded by MAX_SYMBOL_PROBES) plus a file-ledger read. Set
     // CSR_NO_GRAPH_SLICES=1 to skip the stage entirely.
-    let graph_slices = if std::env::var("CSR_NO_GRAPH_SLICES").as_deref() == Ok("1") {
-        Vec::new()
-    } else {
-        build_graph_slices_with_ids(storage, prompt, &current_files, &current_project)
-    };
+    let graph_slices =
+        if input.host_memory || std::env::var("CSR_NO_GRAPH_SLICES").as_deref() == Ok("1") {
+            Vec::new()
+        } else {
+            build_graph_slices_with_ids(storage, prompt, &current_files, &current_project)
+        };
     for slice in graph_slices {
         review_items.push(InjectionItem {
             content: slice.content,
@@ -1075,6 +1083,26 @@ async fn handle_content(
         &winning_exposures,
     );
 
+    // Opt in at the daemon. Only withhold a complete, ordinary memory block.
+    // Exclude prompts carrying warnings, untracked rows or earlier context.
+    if std::env::var("CSR_INJECTION_TRIAL").as_deref() == Ok("1")
+        && std::env::var("CSR_NO_TIMING_DETAIL").as_deref() != Ok("1")
+        && !formatted.text.is_empty()
+        && preface_exposures.is_empty()
+        && output.len() == formatted.text.len()
+        && rendered_exposures.len() == formatted.rendered_items.len()
+        && effects.dream_claims.is_empty()
+        && effects.impressions.is_empty()
+    {
+        if let Some((suppress, line)) = trial_record(input, &rendered_exposures, &scored) {
+            effects.trial_line = Some(line);
+            if suppress {
+                output.clear();
+                effects.reason = Some(super::prompt_log::DecisionReason::TrialHoldout);
+                return Ok(());
+            }
+        }
+    }
     // TAD: Log retrieval events only for actually-injected items (not filtered-out ones)
     if let Some(ref session_id) = input.session_id {
         for item in &rendered_exposures {
@@ -1119,48 +1147,9 @@ async fn handle_content(
     Ok(())
 }
 
-fn episode_exposure_item(
-    episode: &crate::hooks::stop::Episode,
-    score: Option<f64>,
-) -> ExposureItem {
-    ExposureItem {
-        rank: -1,
-        memory_id: episode.session_id.clone(),
-        conversation_id: Some(episode.session_id.clone()),
-        source_type: "episode".into(),
-        baseline_score: score,
-        cosine: score,
-        recency: None,
-        graph_proximity: None,
-        author: None,
-        is_scaffold: false,
-        is_mechanic: false,
-        supersedes: false,
-    }
-}
-
-fn scored_exposure_item(result: &predictor::ScoredResult) -> Option<ExposureItem> {
-    let memory_id = result.memory_id.clone()?;
-    let recency = result.signals.iter().find_map(|signal| match signal {
-        predictor::Signal::RecencyBoost(value) => Some(f64::from(*value)),
-        _ => None,
-    });
-    Some(ExposureItem {
-        rank: -1,
-        memory_id,
-        conversation_id: result.conversation_id.clone(),
-        source_type: result.source.clone(),
-        baseline_score: Some(f64::from(result.final_score)),
-        cosine: Some(f64::from(result.raw_score)),
-        recency,
-        graph_proximity: None,
-        author: (result.min_trust >= crate::provenance::TrustTier::UserHistory)
-            .then(|| "user".to_string()),
-        is_scaffold: crate::search::rerank::is_scaffold_text(&result.content),
-        is_mechanic: crate::search::rerank::is_mechanic_text(&result.content),
-        supersedes: false,
-    })
-}
+#[path = "prompt_exposure.rs"]
+mod exposure;
+use exposure::{episode_exposure_item, scored_exposure_item, trial_record};
 
 #[allow(clippy::too_many_arguments)]
 fn record_prompt_exposure(
@@ -1553,6 +1542,10 @@ fn is_pickup_echo(prompt: &str, episode_request: &str) -> bool {
 /// every Route-A pickup.
 const LINEAGE_CANDIDATE_LIMIT: usize = 3;
 
+fn host_session(input: &HookInput) -> Option<&str> {
+    input.session_id.as_deref().filter(|_| input.host_memory)
+}
+
 /// Lineage pickup: the most recent project episode that is NOT an echo
 /// of the current prompt. Replaces bare `latest_tier0_episode` at every
 /// Route-A call site so a stale episode whose own stored `request` just
@@ -1563,10 +1556,18 @@ fn pick_lineage_episode(
     engine: &Engine,
     cwd: &Path,
     prompt: &str,
+    current_host: Option<&str>,
 ) -> Option<(crate::hooks::stop::Episode, String)> {
-    crate::hooks::session_start::recent_episodes(engine, cwd, LINEAGE_CANDIDATE_LIMIT)
-        .into_iter()
-        .find(|(ep, _)| !is_episode_echo(prompt, ep))
+    let episodes =
+        crate::hooks::session_start::recent_episodes(engine, cwd, LINEAGE_CANDIDATE_LIMIT);
+    let local = current_host.map(|_| verified_episodes(engine.storage(), cwd, &episodes));
+    episodes.into_iter().find(|(ep, _)| {
+        Some(ep.session_id.as_str()) != current_host
+            && local
+                .as_ref()
+                .is_none_or(|ids| ids.contains(&ep.session_id))
+            && !is_episode_echo(prompt, ep)
+    })
 }
 
 /// Semantic-pickup rendering for a topically-matched-but-not-lineage
@@ -1652,6 +1653,7 @@ async fn correlate_episode(
     project: &str,
     current_session: Option<&str>,
     prompt: &str,
+    host_cwd: Option<&Path>,
 ) -> Option<(crate::hooks::stop::Episode, String, f32)> {
     let results = {
         let wait = stages::time(Stage::IndexWait);
@@ -1707,6 +1709,11 @@ async fn correlate_episode(
         }
         candidates.push((r.score, conv_id.to_string()));
     }
+    if let Some(cwd) = host_cwd {
+        let ids: Vec<_> = candidates.iter().map(|(_, sid)| sid.clone()).collect();
+        let local = super::host_scope::verified(engine.storage(), cwd, &ids);
+        candidates.retain(|(_, sid)| local.contains(sid));
+    }
     let mut episodes = episodes_for_conversations(engine, &candidates);
     // Collect every eligible candidate, then rank recency-weighted — raw
     // score order alone anchored a 3-week-old prompt-echo over the session
@@ -1716,7 +1723,9 @@ async fn correlate_episode(
         let Some((ep, ts)) = episodes.remove(conv_id) else {
             continue;
         };
-        if !crate::hooks::session_start::episode_carries_state(&ep) {
+        if (host_cwd.is_some() && ep.project != project)
+            || !crate::hooks::session_start::episode_carries_state(&ep)
+        {
             continue;
         }
         // Skip episodes whose stored request is a near-verbatim echo of the

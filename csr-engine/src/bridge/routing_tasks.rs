@@ -9,6 +9,7 @@ pub(crate) const STALE_TASK_SECS: f64 = 72.0 * 3600.0;
 
 #[derive(Debug)]
 pub(super) struct Task {
+    pub root_item: String,
     pub label: String,
     pub kind: Kind,
     pub target: Option<String>,
@@ -25,10 +26,22 @@ pub(crate) struct OpenTasks {
 }
 
 fn kind(data: &Value) -> Option<Kind> {
-    ["kind", "task_kind", "role"].into_iter().find_map(|key| {
+    let kind = ["kind", "task_kind", "role"].into_iter().find_map(|key| {
         let kind = Kind::parse(data[key].as_str()?);
         (kind != Kind::Unknown).then_some(kind)
-    })
+    });
+    if kind == Some(Kind::Build)
+        && (data["architecture"] == true
+            || ["task_kind", "role"].into_iter().any(|key| {
+                data[key]
+                    .as_str()
+                    .is_some_and(|s| Kind::parse(s) == Kind::Architecture)
+            }))
+    {
+        Some(Kind::Architecture)
+    } else {
+        kind
+    }
 }
 
 fn dependencies(data: &Value) -> Option<Vec<String>> {
@@ -122,6 +135,7 @@ impl Queue {
             .copied();
         let index = existing.unwrap_or_else(|| {
             self.tasks.push(Task {
+                root_item: thread.unwrap_or(id).to_owned(),
                 label: label.to_owned(),
                 kind: if label == "E2E1" {
                     Kind::Build
@@ -185,9 +199,17 @@ impl Queue {
     }
 
     fn next(self) -> (Option<Task>, bool) {
-        let queued = self.tasks.iter().any(|task| task.status == "queued");
+        self.next_matching(None)
+    }
+
+    fn next_matching(self, label: Option<&str>) -> (Option<Task>, bool) {
+        let queued = self
+            .tasks
+            .iter()
+            .any(|task| task.status == "queued" && label.is_none_or(|label| task.label == label));
         let index = self.tasks.iter().position(|task| {
             task.status == "queued"
+                && label.is_none_or(|label| task.label == label)
                 && task.dependencies.iter().all(|dependency| {
                     self.by_ref
                         .get(dependency)
@@ -204,6 +226,20 @@ pub(super) fn oldest(
     viewer: &str,
     now: f64,
 ) -> anyhow::Result<(Option<Task>, bool)> {
+    load_queue(conn, room, viewer, now).map(Queue::next)
+}
+
+pub(super) fn matching(
+    conn: &Connection,
+    room: &str,
+    viewer: &str,
+    now: f64,
+    label: &str,
+) -> anyhow::Result<(Option<Task>, bool)> {
+    load_queue(conn, room, viewer, now).map(|queue| queue.next_matching(Some(label)))
+}
+
+fn load_queue(conn: &Connection, room: &str, viewer: &str, now: f64) -> anyhow::Result<Queue> {
     let mut stmt = conn.prepare(
         "SELECT id, origin_session, origin_provider, to_session, observed_at, data
          FROM bridge_items
@@ -232,7 +268,7 @@ pub(super) fn oldest(
             serde_json::from_str(&raw)?,
         );
     }
-    Ok(queue.next())
+    Ok(queue)
 }
 
 /// The room's open tasks for the room brief: the newest status per task, newest task first,
@@ -348,6 +384,27 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn architecture_requires_explicit_task_metadata() {
+        assert_eq!(
+            kind(&json!({"kind":"build","task":"architecture plan"})),
+            Some(Kind::Build)
+        );
+        assert_eq!(
+            kind(&json!({"kind":"build","architecture":true})),
+            Some(Kind::Architecture)
+        );
+        assert_eq!(
+            kind(&json!({"kind":"build","task_kind":"architect"})),
+            Some(Kind::Architecture)
+        );
+        assert_eq!(
+            kind(&json!({"kind":"review","architecture":true})),
+            Some(Kind::Review)
+        );
+        assert_eq!(kind(&json!({"kind":"browser"})), Some(Kind::Browser));
+    }
 
     #[test]
     fn queued_tasks_use_root_order_latest_status_and_completed_dependencies() {

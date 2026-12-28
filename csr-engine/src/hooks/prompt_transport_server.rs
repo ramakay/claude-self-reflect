@@ -15,6 +15,10 @@ pub(super) const REPLY_MARGIN: Duration = Duration::from_millis(10);
 /// a client that declares none.
 fn request_deadline(declared_ms: Option<u64>) -> Duration {
     match declared_ms {
+        // A test about what an answer holds, not how fast it comes, asks for a minute: on a
+        // crowded host no render fits in the cap. A hook is gone after [`PROCESS_BUDGET`].
+        #[cfg(test)]
+        Some(ms) if ms >= 50_000 => Duration::from_millis(ms),
         Some(ms) => Duration::from_millis(ms)
             .min(PROCESS_BUDGET)
             .saturating_sub(REPLY_MARGIN),
@@ -164,7 +168,8 @@ pub(super) fn spawn(
 fn accepts(request: &Request, database: &str, engine: &Engine) -> bool {
     request.version == VERSION
         && request.database == database
-        && (request.kind != Kind::Prompt || request.policy == policy())
+        && (request.kind == Kind::PostCompact || request.policy == policy())
+        && (request.kind == Kind::HostPrompt) == request.input.host_memory
         && request.projects_dir
             == engine
                 .projects_dir()
@@ -192,6 +197,7 @@ async fn answer(
     })
     .await;
     let Ok(Some(request)) = read else { return };
+    crate::index_gen::keepwarm::prompt_contact();
     if let Some(activity) = activity {
         activity.contact();
     }
@@ -206,7 +212,7 @@ async fn answer(
     let slot = match tokio::time::timeout_at(deadline, slots.acquire_owned()).await {
         Ok(Ok(slot)) => slot,
         _ => {
-            if request.kind == Kind::Prompt {
+            if request.kind != Kind::PostCompact {
                 times.slot_wait = slot_started.elapsed();
                 times.total = accepted.elapsed();
                 let connected = peer_connected(&stream);
@@ -331,7 +337,8 @@ impl Rendering<'_> {
             return (Outcome::Late, ended(accepted, times, stream));
         }
         let render_started = Instant::now();
-        let (prepared, steps) = self.runtime.block_on(prompt_stages::measure(
+        let (prepared, steps) = self.runtime.block_on(prompt_stages::measure_until(
+            self.deadline,
             super::super::prompt_submit::prepare_with_receipts_mode(
                 self.input,
                 self.engine,

@@ -1,3 +1,4 @@
+claude-sess
 ☾ What if one of Fable's three prototypes
 made the what-if question the star of the
 pane, as you wanted on 10-09?
@@ -16,7 +17,6 @@ layout edit. · turns 4, 8
 Story · refreshed <1m ago
 Text parity is ready for review.
 ~ reader.rs · read ⌗8e4e3f27
-+ render/instrument.rs · meta ⌗7625eed7
 Claude · 48% of the week left · resets in 3d
 22h
 Codex · 59% of the week left · resets in 3d

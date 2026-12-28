@@ -4,7 +4,7 @@ use rusqlite::{Connection, OptionalExtension};
 const CHUNKS_FTS_COMPACTION_KEY: &str = "chunks_fts_external_content_v1";
 const CHUNKS_FTS_PENDING_VACUUM: &str = "pending_vacuum";
 const CHUNKS_FTS_PENDING_REBUILD: &str = "pending_rebuild";
-const CHUNKS_FTS_COMPLETE: &str = "complete";
+pub(super) const CHUNKS_FTS_COMPLETE: &str = "complete";
 
 const CREATE_EXTERNAL_CHUNKS_FTS: &str = "
     CREATE VIRTUAL TABLE chunks_fts USING fts5(
@@ -62,7 +62,7 @@ const DROP_CHUNKS_FTS_TRIGGERS: &str = "
     DROP TRIGGER IF EXISTS chunks_fts_au;
 ";
 
-fn fts_migration_state(conn: &Connection) -> Result<Option<String>> {
+pub(super) fn fts_migration_state(conn: &Connection) -> Result<Option<String>> {
     conn.query_row(
         "SELECT value FROM meta WHERE key = ?1",
         [CHUNKS_FTS_COMPACTION_KEY],
@@ -150,7 +150,7 @@ fn migrate_chunks_fts(conn: &Connection) -> Result<()> {
             conn.execute_batch(CREATE_EXTERNAL_CHUNKS_FTS)?;
         }
         conn.execute_batch(CREATE_CHUNKS_FTS_TRIGGERS)?;
-        conn.execute("INSERT INTO chunks_fts(chunks_fts) VALUES('rebuild')", [])?;
+        super::integrity::rebuild_chunks_fts(conn)?;
         verify_chunks_fts(conn)?;
         set_fts_migration_state(
             conn,
@@ -313,7 +313,7 @@ fn finish_chunks_fts_compaction(conn: &Connection) -> Result<()> {
     if state == CHUNKS_FTS_PENDING_REBUILD {
         conn.execute_batch("SAVEPOINT csr_chunks_fts_post_vacuum_rebuild")?;
         let rebuilt = (|| -> Result<()> {
-            conn.execute("INSERT INTO chunks_fts(chunks_fts) VALUES('rebuild')", [])?;
+            super::integrity::rebuild_chunks_fts(conn)?;
             verify_chunks_fts(conn)?;
             set_fts_migration_state(conn, CHUNKS_FTS_COMPLETE)?;
             Ok(())
@@ -754,9 +754,9 @@ pub fn run(conn: &Connection) -> Result<()> {
                 "ALTER TABLE code_edges ADD COLUMN src_file TEXT NOT NULL DEFAULT '';",
             )?;
         }
-        let _ = conn.execute_batch(
+        super::setup::optional(conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS idx_code_edges_file ON code_edges(src_file);",
-        );
+        ))?;
     }
 
     // Migration: witness-closure resolution columns on code_edges (v9.5 Phase 1).
@@ -875,9 +875,9 @@ pub fn run(conn: &Connection) -> Result<()> {
                 "ALTER TABLE code_nodes ADD COLUMN last_chunk_id TEXT;",
             )?;
         }
-        let _ = conn.execute_batch(
+        super::setup::optional(conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS idx_code_nodes_repo_root ON code_nodes(repo_root);",
-        );
+        ))?;
 
         let has_repo_root_evolution: bool = conn
             .prepare("SELECT repo_root FROM code_evolution LIMIT 0")
@@ -890,9 +890,9 @@ pub fn run(conn: &Connection) -> Result<()> {
                 "ALTER TABLE code_evolution ADD COLUMN repo_root TEXT;",
             )?;
         }
-        let _ = conn.execute_batch(
+        super::setup::optional(conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS idx_code_evolution_repo_root ON code_evolution(repo_root);",
-        );
+        ))?;
     }
 
     // code_node_attribution (WP2 Stage 2, H4/H5/H6 remediation — receipts
@@ -967,9 +967,9 @@ pub fn run(conn: &Connection) -> Result<()> {
         if !has_ast_status {
             add_column(conn, "code_graph_file_state", "ast_status", "ALTER TABLE code_graph_file_state ADD COLUMN ast_status TEXT NOT NULL DEFAULT 'supported';")?;
         }
-        let _ = conn.execute_batch(
+        super::setup::optional(conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS idx_code_graph_file_state_ast_status ON code_graph_file_state(ast_status);",
-        );
+        ))?;
     }
 
     // Migration: per-file resolve generations on code_graph_file_state. An
@@ -985,10 +985,10 @@ pub fn run(conn: &Connection) -> Result<()> {
         if !has_column(conn, "code_graph_file_state", "resolved_gen")? {
             add_column(conn, "code_graph_file_state", "resolved_gen", "ALTER TABLE code_graph_file_state ADD COLUMN resolved_gen INTEGER NOT NULL DEFAULT 0;")?;
         }
-        let _ = conn.execute_batch(
+        super::setup::optional(conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS idx_code_graph_file_state_pending
                  ON code_graph_file_state(project) WHERE graph_gen > resolved_gen;",
-        );
+        ))?;
         // A build that resolved only the edited file left the rest of the work
         // as `dirty = 1` plus a `graph_catchup:*` hint in `meta`, for a catch-up
         // that no longer exists. Queue those files for the drain and drop the
@@ -1123,9 +1123,9 @@ pub fn run(conn: &Connection) -> Result<()> {
             )?;
         }
         // Always try to create the index (safe with IF NOT EXISTS)
-        let _ = conn.execute_batch(
+        super::setup::optional(conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS idx_code_evolution_project ON code_evolution(project_name, file_path);",
-        );
+        ))?;
     }
 
     // Migration: add conversation_id to import_state if missing (for existing DBs)
@@ -1142,47 +1142,8 @@ pub fn run(conn: &Connection) -> Result<()> {
         conn.execute_batch("CREATE INDEX IF NOT EXISTS idx_import_conversation_id ON import_state(conversation_id);")?;
     }
 
-    // Per-file cumulative suppression totals make the global counters idempotent
-    // across the full-file reparses used by incremental transcript imports.
-    // Legacy rows stay NULL until their first reparse establishes a baseline;
-    // fresh databases use the NOT NULL zero defaults in CREATE TABLE above.
-    let has_tool_suppression_col = conn
-        .prepare("SELECT csr_tool_blocks_suppressed FROM import_state LIMIT 0")
-        .is_ok();
-    if !has_tool_suppression_col {
-        add_column(
-            conn,
-            "import_state",
-            "csr_tool_blocks_suppressed",
-            "ALTER TABLE import_state ADD COLUMN csr_tool_blocks_suppressed INTEGER;",
-        )?;
-    }
-    let has_wrapper_suppression_col = conn
-        .prepare("SELECT csr_hook_wrappers_scrubbed FROM import_state LIMIT 0")
-        .is_ok();
-    if !has_wrapper_suppression_col {
-        add_column(
-            conn,
-            "import_state",
-            "csr_hook_wrappers_scrubbed",
-            "ALTER TABLE import_state ADD COLUMN csr_hook_wrappers_scrubbed INTEGER;",
-        )?;
-    }
-
-    // Per-file cumulative secret-redaction counts (JSON `{kind: n}`, NULL = none),
-    // for the same reason as the suppression totals above: a reparse of a growing
-    // transcript sees the same secrets again and must not count them twice.
-    let has_secrets_col = conn
-        .prepare("SELECT secrets_redacted FROM import_state LIMIT 0")
-        .is_ok();
-    if !has_secrets_col {
-        add_column(
-            conn,
-            "import_state",
-            "secrets_redacted",
-            "ALTER TABLE import_state ADD COLUMN secrets_redacted TEXT;",
-        )?;
-    }
+    // Per-file cumulative totals (suppression, secrets, skill bodies).
+    import_columns::ensure(conn)?;
 
     // Migration: add summary column to chunks table if missing (for timeline display)
     let has_summary_col: bool = conn.prepare("SELECT summary FROM chunks LIMIT 0").is_ok();
@@ -1324,13 +1285,15 @@ pub fn run(conn: &Connection) -> Result<()> {
 
     // Keyword index over reflections (see `CREATE_REFLECTIONS_FTS`). One-shot
     // per database: create the table and triggers, then backfill every row
-    // that already exists; the triggers keep it current from then on.
+    // that already exists; the triggers keep it current from then on. A run that
+    // ended before its mark in `meta` is made again, so it begins with no rows.
     {
         let installed = crate::storage::queries::get_meta(conn, "reflections_fts_v1")?.is_some();
         if !installed {
             conn.execute_batch(CREATE_REFLECTIONS_FTS)?;
             conn.execute_batch(
-                "INSERT INTO reflections_fts(id, content) SELECT id, content FROM reflections;",
+                "BEGIN IMMEDIATE; DELETE FROM reflections_fts;
+                 INSERT INTO reflections_fts(id, content) SELECT id, content FROM reflections; COMMIT;",
             )?;
             crate::storage::queries::set_meta(conn, "reflections_fts_v1", "1")?;
         }
@@ -2376,7 +2339,7 @@ pub fn run(conn: &Connection) -> Result<()> {
             BEFORE DELETE ON intent_events
             BEGIN SELECT RAISE(ABORT, 'intent_events is append-only'); END;",
     )?;
-    migrate_intent_events_identity_v2(conn)?;
+    intent_identity::migrate(conn)?;
     migrate_intent_events_detector_v3(conn)?;
     migrate_artifact_provenance(conn)?;
     migrate_strip_memory_tag_from_derived_reflections(conn)?;
@@ -2915,70 +2878,6 @@ const CREATE_CODEMAP: &str = "
     );
 ";
 
-/// `intent_events_v2`: make the transcript part of an event's identity.  A
-/// parent session may have many child transcripts whose turns and byte
-/// offsets overlap, so the v1 key lost all but the first child event.
-fn migrate_intent_events_identity_v2(conn: &Connection) -> Result<()> {
-    let sql: Option<String> = conn
-        .query_row(
-            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'intent_events'",
-            [],
-            |row| row.get(0),
-        )
-        .optional()?;
-    let Some(sql) = sql else {
-        return Ok(());
-    };
-    let compact: String = sql.chars().filter(|ch| !ch.is_whitespace()).collect();
-    if compact.contains("UNIQUE(session_id,transcript_path,turn,kind,byte_start)") {
-        return Ok(());
-    }
-
-    conn.execute_batch(
-        "DROP TRIGGER IF EXISTS intent_events_no_update;
-         DROP TRIGGER IF EXISTS intent_events_no_delete;
-         DROP INDEX IF EXISTS idx_intent_events_project_ts;
-         DROP INDEX IF EXISTS idx_intent_events_project_symbol;
-         ALTER TABLE intent_events RENAME TO intent_events_v1_old;
-         CREATE TABLE intent_events (
-            id              INTEGER PRIMARY KEY AUTOINCREMENT,
-            session_id      TEXT NOT NULL,
-            project         TEXT NOT NULL,
-            turn            INTEGER NOT NULL,
-            kind            TEXT NOT NULL CHECK (kind IN ('correction','redirect','abandoned')),
-            quote           TEXT NOT NULL,
-            transcript_path TEXT NOT NULL,
-            byte_start      INTEGER NOT NULL,
-            byte_end        INTEGER NOT NULL,
-            prior_claim     TEXT NOT NULL DEFAULT '',
-            symbol          TEXT,
-            file            TEXT,
-            classifier_hash TEXT NOT NULL,
-            ts              TEXT NOT NULL,
-            created_at      TEXT NOT NULL DEFAULT (datetime('now')),
-            UNIQUE(session_id, transcript_path, turn, kind, byte_start)
-         );
-         INSERT INTO intent_events
-            (id, session_id, project, turn, kind, quote, transcript_path,
-             byte_start, byte_end, prior_claim, symbol, file, classifier_hash,
-             ts, created_at)
-         SELECT id, session_id, project, turn, kind, quote, transcript_path,
-                byte_start, byte_end, prior_claim, symbol, file, classifier_hash,
-                ts, created_at
-           FROM intent_events_v1_old;
-         DROP TABLE intent_events_v1_old;
-         CREATE INDEX idx_intent_events_project_ts ON intent_events(project, ts);
-         CREATE INDEX idx_intent_events_project_symbol ON intent_events(project, symbol);
-         CREATE TRIGGER intent_events_no_update
-            BEFORE UPDATE ON intent_events
-            BEGIN SELECT RAISE(ABORT, 'intent_events is append-only'); END;
-         CREATE TRIGGER intent_events_no_delete
-            BEFORE DELETE ON intent_events
-            BEGIN SELECT RAISE(ABORT, 'intent_events is append-only'); END;",
-    )?;
-    Ok(())
-}
-
 /// `intent_events_v3`: detector provenance and abandonment-marker receipts.
 /// These are deliberately additive ALTERs so an interrupted upgrade is
 /// repaired one missing column at a time without rebuilding immutable rows.
@@ -3430,6 +3329,11 @@ pub(crate) fn backfill_worktree_paths(conn: &Connection) -> Result<()> {
     // `hooks::post_tool_use::update_code_graph` stops new ones being written.
     Ok(())
 }
+
+#[path = "migrations_import_columns.rs"]
+mod import_columns;
+#[path = "migrations_intent_identity.rs"]
+mod intent_identity;
 
 #[cfg(test)]
 #[path = "migrations_tests.rs"]

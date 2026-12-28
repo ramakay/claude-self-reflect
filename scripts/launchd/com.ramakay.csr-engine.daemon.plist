@@ -39,9 +39,11 @@
     <key>CSR_NO_CODEX_IMPORT</key>
     <string>1</string>
     <!-- launchd starts with a bare PATH; the claude CLI (narratives, ratification,
-         strategy dreams) lives under ~/.local/bin on a typical install. -->
+         strategy dreams) lives under ~/.local/bin on a typical install.
+         Homebrew's folder comes before /usr/local/bin, where an Apple silicon
+         Mac can still hold Intel programs. -->
     <key>PATH</key>
-    <string>/Users/YOUR_USERNAME/.local/bin:/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin</string>
+    <string>/Users/YOUR_USERNAME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
   </dict>
   <!-- Without this launchd runs the daemon from `/`. Its headless `claude -p`
        children inherit that cwd, so Claude Code's seatbelt profile is scoped at

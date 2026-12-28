@@ -183,6 +183,26 @@ impl super::Storage {
         })
     }
 
+    /// A forced one-time comparison does not refresh an existing waiting mark.
+    pub(crate) fn record_legacy_unplaced_once(&self, conversation_id: &str) -> Result<()> {
+        self.with_connection(|conn| {
+            let exists: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM legacy_import_unplaced WHERE conversation_id=?1)",
+                [conversation_id],
+                |row| row.get(0),
+            )?;
+            if !exists {
+                conn.execute(
+                    "INSERT OR IGNORE INTO legacy_import_unplaced
+                     (conversation_id, first_tried_at, last_tried_at, tries)
+                     VALUES (?1, ?2, ?2, 1)",
+                    params![conversation_id, chrono::Utc::now().to_rfc3339()],
+                )?;
+            }
+            Ok(())
+        })
+    }
+
     /// `(placed, waiting)`: legacy conversations with a recorded frontier, and
     /// those import tried to place and could not. Two primary-key table counts.
     pub fn legacy_frontier_counts(&self) -> Result<(i64, i64)> {

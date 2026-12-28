@@ -17,6 +17,7 @@ use std::{
 };
 
 const RECIPE: &str = "install-csr-engine";
+mod goal_replay;
 const STEPS: [&str; 5] = ["fmt", "clippy", "test", "installer", "build"];
 
 #[derive(Serialize, Deserialize)]
@@ -131,6 +132,10 @@ struct Stamp {
     ended: Option<String>,
     steps: Vec<Step>,
     artifact: Option<Report>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    goal_observation: Option<crate::bridge::goals::measurement::Observation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    goal_replay_error: Option<String>,
     passed: bool,
     error: Option<String>,
 }
@@ -140,6 +145,16 @@ fn stamp_path(keep: &Path, tip: &str) -> PathBuf {
 }
 
 impl Stamp {
+    fn finish_goal(&mut self, replay: Result<crate::bridge::goals::measurement::Observation>) {
+        match replay {
+            Ok(o) => self.goal_observation = Some(o),
+            Err(e) => {
+                let reason = crate::bridge::item::truncate_utf8(&e.to_string(), 160).to_owned();
+                println!("goal replay unavailable: {reason}");
+                self.goal_replay_error = Some(reason);
+            }
+        }
+    }
     fn artifact(&self, tip: &str, builder: &str, allowed: &[String]) -> Result<&Report> {
         ensure!(self.tip == tip, "verification stamp is for another commit");
         ensure!(
@@ -205,6 +220,7 @@ fn qualify(
     config: &Config,
     recipe: &Recipe,
     stamp: &mut Stamp,
+    goals: Option<&goal_replay::Targets>,
 ) -> Result<()> {
     let b = &config.builders[&recipe.from_builder];
     let disk: Vec<_> = config.gates.iter().filter(|(_, gate)|matches!(gate, Gate::BuilderFree{builder,..} if builder==&recipe.from_builder)).map(|(n,_)|n.clone()).collect();
@@ -216,17 +232,14 @@ fn qualify(
         .context("missing worktree name")?;
     state::valid_name(name)?;
     let unique = uuid::Uuid::new_v4();
-    let expand = |s: &str| {
-        s.replace("{name}", name)
-            .replace("{tip12}", &stamp.tip[..12])
-    };
+    let tip = stamp.tip.clone();
+    let expand = |s: &str| s.replace("{name}", name).replace("{tip12}", &tip[..12]);
     let repo = remote_path(&b.commit_repo);
     let tree = format!(
         "{}/{name}-verify-{unique}",
         b.remote_root.trim_end_matches('/')
     );
     let dir = remote_path(&tree);
-    let tip = &stamp.tip;
     let ssh = |cmd: &str| gates::output(&mut gates::ssh(host, cmd));
     let reference = format!(
         "refs/heads/{}-verify-{unique}",
@@ -301,12 +314,26 @@ fn qualify(
             }
             stamp.steps.push(status);
         }
+        let artifact = stamp.artifact(&tip, &b.host, &recipe.known_red)?;
+        if let Some(targets) = goals {
+            let replay = targets.observe(
+                &goal_replay::ContextOfRun {
+                    config,
+                    recipe,
+                    tree: &tree,
+                    host,
+                    name,
+                    run_id: unique,
+                },
+                artifact,
+            );
+            stamp.finish_goal(replay);
+        }
         Ok(())
     })();
     let removed = ssh(&format!("git -C {repo} worktree remove --force {dir}"));
     result?;
     removed?;
-    stamp.artifact(tip, &b.host, &recipe.known_red)?;
     Ok(())
 }
 
@@ -331,12 +358,18 @@ pub(super) fn run(keep: &Path, requested: Option<&str>) -> Result<()> {
     let lock = state::lock(&path.with_extension("lock"))?;
     fs2::FileExt::lock_exclusive(&lock)?;
     let time = || gates::time("America/Los_Angeles");
+    let goals = goal_replay::Targets::selected(keep, &work).unwrap_or_else(|e| {
+        println!("goal selection unavailable: {e}");
+        None
+    });
     let mut stamp = Stamp {
         tip: tip.clone(),
         started: time()?,
         ended: None,
         steps: vec![],
         artifact: None,
+        goal_observation: None,
+        goal_replay_error: None,
         passed: false,
         error: None,
     };
@@ -348,7 +381,7 @@ pub(super) fn run(keep: &Path, requested: Option<&str>) -> Result<()> {
         )?)
     };
     save(&stamp)?;
-    let verdict = qualify(&work, keep, &config, recipe, &mut stamp);
+    let verdict = qualify(&work, keep, &config, recipe, &mut stamp, goals.as_ref());
     stamp.ended = Some(time()?);
     stamp.passed = verdict.is_ok();
     if let Err(e) = verdict {
@@ -358,6 +391,31 @@ pub(super) fn run(keep: &Path, requested: Option<&str>) -> Result<()> {
     if let Some(e) = &stamp.error {
         println!("not verified: {e}");
         bail!("verification failed");
+    }
+    if let Some(targets) = &goals {
+        if let Err(e) = targets.record(
+            &tip,
+            stamp.goal_observation.as_ref(),
+            stamp.goal_replay_error.as_deref(),
+        ) {
+            println!("goal receipt unavailable: {e}");
+        } else if let Some(o) = &stamp.goal_observation {
+            let r = &o.replay;
+            println!(
+                "{}: default {}/{}, control {}/{}, Gemma 256 {}/{}, Gemma 768 {}/{}; {} bytes; {}",
+                o.producer,
+                r.default,
+                r.total,
+                r.baseline,
+                r.total,
+                r.gemma256,
+                r.total,
+                r.gemma768,
+                r.total,
+                o.bytes,
+                o.source
+            );
+        }
     }
     println!(
         "verified {} sha256 {}",

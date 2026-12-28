@@ -109,12 +109,12 @@ fn parse_dynamic_expression(
             }
             if let Some(n_str) = rest.strip_suffix(" days") {
                 if let Ok(n) = n_str.trim().parse::<i64>() {
-                    return Ok((now - Duration::days(n), now));
+                    return Ok((now - Duration::days(n.clamp(0, 366 * 100)), now));
                 }
             }
             if let Some(n_str) = rest.strip_suffix(" weeks") {
                 if let Ok(n) = n_str.trim().parse::<i64>() {
-                    return Ok((now - Duration::weeks(n), now));
+                    return Ok((now - Duration::weeks(n.clamp(0, 53 * 100)), now));
                 }
             }
             if let Some(n_str) = rest
@@ -152,7 +152,7 @@ fn parse_dynamic_expression(
     // "N days ago"
     if let Some(rest) = expr.strip_suffix(" days ago") {
         if let Ok(n) = rest.trim().parse::<i64>() {
-            let target = today_start - Duration::days(n);
+            let target = today_start - Duration::days(n.clamp(0, 366 * 100));
             let end = target + Duration::days(1);
             return Ok((target, end));
         }
@@ -169,7 +169,12 @@ fn parse_dynamic_expression(
             .and_hms_opt(0, 0, 0)
             .expect("midnight is always valid")
             .and_utc();
-        let end = start + Duration::days(1);
+        let end = date
+            .succ_opt()
+            .ok_or_else(|| anyhow!("Date is outside the supported range"))?
+            .and_hms_opt(0, 0, 0)
+            .expect("midnight is always valid")
+            .and_utc();
         return Ok((start, end));
     }
 

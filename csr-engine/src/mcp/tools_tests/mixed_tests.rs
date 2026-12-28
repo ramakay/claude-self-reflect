@@ -848,6 +848,510 @@ fn agent_resolution_neither_annotates_nor_sinks_but_user_confirmed_does() {
 }
 
 #[tokio::test]
+async fn r2_split_channels_prefer_parent() {
+    review_split_channels("agent-child", true, false, false).await;
+}
+
+#[tokio::test]
+async fn r2_split_channels_prefer_plan_origin() {
+    review_split_channels("plan:catalog", false, false, false).await;
+}
+
+#[tokio::test]
+async fn r3_parent_answer_beats_parent_question() {
+    review_split_channels("agent-child", true, true, false).await;
+}
+
+#[tokio::test]
+#[ignore = "requires the staged Gemma query model"]
+async fn r5_serving_parent_answer() {
+    review_split_channels("agent-child", true, true, true).await;
+}
+
+fn review_vector(cosine: f32) -> Vec<f32> {
+    vec![cosine, (1.0 - cosine * cosine).sqrt(), 0.0, 0.0]
+}
+
+async fn review_split_channels(derived: &str, sidechain: bool, with_question: bool, gemma: bool) {
+    let storage = Arc::new(Storage::open_memory().unwrap());
+    let mut index = SearchEngine::new(8);
+    let vector = review_vector(0.99);
+    let mut parent = enriched_result_conv("root-row", "root-session", 1.0, 0).chunk;
+    parent.content = "We rebuild each damaged local catalog during recovery.".into();
+    parent.author = crate::provenance::Speaker::Assistant;
+    storage
+        .insert_chunk(&parent, &[0.0, 1.0, 0.0, 0.0])
+        .unwrap();
+    if with_question {
+        let mut question = parent.clone();
+        question.id = "parent-question".into();
+        question.content = "Can it be recovered?".into();
+        let vector = review_vector(0.90);
+        storage.insert_chunk(&question, &vector).unwrap();
+        index.insert_chunk(question.id, vector);
+    }
+    let mut child = parent.clone();
+    child.id = "derived-row".into();
+    child.conversation_id = derived.into();
+    child.is_sidechain = sidechain;
+    child.content = "Restoring from backup repaired our inventory.".into();
+    storage.insert_chunk(&child, &vector).unwrap();
+    storage
+        .insert_chunk_provenance(
+            &child.id,
+            &crate::provenance::ChunkProvenance {
+                author: child.author,
+                source_conv_id: parent.conversation_id,
+                supersedes: None,
+            },
+        )
+        .unwrap();
+    index.insert_chunk(child.id, vector);
+    let page = review_page(storage, index, "rebuild the damaged catalog", "all", gemma).await;
+    assert!(page.contains("<id>root-row</id>"), "{page}");
+}
+
+async fn review_page(
+    storage: Arc<Storage>,
+    index: SearchEngine,
+    query: &str,
+    project: &str,
+    gemma: bool,
+) -> String {
+    review_page_at(storage, index, query, project, gemma, 0.1, false).await
+}
+
+async fn review_page_at(
+    storage: Arc<Storage>,
+    index: SearchEngine,
+    query: &str,
+    project: &str,
+    gemma: bool,
+    min_score: f32,
+    publish: bool,
+) -> String {
+    let temp = tempfile::tempdir().unwrap();
+    let storage = if gemma {
+        let db = temp.path().join("review.db");
+        storage
+            .with_connection(|conn| {
+                conn.execute("VACUUM INTO ?1", [db.to_str().unwrap()])?;
+                Ok(())
+            })
+            .unwrap();
+        Arc::new(Storage::open(&db).unwrap())
+    } else {
+        storage
+    };
+    POLICY_OVERRIDE.set(Some(RetrievalPolicy::CrossEncoder));
+    ce_stage::DEV_NO_ENCODER.set(true);
+    // These fixtures pin fusion and the Gemma phrase witness. Several hold the
+    // whole query on purpose, which the exact-phrase lookup would lift.
+    exact_phrase::OFF.set(true);
+    let previous_dims = crate::index_gen::gemma::DEV_DIMS.replace(Some(None));
+    let search = Arc::new(RwLock::new(index));
+    let page = || {
+        reflect_on_past_with_vec(
+            &storage,
+            &search,
+            &[1.0, 0.0, 0.0, 0.0],
+            query,
+            1,
+            min_score,
+            Some(project),
+            0,
+            false,
+            ConsumptionMode::Off,
+            false,
+        )
+    };
+    let control = page().await.unwrap();
+    // A configured width cannot serve Gemma from this in-memory fixture.
+    crate::index_gen::gemma::DEV_DIMS.set(Some(Some(256)));
+    let fallback = page().await.unwrap();
+    let result = if gemma {
+        crate::index_gen::gemma::stage_review_vectors(&storage, query).unwrap();
+        if publish {
+            crate::index_gen::gemma::publish_review_shard(&temp.path().join("review.db"), &storage)
+                .unwrap();
+        }
+        crate::index_gen::gemma::DEV_DIMS.set(None);
+        assert_eq!(crate::index_gen::gemma::dimensions(), Some(768));
+        let before = crate::index_gen::gemma::DEV_LOOKUPS.get();
+        let served = page().await.unwrap();
+        assert!(crate::index_gen::gemma::DEV_LOOKUPS.get() > before);
+        served
+    } else {
+        control.clone()
+    };
+    ce_stage::DEV_NO_ENCODER.set(false);
+    exact_phrase::OFF.set(false);
+    crate::index_gen::gemma::DEV_DIMS.set(previous_dims);
+    POLICY_OVERRIDE.set(None);
+    fn id(page: &str) -> &str {
+        page.split_once("<id>")
+            .unwrap()
+            .1
+            .split_once("</id>")
+            .unwrap()
+            .0
+    }
+    if gemma && !publish {
+        assert_eq!(id(&result), id(&control), "{result}");
+    }
+    assert_eq!(id(&fallback), id(&control), "{fallback}");
+    result
+}
+
+fn review_chunk(
+    storage: &Storage,
+    index: &mut SearchEngine,
+    id: &str,
+    session: &str,
+    body: &str,
+    author: crate::provenance::Speaker,
+    cosine: f32,
+) {
+    let mut chunk = enriched_result_conv(id, session, 1.0, 0).chunk;
+    chunk.content = body.into();
+    chunk.project_name = "A".into();
+    chunk.author = author;
+    let vector = review_vector(cosine);
+    storage.insert_chunk(&chunk, &vector).unwrap();
+    storage
+        .insert_chunk_provenance(
+            id,
+            &crate::provenance::ChunkProvenance {
+                author,
+                source_conv_id: session.into(),
+                supersedes: None,
+            },
+        )
+        .unwrap();
+    index.insert_chunk(id.into(), vector);
+}
+
+#[tokio::test]
+async fn r3_scoped_two_lane_chunk_beats_foreign_reflection() {
+    review_scoped_chunk(false).await;
+}
+
+#[tokio::test]
+#[ignore = "requires the staged Gemma query model"]
+async fn r5_serving_scoped_chunk() {
+    review_scoped_chunk(true).await;
+}
+
+async fn review_scoped_chunk(gemma: bool) {
+    use crate::provenance::Speaker::Assistant;
+    let storage = Arc::new(Storage::open_memory().unwrap());
+    let mut index = SearchEngine::new(8);
+    let query = "rebuild the damaged catalog";
+    review_chunk(
+        &storage,
+        &mut index,
+        "A1",
+        "session-A1",
+        "Rebuild each damaged local catalog. The catalog can rebuild damaged records.",
+        Assistant,
+        0.11,
+    );
+    review_chunk(&storage, &mut index, "A2", "session-A2", "Operators rebuild the damaged catalog after restoring archives from cold storage using the documented maintenance procedure.", Assistant, 0.0);
+    let vector = review_vector(0.40);
+    storage
+        .insert_reflection(
+            "B",
+            "A catalog of snack receipts was filed.",
+            &["project_B".into()],
+            &vector,
+        )
+        .unwrap();
+    index.insert_reflection("B".into(), vector);
+    let legs = keyword_legs(&storage, query, 20, SearchMode::Hybrid, Some(&["A"])).unwrap();
+    let hits = legs.keyword.hits;
+    assert_eq!((&*hits[0].0.id, &*hits[1].0.id), ("A1", "A2"));
+    assert!(hits[1].2 < legs.reflection_fts_hits[0].2);
+    let page = review_page(storage, index, query, "A", gemma).await;
+    assert!(page.contains("<id>A1</id>"), "{page}");
+}
+
+#[tokio::test]
+async fn r3_scoped_tool_hit_keeps_its_sessions_assistant_answer() {
+    review_scoped_tool(false).await;
+}
+
+#[tokio::test]
+#[ignore = "requires the staged Gemma query model"]
+async fn r5_serving_scoped_tool() {
+    review_scoped_tool(true).await;
+}
+
+#[tokio::test]
+#[ignore = "requires the staged Gemma query model"]
+async fn r7_scoped_japanese_uses_weak_weight_at_session_fusion() {
+    use crate::provenance::Speaker::Assistant;
+    let storage = Arc::new(Storage::open_memory().unwrap());
+    let mut index = SearchEngine::new(8);
+    let query = "障害 復旧";
+    review_chunk(
+        &storage,
+        &mut index,
+        "discussion",
+        "session-discussion",
+        "障害 を確認した 復旧 に向け調査した",
+        Assistant,
+        0.9,
+    );
+    let legs = keyword_legs(&storage, query, 20, SearchMode::Hybrid, Some(&["A"])).unwrap();
+    assert_eq!(legs.keyword.hits[0].0.id, "discussion");
+    let page = review_page(storage, index, query, "A", true).await;
+    assert!(page.contains("<id>discussion</id>"), "{page}");
+    assert_eq!(ce_pool::FUSION_LEXICAL_WEIGHT.take(), Some(0.125));
+}
+
+#[tokio::test]
+#[ignore = "requires the staged Gemma query model"]
+async fn r6_blocker_scoped_phrase_keeps_keyword_only_representative() {
+    use crate::provenance::Speaker::{Assistant, ToolResult};
+    let storage = Arc::new(Storage::open_memory().unwrap());
+    let mut index = SearchEngine::new(8);
+    for (id, session, body, author, score) in [
+        (
+            "S-tool",
+            "S",
+            "Rebuild each damaged local catalog. The catalog can rebuild damaged records.",
+            ToolResult,
+            0.909,
+        ),
+        (
+            "S-answer",
+            "S",
+            "We restored the nightly snapshot and verified all inventory checksums.",
+            Assistant,
+            0.733,
+        ),
+        (
+            "T-answer",
+            "T",
+            "Our typing test uses rebuild the damaged catalog as a practice sentence.",
+            Assistant,
+            0.828,
+        ),
+    ] {
+        review_chunk(&storage, &mut index, id, session, body, author, score);
+    }
+    let page = review_page_at(
+        storage,
+        index,
+        "rebuild the damaged catalog",
+        "A",
+        true,
+        0.80,
+        true,
+    )
+    .await;
+    assert!(page.contains("<id>S-answer</id>"), "{page}");
+}
+
+#[tokio::test]
+#[ignore = "requires the staged Gemma query model"]
+async fn r6_blocker_origin_prefers_recovery_answer_to_pending_tool() {
+    use crate::provenance::Speaker::{Assistant, ToolResult};
+    let storage = Arc::new(Storage::open_memory().unwrap());
+    let mut index = SearchEngine::new(8);
+    for (id, body, author, score) in [
+        (
+            "parent-tool",
+            "Recovery job status: catalog rebuild pending.",
+            ToolResult,
+            0.807,
+        ),
+        (
+            "parent-answer",
+            "We restored the nightly snapshot and verified all inventory checksums.",
+            Assistant,
+            0.733,
+        ),
+    ] {
+        review_chunk(&storage, &mut index, id, "parent", body, author, score);
+    }
+    let mut child = enriched_result_conv("child", "agent-child", 1.0, 0).chunk;
+    child.author = Assistant;
+    child.is_sidechain = true;
+    child.project_name = "A".into();
+    child.content = "To rebuild the damaged catalog, run catalogctl restore from the last good snapshot, then verify the recovered records.".into();
+    let vector = review_vector(0.875);
+    storage.insert_chunk(&child, &vector).unwrap();
+    storage
+        .insert_chunk_provenance(
+            &child.id,
+            &crate::provenance::ChunkProvenance {
+                author: Assistant,
+                source_conv_id: "parent".into(),
+                supersedes: None,
+            },
+        )
+        .unwrap();
+    index.insert_chunk(child.id, vector);
+    let page = review_page_at(
+        storage,
+        index,
+        "rebuild the damaged catalog",
+        "all",
+        true,
+        0.3,
+        true,
+    )
+    .await;
+    assert!(page.contains("<id>parent-answer</id>"), "{page}");
+}
+
+#[tokio::test]
+#[ignore = "requires the staged Gemma query model"]
+async fn r6_blocker_partially_deleted_shard_keeps_live_minilm_hit() {
+    use crate::index_gen::gemma;
+    use crate::provenance::Speaker::Assistant;
+    let temp = tempfile::tempdir().unwrap();
+    let db = temp.path().join("review.db");
+    let storage = Arc::new(Storage::open(&db).unwrap());
+    let mut index = SearchEngine::new(201);
+    let query = "rebuild the damaged catalog";
+    for i in 0..201 {
+        review_chunk(
+            &storage,
+            &mut index,
+            &format!("row-{i:03}"),
+            &format!("session-{i}"),
+            if i == 200 {
+                "The warehouse audit reconciled quantities."
+            } else {
+                "Inventory records restored from backup."
+            },
+            Assistant,
+            0.99 - i as f32 * 0.002,
+        );
+    }
+    gemma::stage_review_vectors(&storage, query).unwrap();
+    gemma::publish_review_shard(&db, &storage).unwrap();
+    storage
+        .with_connection(|conn| {
+            let count: i64 =
+                conn.query_row("SELECT count(*) FROM gemma_chunks WHERE shard=1", [], |r| {
+                    r.get(0)
+                })?;
+            assert_eq!(count, 201);
+            Ok(())
+        })
+        .unwrap();
+    for i in 1..200 {
+        storage.delete_chunk(&format!("row-{i:03}")).unwrap();
+    }
+    let mut index = SearchEngine::new(2);
+    index.insert_chunk("row-000".into(), review_vector(0.99));
+    index.insert_chunk("row-200".into(), review_vector(0.59));
+    POLICY_OVERRIDE.set(Some(RetrievalPolicy::CrossEncoder));
+    ce_stage::DEV_NO_ENCODER.set(true);
+    gemma::DEV_DIMS.set(Some(Some(768)));
+    let before = gemma::DEV_LOOKUPS.get();
+    let page = reflect_on_past_with_vec(
+        &storage,
+        &Arc::new(RwLock::new(index)),
+        &[1.0, 0.0, 0.0, 0.0],
+        query,
+        2,
+        0.5,
+        Some("all"),
+        0,
+        false,
+        ConsumptionMode::Off,
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(gemma::DEV_LOOKUPS.get(), before + 1);
+    assert!(page.contains("<id>row-000</id>"), "{page}");
+    assert!(page.contains("<id>row-200</id>"), "{page}");
+}
+
+async fn review_scoped_tool(gemma: bool) {
+    use crate::provenance::Speaker::{Assistant, ToolResult};
+    let storage = Arc::new(Storage::open_memory().unwrap());
+    let mut index = SearchEngine::new(8);
+    let query = "rebuild the damaged catalog";
+    review_chunk(
+        &storage,
+        &mut index,
+        "S-tool",
+        "S",
+        "Rebuild each damaged local catalog. The catalog can rebuild damaged records.",
+        ToolResult,
+        0.99,
+    );
+    review_chunk(
+        &storage,
+        &mut index,
+        "S-answer",
+        "S",
+        "Restoring from backup repaired our inventory.",
+        Assistant,
+        0.80,
+    );
+    review_chunk(&storage, &mut index, "T-answer", "T", "Operators rebuild the damaged catalog after restoring archives from cold storage using the documented maintenance procedure.", Assistant, 0.90);
+    let legs = keyword_legs(&storage, query, 20, SearchMode::Hybrid, Some(&["A"])).unwrap();
+    let ids: Vec<_> = legs.keyword.hits.iter().map(|r| r.0.id.as_str()).collect();
+    assert_eq!(ids, ["S-tool", "T-answer"]);
+    let page = review_page(storage, index, query, "A", gemma).await;
+    assert!(page.contains("<id>S-answer</id>"), "{page}");
+}
+
+#[tokio::test]
+async fn r2_scoped_phrase_preserves_two_lane_hit() {
+    let storage = Arc::new(Storage::open_memory().unwrap());
+    let mut index = SearchEngine::new(8);
+    let vector = [1.0, 0.0, 0.0, 0.0];
+    let mut chunk = enriched_result("cert-row", 1.0, 0).chunk;
+    chunk.project_name = "A".into();
+    chunk.author = crate::provenance::Speaker::Assistant;
+    chunk.content = "The ledger lists expired certificates for the staging servers.".into();
+    storage.insert_chunk(&chunk, &vector).unwrap();
+    index.insert_chunk(chunk.id, vector.to_vec());
+    storage.insert_reflection("snacks", "Inventory records show which of these are prepaid snacks. The receipts were filed yesterday.", &["project_B".into()], &[0.0, 1.0, 0.0, 0.0]).unwrap();
+    let page = review_page(
+        storage,
+        index,
+        "which of these are expired certificates",
+        "A",
+        false,
+    )
+    .await;
+    assert!(page.contains("<id>cert-row</id>"), "{page}");
+}
+
+#[test]
+fn r2_phrase_requires_bounded_eligible_whole_words() {
+    let query = "please rebuild the expired certificate ledger from scratch";
+    let mut longest = enriched_result("excluded", 1.0, 0);
+    longest.chunk.content = query.into();
+    let mut next = enriched_result("eligible", 0.9, 0);
+    next.chunk.content = "rebuild the expired certificate ledger from scratch".into();
+    let ids = ["excluded".to_owned(), "eligible".to_owned()];
+    let rows = [longest, next];
+    assert_eq!(
+        lexical::phrase_witness(query, &ids, &rows, |r| r.chunk.id != "excluded"),
+        Some(&ids[1])
+    );
+    for (query, body) in [
+        ("which of these are", "which of these are".into()),
+        ("cache_entry_read_error", "cache_entry_read_error".into()),
+        (query, format!("{} {query}", "x".repeat(8192))),
+    ] {
+        let mut row = enriched_result("eligible", 1.0, 0);
+        row.chunk.content = body;
+        assert!(lexical::phrase_witness(query, &ids, &[row], |_| true).is_none());
+    }
+}
+
+#[tokio::test]
 async fn storage_backed_search_prefers_parent_but_keeps_unmatched_sidechain() {
     fn fixture(include_parent: bool) -> (Arc<Storage>, Arc<RwLock<SearchEngine>>) {
         let storage = Arc::new(Storage::open_memory().unwrap());

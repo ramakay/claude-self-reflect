@@ -5,7 +5,7 @@ use crate::companion::{
     private,
 };
 use fs2::FileExt;
-use std::{fs, io::Write, os::unix::fs::PermissionsExt};
+use std::{fs, io::Write};
 use tokio::time::Instant;
 
 struct Trial {
@@ -24,12 +24,10 @@ impl Trial {
             fs::write(paths.keep.join("reader"), "neon").unwrap();
         }
         let binary = paths.home.join("stand-in");
-        fs::write(
+        crate::exec_script::write_executable(
             &binary,
             include_str!("../../../../../tests/fixtures/companion/neon-agy.sh"),
-        )
-        .unwrap();
-        fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
+        );
         let seat = Seat {
             paths: paths.clone(),
             binary,
@@ -97,6 +95,41 @@ impl Trial {
             .await
             .unwrap();
     }
+}
+
+#[tokio::test]
+async fn approved_host_takes_over_from_neon_through_the_normal_look() {
+    let t = Trial::new(true);
+    let r = &t.r;
+    let paths = &t.seat.paths;
+    r.put(SID, "pace", json!({"session":SID,"claude":500_000}));
+    let now = r.cx().clock.now() / 1000.;
+    *r.out.folders.lock().unwrap() = Some(paths.clone());
+    r.out
+        .auto_reader
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    fs::create_dir_all(paths.keep.join("neon")).unwrap();
+    fs::write(paths.keep.join("neon/failover-consent.json"), r#"["host"]"#).unwrap();
+    fs::write(
+        paths.keep.join("bridge.json"),
+        r#"{"on":true,"vendors":["claude"]}"#,
+    )
+    .unwrap();
+    crate::companion::forecast::record(
+        &paths.keep,
+        now,
+        &json!({
+            "seven_day":{"used_percentage":10.,"resets_at":now + 3600.}
+        }),
+    );
+    t.meter(0.139, 0.);
+    t.look().await;
+    assert_eq!(r.forks().len(), 1);
+    assert!(!t.output("calls").contains("start"));
+    let state = fs::read_to_string(paths.keep.join("neon/routing.json")).unwrap();
+    let state: Value = serde_json::from_str(&state).unwrap();
+    assert_eq!(state["events"][0]["from"], "neon");
+    assert_eq!(state["events"][0]["to"], "host");
 }
 
 #[tokio::test]

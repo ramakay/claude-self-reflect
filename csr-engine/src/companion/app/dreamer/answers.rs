@@ -15,6 +15,7 @@ use crate::companion::app::{
     pace::change_chapter,
     state::{self, KEPT},
 };
+use crate::companion::dreams::{takes_back, UNDONE};
 use crate::companion::relay::dispatch::Ctx;
 use anyhow::Result;
 use serde_json::{json, Value};
@@ -73,6 +74,14 @@ impl LogRead {
                 (record["kind"].as_str(), id, text("answer"))
             {
                 match read.answers.iter_mut().find(|(known, _)| known == id) {
+                    Some((_, list)) if answer == UNDONE => {
+                        // The person took their rating back: it was never said.
+                        let taken = list.iter().rposition(|said| takes_back(&record, said));
+                        if let Some(i) = taken {
+                            list.remove(i);
+                        }
+                    }
+                    _ if answer == UNDONE => {}
                     Some((_, list)) => list.push(answer.to_string()),
                     None => read
                         .answers
@@ -182,24 +191,39 @@ pub async fn settled_in_the_pane(cx: &Ctx) -> Result<()> {
         return Ok(());
     };
     let mut answer: Option<String> = None;
+    let mut sent = false;
     for line in log.split('\n') {
         let Ok(record) = serde_json::from_str::<Value>(line) else {
             continue;
         };
+        sent |= record["id"] == up["id"]
+            && (record["kind"] == "duck" && record["state"] == "sent"
+                || record["kind"] == "verdict"
+                    && record["verdict"]
+                        .as_str()
+                        .is_some_and(|word| crate::bridge::duck_verdict::VERDICTS.contains(&word)));
         if record["kind"] == "answer" && record["id"] == up["id"] && record["by"] == "pane" {
-            if let Some(said) = record["answer"].as_str() {
+            if record["answer"] == UNDONE {
+                answer = answer.filter(|said| !takes_back(&record, said));
+            } else if let Some(said) = record["answer"].as_str() {
                 answer = Some(said.to_string());
             }
         }
     }
-    let Some(answer) = answer.filter(|answer| !answer.is_empty()) else {
+    let answer = answer.filter(|answer| !answer.is_empty());
+    if answer.is_none() && !sent {
         return Ok(());
-    };
+    }
     state::update(cx, "view", |current| match current {
         Some(view) if view["note"]["id"] == up["id"] => None,
         other => other,
     })?;
-    answered(cx, &up, &answer, true, None).await
+    match answer {
+        Some(answer) => answered(cx, &up, &answer, true, None).await,
+        // It went to the agent by itself. The person said nothing of it, so nothing is written in
+        // their name, and their next prompts do not type past it. The panel keeps it open.
+        None => Ok(()),
+    }
 }
 
 /// A dream that reaches Claude as a prompt is logged "sent": the adoption that counts.

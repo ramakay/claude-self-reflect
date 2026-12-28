@@ -23,6 +23,7 @@ pub(super) fn decision_suffix(
         return "";
     }
     match reason {
+        Some(DecisionReason::TrialHoldout) => " decided=abstain reason=trial_holdout",
         Some(DecisionReason::OnTopic) => " decided=block reason=on_topic",
         Some(DecisionReason::LookalikeOnly) => " decided=abstain reason=lookalike_only",
         Some(DecisionReason::BelowFloor) => " decided=abstain reason=below_floor",

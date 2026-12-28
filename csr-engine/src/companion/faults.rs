@@ -658,10 +658,17 @@ fn usage_feed_faults(keep: &Path, now: f64) -> Vec<Fault> {
         });
     } else if let Some(ts) = latest_agy {
         if now - ts > AGY_STALE_SECS {
+            let (words, action) = match super::agy_login::words(keep) {
+                Some([why, fix]) => (format!("Gemini: {why}"), fix),
+                None => (
+                    format!("agy usage {} old", short_age(now - ts)),
+                    "reopen the pane",
+                ),
+            };
             out.push(Fault {
                 kind: FaultKind::AgyFeed,
-                words: fit_words(&format!("agy usage {} old", short_age(now - ts))),
-                action: "reopen the pane".to_owned(),
+                words: fit_words(&words),
+                action: action.to_owned(),
                 since: ts,
                 count: 1,
             });

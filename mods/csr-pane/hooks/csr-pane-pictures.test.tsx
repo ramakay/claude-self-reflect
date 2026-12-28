@@ -708,7 +708,7 @@ describe('round 7: one pane per session', () => {
     })
     on('fs.read', (_, e) => ((e as { path: string }).path.endsWith('/csr-companion/panes/sid-1.json') ? { value: '{"pid":4242}' } : { deny: 'missing' }) as never)
     return (argv: readonly string[]) =>
-      argv[0] === '/bin/ps' ? (live ? '/usr/local/bin/csr-engine companion pane --sid sid-1\n' : '') : argv.includes('--json') ? SUMMARY : FRAME_WIDE
+      argv[0] === '/bin/ps' ? (live ? '1-00:00:00\n' : '') : argv.includes('--json') ? SUMMARY : FRAME_WIDE
   }
 
   test('the rule: herdr always quiet, mod never, auto quiet in herdr while its pane is live or may still open', () => {
@@ -725,7 +725,7 @@ describe('round 7: one pane per session', () => {
   test('in herdr with its pane live, the mod opens no pane and draws no band', async ($, on) => {
     const opens: number[] = []
     const run = herdrEnv(on, true)
-    engine(on, false, run, { opens })
+    engine(on, false, run, { opens, beat: () => Date.parse('2026-11-15T11:59:57Z') })
     await $.session.start(START)
     expect(opens.length).toBe(0)
     const band = await $.ui.mount(BAND_TARGET)
@@ -735,7 +735,7 @@ describe('round 7: one pane per session', () => {
 
   test('an ask still wins: /csr-pane opens the pane inside herdr', async ($, on) => {
     const opens: number[] = []
-    engine(on, true, herdrEnv(on, true), { opens })
+    engine(on, true, herdrEnv(on, true), { opens, beat: () => Date.parse('2026-11-15T11:59:57Z') })
     await $.session.start(START)
     await $.command.run({ command: 'csr-pane', args: '' } as never)
     expect(opens.length).toBe(1)

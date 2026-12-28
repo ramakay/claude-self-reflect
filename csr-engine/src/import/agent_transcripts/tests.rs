@@ -83,6 +83,104 @@ fn deleted_codex_rollout_opens_in_native_views() {
     }
 }
 
+#[test]
+fn codex_pane_incremental_view_keeps_the_tailer_and_recovers_on_reset() {
+    use std::io::Write;
+    use std::os::unix::fs::MetadataExt;
+
+    let home = tempfile::tempdir().unwrap();
+    let paths = crate::companion::paths::Paths::new(home.path().into());
+    let vendor = paths.home.join(".codex/sessions/2026/12/23");
+    fs::create_dir_all(&vendor).unwrap();
+    let source = vendor.join("rollout-sample-pane-fixture.jsonl");
+    let sid = "codex:pane-fixture";
+    let header = json!({"type":"session_meta","payload":{"id":"pane-fixture","cwd":"/repo"}});
+    let message = |role: &str, text: &str| json!({"type":"response_item","timestamp":"2026-12-23T01:00:00Z","payload":{"type":"message","role":role,"content":[{"type":if role == "user" {"input_text"} else {"output_text"},"text":text}]}});
+    let prompt = message("user", "Original private view prompt.");
+    let answer = message("assistant", "New appended answer.");
+    fs::write(&source, format!("{header}\n{prompt}\n")).unwrap();
+    let append = |bytes: &[u8]| {
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&source)
+            .unwrap()
+            .write_all(bytes)
+            .unwrap();
+    };
+    let mut view = pane_source::View::default();
+    let first = view.refresh(&paths, sid).unwrap().to_owned();
+    let original = fs::read(&first).unwrap();
+    let first_inode = fs::metadata(&first).unwrap().ino();
+    assert_eq!(original.iter().filter(|b| **b == b'\n').count(), 1);
+
+    // No new displayed row for usage-only events or a repeated user message.
+    let usage = json!({"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"total_tokens":123}}}});
+    append(format!("{usage}\n{prompt}\n").as_bytes());
+    assert_eq!(view.refresh(&paths, sid).unwrap(), first);
+    assert_eq!(fs::read(&first).unwrap(), original);
+    let partial = answer.to_string();
+    let middle = partial.len() / 2;
+    append(&partial.as_bytes()[..middle]);
+    assert_eq!(view.refresh(&paths, sid).unwrap(), first);
+    assert_eq!(fs::read(&first).unwrap(), original);
+    append(partial.as_bytes().get(middle..).unwrap());
+    // Even a valid JSON object is not a complete live record until its newline.
+    assert_eq!(view.refresh(&paths, sid).unwrap(), first);
+    assert_eq!(fs::read(&first).unwrap(), original);
+    append(b"\n");
+    assert_eq!(view.refresh(&paths, sid).unwrap(), first);
+    let appended = fs::read(&first).unwrap();
+    assert!(appended.starts_with(&original));
+    assert_eq!(
+        fs::metadata(&first).unwrap().ino(),
+        first_inode,
+        "append must not reset the pane tailer"
+    );
+    assert_eq!(appended.iter().filter(|b| **b == b'\n').count(), 2);
+    assert!(String::from_utf8_lossy(&appended[original.len()..]).contains("New appended answer"));
+
+    // A newer background mirror alone does not change the live view's inode.
+    let mirror = crate::mirror::transcripts_dir(paths.db.parent().unwrap())
+        .join("agent-codex/pane-fixture.jsonl.zst");
+    fs::create_dir_all(mirror.parent().unwrap()).unwrap();
+    fs::write(
+        &mirror,
+        zstd::stream::encode_all(original.as_slice(), 1).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(view.refresh(&paths, sid).unwrap(), first);
+    assert_eq!(fs::read(&first).unwrap(), appended);
+
+    // A same-length source rotation resets the normalized output identity.
+    let replacement = message("user", "Rotated Codex source.");
+    let mut body = format!("{header}\n{replacement}\n");
+    let old = fs::metadata(&source).unwrap();
+    body.push_str(&" ".repeat(old.len() as usize - body.len()));
+    let rotated = source.with_extension("tmp");
+    fs::write(&rotated, body).unwrap();
+    fs::File::open(&rotated)
+        .unwrap()
+        .set_times(fs::FileTimes::new().set_modified(old.modified().unwrap()))
+        .unwrap();
+    fs::rename(rotated, &source).unwrap();
+    let second = view.refresh(&paths, sid).unwrap().to_owned();
+    assert_ne!(second, first);
+    assert!(!first.exists());
+    let text = fs::read_to_string(&second).unwrap();
+    assert!(text.contains("Rotated Codex source"));
+    assert!(!text.contains("New appended answer"));
+
+    // Same inode truncation must also reset, not extend the prior parser.
+    let shorter = message("user", "Truncated source.");
+    fs::write(&source, format!("{header}\n{shorter}\n")).unwrap();
+    let third = view.refresh(&paths, sid).unwrap().to_owned();
+    assert_ne!(third, second);
+    assert!(fs::read_to_string(&third)
+        .unwrap()
+        .contains("Truncated source"));
+    assert!(!second.exists());
+}
+
 fn var(mut v: u64) -> Vec<u8> {
     let mut out = Vec::new();
     while v >= 128 {
@@ -127,7 +225,7 @@ fn pane_reads_live_agy_steps_and_tracks_wal_commits() {
 fn wire(n: u64, data: &[u8]) -> Vec<u8> {
     [var(n * 8 + 2), var(data.len() as u64), data.to_vec()].concat()
 }
-fn fixture(path: &Path, workspace: &Path, question: &str) -> Connection {
+pub(super) fn fixture(path: &Path, workspace: &Path, question: &str) -> Connection {
     let db = Connection::open(path).unwrap();
     db.execute_batch("pragma journal_mode=wal; create table steps(idx integer primary key,step_type integer,step_payload blob); create table trajectory_metadata_blob(id text,data blob);").unwrap();
     db.execute(
@@ -149,6 +247,140 @@ fn fixture(path: &Path, workspace: &Path, question: &str) -> Connection {
     )
     .unwrap();
     db
+}
+
+#[test]
+fn periodic_policy_facts_notice_reader_enrollment_and_newly_indexed_workspace() {
+    let _enabled = scope::KillSwitchForTest::set(false);
+    let tmp = tempfile::tempdir().unwrap();
+    let data = tmp.path().join("data");
+    let home = tmp.path().join("home");
+    let projects = home.join("projects");
+    let vendor = home.join(".gemini/antigravity-cli/conversations");
+    let keep = data.join("csr-companion");
+    fs::create_dir_all(&vendor).unwrap();
+    fs::create_dir_all(&data).unwrap();
+    let engine = Engine::new(&data.join("csr-engine.db"), &projects).unwrap();
+    scope::set_enabled(&keep, true, "test", &[Provider::Agy]).unwrap();
+    let bridge = BridgeStore::open(&store::default_path(&keep)).unwrap();
+    let mut writers = Vec::new();
+    for (id, workspace) in [
+        ("reader-change", "/reader-repo"),
+        ("join-change", "/join-repo"),
+        ("index-change", "/index-repo/sub"),
+    ] {
+        writers.push(fixture(
+            &vendor.join(format!("{id}.db")),
+            Path::new(workspace),
+            "A synthetic question about a warehouse queue.",
+        ));
+    }
+    assert_eq!(watch::sweep(&engine, &home).unwrap(), 3);
+    assert_eq!(watch::sweep(&engine, &home).unwrap(), 0);
+    fs::create_dir_all(keep.join("neon/sessions")).unwrap();
+    fs::write(
+        keep.join("neon/sessions/reader.json"),
+        r#"{"thread":{"id":"reader-change"}}"#,
+    )
+    .unwrap();
+    bridge
+        .upsert_session(
+            &SessionRecord {
+                session: "join-change".into(),
+                provider: Provider::Agy,
+                room: "room".into(),
+                worktree: "/join-repo".into(),
+                agent_pid: None,
+                agent_started_at: None,
+                last_seen: 1.,
+                muted_until: None,
+                left_at: None,
+            },
+            true,
+        )
+        .unwrap();
+    let project_file = projects.join("-index-repo/one.jsonl");
+    engine
+        .storage()
+        .upsert_import_state_explicit(
+            &project_file.to_string_lossy(),
+            "synthetic-eligibility",
+            1,
+            "2026-01-01T00:00:00Z",
+        )
+        .unwrap();
+    assert_eq!(watch::sweep(&engine, &home).unwrap(), 3);
+    assert!(engine
+        .storage()
+        .get_meta("agent_reader:agy:reader-change")
+        .unwrap()
+        .is_some());
+    for id in ["agy:join-change", "agy:index-change"] {
+        assert!(!engine
+            .storage()
+            .get_chunk_ids_for_conversation(id)
+            .unwrap()
+            .is_empty());
+    }
+    assert_eq!(watch::sweep(&engine, &home).unwrap(), 0);
+}
+
+#[test]
+fn an_agy_session_in_a_subfolder_is_filed_under_its_project() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data = tmp.path().join("data");
+    let projects = tmp.path().join("claude-projects");
+    fs::create_dir_all(&data).unwrap();
+    let input = tmp.path().join("filed.db");
+    let vendor = fixture(
+        &input,
+        Path::new("/Users/n/projects/repo/sub"),
+        "Inspect the subfolder queue",
+    );
+    let engine = Engine::new(&data.join("csr-engine.db"), &projects).unwrap();
+    // An indexed Claude transcript of the parent folder admits the session.
+    let seen = projects.join("-Users-n-projects-repo/seen.jsonl");
+    engine
+        .storage()
+        .upsert_import_state_explicit(&seen.to_string_lossy(), "seen", 1, "m")
+        .unwrap();
+    capture(&engine, &input, "agy").unwrap();
+    let filed = || {
+        let ids = engine
+            .storage()
+            .get_chunk_ids_for_conversation("agy:filed")
+            .unwrap();
+        let chunks = engine.storage().get_chunks_by_ids(&ids).unwrap();
+        assert!(chunks.iter().all(|chunk| chunk.project_name == "repo"));
+        chunks.len()
+    };
+    let first = filed();
+    assert!(first > 0);
+
+    // An older build left its rows under the last folder. The session is read
+    // unchanged, then grows: a cursor writes only the new end.
+    engine
+        .storage()
+        .with_connection(|c| Ok(c.execute("UPDATE chunks SET project_name='sub'", [])?))
+        .unwrap();
+    let mut cursor = None;
+    agy::capture(&engine, &input, &mut cursor).unwrap();
+    for (idx, text) in [(2, "Which worker owns the retry?"), (4, "And the alarm?")] {
+        vendor
+            .execute(
+                "insert into steps values(?1,14,?2)",
+                rusqlite::params![idx, wire(19, &wire(2, text.as_bytes()))],
+            )
+            .unwrap();
+        vendor
+            .execute(
+                "insert into steps values(?1,15,?2)",
+                rusqlite::params![idx + 1, wire(20, &wire(1, b"The second worker does."))],
+            )
+            .unwrap();
+        agy::capture(&engine, &input, &mut cursor).unwrap();
+    }
+    assert!(filed() > first);
 }
 
 #[test]
@@ -360,15 +592,15 @@ fn bridge_agy_wal_is_readable_and_sanitized_reader_is_excluded() {
     assert_eq!(hits, 0);
     let reader = data.join("reader.db");
     let _r = fixture(&reader, &keep.join("neon/work"), "reader-only");
-    assert!(capture(&engine, &reader, "agy").unwrap());
-    assert!(db.mirror_row("agent-agy/reader.jsonl").unwrap().is_some());
+    assert!(!capture(&engine, &reader, "agy").unwrap());
+    assert!(db.mirror_row("agent-agy/reader.jsonl").unwrap().is_none());
     assert!(db
         .get_chunk_ids_for_conversation("agy:reader")
         .unwrap()
         .is_empty());
     assert_eq!(
         db.get_meta("agent_reader:agy:reader").unwrap().as_deref(),
-        Some("neon-dreamer")
+        None
     );
     // A committed WAL snapshot is readable during a writer's next turn.
     conn.execute_batch("begin immediate; update steps set step_payload=x'01' where idx=0;")
@@ -460,6 +692,7 @@ fn agy_repairs_edited_steps_and_drops_stale_tail_chunks() {
     })
     .unwrap();
     let source = data.join("edits.db");
+    while db.import_index_step().unwrap() {}
     let writer = fixture(
         &source,
         Path::new("/synthetic-repo"),
@@ -475,6 +708,15 @@ fn agy_repairs_edited_steps_and_drops_stale_tail_chunks() {
         .unwrap();
     assert!(agy::capture(&engine, &source, &mut cursor).unwrap());
 
+    db.with_connection(|conn| {
+        assert_eq!(
+            conn.query_row("SELECT count(*) FROM relink_dirty", [], |r| r
+                .get::<_, i64>(0))?,
+            0
+        );
+        Ok(())
+    })
+    .unwrap();
     // Edit a step older than the cursor's mutable tail, then shorten the
     // source with the index fingerprint out of date.
     let corrected = "An older step has been amended.";
@@ -512,8 +754,91 @@ fn agy_repairs_edited_steps_and_drops_stale_tail_chunks() {
     assert!(!stored.contains(latest));
 }
 
+/// A pass that lost its place reads the whole session again. Each message used
+/// to rewrite every row then, about 290 MB for a session of 1,700.
 #[test]
-fn codex_snapshot_strips_image_and_second_capture_is_a_noop() {
+fn a_long_agy_session_writes_only_the_rows_that_changed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data = tmp.path();
+    let projects = data.join("projects");
+    let engine = Engine::new(&data.join("csr-engine.db"), &projects).unwrap();
+    let db = engine.storage();
+    let seen = projects.join("-synthetic-repo/eligibility.jsonl");
+    db.upsert_import_state_explicit(&seen.to_string_lossy(), "seen", 0, "m")
+        .unwrap();
+    let source = data.join("long.db");
+    let writer = fixture(&source, Path::new("/synthetic-repo"), "First prompt.");
+    let put = |idx: i64, text: &str| {
+        writer
+            .execute(
+                "insert or replace into steps(idx,step_type,step_payload) values(?1,15,?2)",
+                rusqlite::params![idx, wire(20, &wire(1, text.as_bytes()))],
+            )
+            .unwrap();
+    };
+    for idx in 2..60 {
+        put(idx, &format!("Answer number {idx}."));
+    }
+    // Every pass starts without a cursor. `written`: the rows it wrote.
+    let mark = std::cell::Cell::new(0_i64);
+    let written = || {
+        assert!(agy::capture(&engine, &source, &mut None).unwrap());
+        db.with_connection(|conn| {
+            let mut changed = conn.prepare(
+                "SELECT c.content FROM embedding_changes e JOIN chunks c ON c.id=e.id
+                 WHERE e.kind=0 AND e.seq>?1 ORDER BY c.seq",
+            )?;
+            let rows = changed
+                .query_map([mark.get()], |r| r.get(0))?
+                .collect::<rusqlite::Result<Vec<String>>>()?;
+            mark.set(conn.query_row("SELECT max(seq) FROM embedding_changes", [], |r| r.get(0))?);
+            Ok(rows)
+        })
+        .unwrap()
+    };
+    let times = || {
+        let ids = db.get_chunk_ids_for_conversation("agy:long").unwrap();
+        let mut chunks = db.get_chunks_by_ids(&ids).unwrap();
+        chunks.sort_by_key(|chunk| chunk.seq);
+        chunks
+            .into_iter()
+            .map(|chunk| chunk.timestamp)
+            .collect::<Vec<_>>()
+    };
+    let first = written();
+    assert!(first.len() >= 59, "the first pass writes all: {first:?}");
+    let before = times();
+
+    put(60, "The new answer.");
+    assert_eq!(written(), ["The new answer."]);
+    let after = times();
+    assert_eq!(after[..before.len()], before, "older rows keep their time");
+    assert_eq!(after.len(), before.len() + 1);
+
+    put(30, "Answer number 30, amended.");
+    assert_eq!(written(), ["Answer number 30, amended."]);
+
+    // A row that lost its vector or its evidence is written again.
+    db.with_connection(|c| {
+        c.execute(
+            "DELETE FROM chunk_spans WHERE chunk_id=(SELECT id FROM chunks WHERE content='Answer number 7.')",
+            [],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    db.set_meta("agent_index:agy:long", "stale").unwrap();
+    assert_eq!(written(), ["Answer number 7."]);
+
+    writer
+        .execute("delete from steps where idx=60", [])
+        .unwrap();
+    assert!(written().is_empty(), "a removed step rewrites no other row");
+    assert_eq!(times().len(), before.len());
+}
+
+#[test]
+fn codex_snapshot_preserves_stringified_image_and_second_capture_is_a_noop() {
     use std::os::unix::fs::MetadataExt;
 
     let temp = tempfile::tempdir().unwrap();
@@ -555,8 +880,8 @@ fn codex_snapshot_strips_image_and_second_capture_is_a_noop() {
         &mut stored,
     )
     .unwrap();
-    assert!(!stored.contains(&jpeg_payload));
-    assert!(stored.contains("[image omitted by Self-Reflect: jpeg "));
+    assert!(stored.contains(&jpeg_payload));
+    assert!(!stored.contains("[image omitted by Self-Reflect: jpeg "));
     let parsed_lines: Vec<Value> = stored
         .lines()
         .map(|l| serde_json::from_str(l).unwrap())
@@ -566,10 +891,10 @@ fn codex_snapshot_strips_image_and_second_capture_is_a_noop() {
         .as_str()
         .unwrap();
     let inner_parsed: Value = serde_json::from_str(inner_str).unwrap();
-    assert!(inner_parsed["screenshot"]
-        .as_str()
-        .unwrap()
-        .starts_with("data:image/jpeg;base64,[image omitted by Self-Reflect: jpeg "));
+    assert_eq!(
+        inner_parsed["screenshot"],
+        format!("data:image/jpeg;base64,{jpeg_payload}")
+    );
 
     let row_before = db.mirror_row(rel).unwrap().unwrap();
     let meta_before = fs::metadata(&mirror_path).unwrap();

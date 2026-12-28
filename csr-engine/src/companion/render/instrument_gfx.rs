@@ -89,7 +89,32 @@ impl St {
     }
 }
 
-type InkKey = (String, u8, u32, u32, u32);
+#[inline]
+fn native_material() -> bool {
+    #[cfg(feature = "rune-native")]
+    {
+        super::instrument::material()
+    }
+    #[cfg(not(feature = "rune-native"))]
+    {
+        false
+    }
+}
+
+// Keep the raster renderer's measurements and outlines on the same face.
+// Reference IDs and explicitly marked code retain their monospaced face.
+fn presentation_style(s: &str, mut st: St) -> St {
+    if native_material() {
+        match st.fam {
+            Fam::Serif => st.fam = Fam::Sans,
+            Fam::Mono if !s.starts_with('⌗') && !s.contains('`') => st.fam = Fam::Sans,
+            _ => {}
+        }
+    }
+    st
+}
+
+type InkKey = (String, u8, u32, u32, u32, bool);
 type InkBox = (f32, f32, f32, f32);
 struct Face {
     fam: Fam,
@@ -340,6 +365,7 @@ impl Fonts {
     }
 
     fn place(&self, s: &str, st: St, mult: f32) -> (Vec<Placed<'_>>, f32) {
+        let st = presentation_style(s, st);
         let primary = self.face(st);
         let main = &primary.font;
         let size_px = st.size * S * mult;
@@ -439,6 +465,7 @@ impl Fonts {
             st.size.to_bits(),
             st.wght.to_bits(),
             st.track.to_bits(),
+            native_material(),
         );
         if let Some(v) = self.ink_cache.borrow().get(&key) {
             return *v;
@@ -603,6 +630,7 @@ pub struct FreshPlot {
 pub struct Canvas {
     pub pm: Pixmap,
     pub dry: bool,
+    draw_pixels: bool,
     /// Final output pixels per logical point (before supersampling/downsampling).
     pub output_scale: f32,
     pub quota_gauges: Vec<QuotaGauge>,
@@ -621,6 +649,8 @@ pub struct Canvas {
     pub cut_title: &'static str,
     /// Every run of text drawn: left, top, right, bottom in pt, and the words.
     pub runs: Vec<(f32, f32, f32, f32, String)>,
+    /// Indices into runs when the native compositor owns heading ink on Home.
+    pub heading_runs: Option<Vec<usize>>,
     /// Top and height of every card panel drawn, in pt: each must be a registered card.
     pub panels: Vec<(f32, f32)>,
 }
@@ -998,10 +1028,21 @@ impl Canvas {
         let bytes = super::bufpool::zeroed(w as usize * h as usize * 4);
         Self::on(Pixmap::from_vec(bytes, size).unwrap())
     }
+    /// A native page can need every old metric and hit region without a single old pixel.
+    /// Keep recording layout as on a visible canvas, but omit drawing into the unused image.
+    pub fn for_page(w_pt: f32, h_pt: f32) -> Canvas {
+        if !super::resample::page_unseen() {
+            return Self::pooled(w_pt, h_pt);
+        }
+        let mut canvas = Self::on(Pixmap::new(1, 1).unwrap());
+        canvas.draw_pixels = false;
+        canvas
+    }
     fn on(pm: Pixmap) -> Canvas {
         Canvas {
             pm,
             dry: false,
+            draw_pixels: true,
             output_scale: S,
             quota_gauges: Vec::new(),
             note_rows: Vec::new(),
@@ -1012,6 +1053,7 @@ impl Canvas {
             cuts: Vec::new(),
             cut_title: "In full",
             runs: Vec::new(),
+            heading_runs: None,
             panels: Vec::new(),
         }
     }
@@ -1019,6 +1061,7 @@ impl Canvas {
         Canvas {
             pm: Pixmap::new(1, 1).unwrap(),
             dry: true,
+            draw_pixels: false,
             output_scale: S,
             quota_gauges: Vec::new(),
             note_rows: Vec::new(),
@@ -1029,17 +1072,18 @@ impl Canvas {
             cuts: Vec::new(),
             cut_title: "In full",
             runs: Vec::new(),
+            heading_runs: None,
             panels: Vec::new(),
         }
     }
     pub fn fill(&mut self, p: &Path, col: Rgba) {
-        if !self.dry {
+        if self.draw_pixels {
             self.pm
                 .fill_path(p, &paint(col), FillRule::Winding, sc(), None);
         }
     }
     pub fn fill_shader(&mut self, p: &Path, sh: Shader<'static>) {
-        if self.dry {
+        if !self.draw_pixels {
             return;
         }
         let pt = Paint {
@@ -1066,7 +1110,7 @@ impl Canvas {
         );
     }
     pub fn rect(&mut self, x: f32, y: f32, w: f32, h: f32, col: Rgba) {
-        if self.dry {
+        if !self.draw_pixels {
             return;
         }
         if let Some(r) = Rect::from_xywh(x * S, y * S, w * S, h * S) {
@@ -1076,7 +1120,7 @@ impl Canvas {
     }
     /// 1 device px line, snapped
     pub fn hair(&mut self, x: f32, y: f32, w: f32, col: Rgba) {
-        if self.dry {
+        if !self.draw_pixels {
             return;
         }
         let py = (y * S).round();
@@ -1086,7 +1130,7 @@ impl Canvas {
         }
     }
     pub fn vhair(&mut self, x: f32, y: f32, h: f32, col: Rgba) {
-        if self.dry {
+        if !self.draw_pixels {
             return;
         }
         let px = (x * S).round();
@@ -1101,7 +1145,7 @@ impl Canvas {
         }
     }
     pub fn stroke(&mut self, p: &Path, w: f32, col: Rgba, round: bool) {
-        if self.dry {
+        if !self.draw_pixels {
             return;
         }
         let st = Stroke {
@@ -1190,7 +1234,7 @@ impl Canvas {
     /// else, so the last few are kept: a redraw at the same size copies one instead of painting
     /// three full-canvas radial fills.
     pub fn background(&mut self, t: &theme::Tokens) {
-        if self.dry {
+        if !self.draw_pixels {
             self.pm.fill(color(t.mesh_ground));
             return;
         }
@@ -1222,7 +1266,7 @@ impl Canvas {
 
     /// Outer shadows are clipped to the pixmap, whose height excludes the terminal key row.
     pub fn shadow(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, shadow: theme::Shadow) {
-        if self.dry {
+        if !self.draw_pixels {
             return;
         }
         let mask = shadow_mask(w, h, r, shadow.blur);
@@ -1293,6 +1337,7 @@ impl Canvas {
         anchor: A,
         slant: f32,
     ) -> f32 {
+        let slant = if native_material() { 0. } else { slant };
         let (glyphs, adv) = f.place(s, st, 1.);
         let adv_pt = if s.is_empty() { 0. } else { adv / S - st.track };
         if self.dry {
@@ -1316,6 +1361,9 @@ impl Canvas {
                 base + st.size * 0.2,
                 s.to_owned(),
             ));
+        }
+        if !self.draw_pixels {
+            return adv_pt;
         }
         let (w, h) = (self.pm.width() as i32, self.pm.height() as i32);
         let data = self.pm.data_mut();
@@ -1431,6 +1479,7 @@ pub fn contact(f: &Fonts, tiles: &[(String, Pixmap, String)], path: &str, bg: Rg
     let mut c = Canvas {
         pm: Pixmap::new(width, height).unwrap(),
         dry: false,
+        draw_pixels: true,
         output_scale: S,
         quota_gauges: Vec::new(),
         note_rows: Vec::new(),
@@ -1441,6 +1490,7 @@ pub fn contact(f: &Fonts, tiles: &[(String, Pixmap, String)], path: &str, bg: Rg
         cuts: Vec::new(),
         cut_title: "",
         runs: Vec::new(),
+        heading_runs: None,
         panels: Vec::new(),
     };
     c.pm.fill(color(bg));

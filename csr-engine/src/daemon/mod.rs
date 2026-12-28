@@ -1,11 +1,17 @@
 //! Owns the standalone daemon lifecycle and its background work.
 
+mod codex_rollout_loop;
 pub mod consolidation;
 pub mod dream_cadence;
 pub mod index_sync;
 mod off_worker;
 pub mod ratification;
+mod regen_task;
+mod relink;
+mod scans;
+mod session_projects;
 mod startup;
+mod tail_heal;
 pub mod trained_rerank;
 
 pub use startup::{apply_daemon_read_cache, codex_import_disabled};
@@ -402,42 +408,18 @@ impl Daemon {
         tracing::info!("consolidation loop started (Layer 4 — Dreamer v1)");
         let agy_meter = crate::companion::agy::spawn_for_daemon(&data_dir, &shutdown);
         let nightly_backup = crate::nightly_backup::spawn(db_path.clone(), shutdown.clone());
+        let message_parts = crate::parts::follow::spawn(db_path.clone(), shutdown.clone());
         let bridge_lead_handle = crate::bridge::lead::spawn_for_daemon(
             data_dir.join("csr-companion"),
             self.projects_dir.clone(),
             shutdown.clone(),
         );
-        // Hourly integrity verdict refresh and WAL checkpoint.
-        let maintenance_handle = {
-            let storage = self.storage.clone();
-            let shutdown = shutdown.clone();
-            tokio::spawn(async move {
-                loop {
-                    for _ in 0..360 {
-                        if shutdown.load(Ordering::SeqCst) {
-                            return;
-                        }
-                        tokio::time::sleep(crate::runtime::loop_tick(10)).await;
-                    }
-                    let s = storage.clone();
-                    let _ = tokio::task::spawn_blocking(move || {
-                        match s.integrity_check_cached(24, true) {
-                            Ok(ok) => tracing::debug!(healthy = ok, "integrity verdict refreshed"),
-                            Err(e) => tracing::warn!("integrity refresh failed: {e}"),
-                        }
-                        match s.checkpoint_wal() {
-                            Ok(true) => tracing::debug!("WAL checkpoint+truncate succeeded"),
-                            Ok(false) => tracing::debug!("WAL checkpoint blocked by readers"),
-                            Err(e) => tracing::warn!("WAL checkpoint failed: {e}"),
-                        }
-                    })
-                    .await;
-                }
-            })
-        };
+        // Hourly WAL checkpoint and integrity cache look (weekly healthy verdict).
+        let maintenance_handle =
+            scans::spawn_maintenance(self.storage.clone(), heavy_work.clone(), shutdown.clone());
         tracing::info!("maintenance loop started (integrity cache + WAL checkpoint)");
 
-        // Cache the expensive provenance scan for `status --compact`.
+        // Look hourly; cache the expensive provenance scan every 12 hours.
         let provenance_cache_handle = {
             let storage = self.storage.clone();
             let shutdown = shutdown.clone();
@@ -452,13 +434,7 @@ impl Daemon {
                     }
                     wait_ticks = 360;
                     let s = storage.clone();
-                    let _ = tokio::task::spawn_blocking(move || {
-                        match crate::status::refresh_provenance_cache(&s) {
-                            Ok(()) => tracing::debug!("provenance coverage cache refreshed"),
-                            Err(e) => tracing::warn!("provenance cache refresh failed: {e}"),
-                        }
-                    })
-                    .await;
+                    let _ = tokio::task::spawn_blocking(move || scans::provenance(&s)).await;
                 }
             })
         };
@@ -478,17 +454,9 @@ impl Daemon {
                         }
                         tokio::time::sleep(crate::runtime::loop_tick(10)).await;
                     }
-                    let s = storage.clone();
+                    let (s, stop) = (storage.clone(), shutdown.clone());
                     let _ = tokio::task::spawn_blocking(move || {
-                        match s.refresh_contamination_cache() {
-                            Ok(measurement) => tracing::debug!(
-                                conversations = measurement.conversations,
-                                total_conversations = measurement.total_conversations,
-                                pct = measurement.pct,
-                                "contamination measurement refreshed"
-                            ),
-                            Err(e) => tracing::warn!("contamination refresh failed: {e}"),
-                        }
+                        scans::contamination(&s, &stop);
                         let Some(home) = dirs::home_dir() else { return };
                         let path = home.join(".claude/history.jsonl");
                         match crate::import::registry::ingest_history(&s, &path) {
@@ -972,6 +940,7 @@ impl Daemon {
                     if shutdown.load(Ordering::SeqCst) {
                         return;
                     }
+                    session_projects::file_stored_sessions(&storage, &heavy_work, &shutdown).await;
                     if codex_import_disabled() {
                         for _ in 0..180 {
                             if shutdown.load(Ordering::SeqCst) {
@@ -987,12 +956,10 @@ impl Daemon {
                     else {
                         return;
                     };
-                    let restamp_storage = storage.clone();
+                    let restamp = storage.clone();
                     let result = tokio::task::spawn_blocking(move || {
                         let _permit = permit;
-                        crate::import::codex_rollout::restamp_codex_chunk_timestamps(
-                            &restamp_storage,
-                        )
+                        crate::import::codex_rollout::restamp_codex_chunk_timestamps(&restamp)
                     })
                     .await;
                     match result {
@@ -1258,64 +1225,8 @@ impl Daemon {
         ));
         let agent_capture =
             crate::import::agent_transcripts::watch(adapter_engine.clone(), shutdown.clone());
-        let codex_rollout_handle = {
-            let engine = adapter_engine;
-            let shutdown = shutdown.clone();
-            let heavy_work = heavy_work.clone();
-            tokio::spawn(async move {
-                loop {
-                    if shutdown.load(Ordering::SeqCst) {
-                        return;
-                    }
-                    let codex_root = if codex_import_disabled() {
-                        None
-                    } else {
-                        dirs::home_dir().map(|home| home.join(".codex/sessions"))
-                    };
-                    if let Some(root) = codex_root.filter(|root| root.exists()) {
-                        // Recheck shutdown after waiting behind compaction.
-                        let Some(permit) = acquire_heavy_work_unless_shutdown(
-                            heavy_work.clone(),
-                            shutdown.as_ref(),
-                        )
-                        .await
-                        else {
-                            return;
-                        };
-                        let adapter_engine = engine.clone();
-                        let _ = tokio::task::spawn_blocking(move || {
-                            let _permit = permit;
-                            match crate::import::codex_rollout::import_changed_rollouts(
-                                &adapter_engine,
-                                &root,
-                            ) {
-                                Ok(stats) => tracing::debug!(
-                                    discovered = stats.files_discovered,
-                                    files = stats.files_imported,
-                                    chunks = stats.chunks_imported,
-                                    vanished = stats.vanished,
-                                    failed = stats.failed,
-                                    schema_misses = stats.schema_misses,
-                                    csr_tool_blocks_suppressed = stats.csr_tool_blocks_suppressed,
-                                    csr_hook_wrappers_scrubbed = stats.csr_hook_wrappers_scrubbed,
-                                    "Codex rollouts imported"
-                                ),
-                                Err(error) => {
-                                    tracing::warn!(%error, "Codex rollout import failed")
-                                }
-                            }
-                        })
-                        .await;
-                    }
-                    for _ in 0..180 {
-                        if shutdown.load(Ordering::SeqCst) {
-                            return;
-                        }
-                        tokio::time::sleep(crate::runtime::loop_tick(10)).await;
-                    }
-                }
-            })
-        };
+        let codex_rollout_handle =
+            codex_rollout_loop::spawn(adapter_engine, shutdown.clone(), heavy_work.clone());
 
         // Ratification loop — dialog-act scoring (interval via CSR_RATIFICATION_INTERVAL_SECS)
         let ratification_handle = {
@@ -1368,7 +1279,7 @@ impl Daemon {
             let heavy_work = heavy_work.clone();
             let shutdown = shutdown.clone();
             tokio::spawn(async move {
-                catchup_loop(storage, projects_dir, engine, heavy_work, shutdown).await;
+                relink::run(storage, projects_dir, engine, heavy_work, shutdown).await;
             })
         };
         tracing::info!("import catch-up sweep loop started");
@@ -1503,58 +1414,15 @@ impl Daemon {
         };
         tracing::info!("compaction loop started (needs_compaction marker consumer)");
 
-        // Vector-generation regeneration: keeps the exact-scan delta of the
-        // served generation bounded. When pending rows pass the threshold (and
-        // the floor since the last build), a child `csr-engine vindex regen`
-        // builds the next generation (macOS never gives a process its freed
-        // pages back, so the 2.6 GB peak must not be ours), and this loop then
-        // swaps it in. The same step also covers the first generation of a
-        // database that has none. State for `status` is in regen-state.json.
-        let regen_handle = {
-            let storage = self.storage.clone();
-            let search = self.search.clone();
-            let index_dir = self.index_dir.clone();
-            let db_path = db_path.clone();
-            let shutdown = shutdown.clone();
-            tokio::spawn(async move {
-                let ticks: u64 = std::env::var("CSR_GEN_TICK_SECS")
-                    .ok()
-                    .and_then(|v| v.trim().parse().ok())
-                    .filter(|n: &u64| *n > 0)
-                    .unwrap_or(30);
-                loop {
-                    for _ in 0..ticks.div_ceil(5).max(1) {
-                        if shutdown.load(Ordering::SeqCst) {
-                            return;
-                        }
-                        tokio::time::sleep(tokio::time::Duration::from_secs(5)).await;
-                    }
-                    if !crate::index_gen::regen::vector_gen_enabled() {
-                        continue;
-                    }
-                    let (storage, search, index_dir, db_path) = (
-                        storage.clone(),
-                        search.clone(),
-                        index_dir.clone(),
-                        db_path.clone(),
-                    );
-                    let result = tokio::task::spawn_blocking(move || {
-                        let cfg = crate::engine::RegenCfg::from_env();
-                        let builder = || crate::index_gen::regen::run_build_child(&db_path);
-                        crate::engine::regen_tick(
-                            &storage, &search, &index_dir, &cfg, false, &builder,
-                        )
-                    })
-                    .await;
-                    match result {
-                        Ok(Ok(crate::engine::Tick::Idle)) => {}
-                        Ok(Ok(tick)) => tracing::info!(?tick, "vector generation tick"),
-                        Ok(Err(e)) => tracing::warn!(error = %e, "vector generation tick failed"),
-                        Err(e) => tracing::warn!(error = %e, "vector generation task panicked"),
-                    }
-                }
-            })
-        };
+        let gemma_handle = crate::index_gen::gemma::spawn(db_path.clone(), shutdown.clone());
+        let regen_handle = regen_task::spawn(
+            self.storage.clone(),
+            self.search.clone(),
+            self.index_dir.clone(),
+            db_path.clone(),
+            heavy_work.clone(),
+            shutdown.clone(),
+        );
         tracing::info!("vector generation regeneration loop started");
 
         // Journal v4 dream server (locked decision 7: daemon-hosted, always
@@ -1627,13 +1495,13 @@ impl Daemon {
         // Signal all loops to stop
         shutdown.store(true, Ordering::SeqCst);
 
-        // Join against one deadline under ExitTimeOut. A late index writer
-        // (marked true) suppresses the flush below.
+        // Late index writers suppress the final flush.
         use stop_joins::Join;
         let mut joins = vec![
             Join::new("prompt", false, prompt_handle),
             Join::new("agy_meter", false, agy_meter),
             Join::new("nightly_backup", false, nightly_backup),
+            Join::new("message_parts", false, message_parts),
             Join::new("index_sync", true, index_sync_handle),
             Join::new("extraction", false, extraction_handle),
             Join::new("consolidation", false, consolidation_handle),
@@ -1670,6 +1538,7 @@ impl Daemon {
         joins
             .extend(keepwarm.map(|w| Join::new("index_keepwarm", false, tokio::spawn(w.finish()))));
         joins.extend(narrator_handle.map(|h| Join::new("narrator", false, h)));
+        joins.extend(gemma_handle.map(|h| Join::new("gemma_backfill", true, h)));
         joins.extend(graph_drain_handle.map(|h| Join::new("graph_drain", false, h)));
         joins.extend(codemap_handle.map(|h| Join::new("codemap", false, h)));
         joins.extend(journal_handle.map(|h| Join::new("journal", false, h)));
@@ -1743,7 +1612,7 @@ pub async fn serve_only(engine: Arc<crate::engine::Engine>) -> Result<()> {
 /// Resolves once the shutdown flag is set. Used to race a bounded-duration
 /// background task (e.g. the compaction rebuild) against graceful shutdown
 /// without polling the flag inline in the task itself.
-async fn wait_for_shutdown(shutdown: &AtomicBool) {
+pub(crate) async fn wait_for_shutdown(shutdown: &AtomicBool) {
     while !shutdown.load(Ordering::SeqCst) {
         tokio::time::sleep(tokio::time::Duration::from_millis(200)).await;
     }
@@ -2036,27 +1905,19 @@ async fn wait_until_idle_or_shutdown(storage: &Arc<Storage>, shutdown: &AtomicBo
 /// (see `import::catchup::DEFERRED_NOT_IDLE`) rather than running to
 /// completion regardless of load; deferred files stay stale and are picked
 /// up by the next sweep.
-///
-/// Reimports go through `import::watcher::import_file_content_diff` — the
-/// same content-diffing path the live watcher uses — not
-/// `Engine::import_file`'s count-incremental path, which would silently
-/// stamp a busy-dropped tail as reimported without ever re-embedding it (see
-/// that function's docs).
 async fn catchup_loop(
     storage: Arc<Storage>,
     projects_dir: PathBuf,
     engine: Arc<crate::engine::Engine>,
     heavy_work: Arc<Semaphore>,
     shutdown: Arc<AtomicBool>,
+    idle: &tokio::sync::Notify,
 ) {
     loop {
-        if shutdown.load(Ordering::SeqCst) {
-            return;
-        }
         if !wait_until_idle_or_shutdown(&storage, &shutdown).await {
             return;
         }
-
+        idle.notify_one();
         let now = chrono::Utc::now();
         let sweep_engine = engine.clone();
         let sweep_heavy_work = heavy_work.clone();
@@ -2143,8 +2004,10 @@ async fn catchup_loop(
             }
         }
 
-        // Shutdown-aware 30-minute delay, matching the daemon's existing
-        // ten-second polling convention (see `ancestry_refresh_loop`).
+        if let Err(error) = tail_heal::run(&engine, &heavy_work, &shutdown).await {
+            tracing::warn!(%error, "tail repair deferred");
+        }
+        // Shutdown-aware 30-minute delay, polling every ten seconds.
         for _ in 0..180 {
             if shutdown.load(Ordering::SeqCst) {
                 return;
@@ -2223,7 +2086,7 @@ async fn extraction_loop_inner(
     search: &Arc<RwLock<SearchEngine>>,
     projects_dir: &Path,
 ) -> Result<()> {
-    let unenriched = storage.get_unenriched_conversations("extracted_v3", 5)?;
+    let unenriched = scans::to_extract(storage)?;
     if unenriched.is_empty() {
         return Ok(());
     }
@@ -2284,7 +2147,8 @@ async fn process_v3_extraction(
     let _operation = storage.operation_lock()?;
     let messages = import::parse_jsonl_messages_for_search(file_path)?;
     if messages.is_empty() {
-        return Ok(());
+        // The end of its session reads it once more (`hooks/session_end.rs`).
+        return storage.mark_enrichment_unavailable(conv_id, "extracted_v3", "no messages");
     }
 
     let result = extraction::extract_v3(&messages);
@@ -3163,7 +3027,7 @@ pub fn spawn_graph_drain(storage: Arc<Storage>) -> Option<tokio::task::JoinHandl
 ///
 /// All three loops wait `CSR_ENRICH_INITIAL_DELAY_SECS` (default 120s)
 /// before their first tick: this function only runs inside `csr-engine serve`
-/// (src/engine.rs `serve_mcp`), where an MCP session that never calls a tool
+/// (`mcp::late`), where an MCP session that never calls a tool
 /// would otherwise start embedding at t=0 with no user request behind it.
 /// The standalone `csr-engine daemon` (`Daemon::run` above) spawns its loops
 /// directly and keeps its immediate-start behavior.
@@ -3428,7 +3292,7 @@ mod tests {
         }));
         tokio::task::yield_now().await;
         tokio::time::advance(std::time::Duration::from_secs(60)).await;
-        // serve_mcp aborts the enrichment handles on shutdown; an abort
+        // mcp::late aborts the enrichment handles on shutdown; an abort
         // during the delay must drop the pending loop, not run it later.
         handle.abort();
         assert!(handle.await.unwrap_err().is_cancelled());

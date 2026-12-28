@@ -163,27 +163,48 @@ pub(crate) fn local_reading(
     max_age_secs: u64,
     now: f64,
 ) -> Option<LocalReading> {
-    let (at, left, resets) = if group == "Claude" && window == "weekly" {
+    if group == "Claude" {
         use crate::companion::forecast;
-        let sample = forecast::last_of(&keep.join(forecast::FILE), "seven_day")?;
-        (sample.at, 100. - sample.used, Some(sample.resets))
-    } else {
-        let r = crate::companion::paths::read_json(&keep.join("agy-usage.json"));
-        let group = r["groups"]
-            .as_array()?
-            .iter()
-            .find(|g| g["name"] == group)?;
-        let bucket = group["buckets"]
-            .as_array()?
-            .iter()
-            .find(|b| b["window"] == window)?;
-        (
-            r["at"].as_f64()?,
-            100. * bucket["left"].as_f64()?,
-            bucket["resets"].as_f64(),
-        )
-    };
-    checked_reading(now, max_age_secs, at, left, resets)
+        let kind = match window {
+            "weekly" => "seven_day",
+            "five_hour" => "five_hour",
+            _ => return None,
+        };
+        let sample = forecast::last_of(&keep.join(forecast::FILE), kind)?;
+        return checked_reading(
+            now,
+            max_age_secs,
+            sample.at,
+            100. - sample.used,
+            Some(sample.resets),
+        );
+    }
+    let r = crate::companion::paths::read_json(&keep.join("agy-usage.json"));
+    agy_reading(&r, group, window, max_age_secs, now)
+}
+
+pub(super) fn agy_reading(
+    r: &serde_json::Value,
+    group: &str,
+    window: &str,
+    max_age_secs: u64,
+    now: f64,
+) -> Option<LocalReading> {
+    let group = r["groups"]
+        .as_array()?
+        .iter()
+        .find(|g| g["name"] == group)?;
+    let bucket = group["buckets"]
+        .as_array()?
+        .iter()
+        .find(|b| b["window"] == window)?;
+    checked_reading(
+        now,
+        max_age_secs,
+        r["at"].as_f64()?,
+        100. * bucket["left"].as_f64()?,
+        bucket["resets"].as_f64(),
+    )
 }
 
 pub(crate) fn checked_reading(

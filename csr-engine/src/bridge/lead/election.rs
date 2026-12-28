@@ -59,6 +59,8 @@ pub(crate) struct Candidate {
     pub inputs: Inputs,
     pub incumbent: bool,
     pub incumbent_age_secs: Option<f64>,
+    /// Current live interactive lead with a verified process and open turn.
+    pub active_interactive_incumbent: bool,
 }
 
 /// Weighted score contribution per rubric part (DESIGN 16.2).
@@ -99,6 +101,8 @@ pub(crate) struct Outcome {
     pub reason: String,
     pub tie: Option<&'static str>,
     pub held_by_min_term: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub held_by_active_turn: bool,
 }
 
 /// Deterministic election seed for a room and upcoming term (`blake3(room, next_term)`).
@@ -292,6 +296,55 @@ fn quota_rejections(c: &Candidate, any_known_quota: bool) -> Vec<String> {
     reasons
 }
 
+/// T4 defers a routine transfer during a verified active turn unless the incumbent
+/// has a real hard rejection or a known allowance below the handoff margin.
+pub(crate) fn elect_challenge(
+    candidates: &[Candidate],
+    policy: &Policy,
+    seed_val: u64,
+    margin: f64,
+) -> Outcome {
+    let mut outcome = elect(candidates, policy, seed_val);
+    let held_pos = outcome.ranked.iter().position(|row| {
+        let c = &candidates[row.index];
+        outcome.winner != Some(row.index)
+            && c.active_interactive_incumbent
+            && c.incumbent
+            && c.mode == Mode::Interactive
+            && c.seat_lane.is_none()
+            && (0.0..=100.0).contains(&margin)
+            && (0.0..=100.0).contains(&c.inputs.quota_floor_pct)
+            && c.inputs.quota_left_pct.is_none_or(|left| {
+                (0.0..=100.0).contains(&left) && left - c.inputs.quota_floor_pct >= margin
+            })
+            && c.inputs
+                .quota_5h_left_pct
+                .is_none_or(|left| (0.0..=100.0).contains(&left))
+            && non_quota_rejections(c).is_empty()
+            && quota_rejections(c, false).is_empty()
+    });
+    if let Some(pos) = held_pos {
+        // Keep existing scores for a healthy, scored incumbent. An unknown weekly
+        // reading may have been the sole rejection; leave its score unavailable.
+        let mut held = outcome.ranked.remove(pos);
+        held.rejected.clear();
+        outcome.winner = Some(held.index);
+        outcome.reason = if held.quota_left_pct.is_none() {
+            format!(
+                "{} held during active turn (weekly quota unknown)",
+                held.label
+            )
+        } else {
+            format!("{} held during active turn", held.label)
+        };
+        outcome.tie = None;
+        outcome.held_by_min_term = false;
+        outcome.held_by_active_turn = true;
+        outcome.ranked.insert(0, held);
+    }
+    outcome
+}
+
 fn winner_reason(
     winner: &Scored,
     runner_up: Option<&Scored>,
@@ -421,6 +474,7 @@ pub(crate) fn elect(candidates: &[Candidate], policy: &Policy, seed_val: u64) ->
             reason,
             tie: None,
             held_by_min_term: false,
+            held_by_active_turn: false,
         };
     }
 
@@ -553,6 +607,7 @@ pub(crate) fn elect(candidates: &[Candidate], policy: &Policy, seed_val: u64) ->
         reason,
         tie,
         held_by_min_term,
+        held_by_active_turn: false,
     }
 }
 
@@ -587,7 +642,9 @@ pub(crate) fn table(outcome: &Outcome) -> String {
             .map_or_else(|| "-".to_string(), |r| format!("R{r}"));
         let is_winner = outcome.winner == Some(row.index);
         if let Some(s) = &row.scores {
-            let status = if is_winner {
+            let status = if is_winner && outcome.held_by_active_turn {
+                "held"
+            } else if is_winner {
                 "winner"
             } else if row.incumbent {
                 "incumbent"
@@ -613,9 +670,14 @@ pub(crate) fn table(outcome: &Outcome) -> String {
                 status
             );
         } else {
+            let status = if is_winner && outcome.held_by_active_turn {
+                "held".to_owned()
+            } else {
+                format!("filtered: {}", row.rejected.join("; "))
+            };
             let _ = writeln!(
                 out,
-                "{:<24} {:<6} {:<4} {:<11} {:>5} {:>5} {:>5} {:>5} {:>4} {:>4} {:>4} {:>4} {:>6}  filtered: {}",
+                "{:<24} {:<6} {:<4} {:<11} {:>5} {:>5} {:>5} {:>5} {:>4} {:>4} {:>4} {:>4} {:>6}  {}",
                 row.label,
                 row.provider.as_str(),
                 rung,
@@ -629,7 +691,7 @@ pub(crate) fn table(outcome: &Outcome) -> String {
                 "-",
                 "-",
                 "-",
-                row.rejected.join("; ")
+                status
             );
         }
     }

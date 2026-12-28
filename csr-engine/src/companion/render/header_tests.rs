@@ -64,6 +64,85 @@ fn frame(c: &Composition, open: Open) -> Metrics {
         .1
 }
 
+#[test]
+fn narrow_header_keeps_whole_counts_beside_a_long_lead_title() {
+    use super::super::bridge_card::node_subline;
+    use crate::companion::bridge_view::{BridgeLane, BridgeNode};
+
+    let (_dir, paths) = home();
+    let mut c = composition(&paths, Some(124_000.), true);
+    let lead = c.bridge.team.iter_mut().find(|m| m.is_lead()).unwrap();
+    lead.name = "Assess the earlier handoff and plan the next release ".repeat(3);
+    c.bridge.team.push(TeamMember {
+        name: "Previous handoff lead".into(),
+        provider: "codex".into(),
+        session: "previous-lead".into(),
+        role: "peer".into(),
+        ..TeamMember::default()
+    });
+    c.bridge.card.nodes.push(BridgeNode {
+        lane: BridgeLane::Codex,
+        sessions: vec!["worker".into()],
+        ..BridgeNode::default()
+    });
+    c.bridge.card.waiting_rows = vec![0];
+    let m = frame(&c, Open::default());
+    let w = words(&m);
+    let row = w.iter().find(|r| r.starts_with("lead ")).unwrap();
+    assert!(
+        row.starts_with("lead Assess the earlier handoff")
+            && row.ends_with("… · Codex 1 · 2 peers"),
+        "{row}"
+    );
+    assert!(w.iter().any(|r| r == NAME), "{w:?}");
+    assert!(!row.contains("Previous handoff lead"), "{row}");
+    assert!(w.iter().any(|r| r == " · 1 ask"), "{w:?}");
+    header_on_top(&m, "narrow header");
+
+    let viewer = BridgeNode {
+        is_self: true,
+        ..BridgeNode::default()
+    };
+    assert_eq!(
+        node_subline(&c.bridge, &viewer, false, false),
+        "viewed session"
+    );
+    c.bridge.team.retain(|member| !member.is_lead());
+    assert_eq!(
+        node_subline(&c.bridge, &viewer, false, false),
+        "this session"
+    );
+}
+
+#[test]
+fn codex_masthead_uses_the_current_thread_title_even_with_another_lead() {
+    let (_dir, paths) = home();
+    std::fs::create_dir_all(paths.home.join(".codex")).unwrap();
+    let index = paths.home.join(".codex/session_index.jsonl");
+    let sid = "codex:01a22d07-d1f6-76e2-bf7d-2da41682925c";
+    let id = crate::bridge::team::bare(sid);
+    let s = json!({"id": sid});
+    for title in ["Plan the handoff", "Review the merged handoff"] {
+        std::fs::write(&index, json!({"id": id, "thread_name": title}).to_string()).unwrap();
+        let mut c = Composition::build(&json!({}), &s, 1_800_000_000.);
+        c.bridge.enabled = true;
+        c.bridge.team = vec![TeamMember {
+            name: "Previous lead".into(),
+            provider: "claude".into(),
+            session: SID.into(),
+            role: "lead".into(),
+            ..TeamMember::default()
+        }];
+        attach_team(&mut c, &paths, sid, &s);
+        let viewer = c.bridge.team.iter().find(|m| m.you).unwrap();
+        assert_eq!(viewer.provider, "codex");
+        assert_eq!(viewer.name, title);
+        assert!(words(&frame(&c, Open::default()))
+            .iter()
+            .any(|r| r == title));
+    }
+}
+
 fn words(m: &Metrics) -> Vec<String> {
     m.text_runs.iter().map(|r| r.4.clone()).collect()
 }
@@ -428,8 +507,105 @@ fn the_held_work_name_and_address_reach_both_mastheads() {
             text_rows(&held, 35, rows, open)[0],
             "Release work · csr-engine-50"
         );
-        assert_eq!(text_rows(&held, 20, rows, open)[0], "Release work");
+        assert_eq!(text_rows(&held, 20, rows, open)[0], "Rel… · csr-engine-50");
+        assert_eq!(text_rows(&held, 13, rows, open)[0], "csr-engine-50");
     }
+}
+
+#[test]
+fn masthead_keeps_the_registry_handle_when_the_work_name_is_long() {
+    use super::super::instrument::text_rows;
+    use crate::companion::work_name::offer;
+
+    let (_dir, paths) = home();
+    std::fs::write(
+        paths.home.join(".claude/sessions/4242.json"),
+        json!({"sessionId": SID, "name": "csr-engine-50", "nameSource": "derived"}).to_string(),
+    )
+    .unwrap();
+    let work = "Worldwide rollout and masthead verification work";
+    offer(&paths.keep, SID, work, 1_800_000_000.).unwrap();
+    let c = composition(&paths, Some(124_000.), false);
+    let open = Open::default();
+    for rows in [30, 20] {
+        let (_, m) = draw(
+            &c,
+            35 * 26,
+            (rows - 1) as u32 * 58,
+            Theme::Dark,
+            open,
+            false,
+        )
+        .unwrap();
+        let header = m.cards.iter().find(|c| c.title == "header").unwrap();
+        assert_eq!(header.body_rows, 1, "35x{rows}: header height changed");
+        let w = words(&m);
+        assert!(
+            w.iter().any(|r| r == "· csr-engine-50"),
+            "35x{rows}: no session handle in {w:?}"
+        );
+        assert!(w.iter().any(|r| r.starts_with("Worldwide ")));
+        let lines = text_rows(&c, 35, rows, open);
+        assert!(lines[0].starts_with("Worldwide "), "{lines:?}");
+        assert!(lines[0].ends_with("… · csr-engine-50"), "{lines:?}");
+        assert_eq!(lines[0].chars().count(), 35);
+    }
+}
+
+#[test]
+fn masthead_pairs_an_auto_title_with_the_session_handle() {
+    use super::super::instrument::text_rows;
+
+    let (_dir, paths) = home();
+    std::fs::write(
+        paths.home.join(".claude/sessions/4242.json"),
+        json!({"sessionId": SID, "name": "Auto work title", "nameSource": "auto"}).to_string(),
+    )
+    .unwrap();
+    let c = composition(&paths, Some(124_000.), false);
+    let open = Open::default();
+    let w = words(&frame(&c, open));
+    assert!(w.iter().any(|r| r == "Auto work title"));
+    assert!(w.iter().any(|r| r == "· claude-4c1d"), "{w:?}");
+    assert_eq!(
+        text_rows(&c, 35, 30, open)[0],
+        "Auto work title · claude-4c1d"
+    );
+}
+
+#[test]
+fn cjk_work_name_leaves_the_full_handle_inside_twenty_cells() {
+    let (_dir, paths) = home();
+    std::fs::write(
+        paths.home.join(".claude/sessions/4242.json"),
+        json!({"sessionId": SID, "name": "csr-engine-4e", "nameSource": "derived"}).to_string(),
+    )
+    .unwrap();
+    crate::companion::work_name::offer(&paths.keep, SID, "日本語の仕事", 1_800_000_000.).unwrap();
+    let c = composition(&paths, None, false);
+    let row = super::text_row(&c, 20).unwrap();
+    assert!(row.ends_with("· csr-engine-4e"), "{row}");
+    assert!(ratatui::text::Span::raw(&row).width() <= 20, "{row}");
+    assert_eq!(row, "日… · csr-engine-4e");
+}
+
+#[test]
+fn masthead_shows_the_dream_and_fallback_without_repeating_the_handle() {
+    use super::super::instrument::text_rows;
+
+    let (_dir, bare) = dream_named_composition(false);
+    let (_dir, dreamed) = dream_named_composition(true);
+    let open = Open::default();
+    let w = words(&frame(&bare, open));
+    assert_eq!(w.iter().filter(|r| r.as_str() == "claude-4c1d").count(), 1);
+    assert_eq!(text_rows(&bare, 35, 30, open)[0], "claude-4c1d");
+    let w = words(&frame(&dreamed, open));
+    assert!(w.iter().any(|r| r == "Masthead name research"));
+    assert!(w.iter().any(|r| r == "· claude-4c1d"), "{w:?}");
+    assert_eq!(
+        text_rows(&dreamed, 40, 30, open)[0],
+        "Masthead name research · claude-4c1d"
+    );
 }
 
 #[test]

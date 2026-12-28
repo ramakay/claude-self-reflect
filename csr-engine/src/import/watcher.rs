@@ -254,6 +254,16 @@ async fn prepare_batch_operation(
     }
 }
 
+#[cfg(test)]
+pub(crate) async fn prepare_batch_for_regen_test(
+    storage: &Storage,
+    heavy: &Arc<Semaphore>,
+) -> bool {
+    prepare_batch_operation(storage, Some(heavy), &HashSet::new(), &mut HashMap::new())
+        .await
+        .is_some()
+}
+
 /// The earliest `next_at` across every path still pending retry, or `None`
 /// when nothing is queued — the watcher loop's `tokio::select!` sleeps until
 /// this so a due retry runs even without a fresh notify event.
@@ -596,17 +606,9 @@ pub(crate) async fn import_file_content_diff_off_worker(
 /// parsed chunk against what is already stored (see [`needs_reindex`])
 /// rather than trusting a stored chunk *count*.
 ///
-/// This is deliberately a free function, not a method on `FileWatcher`: it is
-/// also the closure the daemon's `catchup_loop` calls per stale file (see
-/// `daemon::mod::catchup_loop`). Sharing this exact function is what makes
-/// the catch-up sweep safe to reimport a file whose last busy-dropped write
-/// only grew the transcript's final chunk — `Engine::import_file`'s
-/// `chunks[prev_count..]` incremental path treats `chunks.len() <= prev_count`
-/// as "nothing new" and just rewrites `file_mtime`, permanently stamping the
-/// stale row as current without ever re-embedding the grown tail. Diffing by
-/// content instead of count catches that case, because a grown final chunk's
-/// `id` (`uuid_v5(conversation_id, seq)`) is unchanged but its `content` is
-/// not — exactly what `needs_reindex` checks.
+/// The daemon's catch-up sweep calls this path too. The hook importer shares
+/// `reindex_chunks`, so stamping a file current cannot hide a grown final
+/// chunk merely because its deterministic id and chunk count stayed the same.
 pub(crate) async fn import_file_content_diff(
     storage: &Storage,
     embeddings: &Arc<EmbeddingEngine>,
@@ -614,6 +616,20 @@ pub(crate) async fn import_file_content_diff(
     projects_dir: &Path,
     file_path: &Path,
 ) -> Result<()> {
+    content_diff(storage, embeddings, search, projects_dir, file_path, false)
+        .await
+        .map(|_| ())
+}
+
+/// The repair pass calls the normal watcher importer even if the mtime matches.
+pub(crate) async fn content_diff(
+    storage: &Storage,
+    embeddings: &Arc<EmbeddingEngine>,
+    search: &Arc<RwLock<SearchEngine>>,
+    projects_dir: &Path,
+    file_path: &Path,
+    force: bool,
+) -> Result<usize> {
     let _operation = storage.operation_lock()?;
     // Security: resolve symlinks and verify the file is within our projects directory
     let canonical = file_path
@@ -628,7 +644,7 @@ pub(crate) async fn import_file_content_diff(
             resolved = %canonical.display(),
             "refusing to import file outside projects directory (symlink or traversal)"
         );
-        return Ok(());
+        return Ok(0);
     }
 
     let attribution =
@@ -638,14 +654,19 @@ pub(crate) async fn import_file_content_diff(
         .unwrap_or_default()
         .to_string_lossy()
         .to_string();
-    if let Some(parent) = attribution.parent_conversation_id.as_deref() {
+    if let Some(parent) = attribution
+        .parent_conversation_id
+        .as_deref()
+        .filter(|_| !force)
+    {
         storage.rescope_sidechain_conversation(&conv_id, &attribution.project_name, parent)?;
     }
 
     // Skip if already imported
-    if storage.is_file_imported(file_path)? {
-        return Ok(());
+    if !force && storage.is_file_imported(file_path)? {
+        return Ok(0);
     }
+    let parsed_mtime = crate::storage::queries::file_mtime_str(file_path);
 
     let parent_context = attribution
         .parent_conversation_id
@@ -657,12 +678,20 @@ pub(crate) async fn import_file_content_diff(
         .transpose()?;
     // Chunk rows stored before the scrubber are never rewritten: a legacy
     // conversation is picked up after the last message they cover.
-    let resume = match import::legacy_resume::resolve(storage, file_path, &conv_id)? {
+    let legacy = if force {
+        import::legacy_resume::resolve_for_repair(storage, file_path, &conv_id)?
+    } else {
+        import::legacy_resume::resolve(storage, file_path, &conv_id)?
+    };
+    let resume = match legacy {
         import::legacy_resume::Resume::Fresh => None,
         import::legacy_resume::Resume::At(point) => Some(point),
         import::legacy_resume::Resume::Unplaced => {
-            storage.mark_file_imported(file_path, storage.get_imported_chunk_count(file_path)?)?;
-            return Ok(());
+            if !force || !storage.is_file_imported(file_path)? {
+                storage
+                    .mark_file_imported(file_path, storage.get_imported_chunk_count(file_path)?)?;
+            }
+            return Ok(0);
         }
     };
     let stored_chunks = resume.map_or(0, |point| point.first_chunk);
@@ -680,7 +709,7 @@ pub(crate) async fn import_file_content_diff(
         entrypoint,
         queued,
     } = parsed;
-    if let Some(ep) = entrypoint.as_deref() {
+    if let Some(ep) = entrypoint.as_deref().filter(|_| !force) {
         storage.set_conversation_entrypoint(&conv_id, ep)?;
     }
     let target = import::queued_prompts::Target {
@@ -692,9 +721,24 @@ pub(crate) async fn import_file_content_diff(
     if chunks.is_empty() {
         // Record the skip so this file isn't re-parsed every watcher pass
         // and import_percent counts it as processed.
-        storage.mark_file_imported_with_suppression(file_path, stored_chunks, suppression)?;
+        if force {
+            crate::tail_heal::mark_if_changed(
+                storage,
+                file_path,
+                stored_chunks,
+                suppression,
+                &parsed_mtime,
+            )?;
+            return Ok(0);
+        }
+        storage.mark_file_imported_with_suppression_at(
+            file_path,
+            stored_chunks,
+            suppression,
+            &parsed_mtime,
+        )?;
         index_queued_prompts(storage, embeddings, search, &target, &queued).await;
-        return Ok(());
+        return Ok(0);
     }
 
     let chunk_count = stored_chunks + chunks.len();
@@ -702,60 +746,136 @@ pub(crate) async fn import_file_content_diff(
     // Journal v4 P4b: bind any pasted dream prompt to the dream that
     // produced it (same contract as `engine::import_file_with_attribution`
     // — marker present or nothing is written).
-    import::dream_marker::bind_markers(storage, &conv_id, &chunks);
+    if !force {
+        import::dream_marker::bind_markers(storage, &conv_id, &chunks);
+    }
 
-    // Batch embed and store — but only what actually changed.
-    //
-    // This is the live path, and it has no tail arithmetic: `is_file_imported`
-    // returns false on any mtime change, and Claude Code appends to the session
-    // JSONL after every message, so `parse_jsonl_file_with_stats` above re-derives
-    // EVERY chunk of the file every ~5s (DEBOUNCE_SECS) for the whole life of a
-    // session. Re-deriving is cheap; re-embedding and rewriting all N chunks is
-    // not, and it grows with the session. Only chunks that differ from the row
-    // already stored need work — appends change the final partial chunk and add
-    // new ones, leaving every earlier chunk byte-identical.
-    //
-    // Compared fields are the ones that decide what search returns: `content`
-    // (the indexed text), plus `project_name`/`is_sidechain`, which scope it.
-    // `summary`/`seq`/`timestamp` are deterministic re-derivations of the same
-    // prefix bytes, so they cannot drift without `content` drifting too.
-    let mut reindexed = 0usize;
-    let mut unchanged = 0usize;
-    for batch in chunks.chunks(BATCH_SIZE) {
+    let reindexed = reindex_chunks(
+        storage,
+        embeddings,
+        search,
+        &attribution,
+        &chunks,
+        &evidence,
+    )
+    .await?;
+    let unchanged = chunks.len() - reindexed;
+
+    if force {
+        crate::tail_heal::mark_if_changed(
+            storage,
+            file_path,
+            chunk_count,
+            suppression,
+            &parsed_mtime,
+        )?;
+        if reindexed == 0 {
+            return Ok(0);
+        }
+        if let Some(parent) = attribution.parent_conversation_id.as_deref() {
+            storage.rescope_sidechain_conversation(&conv_id, &attribution.project_name, parent)?;
+        }
+        if let Some(ep) = entrypoint.as_deref() {
+            storage.set_conversation_entrypoint(&conv_id, ep)?;
+        }
+        import::dream_marker::bind_markers(storage, &conv_id, &chunks);
+    } else {
+        storage.mark_file_imported_with_suppression_at(
+            file_path,
+            chunk_count,
+            suppression,
+            &parsed_mtime,
+        )?;
+    }
+    storage.relink_conversation(&conv_id)?;
+    index_queued_prompts(storage, embeddings, search, &target, &queued).await;
+
+    // Layer 1: Heuristic enrichment (inline, instant, free)
+    if !storage
+        .is_conversation_enriched(&conv_id, "heuristic")
+        .unwrap_or(false)
+    {
+        if let Err(e) = crate::extraction::heuristic::enrich_conversation(
+            file_path,
+            &conv_id,
+            &attribution.project_name,
+            storage,
+            embeddings,
+            search,
+        )
+        .await
+        {
+            tracing::warn!(conv = %conv_id, error = %e, "heuristic enrichment failed (non-fatal)");
+        }
+    }
+
+    tracing::info!(
+        file = %file_path.display(),
+        chunks = chunk_count,
+        reindexed,
+        unchanged,
+        project = %attribution.project_name,
+        source = attribution.source,
+        "auto-imported conversation"
+    );
+
+    Ok(reindexed)
+}
+
+/// Compare every parsed chunk, including the formerly partial tail and any
+/// earlier holes. Callers have already excluded the protected legacy prefix.
+/// Read in larger batches than we embed to minimize connection/statement setup.
+pub(crate) async fn reindex_chunks(
+    storage: &Storage,
+    embeddings: &Arc<EmbeddingEngine>,
+    search: &Arc<RwLock<SearchEngine>>,
+    attribution: &import::ConversationAttribution,
+    chunks: &[ConversationChunk],
+    evidence: &HashMap<String, crate::provenance::ChunkEvidence>,
+) -> Result<usize> {
+    let mut pending = Vec::new();
+    for batch in chunks.chunks(256) {
         let ids: Vec<String> = batch.iter().map(|c| c.id.clone()).collect();
         let stored: HashMap<String, ConversationChunk> = storage
             .get_chunks_by_ids(&ids)?
             .into_iter()
             .map(|chunk| (chunk.id.clone(), chunk))
             .collect();
-        let pending: Vec<&ConversationChunk> = batch
-            .iter()
-            .filter(|chunk| needs_reindex(chunk, stored.get(&chunk.id)))
-            .collect();
-        unchanged += batch.len() - pending.len();
-        reindexed += pending.len();
-        if pending.is_empty() {
-            continue;
-        }
+        pending.extend(
+            batch
+                .iter()
+                .filter(|chunk| needs_reindex(chunk, stored.get(&chunk.id))),
+        );
+    }
 
-        let texts: Vec<String> = pending.iter().map(|c| c.content.clone()).collect();
+    for batch in pending.chunks(BATCH_SIZE) {
+        let texts: Vec<String> = batch.iter().map(|c| c.content.clone()).collect();
         let emb = Arc::clone(embeddings);
         let embeddings_out = tokio::task::spawn_blocking(move || {
             let refs: Vec<&str> = texts.iter().map(|s| s.as_str()).collect();
             emb.embed(&refs)
         })
         .await??;
+        anyhow::ensure!(
+            embeddings_out.len() == batch.len(),
+            "incomplete conversation embedding batch"
+        );
 
         // SQLite first, the index after: the write guard is never held across a
         // storage call (see `Engine::import_file_with_attribution`).
-        let mut stored_now: Vec<(String, Vec<f32>)> = Vec::with_capacity(pending.len());
+        let mut stored_now: Vec<(String, Vec<f32>)> = Vec::with_capacity(batch.len());
         let mut failure = None;
         // Read before the commits (see `SearchEngine::defers_to_sync`).
         let fence = storage.change_fence()?;
-        for (chunk, embedding) in pending.iter().zip(embeddings_out) {
-            let stored = (|| -> Result<()> {
-                storage.insert_chunk_with_source(chunk, &embedding, attribution.source)?;
-                if let Err(error) = storage.insert_chunk_provenance(
+        for (chunk, embedding) in batch.iter().zip(embeddings_out) {
+            let stored = storage.with_connection(|conn| {
+                use crate::storage::queries;
+                // Commit the row, FTS/postings, vector and evidence together so
+                // a failed evidence write cannot hide behind a matching content diff.
+                let tx = crate::storage::sidechain_provenance::begin_immediate(conn)?;
+                queries::insert_chunk_with_source(&tx, chunk, &embedding, attribution.source)?;
+                queries::insert_chunk_provenance(
+                    &tx,
                     &chunk.id,
                     &crate::provenance::ChunkProvenance {
                         author: chunk.author,
@@ -765,14 +885,13 @@ pub(crate) async fn import_file_content_diff(
                             .unwrap_or_else(|| chunk.conversation_id.clone()),
                         supersedes: None,
                     },
-                ) {
-                    tracing::warn!(error = %error, chunk = %chunk.id, "chunk provenance persist failed");
-                }
+                )?;
                 if let Some(chunk_evidence) = evidence.get(&chunk.id) {
-                    storage.replace_chunk_evidence(chunk_evidence)?;
+                    queries::replace_chunk_evidence_in(&tx, chunk_evidence)?;
                 }
+                tx.commit()?;
                 Ok(())
-            })();
+            });
             match stored {
                 Ok(()) => stored_now.push((chunk.id.clone(), embedding)),
                 Err(error) => {
@@ -792,7 +911,11 @@ pub(crate) async fn import_file_content_diff(
             let mut idx = search.write().await;
             if !idx.defers_to_sync(false, fence) {
                 for (id, embedding) in stored_now {
-                    idx.insert_chunk(id, embedding);
+                    if idx.proxy().is_some() {
+                        idx.insert_chunk(id, embedding);
+                    } else {
+                        idx.apply_vector(id, Some(embedding), false);
+                    }
                 }
             }
         }
@@ -801,44 +924,7 @@ pub(crate) async fn import_file_content_diff(
         }
     }
 
-    storage.mark_file_imported_with_suppression(file_path, chunk_count, suppression)?;
-    storage.relink_conversation(&conv_id)?;
-    index_queued_prompts(storage, embeddings, search, &target, &queued).await;
-
-    // Layer 1: Heuristic enrichment (inline, instant, free)
-    if !storage
-        .is_conversation_enriched(&conv_id, "heuristic")
-        .unwrap_or(false)
-    {
-        if let Err(e) = crate::extraction::heuristic::enrich_conversation(
-            file_path,
-            &conv_id,
-            &attribution.project_name,
-            storage,
-            embeddings,
-            search,
-        )
-        .await
-        {
-            tracing::warn!(
-                conv = %conv_id,
-                error = %e,
-                "heuristic enrichment failed (non-fatal)"
-            );
-        }
-    }
-
-    tracing::info!(
-        file = %file_path.display(),
-        chunks = chunk_count,
-        reindexed,
-        unchanged,
-        project = %attribution.project_name,
-        source = attribution.source,
-        "auto-imported conversation"
-    );
-
-    Ok(())
+    Ok(pending.len())
 }
 
 /// Index the prompts typed while Claude was busy that this import found, once
@@ -1276,6 +1362,10 @@ mod tests {
         assert!(!search.read().await.is_dirty());
     }
 }
+
+#[cfg(test)]
+#[path = "tail_growth_tests.rs"]
+mod tail_growth_tests;
 
 #[cfg(test)]
 mod maintenance_probes {

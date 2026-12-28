@@ -29,7 +29,7 @@ name: Release
 #   - push a v* tag: the real release (test or reuse a green rehearsal, build,
 #     package, stage a draft, then publish on the prod environment).
 #   - workflow_dispatch with dry_run=true (the default): a rehearsal on any ref.
-#     It runs the same test job, every build leg and the npm pack, then stops.
+#     It runs the same test job, every build leg, npm pack and staging checks.
 #     It never claims a tag, creates a release or publishes to npm:
 #       gh workflow run release.yml --ref release/10.1.0 -f dry_run=true
 #     dry_run=false is accepted only on a v* tag ref, where it behaves like the
@@ -211,7 +211,7 @@ jobs:
       VERSION: ${{ needs.plan.outputs.version }}
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.100.0
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: release-${{ matrix.target }}
@@ -229,6 +229,17 @@ jobs:
           echo "$got"
           [ "$got" = "csr-engine ${VERSION}" ] || { echo "::error::expected 'csr-engine ${VERSION}', got '${got}'"; exit 1; }
 
+      # Without chained fixups each start of the Mac program, and so each hook, takes about 1 ms longer.
+      # The build script asks the linker for them; another Xcode could drop the request without a word.
+      - name: Check how the Mac program starts, and its signature
+        if: runner.os == 'macOS'
+        run: |
+          set -euo pipefail
+          otool -l csr-engine/target/release/csr-engine > "$RUNNER_TEMP/load-commands"
+          grep -q 'cmd LC_DYLD_CHAINED_FIXUPS' "$RUNNER_TEMP/load-commands" || { echo "::error::the program has no chained fixups"; exit 1; }
+          if grep -q 'cmd LC_DYLD_INFO' "$RUNNER_TEMP/load-commands"; then echo "::error::the program still has the old start format"; exit 1; fi
+          codesign --verify --strict csr-engine/target/release/csr-engine
+
       # The tarball carries the licence texts next to the binary (fonts, reranker,
       # ONNX Runtime and Rust crates are compiled in). The installers extract the
       # archive and install only csr-engine.
@@ -237,8 +248,8 @@ jobs:
           set -euo pipefail
           staging="$RUNNER_TEMP/package"
           mkdir -p "$staging"
-          cp csr-engine/target/release/csr-engine LICENSE THIRD_PARTY_LICENSES.txt "$staging/"
-          tar -czvf "$ARTIFACT" -C "$staging" csr-engine LICENSE THIRD_PARTY_LICENSES.txt
+          cp csr-engine/target/release/csr-engine LICENSE NOTICE THIRD_PARTY_LICENSES.txt "$staging/"
+          COPYFILE_DISABLE=1 tar -czvf "$ARTIFACT" -C "$staging" csr-engine LICENSE NOTICE THIRD_PARTY_LICENSES.txt
           tar -tzf "$ARTIFACT"
 
       - name: Generate checksum
@@ -247,7 +258,7 @@ jobs:
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.target }}
+          name: release-binary-${{ matrix.target }}
           path: |
             ${{ matrix.artifact }}
             checksums-${{ matrix.target }}.txt
@@ -272,7 +283,7 @@ jobs:
           npm pack
           tarball="claude-self-reflect-${VERSION}.tgz"
           tar -tzf "$tarball" | tee npm-contents.txt
-          for f in package/package.json package/LICENSE package/THIRD_PARTY_LICENSES.txt package/installer/postinstall.js; do
+          for f in package/package.json package/LICENSE package/NOTICE package/THIRD_PARTY_LICENSES.txt package/installer/postinstall.js; do
             grep -qx "$f" npm-contents.txt || { echo "::error::${f} missing from ${tarball}"; exit 1; }
           done
       - uses: actions/upload-artifact@v4
@@ -289,14 +300,16 @@ jobs:
           needs.plan.outputs.publish == 'false' }}
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v7
         with:
-          merge-multiple: true
+          ref: ${{ github.sha }}
+      - uses: ./.github/actions/stage-release-assets
+        with:
+          version: ${{ needs.plan.outputs.version }}
       - name: List the release assets this run would publish
+        working-directory: release-assets
         run: |
           set -euo pipefail
-          cat checksums-*.txt > checksums.txt
-          shasum -a 256 -c checksums.txt
           {
             echo "### Rehearsal: nothing was released or published"
             echo '```'
@@ -305,14 +318,6 @@ jobs:
             for t in ./*.tar.gz; do echo "== $t"; tar -tzf "$t"; done
             echo '```'
           } | tee -a "$GITHUB_STEP_SUMMARY"
-          # List first, then grep the list: piping tar into `grep -q` lets grep exit
-          # early, tar dies on SIGPIPE, and pipefail reports a present file missing.
-          for t in ./*.tar.gz; do
-            listing=$(tar -tzf "$t")
-            for f in csr-engine LICENSE THIRD_PARTY_LICENSES.txt; do
-              grep -qx "$f" <<< "$listing" || { echo "::error::${f} missing from ${t}"; exit 1; }
-            done
-          done
 
   stage-release:
     needs: [plan, build, package-npm]
@@ -327,18 +332,14 @@ jobs:
       tag: ${{ steps.tag.outputs.tag }}
       release_id: ${{ steps.release.outputs.id }}
     steps:
-      # Checked out only for .github/scripts/release-tag.sh. Pinned to the built
-      # commit so the verifier is the one from the code being released.
+      # Use the staging action and tag verifier from the commit being released.
       - uses: actions/checkout@v7
         with:
           ref: ${{ github.sha }}
 
-      - uses: actions/download-artifact@v4
+      - uses: ./.github/actions/stage-release-assets
         with:
-          merge-multiple: true
-
-      - name: Combine checksums
-        run: cat checksums-*.txt > checksums.txt
+          version: ${{ needs.plan.outputs.version }}
 
       - name: Resolve release tag
         id: tag
@@ -370,8 +371,8 @@ jobs:
           draft: true
           prerelease: ${{ needs.plan.outputs.prerelease == 'true' }}
           files: |
-            *.tar.gz
-            checksums.txt
+            release-assets/*.tar.gz
+            release-assets/checksums.txt
           generate_release_notes: true
 
   publish-release:

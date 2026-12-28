@@ -257,6 +257,7 @@ impl Scratch {
             .env_clear()
             .env("HOME", &self.home)
             .env("PATH", &self.bin)
+            .env("CSR_NO_AGY", "1")
             .env("CALLS", &self.calls)
             .env("STATE", &self.root);
         for (k, v) in envs {

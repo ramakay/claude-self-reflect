@@ -124,11 +124,11 @@ pub fn run(keep: &Path, s: &super::run_cli::Start) -> Result<()> {
     };
     let root = super::config::repo_root(&at)?;
     let c: Config = super::config::load(keep, &root)?.config;
-    let lane = c.lanes.get(&s.lane).context("unknown lane")?;
+    let lane = c.lanes.get(s.lane()).context("unknown lane")?;
     ensure!(
         super::api_lane::is_api(lane),
         "lane {} bills the plan, not the API: --dry sizes billing = \"api\" lanes",
-        s.lane
+        s.lane()
     );
     let model = super::launch::model(lane)?;
     let kit = c.kits.get(&lane.kit).context("unknown kit")?;
@@ -151,7 +151,7 @@ pub fn run(keep: &Path, s: &super::run_cli::Start) -> Result<()> {
         .unwrap_or(5.);
     let limits = api_limits::read(keep);
     for line in lines(
-        &s.lane,
+        s.lane(),
         lane,
         &model,
         tokens,

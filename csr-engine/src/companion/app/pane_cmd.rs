@@ -81,7 +81,14 @@ pub trait Outside: Send + Sync {
     async fn run(&self, argv: Vec<String>) -> Option<Ran>;
     /// The binary a herdr split runs the pane watcher with.
     fn engine(&self) -> Option<String>;
+    /// Whether a panel shows this session and still draws.
+    fn panel_draws(&self, _sid: &str) -> bool {
+        false
+    }
 }
+
+/// How old a panel's sign of life may be: it gives one every five seconds.
+const PANEL_BEAT: Duration = Duration::from_secs(20);
 
 /// The real thing.
 pub struct Real;
@@ -127,6 +134,15 @@ impl Outside for Real {
     fn engine(&self) -> Option<String> {
         let exe = std::env::current_exe().ok()?;
         Some(exe.to_string_lossy().into_owned())
+    }
+
+    fn panel_draws(&self, sid: &str) -> bool {
+        let paths = crate::companion::paths::Paths::from_env();
+        let beat = paths
+            .kept_file("panes", sid)
+            .and_then(|file| file.metadata().ok()?.modified().ok()?.elapsed().ok());
+        beat.is_some_and(|age| age < PANEL_BEAT)
+            && crate::companion::contract::herdr_pane_live(&paths, sid)
     }
 }
 
@@ -203,7 +219,9 @@ pub(crate) async fn open_herdr_pane(
     for pane in listed["result"]["panes"].as_array().into_iter().flatten() {
         let label = pane["label"].as_str();
         if pane["tab_id"].as_str() == Some(tab) && matches!(label, Some(LABEL | "Shifts")) {
-            if automatic_agent {
+            // A setting pressed on the panel reloads the plugin, which starts the session again:
+            // a panel that already shows this session stays, with the page the person is on.
+            if automatic_agent || outside.panel_draws(sid) {
                 return true;
             }
             if let Some(id) = pane["pane_id"].as_str() {
@@ -385,6 +403,8 @@ fn on_start_late(outside: Arc<dyn Outside>) -> Handler {
                 cx.every(2_000., move |_cx| async move {
                     let _ = tokio::task::spawn_blocking(crate::bridge::codex::tail_default).await;
                     let _ = tokio::task::spawn_blocking(crate::bridge::agents::scan_default).await;
+                    let late = crate::bridge::edit_spool::file_pending_default;
+                    let _ = tokio::task::spawn_blocking(late).await;
                 });
             }
             if cx.respawn {

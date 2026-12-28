@@ -5,7 +5,7 @@
 //! Each call that can wait has its own limit, as the TypeScript's `timeoutMs` had it: a failure or
 //! a timeout reads as no answer.
 
-use super::rules::{js_trim_end, native_off, native_window_of};
+use super::rules::{js_trim_end, native_off, native_window_of, Setting};
 use crate::{
     companion::{
         app::carry::{in_process, Threads},
@@ -55,6 +55,8 @@ const GIT_LIMIT: Duration = Duration::from_secs(2);
 // async_trait marks each boxed-future method `#[must_use]`; clippy 1.99 flags that as doubled.
 #[allow(clippy::double_must_use)]
 pub trait Outside: Send + Sync {
+    /// An explicit Claude option choice also configures Codex while it follows Claude.
+    async fn native_codex_choice(&self, _setting: Setting) {}
     /// A verified mirror receipt for this compact. Failure is a fail-open omission.
     async fn receipt(&self, _sid: &str) -> Option<String> {
         None
@@ -106,6 +108,23 @@ impl Default for Here {
 
 #[async_trait]
 impl Outside for Here {
+    async fn native_codex_choice(&self, setting: Setting) {
+        if let Err(error) = tokio::task::spawn_blocking(move || {
+            if std::env::var_os("HOME").is_some() {
+                let paths = Paths::from_env();
+                if let Err(error) =
+                    crate::companion::codex_compact::inherited_choice(&paths, setting)
+                {
+                    eprintln!("Codex native auto-compact: {error}");
+                }
+            }
+        })
+        .await
+        {
+            eprintln!("Codex native auto-compact: {error}");
+        }
+    }
+
     async fn receipt(&self, sid: &str) -> Option<String> {
         let sid = sid.to_string();
         let work = tokio::task::spawn_blocking(move || {

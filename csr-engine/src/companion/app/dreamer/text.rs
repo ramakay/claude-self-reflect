@@ -11,6 +11,7 @@
 //! surrogate becomes U+FFFD) has nothing to do, and a cut of 299 UTF-16 units through the middle
 //! of a pair leaves U+FFFD where JavaScript leaves half of it.
 
+use super::again::{shown, Seen};
 use super::prompt::{AGENT_RULES, BODY_0, BODY_1, BODY_2, BODY_3, BODY_4, BODY_5, SIDE_FRAME};
 use crate::companion::{
     agents::strip_envelopes,
@@ -157,7 +158,7 @@ fn keyed(text: &str) -> bool {
 }
 
 /// `/[?？؟]$/`.
-fn ends_question(text: &str) -> bool {
+pub(super) fn ends_question(text: &str) -> bool {
     text.ends_with(['?', '？', '؟'])
 }
 
@@ -259,10 +260,9 @@ pub fn reading_prompt(threads: &[(String, String)]) -> String {
 fn neon_recent_seen(seen: &[String], brief: &str) -> Vec<String> {
     seen.iter()
         .rev()
-        .map(|entry| entry.split(SEEN_JOIN).next().unwrap_or(entry).trim())
+        .map(|entry| Seen::read(entry).question().trim().to_string())
         .filter(|q| !q.is_empty() && !brief.contains(q))
         .take(10)
-        .map(str::to_string)
         .collect()
 }
 
@@ -304,7 +304,7 @@ pub fn neon_dream_prompt_with_fleet(
     } else {
         format!(
             "\n\n## Already thought of by the person (never offer again)\n{}",
-            listed(known)
+            listed(&shown(known))
         )
     };
     let fleet_section = fleet
@@ -398,9 +398,9 @@ fn what_if_body(
         super::prompt::ALREADY_DECIDED,
         &listed(asked),
         BODY_3,
-        &listed(seen),
+        &listed(&shown(seen)),
         BODY_4,
-        &listed(known),
+        &listed(&shown(known)),
         BODY_5,
         &fleet_section,
     ]
@@ -648,6 +648,19 @@ pub fn cited_commits(text: &str) -> Vec<String> {
         .collect()
 }
 
+/// The receipts a text stands on, as "session 1234abcd" or "commit 1234abcd". One that
+/// [`mark_receipts`] could not find is none.
+pub(super) fn receipts(text: &str) -> BTreeSet<String> {
+    CITED
+        .captures_iter(text)
+        .filter(|found| !text[found.get(0).map_or(0, |m| m.end())..].starts_with(" (not "))
+        .map(|found| {
+            let id: String = found[2].to_lowercase().chars().take(8).collect();
+            format!("{} {id}", found[1].to_lowercase())
+        })
+        .collect()
+}
+
 /// The explainer's receipts, checked, never a gate: a session receipt that is this session reads
 /// "[this session]"; one the brief did not carry, or a commit this repo does not have, keeps its
 /// place with a mark, so the person sees what was not checked.
@@ -778,24 +791,13 @@ pub fn jaccard(a: &str, b: &str) -> f64 {
     left.intersection(&right).count() as f64 / union as f64
 }
 
-pub const SEEN_JOIN: &str = " — ";
-
-/// How the dreams seen keep a dream: "question — title", so the title counts.
-pub fn seen_entry(line: &str, title: Option<&str>) -> String {
-    match title.filter(|title| !title.is_empty()) {
-        Some(title) => format!("{line}{SEEN_JOIN}{title}"),
-        None => line.to_string(),
-    }
+/// Whether two dreams are twins: their questions and titles share enough words, in a language the
+/// limit is calibrated for. `other` is a seen question, `whole` its question and title.
+pub(super) fn twins(line: &str, title: &str, other: &str, whole: &str) -> bool {
+    calibrated(line) && calibrated(other) && jaccard(&format!("{line}\n{title}"), whole) >= NEAR
 }
 
-/// Whether a dream asks what an entry of the dreams seen asked: the same words, or twins.
-pub fn near_dream(line: &str, title: Option<&str>, entry: &str) -> bool {
-    let seen_line = entry.split(SEEN_JOIN).next().unwrap_or(entry);
-    if same_dream(line, seen_line) {
-        return true;
-    }
-    calibrated(line) && calibrated(seen_line) && jaccard(&seen_entry(line, title), entry) >= NEAR
-}
+pub use super::again::{near_dream, seen_entry};
 
 // ---------------------------------------------------------------- what you just decided
 

@@ -13,7 +13,9 @@ use std::{
 pub const WEEK: f64 = 604800.;
 const BOUND_MODEL: &str = "opus-5-5";
 const SCAN_LIST_EVERY: f64 = 60.;
-const SPEND_EVERY: f64 = 30.;
+// The weekly spend cache is reconstructible. Keep its checkpoint traffic
+// bounded across panes while continuing to update their in-memory totals.
+const SPEND_EVERY: f64 = 120.;
 const SCAN_LINES: usize = 256;
 const SPEND_FILE: &str = "spend.json";
 
@@ -153,73 +155,139 @@ struct DreamerLine {
 /// `answer` with an id as (when, the id as JSON, the answer).
 #[derive(Default)]
 struct DreamerLog {
+    first: Option<f64>,
     lines: Vec<DreamerLine>,
     answers: Vec<(Option<f64>, String, String)>,
     /// Every look and dream (Neon's too) and each finished compaction, trimmed to what the usage
-    /// tap-through counts (csr_use.rs), from the same one parse.
-    uses: Vec<Value>,
+    /// tap-through counts (csr_use.rs), from the same one parse: when, and the line as JSON text
+    /// without the fields it does not have. As parsed values these took 40 MB of a pane after
+    /// 18,000 looks, nearly all of them older than any window that is counted.
+    uses: Vec<(f64, Box<str>)>,
+}
+impl DreamerLog {
+    fn keep_use(&mut self, at: Option<f64>, mut line: Value) {
+        // A line without a time is in no window.
+        let (Some(at), Some(fields)) = (at, line.as_object_mut()) else {
+            return;
+        };
+        fields.retain(|_, field| !field.is_null());
+        self.uses.push((at, line.to_string().into()));
+    }
 }
 /// The trimmed look, dream and compaction lines of the dreamer logs since `start` (csr_use.rs).
-pub fn use_lines(paths: &Paths, start: f64) -> Vec<Value> {
-    dream_logs(paths)
-        .iter()
-        .map(|p| dreamer_log(p))
-        .flat_map(|log| {
-            log.uses
-                .iter()
-                .filter(|r| num(&r["at"]) >= start)
-                .cloned()
-                .collect::<Vec<_>>()
-        })
-        .collect()
-}
-/// The log read once while it stays as it was (`memo`): it is megabytes, and a frame came every
-/// few seconds to parse it again.
-fn dreamer_log(path: &Path) -> std::rc::Rc<DreamerLog> {
-    super::memo::parsed(path, "week value", |path| {
-        let mut log = DreamerLog::default();
-        for r in log_lines(path) {
-            let kind = string(&r["kind"]);
-            if matches!(kind, "look" | "dream") || (kind == "compact" && r["event"] == "compact") {
-                log.uses.push(json!({
-                    "kind": r["kind"], "at": float_of(&r["at"]), "reader": r["reader"],
-                    "usage": r["usage"], "dreamer_usage": r["dreamer_usage"], "tokens": r["tokens"],
-                    "outcome": r["outcome"], "by": r["by"], "ctx_before": r["ctx_before"],
-                }));
-            }
-            match kind {
-                "look" | "dream" if r["reader"] != "neon" => log.lines.push(DreamerLine {
-                    at: float_of(&r["at"]),
-                    called: called_model(&r),
-                    tokens: look_tokens(&r),
-                    cost: look_cost(&r),
-                }),
-                "look" | "dream" if r["dreamer"] == "claude" => log.lines.push(DreamerLine {
-                    at: float_of(&r["at"]),
-                    called: true,
-                    tokens: r["dreamer_tokens"].as_i64().unwrap_or_default(),
-                    cost: (
-                        r["dreamer_usage"].as_object().and_then(|_| {
-                            cost_of(
-                                string(&r["dreamer_model"]),
-                                usage_counts(&r["dreamer_usage"]),
-                            )
-                        }),
-                        false,
-                    ),
-                }),
-                "answer" if super::truthy(&r["id"]) => log.answers.push((
-                    float_of(&r["at"]),
-                    r["id"].to_string(),
-                    string(&r["answer"]).to_owned(),
-                )),
-                _ => (),
-            }
+pub(super) fn use_lines(paths: &Paths, start: f64) -> (Vec<Value>, Option<f64>) {
+    let mut rows = Vec::new();
+    let mut first = None;
+    for (i, path) in dream_logs(paths).into_iter().enumerate() {
+        let log = dreamer_log(&path);
+        // The retired log contributes observations. Only the active log establishes coverage.
+        if i == 0 {
+            first = log.first;
         }
-        log
+        let lines = log.uses.iter().filter(|(at, _)| *at >= start);
+        rows.extend(lines.filter_map(|(at, line)| {
+            let mut line: Value = sonic_rs::from_str(line).ok()?;
+            line["at"] = json!(at);
+            Some(line)
+        }));
+    }
+    (rows, first)
+}
+
+/// The vendor pane writes a dream as a copy of its completed look. The Claude relay's
+/// dream is the only terminal row for a successful offer, and carries the schedule.
+fn usage_carrier(row: &Value) -> bool {
+    super::dreams::is_completed_look(row)
+        || (row["kind"] == "dream"
+            && (row["every"].is_number()
+                || row["reader"].is_null()
+                || matches!(string(&row["reader"]), "claude" | "host")))
+}
+/// The log as read so far (`memo::grown`): it is megabytes, and every session writes to it.
+fn dreamer_log(path: &Path) -> std::rc::Rc<DreamerLog> {
+    super::memo::grown(path, "week value", |log: &mut DreamerLog, line| {
+        let line = String::from_utf8_lossy(line);
+        if let Ok(r @ Value::Object(_)) = serde_json::from_str::<Value>(&line) {
+            log.take(&r);
+        }
     })
 }
-fn look_tokens(record: &Value) -> i64 {
+impl DreamerLog {
+    fn take(&mut self, r: &Value) {
+        let kind = string(&r["kind"]);
+        let at = float_of(&r["at"]).filter(|at| at.is_finite() && *at > 0.);
+        if let Some(at) = at.filter(|_| {
+            matches!(
+                kind,
+                "look" | "looking" | "dream" | "batch" | "answer" | "compact"
+            )
+        }) {
+            self.first = Some(self.first.map_or(at, |first| first.min(at)));
+        }
+        let carries_usage = usage_carrier(r);
+        if carries_usage || kind == "dream" || (kind == "compact" && r["event"] == "compact") {
+            let line = json!({
+                "kind": r["kind"], "reader": r["reader"], "id": r["id"],
+                "usage": r["usage"], "dreamer_usage": r["dreamer_usage"], "tokens": r["tokens"],
+                "dreamer": r["dreamer"], "carries_usage": carries_usage,
+                "outcome": r["outcome"], "by": r["by"], "ctx_before": r["ctx_before"],
+            });
+            self.keep_use(at, line);
+        } else if kind == "batch" {
+            for dream in array(&r["dreams"]).iter().filter(|d| d["id"].is_string()) {
+                let own = |key| dream.get(key).filter(|v| !v.is_null()).unwrap_or(&r[key]);
+                let line = json!({
+                    "kind": "dream", "id": dream["id"], "reader": own("reader"),
+                    "carries_usage": false,
+                });
+                self.keep_use(float_of(own("at")), line);
+            }
+        }
+        // The weekly value line retains its own accounting rules.
+        match kind {
+            "look" | "dream"
+                if !super::neon::routing::Lane::parse(string(&r["reader"]))
+                    .is_some_and(super::neon::routing::Lane::is_remote) =>
+            {
+                self.lines.push(DreamerLine {
+                    at: float_of(&r["at"]),
+                    called: called_model(r),
+                    tokens: look_tokens(r),
+                    cost: look_cost(r),
+                })
+            }
+            "look" | "dream" if r["dreamer"] == "claude" => self.lines.push(DreamerLine {
+                at: float_of(&r["at"]),
+                called: true,
+                tokens: r["dreamer_tokens"].as_i64().unwrap_or_default(),
+                cost: (
+                    r["dreamer_usage"].as_object().and_then(|_| {
+                        cost_of(
+                            string(&r["dreamer_model"]),
+                            usage_counts(&r["dreamer_usage"]),
+                        )
+                    }),
+                    false,
+                ),
+            }),
+            "answer" if r["answer"] == super::dreams::UNDONE => {
+                let id = r["id"].to_string();
+                let taken = (self.answers.iter())
+                    .rposition(|a| a.1 == id && super::dreams::takes_back(r, &a.2));
+                if let Some(i) = taken {
+                    self.answers.remove(i);
+                }
+            }
+            "answer" if super::truthy(&r["id"]) => self.answers.push((
+                float_of(&r["at"]),
+                r["id"].to_string(),
+                string(&r["answer"]).to_owned(),
+            )),
+            _ => (),
+        }
+    }
+}
+pub(super) fn look_tokens(record: &Value) -> i64 {
     match &record["tokens"] {
         Value::Number(n) => (n.as_f64().unwrap_or(0.) as i64).max(0),
         Value::String(s) => s.trim().parse::<i64>().unwrap_or(0).max(0),
@@ -308,7 +376,7 @@ fn likes_since(paths: &Paths, start: f64) -> usize {
 /// The share of the weekly limit CSR used, in points of the plan's meter.
 fn plan_share(used: f64, csr: f64, local: f64, narrative: f64, looks: f64) -> Option<f64> {
     let seen = local + narrative + looks;
-    (seen > 0.).then(|| used * csr / seen)
+    (seen > 0.).then_some(used * csr / seen)
 }
 fn week_figure(plan: &Value, narrative: &Value, lines: &[&DreamerLine], spend: &Value) -> Value {
     let (looks, bound) = looks_cost(lines);
@@ -403,7 +471,7 @@ pub fn week_data(
         // would keep the pane busy for good.
         *spend_kept = None;
     }
-    let starts = super::csr_use::Starts::of(data, num(&plan["start"]));
+    let starts = super::csr_use::Starts::of(data, now);
     data["value"] = week_value(paths, &plan, &narrative, &spent);
     data["value"]["uses"] = super::csr_use::gather(paths, db, starts, now, persist);
     data["plan"] = plan;
@@ -791,6 +859,24 @@ impl Spend {
         if !self.persist || !self.dirty || (!force && now - self.saved < SPEND_EVERY) {
             return;
         }
+        let root = self.path.parent().unwrap_or(Path::new("/"));
+        let Ok(lock) = private::open_private(&self.path.with_extension("lock"), true, root) else {
+            return;
+        };
+        if fs2::FileExt::try_lock_exclusive(&lock).is_err() {
+            return;
+        }
+        // All panes share the checkpoint. A recently saved cache is enough
+        // even for a pane that just caught up; its fresh totals stay in memory.
+        if let Some(age) = std::fs::metadata(&self.path)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|at| at.elapsed().ok())
+            .filter(|age| age.as_secs_f64() < SPEND_EVERY)
+        {
+            self.saved = now - age.as_secs_f64();
+            return;
+        }
         let files: serde_json::Map<String, Value> = self
             .files
             .iter()
@@ -809,13 +895,7 @@ impl Spend {
             })
             .collect();
         let body = json!({"start": self.start, "files": files}).to_string();
-        if private::write_atomic(
-            &self.path,
-            &body,
-            self.path.parent().unwrap_or(Path::new("/")),
-        )
-        .is_ok()
-        {
+        if private::write_atomic(&self.path, &body, root).is_ok() {
             self.saved = now;
             self.dirty = false;
         }
@@ -864,6 +944,31 @@ impl Spend {
 mod week_tests {
     use super::*;
 
+    #[test]
+    fn spend_checkpoint_is_throttled_across_panes() {
+        let d = tempfile::tempdir().unwrap();
+        let paths = Paths::new(d.path().into());
+        let mut first = Spend::new(&paths, true);
+        first.start = Some(1.);
+        first.dirty = true;
+        first.save(1000., true);
+        assert!(!first.dirty);
+        let before = std::fs::metadata(&first.path).unwrap().ino();
+        let mut second = Spend::new(&paths, true);
+        second.start = Some(2.);
+        second.dirty = true;
+        second.save(1001., true);
+        assert!(second.dirty);
+        assert_eq!(std::fs::metadata(&first.path).unwrap().ino(), before);
+        std::fs::File::open(&first.path)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - Duration::from_secs(121))
+            .unwrap();
+        second.save(1122., false);
+        assert!(!second.dirty);
+        assert_eq!(super::super::paths::read_json(&first.path)["start"], 2.);
+    }
+
     /// The kept parses (`memo`) count what the logs say now: each write shows at the next read.
     #[test]
     fn the_week_counts_follow_every_write_to_the_logs() {
@@ -892,6 +997,11 @@ mod week_tests {
             )
         };
         answer("helpful", 160);
+        assert_eq!(count("dreams"), 1);
+        let undo = super::super::dreams::undo_row("a", "helpful", 161.).to_string();
+        append(dreams, &undo);
+        assert_eq!(count("dreams"), 0, "taken back in the panel");
+        answer("helpful", 162);
         assert_eq!(count("dreams"), 1);
         answer("rejected", 1);
         assert_eq!(count("dreams"), 0, "a no said after takes it back");

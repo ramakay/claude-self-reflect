@@ -27,6 +27,20 @@ fn the_daemon_plist_escapes_xml_in_paths() {
     assert!(!text.contains("a&b"), "{text}");
 }
 
+/// `/usr/local/bin/git` can be an Intel program on an Apple silicon Mac, so the engine's own
+/// place there must not come before Homebrew's folder. Seen on 2026-12-23: every git call of the
+/// daemon ran translated. The template for a hand-written agent had the same order.
+#[test]
+fn an_engine_in_usr_local_leaves_homebrew_programs_first() {
+    let mut spec = agent_spec(Path::new("/Users/someone"));
+    spec.engine = "/usr/local/bin/csr-engine".into();
+    spec.claude_dir = Some("/Users/someone/.local/bin".into());
+    let wanted = ".local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin";
+    assert_eq!(spec.path_env(), format!("/Users/someone/{wanted}"));
+    let template = include_str!("../../scripts/launchd/com.ramakay.csr-engine.daemon.plist");
+    assert!(template.contains(&format!("<string>/Users/YOUR_USERNAME/{wanted}</string>")));
+}
+
 /// Under `ProcessType Standard` launchd holds every daemon thread at priority
 /// 20 whatever its QoS class, so a prompt render ran at background priority
 /// beside every interactive process. `Interactive` lets the class decide: the

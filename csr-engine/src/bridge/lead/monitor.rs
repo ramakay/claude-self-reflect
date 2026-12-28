@@ -6,6 +6,39 @@ use std::sync::{
 
 const POLL_SECS: u64 = 60;
 
+pub(super) fn check_term_fence(
+    hook_db: Option<&BridgeStore>,
+    room: &str,
+    state: Option<&RoomLead>,
+) -> Result<()> {
+    if let Some(raw_term) = lead_term_env().filter(|s| !s.trim().is_empty()) {
+        let env_term: u64 = raw_term.trim().parse().context("invalid CSR_LEAD_TERM")?;
+        let room_term = latest_room_term(hook_db, room, state);
+        if room_term > 0 && env_term != room_term {
+            bail!("This turn belongs to lead term {env_term}. The room is at term {room_term}.");
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn demoted_notice(keep: &Path, state: &RoomLead) -> String {
+    let tz = config::repo_root(Path::new(&state.lead.worktree))
+        .ok()
+        .and_then(|root| config::load(keep, &root).ok())
+        .map(|loaded| loaded.config.defaults.timezone)
+        .unwrap_or_else(|| "America/Los_Angeles".to_owned());
+    let since_str = gates::short_clock_at(&tz, state.since);
+    let current_name = published_pane_name(keep, state.lead.provider, &state.lead.session);
+    let current_sid = item::short_sid(&state.lead.session);
+    let fallback = format!("{} {current_sid}", state.lead.provider.display_name());
+    let who = if current_name == fallback {
+        current_name
+    } else {
+        format!("{current_name} ({current_sid})")
+    };
+    format!("You no longer lead this room: {who} leads since {since_str}\n[[CSR:BRIDGE]]")
+}
+
 /// An enrolled interactive provider hook can reopen the same term after a resume.
 /// A session superseded while it was away is still an observer.
 pub(crate) fn resume_interactive(
@@ -20,13 +53,28 @@ pub(crate) fn resume_interactive(
     let Some(prior) = record(keep, room)?.filter(matches_origin) else {
         return Ok(false);
     };
+    reopen_interactive(keep, db, room, &prior, None)
+}
+
+// App-hosted turns can resume without a prompt hook. A shared host PID alone
+// says nothing about which conversation returned. Verify the newest turn of
+// this exact term under the same lock used by hook-driven recovery.
+fn reopen_interactive(
+    keep: &Path,
+    db: &BridgeStore,
+    room: &str,
+    prior: &RoomLead,
+    poll_at: Option<f64>,
+) -> Result<bool> {
+    let origin = &prior.lead;
     let _guard = room_lock_fast(keep, room)?;
     let Some(mut state) = record(keep, room)?
-        .filter(|s| matches_origin(s) && s.term == prior.term && s.since == prior.since)
+        .filter(|s| s.ended && s.lead == *origin && s.term == prior.term && s.since == prior.since)
     else {
         return Ok(false);
     };
-    if !scope::is_provider_enabled(keep, origin.provider)
+    if db.is_independent(&origin.session)?
+        || !scope::is_provider_enabled(keep, origin.provider)
         || seat::seat_conversation_match(keep, room, &origin.session) != seat::SeatMatch::No
         || !db
             .session_by_id(&origin.session)?
@@ -34,8 +82,54 @@ pub(crate) fn resume_interactive(
     {
         return Ok(false);
     }
+    if let Some(now) = poll_at {
+        if state.mode == Some(store::Mode::Headless)
+            || super::super::standing::presence_mode(db, &origin.session)?
+                != Some(store::Mode::Interactive)
+        {
+            return Ok(false);
+        }
+        let Some((pid, start)) = db
+            .session_by_id(&origin.session)?
+            .and_then(|s| s.agent_pid.zip(s.agent_started_at))
+        else {
+            return Ok(false);
+        };
+        if !scope::is_agent_process_alive(pid, Some(start)) {
+            return Ok(false);
+        }
+        // A short turn can finish between polls. For legacy records require a
+        // turn newer than the last poll, rather than trusting an old open turn.
+        let boundary = state.ended_at.unwrap_or(state.checked_at).max(state.since);
+        let returned: bool = db.with_conn(|c| {
+            Ok(c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM bridge_turns t
+                 JOIN bridge_sessions s ON s.session = t.session AND s.room = t.room
+                 WHERE t.room = ?1 AND t.session = ?2 AND t.provider = ?3
+                   AND t.started_at > ?4 AND t.started_at <= ?6
+                   AND t.updated_at BETWEEN ?5 AND ?6
+                   AND s.provider = ?3 AND s.left_at IS NULL
+                   AND s.agent_pid = ?7 AND s.agent_started_at = ?8)",
+                rusqlite::params![
+                    room,
+                    origin.session,
+                    origin.provider.as_str(),
+                    boundary,
+                    now - 2. * POLL_SECS as f64,
+                    now,
+                    pid,
+                    start
+                ],
+                |r| r.get(0),
+            )?)
+        })?;
+        if !returned {
+            return Ok(false);
+        }
+    }
     state.mode = Some(store::Mode::Interactive);
     state.ended = false;
+    state.ended_at = None;
     state.lease_until = None;
     state.lease_source = None;
     state.blocked_since = None;
@@ -75,6 +169,7 @@ pub(crate) fn spawn_for_daemon(
 }
 
 pub(super) fn poll(keep: &Path, projects: &Path, now: f64) {
+    crate::bridge::edit_spool::file_pending_at(keep, now);
     if !scope::is_enabled(keep) {
         return;
     }
@@ -130,16 +225,18 @@ fn has_waiting_work(
     room: &str,
     state: &RoomLead,
     runs: &[Run],
+    role_asks: &[RoleAsk],
     now: f64,
-) -> Result<(bool, usize)> {
+) -> Result<usize> {
     let live_runs = runs
         .iter()
         .filter(|r| !r.seat && r.room == room && in_progress(r))
         .count();
+    let independent = db.independent_in_room(room)?;
     let wanted = state
         .wanted
-        .values()
-        .filter(|&&ts| (now - ts).max(0.0) <= 900.0)
+        .iter()
+        .filter(|(sid, ts)| !independent.contains(*sid) && (now - **ts).max(0.0) <= 900.0)
         .count();
     let addressed: i64 = db.with_conn(|conn| {
         conn.query_row(
@@ -150,14 +247,265 @@ fn has_waiting_work(
                AND i.origin_session != ?2
                AND i.expires_at > ?3
                AND i.kind NOT IN ('turn', 'context_state')
-               AND COALESCE(b.state, 'unread') != 'acked'",
+               AND NOT (i.trust = 'observed' AND i.kind = 'ask'
+                        AND json_type(i.data, '$.lead_role_ask_id') IS 'text')
+               AND CASE WHEN i.kind = 'ask' THEN NOT EXISTS (
+                   SELECT 1 FROM bridge_run_questions q
+                   WHERE q.item = i.id AND q.answered_at BETWEEN i.observed_at AND ?3
+               ) AND NOT EXISTS (
+                   SELECT 1 FROM bridge_items a
+                   WHERE a.room = i.room AND a.origin_session = i.to_session
+                     AND a.kind IN ('answer', 'decision')
+                     AND (a.to_session IS NULL OR a.to_session = i.origin_session)
+                     AND a.seq > i.seq AND a.observed_at >= i.observed_at
+                     AND a.observed_at <= ?3
+                     AND (a.caused_by = i.id OR json_extract(a.data, '$.in_reply_to') = i.id)
+               ) ELSE COALESCE(b.state, 'unread') != 'acked' END",
             rusqlite::params![room, state.lead.session, now],
             |r| r.get(0),
         )
         .map_err(Into::into)
     })?;
-    let total = live_runs + wanted + usize::try_from(addressed.max(0)).unwrap_or(0);
-    Ok((total > 0, total))
+    Ok(live_runs + wanted + role_asks.len() + usize::try_from(addressed.max(0)).unwrap_or(0))
+}
+
+pub(super) fn mark_wanted_caller(keep: &Path, room: &str, db: Option<&BridgeStore>) {
+    let Some(db) = db else { return };
+    let scope::BindResult::Bound(caller) = scope::bind_mcp(db) else {
+        return;
+    };
+    if caller.room != room {
+        return;
+    }
+    let now = store::now_secs();
+    let Ok(_guard) = room_lock(keep, room, true) else {
+        return;
+    };
+    if let Ok(Some(mut state)) = record(keep, room) {
+        if state.lead.session != caller.origin.session
+            && matches!(db.is_independent(&caller.origin.session), Ok(false))
+        {
+            state.wanted.retain(|_, ts| now - *ts <= 900.0);
+            state.wanted.insert(caller.origin.session, now);
+            let _ = save(keep, room, &state);
+        }
+    }
+}
+
+struct RoleAsk {
+    id: String,
+    origin: Origin,
+    expires_at: f64,
+    notified: bool,
+}
+
+// Only an explicitly room-visible ask opts into succession. An addressed ask
+// stays with its session even if its payload also happens to mention the role.
+fn open_role_asks(db: &BridgeStore, state: &RoomLead, now: f64) -> Result<Vec<RoleAsk>> {
+    if !db.with_conn(|conn| {
+        Ok(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM bridge_items
+             WHERE room = ?1 AND kind = 'ask' AND to_session IS NULL
+               AND expires_at > ?2 AND json_extract(data, '$.to_role') = 'lead')",
+            rusqlite::params![state.room, now],
+            |r| r.get::<_, bool>(0),
+        )?)
+    })? {
+        return Ok(Vec::new());
+    }
+    db.ensure_lead_terms_table()?;
+    let term = i64::try_from(state.term).context("lead term exceeds SQLite integer range")?;
+    db.with_conn(|conn| {
+        let mut stmt = conn.prepare(
+            "WITH notices AS MATERIALIZED (
+                 SELECT DISTINCT json_extract(data, '$.lead_role_ask_id') AS ask_id
+                 FROM bridge_items
+                 WHERE room = ?1 AND kind = 'ask' AND trust = 'observed' AND to_session = ?3
+                   AND json_extract(data, '$.lead_term') = ?5
+             ), answers AS MATERIALIZED (
+                 SELECT seq, origin_session, to_session, observed_at, caused_by,
+                        json_extract(data, '$.in_reply_to') AS in_reply_to
+                 FROM bridge_items a
+                 WHERE room = ?1 AND kind IN ('answer', 'decision') AND observed_at <= ?2
+                   AND origin_session = CASE WHEN observed_at >= ?4 THEN ?3 ELSE (
+                       SELECT t.session FROM bridge_lead_terms t
+                       WHERE t.room = a.room AND t.term < ?5 AND t.at <= a.observed_at
+                       ORDER BY t.term DESC LIMIT 1
+                   ) END
+             ), links AS MATERIALIZED (
+                 SELECT caused_by AS ask_id, seq, origin_session, to_session, observed_at
+                 FROM answers WHERE caused_by IS NOT NULL
+                 UNION ALL
+                 SELECT in_reply_to, seq, origin_session, to_session, observed_at
+                 FROM answers WHERE in_reply_to IS NOT NULL AND in_reply_to IS NOT caused_by
+             )
+             SELECT i.id, i.origin_session, i.origin_provider, i.origin_worktree, i.expires_at,
+                    n.ask_id IS NOT NULL
+             FROM bridge_items i
+             LEFT JOIN notices n ON n.ask_id = i.id
+             WHERE i.room = ?1 AND i.kind = 'ask' AND i.to_session IS NULL AND i.expires_at > ?2
+               AND i.observed_at <= ?2 AND json_extract(i.data, '$.to_role') = 'lead'
+               AND NOT EXISTS (
+                   SELECT 1 FROM links a
+                   WHERE a.ask_id = i.id
+                     AND (a.to_session IS NULL OR a.to_session = i.origin_session)
+                     AND a.seq > i.seq AND a.observed_at >= i.observed_at
+                     AND a.origin_session != i.origin_session
+               )
+             ORDER BY i.seq",
+        )?;
+        let rows = stmt
+            .query_map(
+                rusqlite::params![state.room, now, state.lead.session, state.since, term],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, f64>(4)?,
+                        r.get::<_, bool>(5)?,
+                    ))
+                },
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows.into_iter()
+            .map(|(id, session, provider, worktree, expires_at, notified)| {
+                Ok(RoleAsk {
+                    id,
+                    origin: Origin {
+                        provider: Provider::parse(&provider).context("unknown bridge provider")?,
+                        session,
+                        worktree,
+                    },
+                    expires_at,
+                    notified,
+                })
+            })
+            .collect()
+    })
+}
+
+fn notify_role_asks(
+    keep: &Path,
+    db: &BridgeStore,
+    state: &RoomLead,
+    asks: &[RoleAsk],
+    now: f64,
+) -> Result<()> {
+    // Publishing without a reachable inbox would use up this term's notice.
+    let enrolled = db
+        .session_by_id(&state.lead.session)?
+        .is_some_and(|session| {
+            session.room == state.room
+                && session.provider == state.lead.provider
+                && session.left_at.is_none()
+                && session.muted_until.is_none_or(|until| until <= now)
+                && session
+                    .agent_pid
+                    .map_or(session.last_seen >= now - store::PIDLESS_IDLE_SECS, |pid| {
+                        scope::is_agent_process_alive(pid, session.agent_started_at)
+                    })
+        });
+    if !enrolled {
+        return Ok(());
+    }
+    for ask in asks
+        .iter()
+        .filter(|ask| !ask.notified && ask.origin.session != state.lead.session)
+    {
+        // Keep the request in its original thread. The targeted reminder
+        // carries the ID alone and expires with the original.
+        db.publish(
+            PublishRequest {
+                room: state.room.clone(),
+                origin: ask.origin.clone(),
+                to: Some(state.lead.session.clone()),
+                kind: ItemKind::Ask,
+                summary: format!(
+                    "CSR lead reminder. Pull {} and link your answer to that ask.",
+                    ask.id
+                ),
+                data: serde_json::json!({"lead_role_ask_id": ask.id, "lead_term": state.term}),
+                trust: Trust::Observed,
+                body: None,
+                event_key: format!(
+                    "lead-role-ask:{}:{}:{}",
+                    ask.id,
+                    state.term,
+                    state.since.to_bits()
+                ),
+                caused_by: None,
+                observed_at: now,
+                ttl_secs: ask.expires_at.is_finite().then_some(ask.expires_at - now),
+                enforce_body_cap: true,
+            },
+            Some(keep),
+        )?;
+    }
+    Ok(())
+}
+
+fn prefer_previous_live_lead(
+    keep: &Path,
+    db: &BridgeStore,
+    state: &RoomLead,
+    candidates: &[election::Candidate],
+    outcome: &mut election::Outcome,
+    now: f64,
+) -> Result<()> {
+    let terms = db.list_lead_terms(&state.room)?;
+    let previous = terms
+        .iter()
+        .rev()
+        .map(|term| term.session.as_str())
+        .chain(state.previous.iter().rev().map(String::as_str));
+    for session in previous.filter(|session| *session != state.lead.session) {
+        let Some(index) = candidates.iter().position(|candidate| {
+            candidate
+                .origin
+                .as_ref()
+                .is_some_and(|origin| origin.session == session)
+                && candidate.mode == store::Mode::Interactive
+                && candidate.filters.live.is_ok()
+        }) else {
+            continue;
+        };
+        if candidates[index].origin.as_ref().is_some_and(|origin| {
+            super::super::pane_seat::confirmed_gone_at(
+                keep,
+                db,
+                origin,
+                &super::super::pane_seat::RealHerdr,
+                now,
+            )
+        }) {
+            if let Some(rank) = outcome.ranked.iter_mut().find(|rank| rank.index == index) {
+                rank.scores = None;
+                rank.rejected
+                    .push("previous lead's verified pane is gone".into());
+            }
+            if outcome.winner == Some(index) {
+                outcome.winner = outcome
+                    .ranked
+                    .iter()
+                    .find(|rank| rank.scores.is_some())
+                    .map(|rank| rank.index);
+                outcome.reason = "highest-ranked remaining live candidate".into();
+            }
+            continue;
+        }
+        if outcome
+            .ranked
+            .iter()
+            .any(|rank| rank.index == index && rank.scores.is_some())
+        {
+            outcome.winner = Some(index);
+            outcome.reason = "last eligible live lead returned to the seat".into();
+            return Ok(());
+        }
+    }
+    Ok(())
 }
 
 fn refresh(keep: &Path, projects: &Path, room: &str, now: f64) -> Result<()> {
@@ -165,14 +513,34 @@ fn refresh(keep: &Path, projects: &Path, room: &str, now: f64) -> Result<()> {
         return Ok(());
     };
     let db = BridgeStore::open_for_hook(&store::default_path(keep))?;
-    if !state.ended
-        && db.session_by_id(&state.lead.session)?.is_some_and(|s| {
-            s.left_at.is_some()
-                || s.agent_pid
-                    .zip(s.agent_started_at)
-                    .is_some_and(|(pid, start)| !scope::is_agent_process_alive(pid, Some(start)))
-        })
-    {
+    if state.ended && state.mode != Some(store::Mode::Headless) {
+        reopen_interactive(keep, &db, room, &state, Some(now))?;
+    }
+    let interactive = state.mode.or(super::super::standing::presence_mode(
+        &db,
+        &state.lead.session,
+    )?) == Some(store::Mode::Interactive);
+    let process_gone = db.session_by_id(&state.lead.session)?.is_some_and(|s| {
+        s.left_at.is_some()
+            || s.agent_pid
+                .zip(s.agent_started_at)
+                .is_some_and(|(pid, start)| !scope::is_agent_process_alive(pid, Some(start)))
+    });
+    let pane_gone = !state.ended
+        && !process_gone
+        && interactive
+        && super::super::pane_seat::confirmed_gone_at(
+            keep,
+            &db,
+            &state.lead,
+            &super::super::pane_seat::RealHerdr,
+            now,
+        );
+    if pane_gone {
+        db.mark_session_left(&state.lead.session, now)?;
+    }
+    let confirmed_gone = pane_gone || process_gone;
+    if !state.ended && confirmed_gone {
         ended(keep, room, &state.lead.session)?;
     }
     let Some(state) = record(keep, room)?.filter(|s| due(s, now)) else {
@@ -214,6 +582,9 @@ fn refresh(keep: &Path, projects: &Path, room: &str, now: f64) -> Result<()> {
     let cfg = config::load(keep, &root)?.config;
     let policy = policy::Policy::load(keep)?;
     let quota = report::quotas_at(&cfg, keep, None, &labels, now)?;
+    // The companion already recorded this reading. Share one bounded cache read
+    // across the election before taking the room lock.
+    let codex_weekly = report::cached_codex_weekly(Some(&cfg), keep, now);
     let at_str = gates::short_clock_at(&cfg.defaults.timezone, now);
 
     let take_guard = take_lock(keep, room, false)?;
@@ -231,9 +602,10 @@ fn refresh(keep: &Path, projects: &Path, room: &str, now: f64) -> Result<()> {
     };
     // Run registration takes the same room lock.
     let runs = run_state::list(keep)?;
+    let independent_incumbent = db.is_independent(&state.lead.session)?;
     state.labels = labels;
     state.info = Some(info.clone());
-    if !state.announced && !state.handoff.is_empty() {
+    if !independent_incumbent && !state.announced && !state.handoff.is_empty() {
         let caller = BoundCaller {
             room: room.into(),
             origin: state.lead.clone(),
@@ -243,7 +615,9 @@ fn refresh(keep: &Path, projects: &Path, room: &str, now: f64) -> Result<()> {
         drop(take_guard);
         return sync_states(keep, &runs, &state);
     }
-    notify_recovery(keep, &db, &mut state, &quota, now)?;
+    if !independent_incumbent {
+        notify_recovery(keep, &db, &mut state, &quota, now)?;
+    }
 
     let provider = state.lead.provider;
     let margin = cfg.defaults.auto_handoff_margin_pct;
@@ -274,10 +648,15 @@ fn refresh(keep: &Path, projects: &Path, room: &str, now: f64) -> Result<()> {
         state.force_hold = false;
     }
 
-    let (waiting_work, waiting_count) = has_waiting_work(&db, room, &state, &runs, now)?;
-    let trigger = if view.standing == Standing::Gone
-        && waiting_work
-        && !super::super::standing::active_turns(&db, room, now)?.contains(&state.lead.session)
+    let role_asks = open_role_asks(&db, &state, now)?;
+    let waiting_count = has_waiting_work(&db, room, &state, &runs, &role_asks, now)?;
+    let waiting_work = waiting_count > 0;
+    let trigger = if independent_incumbent {
+        Some(TriggerKind::T3NotEligible)
+    } else if view.standing == Standing::Gone
+        && (confirmed_gone || state.ended || waiting_work)
+        && (confirmed_gone
+            || !super::super::standing::active_turns(&db, room, now)?.contains(&state.lead.session))
     {
         Some(TriggerKind::T1GoneWaitingWork)
     } else if view.standing != Standing::Gone
@@ -312,7 +691,8 @@ fn refresh(keep: &Path, projects: &Path, room: &str, now: f64) -> Result<()> {
     if !matches!(
         trigger,
         Some(
-            TriggerKind::T2QuotaOrSeatFailed
+            TriggerKind::T1GoneWaitingWork
+                | TriggerKind::T2QuotaOrSeatFailed
                 | TriggerKind::T3NotEligible
                 | TriggerKind::PickupTimeout
         )
@@ -336,7 +716,7 @@ fn refresh(keep: &Path, projects: &Path, room: &str, now: f64) -> Result<()> {
             Vec::new()
         };
         let next_term = next_room_term(keep, &db, room, Some(&state))?;
-        let cands = candidates::gather(
+        let mut cands = candidates::gather(
             keep,
             &db,
             room,
@@ -344,13 +724,24 @@ fn refresh(keep: &Path, projects: &Path, room: &str, now: f64) -> Result<()> {
             &policy,
             &candidates::GatherOpts {
                 now,
-                automatic: true,
+                automatic: !matches!(kind, TriggerKind::T1GoneWaitingWork),
                 include_incumbent,
                 exclude_sessions: &exclude_sessions,
                 exclude_seat_lanes: &exclude_seat_lanes,
             },
         )?;
-        let outcome = election::elect(&cands, &policy, election::seed(room, next_term));
+        if include_incumbent {
+            candidates::apply_cached_codex_weekly(&mut cands, Some(&cfg), codex_weekly);
+        }
+        let seed = election::seed(room, next_term);
+        let mut outcome = if include_incumbent {
+            election::elect_challenge(&cands, &policy, seed, margin)
+        } else {
+            election::elect(&cands, &policy, seed)
+        };
+        if kind == TriggerKind::T1GoneWaitingWork {
+            prefer_previous_live_lead(keep, &db, &state, &cands, &mut outcome, now)?;
+        }
         if let Some(winner_idx) = outcome.winner {
             let winner = &cands[winner_idx];
             let winner_is_incumbent = include_incumbent
@@ -585,14 +976,24 @@ fn refresh(keep: &Path, projects: &Path, room: &str, now: f64) -> Result<()> {
             }
         } else if matches!(
             kind,
-            TriggerKind::T2QuotaOrSeatFailed
+            TriggerKind::T1GoneWaitingWork
+                | TriggerKind::T2QuotaOrSeatFailed
                 | TriggerKind::T3NotEligible
                 | TriggerKind::PickupTimeout
         ) && state.blocked_since.is_none()
+            && (kind != TriggerKind::T1GoneWaitingWork || waiting_work)
         {
-            post_blocker(keep, &db, &state, &quota, now)?;
+            post_blocker(keep, &db, &state, &quota, waiting_count, kind, now)?;
             state.blocked_since = Some(now);
         }
+    }
+    if !role_asks.is_empty()
+        && view.standing != Standing::Gone
+        && lead_judgment.eligible
+        && lead_judgment.class == Some(eligible::Class::Lead)
+        && !super::super::standing::active_turns(&db, room, now)?.contains(&state.lead.session)
+    {
+        notify_role_asks(keep, &db, &state, &role_asks, now)?;
     }
     state.checked_at = now;
     save(keep, room, &state)
@@ -603,6 +1004,8 @@ fn post_blocker(
     db: &BridgeStore,
     state: &RoomLead,
     quota: &report::Quotas,
+    waiting_count: usize,
+    trigger: TriggerKind,
     now: f64,
 ) -> Result<()> {
     let details: Vec<_> = [Provider::Claude, Provider::Codex, Provider::Agy]
@@ -621,16 +1024,22 @@ fn post_blocker(
             format!("{} ({left}, resets {reset})", provider.display_name())
         })
         .collect();
+    let summary = if trigger == TriggerKind::T1GoneWaitingWork {
+        let guidance = crate::bridge::independent::LEAD_TAKE_GUIDANCE;
+        format!("No live lead candidate for {waiting_count} waiting items.{guidance}")
+    } else {
+        match crate::bridge::capacity::read(None, keep, now).words() {
+            Some(c) => format!("No live lead candidate. {}. {c}", details.join(", ")),
+            None => format!("No live lead candidate. {}", details.join(", ")),
+        }
+    };
     db.publish(
         PublishRequest {
             room: state.room.clone(),
             origin: state.lead.clone(),
             to: None,
             kind: ItemKind::Blocker,
-            summary: match crate::bridge::capacity::read(None, keep, now).words() {
-                Some(c) => format!("No live lead candidate. {}. {c}", details.join(", ")),
-                None => format!("No live lead candidate. {}", details.join(", ")),
-            },
+            summary,
             data: serde_json::json!({"auto_handoff": true, "monitor": true}),
             trust: Trust::Observed,
             body: None,
@@ -804,7 +1213,10 @@ impl Duty {
         };
         let _guard = room_lock(keep, &caller.room, true).ok()?;
         let mut state = record(keep, &caller.room).ok()??;
-        if state.ended || state.lead.session != caller.origin.session {
+        if state.ended
+            || state.lead.session != caller.origin.session
+            || db.is_independent(&caller.origin.session).ok()?
+        {
             return None;
         }
         let key = uuid::Uuid::new_v4().to_string();
@@ -841,9 +1253,60 @@ impl Drop for Duty {
 mod auto_tests;
 
 #[cfg(test)]
+#[path = "monitor_role_tests.rs"]
+mod role_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn ordinary_seat_poll_waits_sixty_seconds() {
+        let mut state = new_record(
+            Origin {
+                provider: Provider::Claude,
+                session: "fixture".into(),
+                worktree: "/fixture".into(),
+            },
+            100.,
+        );
+        state.checked_at = 100.;
+        assert!(!due(&state, 130.));
+        assert!(!due(&state, 159.));
+        assert!(due(&state, 160.));
+    }
+
+    #[test]
+    fn session_end_closes_only_the_verbatim_lead_id() {
+        let tmp = tempfile::tempdir().unwrap();
+        let keep = tmp.path().join("keep");
+        let repo = tmp.path().join("repo");
+        scope::tests::init_git_repo(&repo);
+        scope::set_enabled(&keep, true, "test", &[Provider::Claude]).unwrap();
+        let (room, worktree) = scope::resolve_room(
+            &repo,
+            std::time::Instant::now() + std::time::Duration::from_secs(2),
+        )
+        .unwrap();
+        let db = BridgeStore::open(&store::default_path(&keep)).unwrap();
+        for (sid, other) in [("abc", "claude:abc"), ("claude:abc", "abc")] {
+            let owner = Origin {
+                provider: Provider::Claude,
+                session: sid.into(),
+                worktree: worktree.clone(),
+            };
+            let now = store::now_secs();
+            store::explicit_join(&db, &room, &owner, None, now).unwrap();
+            let mut state = new_record(owner, now);
+            state.room = room.clone();
+            save(&keep, &room, &state).unwrap();
+            crate::hooks::session_end::close_room_lead(&keep, &repo, Some(other));
+            assert!(!record(&keep, &room).unwrap().unwrap().ended);
+            crate::hooks::session_end::close_room_lead(&keep, &repo, Some(sid));
+            assert!(record(&keep, &room).unwrap().unwrap().ended);
+        }
+    }
 
     #[test]
     fn recovery_notifies_once_and_process_exit_preserves_closing_duties() {

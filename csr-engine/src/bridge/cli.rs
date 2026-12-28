@@ -120,6 +120,17 @@ pub enum BridgeCmd {
         /// Absolute stream-json log to watch for loops in an unmanaged agy run.
         #[arg(long)]
         stream_json: Option<PathBuf>,
+        /// Keep this session in the room without participating in lead selection.
+        #[arg(long, conflicts_with = "participate")]
+        independent: bool,
+        /// Restore this session's eligibility for normal lead selection.
+        #[arg(long)]
+        participate: bool,
+    },
+    /// Auto-compact for Codex sessions: its state, its setting, compact now, cancel.
+    CodexCompact {
+        #[command(subcommand)]
+        command: crate::companion::codex_compact::Cmd,
     },
     /// Leave the bridge for `--session` and clear its pending inbox rows.
     Leave {
@@ -244,6 +255,8 @@ pub fn run(args: &BridgeArgs) -> Result<()> {
             cwd,
             pid,
             stream_json,
+            independent,
+            participate,
         } => run_join(
             &keep,
             provider,
@@ -251,7 +264,13 @@ pub fn run(args: &BridgeArgs) -> Result<()> {
             cwd.as_deref(),
             *pid,
             stream_json.as_deref(),
+            if *participate {
+                Some(false)
+            } else {
+                independent.then_some(true)
+            },
         ),
+        BridgeCmd::CodexCompact { command } => crate::companion::codex_compact::run_cli(command),
         BridgeCmd::Leave { session } => run_leave(&keep, session),
         BridgeCmd::Hook { provider, event } => run_hook(&keep, provider, event),
         BridgeCmd::Tail { codex_home } => run_tail(&keep, codex_home.as_deref()),
@@ -393,6 +412,16 @@ fn run_status(keep: &std::path::Path, cwd: Option<&std::path::Path>, as_json: bo
         (None, None, None)
     };
 
+    // A disconnected TUI can leave the standalone daemon holding the writer
+    // even after the Bridge lease ends. Keep this separate from elections.
+    let mobile_warning = lead_rec.as_ref().and_then(|rec| {
+        if !enabled || rec.lead.provider != Provider::Codex || !cfg!(target_os = "macos") {
+            return None;
+        }
+        let home = crate::hooks::install_codex::codex_home(&dirs::home_dir()?);
+        let limit = std::time::Duration::from_millis(400);
+        mobile_writer_warning(&home, &rec.lead.session, limit)
+    });
     let lead_json = lead_rec.as_ref().map(|rec| {
         let standing = lead_view.as_ref().map(|v| v.standing);
         let term = lead_view.as_ref().map_or(rec.term, |v| v.term);
@@ -406,6 +435,7 @@ fn run_status(keep: &std::path::Path, cwd: Option<&std::path::Path>, as_json: bo
             "provider": rec.lead.provider,
             "label": label,
             "standing": standing,
+            "mobile_warning": mobile_warning,
             "mode": lead_view.as_ref().map(|v| v.mode).or(rec.mode),
             "term": term,
             "lease_until": rec.lease_until,
@@ -513,6 +543,9 @@ fn run_status(keep: &std::path::Path, cwd: Option<&std::path::Path>, as_json: bo
                 String::new()
             };
             println!("  lead: {label} ({standing_str}{term_part}{lease_part})");
+            if let Some(warning) = mobile_warning {
+                println!("  {warning}");
+            }
             if let Some(elec) = &rec.election {
                 println!("  last election: {}", elec.reason);
             }
@@ -548,6 +581,77 @@ fn run_status(keep: &std::path::Path, cwd: Option<&std::path::Path>, as_json: bo
         print_agy_status(&agy);
     }
     Ok(())
+}
+
+/// `limit` is how long `lsof` may take; without an answer nothing is said.
+fn mobile_writer_warning(
+    home: &std::path::Path,
+    session: &str,
+    limit: std::time::Duration,
+) -> Option<&'static str> {
+    use crate::process::CommandDeadline;
+
+    let id = uuid::Uuid::parse_str(session).ok()?;
+    let lock = home.join("thread-writer-locks").join(format!("{id}.lock"));
+    if !lock.is_file() {
+        return None;
+    }
+    let state = std::fs::read(home.join("app-server-daemon/app-server.pid")).ok()?;
+    let daemon: serde_json::Value = serde_json::from_slice(&state).ok()?;
+    let pid = u32::try_from(daemon["pid"].as_u64()?).ok()?;
+    let identity = &daemon["processIdentity"];
+    let started = identity["startSeconds"]
+        .as_i64()?
+        .checked_mul(1_000_000)?
+        .checked_add(identity["startMicroseconds"].as_i64()?)?;
+    if scope::proc_info(pid)?.started_at_us != started {
+        return None;
+    }
+    // Never open, acquire or unlink the lock. A leftover file alone is normal.
+    let output = std::process::Command::new("/usr/sbin/lsof")
+        .args(["-nP", "-a", "-p", &pid.to_string(), "-t"])
+        .arg(lock)
+        .output_with_deadline(limit)
+        .ok()?;
+    (output.status.success() && std::str::from_utf8(&output.stdout).ok()?.trim() == pid.to_string())
+        .then_some(
+            "The shared Codex service has the lead thread open. That is normal. \
+             If Codex Mobile cannot open the thread, use a separate Mobile thread in this \
+             Bridge room, or finish the lead's turn and /exit its terminal. \
+             Do not stop the Codex service for this: every Codex session on it would stop.",
+        )
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn mobile_writer_requires_matching_live_daemon_and_open_thread() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let id = uuid::Uuid::new_v4().to_string();
+    let locks = home.join("thread-writer-locks");
+    let daemon = home.join("app-server-daemon");
+    std::fs::create_dir(&locks).unwrap();
+    std::fs::create_dir(&daemon).unwrap();
+    let pid = std::process::id();
+    let started = scope::proc_info(pid).unwrap().started_at_us;
+    let write_pid = |start: i64| {
+        let state = json!({"pid": pid, "processIdentity": {
+            "startSeconds": start / 1_000_000, "startMicroseconds": start % 1_000_000
+        }});
+        std::fs::write(daemon.join("app-server.pid"), state.to_string()).unwrap();
+    };
+    let file = std::fs::File::create(locks.join(format!("{id}.lock"))).unwrap();
+    write_pid(started + 1);
+    // Here the time limit only guards against a hang; a busy machine needs more.
+    let warning =
+        |session: &str| mobile_writer_warning(home, session, std::time::Duration::from_secs(10));
+    assert!(warning(&id).is_none());
+    write_pid(started);
+    assert!(warning("../invalid").is_none());
+    // An open thread is normal on a shared service: never tell a person to stop it.
+    assert!(!warning(&id).unwrap().contains("daemon stop"));
+    drop(file);
+    assert!(warning(&id).is_none());
 }
 
 fn print_agy_status(agy: &serde_json::Value) {
@@ -644,6 +748,7 @@ fn run_join(
     cwd: Option<&std::path::Path>,
     pid: Option<u32>,
     stream_json: Option<&std::path::Path>,
+    mode: Option<bool>,
 ) -> Result<()> {
     let Some(provider) = Provider::parse(provider_raw) else {
         bail!("unknown provider '{provider_raw}' (expected claude, codex, or agy)");
@@ -664,21 +769,52 @@ fn run_join(
         Some(p) => scope::proc_info(p).map(|info| (info.pid, info.started_at_us)),
         None => scope::agent_process_for_join(provider),
     };
-    if let Some(path) = stream_json {
+    ensure!(
+        mode != Some(false) || !super::independent::requested(),
+        "Unset CSR_BRIDGE_INDEPENDENT before using --participate."
+    );
+    let mode = mode.or_else(|| {
+        (super::independent::requested() && std::env::var_os("CSR_BRIDGE_RUN").is_none())
+            .then_some(true)
+    });
+    let watch = if let Some(path) = stream_json {
         ensure!(
             provider == Provider::Agy,
             "--stream-json requires --provider agy"
         );
         let process = agent.context("--stream-json requires a verified agy PID")?;
-        super::loop_watch::declare(keep, session, process, Some(path), None)?;
-    }
+        Some((path, process))
+    } else {
+        None
+    };
     let store = BridgeStore::open(&store::default_path(keep))?;
     let origin = Origin {
         provider,
         session: session.to_string(),
         worktree: worktree.clone(),
     };
-    store::explicit_join(&store, &room, &origin, agent, store::now_secs())?;
+    if mode.is_some() {
+        super::independent::verify_cli(keep, &store, &room, &origin, agent)?;
+    }
+    {
+        let _guard = mode
+            .map(|_| super::lead::room_lock_fast(keep, &room))
+            .transpose()?;
+        if let Some(value) = mode {
+            let chain = scope::ancestor_chain(scope::current_ppid());
+            super::independent::verify_cli_identity(keep, &store, &room, &origin, agent, &chain)?;
+            if value {
+                super::independent::refuse_current_lead(keep, &room, &origin)?;
+            }
+        }
+        if let Some((path, process)) = watch {
+            super::loop_watch::declare(keep, session, process, Some(path), None)?;
+        }
+        store::explicit_join_with_mode(&store, &room, &origin, agent, store::now_secs(), mode)?;
+    }
+    if provider == Provider::Claude {
+        super::team::capture_claude_handle(keep, session);
+    }
     println!(
         "{}",
         json!({
@@ -688,37 +824,55 @@ fn run_join(
             "room": room,
             "worktree": worktree,
             "agent_pid": agent.map(|(p, _)| p),
+            "independent": store.is_independent(session)?,
         })
     );
     Ok(())
 }
 
 fn run_leave(keep: &std::path::Path, session: &str) -> Result<()> {
-    let db_path = store::default_path(keep);
-    if db_path.exists() {
-        let store = BridgeStore::open(&db_path)?;
-        store.mark_session_left(session, store::now_secs())?;
-    }
-    store::clear_addressed_signal(keep, session);
-    store::clear_enrolled_marker(keep, session);
+    let store = BridgeStore::open(&store::default_path(keep))?;
+    store.mark_session_left(session, store::now_secs())?;
     println!("{}", json!({ "left": true, "session": session }));
     Ok(())
 }
 
 fn run_hook(keep: &std::path::Path, provider: &str, event: &str) -> Result<()> {
+    use crate::hooks::post_tool_use::confirmed_edits::HOOK_EVENT;
+
+    if std::env::var("CSR_DISABLE_RECURSIVE_HOOKS").as_deref() == Ok("1") {
+        if provider == "agy" {
+            println!("{{}}");
+        }
+        return Ok(());
+    }
+
+    let (event, memory) = match (provider, event) {
+        ("codex" | "agy", "session-start-memory") => ("session-start", true),
+        ("codex", "prompt-submit-memory") => ("prompt-submit", true),
+        ("agy", "pre-invocation-memory") => ("pre-invocation", true),
+        _ => (event, false),
+    };
     if event == "pre-tool-use" && matches!(provider, "agy" | "claude" | "codex") {
         super::guard::hook(keep, provider);
         return Ok(());
     }
-    if event != "session-start" && !scope::is_enabled(keep) {
+    let compact = provider == "codex" && super::codex::COMPACT_EVENTS.contains(&event);
+    let what_if = matches!(provider, "codex" | "agy") && matches!(event, "stop" | "stop-what-if");
+    if !matches!(event, "session-start" | HOOK_EVENT)
+        && !memory
+        && !compact
+        && !what_if
+        && !scope::is_enabled(keep)
+    {
         if provider.eq_ignore_ascii_case("agy") {
             println!("{{}}");
         }
         return Ok(());
     }
     match provider.to_ascii_lowercase().as_str() {
-        "codex" => super::codex::handle_hook_stdio(keep, event)?,
-        "agy" => super::agy::handle_hook_stdio(keep, event)?,
+        "codex" => super::codex::handle_hook_stdio(keep, event, memory)?,
+        "agy" => super::agy::handle_hook_stdio(keep, event, memory)?,
         other => bail!("unknown bridge hook provider: {other}"),
     }
     Ok(())
@@ -746,7 +900,155 @@ fn run_tail(keep: &std::path::Path, codex_home: Option<&std::path::Path>) -> Res
 mod toggle_tests {
     use super::*;
     use crate::bridge::{setup_codex_approvals::BRIDGE_APPROVED_TOOLS, setup_vendors};
-    use std::{fs, path::Path};
+    use std::{fs, path::Path, time::Duration};
+
+    #[test]
+    fn qualified_leave_preserves_release_ids_and_blocks_both_mcp_identities() {
+        let home = tempfile::tempdir().unwrap();
+        let keep = home.path().join("keep");
+        let repo = home.path().join("repo");
+        scope::tests::init_git_repo(&repo);
+        let db = BridgeStore::open(&store::default_path(&keep)).unwrap();
+        let chain = [scope::ProcInfo {
+            pid: 1111,
+            ppid: 1,
+            started_at_us: 100,
+            comm: "claude".into(),
+        }];
+        for (id, joined) in [
+            ("first", vec!["claude:first"]),
+            ("second", vec!["second"]),
+            ("third", vec!["third", "claude:third"]),
+        ] {
+            for sid in &joined {
+                run_join(&keep, "claude", sid, Some(&repo), None, None, None).unwrap();
+                assert!(db.session_by_id(sid).unwrap().unwrap().left_at.is_none());
+            }
+            let qualified = format!("claude:{id}");
+            run_leave(&keep, &qualified).unwrap();
+            for sid in [id, qualified.as_str()] {
+                assert!(db.opted_out_before_enrollment(sid));
+                fs::write(
+                    home.path().join("1111.json"),
+                    json!({"pid": 1111, "sessionId": sid, "cwd": repo}).to_string(),
+                )
+                .unwrap();
+                assert!(matches!(
+                    scope::bind_mcp_with(&db, &chain, Some(home.path()), None, None, 200.0),
+                    scope::BindResult::Unbound { reason } if reason.contains("left the bridge")
+                ));
+                let row = db.session_by_id(sid).unwrap();
+                if joined.contains(&sid) {
+                    assert!(row.unwrap().left_at.is_some());
+                } else {
+                    assert!(row.is_none());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn leave_treats_an_empty_provider_suffix_as_a_literal_id() {
+        let home = tempfile::tempdir().unwrap();
+        let keep = home.path().join("keep");
+        let repo = home.path().join("repo");
+        scope::tests::init_git_repo(&repo);
+        let db = BridgeStore::open(&store::default_path(&keep)).unwrap();
+        let sid = "codex:";
+        run_leave(&keep, sid).unwrap();
+        assert!(db.opted_out_before_enrollment(sid));
+        run_join(&keep, "codex", sid, Some(&repo), None, None, None).unwrap();
+        assert!(!db.opted_out_before_enrollment(sid));
+        assert!(db.session_by_id(sid).unwrap().unwrap().left_at.is_none());
+        run_leave(&keep, sid).unwrap();
+        assert!(db.session_by_id(sid).unwrap().unwrap().left_at.is_some());
+        assert!(db.opted_out_before_enrollment(sid));
+        assert!(!db.opted_out_before_enrollment(""));
+    }
+
+    #[test]
+    fn leave_before_enrollment_survives_codex_and_agy_lifecycle_hooks() {
+        use crate::bridge::{agy, codex};
+
+        let _kill = scope::KillSwitchForTest::set(false);
+        let home = tempfile::tempdir().unwrap();
+        let keep = home.path().join("keep");
+        let folder = home.path().join("project");
+        fs::create_dir(&folder).unwrap();
+        scope::folder_rooms::add(
+            &keep,
+            home.path(),
+            &folder,
+            Instant::now() + Duration::from_secs(2),
+        )
+        .unwrap();
+        scope::set_enabled(&keep, true, "test", &[Provider::Codex, Provider::Agy]).unwrap();
+        let path = store::default_path(&keep);
+        assert!(!path.exists());
+        assert!(run_leave(&keep, "").is_err());
+        run_leave(&keep, "codex:codex-independent").unwrap();
+        run_leave(&keep, "agy:agy-independent").unwrap();
+
+        let cwd = folder.to_str().unwrap().to_owned();
+        let codex_input = codex::CodexHookInput {
+            session_id: Some("codex:codex-independent".into()),
+            cwd: Some(cwd.clone()),
+            prompt: Some("continue working independently".into()),
+            ..Default::default()
+        };
+        let mut agy_input = agy::AgyHookInput {
+            conversation_id: Some("agy:agy-independent".into()),
+            cwd: Some(cwd),
+            ..Default::default()
+        };
+        let now = store::now_secs();
+        let verify_absent = |sid| {
+            let db = BridgeStore::open(&path).unwrap();
+            assert!(db.session_by_id(sid).unwrap().is_none());
+            assert!(!store::has_enrolled_marker(&keep, sid));
+        };
+        for event in ["session-start", "prompt-submit"] {
+            assert!(!codex::handle_hook_with_chain(
+                &keep,
+                event,
+                &codex_input,
+                &[],
+                &mut Vec::new(),
+                now
+            )
+            .unwrap());
+            verify_absent("codex-independent");
+            verify_absent("codex:codex-independent");
+        }
+        for (event, invocation) in [
+            ("session-start", 0),
+            ("pre-invocation", 0),
+            ("pre-invocation", 1),
+        ] {
+            agy_input.invocation_num = Some(invocation);
+            assert!(!agy::handle_hook_with_chain(
+                &keep,
+                event,
+                &agy_input,
+                &[],
+                &mut Vec::new(),
+                now
+            )
+            .unwrap());
+            verify_absent("agy-independent");
+            verify_absent("agy:agy-independent");
+        }
+
+        let repo = home.path().join("repo");
+        scope::tests::init_git_repo(&repo);
+        for (provider, sid) in [("codex", "codex-independent"), ("agy", "agy-independent")] {
+            run_join(&keep, provider, sid, Some(&repo), None, None, None).unwrap();
+            let db = BridgeStore::open(&path).unwrap();
+            assert_eq!(db.session_by_id(sid).unwrap().unwrap().left_at, None);
+            assert!(store::has_enrolled_marker(&keep, sid));
+            assert!(!db.opted_out_before_enrollment(sid));
+        }
+    }
 
     #[test]
     fn bridge_on_installs_exactly_three_codex_approvals_and_reports_backup() {

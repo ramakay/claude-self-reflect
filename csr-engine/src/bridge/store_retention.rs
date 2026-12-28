@@ -73,13 +73,17 @@ pub(super) fn migrate(conn: &mut Connection) -> Result<()> {
 
 // Keep the existing NOT NULL SQLite column and its range indexes. SQL stores
 // unbounded expiry as +infinity, while bridge items expose it as JSON null.
-pub(super) fn insert_item(conn: &Connection, item: &BridgeItem) -> Result<usize> {
+pub(super) fn insert_item(
+    conn: &Connection,
+    item: &BridgeItem,
+    causal_depth: usize,
+) -> Result<usize> {
     Ok(conn.execute(
         "INSERT INTO bridge_items (
             id, room, origin_session, origin_provider, kind, summary, data,
             to_session, trust, chain, caused_by, body_kind, body_bytes,
-            observed_at, expires_at, origin_worktree
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+            observed_at, expires_at, origin_worktree, causal_depth
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
         ON CONFLICT(id) DO NOTHING",
         params![
             item.id,
@@ -98,6 +102,7 @@ pub(super) fn insert_item(conn: &Connection, item: &BridgeItem) -> Result<usize>
             item.observed_at,
             item.expires_at.unwrap_or(f64::INFINITY),
             item.origin.worktree,
+            causal_depth as i64,
         ],
     )?)
 }
@@ -169,7 +174,7 @@ impl BridgeStore {
                 }
                 // Source rows already passed the bridge sanitizer. Import only
                 // item and body data, without enrolling peers or making inbox rows.
-                imported += insert_item(&tx, &item)?;
+                imported += insert_item(&tx, &item, 0)?;
                 if let (Some(meta), Some(body)) = (item.body, body) {
                     tx.execute(
                         "INSERT INTO bridge_bodies(item_id, text, bytes, created_at)

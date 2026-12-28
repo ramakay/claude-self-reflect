@@ -17,8 +17,10 @@ fn ok(o: Output) -> String {
     String::from_utf8(o.stdout).unwrap()
 }
 
+/// A stand-in program; as agy it answers `login --status` with "signed in".
 fn script(path: &Path, body: &str) {
-    exec_script::write_executable(path, format!("#!/bin/sh\nset -eu\n{body}\n"));
+    let signed_in = r#"[ "${1-}" != login ] || exit 0"#;
+    exec_script::write_executable(path, format!("#!/bin/sh\nset -eu\n{signed_in}\n{body}\n"));
 }
 
 struct SeatFixture {
@@ -167,6 +169,45 @@ grants.command=["git -C {{worktree}} status"]
     }
 }
 
+/// Signed out, the real agy opens a browser on `-p`; here a start on `-p` is one line in a file.
+#[test]
+fn a_worker_on_a_signed_out_agy_does_not_start_and_says_how_to_sign_in() {
+    let f = SeatFixture::new();
+    exec_script::write_executable(
+        &f.root.join("agy"),
+        r#"#!/bin/sh
+case "$1" in login)
+  echo "Error: not signed in; run 'agy login' to sign in" >&2; exit 1;;
+esac
+echo opened >> "$HOME/browser"
+exit 1
+"#,
+    );
+    let out = f
+        .cli()
+        .args(["run", "neon", "--brief"])
+        .arg(f.root.join("brief"))
+        .arg("--worktree")
+        .arg(&f.repo)
+        .args(["--lead", "claude:test-lead"])
+        .output()
+        .unwrap();
+    // A worker that did start writes its line just after the command returns.
+    let browser = f.root.join("browser");
+    let start = std::time::Instant::now();
+    while !browser.exists() && start.elapsed().as_secs() < 3 {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(!browser.exists(), "a browser opened");
+    assert!(!out.status.success());
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(said.contains("agy is signed out"), "{said}");
+    assert!(
+        said.contains("Run `agy` in a terminal and sign in"),
+        "{said}"
+    );
+}
+
 #[test]
 fn seat_off_lead_lane_launches_an_ordinary_worker_through_the_cli() {
     let f = SeatFixture::new();
@@ -222,24 +263,51 @@ fn resume_message_with_spaces_names_file_and_suggests_text() {
 }
 
 #[test]
-fn resume_text_passes_inline_prompt_and_conversation_id() {
+fn resume_with_missing_brief_passes_explicit_prompt_and_conversation_id() {
     let f = SeatFixture::new();
     let run = f.start("neon", &f.repo);
     assert!(f.call(&["watch", &run]).contains("done"));
 
-    let _ = fs::remove_file(f.root.join("agy.argv"));
-    let out = f
-        .cli()
-        .args(["resume", &run, "--text", "hello inline resume"])
-        .output()
-        .unwrap();
-    assert!(out.status.success());
-    assert!(f.call(&["watch", &run]).contains("done"));
+    let brief = f.repo.join(".csr/bridge-runs").join(&run).join("brief.md");
+    fs::remove_file(&brief).unwrap();
+    let message = f.root.join("message");
+    fs::write(&message, "hello from file").unwrap();
+    for (flag, input, prompt) in [
+        ("--text", "hello inline resume", "hello inline resume"),
+        ("--message", message.to_str().unwrap(), "hello from file"),
+    ] {
+        fs::remove_file(f.root.join("agy.argv")).unwrap();
+        f.call(&["resume", &run, flag, input]);
+        let status = f.call(&["watch", &run]);
+        assert!(status.contains("done"), "{status}");
 
-    let argv = fs::read_to_string(f.root.join("agy.argv")).unwrap();
-    assert!(argv.contains("--conversation"));
-    assert!(argv.contains("agy-seat-conv-1"));
-    assert!(argv.contains("hello inline resume"));
+        let argv = fs::read_to_string(f.root.join("agy.argv")).unwrap();
+        assert!(argv.contains("--conversation"));
+        assert!(argv.contains("agy-seat-conv-1"));
+        assert!(argv.contains(prompt));
+        assert!(!brief.exists());
+    }
+}
+
+#[test]
+fn resume_preserves_the_saved_goal_and_appended_lead_steer_byte_for_byte() {
+    let f = SeatFixture::new();
+    let run = f.start("neon", &f.repo);
+    assert!(f.call(&["watch", &run]).contains("done"));
+    let brief = f.repo.join(".csr/bridge-runs").join(&run).join("brief.md");
+    let saved = format!(
+        "Review parser.\n\n<!-- csr:shared-goal {run} -->\nShared goal · Review parser\n<!-- /csr:shared-goal {run} -->\n"
+    );
+    fs::write(&brief, &saved).unwrap();
+    let steer = f.root.join("steer");
+    fs::write(&steer, "Keep the legacy format.").unwrap();
+    f.call(&["steer", &run, steer.to_str().unwrap()]);
+    let steered = fs::read_to_string(&brief).unwrap();
+    assert!(steered.starts_with(&saved) && steered.contains("Keep the legacy format."));
+
+    f.call(&["resume", &run]);
+    assert!(f.call(&["watch", &run]).contains("done"));
+    assert_eq!(fs::read(brief).unwrap(), steered.as_bytes());
 }
 
 #[test]

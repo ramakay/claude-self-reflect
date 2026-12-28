@@ -97,9 +97,12 @@ pub fn remap<T>(rows: BTreeMap<usize, T>, moved: &[usize]) -> BTreeMap<usize, T>
         .collect()
 }
 
-/// The columns a row takes on screen: its characters, not counting the escapes that colour it.
+/// The terminal cells a row occupies after ignoring its styling escapes.
 pub fn width(line: &str) -> usize {
-    let mut count = 0;
+    if !line.contains('\x1b') {
+        return ratatui::text::Span::raw(line).width();
+    }
+    let mut visible = String::with_capacity(line.len());
     let mut chars = line.chars();
     while let Some(c) = chars.next() {
         if c == '\x1b' {
@@ -109,10 +112,10 @@ pub fn width(line: &str) -> usize {
                 }
             }
         } else {
-            count += 1;
+            visible.push(c);
         }
     }
-    count
+    ratatui::text::Span::raw(visible).width()
 }
 
 #[cfg(test)]

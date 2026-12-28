@@ -139,8 +139,14 @@
     ]
   },
   "csr_use": {
-    "caption": "M measured · E estimated, its basis given · \"not recorded\" is never 0. Each vendor in its own week; nothing is summed across vendors.",
+    "caption": "M measured · E estimated · Billing windows and recent activity",
     "kicker": "Claude 62% · Codex 41% of each one's week",
+    "metrics": {
+      "activity": null,
+      "dreamer": null,
+      "lost_found": null,
+      "starts": null
+    },
     "sections": [
       {
         "heading": "Dreamer",

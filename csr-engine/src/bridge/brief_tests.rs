@@ -1082,6 +1082,20 @@ fn room_brief_names_you_and_lead_from_team_name_of() {
     let json = serde_json::to_value(&data).unwrap();
     assert_eq!(json["you"]["name"], "csr-engine-7c");
     assert_eq!(json["lead"]["name"], "csr-engine-3b");
+
+    fs::write(
+        sessions_dir.join("1001.json"),
+        json!({"sessionId": viewer_sid, "name": "Auto work title", "nameSource": "auto"})
+            .to_string(),
+    )
+    .unwrap();
+    let block = build(&keep, &db, ROOM, &viewer, Mode::Interactive, now)
+        .unwrap()
+        .expect("a brief is due");
+    assert!(
+        block.contains("You: Auto work title (Claude Code, a07ff42f), peer"),
+        "{block}"
+    );
 }
 
 #[test]

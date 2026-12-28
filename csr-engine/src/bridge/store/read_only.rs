@@ -21,6 +21,10 @@ impl OwnedConn {
         conn: Connection,
         gate: Option<super::super::integrity::BridgeFileLock>,
     ) -> Self {
+        // The panel reads a whole room for each picture. SQLite's scratch sorts
+        // stay in memory: on disk they wrote 21 MB a picture in a busy room. A
+        // refusal costs only that, so it is no reason not to open.
+        let _ = conn.execute_batch("PRAGMA temp_store=MEMORY");
         Self {
             conn,
             _snapshot: None,
@@ -473,11 +477,9 @@ fn open_private_temp_snapshot(
         ro_conn.busy_timeout(busy)?;
         probe_readable(&ro_conn)
             .with_context(|| format!("probing private snapshot {}", tmp.path().display()))?;
-        return Ok(OwnedConn {
-            conn: ro_conn,
-            _snapshot: Some(tmp),
-            _gate: Some(gate),
-        });
+        let mut owned = OwnedConn::live(ro_conn, Some(gate));
+        owned._snapshot = Some(tmp);
+        return Ok(owned);
     }
 
     Err(initial_err).with_context(|| {
@@ -722,6 +724,23 @@ mod tests {
             )
             .unwrap();
         store
+    }
+
+    #[test]
+    fn scratch_sorts_of_every_connection_stay_in_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = default_path(&dir.path().join("keep"));
+        let writer = populate_sample_db(&path, &room_id("/repo"), now_secs());
+        let kind = |store: &BridgeStore| {
+            store
+                .with_conn(|c| Ok(c.query_row("PRAGMA temp_store", [], |r| r.get::<_, i64>(0))?))
+                .unwrap()
+        };
+        assert_eq!(kind(&writer), 2, "the writing connection");
+        let reader = BridgeStore::open_read_only(&path).unwrap();
+        assert_eq!(kind(&reader), 2, "the reading connection");
+        let hook = BridgeStore::open_read_only_for_hook(&path).unwrap();
+        assert_eq!(kind(&hook), 2, "the hook's connection");
     }
 
     #[cfg(unix)]

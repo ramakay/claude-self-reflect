@@ -117,13 +117,35 @@ pub(super) fn require_known_chunks(
     Ok(())
 }
 
+/// Largest page of the message-part search, in bytes. That page has its own
+/// limit in characters (`parts::MOST_PAGE_CHARS` at most), a character takes up
+/// to four bytes, and a cut here would take the end of a page that limit
+/// accepted, with its count and its last row.
+const PARTS_PAGE_CAP_BYTES: usize = 4 * crate::parts::MOST_PAGE_CHARS;
+
+/// Whether `text` is a page of the message-part search: its own notices, after
+/// the list of results, say so. A row that only quotes such a page stands
+/// inside the list.
+fn is_parts_page(text: &str) -> bool {
+    text.starts_with("\u{1F3AF} RESULTS: ")
+        && text
+            .rsplit_once("\n  </results>\n")
+            .is_some_and(|(_, notices)| notices.contains("\n    <index>message-parts</index>\n"))
+}
+
 /// `text` cut to [`TEXT_CAP_BYTES`] at a line (or char) boundary, with a
 /// notice that says how much was left out. Text within the cap is unchanged.
+/// A page of the message-part search has the cap of its own limit.
 pub(super) fn cap_output(text: String) -> String {
-    if text.len() <= TEXT_CAP_BYTES {
+    let cap = if is_parts_page(&text) {
+        PARTS_PAGE_CAP_BYTES
+    } else {
+        TEXT_CAP_BYTES
+    };
+    if text.len() <= cap {
         return text;
     }
-    let room = TEXT_CAP_BYTES - NOTICE_ROOM;
+    let room = cap - NOTICE_ROOM;
     let mut cut = text.floor_char_boundary(room);
     if let Some(newline) = text[..cut].rfind('\n') {
         if newline > room / 2 {
@@ -255,6 +277,22 @@ mod tests {
             "<conversation_file>\n<conversation_id>x</conversation_id>\n</conversation_file>";
         assert!(envelope_error(found).is_none());
         assert!(envelope_error("{\"session\":\"x\"}").is_none());
+    }
+
+    #[test]
+    fn a_long_message_part_page_is_not_cut_and_one_that_quotes_it_is() {
+        let row = "诊".repeat(19_000);
+        let page = |quoted: &str, own: &str| {
+            format!(
+                "\u{1F3AF} RESULTS: 1 match\n\n<search>\n  <results>\n    <r rank=\"1\">\n{quoted}{row}\n    </r>\n  </results>\n  <meta>\n{own}  </meta>\n</search>\n"
+            )
+        };
+        let index = "    <index>message-parts</index>\n";
+        let whole = page("", index);
+        assert!(whole.len() > 2 * OUTPUT_CAP_BYTES);
+        assert_eq!(cap_output(whole.clone()), whole);
+        let quoting = page(index, "    <q>x</q>\n");
+        assert!(cap_output(quoting).len() <= OUTPUT_CAP_BYTES);
     }
 
     #[test]

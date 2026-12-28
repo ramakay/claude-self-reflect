@@ -27,8 +27,8 @@ ReactDOM.createRoot(document.getElementById('root')).render(
       <ScrollToTop />
       <Routes>
         <Route element={<Layout />}>
-          {/* Current docs open on Start here. The archive keeps its directory. */}
-          <Route path="/" element={<DocPage {...versions.current.pages['/docs/features']} />} />
+          {/* Each version's docs index; the marketing landing is the site root, outside this app */}
+          <Route path="/" element={<DocsHome version="current" />} />
           <Route path="/v9" element={<DocsHome version="v9" />} />
           {Object.entries(redirects).map(([from, to]) => (
             <Route key={from} path={from} element={<Navigate replace to={to} />} />

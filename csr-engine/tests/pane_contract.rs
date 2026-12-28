@@ -628,38 +628,6 @@ const FIXTURES: [Fixture; 37] = [
     },
 ];
 
-/// One check per case, on up to eight threads, with the results in case order. Each case builds
-/// its own home and pane, and the cell override is per thread, so no case sees another.
-fn across<C: Sync, R: Send>(cases: &[C], check: impl Fn(&C) -> R + Sync) -> Vec<R> {
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(8));
-    let mut got: Vec<(usize, R)> = std::thread::scope(|s| {
-        let workers: Vec<_> = (0..threads)
-            .map(|_| {
-                s.spawn(|| {
-                    let mut done = vec![];
-                    loop {
-                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        let Some(case) = cases.get(i) else {
-                            return done;
-                        };
-                        done.push((i, check(case)));
-                    }
-                })
-            })
-            .collect();
-        workers
-            .into_iter()
-            .flat_map(|w| {
-                w.join()
-                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
-            })
-            .collect()
-    });
-    got.sort_by_key(|(i, _)| *i);
-    got.into_iter().map(|(_, r)| r).collect()
-}
-
 struct Shot {
     out: Vec<String>,
     placed: Vec<Placement>,
@@ -941,34 +909,8 @@ fn violations(
     bad
 }
 
-/// Rules 1-6, 9 and 10 hold for every fixture at every size in both themes.
-#[test]
-fn every_fixture_fits_its_pane_at_every_size() {
-    let cases: Vec<_> = FIXTURES
-        .iter()
-        .flat_map(|f| SIZES.map(|size| (f, size)))
-        .flat_map(|(f, size)| THEMES.map(|theme| (f, size, theme)))
-        .collect();
-    let frames = cases.len();
-    let bad: Vec<String> = across(&cases, |&(fixture, size, theme)| {
-        violations(
-            fixture,
-            size,
-            theme,
-            &shot(fixture.home, fixture.keys, size, theme),
-        )
-    })
-    .into_iter()
-    .flatten()
-    .collect();
-    eprintln!("pane contract: {frames} frames, {} violations", bad.len());
-    assert!(
-        bad.is_empty(),
-        "{} violations:\n{}",
-        bad.len(),
-        bad.join("\n")
-    );
-}
+#[path = "support/pane_matrix.rs"]
+mod pane_matrix;
 
 /// A page with room for the Lost and found card at the live pane size draws it, ahead of the
 /// credit row and the lists' extra rows. These fixtures dropped the card when it went first.
@@ -985,143 +927,147 @@ fn a_full_page_at_the_live_size_keeps_the_lost_and_found_card() {
 
 /// Rule 7: every card folded into a stack opens from it, by `e` then `n`, and by a tap on its
 /// title; `e` again closes it.
-#[test]
-fn every_folded_card_opens_from_the_stack() {
-    let cases: Vec<_> = FIXTURES
-        .iter()
-        .filter(|f| f.keys.is_empty())
-        .flat_map(|f| SIZES.map(|size| (f, size)))
-        .collect();
-    let results = across(&cases, |&(fixture, size)| {
-        let mut bad = vec![];
-        let mut opened = 0;
-        let closed = shot(fixture.home, &[], size, Theme::Dark);
-        let Some(stack) = closed.metrics.as_ref().and_then(|m| m.stack.clone()) else {
-            return (bad, opened);
-        };
-        let what = format!("{} {}x{}", fixture.name, size.0, size.1);
-        if !closed.out.last().is_some_and(|l| l.contains("e more")) {
-            bad.push(redo(7, &what, 0., 0., "the key row has no `e more`"));
-        }
-        for (i, kind) in stack.kinds.iter().enumerate() {
-            let mut keys = vec!["e"];
-            keys.extend(std::iter::repeat_n("n", i));
-            let open = shot(fixture.home, &keys, size, Theme::Dark);
-            // An open card keeps every frame rule.
-            bad.extend(violations(fixture, size, Theme::Dark, &open));
-            let m = open.metrics.as_ref().expect("the instrument drew");
-            let titles = CARD_REGISTRY
-                .iter()
-                .find(|c| c.stack == Some(*kind))
-                .map(|c| c.titles)
-                .unwrap_or(&[]);
-            let drawn = m.cards.iter().any(|c| titles.contains(&c.title));
-            if !drawn || m.stack.as_ref().and_then(|s| s.open) != Some(*kind) {
-                bad.push(redo(
-                    7,
-                    &what,
-                    0.,
-                    m.limit,
-                    &format!(
-                        "{} did not open with {keys:?}; stack {:?}; cards {:?}",
-                        STACKABLE[*kind].1,
-                        m.stack.as_ref().map(|s| (s.kinds.clone(), s.open)),
-                        m.cards.iter().map(|c| c.title).collect::<Vec<_>>()
-                    ),
-                ));
-            } else {
-                opened += 1;
+fn every_folded_card_opens_from_the_stack(fixture: &Fixture, witness: bool) {
+    let results: Vec<_> = SIZES
+        .into_iter()
+        .map(|size| {
+            let mut bad = vec![];
+            let mut opened = 0;
+            let (_dir, mut keyboard) = live(fixture.home, &[], size);
+            let closed = shot_of(&mut keyboard, size.0, size.1);
+            let Some(stack) = closed.metrics.as_ref().and_then(|m| m.stack.clone()) else {
+                set_cell_override(None);
+                return (bad, opened);
+            };
+            let what = format!("{} {}x{}", fixture.name, size.0, size.1);
+            if !closed.out.last().is_some_and(|l| l.contains("e more")) {
+                bad.push(redo(7, &what, 0., 0., "the key row has no `e more`"));
             }
-            // A tap on the title, at its cells in the stack's terminal row, opens it too.
-            let (_dir, mut pane) = live(fixture.home, &[], size);
-            let stack_rows: Vec<(usize, Value)> = pane
+            // Every target comes from the same initial closed frame. Clicks still use fresh panes.
+            let stack_rows: Vec<(usize, Value)> = keyboard
                 .acts
                 .iter()
                 .filter(|(_, a)| a["key"] == "instrument:stack")
                 .map(|(r, a)| (*r, a["stack"].clone()))
                 .collect();
-            let span = stack_rows.first().and_then(|(r, spans)| {
-                spans
-                    .as_array()?
+            for (i, kind) in stack.kinds.iter().enumerate() {
+                let mut keys = vec!["e"];
+                keys.extend(std::iter::repeat_n("n", i));
+                set_cell_override(Some(size.2));
+                // Walk the exact e, e+n, e+n+n... prefixes once, retaining every checked frame.
+                keyboard.key(if i == 0 { "e" } else { "n" });
+                let open = shot_of(&mut keyboard, size.0, size.1);
+                // An open card keeps every frame rule.
+                bad.extend(violations(fixture, size, Theme::Dark, &open));
+                let m = open.metrics.as_ref().expect("the instrument drew");
+                let titles = CARD_REGISTRY
                     .iter()
-                    .find(|s| s[2].as_u64() == Some(*kind as u64))
-                    .and_then(|s| Some((*r, s[0].as_u64()? as usize, s[1].as_u64()? as usize)))
-            });
-            match span {
-                Some((row, c0, c1)) if c1 > c0 => {
-                    let mut wrong = None;
-                    // Both edge cells (where rounding could hand a cell to a neighbour)
-                    // and the middle.
-                    let mut cols = vec![c0, (c0 + c1) / 2, c1 - 1];
-                    cols.dedup();
-                    for col in cols {
-                        let (_d, mut p) = live(fixture.home, &[], size);
-                        p.click(row, col, NOW);
-                        p.frame(size.0, size.1, NOW);
-                        let got = p
-                            .instrument_metrics
-                            .as_ref()
-                            .and_then(|m| m.stack.as_ref())
-                            .and_then(|s| s.open);
-                        if got != Some(*kind) {
-                            wrong = Some((col, got));
-                            break;
+                    .find(|c| c.stack == Some(*kind))
+                    .map(|c| c.titles)
+                    .unwrap_or(&[]);
+                let drawn = m.cards.iter().any(|c| titles.contains(&c.title));
+                if !drawn || m.stack.as_ref().and_then(|s| s.open) != Some(*kind) {
+                    bad.push(redo(
+                        7,
+                        &what,
+                        0.,
+                        m.limit,
+                        &format!(
+                            "{} did not open with {keys:?}; stack {:?}; cards {:?}",
+                            STACKABLE[*kind].1,
+                            m.stack.as_ref().map(|s| (s.kinds.clone(), s.open)),
+                            m.cards.iter().map(|c| c.title).collect::<Vec<_>>()
+                        ),
+                    ));
+                } else {
+                    opened += 1;
+                }
+                // A tap on the title, at its cells in the stack's terminal row, opens it too.
+                let span = stack_rows.first().and_then(|(r, spans)| {
+                    spans
+                        .as_array()?
+                        .iter()
+                        .find(|s| s[2].as_u64() == Some(*kind as u64))
+                        .and_then(|s| Some((*r, s[0].as_u64()? as usize, s[1].as_u64()? as usize)))
+                });
+                match span {
+                    Some((row, c0, c1)) if c1 > c0 => {
+                        let mut wrong = None;
+                        // Both edge cells (where rounding could hand a cell to a neighbour)
+                        // and the middle.
+                        let mut cols = vec![c0, (c0 + c1) / 2, c1 - 1];
+                        cols.dedup();
+                        for col in cols {
+                            let (_d, mut p) = layout_only(|| live(fixture.home, &[], size));
+                            p.click(row, col, NOW);
+                            layout_frame(&mut p, size.0, size.1);
+                            let got = p
+                                .instrument_metrics
+                                .as_ref()
+                                .and_then(|m| m.stack.as_ref())
+                                .and_then(|s| s.open);
+                            if got != Some(*kind) {
+                                wrong = Some((col, got));
+                                break;
+                            }
+                        }
+                        if let Some((col, got)) = wrong {
+                            bad.push(redo(
+                                7,
+                                &what,
+                                0.,
+                                0.,
+                                &format!(
+                                    "a tap at row {row} col {col} on {} opened {got:?}",
+                                    STACKABLE[*kind].1
+                                ),
+                            ));
                         }
                     }
-                    if let Some((col, got)) = wrong {
-                        bad.push(redo(
-                            7,
-                            &what,
-                            0.,
-                            0.,
-                            &format!(
-                                "a tap at row {row} col {col} on {} opened {got:?}",
-                                STACKABLE[*kind].1
-                            ),
-                        ));
-                    }
+                    _ => bad.push(redo(
+                        7,
+                        &what,
+                        0.,
+                        0.,
+                        &format!("{} has no tap target in the stack row", STACKABLE[*kind].1),
+                    )),
                 }
-                _ => bad.push(redo(
-                    7,
-                    &what,
-                    0.,
-                    0.,
-                    &format!("{} has no tap target in the stack row", STACKABLE[*kind].1),
-                )),
             }
-            // Resized while open, the pane still keeps every frame rule.
-            pane.key("e");
-            pane.frame(size.0, size.1, NOW);
-            let smaller = (size.0, (size.1 * 2 / 3).max(16), size.2);
-            let resized = shot_of(&mut pane, smaller.0, smaller.1);
-            bad.extend(violations(fixture, smaller, Theme::Dark, &resized));
+            // Each original iteration resized a new pane with the first card open, regardless of
+            // the card under test. Draw that identical resize once and retain its frame-rule check.
+            if !stack.kinds.is_empty() {
+                let (_dir, mut pane) = live(fixture.home, &["e"], size);
+                let smaller = (size.0, (size.1 * 2 / 3).max(16), size.2);
+                let resized = shot_of(&mut pane, smaller.0, smaller.1);
+                bad.extend(violations(fixture, smaller, Theme::Dark, &resized));
+            }
             set_cell_override(None);
-        }
-        for close in [["e", "e"], ["e", "escape"]] {
-            let closed_again = shot(fixture.home, &close, size, Theme::Dark);
-            if closed_again
-                .metrics
-                .as_ref()
-                .and_then(|m| m.stack.as_ref())
-                .and_then(|s| s.open)
-                .is_some()
-            {
-                bad.push(redo(
-                    7,
-                    &what,
-                    0.,
-                    0.,
-                    &format!("{close:?} did not close the open card"),
-                ));
+            for close in [["e", "e"], ["e", "escape"]] {
+                let closed_again = shot(fixture.home, &close, size, Theme::Dark);
+                if closed_again
+                    .metrics
+                    .as_ref()
+                    .and_then(|m| m.stack.as_ref())
+                    .and_then(|s| s.open)
+                    .is_some()
+                {
+                    bad.push(redo(
+                        7,
+                        &what,
+                        0.,
+                        0.,
+                        &format!("{close:?} did not close the open card"),
+                    ));
+                }
             }
-        }
-        (bad, opened)
-    });
+            (bad, opened)
+        })
+        .collect();
     let opened: usize = results.iter().map(|r| r.1).sum();
     let bad: Vec<String> = results.into_iter().flat_map(|r| r.0).collect();
     eprintln!("pane contract: {opened} folded cards opened from the stack");
     assert!(
-        opened > 0,
+        !witness || opened > 0,
         "no fixture folded a card: the stack is untested"
     );
     assert!(
@@ -1132,29 +1078,11 @@ fn every_folded_card_opens_from_the_stack() {
     );
 }
 
-/// Rule 10: every registered card is drawn by some fixture at some size, so a new card cannot
-/// skip the contract.
-#[test]
-fn every_registered_card_is_drawn_by_a_fixture() {
-    let mut seen: Vec<&str> = vec![];
-    for fixture in &FIXTURES {
-        for size in SIZES {
-            let s = shot(fixture.home, fixture.keys, size, Theme::Dark);
-            if let Some(m) = &s.metrics {
-                seen.extend(m.cards.iter().map(|c| c.title));
-            }
-        }
-    }
-    let missing: Vec<_> = CARD_REGISTRY
-        .iter()
-        .filter(|c| !c.titles.iter().any(|t| seen.contains(t)))
-        .map(|c| c.titles[0])
-        .collect();
-    assert!(
-        missing.is_empty(),
-        "PANE_RULES #10: no fixture draws {missing:?}. REDO: the layout violates PANE_RULES #10"
-    );
-}
+#[path = "support/pane_stack_cases.rs"]
+mod pane_stack_cases;
+
+#[path = "support/goal_pane_contract.rs"]
+mod goal_pane_contract;
 
 /// Before/after pictures of every fixture: `CSR_PANE_SHOTS=<dir> CSR_PANE_TAG=before|after`.
 #[test]
@@ -1186,83 +1114,6 @@ fn pane_contract_pictures() {
             }
         }
     }
-}
-
-/// Rule 12: the session-mix donut and its verdict ride the parts bar's line. They add no row
-/// (the donut sits inside the gaps around the bar), show whenever the breakdown has parts, and
-/// stay hidden when it has none (the bar is the one "In use" part).
-#[test]
-fn the_session_mix_rides_the_bar_line_and_adds_no_row() {
-    let mut bad = vec![];
-    let (mut shown, mut hidden) = (0, 0);
-    for fixture in FIXTURES {
-        for size in SIZES {
-            let s = shot(fixture.home, fixture.keys, size, Theme::Dark);
-            let Some(d) = s.metrics.as_ref().and_then(|m| m.dash.as_ref()) else {
-                continue;
-            };
-            let Some((_, bar_y, _, bar_h)) = d.context_bar else {
-                continue;
-            };
-            let what = format!("{} {}x{}", fixture.name, size.0, size.1);
-            let breakdown = !d.segments.is_empty() && d.segments.iter().all(|s| s.name != "In use");
-            match (&d.mix, breakdown) {
-                (Some((verdict, shares, (_, cy, r))), true) => {
-                    shown += 1;
-                    // Tools or Context at half the session or more names it; else "mixed".
-                    let want = if shares[0] >= 0.5 {
-                        "tool-heavy"
-                    } else if shares[1] >= 0.5 {
-                        "context-heavy"
-                    } else {
-                        "mixed"
-                    };
-                    if verdict != want {
-                        bad.push(redo(
-                            12,
-                            &what,
-                            0.,
-                            0.,
-                            &format!("verdict {verdict:?} for shares {shares:?}, want {want:?}"),
-                        ));
-                    }
-                    let sum: f32 = shares.iter().sum();
-                    if (sum - 1.).abs() > 0.01 {
-                        bad.push(redo(12, &what, 0., 0., &format!("shares sum {sum}")));
-                    }
-                    // Inside the S1 gap above the bar and the S2 gap below it.
-                    if cy - r < bar_y - 4. - 0.01 || cy + r > bar_y + bar_h + 8. + 0.01 {
-                        bad.push(redo(
-                            12,
-                            &what,
-                            cy + r,
-                            bar_y + bar_h + 8.,
-                            "the donut leaves the bar's line",
-                        ));
-                    }
-                }
-                (None, false) => hidden += 1,
-                (Some(_), false) => {
-                    bad.push(redo(12, &what, 0., 0., "a mix drawn with no breakdown"))
-                }
-                (None, true) => {
-                    bad.push(redo(12, &what, 0., 0., "a breakdown with no mix verdict"))
-                }
-            }
-        }
-    }
-    eprintln!("pane contract: session mix shown {shown}, hidden {hidden}");
-    assert!(shown > 0, "no fixture drew the session mix");
-    assert!(
-        hidden > 0,
-        "no fixture drew a Context card without a breakdown"
-    );
-    assert!(
-        bad.is_empty(),
-        "{} violations:\n{}",
-        bad.len(),
-        bad.join("\n")
-    );
 }
 
 /// Rule 14: a new session's Context card tells what the session started with, from real data
@@ -1548,63 +1399,58 @@ fn frame_time_receipt() {
 /// Rule 9 for every kind the dreamer can write: each should-be label is drawn, whole, at every
 /// size in both themes (from the stack when its card folds there), and runs into nothing. The kinds
 /// come from the producer's own table, so a new kind is covered the day it is added.
-#[test]
-fn every_should_be_kind_is_drawn_whole_and_overlaps_nothing() {
+fn every_should_be_kind_is_drawn_whole_and_overlaps_nothing(raw: &str) {
     let mut bad = vec![];
     let mut checked = 0;
     let mut skipped = vec![];
-    let mut kinds: Vec<&str> = SHOULD_BE_KINDS.iter().map(|(raw, _)| *raw).collect();
-    kinds.push("an-unknown-kind");
-    for raw in kinds {
-        let label = SHOULD_BE_KINDS
-            .iter()
-            .find(|(r, _)| *r == raw)
-            .map_or("tool", |(_, l)| *l);
-        for (cols, rows, cell) in SIZES {
-            for theme in THEMES {
-                set_cell_override(Some(cell));
-                let (_home, paths) = should_be_home(&[raw]);
-                let mut pane = Pane::new(paths, &args("main", "sess-now", cols, rows));
-                pane.theme = theme;
-                pane.pixels = true;
-                pane.enable_cards();
-                let what = format!("kind {raw:?} {cols}x{rows} {theme:?}");
-                let drawn = |pane: &Pane| {
-                    pane.instrument_metrics
-                        .as_ref()
-                        .map(|m| m.text_runs.clone())
-                        .unwrap_or_default()
-                };
-                pane.frame(cols, rows, NOW);
-                if pane.placed.is_empty() {
-                    // A text-only size: the row is plain text, `kind: line`.
-                    set_cell_override(None);
-                    skipped.push(what);
-                    continue;
-                }
-                let mut runs = drawn(&pane);
-                bad.extend(overlaps(&runs, &what));
-                // Folded into the stack: open its cards in turn until the label shows.
-                let mut keys = ["e"].into_iter().chain(std::iter::repeat_n("n", 8));
-                while !runs.iter().any(|r| r.4 == label) {
-                    let Some(key) = keys.next() else { break };
-                    pane.key(key);
-                    pane.frame(cols, rows, NOW);
-                    runs = drawn(&pane);
-                    bad.extend(overlaps(&runs, &what));
-                }
+    let label = SHOULD_BE_KINDS
+        .iter()
+        .find(|(r, _)| *r == raw)
+        .map_or("tool", |(_, l)| *l);
+    for (cols, rows, cell) in SIZES {
+        for theme in THEMES {
+            set_cell_override(Some(cell));
+            let (_home, paths) = should_be_home(&[raw]);
+            let mut pane = Pane::new(paths, &args("main", "sess-now", cols, rows));
+            pane.theme = theme;
+            pane.pixels = true;
+            pane.enable_cards();
+            let what = format!("kind {raw:?} {cols}x{rows} {theme:?}");
+            let drawn = |pane: &Pane| {
+                pane.instrument_metrics
+                    .as_ref()
+                    .map(|m| m.text_runs.clone())
+                    .unwrap_or_default()
+            };
+            layout_frame(&mut pane, cols, rows);
+            if pane.placed.is_empty() {
+                // A text-only size: the row is plain text, `kind: line`.
                 set_cell_override(None);
-                // A size with no room for the card at all, open or folded, has no row to check.
-                if !runs.iter().any(|r| r.4.contains("Should be a skill")) {
-                    skipped.push(what);
-                    continue;
-                }
-                checked += 1;
-                if !runs.iter().any(|r| r.4 == label) {
-                    bad.push(format!(
-                        "PANE_RULES #9: {what}: the label {label:?} is never drawn whole"
-                    ));
-                }
+                skipped.push(what);
+                continue;
+            }
+            let mut runs = drawn(&pane);
+            bad.extend(overlaps(&runs, &what));
+            // Folded into the stack: open its cards in turn until the label shows.
+            let mut keys = ["e"].into_iter().chain(std::iter::repeat_n("n", 8));
+            while !runs.iter().any(|r| r.4 == label) {
+                let Some(key) = keys.next() else { break };
+                pane.key(key);
+                layout_frame(&mut pane, cols, rows);
+                runs = drawn(&pane);
+                bad.extend(overlaps(&runs, &what));
+            }
+            set_cell_override(None);
+            // A size with no room for the card at all, open or folded, has no row to check.
+            if !runs.iter().any(|r| r.4.contains("Should be a skill")) {
+                skipped.push(what);
+                continue;
+            }
+            checked += 1;
+            if !runs.iter().any(|r| r.4 == label) {
+                bad.push(format!(
+                    "PANE_RULES #9: {what}: the label {label:?} is never drawn whole"
+                ));
             }
         }
     }
@@ -1623,7 +1469,7 @@ fn every_should_be_kind_is_drawn_whole_and_overlaps_nothing() {
         "{skipped:?}"
     );
     assert!(
-        checked >= (SHOULD_BE_KINDS.len() + 1) * (SIZES.len() - 2) * THEMES.len(),
+        checked >= (SIZES.len() - 2) * THEMES.len(),
         "only {checked} frames checked"
     );
     assert!(

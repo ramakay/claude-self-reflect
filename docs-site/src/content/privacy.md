@@ -1,106 +1,94 @@
-# Check what leaves your machine and who pays
+# Privacy and remote calls
 
-Find the caller, the material it sends and the account it uses. Choose where to disable it.
+Search runs on your machine, and this page lists what crosses the network, who pays for it and how to stop it.
 
-**Works in** Claude Code and Codex for local search, agy for known or enrolled projects, and all three for Bridge delivery. Automatic briefings, nightly model threads and live companion looks are Claude Code only.
+## What stays on your machine
 
-## What stays on your machine?
+- **Search.** Import, indexing and search run on your machine. After the search models are on disk, they need no network. Your coding agent still talks to its own model. See [how we tested it](#/docs/privacy#how-we-tested-search-offline).
+- **Your history.** The database, the message index and the compressed transcript copies are local files. The MCP server speaks over stdio and opens no port.
+- **Bridge notes.** They sit in a local database. A note that reaches an agent is read by that agent's model.
+- **The briefing label.** A briefing that a model wrote starts with `[briefing: model-derived, trust=…]`: model output, with its trust level.
+- **The timing log.** It holds timing, counts, sizes and scores. For each prompt it keeps a character count and a salted hash, never the text. `CSR_NO_TIMING_DETAIL=1` turns off the prompt lines.
+- **The code map.** It stores facts about your repositories in the local database. `CSR_NO_CODEMAP=1` turns it off.
 
-The timing log holds timing, counts, sizes and scores. Each prompt detail holds only its character count and a salted 8-hex hash, never prompt text. The salt stays in a local `0600` file. At daemon startup, a one-time scrub removes prompt and old session-start previews from the current and rotated logs. For old prompt entries, the count and hash cover only the saved preview; if the salt is unusable, the scrub writes only the count. New prompt detail lines are omitted if the salt is unusable. Set `CSR_NO_TIMING_DETAIL=1` where Claude Code starts to turn off prompt detail lines; timing lines stay on.
+## What crosses the network
 
-| Component | Cloud? |
-|-----------|--------|
-| Conversation source | Local Claude Code logs, Codex rollouts or agy SQLite records |
-| Embeddings | Local, FastEmbed |
-| Vector search | Local HNSW or a memory-mapped USearch generation |
-| Storage | Local, SQLite |
-| MCP server | Local, stdio |
-| Bridge notes | Local SQLite. A note that reaches an agent is read by that agent's model |
+![The calls that leave your machine, grouped as once, on by default, and only if you turn them on, with the switch for each. Import, indexing and search stay local.](images/diagrams/network.svg)
 
-Your coding agents search locally. The engine records local telemetry. The documentation site separately embeds a GoatCounter page-view script. The table below identifies remote requests and their controls.
+Local search and memory hooks are on by default in all three agents. Recall and opening recaps add relevant stored text to your agent’s context without a separate model request. Confirmed edits are stored locally. Turn off Codex and agy memory with `csr-engine setup --host-memory off`.
 
-The code map stores repository metadata in SQLite. Its traversal guards avoid designated sensitive locations. `CSR_NO_CODEMAP=1` disables code mapping.
+## Who calls, and how to stop each one
 
-## Choose when setup activates integrations
+| Who asks | What is sent | To whom | Whose account | Default | Off switch |
+|---|---|---|---|---|---|
+| Installer | Release lookup and download request | GitHub, or your mirror | None | When you install online | Install from a file (`CSR_TARBALL`). For npm, `CSR_SKIP_BINARY_DOWNLOAD=1` |
+| Search models | Requests for model files: about 960 MB on a Mac with a supported GPU, about 360 MB elsewhere, more for other languages ([full table](#/docs/installation#what-the-first-run-downloads)) | Hugging Face | None | Once, at first run | `CSR_MESSAGE_PARTS=0` for the message search models. The small model is fetched once |
+| Session briefings and stories | Selected session material | Claude, through the `claude` command | Your Claude login or key | On, in Claude Code | `CSR_NO_AI_NARRATIVES=1` |
+| Checks on what you accepted | Conversation evidence | Claude | Your Claude login or key | On, in the daemon | `CSR_NO_RATIFICATION=1` |
+| Claude Code what-if | Session and prepared brief | Anthropic through Claude Code | Your Claude plan | On | Dreams in `/config` or `CSR_NO_DREAMING=1` |
+| Codex what-if | Scrubbed session text and earlier questions | OpenAI through Codex | Your ChatGPT plan | On | Dreams page, `csr-engine setup --what-if codex off`, or `CSR_NO_DREAMING=1` |
+| agy what-if | Scrubbed session text and earlier questions | Google through agy | Your Google plan | On | Dreams page, `csr-engine setup --what-if agy off`, or `CSR_NO_DREAMING=1` |
+| A dream that goes to your agent | The dream's question, title and text | That agent's model | That agent's account | On, with the Bridge; also with the next terminal message | `csr-engine setup --dreams-to-agent off`, the **Auto** switch on the Duck card, or `CSR_DUCK_AUTO_REVIEW=0` |
+| Judging an agent's reply to a dream you sent it | The dream and the agent's reply | [The Neon reader](#/docs/how-the-companion-thinks#the-neon-reader) if on, else your session's model | That reader's account | On with Dreams | `CSR_NO_DREAM_VERDICT=1` |
+| Codex compaction | A compact request. The note can include requests, rules, paused work, open steps, goals, files and commits | Codex’s model | Your Codex account | Ask needs the full Bridge Stop hook. Local or Bridge SessionStart can add a note | Run `csr-engine companion bridge codex-compact set off` first. It removes only Self-Reflect’s unchanged Auto line. New threads load the change. Then export `CSR_NO_CODEX_COMPACT=1` to stop notes too |
+| Facts added to "You should know", a part of Claude Code | Changed code, your rules and corrections, earlier lines | The model Claude Code uses for it | Your Claude account | On when "You should know" runs | `CSR_NO_YSK_BRIEF=1`. Turning Dreams off does not stop it |
+| agy usage meter | Usage and credit requests, about every 5 minutes. Signed out, it asks less often and never opens a sign-in page | agy account service | Your agy account | On when you have used agy, version 1.5.22 or later | `CSR_NO_AGY=1` |
+| Bridge notes | Notes, which can hold diffs, file contents and tool output | The receiving agent's vendor | The recipient's account | On, if you keep the setup default | `csr-engine companion bridge off`, or `CSR_NO_BRIDGE=1` |
+| Goals for the lead and the window last used | Up to four goals of the repository, and a pointer typed into an idle pane | That agent's model | That agent's account | On, with the Bridge | `CSR_GOAL_DELIVERY=0` |
+| Bridge wake for a note | A pointer typed into an idle pane | That agent's model | That agent's account | Only when you ask for it | Do not ask, or turn the Bridge off |
+| Nightly threads | Past sessions and plans | Claude, or your own `CSR_NIGHT_ACTOR_CMD` | Yours | Off | Leave `CSR_DREAM_THREADS` unset |
+| Dream strategy, backfill and journal report commands | Evidence or a headline prompt | Claude | Your Claude login or key | Only when you run them | `CSR_NO_AI_NARRATIVES=1` |
+| Batch narratives | Conversation material | Anthropic API | Your API key | Off without a key in the daemon's environment | Remove the key, or run `csr-engine daemon --no-ai` |
+| Neon reader | Scrubbed session text | Google Gemini through agy, plus readers you allow | Your agy account, or that reader's | Off | `csr-engine companion reader host`, or `CSR_NO_NEON=1` |
+| Gemma model | Request for model files | Hugging Face | None | Off | Leave `CSR_GEMMA_DIMS` unset |
+| Claude limits meter | Your login token and a usage request | Anthropic | Your Claude account | Off until you say yes (macOS) | `CSR_NO_CLAUDE_QUOTA=1` |
+| API cost and balance meters | Cost, limit and billing requests | Anthropic Admin API or Console | Your admin key or Console cookie | Off until you add one | `CSR_ADMIN_COST=off`, `CSR_CONSOLE_BALANCE=off` |
+| API setup and dry runs | A key check, a 1-token call, and prompt text for counting | Anthropic API | Your API key | Only when you run them | Do not run them |
+| Worker runs | The brief and the worker's session | The lane's vendor | The lane's account or key | Only when you run a lane | Do not run it |
+| Backup shipping | Verified snapshot files | Where your command sends them | Your credentials | Off | Remove `ship_command` |
+| Remote builds | Worktree files, git pushes and build commands | Your builder host | Your SSH credentials | Only when you run them | Do not run them |
+| These docs pages | A page view from your browser | GoatCounter | None | When the page loads | Block the counter in your browser |
 
-The installer can download the binary without activation. `CSR_AUTO_SETUP=1` requests unattended setup. An npm upgrade on macOS can restart an already-loaded daemon. See [Installation](#/docs/installation) for `CSR_SKIP_SETUP` and first-run behavior.
+- The Neon reader takes other readers only after you run `csr-engine companion reader allow`. `csr-engine companion reader clear-failover` removes them.
+- A `claude` call inherits the environment of the process that starts it. An API key, a credential helper or a cloud provider setting there decides which account pays.
+- A lane's own `resolve` and gate commands run what you wrote in them.
+- Setup runs `claude plugin` and `claude mcp`. What Claude Code sends by itself is outside Self-Reflect.
+- A running process keeps its environment. After you change a variable for the daemon, restart it. On macOS, `csr-engine setup` does that. [Configuration](#/docs/configuration) shows where each variable goes.
 
-## Which caller sends data, who pays and how do I stop it?
+## How we tested search offline
 
-| Caller | What is sent | Recipient | Credential or payer | When enabled | How to stop it | Source receipt |
-|---|---|---|---|---|---|---|
-| Installer | Release metadata and binary download request | GitHub or configured release mirror | No model account | During online installation | Supply local tarball and checksums | `scripts/install.sh:11–29` |
-| Embedding model | Model artifact request on cache miss | Hugging Face model host | No model inference charge | On first model load | Use a populated local cache | `embeddings/mod.rs:220–257` |
-| Session briefing | Selected project episodes | Claude via headless CLI | CLI login or inherited provider credentials | Eligible Claude Code SessionStart | `CSR_NO_AI_NARRATIVES=1` | `hooks/session_briefing.rs:32–43` |
-| Narratives and session stories | Selected session material or summary | Claude via headless CLI | CLI login or inherited credentials | Eligible sessions. Compaction rewrites require opt-in | `CSR_NO_AI_NARRATIVES=1` | `narrative.rs:12–44, hooks/session_end.rs:114` |
-| Ratification | Eligible conversation evidence | Claude via headless CLI | CLI credentials | Eligible daemon queue, paced | `CSR_NO_RATIFICATION=1` or `CSR_NO_AI_NARRATIVES=1` | `daemon/ratification.rs:34–38, daemon/ratification_pace.rs:86` |
-| Nightly model threads | Eligible episodes and planning evidence | Claude via headless CLI | CLI login or inherited credentials | Claude Code only, opt in | Leave `CSR_DREAM_THREADS` unset or disable dreaming | `dream/threads.rs:120–159` |
-| Strategy, backfill and journal report | Candidate evidence or headline prompt | Claude via headless CLI | CLI credentials | Invoked by command | Skip model stage or set `CSR_NO_AI_NARRATIVES=1` | `dream/threads.rs:120, narrative.rs:12` |
-| Batch narrator | Conversation material in a batch | Anthropic API | Configured API key | With usable key and batching enabled | Remove key from daemon and MCP server. `daemon --no-ai` disables daemon batching | `daemon/mod.rs:364–388` |
-| Live what-if look | Session fork and prepared brief | Host model via Claude Code | Host session account | Claude Code only, enabled with companion unless disabled | Dreams off in `/config` or `CSR_NO_DREAMING=1` in host | `companion/app/dreamer/look.rs:371–418,610` |
-| Neon reader | Scrubbed evidence packet | Google Gemini via agy | Configured agy account | Opt in | Set `CSR_NO_NEON=1` or select `companion reader host` | `companion/neon/mod.rs:14–37` |
-| Bridge delivery | Addressed notes, including permitted excerpts, diffs and tool output | Receiving Claude Code, Codex or agy model provider | Recipient session credentials | First setup defaults on for disclosed vendors. Prior refusal persists | `CSR_NO_BRIDGE=1` or `companion bridge off` | `setup_consent.rs:417,497–502, bridge/claude.rs:8` |
-| Managed native workers | Kickoff, brief and worker session context | Selected native CLI provider | Selected worker account | Explicit lane run | Skip the lane run | `bridge/launch.rs:783–804` |
-| API workers and sizing | Brief and kickoff. Dry sizing sends prompt text for token counting | Anthropic API | Lane API key. Token counting is free | Explicit API lane run or dry sizing | Skip API lane and remote sizing | `bridge/api_lane.rs:1, bridge/dry_run.rs:17–38` |
-| API limits probe | Credential check with a fixed greeting, then a one-output-token limits probe | Anthropic count_tokens and Messages APIs | Configured API key | Explicit API setup | Skip the probe | `companion/api_setup.rs:130–133,288–291`, `bridge/api_limits.rs:87–89` |
-| Claude limits | OAuth credential and usage request | Anthropic usage endpoint | Authorized macOS login for the account lookup | Opt in | `CSR_NO_CLAUDE_QUOTA=1` | `companion/claude_quota.rs:13–38` |
-| agy usage and credits | Usage and credits requests | agy account service | Logged-in agy account | When installed and signed in | `CSR_NO_AGY=1` | `companion/agy.rs:33–38,277` |
-| Organization cost and limits | Organization cost and spend-limit requests | Anthropic Admin API | Configured admin key | With authorized key | `CSR_ADMIN_COST=off` | `companion/admin_cost.rs:31–32,517–519` |
-| Console balance | Organization and billing requests | Anthropic Console | Configured Console session cookie | Opt in through API setup | `CSR_CONSOLE_BALANCE=off` | `companion/console_balance.rs:32–35,237,439–441` |
-| Backup shipping | Verified snapshot files given to configured command | Destination chosen by operator | Operator’s transport credentials | Only with a shipping command | Remove `ship_command` | `nightly_backup/mod.rs:32–59,221–224` |
-| Remote builder and recipe | Selected worktree files, build commands and artifact requests | Configured builder host | Operator’s SSH credentials | Explicit remote build, commit or recipe | Skip those commands | `bridge/builder.rs:26,283–296`, `bridge/gates.rs:46`, `bridge/recipe.rs:154` |
-| Docs page views | Page-view request from browser | GoatCounter | Site counter, no model account | On docs pages when script loads | Block the counter in the browser | `docs-site/index.html:22–24` |
+On December 24, 2026 we ran the 10.1.6 build with default settings inside a macOS sandbox that refuses every network connection. There, `curl` failed. Self-Reflect imported 26 sessions, built its index and put the right passage first for two reworded questions. The models were already on the disk.
 
-Headless CLI calls inherit their process environment. Depending on the caller, a configured API key, credential helper or cloud-provider setting can determine which account pays. Inspect the credentials of the daemon, host or worker that starts the call.
+## What is removed before storage
 
-Changing a daemon setting requires updating its environment. See [The Bridge](#/docs/bridge) for vendor consent and [Installation](#/docs/installation) for setup and removal.
+- Known kinds of secrets are replaced with markers. `CSR_NO_SECRET_SCRUB=1` turns this off.
+- Complete `<private>...</private>` spans stay out. A span split across two transcript records can leave text visible.
+- The message index holds session text, tool calls and tool output, redacted by the same rules. A conversation that leaves the database leaves this index on its next pass.
 
-## Check live companion looks
+## Files on your disk
 
-**Works in** Claude Code for automatic live looks.
+Self-Reflect keeps its data in `~/.claude-self-reflect/`. The transcript copies are in `mirror/`, with folders at `0700` and files at `0600`. The Companion's folders use the same modes. `CSR_NO_MIRROR=1` stops new copies. Your source transcripts are only read.
 
-With Dreams enabled, the companion can ask the host model a question about the current session. The first scheduled look can run after six main-session steps in a new chapter. A finished background agent can also trigger a look. An open note, an unattended session, a spent chapter or the budget can hold it back.
+## The local journal
 
-The host reader sees the conversation and a brief containing selected files, changes, corrections and previous dreams. The optional Neon reader receives a prepared evidence packet through agy. The dream log keeps the brief. A compaction can discard the answer after the model has spent tokens.
+The daemon serves a journal to your machine only, at `http://127.0.0.1:7373/`. It takes a free port if 7373 is busy. `CSR_JOURNAL_PORT` sets the port, and `CSR_NO_JOURNAL_SERVER=1` turns the server off. Changes need a CSRF token.
 
-The host budget estimates the next look from the last look or step. Without a Neon seat, its allowance is one token per ten Claude tokens spent in the session. A request has no token ceiling and can exceed that estimate. The next look waits for the share to recover. A failed fork is charged at its estimated usage.
+- **Home:** the week's dreams.
+- **`/board`** shows open items. **`/corrections`** shows your corrections over time.
+- **`/dream/{id}`** shows the code before and after.
+- You can resolve or dismiss a git-check dream there.
+- **`/api/dreams`** and **`/healthz`** serve scripts.
 
-Turn Dreams off in `/config` to stop new companion looks. A look already running can finish. Set `CSR_NO_DREAMING=1` before starting Claude Code to stop looks in that host. To stop the daemon’s dream cycle too, run setup with the variable set so the managed daemon inherits it. `CSR_NO_AI_NARRATIVES=1` controls host CLI narrative calls separately.
+## Remove your data
 
-The **You should know** plugin can receive selected prior-session facts on its proposal request. Turning Dreams off in `/config` or setting `CSR_NO_DREAMING=1` leaves those additions enabled. Only `CSR_NO_YSK_BRIEF=1` stops them.
+A plain uninstall keeps your database and transcript copies, and deletes the downloaded models. `--purge` deletes everything in `~/.claude-self-reflect/` except the transcript mirror: database, message index, Bridge notes, settings and backups. `--purge-mirror` includes `--purge` and deletes the mirror too. The mirror can hold the only copy of a deleted transcript.
 
-## Inspect the mirror before removing data
-
-Preview removal before deleting anything. The database contains imported work and saved reflections. The mirror may hold the last copy of a transcript. Standard removal retains both. Purging the data directory and purging the mirror are separate choices.
 ```bash
 csr-engine uninstall --dry-run
 ```
 
-The importer leaves source conversations in place. `--purge` removes the database and its indexed fallback. `--purge-mirror` also removes the retained transcript copy. [Preview the exact removal level](#/docs/installation#preview-removal).
-
-## Check how private text is handled
-
-- The MCP server speaks stdio and opens no port
-- The journal binds to loopback. It defaults to port 7373 and can select another port. `CSR_JOURNAL_PORT` sets the port and `CSR_NO_JOURNAL_SERVER=1` disables the server.
-- No code execution from search results
-- Read-only access to conversations
-- The scrubber replaces recognized credential patterns with markers. `CSR_NO_SECRET_SCRUB=1` disables it.
-- The scrubber removes recognized, complete `<private>...</private>` spans within processed text.
-- The transcript mirror (scrubbed, compressed copies of your transcripts) lives under `~/.claude-self-reflect/mirror/` with directories at `0700` and files at `0600`. `CSR_NO_MIRROR=1` turns it off
-- Bridge notes are stored in a local database. Disabling the Bridge retains it. Retained snapshots and configured exports can contain earlier copies.
-
-A private span split across mirror records can leave text visible. The companion’s own data directories use `0700` permissions and its files use `0600`. The loopback journal requires a CSRF token for POST requests.
-
-## Inspect the local journal
-
-Open `http://127.0.0.1:7373/` if the journal is using its default port. Check the configured port if it is serving elsewhere.
-
-- **Home:** the week's dreams.
-- **`/board`:** open items at a glance. **`/corrections`:** your corrections over time.
-- **`/dream/{id}`:** the code's shape before and after, as an AST diff.
-- **Act in the browser:** resolve or dismiss a git-check dream.
-- **Scripting:** `/api/dreams` (JSON) and `/healthz`.
+See [preview removal](#/docs/installation#preview-removal) before you apply it.
 
 ## Where to go next
 
-- [Choose install settings](#/docs/installation) to review consent and daemon settings before activating a caller.
+- [Choose install settings](#/docs/installation) before you turn on a caller.

@@ -188,6 +188,59 @@ fn milestone_t2_3_score_splits_7d_30d_by_reader_and_groups_rejections() {
 }
 
 #[test]
+fn routed_dreams_keep_the_reader_separate_from_the_judge() {
+    let rows = [
+        dream("legacy", 1., None),
+        dream("host", 2., Some("host")),
+        dream("claude", 2., Some("claude")),
+        dream("sol", 1., Some("codex-sol")),
+        json!({
+            "kind": "batch", "at": NOW - 8. * DAY, "reader": "agy-claude",
+            "dreams": [{"id": "agy-c"}, {"id": "agy-g", "reader": "agy-gpt"}],
+        }),
+        dream("unknown", 1., Some("other\u{1b}[2J")),
+        json!({"kind": "dream", "id": "invalid", "at": NOW - DAY, "reader": false}),
+        verdict("sol", "claude", "built", 1., "", false),
+        verdict("agy-c", "codex", "partial", 1., "", false),
+        verdict("agy-g", "claude", "queued", 1., "", false),
+    ];
+    let (dreams, answers) = split(&rows);
+    let scored = all(&dreams, &answers, NOW);
+    let summaries: Vec<_> = scored
+        .iter()
+        .map(|s| {
+            (
+                s.reader.as_str(),
+                s.days,
+                s.offered,
+                s.built,
+                s.partial,
+                s.queued,
+            )
+        })
+        .collect();
+    assert_eq!(
+        summaries,
+        [
+            ("Neon", 7, 0, 0, 0, 0),
+            ("Neon", 30, 0, 0, 0, 0),
+            ("Claude", 7, 3, 0, 0, 0),
+            ("Claude", 30, 3, 0, 0, 0),
+            ("Codex Sol", 7, 1, 1, 0, 0),
+            ("Codex Sol", 30, 1, 1, 0, 0),
+            ("Claude via AGY", 7, 0, 0, 0, 0),
+            ("Claude via AGY", 30, 1, 0, 1, 0),
+            ("GPT via AGY", 7, 0, 0, 0, 0),
+            ("GPT via AGY", 30, 1, 0, 0, 1),
+            ("Unknown reader", 7, 2, 0, 0, 0),
+            ("Unknown reader", 30, 2, 0, 0, 0),
+        ]
+    );
+    let old = [dream("expired-sol", 31., Some("codex-sol"))];
+    assert_eq!(all(&old, &[], NOW).len(), 4);
+}
+
+#[test]
 fn no_answers_says_so_and_never_a_rate() {
     let none = score(&[], &[], NOW, Reader::Neon, 7);
     assert_eq!(learn_line(&none), "Neon 7d: no answers yet");

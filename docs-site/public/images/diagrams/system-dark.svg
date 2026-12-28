@@ -1,0 +1,71 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 896" width="960" height="896" role="img" aria-labelledby="t d">
+<title id="t">How Self-Reflect fits together</title>
+<desc id="d">Claude Code, Codex and agy write transcripts. One binary, csr-engine, imports them, indexes them on your machine and answers the agents from one local store. Across the machine line: each agent's own model, and the one-time search model download.</desc>
+<defs><filter id="raise" filterUnits="userSpaceOnUse" x="0" y="0" width="960" height="896" color-interpolation-filters="sRGB"><feDropShadow in="SourceGraphic" dx="5" dy="5" stdDeviation="6" flood-color="#080706" flood-opacity="0.75" result="a"/><feDropShadow in="SourceGraphic" dx="-5" dy="-5" stdDeviation="5" flood-color="#4A4640" flood-opacity="0.75" result="b"/><feMerge><feMergeNode in="b"/><feMergeNode in="a"/><feMergeNode in="SourceGraphic"/></feMerge></filter><filter id="sink" filterUnits="userSpaceOnUse" x="0" y="0" width="960" height="896" color-interpolation-filters="sRGB"><feFlood flood-color="#080706" flood-opacity="0.85"/><feComposite in2="SourceAlpha" operator="out"/><feOffset dx="4" dy="4"/><feGaussianBlur stdDeviation="4"/><feComposite in2="SourceAlpha" operator="in" result="a"/><feFlood flood-color="#4A4640" flood-opacity="0.75"/><feComposite in2="SourceAlpha" operator="out"/><feOffset dx="-4" dy="-4"/><feGaussianBlur stdDeviation="4"/><feComposite in2="SourceAlpha" operator="in" result="b"/><feMerge><feMergeNode in="SourceGraphic"/><feMergeNode in="a"/><feMergeNode in="b"/></feMerge></filter><linearGradient id="lit" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#FF9060"/><stop offset="1" stop-color="#FE6E3E"/></linearGradient></defs>
+<rect x="56" y="56" width="652" height="90" rx="20" fill="#262421" filter="url(#raise)"/>
+<rect x="732" y="56" width="204" height="90" rx="20" fill="#262421" filter="url(#raise)"/>
+<rect x="24" y="190" width="912" height="686" rx="26" fill="none" stroke="#857F75" stroke-width="1.5"/>
+<rect x="56" y="250" width="212" height="82" rx="20" fill="#262421" filter="url(#raise)"/>
+<rect x="292" y="250" width="212" height="82" rx="20" fill="#262421" filter="url(#raise)"/>
+<rect x="528" y="250" width="212" height="82" rx="20" fill="#262421" filter="url(#raise)"/>
+<rect x="44" y="414" width="872" height="278" rx="26" fill="#1B1A18" filter="url(#sink)"/>
+<rect x="68" y="482" width="194" height="82" rx="18" fill="#262421" filter="url(#raise)"/>
+<rect x="278" y="482" width="194" height="82" rx="18" fill="#262421" filter="url(#raise)"/>
+<rect x="488" y="482" width="194" height="82" rx="18" fill="#262421" filter="url(#raise)"/>
+<rect x="698" y="482" width="194" height="82" rx="18" fill="#262421" filter="url(#raise)"/>
+<rect x="68" y="582" width="194" height="82" rx="18" fill="url(#lit)" filter="url(#raise)"/>
+<rect x="278" y="582" width="194" height="82" rx="18" fill="#262421" filter="url(#raise)"/>
+<rect x="488" y="582" width="194" height="82" rx="18" fill="#262421" filter="url(#raise)"/>
+<rect x="698" y="582" width="194" height="82" rx="18" fill="#262421" filter="url(#raise)"/>
+<rect x="150" y="724" width="660" height="128" rx="24" fill="#262421" filter="url(#raise)"/>
+<rect x="170" y="782" width="200" height="52" rx="18" fill="#1B1A18" filter="url(#sink)"/>
+<rect x="380" y="782" width="200" height="52" rx="18" fill="#1B1A18" filter="url(#sink)"/>
+<rect x="590" y="782" width="200" height="52" rx="18" fill="#1B1A18" filter="url(#sink)"/>
+<path d="M834 146L834 408" fill="none" stroke="#857F75" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="1 8"/><path d="M828 402L834 408L840 402" fill="none" stroke="#857F75" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><circle cx="834" cy="146" r="3.5" fill="#857F75"/>
+<path d="M576 332L576 408" fill="none" stroke="#857F75" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><path d="M570 402L576 408L582 402" fill="none" stroke="#857F75" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><circle cx="576" cy="332" r="3.5" fill="#857F75"/>
+<path d="M340 332L340 408" fill="none" stroke="#857F75" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><path d="M334 402L340 408L346 402" fill="none" stroke="#857F75" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><circle cx="340" cy="332" r="3.5" fill="#857F75"/>
+<path d="M104 332L104 408" fill="none" stroke="#857F75" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><path d="M98 402L104 408L110 402" fill="none" stroke="#857F75" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><circle cx="104" cy="332" r="3.5" fill="#857F75"/>
+<path d="M696 250L696 146" fill="none" stroke="#857F75" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="1 8"/><path d="M702 152L696 146L690 152" fill="none" stroke="#857F75" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><circle cx="696" cy="250" r="3.5" fill="#857F75"/>
+<path d="M460 250L460 146" fill="none" stroke="#857F75" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="1 8"/><path d="M466 152L460 146L454 152" fill="none" stroke="#857F75" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><circle cx="460" cy="250" r="3.5" fill="#857F75"/>
+<path d="M224 250L224 146" fill="none" stroke="#857F75" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="1 8"/><path d="M230 152L224 146L218 152" fill="none" stroke="#857F75" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><circle cx="224" cy="250" r="3.5" fill="#857F75"/>
+<path d="M220 414L220 340" fill="none" stroke="#FE6E3E" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"/><path d="M226 346L220 340L214 346" fill="none" stroke="#FE6E3E" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"/><circle cx="220" cy="414" r="4.5" fill="#FE6E3E"/>
+<path d="M456 414L456 340" fill="none" stroke="#FE6E3E" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"/><path d="M462 346L456 340L450 346" fill="none" stroke="#FE6E3E" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"/><circle cx="456" cy="414" r="4.5" fill="#FE6E3E"/>
+<path d="M692 414L692 340" fill="none" stroke="#FE6E3E" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"/><path d="M698 346L692 340L686 346" fill="none" stroke="#FE6E3E" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"/><circle cx="692" cy="414" r="4.5" fill="#FE6E3E"/>
+<path d="M480 724L480 697" fill="none" stroke="#FE6E3E" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"/><path d="M486 703L480 697L474 703" fill="none" stroke="#FE6E3E" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"/><circle cx="480" cy="724" r="4.5" fill="#FE6E3E"/>
+<text x="40" y="36.4" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="18" font-weight="640" fill="#C3BFB7" text-anchor="start">Network</text>
+<text x="382" y="94.3" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="21" font-weight="640" fill="#F0EFEB" text-anchor="middle">Each agent's own model</text>
+<text x="382" y="120.9" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="18" font-weight="400" fill="#C3BFB7" text-anchor="middle">Briefings and some cards ask it too</text>
+<text x="834" y="90" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="20" font-weight="640" fill="#F0EFEB" text-anchor="middle">Model download</text>
+<text x="834" y="122.4" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="18" font-weight="400" fill="#C3BFB7" text-anchor="middle">Hugging Face, once</text>
+<text x="48" y="220" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="20" font-weight="640" fill="#F0EFEB" text-anchor="start">Your machine</text>
+<text x="162" y="284.3" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="21" font-weight="640" fill="#F0EFEB" text-anchor="middle">Claude Code</text>
+<text x="162" y="310.9" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="18" font-weight="400" fill="#C3BFB7" text-anchor="middle">writes transcripts</text>
+<text x="398" y="284.3" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="21" font-weight="640" fill="#F0EFEB" text-anchor="middle">Codex</text>
+<text x="398" y="310.9" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="18" font-weight="400" fill="#C3BFB7" text-anchor="middle">writes transcripts</text>
+<text x="634" y="284.3" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="21" font-weight="640" fill="#F0EFEB" text-anchor="middle">agy</text>
+<text x="634" y="310.9" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="18" font-weight="400" fill="#C3BFB7" text-anchor="middle">writes transcripts</text>
+<text x="116" y="378.4" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="18" font-weight="400" fill="#C3BFB7" text-anchor="start">transcripts</text>
+<text x="444" y="378.4" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="18" font-weight="640" fill="#FF9060" text-anchor="end">answers</text>
+<text x="72" y="453.6" font-family='ui-monospace, Menlo, monospace' font-size="22" font-weight="700" fill="#F0EFEB" text-anchor="start">csr-engine</text>
+<text x="232" y="452.4" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="18" font-weight="400" fill="#C3BFB7" text-anchor="start">one binary</text>
+<text x="165" y="516" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="20" font-weight="640" fill="#F0EFEB" text-anchor="middle">Import</text>
+<text x="165" y="542.4" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="18" font-weight="400" fill="#C3BFB7" text-anchor="middle">scrubs secrets</text>
+<text x="375" y="516" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="20" font-weight="640" fill="#F0EFEB" text-anchor="middle">Message index</text>
+<text x="375" y="542.4" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="18" font-weight="400" fill="#C3BFB7" text-anchor="middle">words and meaning</text>
+<text x="585" y="516" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="20" font-weight="640" fill="#F0EFEB" text-anchor="middle">Chunk index</text>
+<text x="585" y="542.4" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="18" font-weight="400" fill="#C3BFB7" text-anchor="middle">older search, hooks</text>
+<text x="795" y="516" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="20" font-weight="640" fill="#F0EFEB" text-anchor="middle">Git check</text>
+<text x="795" y="542.4" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="18" font-weight="400" fill="#C3BFB7" text-anchor="middle">checks your code</text>
+<text x="165" y="616" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="20" font-weight="640" fill="#1B231F" text-anchor="middle">Search server</text>
+<text x="165" y="642.4" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="18" font-weight="400" fill="#1B231F" text-anchor="middle">answers the agents</text>
+<text x="375" y="616" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="20" font-weight="640" fill="#F0EFEB" text-anchor="middle">Hooks</text>
+<text x="375" y="642.4" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="18" font-weight="400" fill="#C3BFB7" text-anchor="middle">recap and recall</text>
+<text x="585" y="616" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="20" font-weight="640" fill="#F0EFEB" text-anchor="middle">Companion</text>
+<text x="585" y="642.4" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="18" font-weight="400" fill="#C3BFB7" text-anchor="middle">the side panel</text>
+<text x="795" y="616" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="20" font-weight="640" fill="#F0EFEB" text-anchor="middle">Bridge</text>
+<text x="795" y="642.4" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="18" font-weight="400" fill="#C3BFB7" text-anchor="middle">agent to agent</text>
+<text x="480" y="759.6" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="22" font-weight="640" fill="#F0EFEB" text-anchor="middle">One local store</text>
+<text x="270" y="813.4" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="18" font-weight="400" fill="#C3BFB7" text-anchor="middle">Database</text>
+<text x="480" y="813.4" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="18" font-weight="400" fill="#C3BFB7" text-anchor="middle">Search indexes</text>
+<text x="690" y="813.4" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="18" font-weight="400" fill="#C3BFB7" text-anchor="middle">Transcript copies</text>
+</svg>

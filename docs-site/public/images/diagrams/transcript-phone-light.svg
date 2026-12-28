@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 360 990" width="360" height="990" role="img" aria-labelledby="t d">
+<title id="t">The life of a transcript</title>
+<desc id="d">The agent writes a live file. Self-Reflect keeps a scrubbed, compressed copy and indexes the turns. When the live file is gone, the turn is read back from the copy. Codex and agy copies are trimmed to text, tool calls and tool results.</desc>
+<defs><filter id="raise" filterUnits="userSpaceOnUse" x="0" y="0" width="360" height="990" color-interpolation-filters="sRGB"><feDropShadow in="SourceGraphic" dx="4" dy="4" stdDeviation="5" flood-color="#A29D94" flood-opacity="0.42" result="a"/><feDropShadow in="SourceGraphic" dx="-4" dy="-4" stdDeviation="4" flood-color="#FFFFFF" flood-opacity="0.9" result="b"/><feMerge><feMergeNode in="b"/><feMergeNode in="a"/><feMergeNode in="SourceGraphic"/></feMerge></filter><filter id="sink" filterUnits="userSpaceOnUse" x="0" y="0" width="360" height="990" color-interpolation-filters="sRGB"><feFlood flood-color="#A29D94" flood-opacity="0.52"/><feComposite in2="SourceAlpha" operator="out"/><feOffset dx="4" dy="4"/><feGaussianBlur stdDeviation="4"/><feComposite in2="SourceAlpha" operator="in" result="a"/><feFlood flood-color="#FFFFFF" flood-opacity="0.9"/><feComposite in2="SourceAlpha" operator="out"/><feOffset dx="-4" dy="-4"/><feGaussianBlur stdDeviation="4"/><feComposite in2="SourceAlpha" operator="in" result="b"/><feMerge><feMergeNode in="SourceGraphic"/><feMergeNode in="a"/><feMergeNode in="b"/></feMerge></filter><linearGradient id="lit" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#FF9060"/><stop offset="1" stop-color="#FE6E3E"/></linearGradient></defs>
+<rect x="60" y="52" width="260" height="76" rx="20" fill="#F0EFEB" filter="url(#raise)"/>
+<rect x="60" y="164" width="260" height="112" rx="22" fill="#F0EFEB" filter="url(#raise)"/>
+<rect x="60" y="320" width="124" height="60" rx="20" fill="#F0EFEB" filter="url(#raise)"/>
+<rect x="196" y="320" width="124" height="60" rx="20" fill="#F0EFEB" filter="url(#raise)"/>
+<rect x="60" y="442" width="260" height="76" rx="20" fill="none" stroke="#8B877F" stroke-width="1.5" stroke-dasharray="2 7" stroke-linecap="round"/>
+<rect x="60" y="548" width="260" height="62" rx="20" fill="#E1DFDA" filter="url(#sink)"/>
+<rect x="60" y="648" width="260" height="80" rx="20" fill="url(#lit)" filter="url(#raise)"/>
+<rect x="20" y="790" width="320" height="72" rx="20" fill="#E1DFDA" filter="url(#sink)"/>
+<rect x="20" y="876" width="320" height="92" rx="20" fill="#E1DFDA" filter="url(#sink)"/>
+<path d="M122 302L252 302Q258 302 258 308L258 314" fill="none" stroke="#8B877F" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><path d="M252 308L258 314L264 308" fill="none" stroke="#8B877F" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M60 90L40 90Q28 90 28 102L28 290Q28 302 40 302L116 302Q122 302 122 308L122 314" fill="none" stroke="#8B877F" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><path d="M116 308L122 314L128 308" fill="none" stroke="#8B877F" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><circle cx="60" cy="90" r="3.5" fill="#8B877F"/>
+<path d="M190 128L190 158" fill="none" stroke="#FE6E3E" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"/><path d="M184 152L190 158L196 152" fill="none" stroke="#FE6E3E" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"/><circle cx="190" cy="128" r="4.5" fill="#FE6E3E"/>
+<path d="M320 225L330 225Q340 225 340 235L340 572Q340 579 333 579L326 579" fill="none" stroke="#FE6E3E" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"/><path d="M332 573L326 579L332 585" fill="none" stroke="#FE6E3E" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M190 610L190 642" fill="none" stroke="#FE6E3E" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"/><path d="M184 636L190 642L196 636" fill="none" stroke="#FE6E3E" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="20" y="32.4" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="18" font-weight="640" fill="#1B231F" text-anchor="start">While you work</text>
+<text x="190" y="84.6" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="17" font-weight="640" fill="#1B231F" text-anchor="middle">Live file</text>
+<text x="190" y="106" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="15" font-weight="400" fill="#4C4F4A" text-anchor="middle">the agent writes it</text>
+<text x="190" y="193.6" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="17" font-weight="640" fill="#1B231F" text-anchor="middle">Scrubbed copy</text>
+<text x="190" y="220" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="15" font-weight="400" fill="#4C4F4A" text-anchor="middle">secrets and &lt;private&gt; removed</text>
+<text x="190" y="241" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="15" font-weight="400" fill="#4C4F4A" text-anchor="middle">compressed, images cut out</text>
+<text x="122" y="344.4" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="16" font-weight="640" fill="#1B231F" text-anchor="middle">Message</text>
+<text x="122" y="365.2" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="16" font-weight="640" fill="#1B231F" text-anchor="middle">index</text>
+<text x="258" y="354.8" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="16" font-weight="640" fill="#1B231F" text-anchor="middle">Chunk index</text>
+<text x="20" y="422.4" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="18" font-weight="640" fill="#1B231F" text-anchor="start">Later</text>
+<text x="190" y="468.6" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="17" font-weight="640" fill="#4C4F4A" text-anchor="middle">File is gone</text>
+<text x="190" y="496" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="15" font-weight="400" fill="#4C4F4A" text-anchor="middle">deleted by the agent's app</text>
+<text x="190" y="584.1" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="17" font-weight="640" fill="#1B231F" text-anchor="middle">The copy stays</text>
+<text x="190" y="678.4" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="18" font-weight="640" fill="#1B231F" text-anchor="middle">Turn read back</text>
+<text x="190" y="708" font-family='ui-monospace, Menlo, monospace' font-size="15" font-weight="400" fill="#1B231F" text-anchor="middle">csr_transcript</text>
+<text x="20" y="769.6" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="17" font-weight="640" fill="#1B231F" text-anchor="start">What the scrubbed copy holds</text>
+<text x="180" y="820.6" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="17" font-weight="640" fill="#1B231F" text-anchor="middle">Claude Code</text>
+<text x="180" y="842" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="15" font-weight="400" fill="#4C4F4A" text-anchor="middle">every line is copied</text>
+<text x="180" y="916.6" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="17" font-weight="640" fill="#1B231F" text-anchor="middle">Codex and agy</text>
+<text x="180" y="938" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="15" font-weight="400" fill="#4C4F4A" text-anchor="middle">trimmed: text, tool calls, results</text>
+</svg>

@@ -21,7 +21,7 @@ use crate::setup::{self, CodexMcpOutcome};
 /// MCP server name CSR registers in Codex.
 pub const MCP_SERVER_NAME: &str = "claude-self-reflect";
 
-/// Exact 3 bridge tools pre-approved in Codex and agy. Never add write/admin
+/// Exact 3 bridge tools pre-approved in Codex. Never add write/admin
 /// tools such as `store_reflection`, `csr_resolve`, `csr_bridge_take_lead`, or
 /// `csr_bridge_mute`.
 pub const BRIDGE_APPROVED_TOOLS: [&str; 3] =
@@ -149,6 +149,15 @@ fn tools_are_bare(entry: &serde_json::Value) -> bool {
 }
 
 pub(super) fn write_atomic_preserving_mode(real: &Path, body: &str) -> Result<()> {
+    write_atomic_if(real, body, || Ok(true))?;
+    Ok(())
+}
+
+pub(super) fn write_atomic_if(
+    real: &Path,
+    body: &str,
+    can_replace: impl FnOnce() -> std::io::Result<bool>,
+) -> Result<bool> {
     let name = real
         .file_name()
         .and_then(|n| n.to_str())
@@ -190,12 +199,20 @@ pub(super) fn write_atomic_preserving_mode(real: &Path, body: &str) -> Result<()
                     return Err(err)
                         .with_context(|| format!("writing temp config {}", tmp.display()));
                 }
-                if let Err(err) = std::fs::rename(&tmp, real) {
+                match can_replace() {
+                    Ok(true) => {}
+                    other => {
+                        let _ = std::fs::remove_file(&tmp);
+                        return other
+                            .with_context(|| format!("checking config {}", real.display()));
+                    }
+                }
+                if let Err(error) = std::fs::rename(&tmp, real) {
                     let _ = std::fs::remove_file(&tmp);
-                    return Err(err)
+                    return Err(error)
                         .with_context(|| format!("replacing config {}", real.display()));
                 }
-                return Ok(());
+                return Ok(true);
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => {
@@ -282,6 +299,14 @@ fn command_matches_binary(command: &str, binary: &Path) -> bool {
 
 /// Append the three approvals only to a CSR server with no user approval policy.
 pub fn ensure_approvals(config: &Path, binary: &Path) -> Result<ApprovalsOutcome> {
+    ensure_approvals_with(config, binary, || {})
+}
+
+fn ensure_approvals_with(
+    config: &Path,
+    binary: &Path,
+    mut before_check: impl FnMut(),
+) -> Result<ApprovalsOutcome> {
     if !config.is_file() {
         return Ok(ApprovalsOutcome::Skipped {
             reason: format!("{} does not exist", config.display()),
@@ -289,46 +314,81 @@ pub fn ensure_approvals(config: &Path, binary: &Path) -> Result<ApprovalsOutcome
     }
     let real = std::fs::canonicalize(config)
         .with_context(|| format!("resolving Codex config {}", config.display()))?;
-    let raw = std::fs::read_to_string(&real)
+    // Lock a stable sibling inode for other CSR writers. Codex and editors may
+    // replace the config without taking that lock, so also compare its bytes
+    // after syncing the staged update. An editor can still save between this
+    // last comparison and rename, a smaller window than in 10.1.5.
+    let mut name = real.file_name().unwrap_or_default().to_os_string();
+    name.push(".csr-approvals.lock");
+    let lock_path = real.with_file_name(name);
+    let lock = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&lock_path)
+        .with_context(|| format!("opening approvals lock {}", lock_path.display()))?;
+    fs2::FileExt::lock_exclusive(&lock)
+        .with_context(|| format!("locking approvals for {}", real.display()))?;
+
+    for _ in 0..3 {
+        if let Some(outcome) = try_ensure_approvals(config, &real, binary, &mut before_check)? {
+            return Ok(outcome);
+        }
+    }
+    anyhow::bail!(
+        "{} kept changing during approval setup; left untouched",
+        config.display()
+    );
+}
+
+fn try_ensure_approvals(
+    config: &Path,
+    real: &Path,
+    binary: &Path,
+    before_check: impl FnOnce(),
+) -> Result<Option<ApprovalsOutcome>> {
+    let raw = std::fs::read_to_string(real)
         .with_context(|| format!("reading Codex config {}", config.display()))?;
     let doc: toml::Value = toml::from_str(&raw)
         .with_context(|| format!("{} is not valid TOML; left untouched", config.display()))?;
 
     let Some(server) = server_entry(&doc).and_then(toml::Value::as_table) else {
-        return Ok(ApprovalsOutcome::Skipped {
+        return Ok(Some(ApprovalsOutcome::Skipped {
             reason: format!(
                 "MCP server '{MCP_SERVER_NAME}' is not registered in {}",
                 config.display()
             ),
-        });
+        }));
     };
     if server.get("enabled").and_then(toml::Value::as_bool) == Some(false) {
-        return Ok(ApprovalsOutcome::Skipped {
+        return Ok(Some(ApprovalsOutcome::Skipped {
             reason: format!(
                 "MCP server '{MCP_SERVER_NAME}' is disabled in {}",
                 config.display()
             ),
-        });
+        }));
     }
     if !server
         .get("command")
         .and_then(toml::Value::as_str)
         .is_some_and(|command| command_matches_binary(command, binary))
     {
-        return Ok(ApprovalsOutcome::Skipped {
+        return Ok(Some(ApprovalsOutcome::Skipped {
             reason: format!(
                 "MCP server '{MCP_SERVER_NAME}' in {} does not run this csr-engine binary",
                 config.display()
             ),
-        });
+        }));
     }
     if let Some(key) = custom_approval_setting(server) {
-        return Ok(ApprovalsOutcome::Skipped {
+        return Ok(Some(ApprovalsOutcome::Skipped {
             reason: format!("{key} is configured in {}", config.display()),
-        });
+        }));
     }
     if server.contains_key("tools") {
-        return Ok(ApprovalsOutcome::AlreadyPresent);
+        return Ok(Some(ApprovalsOutcome::AlreadyPresent));
     }
 
     let newline = if raw.contains("\r\n") { "\r\n" } else { "\n" };
@@ -347,17 +407,29 @@ pub fn ensure_approvals(config: &Path, binary: &Path) -> Result<ApprovalsOutcome
     }
 
     if toml::from_str::<toml::Value>(&updated).is_err() {
-        return Ok(ApprovalsOutcome::Skipped {
+        return Ok(Some(ApprovalsOutcome::Skipped {
             reason: format!(
                 "existing tools entry for '{MCP_SERVER_NAME}' in {} cannot be extended by text append",
                 config.display()
             ),
-        });
+        }));
     }
 
     let backup = backup_config(config, &mut raw.as_bytes()).map_err(anyhow::Error::msg)?;
-    write_atomic_preserving_mode(&real, &updated)?;
-    Ok(ApprovalsOutcome::Added { backup })
+    if write_atomic_if(real, &updated, || {
+        before_check();
+        if std::fs::canonicalize(config)? != real {
+            return Err(std::io::Error::other(
+                "config target changed during approval setup",
+            ));
+        }
+        Ok(std::fs::read_to_string(real)? == raw)
+    })? {
+        return Ok(Some(ApprovalsOutcome::Added { backup }));
+    }
+    std::fs::remove_file(&backup)
+        .with_context(|| format!("removing unused backup {}", backup.display()))?;
+    Ok(None)
 }
 
 /// Report approval changes and problems without failing vendor setup.
@@ -640,6 +712,76 @@ mod tests {
                     .starts_with("config.toml.csr-backup-")
             })
             .count()
+    }
+
+    #[test]
+    fn concurrent_codex_config_replacement_is_merged_and_backed_up() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = tmp.path().join("config.toml");
+        let original = format!("[mcp_servers.claude-self-reflect]\ncommand = {BIN:?}\n");
+        let concurrent = format!("# changed by another writer\nmodel = \"custom\"\n{original}");
+        std::fs::write(&config, &original).unwrap();
+
+        let replacement = tmp.path().join("replacement.toml");
+        std::fs::write(&replacement, &concurrent).unwrap();
+        let mut replace = Some(|| std::fs::rename(&replacement, &config).unwrap());
+        let outcome = ensure_approvals_with(&config, Path::new(BIN), || {
+            if let Some(replace) = replace.take() {
+                std::thread::scope(|scope| scope.spawn(replace).join().unwrap());
+            }
+        })
+        .unwrap();
+
+        let ApprovalsOutcome::Added { backup } = outcome else {
+            panic!("expected approvals after merging concurrent update");
+        };
+        let updated = std::fs::read_to_string(&config).unwrap();
+        assert!(updated.starts_with(&concurrent));
+        assert_eq!(std::fs::read_to_string(backup).unwrap(), concurrent);
+        assert_eq!(backup_count(tmp.path()), 1);
+        assert_eq!(
+            ensure_approvals(&config, Path::new(BIN)).unwrap(),
+            ApprovalsOutcome::AlreadyPresent
+        );
+    }
+
+    #[test]
+    fn editor_disabling_the_server_cancels_pending_approvals() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = tmp.path().join("config.toml");
+        let original = format!("[mcp_servers.claude-self-reflect]\ncommand = {BIN:?}\n");
+        let disabled = format!("{original}enabled = false\n");
+        std::fs::write(&config, original).unwrap();
+        let outcome = ensure_approvals_with(&config, Path::new(BIN), || {
+            std::fs::write(&config, &disabled).unwrap();
+        })
+        .unwrap();
+        assert!(
+            matches!(outcome, ApprovalsOutcome::Skipped { reason } if reason.contains("disabled"))
+        );
+        assert_eq!(std::fs::read_to_string(config).unwrap(), disabled);
+        assert_eq!(backup_count(tmp.path()), 0);
+    }
+
+    #[test]
+    fn repeated_editor_saves_leave_the_latest_policy_active() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = tmp.path().join("config.toml");
+        let original = format!("[mcp_servers.claude-self-reflect]\ncommand = {BIN:?}\n");
+        std::fs::write(&config, &original).unwrap();
+        let mut revision = 0;
+        let err = ensure_approvals_with(&config, Path::new(BIN), || {
+            revision += 1;
+            std::fs::write(&config, format!("# revision {revision}\n{original}")).unwrap();
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("kept changing"));
+        assert_eq!(revision, 3);
+        assert_eq!(
+            std::fs::read_to_string(config).unwrap(),
+            format!("# revision 3\n{original}")
+        );
+        assert_eq!(backup_count(tmp.path()), 0);
     }
 
     #[test]

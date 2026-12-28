@@ -16,12 +16,17 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use crate::bridge::duck_verdict;
 use crate::bridge::item::{BodyKind, ItemKind, Origin, Provider};
 use crate::bridge::offer::{self, HandoffOffer};
+use crate::bridge::routing::Routing;
 use crate::bridge::scope;
 use crate::bridge::store::{self, BridgeStore, InboxState, ItemView, SessionRecord};
 
 const ROOM_BUDGET: Duration = Duration::from_millis(80);
+/// How long the last good lane table stands in for reads that ran out of time. A quiet pane draws
+/// only every `FLOOR` seconds and a little more, so this covers two such frames in a row.
+const LANES_HELD_SECS: f64 = 2.5 * super::gate::FLOOR;
 const DEFAULT_MUTE_SECS: f64 = 3600.0;
 
 pub(super) fn attach_running_tool(
@@ -61,6 +66,7 @@ mod balance;
 mod bg_tasks;
 mod card;
 pub(crate) mod children;
+pub mod map;
 pub(crate) mod node_status;
 mod runs_info;
 pub(crate) mod teams;
@@ -70,8 +76,9 @@ pub use runs_info::BridgeRunDetail;
 pub use teams::BridgeTeam;
 mod team_view;
 mod turns;
-pub use team_view::{attach_team, team_item, team_view, TEAM_ID};
-pub use turns::{BridgeContextWindow, BridgeTurnStatus, BridgeTurnView};
+pub use team_view::{attach_team, team_item, team_view, TeamInvitation, TEAM_ID};
+pub(super) use team_view::{attach_team_for_view, pane_viewer};
+pub use turns::{BridgeChatMessage, BridgeContextWindow, BridgeTurnStatus, BridgeTurnView};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct BridgePeerView {
@@ -101,6 +108,8 @@ pub struct BridgeRow {
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct BridgeSnapshot {
+    #[serde(skip)]
+    pub goals: Option<Vec<crate::bridge::goals::store::Goal>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub action_notice: Option<String>,
     pub enabled: bool,
@@ -115,10 +124,37 @@ pub struct BridgeSnapshot {
     pub turns: Vec<BridgeTurnView>,
     #[serde(default)]
     pub context_windows: Vec<BridgeContextWindow>,
+    /// Dated room lifecycle events. These do not have an observation popup.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub room_events: Vec<RoomEvent>,
     /// Every session in the room, lead first, this pane's own session always in it: the
     /// header's row 2 and the Team sheet (HEADER1). Set by `attach_team`.
     #[serde(default)]
     pub team: Vec<crate::bridge::team::TeamMember>,
+    /// A join invitation only for a live, enrolled viewer in this resolved room.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team_invitation: Option<TeamInvitation>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RoomEvent {
+    pub at: f64,
+    pub text: String,
+}
+
+fn room_lifecycle(store: &BridgeStore, room: &str, now: f64) -> Vec<RoomEvent> {
+    store
+        .room_lifecycle(room, now)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(provider, at, event)| {
+            let name = Provider::parse(&provider).map_or("Session", provider_display);
+            RoomEvent {
+                at,
+                text: format!("{name} {event}"),
+            }
+        })
+        .collect()
 }
 
 pub fn provider_display(provider: Provider) -> &'static str {
@@ -146,6 +182,18 @@ fn peer_label_for(session: &str, peer_map: &HashMap<&str, &SessionRecord>) -> St
     } else {
         let short: String = session.chars().take(8).collect();
         short
+    }
+}
+
+/// What a person calls the sender of a dream.
+const DUCK: &str = "Duck";
+
+/// Who sent `item`: the Duck for a dream, else the vendor.
+fn sender_label(item: &crate::bridge::item::BridgeItem) -> &'static str {
+    if duck_verdict::is_dream(item) {
+        DUCK
+    } else {
+        provider_display(item.origin.provider)
     }
 }
 
@@ -258,6 +306,22 @@ pub(super) fn lead_move_headline(item: &crate::bridge::item::BridgeItem) -> Opti
 
 fn format_headline(view: &ItemView, peer_map: &HashMap<&str, &SessionRecord>) -> String {
     let item = &view.item;
+    if duck_verdict::is_dream(item) {
+        // The summary is written for the agent. The person reads the dream itself.
+        let to = item.to.as_deref().unwrap_or_default();
+        let target = peer_label_for(to, peer_map);
+        let sent = match turns::dream_delivery(view) {
+            turns::BridgeTurnStatus::Queued => format!("{DUCK} queued a dream for {target}"),
+            turns::BridgeTurnStatus::NotConfirmed => {
+                format!("{DUCK} unconfirmed dream for {target}")
+            }
+            _ => format!("{DUCK} sent {target} a dream"),
+        };
+        return match duck_verdict::dream_question(item) {
+            Some(question) => format!("{sent}: {question}"),
+            None => sent,
+        };
+    }
     let who = headline_who(item);
     let summary = item.summary.trim();
     match item.kind {
@@ -433,7 +497,7 @@ fn build_threaded_rows_for(
         let origin_label = if lead_move.is_some() {
             "Lead".to_owned()
         } else {
-            provider_display(v.item.origin.provider).to_string()
+            sender_label(&v.item).to_owned()
         };
         let headline = lead_move.unwrap_or_else(|| format_headline(v, peer_map));
         BridgeRow {
@@ -468,15 +532,232 @@ fn build_threaded_rows_for(
     rows
 }
 
+/// What one pane keeps between frames: the raw registry files and the last lane table it read.
+#[derive(Default)]
+pub(super) struct PaneReads {
+    files: crate::bridge::run_state::ViewCache,
+    lanes: Option<HeldLanes>,
+}
+
+struct HeldLanes {
+    room: String,
+    viewer: String,
+    read_at: f64,
+    routing: Routing,
+}
+
+/// Lazily read the registry once for a frame, shared between the team and its Bridge card.
+/// Routing and liveness are evaluated afresh on every frame; the last lane table stands in only
+/// when a frame could not read it (see [`FrameRuns::lanes`]).
+pub(super) struct FrameRuns<'a> {
+    kept: &'a mut PaneReads,
+    runs: Option<crate::bridge::run_state::ViewRuns>,
+}
+
+impl<'a> FrameRuns<'a> {
+    pub(super) fn new(kept: &'a mut PaneReads) -> Self {
+        Self { kept, runs: None }
+    }
+
+    fn get(&mut self, keep: &Path) -> &crate::bridge::run_state::ViewRuns {
+        self.runs
+            .get_or_insert_with(|| self.kept.files.list(keep).unwrap_or_default())
+    }
+
+    /// The lane table for this frame. The read has a 50 ms limit, and a busy machine misses it
+    /// now and then; without the last good table the lane rows left the pane for one second and
+    /// came back. A table older than `LANES_HELD_SECS` is not shown.
+    fn lanes(
+        &mut self,
+        room: &str,
+        viewer: &str,
+        read: Option<Routing>,
+        now: f64,
+    ) -> Option<Routing> {
+        if let Some(routing) = read {
+            self.kept.lanes = Some(HeldLanes {
+                room: room.to_owned(),
+                viewer: viewer.to_owned(),
+                read_at: now,
+                routing: routing.clone(),
+            });
+            return Some(routing);
+        }
+        self.kept
+            .lanes
+            .as_ref()
+            .filter(|held| held.room == room && held.viewer == viewer)
+            .filter(|held| (0. ..=LANES_HELD_SECS).contains(&(now - held.read_at)))
+            .map(|held| held.routing.clone())
+    }
+}
+
 /// Read the room's current live bridge snapshot for the companion pane.
 /// When the bridge is off, never opens `bridge.db`.
 pub fn load_snapshot(keep: &Path, repo: &Path, viewer_sid: &str, now: f64) -> BridgeSnapshot {
-    let qualified = viewer_sid;
+    let viewer = crate::bridge::team::Viewer {
+        session: viewer_sid,
+        ..Default::default()
+    };
+    load_for_pane(
+        keep,
+        repo,
+        viewer,
+        now,
+        true,
+        &mut FrameRuns::new(&mut Default::default()),
+    )
+}
+
+/// How long an unchanged room is shown without reading it again. Ages and
+/// idle states move on this clock.
+const ROOM_KEPT: f64 = 30.;
+thread_local! {
+    static KEEP_ROOM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static KEPT: std::cell::RefCell<Option<(String, f64, BridgeSnapshot)>> =
+        const { std::cell::RefCell::new(None) };
+}
+/// A long-running pane may reuse its last room read while `bridge.db` and its
+/// log are unchanged. Off by default: tests and one-shot reads stay fresh.
+pub fn keep_room_reads(on: bool) {
+    KEEP_ROOM.with(|k| k.set(on));
+}
+/// A key or a click may have changed the room (a mute, a dismissed note): read it again.
+pub fn forget_room_reads() {
+    KEPT.with(|k| *k.borrow_mut() = None);
+}
+pub(super) fn room_reads_kept() -> bool {
+    KEEP_ROOM.with(std::cell::Cell::get)
+}
+/// `room_fingerprint` and the goals' epoch, or the last ones while the database and its log are
+/// as they were. What moves on the clock alone (an item expiring) shows within `ROOM_KEPT`.
+fn room_print(keep: &Path, room: &str, now: f64) -> Option<(Option<u64>, Option<i64>)> {
+    type Kept = Option<(String, f64, Option<(Option<u64>, Option<i64>)>)>;
+    thread_local! {
+        static PRINT: std::cell::RefCell<Kept> = const { std::cell::RefCell::new(None) };
+    }
+    let read = || {
+        let db_path = store::default_path(keep);
+        let store = db_path
+            .exists()
+            .then(|| BridgeStore::open_read_only_for_hook(&db_path).ok())??;
+        Some((
+            store.room_fingerprint(room, now).ok(),
+            store.goal_epoch(room).ok(),
+        ))
+    };
+    if !room_reads_kept() {
+        return read();
+    }
+    let key = format!("{room} {}", database_key(keep));
+    let kept = PRINT.with(|k| {
+        k.borrow()
+            .as_ref()
+            .filter(|(seen, at, _)| *seen == key && (0. ..ROOM_KEPT).contains(&(now - at)))
+            .map(|(_, _, print)| *print)
+    });
+    kept.unwrap_or_else(|| {
+        let print = read();
+        PRINT.with(|k| *k.borrow_mut() = Some((key, now, print)));
+        print
+    })
+}
+/// The room's lead record as it is on disk.
+fn lead_print(keep: &Path, room: &str) -> Option<super::gate::Stamp> {
+    super::gate::Stamp::of(&crate::bridge::lead::path(keep, room))
+}
+/// The database and its log as they are on disk.
+fn database_key(keep: &Path) -> String {
+    use super::gate::Stamp;
+    let db = store::default_path(keep);
+    let mut wal = db.clone().into_os_string();
+    wal.push("-wal");
+    format!(
+        "{:?} {:?} {}",
+        Stamp::of(&db),
+        Stamp::of(Path::new(&wal)),
+        keep.display()
+    )
+}
+/// What a read depends on: the database and its log as they are on disk, and who asks.
+fn room_key(
+    keep: &Path,
+    repo: &Path,
+    viewer: &crate::bridge::team::Viewer<'_>,
+    observe: bool,
+    now: f64,
+) -> String {
+    // What the gate calls a change of this room: another room's commits move the database too.
+    let room = scope::resolve_room_in(keep, repo, Instant::now() + ROOM_BUDGET).map(|r| r.0);
+    let print = room.as_ref().and_then(|room| room_print(keep, room, now));
+    // Who leads is a file of its own, and must never be shown late.
+    let lead = room.as_ref().map(|room| lead_print(keep, room));
+    format!(
+        "{} {print:?} {lead:?} {:?} {} {:?} {observe} {}",
+        print.map_or_else(|| database_key(keep), |_| keep.display().to_string()),
+        viewer.session,
+        repo.display(),
+        viewer.ctx_percent,
+        scope::is_enabled(keep),
+    )
+}
+pub(super) fn load_for_pane(
+    keep: &Path,
+    repo: &Path,
+    team_viewer: crate::bridge::team::Viewer<'_>,
+    now: f64,
+    observe: bool,
+    runs: &mut FrameRuns<'_>,
+) -> BridgeSnapshot {
+    if !KEEP_ROOM.with(std::cell::Cell::get) {
+        return load_room(keep, repo, team_viewer, now, observe, runs);
+    }
+    let key = room_key(keep, repo, &team_viewer, observe, now);
+    let kept = KEPT.with(|k| {
+        k.borrow()
+            .as_ref()
+            .filter(|(seen, at, _)| *seen == key && (0. ..ROOM_KEPT).contains(&(now - at)))
+            .map(|(_, _, snapshot)| snapshot.clone())
+    });
+    if let Some(snapshot) = kept {
+        return snapshot;
+    }
+    let snapshot = load_room(keep, repo, team_viewer, now, observe, runs);
+    // Keyed by the files after the read, which may itself have written.
+    let key = room_key(keep, repo, &team_viewer, observe, now);
+    KEPT.with(|k| *k.borrow_mut() = Some((key, now, snapshot.clone())));
+    snapshot
+}
+fn load_room(
+    keep: &Path,
+    repo: &Path,
+    team_viewer: crate::bridge::team::Viewer<'_>,
+    now: f64,
+    observe: bool,
+    runs: &mut FrameRuns<'_>,
+) -> BridgeSnapshot {
+    let qualified = team_viewer.session;
     let viewer_sid = super::paths::vendor_session(qualified).map_or(qualified, |(_, id)| id);
     if !scope::is_enabled(keep) {
-        return BridgeSnapshot::default();
+        let mut snapshot = BridgeSnapshot::default();
+        if let Ok(config) = crate::bridge::config::load(keep, repo) {
+            let room =
+                scope::resolve_room_in(keep, repo, Instant::now() + ROOM_BUDGET).map(|r| r.0);
+            let advice = crate::bridge::routing::preview(
+                keep,
+                &config.config,
+                room.as_deref(),
+                runs.get(keep),
+                now,
+            );
+            snapshot.card.architect_choices = advice.architect_choices;
+            snapshot.card.build_choices = advice.build_choices;
+        }
+        return snapshot;
     }
-    let Some((room, _)) = scope::resolve_room_in(keep, repo, Instant::now() + ROOM_BUDGET) else {
+    let Some((room, folder, name)) =
+        scope::resolve_room_named_in(keep, repo, Instant::now() + ROOM_BUDGET)
+    else {
         return BridgeSnapshot {
             enabled: true,
             ..Default::default()
@@ -485,12 +766,18 @@ pub fn load_snapshot(keep: &Path, repo: &Path, viewer_sid: &str, now: f64) -> Br
     let db_path = store::default_path(keep);
     if !db_path.exists() {
         return BridgeSnapshot {
+            goals: Some(Vec::new()),
             enabled: true,
             room: Some(room),
             ..Default::default()
         };
     }
-    let Ok(store) = BridgeStore::open_for_hook(&db_path) else {
+    let open = if observe {
+        BridgeStore::open_for_hook
+    } else {
+        BridgeStore::open_read_only_for_hook
+    };
+    let Ok(store) = open(&db_path) else {
         return BridgeSnapshot {
             enabled: true,
             room: Some(room),
@@ -499,7 +786,9 @@ pub fn load_snapshot(keep: &Path, repo: &Path, viewer_sid: &str, now: f64) -> Br
     };
     // A child shows within a pane refresh of its spawn. The scan writes only on a change, and
     // returns before reading a folder when Claude is not consented.
-    crate::bridge::agents::scan_claude(keep, &store, Some(&room), now);
+    if observe {
+        crate::bridge::agents::scan_claude(keep, &store, Some(&room), now);
+    }
     let viewer = (!viewer_sid.trim().is_empty()).then_some(viewer_sid);
     let Ok((snap, card_items)) = store.pane_room_snapshot(&room, viewer, 40, now) else {
         return BridgeSnapshot {
@@ -546,16 +835,41 @@ pub fn load_snapshot(keep: &Path, repo: &Path, viewer_sid: &str, now: f64) -> Br
         .collect();
     let mut card = BridgeCardSnapshot::from_room(qualified, &snap.peers, card_items, &rows, now);
     card.item_count = rows.len() + card.folded_updates;
-    let team_viewer = crate::bridge::team::Viewer {
-        session: qualified,
-        ..Default::default()
-    };
-    let team =
-        crate::bridge::team::roster(keep, &store, &room, team_viewer, now).unwrap_or_default();
+    let team = crate::bridge::team::roster_for_view_with_runs(
+        keep,
+        &store,
+        &room,
+        team_viewer,
+        now,
+        observe,
+        runs.get(keep),
+    )
+    .unwrap_or_default();
+    // The roster includes a synthetic viewer even when unenrolled. Invitations require the
+    // actual viewer to be present in the live, consented room snapshot instead.
+    let team_invitation = snap
+        .peers
+        .iter()
+        .find(|p| p.session == viewer_sid && p.provider == viewer_provider)
+        .filter(|p| scope::is_provider_enabled(keep, p.provider))
+        .filter(|p| {
+            team.iter()
+                .any(|m| m.you && m.session == p.session && m.state != "ended")
+        })
+        .and_then(|p| TeamInvitation::new(&room, &folder, &name, &p.session));
     BridgeSnapshot {
         team,
+        team_invitation,
+        goals: store
+            .goals(
+                &room,
+                &crate::bridge::goals::derive::charter::selected_scope(keep, &room),
+                false,
+            )
+            .ok(),
         action_notice: None,
         enabled: true,
+        room_events: room_lifecycle(&store, &room, now),
         room: Some(room),
         peers,
         unread: snap.unread_count,
@@ -570,20 +884,23 @@ pub fn load_snapshot(keep: &Path, repo: &Path, viewer_sid: &str, now: f64) -> Br
 /// Cheap fingerprint for `companion/gate.rs` so the pane redraws when bridge state changes.
 pub fn bridge_fingerprint(keep: &Path, repo: &Path, now: f64) -> u64 {
     use std::hash::{Hash, Hasher};
-    let enabled = scope::is_enabled(keep);
-    if !enabled {
+    let Some(vendors) = scope::pane_consent(keep, room_reads_kept()) else {
         return 0;
-    }
+    };
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    enabled.hash(&mut h);
-    if let Some((room, _)) = scope::resolve_room(repo, Instant::now() + ROOM_BUDGET) {
-        let db_path = store::default_path(keep);
-        if db_path.exists() {
-            if let Ok(fp) = BridgeStore::open_for_hook(&db_path)
-                .and_then(|store| store.room_fingerprint(&room, now))
-            {
-                fp.hash(&mut h);
-            }
+    true.hash(&mut h);
+    // Consent may change for one provider while the bridge stays on. Refresh the invitation
+    // along with the roster on the existing probe, without adding a separate polling loop.
+    vendors.hash(&mut h);
+    if let Some((room, folder, name)) =
+        scope::resolve_room_named_in(keep, repo, Instant::now() + ROOM_BUDGET)
+    {
+        (&room, &folder, &name).hash(&mut h);
+        crate::bridge::goals::derive::charter::selected_scope(keep, &room).hash(&mut h);
+        crate::bridge::team::codex_lead_title(keep, &room).hash(&mut h);
+        room_print(keep, &room, now).hash(&mut h);
+        if room_reads_kept() {
+            format!("{:?}", lead_print(keep, &room)).hash(&mut h);
         }
     }
     h.finish()
@@ -657,8 +974,11 @@ pub fn popup_items_stub_for(bridge: &BridgeSnapshot) -> Vec<Value> {
             "turn_detail": turn.detail,
         })
     }));
+    if bridge.room.is_some() {
+        out.push(json!({"id":super::render::goals::ID,"kind":"goals"}));
+    }
     // The Team sheet comes last, so the rows' and turns' indices stay where they were.
-    out.push(team_item(&bridge.team));
+    out.push(team_view::team_item_for_snapshot(bridge));
     out
 }
 
@@ -669,7 +989,8 @@ fn prompt_item(
     viewer_provider: Provider,
 ) -> Option<Value> {
     let i = &item.item;
-    (i.to.as_deref() == Some(viewer) && i.origin.session != viewer
+    // Opened or dismissed as a request, a dream would be marked read before the agent has it.
+    (i.to.as_deref() == Some(viewer) && i.origin.session != viewer && !duck_verdict::is_dream(i)
         && matches!(i.kind, ItemKind::Ask | ItemKind::Blocker | ItemKind::Decision | ItemKind::Task)).then(|| json!({
             "id": i.id,
             "provider": provider_display(i.origin.provider),
@@ -740,6 +1061,9 @@ pub fn hydrate_popup_items(keep: &Path, items: &[Value], open_id: &str, now: f64
 /// Build the scrollable `handed::View` for an `ObsCard::Bridge` popup.
 pub fn popup_view(item: &Value) -> super::handed::View {
     use super::handed::{Look, Row, Section, View};
+    if item["kind"] == "goals" {
+        return super::render::goals::view(item);
+    }
     if item["kind"] == "team" {
         return team_view(item);
     }
@@ -860,6 +1184,38 @@ pub(crate) fn refresh_setup_notice(keep: &Path, notice: &mut Option<(String, f64
     }
 }
 
+/// Mute one peer of this repo's room for the default hour, or take its mute back (the node
+/// map's button). This session and a session outside the room are left alone.
+pub fn toggle_mute(
+    keep: &Path,
+    repo: &Path,
+    viewer_sid: &str,
+    session: &str,
+    now: f64,
+) -> Option<String> {
+    let viewer_sid = super::paths::vendor_session(viewer_sid).map_or(viewer_sid, |(_, id)| id);
+    if !scope::is_enabled(keep) || session == viewer_sid {
+        return None;
+    }
+    let (room, _) = scope::resolve_room(repo, Instant::now() + ROOM_BUDGET)?;
+    let store = BridgeStore::open(&store::default_path(keep)).ok()?;
+    let snap = store.room_snapshot(&room, Some(viewer_sid), 0, now).ok()?;
+    let target = snap.peers.iter().find(|p| p.session == session)?;
+    let is_muted = target.muted_until.is_some_and(|u| u > now);
+    if is_muted {
+        store.unmute_session(&target.session).ok()?;
+    } else {
+        let until = Some(now + DEFAULT_MUTE_SECS);
+        store.mute_session(&target.session, until, now).ok()?;
+    }
+    let who = provider_display(target.provider);
+    Some(if is_muted {
+        format!("Unmuted {who}.")
+    } else {
+        format!("Muted {who} for 1h.")
+    })
+}
+
 /// Mute or unmute the first non-self peer in this repo's room (`u` key).
 pub fn toggle_mute_peer(keep: &Path, repo: &Path, viewer_sid: &str, now: f64) -> Option<String> {
     let viewer_sid = super::paths::vendor_session(viewer_sid).map_or(viewer_sid, |(_, id)| id);
@@ -871,12 +1227,13 @@ pub fn toggle_mute_peer(keep: &Path, repo: &Path, viewer_sid: &str, now: f64) ->
     let snap = store.room_snapshot(&room, Some(viewer_sid), 0, now).ok()?;
     let target = snap.peers.iter().find(|p| p.session != viewer_sid)?;
     let is_muted = target.muted_until.is_some_and(|u| u > now);
-    let next_until = if is_muted {
-        None
+    // `mute_session` with no end mutes for ten years: it is not how a mute is taken back.
+    if is_muted {
+        store.unmute_session(&target.session).ok()?;
     } else {
-        Some(now + DEFAULT_MUTE_SECS)
-    };
-    store.mute_session(&target.session, next_until, now).ok()?;
+        let until = Some(now + DEFAULT_MUTE_SECS);
+        store.mute_session(&target.session, until, now).ok()?;
+    }
     let who = provider_display(target.provider);
     Some(if is_muted {
         format!("Unmuted {who}.")
@@ -897,7 +1254,38 @@ pub fn evaluate_pane_offer(
     }
     let limits = super::contract::limits(composition);
     let task = current_task_from_composition(composition);
-    offer::evaluate_handoff_offer_for_task(&limits, task.as_deref(), now)
+    offer::evaluate_with_weights(&limits, task.as_deref(), now, |limit| {
+        let meters = composition.figure["vendors"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let week = meters.iter().find(|meter| meter["code"] == limit.code);
+        let runs_out = week.map_or_else(
+            || limit.tick.is_some_and(|n| n >= 100.),
+            |m| m["runs_out"].is_number(),
+        );
+        let short_open = if limit.group == "agy Gemini" {
+            meters
+                .iter()
+                .find(|m| m["code"] == "AGY-GEMINI-5H")
+                .is_none_or(|m| {
+                    m["used"].as_f64().is_none_or(|used| {
+                        super::forecast_head::window_has_room(used, m["runs_out"].is_number())
+                    })
+                })
+        } else {
+            true
+        };
+        super::forecast_head::RoomWeight {
+            open: short_open && super::forecast_head::window_has_room(limit.used, runs_out),
+            week_reset: week.and_then(|m| m["resets"].as_f64()).or_else(|| {
+                (limit.group == "Codex")
+                    .then(|| composition.codex_week["resets_at"].as_f64())
+                    .flatten()
+            }),
+            week_left: Some(100. - limit.used),
+        }
+    })
 }
 
 fn current_task_from_composition(c: &super::render::instrument::Composition) -> Option<String> {
@@ -961,9 +1349,41 @@ pub fn accept_handoff_offer(
 }
 
 #[cfg(test)]
+#[path = "bridge_view/mute_tests.rs"]
+mod mute_tests;
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::companion::handed::Look;
+
+    #[test]
+    fn a_lane_read_that_ran_out_of_time_keeps_the_last_good_rows_for_two_quiet_frames() {
+        let mut kept = PaneReads::default();
+        // One frame each time, as the pane does it.
+        let mut frame = |room: &str, viewer: &str, read: Option<&str>, now: f64| {
+            let read = read.map(|row| Routing {
+                fallback: vec![row.to_owned()],
+                ..Default::default()
+            });
+            FrameRuns::new(&mut kept)
+                .lanes(room, viewer, read, now)
+                .map(|routing| routing.fallback.concat())
+        };
+        assert_eq!(frame("r", "me", None, 99.), None, "nothing was read yet");
+        assert_eq!(frame("r", "me", Some("one"), 100.).as_deref(), Some("one"));
+        assert_eq!(frame("r", "me", None, 101.).as_deref(), Some("one"));
+        // A quiet pane draws every 30 seconds and a little more: two of its frames in a row may miss.
+        assert_eq!(frame("r", "me", None, 130.5).as_deref(), Some("one"));
+        assert_eq!(frame("r", "me", None, 161.).as_deref(), Some("one"));
+        assert_eq!(frame("r", "me", None, 175.1), None, "too old to show");
+        assert_eq!(frame("other", "me", None, 101.), None, "another room");
+        assert_eq!(frame("r", "you", None, 101.), None, "another session");
+        assert_eq!(frame("r", "me", None, 99.), None, "the clock went back");
+        // A good read always wins, also when it says there is nothing to show.
+        assert_eq!(frame("r", "me", Some("two"), 176.).as_deref(), Some("two"));
+        assert_eq!(frame("r", "me", Some(""), 177.).as_deref(), Some(""));
+        assert_eq!(frame("r", "me", None, 178.).as_deref(), Some(""));
+    }
 
     #[test]
     fn popup_view_uses_monospace_code_without_bullets_for_diff_file_and_tool_output() {

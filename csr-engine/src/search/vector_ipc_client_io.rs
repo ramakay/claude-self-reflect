@@ -71,4 +71,30 @@ mod tests {
         assert_eq!(request.database, client.database);
         assert!(matches!(request.op, Op::Ping));
     }
+
+    /// A socket that exists while the server still waits for the search lock takes
+    /// connections that nobody serves: each client then waits out its whole limit.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_socket_appears_only_when_the_server_can_serve() {
+        use crate::search::vector_ipc::{spawn_for_daemon, test_support::wait_accepting};
+        use std::sync::{atomic::AtomicBool, atomic::Ordering, Arc};
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let index = crate::search::SearchEngine::new(16);
+        let search = Arc::new(tokio::sync::RwLock::new(index));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let held = search.write().await;
+        let server = spawn_for_daemon(
+            Arc::new(crate::embeddings::EmbeddingEngine::new().unwrap()),
+            search.clone(),
+            &dir.path().join("csr-engine.db"),
+            shutdown.clone(),
+            Arc::new(tokio::sync::Notify::new()),
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(!socket_path(dir.path()).exists(), "bound but not serving");
+        drop(held);
+        wait_accepting(dir.path(), &server).await;
+        shutdown.store(true, Ordering::SeqCst);
+        server.await.unwrap();
+    }
 }

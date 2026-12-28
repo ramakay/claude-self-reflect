@@ -35,6 +35,27 @@ pub(crate) struct GatherOpts<'a> {
     pub exclude_seat_lanes: &'a [String],
 }
 
+pub(in crate::bridge) fn apply_cached_codex_weekly(
+    candidates: &mut [Candidate],
+    cfg: Option<&crate::bridge::schema::Config>,
+    cached: Option<f64>,
+) {
+    let Some(left) = cached else { return };
+    for candidate in candidates
+        .iter_mut()
+        .filter(|candidate| candidate.incumbent && candidate.provider == Provider::Codex)
+    {
+        let paid_seat = candidate
+            .seat_lane
+            .as_ref()
+            .and_then(|name| cfg?.lanes.get(name))
+            .is_some_and(crate::bridge::api_lane::is_api);
+        if !paid_seat {
+            candidate.inputs.quota_left_pct.get_or_insert(left);
+        }
+    }
+}
+
 pub(super) fn check_live_process(
     provider: Provider,
     pid: Option<u32>,
@@ -190,6 +211,7 @@ pub(in crate::bridge) fn gather_with_lookup(
     lookup: TranscriptLookup,
 ) -> Result<Vec<Candidate>> {
     let sessions = load_room_sessions(db, room)?;
+    let independent = db.independent_in_room(room)?;
     let presence_map: HashMap<String, store::Presence> = db
         .with_conn(|c| store::read_presence_conn(c, room))
         .unwrap_or_default()
@@ -210,7 +232,11 @@ pub(in crate::bridge) fn gather_with_lookup(
         .collect();
     let total_live_runs = live_non_seat_runs.len() as u32;
     let max_live_runs = cfg.map_or(4, |c| c.safety.max_live_runs as u32);
-    let human_window_sid = db.human_window(room).ok().flatten().map(|(sid, _)| sid);
+    let human_window_sid = db
+        .verified_human_window(room)
+        .ok()
+        .flatten()
+        .map(|(sid, _)| sid);
     let active = standing::active_turns(db, room, opts.now).unwrap_or_default();
     let turn_times = last_turn_times(db, room).unwrap_or_default();
     let standing_view = lead_rec.as_ref().and_then(|rec| {
@@ -253,7 +279,9 @@ pub(in crate::bridge) fn gather_with_lookup(
     let mut out = Vec::new();
 
     for row in &sessions {
-        if opts.exclude_sessions.iter().any(|s| s == &row.session) {
+        if independent.contains(&row.session)
+            || opts.exclude_sessions.iter().any(|s| s == &row.session)
+        {
             continue;
         }
         if seated_conv_handled_by_lane
@@ -297,6 +325,21 @@ pub(in crate::bridge) fn gather_with_lookup(
                 presence.is_some(),
             )
         };
+        // Unlike the ordinary active-turn check, the T4 hold must have a verified
+        // process identity. Reuse the live filter and exclude driver/seat paths.
+        let active_interactive_incumbent = opts.automatic
+            && is_standing_lead
+            && mode == Mode::Interactive
+            && !is_seated_conv
+            && live.is_ok()
+            && !between_turns_with_driver
+            && active.contains(&row.session)
+            && standing_view.as_ref().is_some_and(|v| {
+                v.origin.session == origin.session
+                    && v.origin.provider == origin.provider
+                    && v.standing == Standing::Live
+                    && v.mode == Mode::Interactive
+            });
 
         let proc_chain = row.agent_pid.map(scope::ancestor_chain).unwrap_or_default();
         let last_active = turn_times
@@ -328,6 +371,14 @@ pub(in crate::bridge) fn gather_with_lookup(
                             (opts.now - at).max(0.0) / 60.0,
                             attended_limit / 60.0
                         )),
+                        // A live interactive agent can be a better challenger even when no
+                        // prompt was typed. Its recent activity proves availability, not owner intent.
+                        None if opts.include_incumbent
+                            && live.is_ok()
+                            && (opts.now - last_active).max(0.0) <= attended_limit =>
+                        {
+                            Ok(())
+                        }
                         None => Err("no human prompt recorded in interactive session".to_owned()),
                     }
                 }
@@ -425,6 +476,7 @@ pub(in crate::bridge) fn gather_with_lookup(
             },
             incumbent: is_standing_lead,
             incumbent_age_secs,
+            active_interactive_incumbent,
         });
     }
 
@@ -439,7 +491,7 @@ pub(in crate::bridge) fn gather_with_lookup(
             let matching_seat = seat_rec.as_ref().filter(|s| &s.lane == lane_name);
             let matching_conv = matching_seat.and_then(|s| s.conversation.clone());
             if let Some(conv) = &matching_conv {
-                if opts.exclude_sessions.iter().any(|s| s == conv) {
+                if independent.contains(conv) || opts.exclude_sessions.iter().any(|s| s == conv) {
                     continue;
                 }
             }
@@ -578,6 +630,7 @@ pub(in crate::bridge) fn gather_with_lookup(
                 },
                 incumbent: is_standing_lead,
                 incumbent_age_secs,
+                active_interactive_incumbent: false,
             });
         }
     }

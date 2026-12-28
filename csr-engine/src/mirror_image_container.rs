@@ -67,9 +67,11 @@ pub(super) fn complete(format: &str, run: &[u8]) -> bool {
     if !run.len().is_multiple_of(4) {
         return false;
     }
-    // The scanner supplies an alphabet-only body and at most two final '='.
     // Each refill validates whole quartets, including canonical final pad bits.
     let padding = run.iter().rev().take_while(|&&b| b == b'=').count();
+    if padding > 2 || run[..run.len() - padding].contains(&b'=') {
+        return false;
+    }
     let mut r = Reader {
         encoded: run,
         block: [0; 3072],

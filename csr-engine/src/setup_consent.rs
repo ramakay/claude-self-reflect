@@ -25,7 +25,7 @@ use anyhow::Result;
 use serde_json::json;
 
 use crate::bridge::instructions::{self, Targets};
-use crate::bridge::{handoff_config, item::Provider, scope, setup_vendors};
+use crate::bridge::{duck_setting, handoff_config, item::Provider, scope, setup_vendors};
 use crate::companion::store::{self, Store, MACHINE};
 use crate::daemon::dream_cadence;
 use crate::dream::policy::{self, EffortTier, NightEstimate};
@@ -186,6 +186,7 @@ fn consent_step(
     eprintln!("[7/8] Dreaming (overnight review of your open work)");
     eprintln!("  While Claude Code is idle, CSR re-checks open todos and blockers");
     eprintln!("  against the code as it stands now, and writes what it can prove.");
+    eprintln!("  What-if questions use your agent's own plan. For Codex and agy they are on unless you set `csr-engine setup --what-if codex off` or `csr-engine setup --what-if agy off`.");
     eprintln!("  Cost: {}", estimate.label(tier));
     eprintln!(
         "  Effort tier '{}' ({} reasoning, up to {} episodes per pass) — change with CSR_DREAM_EFFORT=less|balanced|max.",
@@ -236,9 +237,18 @@ fn consent_step(
 /// Step 7's questions: dreaming, the pane's model limits (macOS), and the live bridge.
 pub(super) fn consent_steps(storage: &Storage) -> Result<()> {
     eprintln!("{AGY_MIRROR_NOTICE}");
-    dreaming_consent_step(storage)?;
+    let dreams = dreaming_consent_step(storage)?;
     let keep = crate::companion::private::default_root();
     let is_interactive = interactive();
+    if dreams {
+        let mut ask = |prompt: &str| ask_yes_default_yes(&format!("  {prompt}"));
+        let ask: Option<&mut dyn FnMut(&str) -> bool> =
+            if is_interactive { Some(&mut ask) } else { None };
+        let mut say = |line: &str| eprintln!("  {line}");
+        if let Err(error) = duck_setting::setup_step(&keep, None, ask, &mut say) {
+            eprintln!("  Warning: could not record that answer: {error}");
+        }
+    }
     if cfg!(target_os = "macos") {
         model_limits_step(
             &keep,
@@ -251,7 +261,10 @@ pub(super) fn consent_steps(storage: &Storage) -> Result<()> {
     let vendors = home
         .as_deref()
         .map(scope::installed_vendors)
-        .unwrap_or_default();
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|v| scope::host_setup_enabled(*v))
+        .collect::<Vec<_>>();
     let before = scope::consent_state(&keep);
     // The first question defaults to yes ("[Y/n]"); adding vendors later stays "[y/N]".
     let bridge_on = bridge_step_with_vendors(
@@ -290,13 +303,24 @@ pub(super) fn consent_steps(storage: &Storage) -> Result<()> {
                 .into_iter()
                 .filter(|v| approved.contains(v))
                 .collect();
-            setup_vendors::install(h, &exe, &detected_and_approved);
+            if !scope::kill_switched() {
+                setup_vendors::install(h, &exe, &detected_and_approved);
+            }
         }
     }
     // The block follows the answer: written for consented providers, removed once it is off.
     // An unanswered bridge (None) is left alone.
     if bridge_on.is_some() {
-        let place = home.as_deref().map(BridgeFiles::resolve);
+        let place = home.as_deref().map(|home| {
+            let mut place = BridgeFiles::resolve(home);
+            if !scope::host_setup_enabled(Provider::Codex) {
+                place.targets.codex.clear();
+            }
+            if !scope::host_setup_enabled(Provider::Agy) {
+                place.targets.agy.clear();
+            }
+            place
+        });
         sync_and_notice(&keep, place.as_ref(), before, &mut |line| {
             eprintln!("  {line}")
         });
@@ -356,6 +380,7 @@ pub(crate) fn default_on_notice(written: &Written) -> [String; 3] {
     }
     if !written.mcp.is_empty() {
         kinds.push("an MCP server entry");
+        kinds.extend(["agy permission settings", "a receipt", "a lock file"]);
     }
     if !written.blocks.is_empty() {
         kinds.push("a marked csr:bridge block");
@@ -610,7 +635,7 @@ fn auto_handoff_step(
             };
             ask(
                 &format!(
-                    "  Move the lead to another agent when the lead's weekly allowance runs low? (off by default) Current setting: {state}. [{choices}] "
+                    "  Move the lead to another agent automatically, for example when weekly allowance runs low or the lead is unavailable? (on by default) Current setting: {state}. [{choices}] "
                 ),
                 current,
             )
@@ -1037,8 +1062,10 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let keep = dir.path().join("csr-companion");
             auto_handoff_step(&keep, Preset::Unset, true, &mut |prompt, current| {
-                assert!(prompt.contains("Move the lead to another agent"));
-                assert!(!current);
+                assert!(prompt.contains("Move the lead to another agent automatically"));
+                assert!(prompt.contains("weekly allowance runs low or the lead is unavailable"));
+                assert!(prompt.contains("(on by default) Current setting: on. [Y/n]"));
+                assert!(current);
                 answer
             })
             .unwrap();
@@ -1070,10 +1097,17 @@ mod tests {
         .unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
         auto_handoff_step(&keep, Preset::Unset, true, &mut |_, _| false).unwrap();
-        assert_eq!(
-            std::fs::read_to_string(&path).unwrap(),
-            original.replace("auto_handoff = true", "auto_handoff = false")
-        );
+        let declined = original.replace("auto_handoff = true", "auto_handoff = false");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), declined);
+        auto_handoff_step(&keep, Preset::Unset, true, &mut |prompt, current| {
+            assert!(prompt.contains("Current setting: off. [y/N]"));
+            assert!(!current);
+            current
+        })
+        .unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), declined);
+        auto_handoff_step(&keep, Preset::Unset, true, &mut |_, _| true).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
         auto_handoff_step(&keep, Preset::Yes, false, never).unwrap();
         auto_handoff_step(&keep, Preset::No, false, never).unwrap();
         assert!(
@@ -1084,7 +1118,7 @@ mod tests {
     }
 
     #[test]
-    fn unattended_handoff_setup_writes_nothing_and_keeps_an_existing_yes() {
+    fn unattended_handoff_setup_writes_nothing_without_an_explicit_preset() {
         let dir = tempfile::tempdir().unwrap();
         let keep = dir.path().join("csr-companion");
         let ask = &mut |_: &str, _: bool| panic!("unexpected prompt");
@@ -1092,12 +1126,48 @@ mod tests {
         auto_handoff_step(&keep, Preset::Unset, false, ask).unwrap();
         assert!(!path.exists());
 
-        let original = include_str!("../tests/fixtures/bridge/lead.toml")
-            .replace("[defaults]", "[defaults]\nauto_handoff = true # keep this");
+        let legacy = include_str!("../tests/fixtures/bridge/lead.toml");
         std::fs::create_dir_all(&keep).unwrap();
-        std::fs::write(&path, &original).unwrap();
-        auto_handoff_step(&keep, Preset::Unset, false, ask).unwrap();
-        assert_eq!(std::fs::read_to_string(path).unwrap(), original);
+        for (original, expected) in [
+            (legacy.to_owned(), true),
+            (
+                legacy.replace("[defaults]", "[defaults]\nauto_handoff = true # keep this"),
+                true,
+            ),
+            (
+                legacy.replace("[defaults]", "[defaults]\nauto_handoff = false # keep this"),
+                false,
+            ),
+        ] {
+            std::fs::write(&path, &original).unwrap();
+            for input in [None, Some(""), Some("invalid")] {
+                auto_handoff_step(&keep, parse_preset(input), false, ask).unwrap();
+                assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+                assert_eq!(
+                    handoff_config::defaults(&keep).unwrap().auto_handoff,
+                    expected
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn interactive_handoff_setup_on_legacy_config_defaults_to_yes() {
+        let dir = tempfile::tempdir().unwrap();
+        let keep = dir.path();
+        let config = keep.join("bridge.toml");
+        let legacy = include_str!("../tests/fixtures/bridge/lead.toml");
+        std::fs::write(&config, legacy).unwrap();
+        auto_handoff_step(keep, Preset::Unset, true, &mut |prompt, current| {
+            assert!(prompt.contains("Current setting: on. [Y/n]"));
+            assert!(current);
+            current
+        })
+        .unwrap();
+        assert!(handoff_config::defaults(keep).unwrap().auto_handoff);
+        assert!(std::fs::read_to_string(config)
+            .unwrap()
+            .contains("auto_handoff = true"));
     }
 
     // ── the live bridge is on by default (10.1.3) ──
@@ -1182,7 +1252,8 @@ mod tests {
         assert!(keep.join("bridge.toml").is_file());
 
         // What setup does next for an on bridge: the vendor hooks and MCP entry, then the block.
-        let fixture_binary = Path::new("/csr-engine-fixture");
+        let fixture_exe = std::env::current_exe().unwrap();
+        let fixture_binary = fixture_exe.as_path();
         setup_vendors::install_with_notice(
             &place.home,
             &place.codex_dir,
@@ -1209,6 +1280,10 @@ mod tests {
             place.home.join(".gemini/config/hooks.json"),
             place.home.join(".gemini/config/mcp_config.json"),
             place.home.join(".gemini/antigravity-cli/settings.json"),
+            place
+                .home
+                .join(".claude-self-reflect/csr-companion/agy-allow-rules.json"),
+            place.home.join(".claude-self-reflect/agy-allow-rules.lock"),
             targets.claude[0].clone(),
             targets.codex[0].clone(),
             targets.agy[0].clone(),
@@ -1238,7 +1313,7 @@ mod tests {
             );
         }
         assert!(notice[1].starts_with(
-            "It writes CSR hooks, an MCP server entry and a marked csr:bridge block into: "
+            "It writes CSR hooks, an MCP server entry, agy permission settings, a receipt, a lock file and a marked csr:bridge block into: "
         ));
         // Claude Code gets no new hook entries from the bridge.
         assert!(!place.home.join(".claude/settings.json").exists());

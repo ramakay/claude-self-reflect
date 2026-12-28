@@ -33,7 +33,7 @@
 //! a live worker on the same key and never deletes a newer Stop's input.
 
 use std::ffi::OsString;
-use std::fs::{File, OpenOptions};
+use std::fs::OpenOptions;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
@@ -42,6 +42,7 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
 use super::HookInput;
+use crate::bridge::HeldFlock;
 use crate::search::cross_project::resolve_project_from_cwd;
 
 /// Folder under the data dir holding the spools and locks.
@@ -191,6 +192,29 @@ pub fn has_pending(dir: &Path, key: &str) -> bool {
     spool_path(dir, key).exists() || work_path(dir, key).exists()
 }
 
+/// A worker with a claim drains new spools before it exits, including one
+/// written just as it releases the key. An empty lock holder does not make
+/// that promise, so only rely on a worker with a claim already present.
+fn worker_has_claim(dir: &Path, key: &str) -> bool {
+    if !work_path(dir, key).is_file() {
+        return false;
+    }
+    let Ok(file) = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(lock_path(dir, key))
+    else {
+        return false;
+    };
+    match fs2::FileExt::try_lock_exclusive(&file) {
+        Ok(()) => {
+            let _ = fs2::FileExt::unlock(&file);
+            false
+        }
+        Err(error) => error.kind() == io::ErrorKind::WouldBlock,
+    }
+}
+
 /// Starts the detached worker. A trait so tests can fail the spawn.
 pub trait WorkerSpawner {
     fn spawn(&self, argv: &[OsString]) -> io::Result<()>;
@@ -240,7 +264,7 @@ fn worker_argv(db_path: &Path, projects_dir: &Path, key: &str) -> Vec<OsString> 
 /// What `hook stop` does after it has tried to hand the Stop off.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Handoff {
-    /// The spool is written and the worker started; the hook may exit.
+    /// The spool is written and a worker is responsible for it; the hook may exit.
     Detached,
     /// The spool is written but the worker did not start; the hook drains this
     /// key itself with [`drain_here`].
@@ -267,6 +291,9 @@ pub fn detach_stop_with(
     if let Err(e) = write_spool(&dir, &key, input) {
         eprintln!("CSR: stop spool failed, running inline: {e}");
         return Handoff::Inline;
+    }
+    if worker_has_claim(&dir, &key) {
+        return Handoff::Detached;
     }
     if let Err(e) = spawner.spawn(&worker_argv(db_path, projects_dir, &key)) {
         eprintln!("CSR: stop worker did not start, draining in the hook: {e}");
@@ -315,7 +342,7 @@ pub fn detach_stop(
 
 /// The session's worker lock. Held for as long as the value lives.
 pub struct KeyLock {
-    _file: File,
+    _file: HeldFlock,
     dir: PathBuf,
     key: String,
 }
@@ -331,7 +358,7 @@ impl KeyLock {
         let file = options.open(lock_path(dir, key)).ok()?;
         fs2::FileExt::try_lock_exclusive(&file).ok()?;
         Some(Self {
-            _file: file,
+            _file: HeldFlock::new(file),
             dir: dir.to_path_buf(),
             key: key.to_string(),
         })
@@ -642,6 +669,41 @@ mod tests {
     }
 
     #[test]
+    fn a_claimed_stop_leaves_the_latest_spool_for_the_active_worker() {
+        inline_off();
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("csr-engine.db");
+        let dir = spool_dir(&db);
+        let spawner = Recording(Default::default());
+        write_spool(&dir, "sid", &input("sid", "/t/previous.jsonl")).unwrap();
+        let lock = KeyLock::try_acquire(&dir, "sid").unwrap();
+        assert_eq!(
+            lock.claim_next().unwrap().transcript_path.as_deref(),
+            Some("/t/previous.jsonl")
+        );
+        assert_eq!(
+            detach_stop_with(&db, tmp.path(), &input("sid", "/t/latest.jsonl"), &spawner),
+            Handoff::Detached
+        );
+        assert!(spawner.0.lock().unwrap().is_empty());
+        lock.finish();
+        assert_eq!(
+            lock.claim_next().unwrap().transcript_path.as_deref(),
+            Some("/t/latest.jsonl")
+        );
+        lock.finish();
+        assert!(!has_pending(&dir, "sid"));
+        // An idle holder with no claim must not suppress the launch.
+        assert_eq!(
+            detach_stop_with(&db, tmp.path(), &input("sid", "/t/next.jsonl"), &spawner),
+            Handoff::Detached
+        );
+        assert_eq!(spawner.0.lock().unwrap().len(), 1);
+        drop(lock);
+        assert!(has_pending(&dir, "sid"));
+    }
+
+    #[test]
     fn no_session_id_runs_inline() {
         inline_off();
         let tmp = tempfile::tempdir().unwrap();
@@ -677,9 +739,12 @@ mod tests {
             "one worker per session"
         );
         assert!(has_pending(&dir, "s"), "the spool stays for the holder");
+        // A process that starts while the lock is held keeps a copy of the open file for an
+        // instant. The copy must not keep the lock.
+        let copy = holder._file.try_clone().unwrap();
         drop(holder);
-        crate::maintenance::wait_flock_free_for_test(&lock_path(&dir, "s"));
         assert!(KeyLock::try_acquire(&dir, "s").is_some());
+        drop(copy);
     }
 
     #[test]

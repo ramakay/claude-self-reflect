@@ -960,10 +960,13 @@ fn m_manifest(doc: &Doc<'_>, at: usize) -> Option<usize> {
     if !doc.line(at).starts_with(MEMORY_MANIFEST_HEADER) {
         return None;
     }
-    let expected: Vec<&str> = crate::hooks::session_start::MEMORY_MANIFEST
+    let mut expected: Vec<&str> = crate::hooks::session_start::MEMORY_MANIFEST
         .lines()
         .take_while(|line| !line.is_empty())
         .collect();
+    if doc.line(at) == crate::hooks::session_start::HOST_MANIFEST_LINE {
+        expected[0] = doc.line(at);
+    }
     lines_equal(doc, at, &expected)
 }
 

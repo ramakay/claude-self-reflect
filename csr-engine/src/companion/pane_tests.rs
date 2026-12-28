@@ -88,6 +88,31 @@ pub(super) fn quiet_pane() -> (tempfile::TempDir, Pane) {
     (home, pane)
 }
 
+#[test]
+fn emitted_cjk_masthead_pads_to_twenty_terminal_cells() {
+    let (_home, mut pane) = quiet_pane();
+    pane.pixels = false;
+    let registry = pane.paths.home.join(".claude/sessions");
+    std::fs::create_dir_all(&registry).unwrap();
+    std::fs::write(
+        registry.join("4242.json"),
+        json!({"sessionId": pane.sid, "name": "csr-engine-4e", "nameSource": "derived"})
+            .to_string(),
+    )
+    .unwrap();
+    let now = 1_800_000_000.;
+    super::super::work_name::offer(&pane.paths.keep, &pane.sid, "日本語の仕事", now).unwrap();
+    let data = json!({"id": pane.sid});
+    let mut composition =
+        super::super::render::instrument::Composition::build(&json!({}), &data, now);
+    super::super::bridge_view::attach_team(&mut composition, &pane.paths, &pane.sid, &data);
+
+    let frame = pane.instrument_frame(&composition, 20, 30);
+    let heading = plain(&frame[0]);
+    assert_eq!(heading, "日… · csr-engine-4e ");
+    assert_eq!(ratatui::text::Span::raw(&heading).width(), 20);
+}
+
 mod click_frame {
     use super::*;
     use crate::companion::{render::kitty::SYNC_OFF, watch::write_frame};
@@ -178,6 +203,33 @@ mod click_frame {
         assert_eq!(dropped.len(), 1);
     }
 
+    /// The loop takes the reports of a wheel together, so a press behind them already waits in
+    /// `replay` when their page is written. It was aimed at the page before that one.
+    #[test]
+    fn a_press_behind_wheel_reports_belongs_to_the_picture_before_them() {
+        let key = Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        let write = |waits: Vec<Event>, bytes: String, input| {
+            let mut replay = VecDeque::from(waits);
+            let dropped = write_frame(
+                &mut io::sink(),
+                bytes.as_bytes(),
+                input,
+                &mut replay,
+                || Ok(None),
+            )
+            .unwrap();
+            (dropped.len(), Vec::from(replay))
+        };
+        let page = || format!("picture{SYNC_OFF}");
+        let (late, rest) = write(vec![down(), key.clone()], page(), true);
+        assert_eq!((late, rest), (1, vec![key.clone()]));
+        // Behind a key it waits its turn, and a page nobody's input asked for takes none.
+        let (late, rest) = write(vec![key.clone(), down()], page(), true);
+        assert_eq!((late, rest), (0, vec![key, down()]));
+        let (late, rest) = write(vec![down()], page(), false);
+        assert_eq!((late, rest), (0, vec![down()]));
+    }
+
     #[test]
     fn second_down_during_legend_close_does_not_open_bridge_underneath() {
         let (_home, mut pane) = popup();
@@ -261,6 +313,7 @@ fn lost_popup(key: &str) -> Popup {
         copied: false,
         note: None,
         scroll: 0,
+        group: Vec::new(),
     }
 }
 
@@ -275,6 +328,7 @@ fn r_and_s_on_the_handed_popup_type_only_what_a_drawn_frame_made() {
         copied: false,
         note: None,
         scroll: 0,
+        group: Vec::new(),
     });
     pane.popup_send = Some("resume text".into());
     // No frame has drawn this popup: nothing is typed and nothing is said.

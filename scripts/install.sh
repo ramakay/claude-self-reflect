@@ -38,8 +38,9 @@
 # the first screen shows its notice (the files it writes and how to turn it
 # off), and "Keep the live bridge on? [Y/n]" passes CSR_BRIDGE_CONSENT=yes on
 # Enter or no answer, =no only on "n"/"no". CSR_NO_BRIDGE=1 skips the question
-# and setup records off. When the live bridge is enabled, the auto hand-off
-# answer reaches setup as CSR_AUTO_HANDOFF_CONSENT=yes|no.
+# and setup records off. When the live bridge is enabled, auto hand-off is
+# on by default. The current setting is kept unless changed at the prompt,
+# whose answer reaches setup as CSR_AUTO_HANDOFF_CONSENT=yes|no.
 
 set -e
 
@@ -1012,7 +1013,7 @@ ask_auto_handoff() {
         off) handoff_default=no; handoff_choices='y/N' ;;
         *)   return 0 ;;
     esac
-    printf "\n  \033[1mMove the lead to another agent when the lead's weekly allowance runs low? (off by default)\033[0m\n" >> "$TTY_DEV"
+    printf '\n  \033[1mMove the lead to another agent automatically, for example when weekly allowance runs low or the lead is unavailable? (on by default)\033[0m\n' >> "$TTY_DEV"
     printf '  Current setting: %s. [%s] ' "$handoff_state" "$handoff_choices" >> "$TTY_DEV"
     handoff_answer=""
     read -r handoff_answer <&3 || handoff_answer=""

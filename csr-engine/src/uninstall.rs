@@ -35,7 +35,7 @@
 //! and runs only the read-only probes `npm ls` and `ps`), and the plan is printed.
 
 #[path = "uninstall_bridge.rs"]
-mod bridge_clean;
+pub(crate) mod bridge_clean;
 pub(crate) use bridge_clean::is_csr_bridge_hook_command;
 #[path = "uninstall_residue.rs"]
 mod residue;
@@ -121,6 +121,7 @@ pub fn run(args: &UninstallArgs, db_path: &Path) -> i32 {
     ok &= settings_step(&home, apply, &mut out);
     ok &= mcp_step(&home, apply, &mut out);
     ok &= residue::local_mcp_step(&home, apply, &mut out);
+    ok &= crate::companion::codex_compact::native_config::uninstall_step(&home, apply, &mut out);
     ok &= codex_step(&home, apply, &mut out);
     ok &= bridge_clean::codex_bridge_approvals_step(&home, apply, &mut out);
     ok &= bridge_clean::codex_bridge_hooks_step(&home, apply, &mut out);
@@ -139,20 +140,22 @@ pub fn run(args: &UninstallArgs, db_path: &Path) -> i32 {
         ok = false;
     }
     ok &= residue::npm_step(apply, hold_data, &mut out);
-    if hold_data && args.purges() {
+    let data_ok = if hold_data && args.purges() {
         out.push(
             "data: kept, because the daemon is not confirmed stopped. Stop it, then run \
              `csr-engine uninstall --yes --purge` again"
                 .into(),
         );
+        false
     } else {
-        ok &= data_step(&home, apply, args, &mut out);
-    }
+        data_step(&home, apply, args, &mut out)
+    };
+    ok &= data_ok;
     ok &= cache_step(apply, &mut out);
     let processes = residue::process_report(
         &binaries,
         &home.join(DATA_DIR),
-        args.purges() && !hold_data,
+        args.purges() && data_ok,
         agents.signalled,
     );
     // Last: nothing after this may need the binary.
@@ -267,14 +270,18 @@ fn human(bytes: u64) -> String {
 
 /// Copy `text` to a new `<file>.csr-uninstall-<secs>` beside `file`, owner-only. Created
 /// exclusively, so an earlier backup is never overwritten and a link at the name is not followed.
-fn write_backup(file: &Path, text: &str) -> Result<PathBuf, String> {
+pub(crate) fn write_backup(file: &Path, text: &str) -> Result<PathBuf, String> {
+    write_backup_with_tag(file, text, "csr-uninstall")
+}
+
+pub(crate) fn write_backup_with_tag(file: &Path, text: &str, tag: &str) -> Result<PathBuf, String> {
     let name = file.file_name().and_then(|n| n.to_str()).unwrap_or("file");
     let secs = unix_secs();
     for n in 0..100u32 {
         let suffix = if n == 0 {
-            format!("{name}.csr-uninstall-{secs}")
+            format!("{name}.{tag}-{secs}")
         } else {
-            format!("{name}.csr-uninstall-{secs}-{n}")
+            format!("{name}.{tag}-{secs}-{n}")
         };
         let path = file.with_file_name(suffix);
         match create_private(&path) {
@@ -308,7 +315,7 @@ fn create_private(path: &Path) -> std::io::Result<std::fs::File> {
 
 /// Write `body` to a fresh temp file beside `target`, with `target`'s permissions. The name is
 /// never reused (exclusive create, retried under a new name), so nothing planted there is written.
-fn write_temp(target: &Path, body: &str) -> Result<PathBuf, String> {
+pub(crate) fn write_temp(target: &Path, body: &str) -> Result<PathBuf, String> {
     let name = target
         .file_name()
         .and_then(|n| n.to_str())
@@ -1326,9 +1333,9 @@ fn data_step(home: &Path, apply: bool, args: &UninstallArgs, out: &mut Vec<Strin
             return false;
         }
     }
-    let doomed: Vec<&PathBuf> = children
-        .iter()
-        .filter(|p| !(keep_mirror && **p == mirror))
+    let doomed: Vec<PathBuf> = children
+        .into_iter()
+        .filter(|p| !(keep_mirror && *p == mirror))
         .collect();
     let bytes: u64 = doomed.iter().map(|p| tree_size(p)).sum();
     if !apply {
@@ -1350,6 +1357,13 @@ fn data_step(home: &Path, apply: bool, args: &UninstallArgs, out: &mut Vec<Strin
                 "data: keeping {} until bridge clients close: {error:#}",
                 data.display()
             ));
+            return false;
+        }
+    };
+    let _agy = match crate::bridge::setup_agy::guard_receipt_purge(home, &data, &doomed) {
+        Ok(guard) => guard,
+        Err(error) => {
+            out.push(format!("data: kept the agy ownership receipt: {error:#}"));
             return false;
         }
     };

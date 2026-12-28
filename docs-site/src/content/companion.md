@@ -1,322 +1,223 @@
-# Choose a companion view and read the room
+# Companion
 
-Open the view your host supports, identify who holds the work and check the readings available for that session.
+The Companion is the side panel where you see what your agent is doing and what Self-Reflect found in its past work.
 
-**Works in** Claude Code, Codex CLI and agy in herdr. The in-session panel is Claude Code only.
+## What it is
 
-## Choose a view
+The Companion sits beside your agent and shows your session, your room and your usage. It has three forms:
 
-| Where you run your coding agent | What you get | How it opens |
-|---|---|---|
-| A terminal, inside [herdr](https://herdr.dev) | The **herdr pane** beside your coding agent, labelled `CSR`, with the card keys (`i` figure, `b` theme, `q` close) | It can open when an interactive session starts in an indexed project. In Claude Code, `/csr` opens it again. |
-| Inside herdr, in macOS Terminal.app | The herdr pane, with the cards drawn as text, not pictures | Same as above |
-| A plain terminal, no herdr | In-session panel in Claude Code where supported | Type `/csr` to request the view. |
+- **The picture panel.** The default in [herdr](https://herdr.dev), beside Claude Code, Codex or agy. It needs a terminal that shows pictures, and a GPU.
+- **The classic cards.** The pane as it was in 10.1.5. You get it when the picture panel cannot run, or when you ask for it.
+- **The `/csr` panel.** A smaller panel inside Claude Code, for a plain terminal.
 
-Use herdr if you want the companion on screen all the time, with the full cards. Use the in-Claude panel if you do not want another tool: it needs nothing beyond setup.
+![The Home page of the picture panel with invented data: the Bridge with Claude Code as lead, Codex and agy; the week of four plans, where Codex runs out on Monday; a waiting what-if question with four answers; and the Duck with its Auto switch](images/pane/panel-home.webp)
 
-### Requirements
+This page is the reference for the pane in herdr. To pick a form, read [Which view to use](#/docs/companion-views).
 
-- For the Claude Code panel, install the companion through `csr-engine setup` or `csr-engine companion plugin install`.
-- For a split, install herdr on your `PATH` or provide its location with `HERDR_BIN_PATH`.
-- Picture cards require compatible terminal graphics. Text mode can be selected explicitly.
+## Open it
 
-## Open the panel in Claude Code
+1. Run `csr-engine setup`. It installs the Claude Code plugin. To install only the plugin, run `csr-engine companion plugin install`.
+2. Restart Claude Code, or run `/reload-plugins`.
+3. In a project you have worked in, type `/csr`.
 
-1. Run setup. It installs the plugin after its other steps succeed, under the same consent:
-   ```bash
-   csr-engine setup
-   ```
-   Check the setup report for the installed companion version and scope.
-2. Restart Claude Code, or run `/reload-plugins` in a session that is already open.
-3. Open Claude Code in a project you have worked in.
-4. Type `/csr` and press Enter.
+In herdr, the Claude Code plugin can open the pane when you start a session in a repository. In Codex and agy, either local or [Bridge](#/docs/bridge) SessionStart can open it in an indexed folder or a subfolder.
 
-**What to check:** type `/csr` to request the panel. Automatic placement depends on the host, project and available space.
+## Find your way
 
-## Open a pane in herdr
+- **The bar at the foot** has six tabs: Home, Changes, Threads, Dreams, Usage and Bridge. A dot on a tab means that something there waits for you. The session title appears on every page. The copy icon copies its title, ID and room address when available. Home keeps the waiting dream and answers above goals.
+- **The line at the top** shows the session's name, how full its context is, what waits for you and who is in the room.
+- **The moon or sun** switches between light and dark. The panel starts light each time.
+- **The menu** at the top right opens More, which lists every other page by name.
+- **The arrow** at the top left, or `Esc`, goes back to the page you came from.
 
-1. Install herdr:
-   ```bash
-   brew install herdr
-   ```
-2. Run setup, if you have not:
-   ```bash
-   csr-engine setup
-   ```
-3. Start herdr in your project folder:
-   ```bash
-   cd /path/to/your/project
-   herdr
-   ```
-4. In the herdr pane, start Claude Code, Codex or agy. For example, to start Claude Code:
-   ```bash
-   claude
-   ```
+Click a card to open it. Scroll with the wheel or the keys.
 
-**What to check:** look for the `CSR` pane beside the session. In Claude Code, you can also request it with `/csr`.
+## The pages
 
-`/csr` in herdr closes any older `CSR` pane in the same tab and opens a fresh one, so the pane always follows the session you typed it in. Its answer reads `CSR pane opened beside this one`.
+### Home
 
-## Check the active view
+Home shows what needs you first. A line on top says when the background service is not running.
 
-- Type `/csr`. The answer says `CSR pane opened beside this one` in herdr, and `CSR pane opened` for the in-Claude panel.
-- `HERDR_PANE_ID` indicates a herdr session. If the split fails, the Claude Code plugin can fall back to the in-session panel.
-- Check that the plugin is installed and on:
-  ```bash
-  claude plugin list
-  ```
-  Look for `csr-companion@claude-self-reflect`.
-- The herdr pane is a process of its own. `ps -ax | grep "csr-engine companion pane"` lists it while it runs.
-
-## Switch views
-
-You do not run setup again to switch. The plugin decides at each session start and each `/csr`.
-
-**From the in-Claude panel to herdr:**
-
-1. `brew install herdr`
-2. Quit Claude Code.
-3. Run `herdr` in your project folder, then `claude` inside it.
-
-**From herdr to the in-Claude panel:**
-
-1. Quit Claude Code in herdr. Press `q` in the `CSR` pane to close it.
-2. Start `claude` in a plain terminal window.
-3. Type `/csr`.
-
-If the plugin cannot open a herdr split (herdr is not on your `PATH`, or a herdr command fails), it opens the in-Claude panel instead.
-
-## Choose picture or text cards
-
-This applies to the herdr pane only. The in-Claude panel is drawn by Claude Code and has no pictures.
-
-- Kitty graphics depend on terminal detection and the pixel override. Terminal.app defaults to text.
-- herdr started from Terminal.app gets text cards, because Terminal.app does not draw kitty graphics. The pane knows the app herdr's server was started from, even when you attach from another terminal.
-- `CSR_COMPANION_PIXELS=0` asks for text cards anywhere. `CSR_COMPANION_PIXELS=1` forces pictures on, for example for a herdr server started in Terminal.app that you attach to from Ghostty.
-
-The pane reads the variable, not Claude Code. Set it where herdr's panes start, for example in `~/.zshrc`, then start a new herdr session.
-
-## Identify your session
-
-Pane height determines whether the header fits a second row. Team details depend on the room and available space.
-
-### Row 1: session name and context
-
-- **Name size.** The session name draws at 22.5 pt in full rows, 17 pt on small rows, and 12.5 pt in a short pane's one-line header.
-- **Session work names.** Sessions without an explicit `/rename`, a user-set Claude registry name, a Codex `thread_name`, or an `agy` title get a short display name (2 to 4 words, sanitized, at most 48 characters) from the dreamer's existing look. This uses no extra model call. Explicit renames and titles always win.
-- **Held names.** The first dreamer name shows after one look. After that, a new name replaces the shown one only when it changes more than half of the words, two consecutive looks agree on it, and those two looks are at least 30 minutes apart and at least 30 minutes after the shown name. A denied look keeps the last name.
-- **Address.** When the work name differs from the session's address (for example `csr-engine-50`), the address sits after it in quiet text when it fits. Display names never replace real addresses in `SendMessage` or `csr-engine companion bridge team`.
-- **Context readout.** Claude Code supplies native fields. Codex CLI can report 75% or higher with a room peer. agy has no native percentage producer. An unavailable reading can display `ctx --`.
-
-### Row 2: workers by vendor, peers, and asks
-
-Row 2 shows when the Bridge is on or while any worker runs.
-
-```text
-lead astra-01a2 · Claude 0 · Codex 1 · API 1 · agy 0 · 2 peers · 1 ask
-```
-
-- When another session leads the room, the row starts with `lead <name> ·` and the lead's vendor mark.
-- Vendor counts include workers only. A Claude session with no Claude worker reads `Claude 0`.
-- Subagents count under their own vendor only while they work.
-- Interactive sessions in the room count as peers.
-- API workers count from the API lanes' live files on this Mac. With no API source set up, the row shows `API off`.
-- Asks waiting for you appear at the end in the accent color.
-
-### Header taps and shortcuts
-
-| Input | Opens |
+| Card | What it tells you |
 |---|---|
-| Tap row 1 (session name) or press `N` | **Where the work stands** |
-| Tap row 2 (team row) or press `T` | **Team sheet** |
+| **Bridge** | Who works in the room, and the question that waits for you |
+| **Usage** | Where the week ends for each plan, and which agent has room for work now |
+| **Dreams** | The newest "what if" question, with four answers |
+| **Duck** | Whether the newest dream goes to your agent by itself, and what the agent said of the last ones |
+| **Derived goals** | The goals of this repository. Accept one with its circle. A new session with no goals shows **Last time here** in this place |
+| **Context** | How full the session is |
+| **Same page?** | A model's reading of the asks your agent missed |
+| **Skills** | Something you keep asking for that could be a skill, a rule or a tool |
 
-## Check where the work stands
+### Changes
 
-Press `N` or tap the masthead name to open **Where the work stands**. Inside the sheet, press `T` to switch to the Team sheet, `c` to copy every row with its source, or `N`, `Esc`, or `q` to close it.
+Commits that changed files from your past work, with what stood there before (**Was**) and the commit.
 
-The top line shows the work name, the session address when it differs, and `named <day> <time>` if no answered look named the session in the last 24 hours.
+### Threads
 
-### Status rows
+The session as a story, newest first. Each row starts with one word, such as asked, tinkered, landed, delegated, worried, made room or wondered. The notes of the room stand between them.
 
-| Row | What it shows | Source |
-|---|---|---|
-| **Done** | Newest session story claim (`(not checked)` when ungrounded), else commit count since the last compaction or 12 hours ago, else `Unknown.` | Session story, else `git log` in the session folder |
-| **Now** | Live Bridge and API worker runs, or the current vendor’s session state | Bridge runs, API lane files and session state |
-| **Next** | The Bridge's next task, else the dreamer's next step from a should-be item, else `Unknown.` | Bridge next task, else dreamer's last look |
-| **Blocked** | Asks waiting for you, or `Nothing blocks the work.` | Bridge asks waiting for you |
+![The Threads page with invented data: planned, landed, worried and wondered, each with a sign and its time](images/pane/panel-threads.webp)
 
-### Cost and value this session
+### Dreams
 
-Under the four status rows, a waterfall chart shows Self-Reflect's cost and value for the session in one unit: **input-price tokens** (fresh input 1×, cached input 0.1×, output 5×).
+One "what if" question at a time, with what it rests on. Answer it with **Helpful**, **Considered**, **Not relevant** or **Ask**. For a few seconds, **Undo** or `u` takes an answer back. [How the Companion thinks](#/docs/how-the-companion-thinks) says where the questions come from.
 
-| Row | How it is read |
-|---|---|
-| **Saved by compaction** | Estimate from the cache payback model |
-| **− Compaction cost** | Estimate from the cache payback model |
-| **= Net from compaction** | Compaction savings minus compaction cost |
-| **− Claude looks** | Measured from `dreams.jsonl` for this session |
-| **− Context injected at start** | Marked `unknown` (not counted in this unit) |
-| **− Story, briefings, memory** | Marked `unknown` (`narrative_usage` has no session column) |
-| **= Net, known costs only** | Compaction net minus known costs |
+![The Dreams page with invented data: the question What if a sixth retry reaches the provider, four answers, and the evidence under it](images/pane/panel-dreams.webp)
 
-Unmeasured costs draw hatched and read `unknown`, never `0`. If Neon read looks for this session, those tokens appear outside the sum in Gemini tokens. When the session used recalls, the sheet adds `What the recalls replaced: unknown.`.
+### Usage
 
-Below the waterfall, **Self-Reflect this session** shows rings for compactions, estimated tokens saved (`*`), recalls used, and the estimated share of Claude's weekly limit (`*`). The sheet ends with one footnote: `* Estimate. c copies each row with its source.`
+- **The first sentence** says which plan runs out first at this pace, and when. A plan that lasts until its reset is fine.
+- **Model for calls** shows the next seven days. One bar is the model for architect calls, one is the model for worker calls. The words beside it say whether the load balancer is on. Press it to open the Bridge.
+- **One lane for each plan:** Claude, Codex, Gemini and Antigravity. The thin bar is quota you can use. The hatched part is the time without quota. The ring is the reset. The legend under the plot names every mark.
+- **Models set up** lists each model, its plan, and whether it works now, later or not. "Asks you first" means it starts only after your approval.
+- **Below it:** the 5-hour windows, API credit if you use it, the context, and what Self-Reflect used in this session.
 
-## Read usage and quota
+A reading older than an hour keeps its number and shows its age. It gets no forecast and no advice. A plan that was never read says **No reading yet**.
 
-Press `v` for Usage. The list below describes the Claude Code layout. Codex and agy use vendor-specific meters and available receipts.
+![The Usage page with invented data: at this pace Codex runs out Monday 8:40 am and resets Thursday; one lane each for Claude, Codex, Gemini and Claude in Antigravity; and which agent to use now](images/pane/panel-usage.webp)
 
-1. **Headline and Claude models.** A work-routing direction line built from the Bridge's 75% and 90% weekly headroom thresholds (for example, directing bulk work to `agy` while keeping Claude and Codex for lead and review). When any Claude source is read, one line shows all three places Claude models can be billed: `Claude models: plan 16% · agy 82% · API $200`. When the Claude plan is under its floor, the direction line names `agy` Opus (for lead or interactive work) or an API lane (for headless workers) before other vendors.
-2. **API lanes block.** Sits on top of the vendor columns:
-   - Shows credit left of the recorded credit and its source (`Console balance` when connected and fresh, `by cost API` with an Anthropic admin key, or `by ledger`).
-   - Draws a bar with spent credit and hatched running-worker caps.
-   - Lists `spent $X · N running, up to $Y` (plus promo and org details when Console balance is active), then `Today $X · 7 days $Y · runs out in N d*`.
-   - Shows `API lanes off` when no API source is set up.
-   - Tap the block to view API detail: monthly spend, tier cap, auto-reload, and account rate limits recorded by `csr-engine companion api setup`.
-3. **Vendor columns.** Available readings depend on installation, consent and freshness. A missing value is unknown.
-4. **Context.** Shows tokens used of the window, the hatched auto-compact buffer (when `autoCompactWindow` is set), a segment bar, and prompt cache state.
-5. **Self-Reflect this session.** Shows rings for compactions, estimated tokens saved, recalls used, and the share of Claude's week. Tap to open **What Self-Reflect used**.
-6. **Needs you.** At the foot of the card, up to 3 items in urgency order, each paired with the action that clears it.
-7. **Footnote.** `* Estimate. Tap a figure for its source.`
+### Bridge
 
-### Needs you and silent faults
+- **The team.** The lead stands on top. Each session, worker and subagent hangs under the one that started it, with its task, its state and its last note. Click one for details. **Org** and **Graph** are two ways to draw it.
+- **What waits.** A question for you, or an offer to hand the lead over, stands above the team.
+- **Load balancer.** The model for architect calls, the model for worker calls, and why. **Use** prepares the next ready task for the verified lead to submit.
+- **Room activity.** The notes, in the groups **For you**, **Now** and **Earlier**.
+- **Copy invite** copies the steps for another agent to join. [Invite a teammate](#/docs/bridge#invite-a-teammate) has the rest.
 
-Every minute, the pane checks local daemon logs and usage feeds (with no model calls or network requests) and puts silent faults at the top of **Needs you**:
+If the Bridge is off, the page says so and has the button to turn it on.
 
-| Condition | Threshold | Action shown |
-|---|---|---|
-| Repeated daemon `WARN` or `ERROR` lines in `daemon.err.log` or `daemon.log` (such as Bridge disk I/O errors) | 5 or more matching lines in 30 minutes | `Run: csr-engine status --deep` |
-| Claude 7-day feed stale or 7-day row missing | Over 30 minutes old | `Reopen the pane.` |
-| Codex weekly reading stale | Over 2 hours old | `Reopen the pane.` |
-| `agy` usage stale or missing groups | Over 2 hours old | `Reopen the pane.` |
+### More
 
-After silent faults, **Needs you** shows up to the 3-item cap in this order:
+Agents, Where the work stands, Derived goals, Duck, Same page?, Skills, Context, Quota figure, Summary, Commit log, what Self-Reflect told your agent, Lost and found, and what Self-Reflect used.
 
-1. API credit is used up or runs out in 3 days or less (`Add credit in the Claude Console. Then run: csr-engine companion api setup --credit <USD>`).
-2. API lanes have no key (`Run: csr-engine companion api setup`).
-3. Console balance needs attention, such as an expired session (`Run: csr-engine companion api setup --console`).
-4. Anthropic rejected the admin key.
-5. The CSR daemon is down.
+**Quota figure** shows each limit and the tokens of each turn. **Summary** shows what the last compaction kept. **Lost and found** lists requests that went quiet, in this session and earlier ones.
 
-- **API row on Home.** When an API source is set up and the Home card has room (at least 25 pt spare, or 28 pt on the compact card), the Home weekly meters add a fourth row (`API · $<left> left · $<today> today`) with a spent-share bar. On short or full panes this row drops so other cards stay visible, while the Usage card keeps the full API block.
-- **Bridge headers.** Both the Home Bridge card and the Bridge page (`g`) headers count workers by vendor (`Claude 0 · Codex 1 · API 1 · agy 0`, omitting `API` when unconfigured). Each header then shows asks (`· N for Claude` on Home; `· N waiting for you` on the Bridge page).
-- **Bridge page.** Groups load-balancer, route, hand-off, week-left, run, and unattached context-window lines into one compact routing card. Subagents draw as branch rows under their parent and fold out 2 minutes after finishing. Runs whose process died clear `working` and show `lost · last seen <age> ago`, or `<state> · ended <age> ago` when an ended run still holds an open turn.
-
-## Inspect a card or note
+## Keys
 
 | Key | Action |
 |---|---|
-| `N` | Open or close **Where the work stands** |
-| `T` | Open the **Team sheet** (and switch to it from **Where the work stands**) |
-| `c` | Copy the open sheet or popup |
-| `g` | Open or close the **Bridge** page |
-| `v` | Open or close the **Usage** page |
-| `i` | Toggle figure facts on the Usage page |
-| `o` | Open the first observation or proposal card |
-| `t` | Open or close **Monologue** |
-| `l` | Open or close **Changes** (when commits exist) |
-| `e` / `n` | Expand folded cards / step to the next folded card |
-| `b` | Switch light or dark theme |
-| `q` / `Esc` | Close the open sheet or pane |
+| `l` / `t` / `d` / `v` / `g` | Changes / Threads / Dreams / Usage / Bridge. The same key goes back |
+| `?` | More |
+| `a` / `i` / `s` | Agents / Quota figure / Summary |
+| `G` | Derived goals |
+| `N` | Where the work stands |
+| `T` | The team, on the Bridge page |
+| `Esc` | Close what lies on top, then go back a page |
+| `j` / `k`, arrows, space | Scroll |
+| `Tab` / `Shift+Tab` | Move from button to button. `Enter` or space presses it |
+| `b` | Light or dark |
+| `r` | Read everything again |
+| `q` | Close the pane |
 
-![The herdr pane, top to bottom: the dreamer, Same page?, a skill, memory or tool proposal, Lost and found, where the work stands, usage pace and the context gauge](images/pane-full-10.webp)
+On some pages a key has a meaning of its own:
 
-The main view is a stack of cards, top to bottom:
-
-| Card | What it tells you | How to open more |
+| Where | Key | Action |
 |---|---|---|
-| **Self-Reflect's dreamer** | What the dreamer read of the session and what its last look found | No shortcut |
-| **Same page?** | The model's read: how many of your asks Claude missed, and where you were unclear | Click the card |
-| **Should be a skill / memory / tool** | Something you keep asking for, and where it could live | `o` |
-| **Lost and found** | Requests left open in this session and earlier ones | Click a row |
-| **Where the work stands** | The session story, refreshed as you work, and the files it touched | No shortcut |
-| **Usage and context** | Pace against each vendor's own weekly limit (Claude, Codex, Gemini), a forecast line per vendor to its reset, and what fills the context window | `i` for the figure's facts |
+| Home and Dreams | `1` `2` `3` `4` | Answer the dream: Helpful, Considered, Not relevant, Ask |
+| Home | `y` | Open Dreams |
+| Dreams | left / right / `u` | The dream before or after / undo your last answer |
+| Bridge | `Tab`, `Enter`, left / right | Walk the team, open a session, fold or unfold what is under it |
+| Bridge | `1` to `9` | Open a note |
+| Bridge | `h` / `w` | Accept a hand-off offer / turn the Bridge on |
+| An open note | `c` / `s` / `x` | Copy it / put a draft in the agent's prompt / hide it |
+| A compact offer or countdown | `1` / `0` | Compact now / cancel. This comes before the answers to a dream |
 
-The **CSR handed over** row opens **What CSR told Claude**. The **Self-Reflect this session** row opens **What Self-Reflect used**.
+`s` never presses Enter for you.
 
-### The pages behind the cards
+## Compact at the right moment
 
-- **Monologue** (`t`): the session thinking out loud, newest first. Each row has a word for what happened: asked, tinkered, landed, delegated, heard back, made room (a compaction), wondered (a dream), left open. Click a left-open row for its handoff. `j`/`k` scroll; `t` or Esc goes back.
-- **Changes** (`l`): commits that changed files from your past work. When Claude opens one of those files, Self-Reflect can point to them. The key shows only when there are commits.
-- **What CSR told Claude:** displays recorded handover text and an estimated token count based on characters. Press `c` to copy or Esc to close.
-- **What Self-Reflect used**: what Self-Reflect spent or caused, by role. The dreamer and the pane runner come first; the pane runner makes no model calls. Then narratives, the compactions Self-Reflect started, what it injected into Claude's turns, its own lookups, and the bridge runs it routed to each lane and vendor. Each vendor is counted in its own week, with tokens split into fresh, cached and output. Every number is marked M (measured) or E (estimated, with its basis). Anything nobody counted says "not recorded", never 0. `j`/`k` scroll it.
-- **Should be a skill / memory / tool** (`o`): one proposal at a time, with your own words as evidence. `s` sends it to Claude, `c` copies it, `x` hides it, Tab shows the next one.
+The Companion can offer to compact between turns in Claude Code and Codex. Codex needs the full Bridge Stop hook and the shared server. The card stands over the page. Press `1` for **Compact now** or `0` for no.
 
-![The Monologue page](images/pane-monologue-10.webp)
+By default it asks. Choose **Ask**, **Auto** or **Off** on the **Context** page, under More. Codex Auto uses its own post-turn compaction at 70% of the effective window, or the percentage you set. New threads load it. Codex follows Claude Code until you choose separately.
 
-![What CSR told Claude](images/pane-told-claude-10.webp)
+[Compaction](#/docs/compaction) compares it with the agent's own compaction, for Claude Code and for Codex.
 
-![A proposal to save a memory, with the evidence and the send, copy and hide keys](images/pane-proposal-10.webp)
+## Dreams that go to your agent
 
-Other keys on the main view: `b` theme, `q` close, `d` the dream queue when it has items. A narrow pane shortens the labels, for example `chg` and `mono`.
+With the panel open, a new dream goes to your agent by itself five seconds after it appears. In a terminal outside herdr or without the panel, Claude Code and Codex receive it with your next message. The first time, a notice explains the choice. Turning it off takes back waiting dreams. The open Dreams card and Duck card count down; **Cancel** stops it. It is on by default and needs the Bridge. Claude Code in the VS Code chat and in the desktop app gets dreams only while a Companion panel is open. Codex in an IDE or desktop app has no automatic delivery.
 
-### Other controls in the companion
+- Nothing is typed over your words. With your cursor or a draft in the agent's prompt, the dream goes with your next message, and Cancel works until then.
+- It waits while the agent works, asks you something or compacts.
+- It never sends one dream twice. It sends at most one between two of your prompts, and ten a day in a project.
+- The agent checks the dream, changes nothing and answers with a verdict and one sentence why.
 
-- **How Claude read you:** spots shorthand Claude misread, such as "dknr" read as "done".
-- **Your rules:** corrections you typed, kept in your own words, never Claude's.
-- **CSR told Claude, Last session, Todos left:** cards showing the injected recap, the previous session and carry-over todos.
-- **Cockpit gauges:** context, payback, cache and your account quotas.
-- **`i`:** opens Usage and toggles its figure.
-- **Changes (`l`):** connects recorded shifts to anchors, code nodes or witness bindings.
-- **`m`:** toggles the same Changes view as `l`.
-- **Heads up band:** the companion can show a recorded change when the current file matches earlier work.
-- **You Should Know:** the companion can add a brief to a recognized proposal request from another plugin.
-- **Terms coach:** offers a `## Terms` line for your CLAUDE.md that teaches Claude your shorthand.
-- **Push guard:** opt-in. Blocks `--no-verify` and pushes to protected branches. A guard rail, not a security boundary.
-- **Deferred threads:** before compaction, the companion can pass “later” threads to the summarizer as reminders. Compaction continues if this fails. Long subagent briefs keep their beginning and end.
-- **autoCompact:** `off`, `suggest` (default) or `auto`.
-- **Status line retired:** the pane's masthead shows context and limits. `csr-engine hook install --apply` puts back a status line an older version wrapped, and `/csr statusline` now only says so.
-- **Phone layout:** the pane has a layout for a narrow terminal.
-- **One dreamer per session, crash guard:** a lease stops two dreamers on one session, and a broken edit to the pane does not kill it.
+Turn it off with the **Auto** switch on the Duck card, with `csr-engine setup --dreams-to-agent off`, or with `CSR_DUCK_AUTO_REVIEW=0`. Each one is for the whole computer. **Ask** on a dream still sends it by hand.
 
-## Close or disable the view
+The **Dreams** page counts, for this project and 30 days, how many dreams were sent and what your agent said of them. Your own answers stand apart. The **Duck** page shows what the dreamer changed about its own questions, each with **Undo**.
 
-- **Close it for now:** press `q` in the herdr pane, or close the in-Claude panel with the `×` at its top right. The herdr pane opens again at the next session start in a project folder.
-- **Turn the companion off:** there is no switch for the view alone. Disabling the plugin turns off everything it does in Claude Code, `/csr` included:
-  ```bash
-  claude plugin disable csr-companion@claude-self-reflect
-  ```
-  Later runs of `csr-engine setup` keep it disabled. `claude plugin enable csr-companion@claude-self-reflect` turns it back on.
-- **Never install it:** `csr-engine setup --no-companion`. To add it later: `csr-engine companion plugin install`.
+![The Duck page with invented data: how a dream reaches your agent, and the dreams of this session](images/pane/panel-duck.webp)
 
-Search, the hooks, the MCP tools and the daemon do not need the companion. They keep working with it off.
+## Goals
 
-## Why is the view missing?
+**Derived goals** says what the work in this repository is for. Press `G`, then accept, correct or reject a goal, declare one, or make one from a note or a dream. The command line does the same: `csr-engine companion goals list`.
 
-### No panel after setup, plain terminal
-Type `/csr` to request the panel. Check host support and available width if it does not appear.
+With the Bridge on, up to four goals reach two windows by themselves: the lead, and the window last used. They get them with a prompt, and once more when the list changes. An idle one in herdr gets a pointer. Typing helps route the notes and does not move the lead. The lead seat is checked every 60 seconds. A goal you did not accept is marked as not confirmed. Other sessions and workers get only the goals you accepted and shared. `CSR_GOAL_DELIVERY=0` stops the delivery to your windows.
 
-### `/csr` is not a command
-The plugin is not loaded. Run `/reload-plugins` or restart Claude Code. If `claude plugin list` does not show `csr-companion@claude-self-reflect`, run:
-```bash
-csr-engine companion plugin install
-```
-If it is listed but disabled, run `claude plugin enable csr-companion@claude-self-reflect`.
+## Read where the work stands
 
-### In herdr, no `CSR` pane opens
-- The folder may be neither a git repository nor a folder Self-Reflect has sessions from. Type `/csr`.
-- Check that `herdr` runs from the shell Claude Code was started in. If it does not, the plugin falls back to the in-Claude panel.
+Press `N`. The sheet shows four rows. **Done** is the newest claim about finished work, marked `(not checked)` when nothing backs it. **Now** is the live work. **Next** is the next task, or `Unknown.` **Blocked** lists questions that wait for you.
 
-### Black boxes, garbled rows or no pictures in the herdr pane
-Your terminal does not draw the pictures. Use text cards: set `CSR_COMPANION_PIXELS=0` where herdr's panes start, then start a new herdr session.
+Below them, a chart shows what Self-Reflect cost and saved in this session, in input-price tokens. A cost that was not measured reads `unknown`, never `0`. Estimates carry a `*`.
 
-### Text cards, but your terminal draws pictures
-Check terminal detection and `CSR_COMPANION_PIXELS`. A text override can also explain text cards.
+## Other things it does
 
-### "CSR engine missing" or "CSR engine keeps stopping"
-The plugin could not start `csr-engine companion serve`. Run `csr-engine setup` again. It rewrites the plugin with the path of the binary you run.
+- **Terms coach.** When you keep explaining a short word of yours, a note above your prompt offers it. Press `1`, **Add to CLAUDE.md**. Self-Reflect writes one line under `## Terms` in your global `CLAUDE.md`, only on that press. `Dismiss` drops it.
+- **Changed-file notes.** After your agent reads a changed file, a note can say **You should know**. After other file tools it says **Heads up**. Claude Code only.
+- **Watch You should know.** Off by default. Turn it on in `/config`.
+- **Push guard.** Off until a `csr-guard.json` file exists in the project's `.claude` folder or your home folder. It blocks `--no-verify` and pushes to protected branches. It is a guard rail, not a security boundary.
 
-## Identify separately installed mods
+## When the picture panel cannot run
 
-The `mods/` folder holds other Claude Code mods. They are not the companion, and setup installs none of them.
+The pane checks before it draws. You get the classic cards when:
 
-| Mod | What it is | Install |
-|---|---|---|
-| `csr-pane` | A TypeScript pane that paints the cards inside Claude Code, opened with `/csr-pane`. Optional. Not part of the 10.1.0 first-run test. | From a clone: `mods/csr-pane/install.sh install`. Undo: `mods/csr-pane/install.sh rollback`. |
-| `csr-recall` | A spike: recall as an in-process function hook. | Loaded by hand with `CLAUDE_CODE_ENABLE_FUNCTION_HOOKS=1 claude --plugin-dir <path>`. See `mods/csr-recall/README.md`. |
-| `csr-decide` | A spike: typed decisions from a local endpoint. | Same flag. See `mods/csr-decide/README.md`. |
+- your terminal shows no pictures. Ghostty, kitty and WezTerm do, and herdr does unless its server was started from Terminal.app
+- there is no GPU. A software renderer does not count
+- the first page did not come within 10 seconds, or three pictures in a row failed later
+
+Then the pane tries the picture panel again after 1, 5 and 30 minutes, and every hour after that, once nobody has touched it for 30 seconds. The reason is one line in `~/.claude-self-reflect/csr-companion/pane-errors.log`.
+
+Set `CSR_COMPANION_RENDERER=classic` to keep the classic cards. Set it where herdr's panes start, for example in `~/.zshrc`, and start a new herdr session.
+
+## The classic cards
+
+![The classic cards with invented data: a what-if question, Same page, a memory proposal, Lost and found, where the work stands, the Bridge with Claude Code as lead, and the week for Claude, Codex and Gemini](images/pane/home.webp)
+
+The classic cards hold the same facts on one Home page, with three pages behind them: **Monologue** (`t`), **Changes** (`l`) and **Bridge** (`g`). The footer shows the keys that fit. A hidden key still works.
+
+| Where | Keys |
+|---|---|
+| Home | `v` Usage, `g` Bridge, `t` Monologue, `l` or `m` Changes, `d` Dreams, `a` Agents, `s` Summary, `N` Where the work stands, `T` Team sheet, `G` Derived goals, `o` the first note card, `1` to `9` open an item or answer a question, `e` and `n` folded cards, `w` turn the Bridge on, `h` accept a hand-off, `i` Quota figure, `b` theme, `q` close, `z` zoom in a narrow phone layout |
+| Usage | `v` back, `i` figure facts |
+| Bridge | `g` back, `s` draft a reply, `x` dismiss, `u` mute a peer, `1` to `9` open an item, `j` and `k` scroll |
+| A popup | `Esc` or `q` close, `c` copy, `s` put the text in the agent's prompt, `x` hide, `Tab`, `n`, `p` and arrows for the next or previous item, `r` resume on **What CSR told Claude**, `m` make a Bridge item a goal |
+| A Codex compact | `1` compact now, `0` cancel, `A` change the choice, `C` request compaction when idle |
+
+## Rest and wake
+
+A pane with nothing to do rests after 5 minutes. It drops its pictures, fonts and database. A key, a click, a resize, new work or a message from Claude Code wakes it. Set `CSR_PANE_IDLE_MINS` to change the time. `CSR_PANE_NO_SLEEP=1` turns rest off.
+
+## What it costs
+
+The new picture panel takes about 50 to 60 MiB of memory most of the time, and jumps for a moment when it draws. In a 30-minute Mac Studio test with 186 clicks and scrolls while the session was writing, it peaked at 964 MiB, was over 150 MiB for 6.6% of the time, and stayed over it for at most 1.3 seconds in a row. When nobody touched it, it peaked at 828 MiB, or 832 MiB while its session was writing, and was over 150 MiB for less than 0.1% of the time. Asleep it took at most 2.6 MiB. Set `CSR_COMPANION_RENDERER=classic` to switch to the classic cards.
+
+The picture pane releases graphics memory after drawing. It sends only screen areas that changed, and reads its sources together twice a minute at rest. A completed turn, wake or opened tab updates at once.
+
+The pane itself makes no model calls. The what-if looks do, on your agent's account, and a dream that goes to your agent is a request on that agent's account. [How the companion thinks](#/docs/how-the-companion-thinks) gives the budget and the off switches.
+
+## Turn it off
+
+- **Close it for now:** press `q`. It can open again at the next session start.
+- **Keep the pane as it was in 10.1.5:** set `CSR_COMPANION_RENDERER=classic`.
+- **Stop panes that open by themselves in Codex and agy:** set `CSR_NO_PANE=1`.
+- **Stop dreams that go to your agent:** `csr-engine setup --dreams-to-agent off`.
+- **Stop the what-if looks:** turn **Dreams** off in `/config`, or set `CSR_NO_DREAMING=1`. In Codex or agy use Dreams or `csr-engine setup --what-if codex off` or `csr-engine setup --what-if agy off`.
+- **Turn off the Claude Code plugin:** `claude plugin disable csr-companion@claude-self-reflect`. This also removes `/csr`. Later runs of `csr-engine setup` keep it off.
+- **Never install it:** `csr-engine setup --no-companion`.
+
+Search, hooks, MCP tools and the daemon keep working without the Companion.
 
 ## Where to go next
 
-- [Diagnose missing readings](#/docs/troubleshooting) to check pane setup and missing usage or context readings.
+- [Pick the view for your terminal](#/docs/companion-views)
+- [Diagnose missing readings](#/docs/troubleshooting)

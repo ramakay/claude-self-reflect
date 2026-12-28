@@ -9,7 +9,158 @@ use crate::bridge::{
 };
 use anyhow::Result;
 use serde_json::{json, Value};
-use std::{fmt::Write, path::Path};
+use std::{
+    fmt::Write,
+    fs::File,
+    io::{Read, Seek, SeekFrom},
+    path::Path,
+    time::{Duration, UNIX_EPOCH},
+};
+
+use crate::hooks::post_tool_use::confirmed_edits::{self, After, EditCall};
+
+/// Join the hook result against the exact completed patch. Requests and room
+/// history are insufficient evidence that the file was written.
+pub(super) fn record_hook_edit(keep: &Path, input: &super::CodexHookInput) -> Result<()> {
+    let (Some(session), Some(turn), Some(call), Some(cwd), Some(transcript)) = (
+        input.session_id.as_deref(),
+        input.turn_id.as_deref(),
+        input.tool_use_id.as_deref(),
+        input.cwd.as_deref(),
+        input.transcript_path.as_deref(),
+    ) else {
+        return Ok(());
+    };
+    if input.tool_name.as_deref() != Some("apply_patch")
+        || ![session, turn, call]
+            .into_iter()
+            .all(|id| !id.trim().is_empty() && id.len() <= 256)
+        || !input
+            .tool_input
+            .as_ref()
+            .and_then(|args| args["command"].as_str())
+            .is_some_and(|patch| patch.trim_start().starts_with("*** Begin Patch"))
+        || !input
+            .tool_response
+            .as_ref()
+            .and_then(Value::as_str)
+            .is_some_and(|result| {
+                result.lines().next() == Some("Exit code: 0")
+                    && result
+                        .lines()
+                        .any(|line| line == "Success. Updated the following files:")
+            })
+    {
+        return Ok(());
+    }
+    let Some(home) = dirs::home_dir() else {
+        return Ok(());
+    };
+    let codex_home = crate::hooks::install_codex::codex_home(&home);
+    let path = Path::new(transcript);
+    if !path.is_absolute()
+        || !path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| {
+                name.starts_with("rollout-")
+                    && name.strip_suffix(".jsonl").is_some_and(|stem| {
+                        stem.strip_suffix(session)
+                            .is_some_and(|prefix| prefix.ends_with('-'))
+                    })
+            })
+    {
+        return Ok(());
+    }
+    use crate::codemap::identity::resolve_safe;
+    let (Ok(sessions), Ok(path)) = (
+        resolve_safe(&codex_home.join("sessions"), Some(&home)),
+        resolve_safe(path, Some(&home)),
+    ) else {
+        return Ok(());
+    };
+    if !path.starts_with(sessions) || !path.is_file() {
+        return Ok(());
+    }
+    let Some(completion) = completed_patch(&path, session, turn, call)? else {
+        return Ok(());
+    };
+    let Some(changes) = completion["item"]["changes"].as_object() else {
+        return Ok(());
+    };
+    let mut edits = Vec::new();
+    for (path, change) in changes {
+        match change["type"].as_str() {
+            Some("add") => {
+                if let Some(content) = change["content"].as_str() {
+                    edits.push((path.as_str(), After::Exact(content)));
+                }
+            }
+            Some("delete") => edits.push((path.as_str(), After::Missing)),
+            Some("update") => {
+                let diff = change["unified_diff"].as_str();
+                if let Some(destination) = change["move_path"].as_str() {
+                    edits.push((path.as_str(), After::Missing));
+                    let after = diff
+                        .filter(|d| !d.is_empty())
+                        .map_or(After::Present, After::UnifiedDiff);
+                    edits.push((destination, after));
+                } else if let Some(diff) = diff {
+                    edits.push((path.as_str(), After::UnifiedDiff(diff)));
+                }
+            }
+            _ => {}
+        }
+    }
+    let completed_by = completion["completed_at_ms"].as_u64().and_then(|ms| {
+        // The rollout timestamp truncates sub-millisecond precision.
+        UNIX_EPOCH.checked_add(Duration::from_millis(ms.saturating_add(1)))
+    });
+    confirmed_edits::record(
+        keep,
+        cwd,
+        EditCall {
+            vendor: "codex",
+            session,
+            turn,
+            id: call,
+            completed_by,
+        },
+        edits,
+    )
+}
+
+fn completed_patch(path: &Path, session: &str, turn: &str, call: &str) -> Result<Option<Value>> {
+    // The hook runs at tool completion. Bound the read even in a long
+    // session and skip a partial first record if the file exceeded the cap.
+    const TAIL_BYTES: u64 = 4 * 1024 * 1024;
+    let mut file = File::open(path)?;
+    let start = file.metadata()?.len().saturating_sub(TAIL_BYTES);
+    file.seek(SeekFrom::Start(start))?;
+    let mut bytes = Vec::new();
+    file.take(TAIL_BYTES).read_to_end(&mut bytes)?;
+    let mut lines = bytes.split(|byte| *byte == b'\n');
+    if start > 0 {
+        lines.next();
+    }
+    for line in lines.rev() {
+        let Ok(record) = serde_json::from_slice::<Value>(line) else {
+            continue;
+        };
+        let payload = &record["payload"];
+        let item = &payload["item"];
+        if record["type"] == "event_msg"
+            && payload["type"] == "item_completed"
+            && payload["thread_id"].as_str() == Some(session)
+            && payload["turn_id"].as_str() == Some(turn)
+            && item["type"] == "FileChange"
+            && item["id"].as_str() == Some(call)
+        {
+            return Ok((item["status"] == "completed").then(|| payload.clone()));
+        }
+    }
+    Ok(None)
+}
 
 /// Tagged response items can include harness-supplied user-role instructions. The
 /// UserMessage completion contains exactly the accepted input and carries its turn id.
@@ -70,6 +221,8 @@ pub(super) struct Room<'a> {
     origin: &'a Origin,
     now: f64,
     has_peer: bool,
+    /// Edits are told without a peer too: one came, and git was late for its room.
+    peer_came: bool,
     /// A helper thread's id and its `data.agent` tag. Its edits are the parent's items.
     agent: Option<(&'a str, Value)>,
 }
@@ -90,8 +243,14 @@ impl<'a> Room<'a> {
             origin,
             now,
             has_peer,
+            peer_came: false,
             agent: None,
         }
+    }
+
+    pub(super) fn peer_came(mut self, came: bool) -> Self {
+        self.peer_came = came;
+        self
     }
 
     /// Publish this room's edits for helper thread `id`, tagged `data.agent = tag`, with an event
@@ -263,7 +422,7 @@ impl<'a> Room<'a> {
             if !files.contains(&rel) {
                 files.push(rel.clone());
             }
-            if self.has_peer {
+            if self.has_peer || self.peer_came {
                 let mut data = json!({"path": rel, "tool": "apply_patch", "type": change["type"]});
                 let (event_key, turn) = match &self.agent {
                     Some((agent_id, tag)) => {

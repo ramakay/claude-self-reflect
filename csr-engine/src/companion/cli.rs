@@ -25,6 +25,8 @@ pub enum CompanionCmd {
     },
     Reader(super::neon::ReaderArgs),
     Bridge(crate::bridge::cli::BridgeArgs),
+    /// Read or manage goals for the current room.
+    Goals(super::goals::Args),
     /// The Anthropic API as a bridge worker lane.
     Api {
         #[command(subcommand)]
@@ -157,7 +159,7 @@ pub fn run(args: &CompanionArgs) -> i32 {
             if !(args.watch || args.frame || args.png.is_some())
                 || !matches!(
                     args.page.as_str(),
-                    "main" | "log" | "summary" | "threads" | "usage" | "bridge"
+                    "main" | "log" | "summary" | "threads" | "usage" | "bridge" | "goals"
                 )
             {
                 eprintln!("companion pane: not yet ported");
@@ -165,6 +167,7 @@ pub fn run(args: &CompanionArgs) -> i32 {
             }
             if args.watch {
                 crate::malloc_role::prepare_burst_process(crate::malloc_role::Role::Pane);
+                super::gpu_files::drop_inherited();
                 // What woke a resting pane: taken here, before any thread, exactly once.
                 super::wake_input::take_from_env();
             }
@@ -229,6 +232,7 @@ pub fn run(args: &CompanionArgs) -> i32 {
         } => return crate::setup::relay_install_command(),
         CompanionCmd::Plugin { command } => run_plugin(command),
         CompanionCmd::Bridge(args) => crate::bridge::cli::run(args),
+        CompanionCmd::Goals(args) => super::goals::run(args),
         CompanionCmd::Api {
             command: ApiCmd::Setup(args),
         } => super::api_setup::run(args),

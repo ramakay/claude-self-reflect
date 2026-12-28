@@ -1,0 +1,85 @@
+/* Style pieces brought back from the live page. Load after site.css and tour.css.
+   Uses the page tokens: --ground --well --ink --accent --raise --raise-sm --press-sm. */
+
+/* ---------------- 1. nav glow: the live page's four colours, blur, drift and timing */
+.nav-glow { position: fixed; z-index: 59; top: -70px; left: 50%; width: min(1280px, 112vw); height: 250px; transform: translateX(-50%); pointer-events: none; opacity: 0; transition: opacity .7s ease;
+  -webkit-mask-image: linear-gradient(#000 35%, transparent); mask-image: linear-gradient(#000 35%, transparent); }
+.nav-glow i { position: absolute; border-radius: 50%; filter: blur(46px); mix-blend-mode: multiply; animation: nav-drift 18s ease-in-out infinite alternate; }
+.nav-glow i:nth-child(1) { left: 6%;  top: 34px; width: 34%; height: 150px; background: rgba(226, 85, 58, .55); }
+.nav-glow i:nth-child(2) { left: 30%; top: 20px; width: 30%; height: 130px; background: rgba(236, 140, 160, .50); animation-delay: -6s; }
+.nav-glow i:nth-child(3) { left: 54%; top: 40px; width: 32%; height: 140px; background: rgba(244, 186, 74, .55); animation-delay: -11s; }
+.nav-glow i:nth-child(4) { left: 74%; top: 26px; width: 22%; height: 120px; background: rgba(132, 156, 184, .42); animation-delay: -3s; }
+@keyframes nav-drift { from { transform: translate3d(-3%, 0, 0) scale(1); } to { transform: translate3d(4%, 10px, 0) scale(1.08); } }
+:root[data-past-film] .nav-glow { opacity: .62; }
+/* Dark ground: the same four pigments, added to the ground instead of painted over it. The blue-grey and the
+   amber need more strength here, or on warm graphite they read as grey and olive. */
+:root[data-theme="dark"] .nav-glow { mix-blend-mode: screen; -webkit-mask-image: linear-gradient(#000 40%, transparent 78%); mask-image: linear-gradient(#000 40%, transparent 78%); }
+:root[data-theme="dark"] .nav-glow i { mix-blend-mode: screen; filter: blur(46px) saturate(1.45); }
+:root[data-theme="dark"][data-past-film] .nav-glow { opacity: .64; }
+:root[data-theme="dark"] .nav-glow i:nth-child(3) { background: rgba(244, 186, 74, .64); }
+:root[data-theme="dark"] .nav-glow i:nth-child(4) { background: rgba(132, 156, 184, .85); filter: blur(46px) saturate(2.2); }
+@media (max-width: 600px) { .nav-glow { height: 190px; top: -60px; } .nav-glow i { filter: blur(34px); } :root[data-theme="dark"] .nav-glow i { filter: blur(34px) saturate(1.45); } }
+@media (max-width: 600px) { :root[data-theme="dark"] .nav-glow i:nth-child(4) { filter: blur(34px) saturate(2.2); } }
+
+/* ---------------- 2. translucent pill. site.css keeps the solid --ground as the fallback. */
+.bar::before { box-shadow: inset 0 1px 0 rgb(255 255 255 / .7), 0 10px 30px -14px rgb(36 33 30 / .28); }
+:root[data-theme="dark"] .bar::before { box-shadow: inset 0 1px 0 rgb(255 255 255 / .1), 0 10px 30px -14px rgb(0 0 0 / .6); }
+@supports ((-webkit-backdrop-filter: blur(1px)) or (backdrop-filter: blur(1px))) {
+  .bar::before { background: color-mix(in srgb, var(--ground) 74%, transparent); -webkit-backdrop-filter: blur(18px) saturate(1.6); backdrop-filter: blur(18px) saturate(1.6); }
+}
+@media (prefers-reduced-transparency: reduce) { .bar::before { background: var(--ground); -webkit-backdrop-filter: none; backdrop-filter: none; } }
+
+/* ---------------- 3. film handoff: only where the film and the page differ */
+.st-handoff { display: none; --st-from: #f0eeea; height: clamp(18px, 2.5vw, 36px);
+  background: linear-gradient(var(--st-from), color-mix(in oklab, var(--st-from) 72%, var(--ground)) 24%, color-mix(in oklab, var(--st-from) 28%, var(--ground)) 66%, var(--ground)); }
+:root[data-theme="dark"] .st-handoff { display: block; }
+:root[data-film="dark"] .st-handoff { display: block; --st-from: #0f100f; }
+
+/* ---------------- 5. hover states */
+.bar-install, .icon-btn, .menu-btn, .seg button, .asks button { transition: background-color .18s ease, color .18s ease, box-shadow .18s ease, transform .18s ease; }
+@media (hover: hover) {
+  .btn:hover { transform: translateY(-1px); box-shadow: var(--raise); }
+  .btn-main:hover { filter: brightness(1.06); }
+  .btn:active { transform: translateY(1px); box-shadow: var(--press-sm); }
+  .bar-install:hover { background: var(--ink); color: var(--ground); }
+  :root[data-past-film] .bar :is(.icon-btn, .menu-btn):hover { background: var(--well); box-shadow: var(--press-sm); }
+  .seg button:not([aria-pressed="true"]):hover { color: var(--accent-text); }
+  .asks button:not([aria-pressed="true"]):hover { transform: translateY(-1px); box-shadow: var(--raise); }
+}
+
+/* ---------------- 6. enlarge a picture */
+.st-zoom { display: block; width: 100%; padding: 0; border-radius: 16px; cursor: zoom-in; }
+.st-box { max-width: 94vw; max-height: 94vh; padding: 14px; border: 0; border-radius: 26px; color: var(--ink); background: var(--ground); box-shadow: 0 30px 80px rgb(0 0 0 / .45); }
+.st-box::backdrop { background: rgb(15 16 15 / .82); }
+.st-box form { display: flex; justify-content: flex-end; margin-bottom: 10px; }
+.st-box img { width: auto; height: auto; max-width: calc(94vw - 28px); max-height: calc(94vh - 130px); margin-inline: auto; border-radius: 16px; }
+.st-box p { max-width: 60ch; margin: 10px auto 0; text-align: center; font-size: 15px; color: var(--muted); }
+
+@media (prefers-reduced-motion: reduce) {
+  .nav-glow, .bar-install, .icon-btn, .menu-btn, .seg button, .asks button { transition: none; }
+  .nav-glow i { animation: none; }
+}
+@media print { .nav-glow, .st-handoff, .st-box { display: none; } }
+@media (forced-colors: active) { .nav-glow, .st-handoff { display: none; } }
+
+/* ---------------- 7. links over the film: a soft wash of the film's own ground, only while they show */
+@media (min-width: 961px) {
+  .bar::after { content: ""; position: absolute; z-index: -2; top: 0; left: 50%; width: 100vw; height: 132px; transform: translateX(-50%); pointer-events: none;
+    background: linear-gradient(rgb(240 239 235 / .56) 34%, rgb(240 239 235 / .42) 60%, rgb(240 239 235 / 0)); transition: opacity .35s ease; }
+  :root[data-film="dark"] .bar::after { background: linear-gradient(rgb(15 16 15 / .56) 34%, rgb(15 16 15 / .42) 60%, rgb(15 16 15 / 0)); }
+  :root[data-past-film] .bar::after, :root[data-quiet]:not([data-past-film]) .bar:not(:focus-within, :hover)::after { opacity: 0; }
+  /* While the film plays, the links and their wash stand back: the film writes near its top edge. The pointer on the bar, or the keyboard, brings them. */
+  :root:not([data-past-film]):has(.film[data-state="play"]) .bar:not(:focus-within, :hover) .links, :root:not([data-past-film]):has(.film[data-state="play"]) .bar:not(:focus-within, :hover)::after { opacity: 0; }
+  /* A link nobody can see takes no click: on a touch screen the first tap only brings the links. */
+  :root:not([data-past-film]):has(.film[data-state="play"]) .bar:not(:focus-within, :hover) .links { pointer-events: none; }
+}
+
+/* ---------------- 8. narrow screens: the groups of smaller features fold. Without the script they stay open. */
+.fold { display: flex; width: 100%; align-items: center; justify-content: space-between; gap: 12px; min-height: 44px; font: inherit; letter-spacing: inherit; color: inherit; text-align: left; }
+.fold::after { content: "+"; font: 400 28px/1 var(--sans); color: var(--accent-text); }
+.fold[aria-expanded="true"]::after { content: "\2212"; }
+.group[data-closed] ul { display: none; }
+@media print { .group[data-closed] ul { display: block; } }
+
+/* Without scripts these two buttons do nothing, so they are not shown. */
+@media (scripting: none) { .menu-btn, .theme-btn { display: none; } }

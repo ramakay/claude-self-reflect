@@ -94,7 +94,8 @@ pub fn session_story(db: &Db, paths: &Paths, sid: &str) -> Value {
         return Value::Null;
     }
     for id in super::session::lineage(paths, sid) {
-        let rows = db.remembered_query(
+        let rows = db.remembered_for(
+            std::time::Duration::from_secs(60),
             "select content,tags,timestamp from reflections where tags like \
                 ? and tags like '%session_story%' order by timestamp desc limit \
                 1",
@@ -281,6 +282,9 @@ pub fn remembered(db: &Db, s: &Value) -> Vec<Value> {
     recalled
 }
 
+/// How long the title of a past session stands in a pane that keeps its reads.
+const PAST_STORY: std::time::Duration = std::time::Duration::from_secs(600);
+
 /// The past sessions and reflections CSR handed Claude this session, by key, with their titles.
 fn recalled_groups(db: &Db, s: &Value) -> BTreeMap<String, Value> {
     let sid = string(&s["id"]);
@@ -367,6 +371,7 @@ fn recalled_groups(db: &Db, s: &Value) -> BTreeMap<String, Value> {
             );
             let seen = rows.first();
             let story = db.remembered_scalar(
+                PAST_STORY,
                 "select content from reflections where tags like ? and tags like \
                     '%session_story%' order by (id like 'story_%'), timestamp desc \
                     limit 1",

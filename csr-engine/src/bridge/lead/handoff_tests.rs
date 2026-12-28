@@ -3,6 +3,8 @@ use serde_json::json;
 
 #[path = "handoff_feed_tests.rs"]
 mod feed_tests;
+#[path = "handoff_meter_tests.rs"]
+mod meter_tests;
 
 struct Harness {
     _tmp: tempfile::TempDir,
@@ -99,7 +101,7 @@ impl Harness {
         )
         .unwrap();
         self.db
-            .note_presence(&origin.session, mode, mode == store::Mode::Interactive, at)
+            .note_verified_human(&origin.session, mode, mode == store::Mode::Interactive, at)
             .unwrap();
         let model = match origin.provider {
             Provider::Claude => "claude-opus-5-5",
@@ -139,7 +141,7 @@ impl Harness {
         )
         .unwrap();
         self.db
-            .note_presence(&origin.session, mode, mode == store::Mode::Interactive, at)
+            .note_verified_human(&origin.session, mode, mode == store::Mode::Interactive, at)
             .unwrap();
         let model = match origin.provider {
             Provider::Claude => "claude-opus-5-5",
@@ -817,7 +819,7 @@ fn h5_launcher_keeps_control_after_lead_moves_and_ps_labels_launcher() {
         h.now - 1200.,
     )
     .unwrap();
-    h.db.note_presence(&a.session, store::Mode::Interactive, true, h.now - 1200.)
+    h.db.note_verified_human(&a.session, store::Mode::Interactive, true, h.now - 1200.)
         .unwrap();
     observe_model(&h.db, &a, Some("claude-opus-5-5")).unwrap();
     h.save_lead(&a, h.now - 1200., false, false);
@@ -1578,7 +1580,7 @@ fn h1_review_concurrent_deliveries_emit_once_and_contended_lock_stays_in_budget(
     let notice = PendingNotice::Winner(h.state().term);
     let t_ack = std::time::Instant::now();
     assert!(
-        claim_pending(&h.keep, &h.room, &taker2, notice).is_err(),
+        claim_pending(&h.keep, Some(&h.db), &h.room, &taker2, notice).is_err(),
         "contended room lock must error quickly instead of waiting on a full lock"
     );
     let ack_elapsed = t_ack.elapsed();

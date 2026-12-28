@@ -106,9 +106,53 @@ mod tests {
     use super::*;
 
     #[test]
+    fn cold_and_legacy_defaults_are_on_and_explicit_values_are_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let keep = dir.path();
+        let path = keep.join("bridge.toml");
+        let check = |expected| {
+            let settings = defaults(keep).unwrap();
+            assert_eq!(settings.auto_handoff, expected);
+            assert_eq!(settings.auto_handoff_margin_pct, 5.);
+        };
+        check(true);
+        assert!(!path.exists());
+        ensure_default(keep).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), TEMPLATE);
+        check(true);
+
+        for (input, expected) in [
+            (TEMPLATE.replace("auto_handoff = true\n", ""), true),
+            (TEMPLATE.to_owned(), true),
+            (
+                TEMPLATE.replace("auto_handoff = true", "auto_handoff = false"),
+                false,
+            ),
+        ] {
+            fs::write(&path, &input).unwrap();
+            ensure_default(keep).unwrap();
+            check(expected);
+            assert_eq!(fs::read_to_string(&path).unwrap(), input);
+        }
+    }
+
+    #[test]
+    fn invalid_handoff_setting_is_not_reinterpreted_or_rewritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let keep = dir.path();
+        let path = keep.join("bridge.toml");
+        let bad = TEMPLATE.replace("auto_handoff = true", "auto_handoff = \"yes\"");
+        fs::write(&path, &bad).unwrap();
+        assert!(defaults(keep).is_err());
+        assert!(set(keep, true).is_err());
+        assert!(set(keep, false).is_err());
+        assert_eq!(fs::read_to_string(path).unwrap(), bad);
+    }
+
+    #[test]
     fn adding_a_setting_preserves_the_owner_document() {
         let original_defaults =
-            "[defaults]\ntimezone = \"Etc/UTC\"\nwatch_poll_secs = 30\nauto_handoff = false";
+            "[defaults]\ntimezone = \"Etc/UTC\"\nwatch_poll_secs = 30\nauto_handoff = true";
         for (before, after) in [
             (
                 "[ \"defaults\" ] # options\n# timezone\ntimezone = \"Etc/UTC\"\nwatch_poll_secs = 30",

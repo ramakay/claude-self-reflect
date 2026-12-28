@@ -40,6 +40,13 @@ pub struct BridgeChild {
     pub started_at: f64,
     pub last_seen: f64,
     pub finished_at: Option<f64>,
+    /// Filled by `load_for_map` only: the old pane's rows stay as they were.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_agent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
     /// What the draw key hashes instead of the raw times (see `quantize`).
     #[serde(skip)]
     drawn: String,
@@ -88,6 +95,9 @@ impl BridgeChild {
             started_at: rec.started_at,
             last_seen: rec.last_seen,
             finished_at: rec.finished_at,
+            parent_agent: None,
+            model: None,
+            note: None,
             drawn: String::new(),
         }
     }
@@ -209,6 +219,28 @@ pub(crate) fn load(keep: &Path, room: &str, now: f64) -> Vec<BridgeChild> {
         .collect();
     children.sort_by_key(|(rank, _)| *rank);
     children.into_iter().map(|(_, child)| child).collect()
+}
+
+/// The node map's children: as `load`, but a finished one stays as long as the store keeps it
+/// (`KEEP_DONE_SECS`), oldest start first, with its parent agent, model and last note.
+pub(crate) fn load_for_map(keep: &Path, room: &str, now: f64) -> Vec<BridgeChild> {
+    let Ok(mut records) = store::read_room_agents(&store::default_path(keep), room, now) else {
+        return Vec::new();
+    };
+    records.sort_by(|a, b| {
+        a.started_at
+            .total_cmp(&b.started_at)
+            .then_with(|| a.key.agent_id.cmp(&b.key.agent_id))
+    });
+    records
+        .iter()
+        .map(|rec| BridgeChild {
+            parent_agent: rec.parent_agent.clone(),
+            model: rec.model.clone(),
+            note: rec.last_note.clone(),
+            ..BridgeChild::from_record(rec)
+        })
+        .collect()
 }
 
 fn bare(session: &str) -> &str {
@@ -384,6 +416,17 @@ pub(crate) fn ps_row(rec: &AgentRecord, now: f64) -> Value {
         "kind": "subagent",
         "lane": "subagent",
         "run": rec.key.agent_id,
+        "assignment": {
+            "task": rec.description,
+            "offered": Value::Null,
+            "reason": "Parent session started the subagent directly",
+            "chosen": provider.as_str(),
+            "provider": provider,
+            "chooser": { "provider": provider, "session": rec.key.parent_session, "agent": rec.parent_agent },
+            "run": rec.key.agent_id,
+            "started_at": rec.started_at,
+            "end_result": (state == AgentState::Done).then_some("finished (outcome unverified)"),
+        },
         "lead": {
             "provider": provider,
             "session": rec.key.parent_session,

@@ -22,6 +22,9 @@ use anyhow::Result;
 use super::HookInput;
 use crate::engine::Engine;
 
+#[path = "confirmed_edits.rs"]
+pub(crate) mod confirmed_edits;
+
 /// Tool names whose edits this hook tracks (code evolution + code graph).
 /// The installer's PostToolUse matcher (`Edit|Write|MultiEdit|NotebookEdit|Bash`,
 /// see `hooks::install`) is deliberately a superset of this list. `Bash` is
@@ -234,9 +237,12 @@ pub fn spool_without_database(db_path: &Path, input: &HookInput) -> usize {
     let Some(dir) = crate::extraction::graph_spool::dir_for_db(db_path) else {
         return 0;
     };
-    let bash_files = bash_written_files(input);
+    let touched = touched_files(input, &bash_written_files(input));
+    // The Bridge's note of the edit waits too: it is told from this engine's next hook or tick.
+    use crate::bridge::{claude, store::now_secs};
+    claude::defer_edit(&claude::keep_for_db(db_path), input, &touched, now_secs());
     let mut written = 0;
-    for file_path in touched_files(input, &bash_files) {
+    for file_path in touched {
         let Some(snapshot) = capture_snapshot(input, &file_path, &resolve_project_for_hook) else {
             continue;
         };

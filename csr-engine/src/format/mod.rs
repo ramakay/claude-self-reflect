@@ -688,13 +688,13 @@ pub(crate) fn restamp_performance(page: String, total_ms: u64) -> String {
 }
 
 /// The `<ttl>N</ttl>` of the page's `<perf>` block, set to `total_ms`. Only the
-/// part before `<results>` is read: a result's own text is never touched.
+/// page's own `<meta>` is read: a result's own text is never touched.
 fn restamp_ttl(tail: &str, total_ms: u64) -> String {
     const OPEN: &str = "<ttl>";
     const CLOSE: &str = "</ttl>";
-    let head_len = tail.find("<results>").unwrap_or(tail.len());
-    if let Some(start) = tail[..head_len].find(OPEN) {
-        let value = start + OPEN.len();
+    let meta = page_order::own_meta(tail).unwrap_or_default();
+    if let Some(start) = tail[meta.clone()].find(OPEN) {
+        let value = meta.start + start + OPEN.len();
         if let Some(len) = tail[value..].find(CLOSE) {
             if tail[value..value + len].chars().all(|c| c.is_ascii_digit()) {
                 return format!("{}{}{}", &tail[..value], total_ms, &tail[value + len..]);
@@ -777,6 +777,8 @@ pub(crate) fn format_linked_search(
     }
 
     out.push_str("\n<search>\n");
+    // The summary and meta are built first and moved behind the rows below.
+    let notices_start = out.len();
 
     // Summary
     if keyword_only {
@@ -943,6 +945,7 @@ pub(crate) fn format_linked_search(
     out.push_str("      <cols>1</cols>\n");
     out.push_str("    </perf>\n");
     out.push_str("  </meta>\n");
+    let notices = notices_start..out.len();
 
     // Results
     out.push_str("  <results>\n");
@@ -1029,6 +1032,10 @@ pub(crate) fn format_linked_search(
         ));
     }
 
+    // Passages first: a caller that cuts the page from the top still reads them.
+    if !results.is_empty() && !page_order::header_first() {
+        page_order::notices_last(&mut out, notices);
+    }
     out.push_str("</search>\n");
 
     out
@@ -1037,7 +1044,9 @@ pub(crate) fn format_linked_search(
 mod more_results;
 pub use more_results::{format_more_keyword, format_more_results};
 mod page_labels;
+pub(crate) mod page_order;
 mod quick_check;
+pub(crate) use quick_check::quick_check_with_margin;
 pub use quick_check::{
     format_keyword_quick_check, format_quick_check, format_quick_check_exact,
     format_quick_check_exact_miss, ExactHit,

@@ -1,9 +1,9 @@
 //! Reads run metadata, lane models, duck subscriptions, milestones, and outbox
 //! notes for Bridge nodes without estimating progress or guessing roles.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 use rusqlite::params;
@@ -15,6 +15,7 @@ use crate::bridge::routing::{self, Job, Routing};
 use crate::bridge::run_state::{self, Run};
 use crate::bridge::schema::{Model, Provider as LaneProvider};
 use crate::bridge::{config, scope, store};
+use crate::companion::gate::Stamp;
 
 use super::node_status::{lane_quotas, LiveRun, Quota, CEILING_SECS};
 
@@ -41,6 +42,27 @@ pub struct BridgeRunDetail {
     /// The row reads the recorded state with its age, not "working".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ended_since: Option<f64>,
+    /// The session that started the run. After a change of lead the run answers to the new
+    /// lead; this stays who gave the work. For Rune's map only, never in the JSON.
+    #[serde(skip)]
+    pub started_by: Option<String>,
+}
+
+/// A lane by what a person knows it as, "Codex Sol", and what it is for.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LaneWords {
+    pub words: String,
+    pub provider: Provider,
+    pub job: Job,
+}
+
+/// Who started each run of the room, from the lead's record.
+fn launchers(keep: &Path, room: &str) -> Value {
+    fs::read(crate::bridge::lead::path(keep, room))
+        .ok()
+        .and_then(|raw| serde_json::from_slice::<Value>(&raw).ok())
+        .and_then(|mut record| record.get_mut("launchers").map(Value::take))
+        .unwrap_or_default()
 }
 
 #[derive(Clone, Debug)]
@@ -73,6 +95,7 @@ pub(super) struct RoomContext {
     pub session_models: HashMap<String, String>,
     pub lanes: HashMap<(Provider, String), LaneStatus>,
     pub routing: Option<Routing>,
+    pub lane_words: BTreeMap<String, LaneWords>,
     configured: Vec<(Provider, String, Job)>,
 }
 
@@ -129,14 +152,14 @@ fn run_ended_at(r: &Run) -> Option<f64> {
 
 /// A run that claims to be going (`running`, `waiting on lead`) whose process is gone: no exit
 /// was recorded, so it is lost. Every other state is a recorded one.
-fn is_run_lost(r: &Run) -> bool {
-    matches!(r.state.as_str(), "running" | "waiting on lead") && !is_run_live(r)
+fn is_run_lost(r: &Run, live: bool) -> bool {
+    matches!(r.state.as_str(), "running" | "waiting on lead") && !live
 }
 
-fn observed_run_state(r: &Run) -> String {
+fn observed_run_state(r: &Run, lost: bool) -> String {
     if let Some(actor) = r.stopped_by.as_ref().filter(|_| r.state == "stopped") {
         actor.description()
-    } else if is_run_lost(r) {
+    } else if lost {
         "stopped".into()
     } else {
         r.state.clone()
@@ -270,19 +293,21 @@ pub(super) fn parse_reported_done(notes: &[String], total: usize) -> Option<usiz
     }
 }
 
-fn read_outbox_notes(run_dir: &Path) -> (Option<String>, Vec<String>) {
-    let outbox = run_dir.join("outbox");
-    let Ok(entries) = fs::read_dir(&outbox) else {
-        return (None, Vec::new());
-    };
-    let mut files: Vec<_> = entries
+fn outbox_files(run_dir: &Path) -> Vec<PathBuf> {
+    let mut files: Vec<_> = fs::read_dir(run_dir.join("outbox"))
+        .into_iter()
+        .flatten()
         .flatten()
         .map(|e| e.path())
         .filter(|p| p.extension().is_some_and(|e| e == "md"))
         .collect();
     files.sort();
+    files
+}
+
+fn read_outbox_notes(run_dir: &Path) -> (Option<String>, Vec<String>) {
     let mut texts = Vec::new();
-    for p in &files {
+    for p in &outbox_files(run_dir) {
         if let Ok(content) = fs::read_to_string(p) {
             if !content.trim().is_empty() {
                 texts.push(content);
@@ -306,6 +331,45 @@ fn read_outbox_notes(run_dir: &Path) -> (Option<String>, Vec<String>) {
     (last_note, texts)
 }
 
+/// What a run's own files say of its work: the brief's milestones, how many are reported done,
+/// and the newest note.
+type Progress = (Vec<String>, Option<usize>, Option<String>);
+/// The brief and each note in the outbox, as they were on disk.
+type ProgressFiles = (Option<Stamp>, Vec<(PathBuf, Option<Stamp>)>);
+thread_local! {
+    static PROGRESS: std::cell::RefCell<HashMap<PathBuf, (ProgressFiles, Progress)>> =
+        std::cell::RefCell::default();
+}
+/// Read again only when the brief or a note moved: a room's old runs are looked at on every draw.
+fn progress_of(run_dir: &Path) -> Progress {
+    let brief = run_dir.join("brief.md");
+    let files = (
+        Stamp::of(&brief),
+        outbox_files(run_dir)
+            .into_iter()
+            .map(|p| (p.clone(), Stamp::of(&p)))
+            .collect(),
+    );
+    let kept = PROGRESS.with(|k| {
+        k.borrow()
+            .get(run_dir)
+            .filter(|(seen, _)| *seen == files)
+            .map(|(_, progress)| progress.clone())
+    });
+    kept.unwrap_or_else(|| {
+        let milestones = parse_build_milestones(&fs::read_to_string(brief).unwrap_or_default());
+        let (note, texts) = read_outbox_notes(run_dir);
+        let done = parse_reported_done(&texts, milestones.len());
+        let progress = (milestones, done, note);
+        PROGRESS.with(|k| {
+            k.borrow_mut()
+                .insert(run_dir.to_path_buf(), (files, progress.clone()))
+        });
+        progress
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn load_room_context(
     keep: &Path,
     repo: &Path,
@@ -313,20 +377,26 @@ pub(super) fn load_room_context(
     viewer: &str,
     data: &Value,
     now: f64,
+    runs: &[Run],
+    displayed: &HashSet<&str>,
 ) -> RoomContext {
     let mut ctx = RoomContext::default();
     let cfg = config::load(keep, repo)
         .ok()
         .map(|resolved| resolved.config);
-    let runs = run_state::list(keep).unwrap_or_default();
     let room_runs: Vec<_> = runs.iter().filter(|r| r.room == room).collect();
+    let started = if room_runs.is_empty() {
+        Value::Null
+    } else {
+        launchers(keep, room)
+    };
     if let Some(cfg) = &cfg {
         ctx.routing = routing::load(
             keep,
             cfg,
             room,
             viewer,
-            &runs,
+            runs,
             data["codex"].get("week"),
             now,
         );
@@ -336,6 +406,37 @@ pub(super) fn load_room_context(
                 LaneProvider::Codex => Provider::Codex,
                 LaneProvider::Agy => Provider::Agy,
             };
+            let choice = ctx.routing.as_ref().and_then(|r| {
+                r.build_choices
+                    .iter()
+                    .find(|c| c.lane.as_deref() == Some(name))
+            });
+            let vendor = choice
+                .and_then(|c| routing::group_name(c.quota_group))
+                .unwrap_or(match provider {
+                    Provider::Claude => "Claude",
+                    Provider::Codex => "Codex",
+                    Provider::Agy => "Antigravity",
+                });
+            let words = if let Some(c) = choice.filter(|c| c.model.is_some()) {
+                format!("{vendor} {}", c.model_label)
+            } else {
+                match &lane.model {
+                    Model::Literal(model) if !model.trim().is_empty() => {
+                        let vendor =
+                            routing::group_name(routing::plan_group(cfg, lane, Some(model)))
+                                .unwrap_or(vendor);
+                        format!("{vendor} {}", crate::bridge::team::model_word(model))
+                    }
+                    _ => vendor.to_owned(),
+                }
+            };
+            let words = LaneWords {
+                words,
+                provider,
+                job: routing::lane_job(name, lane),
+            };
+            ctx.lane_words.insert(name.clone(), words);
             let key = (provider, name.clone());
             ctx.configured
                 .push((provider, name.clone(), routing::lane_job(name, lane)));
@@ -357,7 +458,8 @@ pub(super) fn load_room_context(
             .conversation
             .as_ref()
             .filter(|sid| !sid.is_empty() && !ctx.workers.contains_key(*sid));
-        if sid.is_some() || (live && lane.running.is_none()) {
+        let lane_live = live && lane.running.is_none();
+        if sid.is_some() || lane_live {
             let role = if r.lane == "orch" { "orch" } else { "worker" };
             let model = (!r.model.trim().is_empty())
                 .then(|| r.model.clone())
@@ -365,10 +467,20 @@ pub(super) fn load_room_context(
                     Model::Literal(model) if !model.trim().is_empty() => Some(model.clone()),
                     _ => None,
                 });
-            let brief = fs::read_to_string(r.directory.join("brief.md")).unwrap_or_default();
-            let milestones = parse_build_milestones(&brief);
-            let (outbox_note, outbox_texts) = read_outbox_notes(&r.directory);
-            let done_count = parse_reported_done(&outbox_texts, milestones.len());
+            let manual_stop_until = manual_stop_until(r, now);
+            // Every run still participates in routing, lane state and the newest-worker map.
+            // Only a node or the lane's newest live run displays milestone and outbox text.
+            let detail_visible = sid.is_some_and(|sid| {
+                displayed.contains(sid.as_str())
+                    || manual_stop_until.is_some()
+                    || loop_stop_until.is_some()
+                    || ceiling_until.is_some()
+            });
+            let (milestones, done_count, outbox_note) = if detail_visible || lane_live {
+                progress_of(&r.directory)
+            } else {
+                (Vec::new(), None, None)
+            };
             let current_milestone = if milestones.is_empty() {
                 None
             } else {
@@ -379,14 +491,16 @@ pub(super) fn load_room_context(
                 let item = r.last_item.trim();
                 (!item.is_empty()).then(|| item.to_owned())
             });
-            if live && lane.running.is_none() {
+            if lane_live {
                 lane.running = Some(LiveRun {
                     label: r.label.clone(),
                     since: r.created,
                     milestone: current_milestone.clone(),
                 });
             }
-            let ended_at = (!live).then(|| run_ended_at(r).unwrap_or(r.created).min(now));
+            let ended_at =
+                (!live && detail_visible).then(|| run_ended_at(r).unwrap_or(r.created).min(now));
+            let lost = is_run_lost(r, live);
             if let Some(sid) = sid {
                 ctx.workers.insert(
                     sid.clone(),
@@ -394,7 +508,7 @@ pub(super) fn load_room_context(
                         live,
                         ended_at,
                         provider: r.provider,
-                        manual_stop_until: manual_stop_until(r, now),
+                        manual_stop_until,
                         loop_stop_until,
                         ceiling_until,
                         model,
@@ -403,13 +517,18 @@ pub(super) fn load_room_context(
                             run_id: r.id.clone(),
                             lane: r.lane.clone(),
                             label: r.label.clone(),
-                            state: observed_run_state(r),
+                            state: observed_run_state(r, lost),
                             last_note,
                             milestones,
                             done_count,
                             current_milestone,
-                            lost_since: ended_at.filter(|_| is_run_lost(r)),
+                            lost_since: ended_at.filter(|_| lost),
                             ended_since: None,
+                            started_by: started[&r.id]["session"]
+                                .as_str()
+                                .or(Some(&r.lead.session))
+                                .filter(|sid| !sid.is_empty())
+                                .map(str::to_owned),
                         },
                     },
                 );
@@ -491,6 +610,106 @@ mod tests {
             .unwrap()
             .set_modified(UNIX_EPOCH + Duration::from_secs_f64(mtime))
             .unwrap();
+    }
+
+    #[test]
+    fn historical_run_text_is_read_only_for_visible_workers_or_the_live_lane() {
+        let root = tempfile::tempdir().unwrap();
+        let now = 2000.;
+        let make = |sid: &str, state, detail, ended_at, created| {
+            let dir = root.path().join(sid);
+            fs::create_dir_all(dir.join("outbox")).unwrap();
+            fs::write(dir.join("brief.md"), "## Build\n1. First\n2. Second\n").unwrap();
+            fs::write(
+                dir.join("outbox/report.md"),
+                format!("report from {sid}\nDone: 1/2\n"),
+            )
+            .unwrap();
+            write_state_with_mtime(&dir, now - 100.);
+            let mut run = sample_run(&dir, state, detail, ended_at);
+            run.id = sid.into();
+            run.conversation = Some(sid.into());
+            run.created = created;
+            run.last_item = "stored item".into();
+            run
+        };
+        let mut runs = vec![
+            make("history", "done", "", Some(1000.), 1.),
+            make("visible", "running", "", None, 2.),
+            make("manual", "stopped", "", None, 3.),
+            make(
+                "ceiling",
+                "looping, stopped",
+                "input token ceiling",
+                Some(now - 700.),
+                4.,
+            ),
+            make("older-live", "starting", "", None, 5.),
+            make("newest-live", "starting", "", None, 6.),
+        ];
+        runs[2].stopped_by = Some(crate::bridge::run_state::StoppedBy {
+            at: now - 20.,
+            session: Some("lead-1".into()),
+            provider: Some(Provider::Agy),
+        });
+        let load = |displayed: &HashSet<&str>| {
+            load_room_context(
+                root.path(),
+                root.path(),
+                "room-1",
+                "self",
+                &Value::Null,
+                now,
+                &runs,
+                displayed,
+            )
+        };
+        let ctx = load(&HashSet::from(["visible"]));
+        assert_eq!(
+            ctx.workers.len(),
+            runs.len(),
+            "hidden runs retain worker identity"
+        );
+        assert!(ctx.has_live_run);
+        for hidden in ["history", "older-live"] {
+            let worker = &ctx.workers[hidden];
+            assert!(worker.detail.milestones.is_empty());
+            assert_eq!(worker.detail.last_note.as_deref(), Some("stored item"));
+            assert_eq!(ctx.lane(Provider::Agy, hidden), Some("neon"));
+        }
+        for visible in ["visible", "manual", "ceiling", "newest-live"] {
+            let detail = &ctx.workers[visible].detail;
+            assert_eq!(detail.done_count, Some(1));
+            assert_eq!(detail.current_milestone.as_deref(), Some("Second"));
+            assert_eq!(
+                detail.last_note.as_deref(),
+                Some(format!("report from {visible}").as_str())
+            );
+        }
+        assert_eq!(ctx.workers["visible"].detail.lost_since, Some(now - 100.));
+        assert!(ctx.workers["manual"].manual_stop_until.is_some());
+        assert!(ctx.workers["ceiling"].loop_stop_until.is_none());
+        assert!(ctx.workers["ceiling"].ceiling_until.is_some());
+        let live = ctx.lanes[&(Provider::Agy, "neon".into())]
+            .running
+            .as_ref()
+            .unwrap();
+        assert_eq!(live.milestone.as_deref(), Some("Second"));
+
+        // A historical run whose session returns is read in that same frame; no display cache
+        // can hide any newer notes. Likewise an ongoing worker's milestones remain fresh.
+        fs::write(
+            runs[0].directory.join("outbox/z-new.md"),
+            "new report\nDone: 2/2\n",
+        )
+        .unwrap();
+        let next = load(&HashSet::from(["history"]));
+        assert_eq!(
+            next.workers["history"].detail.last_note.as_deref(),
+            Some("new report")
+        );
+        assert_eq!(next.workers["history"].detail.done_count, Some(2));
+        assert_eq!(next.workers["history"].ended_at, Some(1000.));
     }
 
     #[test]

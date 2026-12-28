@@ -9,7 +9,7 @@
 use crate::{
     companion::{
         app::pace::{real_keep, Keep},
-        brief,
+        brief::{self, dream_rules::Beside},
         db::Db,
         lease::{self, LeaseArgs, LeaseOutput, Step},
         paths::{self, Paths},
@@ -41,11 +41,19 @@ pub trait Outside: Send + Sync {
     fn neon(&self) -> Option<crate::companion::neon::Seat> {
         None
     }
+    fn automatic_reader(&self) -> bool {
+        false
+    }
     /// One lease step for `session`: whether this copy holds the lease afterwards (`lease`).
     async fn lease(&self, session: &str, step: Step, busy: bool, now: f64) -> bool;
 
     /// What the removed `pane.py --brief` printed for the session, or none when it failed (`run`).
     async fn brief(&self, cwd: &str, session: &str, now: f64) -> Option<String>;
+
+    /// The topics this project's answers taught the dreamer, for one look. A stand-in has none.
+    async fn learned(&self, _cwd: &str, _session: &str, _now: f64) -> Beside {
+        Beside::default()
+    }
 
     /// Whether the live bridge is currently opted in (checked before any cache).
     /// Defaults to the real `bridge::scope::is_enabled` check so any custom
@@ -64,9 +72,19 @@ pub trait Outside: Send + Sync {
     /// Where `--keep` records go.
     fn keep(&self) -> Keep;
 
+    /// Select a local suggestion after the model has already answered.
+    async fn goal_check(&self, _cwd: &str, _session: &str, _now: f64) -> Option<String> {
+        None
+    }
+
     /// The companion's folders: where the dream log and the verdict queue live.
     fn paths(&self) -> Paths {
         Paths::from_env()
+    }
+
+    /// Whether a prompt is only a dream that CSR sent to the agent by itself.
+    fn errand(&self, prompt: &str) -> bool {
+        crate::bridge::duck_verdict::is_errand(&self.paths().keep, prompt)
     }
 
     /// `CSR_NO_DREAM_VERDICT=1`: no agent's verdict on a sent dream is judged.
@@ -151,6 +169,21 @@ fn root() -> String {
 
 #[async_trait]
 impl Outside for Here {
+    async fn goal_check(&self, cwd: &str, session: &str, now: f64) -> Option<String> {
+        let paths = self.paths();
+        let (cwd, session) = (cwd.to_string(), session.to_string());
+        tokio::task::spawn_blocking(move || {
+            crate::bridge::goal_consumers::dream_title(
+                &paths.keep,
+                Path::new(&cwd),
+                &session,
+                now / 1000.,
+            )
+        })
+        .await
+        .ok()
+        .flatten()
+    }
     async fn raw_reply(&self, record: serde_json::Value) {
         let paths = Paths::from_env();
         if !paths.home.as_os_str().is_empty() {
@@ -164,6 +197,9 @@ impl Outside for Here {
     fn neon(&self) -> Option<crate::companion::neon::Seat> {
         // This relay is the Claude Code plugin. Codex and agy use their own adapters.
         crate::companion::neon::Seat::selected(Paths::from_env())
+    }
+    fn automatic_reader(&self) -> bool {
+        true
     }
     async fn lease(&self, session: &str, step: Step, busy: bool, now: f64) -> bool {
         let paths = Paths::from_env();
@@ -183,6 +219,16 @@ impl Outside for Here {
         let (cwd, session) = (cwd.to_string(), session.to_string());
         let work = tokio::task::spawn_blocking(move || brief_of(&cwd, &session, now));
         work.await.ok().flatten()
+    }
+
+    async fn learned(&self, cwd: &str, session: &str, now: f64) -> Beside {
+        let (cwd, session) = (cwd.to_string(), session.to_string());
+        let work = tokio::task::spawn_blocking(move || {
+            let paths = Paths::from_env();
+            let repo = Beside::repo_of(&paths, &session, &cwd);
+            Beside::open(&paths, &repo, now / 1000.)
+        });
+        work.await.unwrap_or_default()
     }
 
     async fn fleet_snapshot(&self, cwd: &str, session: &str, now: f64) -> Option<String> {
@@ -327,7 +373,7 @@ fn brief_of(cwd: &str, session: &str, now: f64) -> Option<String> {
 
 /// The first five of `commits` that `git cat-file -e OID^{commit}` says are not there; a git that
 /// cannot answer marks nothing.
-fn missing_in(cwd: &str, commits: &[String]) -> HashSet<String> {
+pub(crate) fn missing_in(cwd: &str, commits: &[String]) -> HashSet<String> {
     let mut missing = HashSet::new();
     for oid in commits.iter().take(5) {
         let ran = std::process::Command::new("git")
@@ -358,6 +404,8 @@ pub mod fake {
     /// Where this copy of the plugin claims to run from: a dev copy, rank 1.
     pub const ROOT: &str = "/home/u/dev-mods/csr-companion";
     pub const HOME: &str = "/home/u";
+    /// The one prompt that brings a dream CSR sent by itself.
+    pub const ERRAND: &str = "CSR bridge item b1_0123456789abcdef is pending. Pull it by ID.";
 
     /// One lease step as the dreamer made it.
     #[derive(Clone, Debug, PartialEq)]
@@ -372,6 +420,7 @@ pub mod fake {
 
     pub struct Fake {
         pub reader: Mutex<Option<crate::companion::neon::Seat>>,
+        pub auto_reader: AtomicBool,
         keep: Keep,
         pub root: Mutex<String>,
         /// The lease files, by session: what the removed `lease.py` read and wrote.
@@ -403,6 +452,7 @@ pub mod fake {
         pub fn new(keep: Keep, brief: &str) -> Self {
             Self {
                 reader: Mutex::default(),
+                auto_reader: AtomicBool::new(false),
                 keep,
                 root: Mutex::new(ROOT.to_string()),
                 files: Mutex::default(),
@@ -464,6 +514,9 @@ pub mod fake {
         fn neon(&self) -> Option<crate::companion::neon::Seat> {
             self.reader.lock().unwrap().clone()
         }
+        fn automatic_reader(&self) -> bool {
+            self.auto_reader.load(Ordering::SeqCst)
+        }
         async fn lease(&self, session: &str, step: Step, busy: bool, now: f64) -> bool {
             let paths = Paths::new(HOME.into());
             let root = self.root.lock().unwrap().clone();
@@ -519,6 +572,10 @@ pub mod fake {
 
         async fn dream_log(&self) -> Option<String> {
             self.log.lock().unwrap().clone()
+        }
+
+        fn errand(&self, prompt: &str) -> bool {
+            prompt == ERRAND
         }
 
         async fn missing_commits(&self, _cwd: &str, commits: &[String]) -> HashSet<String> {

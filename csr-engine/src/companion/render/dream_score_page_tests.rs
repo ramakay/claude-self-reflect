@@ -105,6 +105,27 @@ fn a_many_line_reason_and_a_dream_title_stay_out_of_the_card_rows() {
 }
 
 #[test]
+fn routed_readers_are_shown_under_their_own_labels() {
+    let mut sol = dream("sol", 1.);
+    sol["reader"] = json!("codex-sol");
+    let mut agy = dream("agy", 1.);
+    agy["reader"] = json!("agy-claude");
+    let score = score_of(&[
+        sol,
+        agy,
+        json!({"kind":"answer","id":"sol","answer":"claude_built","at":NOW}),
+    ]);
+    let rows = super::score_rows(&score);
+    assert!(rows.iter().any(|line| line == "Claude 7d: no answers yet"));
+    assert!(rows
+        .iter()
+        .any(|line| line == "Codex Sol 7d: 1 offered, 1 sent, 1 built"));
+    assert!(rows
+        .iter()
+        .any(|line| line == "Claude via AGY 7d: 1 offered, no answers yet"));
+}
+
+#[test]
 fn milestone_t2_4_dreams_page_draws_learn_score() {
     let score = seeded_log();
     let data = json!({"repo":"/fixture","dreams":[],"dreams_on":true,"dream_score":score});

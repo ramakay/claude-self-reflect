@@ -436,6 +436,19 @@ fn kill_switch_output_is_byte_identical_to_pre_partition_behavior() {
 \u{26a1} PERFORMANCE: 8ms (1 collection searched)\n\
 \n\
 <search>\n\
+\x20 <results>\n\
+\x20   <r rank=\"1\">\n\
+\x20     <s>0.900</s>\n\
+\x20     <p>test-project</p>\n\
+\x20     <t>ts-fixed</t>\n\
+\x20     <excerpt><![CDATA[hello world]]></excerpt>\n\
+\x20     <cid>conv-1</cid>\n\
+\x20     <id>c-1</id>\n\
+\x20     <resolution>resolved \u{2014} evidence cites [stale anchor] old_fn wording (verified 2026-01-01)</resolution>\n\
+\x20     <trust>unknown</trust>\n\
+\x20   </r>\n\
+\x20 </results>\n\
+\x20 <note>1 resolved item(s) demoted within page \u{2014} matched but verified addressed</note>\n\
 \x20 <summary count=\"1\" relevance=\"high\" top-score=\"0.900\" rank1-score=\"0.900\" margin=\"n/a\">\n\
 \x20   <preview>hello world</preview>\n\
 \x20 </summary>\n\
@@ -451,19 +464,6 @@ fn kill_switch_output_is_byte_identical_to_pre_partition_behavior() {
 \x20     <cols>1</cols>\n\
 \x20   </perf>\n\
 \x20 </meta>\n\
-\x20 <results>\n\
-\x20   <r rank=\"1\">\n\
-\x20     <s>0.900</s>\n\
-\x20     <p>test-project</p>\n\
-\x20     <t>ts-fixed</t>\n\
-\x20     <excerpt><![CDATA[hello world]]></excerpt>\n\
-\x20     <cid>conv-1</cid>\n\
-\x20     <id>c-1</id>\n\
-\x20     <resolution>resolved \u{2014} evidence cites [stale anchor] old_fn wording (verified 2026-01-01)</resolution>\n\
-\x20     <trust>unknown</trust>\n\
-\x20   </r>\n\
-\x20 </results>\n\
-\x20 <note>1 resolved item(s) demoted within page \u{2014} matched but verified addressed</note>\n\
 </search>\n";
     assert_eq!(xml, expected, "kill-switch output must be byte-identical");
     assert!(

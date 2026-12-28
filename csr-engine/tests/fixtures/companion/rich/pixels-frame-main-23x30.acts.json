@@ -1,6 +1,6 @@
 {
   "0": {
-    "key": "instrument:dreams"
+    "key": "instrument:team"
   },
   "1": {
     "key": "instrument:dreams"
@@ -9,6 +9,9 @@
     "key": "observe:3:0"
   },
   "11": {
+    "key": "observe:3:0"
+  },
+  "12": {
     "key": "observe:3:0"
   },
   "2": {
@@ -30,6 +33,9 @@
     ]
   },
   "3": {
+    "key": "instrument:dreams"
+  },
+  "4": {
     "dream": "newest",
     "key": "dream:newest",
     "send": "Self-Reflect's dreamer asked this while you worked, quoted: “What if a frame failed while the agent was busy?” Its reasoning: “Keep the pane alive. - Catch a failing frame without losing the terminal. - Keep the heartbeat independent of the renderer. - Retry after a short backoff.”",
@@ -55,8 +61,5 @@
         "ask_claude"
       ]
     ]
-  },
-  "9": {
-    "key": "observe:3:0"
   }
 }

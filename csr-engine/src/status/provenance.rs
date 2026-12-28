@@ -1,7 +1,7 @@
 //! The provenance coverage block of `status`.
 //!
 //! The exact counts are two table scans (the span join and the receipt join),
-//! about 6 s on a 980k-chunk store. The daemon measures them hourly and stores
+//! about 6 s on a 980k-chunk store. The daemon measures them every 12 hours and stores
 //! the result in `meta`; every status read that is not `--deep` serves that row
 //! (or reports it unavailable) and prints its age on stderr, and `--deep`
 //! measures live. The JSON keys are the same in every mode.
@@ -29,14 +29,38 @@ struct ProvenanceCache {
     measured_at: String,
 }
 
+/// Above this many chunks the periodic measurement gives no mean tool share, and `--deep` does: it
+/// stands in the chunk's own row, behind its text, so the mean of all reads the whole table.
+const MEAN_UP_TO: i64 = 100_000;
+
 /// Measure the provenance coverage and store it in `meta` (daemon only; a
-/// read-only handle measures and stores nothing). Both queries are table
-/// scans, which is why status reads this row instead.
-pub fn refresh_provenance_cache(storage: &Storage) -> Result<()> {
-    let (chunks_with_spans, chunks_unknown, chunks_total, tool_result_share_mean) =
-        storage.provenance_coverage()?;
-    let [source_missing, source_unparsed, source_unmatched] =
-        storage.provenance_failure_counts()?;
+/// read-only handle measures and stores nothing). The counts go over whole
+/// indexes, which is why status reads this row instead. `from` reads them: the
+/// store itself, or a read-only handle of its file.
+pub fn refresh_provenance_cache(storage: &Storage, from: &Storage) -> Result<()> {
+    refresh_with_mean_up_to(storage, from, MEAN_UP_TO)
+}
+
+pub(super) fn refresh_with_mean_up_to(
+    storage: &Storage,
+    from: &Storage,
+    mean_up_to: i64,
+) -> Result<()> {
+    let count = |sql: &str| -> Result<i64> {
+        from.with_connection(|conn| Ok(conn.query_row(sql, [], |r| r.get(0))?))
+    };
+    let chunks_total = count("SELECT COUNT(*) FROM chunks")?;
+    let chunks_unknown = count("SELECT COUNT(*) FROM chunks WHERE min_trust = 0")?;
+    let chunks_with_spans = count(
+        "SELECT COUNT(*) FROM chunks c
+         WHERE EXISTS (SELECT 1 FROM chunk_spans s WHERE s.chunk_id = c.id)",
+    )?;
+    let tool_result_share_mean = if chunks_total <= mean_up_to {
+        from.provenance_coverage()?.3
+    } else {
+        None
+    };
+    let [source_missing, source_unparsed, source_unmatched] = from.provenance_failure_counts()?;
     let cache = ProvenanceCache {
         chunks_with_spans,
         chunks_unknown,
@@ -54,9 +78,16 @@ pub fn refresh_provenance_cache(storage: &Storage) -> Result<()> {
 }
 
 /// How old the daemon's provenance measurement may be before status stops
-/// serving it. The daemon refreshes hourly, so a day-old row means the refresh
+/// serving it. The daemon refreshes after 12 hours, so a day-old row means the refresh
 /// is failing while imports go on, and old counts would read as current.
 const PROVENANCE_CACHE_MAX_AGE_HOURS: i64 = 24;
+
+/// A single metadata read decides whether the daemon needs a fresh scan.
+pub(crate) fn provenance_refresh_due(storage: &Storage) -> Result<bool> {
+    let row = storage.get_meta(PROVENANCE_CACHE_META_KEY)?;
+    Ok(parse_cache_at(row.as_deref(), chrono::Utc::now())
+        .is_none_or(|(_, age)| age >= chrono::Duration::hours(12)))
+}
 
 /// Where a report's provenance counts came from. Not part of the JSON: the
 /// report keeps its key set, and the age is printed on stderr by `handle`.
@@ -97,15 +128,8 @@ fn stored_coverage_at(
     storage: &Storage,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Option<(ProvenanceCoverageStatus, chrono::Duration)> {
-    let cache = storage
-        .get_meta(PROVENANCE_CACHE_META_KEY)
-        .ok()
-        .flatten()
-        .and_then(|json| serde_json::from_str::<ProvenanceCache>(&json).ok())?;
-    let age = chrono::DateTime::parse_from_rfc3339(&cache.measured_at)
-        .map(|at| now.signed_duration_since(at))
-        .ok()
-        .filter(|age| *age >= chrono::Duration::zero())?;
+    let row = storage.get_meta(PROVENANCE_CACHE_META_KEY).ok().flatten();
+    let (cache, age) = parse_cache_at(row.as_deref(), now)?;
     let status = ProvenanceCoverageStatus {
         chunks_with_spans: cache.chunks_with_spans,
         chunks_unknown: cache.chunks_unknown,
@@ -121,6 +145,18 @@ fn stored_coverage_at(
         },
     };
     Some((status, age))
+}
+
+fn parse_cache_at(
+    row: Option<&str>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Option<(ProvenanceCache, chrono::Duration)> {
+    let cache = serde_json::from_str::<ProvenanceCache>(row?).ok()?;
+    let age = chrono::DateTime::parse_from_rfc3339(&cache.measured_at)
+        .map(|at| now.signed_duration_since(at))
+        .ok()
+        .filter(|age| *age >= chrono::Duration::zero())?;
+    Some((cache, age))
 }
 
 /// The compact line's coverage: the daemon's last measurement, or the empty

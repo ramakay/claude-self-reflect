@@ -297,7 +297,7 @@ pub(crate) fn lossy_notes() -> Vec<String> {
             "a message over {CHUNK_CHAR_BUDGET} bytes is split at a byte boundary into consecutive chunks with no overlap, so text that crosses a split is not matched by grep"
         ),
         "per-message timestamps are not kept: a chunk carries the session's last-message time as of its import".to_string(),
-        "redacted before indexing: text inside private tags is `[private]`, credentials are `[secret redacted: kind]`, CSR's own tool calls and results, hook-injected CSR reminder wrappers and harness-written user rows (task notifications, peer messages) are removed; leading and trailing whitespace of each chunk is trimmed".to_string(),
+        "redacted before indexing: text inside private tags is `[private]`, credentials are `[secret redacted: kind]`, CSR's own tool calls and results, hook-injected CSR reminder wrappers and harness-written user rows (task notifications, peer messages, loaded skill bodies) are removed, and a skill body with no launch line beside it leaves a `[skill loaded: name]` marker; leading and trailing whitespace of each chunk is trimmed".to_string(),
     ]
 }
 

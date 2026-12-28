@@ -653,9 +653,13 @@ fn the_left_over_rows_of_the_main_page_open_the_handoff_through_their_first_answ
             .find(|(_, act)| act["key"] == "lost:kk1:open")
             .expect("the handoff is an answer of the top thread");
         let (_home, _paths, mut pane) = pane("sess-lost", false);
-        draw(&mut pane, NOW);
-        pane.acts.insert(5, act.clone());
-        pane.click(5, 3, NOW);
+        let rows = draw(&mut pane, NOW);
+        let hits = pane.hit_rows();
+        let row = (0..rows.len().saturating_sub(1))
+            .find(|row| !hits.contains_key(row) && !pane.acts.contains_key(row))
+            .expect("a row free of dashboard actions");
+        pane.acts.insert(row, act.clone());
+        pane.click(row, 3, NOW);
         let popup = screen(&draw(&mut pane, NOW));
         show(
             &format!("the {} section of the sections main page", section["title"]),

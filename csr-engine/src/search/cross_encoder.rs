@@ -35,6 +35,15 @@ pub const CE_MAX_TOKENS: usize = 512;
 /// so a run of 4 keeps the arena near a sixth of a run of the whole pool.
 pub const CE_RUN_BATCH: usize = 4;
 
+#[path = "ce_order.rs"]
+mod ce_order;
+#[path = "ce_parallel.rs"]
+mod ce_parallel;
+
+fn parallel_requested() -> bool {
+    std::env::var("CSR_CE_PARALLEL").as_deref() == Ok("1")
+}
+
 const HIDDEN: usize = 384;
 const LN_EPS: f32 = 1e-5;
 
@@ -427,6 +436,23 @@ fn build_session(onnx: &OnnxSource) -> Result<Session> {
     // the shrinkage every run now asks for (`run_options`) does free: 150
     // against 238 MB after 400 searches on a small scratch corpus.
     builder = builder.with_memory_pattern(false).map_err(ort_err)?;
+    // Bound a CPU-only comparison independently of embedding concurrency.
+    let requested = std::env::var("CSR_CE_THREADS")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .filter(|n| (1..=8).contains(n));
+    if parallel_requested() {
+        builder = builder
+            .with_intra_threads(requested.unwrap_or(4).min(4))
+            .map_err(ort_err)?;
+    } else if let Some(n) = requested {
+        builder = builder.with_intra_threads(n).map_err(ort_err)?;
+    }
+    if std::env::var("CSR_CE_SPIN").as_deref() == Ok("0") {
+        builder = builder
+            .with_config_entry("session.intra_op.allow_spinning", "0")
+            .map_err(ort_err)?;
+    }
     // `CSR_CE_ARENA=0` turns the arena off where malloc's large-block cache
     // is off (the daemon). The arena keeps about 130 MB of activations after
     // the first health probe and grows with longer candidates, for the life
@@ -449,8 +475,14 @@ fn build_session(onnx: &OnnxSource) -> Result<Session> {
     Ok(session)
 }
 
+#[path = "ce_cache.rs"]
+mod ce_cache;
+
 pub struct CrossEncoder {
+    // Lifetime and score provenance are bound to this exact tokenizer and model.
+    batches: ce_cache::BatchCache,
     session: Mutex<Session>,
+    parallel_session: Option<Mutex<Session>>,
     tokenizer: Tokenizer,
     head: Head,
     pad_id: i64,
@@ -488,6 +520,14 @@ impl CrossEncoder {
         let session = build_session(&files.onnx)?;
         Ok(Self {
             session: Mutex::new(session),
+            // An opt-in second session keeps original INT8 batch boundaries.
+            // Allocation failure leaves the usual sequential scorer available.
+            parallel_session: if parallel_requested() {
+                build_session(&files.onnx).ok().map(Mutex::new)
+            } else {
+                None
+            },
+            batches: ce_cache::BatchCache::new(),
             tokenizer,
             head,
             pad_id,
@@ -503,17 +543,73 @@ impl CrossEncoder {
             return Ok(Vec::new());
         }
         let started = Instant::now();
-        let scores = score_in_chunks(units, |chunk| self.run_chunk(query, chunk))?;
+        let evaluated = std::sync::atomic::AtomicUsize::new(0);
+        let longest = std::sync::atomic::AtomicUsize::new(0);
+        let order = (units.len() > CE_RUN_BATCH
+            && std::env::var("CSR_CE_BUCKET").as_deref() == Ok("1"))
+        .then(|| ce_order::batch_order(units, CE_RUN_BATCH));
+        let sorted = order
+            .as_ref()
+            .map(|ids| ids.iter().map(|&i| units[i]).collect::<Vec<_>>());
+        let input = sorted.as_deref().unwrap_or(units);
+        let score = |lane: usize, chunk: &[&str]| {
+            let session = if lane == 0 {
+                &self.session
+            } else {
+                self.parallel_session.as_ref().unwrap_or(&self.session)
+            };
+            let compute = || {
+                evaluated.fetch_add(chunk.len(), Ordering::Relaxed);
+                self.run_on(session, query, chunk, &longest)
+            };
+            if std::env::var("CSR_CE_CACHE").as_deref() == Ok("0") {
+                compute()
+            } else {
+                self.batches.score(query, chunk, compute)
+            }
+        };
+        let scores = if self.parallel_session.is_some() && input.len() > CE_RUN_BATCH {
+            crate::mcp::stage_timing::count("ce_parallel", 1);
+            ce_parallel::run(input, CE_RUN_BATCH, score)?
+        } else {
+            score_in_chunks(input, |chunk| score(0, chunk))?
+        };
+        // Both worker counters must be reported on the caller thread.
+        let evaluated = evaluated.load(Ordering::Relaxed);
+        crate::mcp::stage_timing::count("ce_pairs", evaluated as u64);
+        crate::mcp::stage_timing::max_count(
+            "ce_max_tokens",
+            longest.load(Ordering::Relaxed) as u64,
+        );
+        crate::mcp::stage_timing::count("ce_batch_saved_pairs", (units.len() - evaluated) as u64);
         CALLS.fetch_add(1, Ordering::Relaxed);
         PAIRS.fetch_add(units.len() as u64, Ordering::Relaxed);
         TOTAL_MS.fetch_add(started.elapsed().as_millis() as u64, Ordering::Relaxed);
-        Ok(scores)
+        Ok(match order {
+            Some(ids) => ce_order::restore_order(&ids, &scores),
+            None => scores,
+        })
     }
 
     /// One `session.run` over `units`, padded to their longest sequence. The
     /// session lock is held for the run and the read of its output only, as
     /// before; tokenizing happens outside it.
+    #[cfg(test)]
     fn run_chunk(&self, query: &str, units: &[&str]) -> Result<Vec<f32>> {
+        self.run_on(
+            &self.session,
+            query,
+            units,
+            &std::sync::atomic::AtomicUsize::new(0),
+        )
+    }
+    fn run_on(
+        &self,
+        session: &Mutex<Session>,
+        query: &str,
+        units: &[&str],
+        longest: &std::sync::atomic::AtomicUsize,
+    ) -> Result<Vec<f32>> {
         let inputs: Vec<EncodeInput> = units
             .iter()
             .map(|u| EncodeInput::Dual(query.into(), (*u).into()))
@@ -531,8 +627,7 @@ impl CrossEncoder {
         if seq == 0 {
             bail!("tokenizer produced empty sequences");
         }
-        crate::mcp::stage_timing::count("ce_pairs", b as u64);
-        crate::mcp::stage_timing::max_count("ce_max_tokens", seq as u64);
+        longest.fetch_max(seq, Ordering::Relaxed);
         let mut ids = vec![self.pad_id; b * seq];
         let mut mask = vec![0i64; b * seq];
         for (r, e) in encodings.iter().enumerate() {
@@ -545,8 +640,7 @@ impl CrossEncoder {
         let mask_t = Tensor::from_array(([b, seq], mask.into_boxed_slice())).map_err(ort_err)?;
         #[cfg(test)]
         RUN_SIZES.with(|sizes| sizes.borrow_mut().push(b));
-        let mut session = self
-            .session
+        let mut session = session
             .lock()
             .map_err(|_| anyhow!("cross-encoder session mutex poisoned"))?;
         let options = run_options()?;
@@ -950,16 +1044,23 @@ mod tests {
 
     #[test]
     fn embedded_model_runs_in_chunks_of_four_and_keeps_order_and_length() {
-        let ce = CrossEncoder::load_embedded().expect("load embedded model");
+        let mut ce = CrossEncoder::load_embedded().expect("load embedded model");
         let (query, pool) = fixed_pool_24();
         for n in [0usize, 1, 3, 4, 5, 24, 25] {
             let owned: Vec<String> = (0..n).map(|i| pool[i % pool.len()].clone()).collect();
             let units: Vec<&str> = owned.iter().map(String::as_str).collect();
+            // Validate cold inference for each size, including overlapping prefixes.
+            ce.batches = ce_cache::BatchCache::default();
             RUN_SIZES.with(|s| s.borrow_mut().clear());
             let out = ce.score(&query, &units).expect("score");
             let sizes = RUN_SIZES.with(|s| s.borrow().clone());
             assert_eq!(out.len(), n, "n={n}: one score per pair");
             assert_eq!(sizes, expected_chunk_sizes(n), "n={n}: session.run sizes");
+            if std::env::var("CSR_CE_CACHE").as_deref() != Ok("0") {
+                RUN_SIZES.with(|s| s.borrow_mut().clear());
+                assert_eq!(ce.score(&query, &units).unwrap(), out);
+                RUN_SIZES.with(|s| assert!(s.borrow().is_empty()));
+            }
             assert!(out.iter().all(|s| s.is_finite()), "n={n}: {out:?}");
         }
     }

@@ -22,7 +22,7 @@ use super::{array, db::Db, num, paths::Paths, pyfmt::short, string};
 use serde_json::{json, Value};
 use std::{
     cell::RefCell,
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
 };
@@ -121,35 +121,74 @@ pub fn tokens(shape: Shape, usage: &Value) -> Option<Tokens> {
     })
 }
 
+fn usage_recorded(usage: &Value) -> bool {
+    [
+        "input_tokens",
+        "output_tokens",
+        "cache_read_input_tokens",
+        "cache_creation_input_tokens",
+    ]
+    .iter()
+    .any(|key| usage[*key].as_f64().is_some_and(|n| n >= 0.))
+}
+
+fn recorded_tokens(usage: &Value) -> Option<Tokens> {
+    tokens(Shape::Claude, usage).filter(|_| usage_recorded(usage))
+}
+
 /// Each vendor's own window start (epoch seconds) that its rows count from.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Starts {
     pub claude: f64,
-    pub codex: f64,
-    pub gemini: f64,
+    pub claude_rolling: bool,
+    pub codex: Option<f64>,
+    pub gemini: Option<f64>,
+    pub agy_partners: Option<f64>,
 }
 
 impl Starts {
-    /// From the week's data: Claude's plan week (`plan.start`), Codex's from its reading's reset,
-    /// Gemini's from agy's weekly bucket; a vendor with no reading counts from Claude's.
-    pub fn of(data: &Value, claude: f64) -> Starts {
-        const WEEK: f64 = 604800.;
+    /// The popup uses current meter resets. Without one, Claude's activity uses the last 7 days.
+    pub fn of(data: &Value, now: f64) -> Starts {
+        use super::value::WEEK;
+        let claude = [&data["claude_fields"]["rate_limits"], &data["limits"]]
+            .into_iter()
+            .find_map(|source| {
+                let reset = super::masthead::seconds_of(&source["seven_day"]["resets_at"])?;
+                current_start(Some(reset - WEEK), now)
+            });
         let codex = data["codex"]["week"]["resets_at"]
             .as_f64()
-            .map_or(claude, |r| r - WEEK);
-        let gemini = array(&data["limits"]["agy"]["groups"])
-            .iter()
-            .filter(|g| g["name"] == "Gemini Models")
-            .flat_map(|g| array(&g["buckets"]))
-            .find(|b| b["window"] == "weekly")
-            .and_then(|b| b["resets"].as_f64())
-            .map_or(claude, |r| r - WEEK);
+            .map(|r| r - WEEK);
+        let agy_start = |group: &str| {
+            array(&data["limits"]["agy"]["groups"])
+                .iter()
+                .filter(|g| g["name"] == group)
+                .flat_map(|g| array(&g["buckets"]))
+                .find(|b| b["window"] == "weekly")
+                .and_then(|b| b["resets"].as_f64())
+                .map(|r| r - WEEK)
+        };
         Starts {
-            claude,
+            claude: claude.unwrap_or(now - WEEK),
+            claude_rolling: claude.is_none(),
             codex,
-            gemini,
+            gemini: agy_start("Gemini Models"),
+            agy_partners: agy_start("Claude and GPT models"),
         }
     }
+
+    fn current(self, now: f64) -> Self {
+        Self {
+            codex: current_start(self.codex, now),
+            gemini: current_start(self.gemini, now),
+            agy_partners: current_start(self.agy_partners, now),
+            ..self
+        }
+    }
+}
+
+fn current_start(start: Option<f64>, now: f64) -> Option<f64> {
+    start.filter(|at| (*at..*at + super::value::WEEK).contains(&now))
 }
 
 /// A run log's state (length, modified ms) and the last usage read from it.
@@ -163,12 +202,13 @@ thread_local! {
 }
 
 /// What Self-Reflect used in each vendor's window, kept `EVERY` seconds.
-/// Starts within `EVERY` of each other are the same windows: with no plan week the start is
-/// `now - WEEK` and moves every frame.
+/// Only Claude's rolling start slides between frames.
 fn same_starts(a: Starts, b: Starts) -> bool {
-    (a.claude - b.claude).abs() < EVERY
-        && (a.codex - b.codex).abs() < EVERY
-        && (a.gemini - b.gemini).abs() < EVERY
+    a.claude_rolling == b.claude_rolling
+        && (a.claude == b.claude || (a.claude_rolling && (a.claude - b.claude).abs() < EVERY))
+        && a.codex == b.codex
+        && a.gemini == b.gemini
+        && a.agy_partners == b.agy_partners
 }
 
 /// The last gathering a live pane kept, for a process that reads no week (`--json --cards`).
@@ -179,6 +219,7 @@ const KEPT_FOR: f64 = 900.;
 /// What Self-Reflect used, kept `EVERY` seconds in the process; a pane that persists (`persist`)
 /// also keeps each new gathering in `<keep>/csr-use.json` for `kept` to read.
 pub fn gather(paths: &Paths, db: Option<&Db>, starts: Starts, now: f64, persist: bool) -> Value {
+    let starts = starts.current(now);
     let kept = KEPT.with_borrow(|k| {
         k.as_ref()
             .filter(|(s, at, _)| same_starts(*s, starts) && now - at < EVERY && now >= *at)
@@ -187,7 +228,7 @@ pub fn gather(paths: &Paths, db: Option<&Db>, starts: Starts, now: f64, persist:
     if let Some(kept) = kept {
         return kept;
     }
-    let got = gather_now(paths, db, starts);
+    let got = gather_now(paths, db, starts, now);
     KEPT.with_borrow_mut(|k| *k = Some((starts, now, got.clone())));
     if persist {
         let file = json!({"at": now, "uses": got});
@@ -205,24 +246,36 @@ pub fn kept(paths: &Paths, now: f64) -> Value {
     let fresh = file["at"]
         .as_f64()
         .is_some_and(|at| now - at < KEPT_FOR && at <= now + 60.);
-    if fresh && file["uses"].is_object() {
-        file["uses"].clone()
+    let uses = &file["uses"];
+    let starts = &uses["starts"];
+    let current = ["codex", "gemini", "agy_partners"]
+        .into_iter()
+        .chain((starts["claude_rolling"] == false).then_some("claude"))
+        .filter_map(|key| starts[key].as_f64())
+        .all(|start| current_start(Some(start), now).is_some());
+    if fresh && current && uses["activity"].is_object() {
+        uses.clone()
     } else {
         Value::Null
     }
 }
 
-fn gather_now(paths: &Paths, db: Option<&Db>, starts: Starts) -> Value {
-    let first = starts.claude.min(starts.gemini);
-    let (dreamer, compactions) = dream_log(&super::value::use_lines(paths, first), starts);
+fn gather_now(paths: &Paths, db: Option<&Db>, starts: Starts, now: f64) -> Value {
+    let starts = starts.current(now);
+    let since = now - 2. * super::value::WEEK;
+    let (lines, first) = super::value::use_lines(paths, since);
+    let (dreamer, compactions) = dream_log(&lines, starts, now, first);
     json!({
-        "starts": {"claude": starts.claude, "codex": starts.codex, "gemini": starts.gemini},
+        "starts": {"claude": starts.claude, "claude_rolling": starts.claude_rolling,
+                   "codex": starts.codex, "gemini": starts.gemini, "agy_partners": starts.agy_partners},
+        "activity": activity(&lines, first, now),
+        "lost_found": super::lost::done_activity(paths, now),
         "dreamer": dreamer,
         "compactions": compactions,
-        "narratives": db.map_or(Value::Null, |db| narratives(db, starts.claude)),
-        "injections": injections(&paths.home.join(".claude-self-reflect/hook-timing.log"), starts.claude),
-        "lookups": db.map_or(Value::Null, |db| lookups(db, starts.claude)),
-        "routed": routed(paths, starts),
+        "narratives": db.map_or(Value::Null, |db| narratives(db, starts.claude, now)),
+        "injections": injections(&paths.home.join(".claude-self-reflect/hook-timing.log"), starts.claude, now),
+        "lookups": db.map_or(Value::Null, |db| lookups(db, starts.claude, now)),
+        "routed": routed(paths, starts, now),
         // Which other vendors this home has: one never read still shows, as unknown.
         "installed": {
             "codex": paths.home.join(".codex").is_dir(),
@@ -231,22 +284,110 @@ fn gather_now(paths: &Paths, db: Option<&Db>, starts: Starts) -> Value {
     })
 }
 
-/// A look's model use when it reports only a total (`tokens`, no `usage`): none if neither.
-fn total_only(r: &Value) -> Option<i64> {
-    (!r["usage"].is_object())
-        .then(|| num(&r["tokens"]) as i64)
-        .filter(|n| *n > 0)
+/// An observed count in the last seven days and the seven immediately before them.
+/// History that starts inside a window cannot establish a zero for that window.
+pub(super) fn adjacent_counts(counts: [usize; 2], first: Option<f64>, now: f64) -> Value {
+    let count = |i: usize| {
+        (counts[i] > 0 || first.is_some_and(|at| at <= now - (i + 1) as f64 * super::value::WEEK))
+            .then_some(counts[i])
+    };
+    let (latest, previous) = (count(0), count(1));
+    let change = first
+        .filter(|at| *at <= now - 2. * super::value::WEEK)
+        .map(|_| counts[0] as i64 - counts[1] as i64);
+    json!({"latest": latest, "previous": previous, "change": change})
 }
 
-/// The dreamer's looks (Claude's reader, Neon's) and CSR's compactions, since each one's start.
-fn dream_log(lines: &[Value], starts: Starts) -> (Value, Value) {
-    let (mut claude, mut neon) = ((0, 0, Tokens::default()), (0, 0, Tokens::default()));
-    // Looks that report a total only, not split into fresh, cached and out: (looks, tokens).
-    let mut lump = (0, 0);
+pub(super) fn recent_window(at: f64, now: f64) -> Option<usize> {
+    use super::value::WEEK;
+    (now - 2. * WEEK..=now)
+        .contains(&at)
+        .then_some(usize::from(at < now - WEEK))
+}
+
+fn activity(lines: &[Value], first: Option<f64>, now: f64) -> Value {
+    let mut looks = [0; 2];
+    let mut measured = 0;
+    let mut offers = [BTreeSet::new(), BTreeSet::new()];
+    for r in lines {
+        let Some(i) = r["at"].as_f64().and_then(|at| recent_window(at, now)) else {
+            continue;
+        };
+        if super::dreams::is_completed_look(r) {
+            looks[i] += 1;
+            if i == 0 && (usage_recorded(&r["usage"]) || super::value::look_tokens(r) > 0) {
+                measured += 1;
+            }
+        } else if r["kind"] == "dream" {
+            if let Some(id) = r["id"].as_str().filter(|id| !id.is_empty()) {
+                offers[i].insert(id);
+            }
+        }
+    }
+    let looks = adjacent_counts(looks, first, now);
+    json!({
+        "usage_recorded": looks["latest"].as_u64().map(|_| measured),
+        "looks": looks,
+        "dreams": adjacent_counts(offers.map(|ids| ids.len()), first, now),
+    })
+}
+
+#[derive(Default)]
+struct ReaderUsage {
+    looks: usize,
+    look_usage: usize,
+    relay_usage: usize,
+    split: Option<Tokens>,
+    lump: i64,
+}
+
+impl ReaderUsage {
+    fn take(&mut self, r: &Value) {
+        let is_look = super::dreams::is_completed_look(r);
+        self.looks += usize::from(is_look);
+        let split = recorded_tokens(&r["usage"]);
+        let lump = super::value::look_tokens(r);
+        if let Some(t) = split {
+            self.split.get_or_insert_with(Tokens::default).add(t);
+        } else {
+            self.lump += lump;
+        }
+        if split.is_some() || lump > 0 {
+            if is_look {
+                self.look_usage += 1;
+            } else {
+                self.relay_usage += 1;
+            }
+        }
+    }
+
+    fn data(&self, covered: bool) -> Option<Value> {
+        let known = self.looks > 0 || covered;
+        if !known && self.relay_usage == 0 {
+            return None;
+        }
+        Some(json!({
+            "looks": known.then_some(self.looks),
+            "look_usage": known.then_some(self.look_usage),
+            "relay_usage": self.relay_usage,
+            "tokens": self.split.map(Tokens::json),
+            "lump_tokens": self.lump,
+        }))
+    }
+}
+
+/// The readers' recorded usage and CSR's compactions, since each one's billing window started.
+fn dream_log(lines: &[Value], starts: Starts, now: f64, first: Option<f64>) -> (Value, Value) {
+    use super::neon::routing::Lane;
+    let (mut claude, mut neon) = (ReaderUsage::default(), ReaderUsage::default());
+    let mut fallbacks: BTreeMap<_, (f64, ReaderUsage)> = BTreeMap::new();
+    let (mut what_if_calls, mut what_if_usage, mut what_if_tokens) = (0, 0, Tokens::default());
     let (mut count, mut recorded, mut ctx, mut summarizer) = (0, 0, 0., Tokens::default());
     let mut by: BTreeMap<String, i64> = BTreeMap::new();
-    for r in lines.iter() {
-        let at = num(&r["at"]);
+    for r in lines {
+        let Some(at) = r["at"].as_f64().filter(|at| *at <= now) else {
+            continue;
+        };
         if r["kind"] == "compact" {
             if at < starts.claude {
                 continue;
@@ -254,63 +395,80 @@ fn dream_log(lines: &[Value], starts: Starts) -> (Value, Value) {
             count += 1;
             ctx += num(&r["ctx_before"]);
             *by.entry(string(&r["by"]).to_owned()).or_default() += 1;
-            if let Some(t) = tokens(Shape::Claude, &r["usage"]) {
+            if let Some(t) = recorded_tokens(&r["usage"]) {
                 recorded += 1;
                 summarizer.add(t);
             }
             continue;
         }
-        if r["reader"] == "neon" {
-            if at < starts.gemini {
+        if r["carries_usage"] != true {
+            continue;
+        }
+        // Claude follow-ups use the Claude window independently of the reader.
+        if at >= starts.claude && r["dreamer"] == "claude" {
+            what_if_calls += 1;
+            if let Some(t) = recorded_tokens(&r["dreamer_usage"]) {
+                what_if_usage += 1;
+                what_if_tokens.add(t);
+            }
+        }
+        if let Some(reader) = Lane::parse(string(&r["reader"])).filter(|lane| lane.is_remote()) {
+            let start = match reader {
+                Lane::Neon => starts.gemini,
+                Lane::CodexSol => starts.codex,
+                Lane::AgyClaude | Lane::AgyGpt => starts.agy_partners,
+                Lane::Host => None,
+            };
+            let Some(start) = start.filter(|start| at >= *start) else {
                 continue;
-            }
-            // How many of these looks sent a dream is not counted here: `outcome` does not
-            // reconcile with the dreams sent (B1 inventory row 3).
-            neon.0 += 1;
-            if let Some(t) = tokens(Shape::Claude, &r["usage"]) {
-                neon.1 += 1;
-                neon.2.add(t);
-            }
-            // A Claude "what-if" after Neon's reading is Claude's.
-            if let Some(t) = tokens(Shape::Claude, &r["dreamer_usage"]) {
-                claude.1 += 1;
-                claude.2.add(t);
-            }
-            continue;
-        }
-        if at < starts.claude {
-            continue;
-        }
-        claude.0 += 1;
-        if let Some(t) = tokens(Shape::Claude, &r["usage"]) {
-            claude.1 += 1;
-            claude.2.add(t);
-        } else if let Some(n) = total_only(r) {
-            claude.1 += 1;
-            lump.0 += 1;
-            lump.1 += n;
+            };
+            let tally = if reader == Lane::Neon {
+                &mut neon
+            } else {
+                &mut fallbacks
+                    .entry(reader.slug())
+                    .or_insert_with(|| (start, ReaderUsage::default()))
+                    .1
+            };
+            tally.take(r);
+        } else if at >= starts.claude
+            && (r["reader"].is_null() || matches!(string(&r["reader"]), "claude" | "host"))
+        {
+            claude.take(r);
         }
     }
+    let covered = |start| first.is_some_and(|at| at <= start);
+    let fallbacks: serde_json::Map<_, _> = fallbacks
+        .into_iter()
+        .filter(|(_, (_, usage))| usage.looks > 0 || usage.relay_usage > 0)
+        .filter_map(|(lane, (start, usage))| Some((lane.to_owned(), usage.data(covered(start))?)))
+        .collect();
     (
         json!({
-            "claude": {"looks": claude.0, "called": claude.1, "tokens": claude.2.json(),
-                       "lump_looks": lump.0, "lump_tokens": lump.1},
-            "neon": {"looks": neon.0, "called": neon.1, "tokens": neon.2.json()},
+            "claude": claude.data(covered(starts.claude)),
+            "neon": starts.gemini.and_then(|start| neon.data(covered(start))),
+            "claude_followup": (what_if_calls > 0).then(|| json!({
+                "calls": what_if_calls, "recorded": what_if_usage,
+                "tokens": (what_if_usage > 0).then(|| what_if_tokens.json()),
+            })),
+            "fallbacks": fallbacks,
         }),
         json!({
-            "count": count, "by": by, "ctx_before": ctx, "recorded": recorded,
+            "count": (count > 0 || covered(starts.claude)).then_some(count),
+            "by": by, "ctx_before": ctx, "recorded": recorded,
             "tokens": (recorded > 0).then(|| summarizer.json()),
         }),
     )
 }
 
-/// `claude -p` calls by call site since `start`.
-fn narratives(db: &Db, start: f64) -> Value {
+/// `claude -p` calls by call site in the popup's window.
+fn narratives(db: &Db, start: f64, now: f64) -> Value {
     let Ok(rows) = db.try_query(
         "select call_site, count(*), sum(input_tokens), sum(output_tokens), \
          sum(cache_read_tokens), sum(cache_creation_tokens) from narrative_usage \
-         where ts >= ? group by call_site order by count(*) desc",
-        &[json!(sqlite_time(start))],
+         where ts >= ? and ts < ? and (ts < ? or cast(substr(ts, 20) as real) <= ?) \
+         group by call_site order by count(*) desc",
+        &sqlite_window(start, now),
     ) else {
         return Value::Null;
     };
@@ -328,12 +486,14 @@ fn narratives(db: &Db, start: f64) -> Value {
         .collect::<Vec<_>>())
 }
 
-/// Memories handed back since `start`, by phase (`mcp_search`, `prompt_submit`, ...).
-fn lookups(db: &Db, start: f64) -> Value {
+/// Memories handed back in the popup's window, by phase (`mcp_search`, `prompt_submit`, ...).
+fn lookups(db: &Db, start: f64, now: f64) -> Value {
     let Ok(rows) = db.try_query(
         "select hook_phase, count(*), count(distinct session_id) from retrieval_events \
-         where retrieved_at >= ? group by hook_phase order by count(*) desc",
-        &[json!(sqlite_time(start))],
+         where retrieved_at >= ? and retrieved_at < ? \
+         and (retrieved_at < ? or cast(substr(retrieved_at, 20) as real) <= ?) \
+         group by hook_phase order by count(*) desc",
+        &sqlite_window(start, now),
     ) else {
         return Value::Null;
     };
@@ -352,6 +512,17 @@ fn sqlite_time(at: f64) -> String {
         .unwrap_or_default()
 }
 
+/// Bound the indexed time range at whole seconds, then check fractions in the final second.
+/// Both tables store UTC, with an optional decimal fraction before the zone suffix.
+fn sqlite_window(start: f64, now: f64) -> [Value; 4] {
+    [
+        json!(sqlite_time(start)),
+        json!(sqlite_time(now + 1.)),
+        json!(sqlite_time(now)),
+        json!(now.fract()),
+    ]
+}
+
 /// The end of a file, from at most `tail` bytes before it, and whether it was cut.
 fn read_tail(path: &Path, tail: u64) -> Option<(String, bool)> {
     let mut file = std::fs::File::open(path).ok()?;
@@ -364,14 +535,15 @@ fn read_tail(path: &Path, tail: u64) -> Option<(String, bool)> {
     Some((text, from > 0))
 }
 
-/// SessionStart recaps and prompt-time memory since `start`: how many and how many bytes, from
+/// SessionStart recaps and prompt-time memory in the window: how many and how many bytes, from
 /// the hooks' own log (`... session-start inject ... stdout=<n>B`, `... prompt-submit ...
 /// injected=<n>`, one prompt once).
-fn injections(path: &Path, start: f64) -> Value {
+fn injections(path: &Path, start: f64, now: f64) -> Value {
     let Some((text, cut)) = read_tail(path, HOOK_TAIL) else {
         return Value::Null;
     };
     let since = sqlite_time(start);
+    let through = sqlite_time(now);
     let field = |line: &str, key: &str| -> Option<i64> {
         let rest = &line[line.find(key)? + key.len()..];
         rest.split(|c: char| !c.is_ascii_digit())
@@ -392,7 +564,7 @@ fn injections(path: &Path, start: f64) -> Value {
             continue;
         };
         first.get_or_insert(ts);
-        if ts < since.as_str() {
+        if ts < since.as_str() || ts > through.as_str() {
             continue;
         }
         if line.contains(" session-start inject ") {
@@ -525,38 +697,46 @@ fn rollouts(home: &Path, start: f64) -> BTreeMap<String, PathBuf> {
 /// models, and their tokens. A Codex worker's tokens come from its own session record (which
 /// stays after its run folder goes), else from its run's logs. A run with several logs gives a
 /// range: from its largest log (the logs resumed one thread) to their sum (each was its own).
-fn routed(paths: &Paths, starts: Starts) -> Value {
+fn routed(paths: &Paths, starts: Starts, now: f64) -> Value {
     let Ok(entries) = std::fs::read_dir(paths.keep.join("bridge-control")) else {
         return json!([]);
     };
-    let records = rollouts(&paths.home, starts.codex);
+    let records = starts
+        .codex
+        .map(|start| rollouts(&paths.home, start))
+        .unwrap_or_default();
     // (lane, vendor) -> (runs, models, low, high, runs with nothing read)
     type Lane = (i64, Vec<String>, Tokens, Tokens, i64);
     let mut lanes: BTreeMap<(String, String), Lane> = BTreeMap::new();
     for entry in entries.flatten() {
         let state = super::paths::read_json(&entry.path().join("state.json"));
         let provider = string(&state["provider"]);
+        let model = string(&state["model"]);
+        let model_slug = model.to_ascii_lowercase();
+        let family = model_slug.strip_prefix("agy-").unwrap_or(&model_slug);
         let (shape, start, vendor) = match provider {
             "codex" => (Shape::Codex, starts.codex, "Codex"),
-            "agy" => (Shape::Agy, starts.gemini, "agy"),
-            "claude" => (Shape::Claude, starts.claude, "Claude"),
+            "agy" if family.starts_with("gemini") || family.starts_with("orchestrator") => {
+                (Shape::Agy, starts.gemini, "Gemini")
+            }
+            "agy" if family.starts_with("claude") || family.starts_with("gpt") => {
+                (Shape::Agy, starts.agy_partners, "agy")
+            }
+            "claude" => (Shape::Claude, Some(starts.claude), "Claude"),
             _ => continue,
         };
-        if num(&state["created"]) < start {
+        if !start
+            .zip(state["created"].as_f64())
+            .is_some_and(|(start, at)| (start..=now).contains(&at))
+        {
             continue;
         }
-        let model = string(&state["model"]).to_owned();
-        let vendor = if provider == "agy" && model.contains("gemini") {
-            "Gemini"
-        } else {
-            vendor
-        };
         let lane = lanes
             .entry((string(&state["lane"]).to_owned(), vendor.to_owned()))
             .or_default();
         lane.0 += 1;
-        if !model.is_empty() && !lane.1.contains(&model) {
-            lane.1.push(model);
+        if !model.is_empty() && !lane.1.iter().any(|seen| seen == model) {
+            lane.1.push(model.to_owned());
         }
         if let Some(t) = (provider == "codex")
             .then(|| records.get(string(&state["conversation"])))

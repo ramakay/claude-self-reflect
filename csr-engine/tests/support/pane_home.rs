@@ -51,6 +51,8 @@ pub fn utc() {
         std::env::remove_var("API_LANES_HOME");
         // No keychain read and no network from a test: the goldens show the ledger row.
         std::env::set_var("CSR_ADMIN_COST", "off");
+        // A goal that a test accepts is no news for a live herdr.
+        std::env::set_var("CSR_GOAL_DELIVERY", "0");
     });
 }
 pub fn rich_home() -> (tempfile::TempDir, Paths) {
@@ -59,6 +61,15 @@ pub fn rich_home() -> (tempfile::TempDir, Paths) {
     // inside that on an idle host, so the goldens show the finished scan ("of ~45s"); an
     // unbounded budget makes that the result on any CPU speed or load instead of a race.
     csr_engine::companion::sources::set_compaction_scan_budget(std::time::Duration::from_secs(60));
+    // The same for the routes of the Bridge's load balancer, which get 50 ms.
+    csr_engine::bridge::routing::set_read_budget(std::time::Duration::from_secs(60));
+    // And the first question to git which repository this is gets 80 ms: on a busy host one of
+    // two compared panes had a Bridge room and the other had none. Answered once with time to
+    // spare, it is remembered for the whole process.
+    csr_engine::bridge::scope::resolve_room(
+        &repo(),
+        std::time::Instant::now() + std::time::Duration::from_secs(30),
+    );
     // A shared target dir (the build machine) leaves csr-engine/target absent; make it first.
     let base = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target");
     fs::create_dir_all(&base).unwrap();
@@ -130,6 +141,26 @@ pub fn args(page: &str, sid: &str, cols: usize, rows: usize) -> PaneArgs {
 }
 
 pub const NOW: f64 = 1792320000.;
+/// Only use for an assertion whose full fixture matrix has been compared with visible frames.
+pub fn layout_only<T>(draw: impl FnOnce() -> T) -> T {
+    #[cfg(feature = "rune-native")]
+    {
+        csr_engine::companion::render::unseen_page(true, draw)
+    }
+    #[cfg(not(feature = "rune-native"))]
+    {
+        draw()
+    }
+}
+
+pub fn layout_frame(
+    pane: &mut csr_engine::companion::pane::Pane,
+    cols: usize,
+    rows: usize,
+) -> Vec<String> {
+    layout_only(|| pane.frame(cols, rows, NOW))
+}
+
 pub const QUESTION:&str="What if one of Fable's three prototypes made the what-if question the star of the pane, as you wanted on 10-09?";
 pub fn write_json(path: &Path, value: &Value) {
     fs::create_dir_all(path.parent().unwrap()).unwrap();

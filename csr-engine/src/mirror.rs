@@ -11,7 +11,9 @@
 //!
 //! The `agent-codex/` and `agent-agy/` folders under `mirror/transcripts`
 //! are reserved for vendor snapshots. Transcripts from the projects directory
-//! are skipped in both folders regardless of ASCII letter case.
+//! are skipped in both folders regardless of ASCII letter case. Vendor tails
+//! use a durable rollback marker to keep readers at a complete frame boundary;
+//! rewritten sources still install a complete snapshot by rename.
 //!
 //! Each line goes through the same two scrubs import uses: secrets are
 //! redacted ([`crate::redact`]), then `<private>` spans are stripped. Lines the
@@ -33,6 +35,13 @@ use regex::Regex;
 use crate::storage::transcript_mirror::{MirrorRow, MIRROR_ERRORS_KEY, MIRROR_LAST_ERROR_KEY};
 use crate::storage::Storage;
 
+mod agent_append;
+#[cfg(unix)]
+mod detached;
+pub(crate) use agent_append::{agent_temp, AgentPrefix};
+#[cfg(unix)]
+pub(crate) use detached::run_worker;
+
 /// How much of the mirrored source's end the state hashes.
 const TAIL_WINDOW: u64 = 4096;
 /// One compressed frame covers at most this much source (more for one huge line).
@@ -48,7 +57,7 @@ const DEFAULT_SEAL_SECS: u64 = 3600;
 const LOCK_WAIT: Duration = Duration::from_secs(2);
 
 /// The import path leaves a transcript with more than this unmirrored to the
-/// daemon pass: a backlog is minutes of compression, not a cheap side effect.
+/// daemon or detached copy: a backlog is minutes of compression, not a cheap side effect.
 const OPPORTUNISTIC_MAX_PENDING: u64 = 8 << 20;
 /// Mirror-wide lock, beside (not inside) the folder `purge` deletes.
 const MIRROR_LOCK_NAME: &str = ".mirror.lock";
@@ -105,18 +114,40 @@ pub fn open_transcript(path: &Path) -> io::Result<impl BufRead> {
 /// torn or corrupt frame reads as a plain end of file otherwise, and the
 /// caller would present half a transcript as the whole.
 pub fn open_transcript_checked(path: &Path) -> io::Result<(impl BufRead, ReadFailure)> {
-    let mut decoder = zstd::stream::read::Decoder::new(File::open(path)?)?;
-    decoder.window_log_max(WINDOW_LOG)?;
-    let failure = ReadFailure::default();
-    let reader = BufReader::with_capacity(
-        1 << 16,
-        StopAtFirstError {
-            inner: decoder,
-            failed: false,
-            failure: failure.clone(),
-        },
-    );
-    Ok((reader, failure))
+    Snapshot::open(path)?.reader()
+}
+
+/// One state of a mirrored transcript, to be read more than once. What is
+/// appended later, or put in its place, is not in it.
+pub(crate) struct Snapshot {
+    file: File,
+    length: u64,
+}
+
+impl Snapshot {
+    pub(crate) fn open(path: &Path) -> io::Result<Self> {
+        let (file, length) = agent_append::open_snapshot(path)?;
+        Ok(Self { file, length })
+    }
+
+    /// Reads from the start. One reader at a time: they share the place in the
+    /// file.
+    pub(crate) fn reader(&self) -> io::Result<(impl BufRead, ReadFailure)> {
+        let mut file = self.file.try_clone()?;
+        file.seek(SeekFrom::Start(0))?;
+        let mut decoder = zstd::stream::read::Decoder::new(file.take(self.length))?;
+        decoder.window_log_max(WINDOW_LOG)?;
+        let failure = ReadFailure::default();
+        let reader = BufReader::with_capacity(
+            1 << 16,
+            StopAtFirstError {
+                inner: decoder,
+                failed: false,
+                failure: failure.clone(),
+            },
+        );
+        Ok((reader, failure))
+    }
 }
 
 struct StopAtFirstError<R> {
@@ -513,7 +544,7 @@ pub enum SyncOutcome {
     /// Another process held the transcript's lock (or `purge` held the whole
     /// mirror); the next pass catches up.
     Busy,
-    /// Too much is unmirrored for the import path; the daemon pass takes it.
+    /// Too much is unmirrored for the import path; the daemon or a detached child takes it.
     Deferred,
     /// New source bytes were compressed and appended.
     Appended {
@@ -598,10 +629,14 @@ impl<'a> Mirror<'a> {
     pub(crate) fn install_agent(
         &self,
         rel: &str,
-        mut frame: tempfile::NamedTempFile,
+        frame: tempfile::NamedTempFile,
         bytes: u64,
         hash: String,
     ) -> Result<()> {
+        self.install_agent_update(rel, frame, bytes, hash, None)
+    }
+
+    fn agent_target(&self, rel: &str) -> Result<PathBuf> {
         let valid_rel = rel.split_once('/').is_some_and(|(dir, file)| {
             AGENT_MIRROR_DIRS.contains(&dir)
                 && !file.contains(['/', '\\', '\0'])
@@ -618,21 +653,8 @@ impl<'a> Mirror<'a> {
         ensure_private_dir(&root)?;
         self.harden_root()?;
         let target = self.zst_path(rel);
-        let dir = target.parent().unwrap();
-        ensure_private_dir(dir)?;
-        let _lock = self
-            .lock_transcript(rel, LOCK_WAIT)?
-            .ok_or_else(|| anyhow!("agent mirror busy"))?;
-        let mut row = empty_row(rel);
-        row.frames = 1;
-        row.sealed = true;
-        row.source_bytes = bytes;
-        row.tail_hash = hash;
-        row.zst_bytes = frame.as_file_mut().metadata()?.len();
-        frame.as_file().sync_all()?;
-        frame.persist(&target)?;
-        sync_dir(dir);
-        self.storage.mirror_upsert(&row)
+        ensure_private_dir(target.parent().unwrap())?;
+        Ok(target)
     }
 
     /// Source bytes the mirror has committed for `source`: always ends on a line boundary.
@@ -702,15 +724,20 @@ impl<'a> Mirror<'a> {
 
     /// [`sync_file`](Self::sync_file) for the import path: never waits on a
     /// lock another process holds, and leaves a large backlog (more than
-    /// [`OPPORTUNISTIC_MAX_PENDING`] unmirrored) to the daemon pass.
+    /// [`OPPORTUNISTIC_MAX_PENDING`] unmirrored) to the daemon or a detached copy.
     pub fn sync_file_opportunistic(&self, source: &Path) -> SyncOutcome {
-        self.sync_with(
+        let outcome = self.sync_with(
             source,
             SyncMode {
                 wait: Duration::ZERO,
                 max_pending: Some(OPPORTUNISTIC_MAX_PENDING),
             },
-        )
+        );
+        #[cfg(unix)]
+        if let Err(error) = detached::schedule(self, source, outcome) {
+            self.note_error(&error);
+        }
+        outcome
     }
 
     fn sync_with(&self, source: &Path, mode: SyncMode) -> SyncOutcome {

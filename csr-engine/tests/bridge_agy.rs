@@ -599,7 +599,7 @@ fn setup_agy_merges_idempotently_and_uninstall_restores_cleanly() {
     )
     .unwrap();
 
-    let engine_bin = Path::new("/Users/dev/.local/bin/csr-engine");
+    let engine_bin = Path::new(bin());
     let first = setup_agy::install_into(&home, engine_bin).unwrap();
     assert!(first.hooks_changed);
     assert!(first.mcp_changed);
@@ -634,7 +634,7 @@ fn setup_agy_merges_idempotently_and_uninstall_restores_cleanly() {
     let mcp_val: Value = serde_json::from_str(&mcp_after_first).unwrap();
     assert_eq!(
         mcp_val["mcpServers"]["claude-self-reflect"]["command"],
-        "/Users/dev/.local/bin/csr-engine"
+        fs::canonicalize(engine_bin).unwrap().to_str().unwrap()
     );
     assert!(mcp_val["mcpServers"].get("other-mcp").is_some());
 
@@ -678,8 +678,7 @@ fn setup_agy_leaves_foreign_csr_bridge_key_and_mcp_server_untouched() {
     fs::write(&hooks_path, foreign_hooks).unwrap();
     fs::write(&mcp_path, foreign_mcp).unwrap();
 
-    let rep =
-        setup_agy::install_into(&home, Path::new("/Users/dev/.local/bin/csr-engine")).unwrap();
+    let rep = setup_agy::install_into(&home, Path::new(bin())).unwrap();
     assert!(!rep.hooks_changed);
     assert!(!rep.mcp_changed);
     assert_eq!(fs::read_to_string(&hooks_path).unwrap(), foreign_hooks);
@@ -936,6 +935,9 @@ fn agy_worker_outside_repo_joins_parent_room_and_gets_brief() {
     fs::create_dir_all(&outside).unwrap();
     init_git_repo(&repo_a);
     init_git_repo(&repo_b);
+    // Asked once before the hooks, which give git 150 ms.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    assert_eq!(scope::resolve_room_in(&keep, &outside, deadline), None);
 
     scope::set_enabled(&keep, true, "test", &[Provider::Claude, Provider::Agy]).unwrap();
     let (room_a, wt_a) =
@@ -1151,6 +1153,9 @@ fn agy_stop_with_scratch_cwd_does_not_write_to_removed_inherited_room() {
     let deadline = Instant::now() + Duration::from_secs(5);
     scope::folder_rooms::add(&keep, tmp.path(), &folder, deadline).unwrap();
     let (room, worktree) = scope::resolve_room_in(&keep, &folder, deadline).unwrap();
+    // The hooks give git 150 ms, which a busy host can use up. That the scratch folder is no
+    // repository is remembered from here on.
+    assert_eq!(scope::resolve_room_in(&keep, &scratch, deadline), None);
     let store = BridgeStore::open(&store::default_path(&keep)).unwrap();
     let now = store::now_secs();
 
@@ -1233,6 +1238,9 @@ fn s4_review_agy_prompt_only_and_neon_work_symlink() {
     fs::create_dir_all(&neon_work).unwrap();
     std::os::unix::fs::symlink(&neon_work, &neon_link).unwrap();
     init_git_repo(&repo_a);
+    // Asked once before the hooks, which give git 150 ms.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    assert_eq!(scope::resolve_room_in(&keep, &outside, deadline), None);
 
     scope::set_enabled(&keep, true, "test", &[Provider::Claude, Provider::Agy]).unwrap();
     let (room_a, wt_a) =

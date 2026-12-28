@@ -391,43 +391,68 @@ pub const GATHER: Duration = Duration::from_millis(300);
 /// No more than one wake's draw in this long.
 pub const SPACING: Duration = Duration::from_secs(1);
 
+/// The most a pane waits before it reads what a burst was about.
+pub const LONGEST: Duration = Duration::from_secs(12);
+/// A read is followed by this many times its own processor time without one, if only a burst
+/// or a file asks for it: 1/33 is 3% of a core.
+const SHARE: u32 = 33;
+
 /// When the signals a pane got become draws: a leading edge for `Now`, a trailing one for
 /// `Burst`, and never closer than `SPACING`. A pure clock-in, answer-out struct.
+///
+/// A burst waits longer after a read that cost much. Several agents in one session finish a tool
+/// about every two seconds, all day, and most of those reads change nothing that is shown.
 #[derive(Default)]
 pub struct Debounce {
-    want: Option<Instant>,
+    now: Option<Instant>,
+    burst: Option<Instant>,
     drew: Option<Instant>,
+    rest: Duration,
 }
 impl Debounce {
     pub fn signal(&mut self, at: Instant, kind: Kind) {
-        let due = match kind {
-            Kind::Now => at,
-            Kind::Burst => at + GATHER,
+        let (want, due) = match kind {
+            Kind::Now => (&mut self.now, at),
+            Kind::Burst => (&mut self.burst, at + GATHER),
         };
-        self.want = Some(self.want.map_or(due, |w| w.min(due)));
+        *want = Some(want.map_or(due, |w| w.min(due)));
     }
     /// A draw happened at `at`, for whatever reason.
     pub fn drew(&mut self, at: Instant) {
         self.drew = Some(at);
     }
+    /// A frame that read the live sources already covers every wake this loop has taken.
+    /// Animation-only frames still use `drew`, so they cannot consume a pending update.
+    pub fn drew_full(&mut self, at: Instant) {
+        (self.now, self.burst) = (None, None);
+        self.drew(at);
+    }
+    /// The processor time the last read took. A cheap one, which found nothing new, says little:
+    /// the next may cost as much as the one before it.
+    pub fn cost(&mut self, spent: Duration) {
+        self.rest = (spent * SHARE).min(LONGEST).max(self.rest / 2);
+    }
+    /// How long after a draw a burst, or a file that changed, waits for the next one.
+    pub fn rest(&self) -> Duration {
+        self.rest.max(SPACING)
+    }
+    fn wants(&self) -> [Option<Instant>; 2] {
+        let after = |want: Option<Instant>, space: Duration| {
+            want.map(|w| self.drew.map_or(w, |d| w.max(d + space)))
+        };
+        [after(self.now, SPACING), after(self.burst, self.rest())]
+    }
     /// Whether a wake's draw is due at `at`. True once per wake.
     pub fn ready(&mut self, at: Instant) -> bool {
-        let Some(want) = self.want else {
-            return false;
-        };
-        let open = self
-            .drew
-            .is_none_or(|d| at.saturating_duration_since(d) >= SPACING);
-        if want > at || !open {
+        if !self.wants().iter().flatten().any(|want| *want <= at) {
             return false;
         }
-        self.want = None;
+        (self.now, self.burst) = (None, None);
         true
     }
     /// When to look again: the wake's draw is due, or the spacing ends.
     pub fn next(&self) -> Option<Instant> {
-        let want = self.want?;
-        Some(self.drew.map_or(want, |d| want.max(d + SPACING)))
+        self.wants().into_iter().flatten().min()
     }
 }
 
@@ -489,6 +514,47 @@ mod tests {
             draws, 2,
             "the first at once, the rest together a second later"
         );
+    }
+
+    #[test]
+    fn a_costly_read_makes_bursts_wait_and_a_turn_s_end_not() {
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+        let mut wake = Debounce::default();
+        assert_eq!(wake.rest(), SPACING);
+        // A cheap read changes nothing.
+        wake.cost(ms(20));
+        assert_eq!(wake.rest(), SPACING);
+        // A fifth of a second of work: over six seconds without the next.
+        wake.cost(ms(200));
+        assert_eq!(wake.rest(), ms(6600));
+        wake.drew(t0);
+        wake.signal(t0 + ms(500), Kind::Burst);
+        assert_eq!(wake.next(), Some(t0 + ms(6600)));
+        assert!(!wake.ready(t0 + ms(6599)));
+        // The end of a turn is not held back, and takes the burst with it.
+        wake.signal(t0 + ms(2000), Kind::Now);
+        assert_eq!(wake.next(), Some(t0 + ms(2000)));
+        assert!(wake.ready(t0 + ms(2000)));
+        assert_eq!(wake.next(), None);
+        // However much a read costs, the pane is never further behind than this.
+        wake.cost(ms(9000));
+        assert_eq!(wake.rest(), LONGEST);
+        // A burst every two seconds for a minute, at a fifth of a second each: 3%, and the first.
+        let mut wake = Debounce::default();
+        let mut reads = 0;
+        for tick in 0..6000_u64 {
+            let at = t0 + ms(tick * 10);
+            if tick % 200 == 0 {
+                wake.signal(at, Kind::Burst);
+            }
+            if wake.ready(at) {
+                wake.drew(at);
+                wake.cost(ms(200));
+                reads += 1;
+            }
+        }
+        assert!((8..=10).contains(&reads), "{reads}");
     }
 
     #[test]
@@ -738,6 +804,23 @@ mod tests {
         wake.signal(ms(2000), Kind::Burst);
         wake.signal(ms(2010), Kind::Now);
         assert!(wake.ready(ms(2010)));
+    }
+
+    #[test]
+    fn a_full_frame_covers_pending_wakes_but_an_animation_does_not() {
+        let start = Instant::now();
+        let ms = |n| start + Duration::from_millis(n);
+        let mut wake = Debounce::default();
+        wake.drew(ms(0));
+        wake.signal(ms(100), Kind::Burst);
+        wake.drew(ms(200)); // animation only
+        assert_eq!(wake.next(), Some(ms(1200)));
+        wake.drew_full(ms(500)); // gate or input read the sources during the gathering window
+        assert_eq!(wake.next(), None);
+        assert!(!wake.ready(ms(550)), "no duplicate full frame");
+        wake.signal(ms(600), Kind::Now); // another update is still delivered
+        assert_eq!(wake.next(), Some(ms(1500)));
+        assert!(wake.ready(ms(1500)));
     }
 
     #[test]

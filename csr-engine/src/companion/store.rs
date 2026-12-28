@@ -5,7 +5,7 @@
 //! The file is opened on first use, so a `serve` that is never asked for state never makes it.
 
 use anyhow::{Context, Result};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde_json::Value;
 use std::{
     os::unix::fs::PermissionsExt,
@@ -16,6 +16,8 @@ use std::{
 
 /// How long a write waits for another process's write before it gives up.
 const BUSY: Duration = Duration::from_secs(5);
+const HANDLE_BUSY: Duration = Duration::from_millis(10);
+const HANDLE_KEY: &str = "claudeRegistryHandle";
 
 /// The `sid` of a row that belongs to the machine, not to one session.
 pub const MACHINE: &str = "";
@@ -39,14 +41,14 @@ fn now_ms() -> f64 {
 
 /// Switch the file to WAL. SQLite does not run the busy handler for the switch of a fresh file,
 /// so two processes opening one new store at once can see `database is locked` here: try again
-/// until `BUSY` has gone by, as the handler would have.
-fn wal(conn: &Connection) -> Result<()> {
+/// for the same duration as the connection's busy timeout.
+fn wal(conn: &Connection, busy: Duration) -> Result<()> {
     let began = Instant::now();
     loop {
         match conn.query_row("PRAGMA journal_mode=WAL", [], |row| row.get::<_, String>(0)) {
             Ok(_) => return Ok(()),
             Err(rusqlite::Error::SqliteFailure(failure, _))
-                if failure.code == rusqlite::ErrorCode::DatabaseBusy && began.elapsed() < BUSY =>
+                if failure.code == rusqlite::ErrorCode::DatabaseBusy && began.elapsed() < busy =>
             {
                 std::thread::sleep(Duration::from_millis(5));
             }
@@ -55,14 +57,25 @@ fn wal(conn: &Connection) -> Result<()> {
     }
 }
 
-fn open(path: &Path) -> Result<Connection> {
+fn open(path: &Path, busy: Duration) -> Result<Connection> {
     let folder = path.parent().context("the store path has no folder")?;
-    // The file is made 0600 before SQLite sees it; SQLite gives `-wal` and `-shm` its mode.
-    super::private::open_private(path, true, folder)
+    super::private::prepare_private_file(path, folder)
         .with_context(|| format!("preparing {}", path.display()))?;
-    let conn = Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
-    conn.busy_timeout(BUSY)?;
-    wal(&conn)?;
+    let file = path
+        .file_name()
+        .context("the store path has no file name")?;
+    let path = folder.canonicalize()?.join(file);
+    let conn = Connection::open_with_flags(
+        &path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE
+            | OpenFlags::SQLITE_OPEN_CREATE
+            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .with_context(|| format!("opening {}", path.display()))?;
+    // SQLite gives the WAL and shared-memory file the database's mode.
+    super::private::secure_database_file(&path)?;
+    conn.busy_timeout(busy)?;
+    wal(&conn, busy)?;
     conn.execute_batch(
         "PRAGMA synchronous=NORMAL;
          CREATE TABLE IF NOT EXISTS kv (
@@ -77,6 +90,76 @@ fn open(path: &Path) -> Result<Connection> {
             std::fs::set_permissions(PathBuf::from(name), std::fs::Permissions::from_mode(0o600));
     }
     Ok(conn)
+}
+
+/// One indexed read. Reserve the capture's lock-wait budget for the write.
+pub(crate) fn read_session_handle(keep: &Path, sid: &str) -> Result<Option<(i64, i64, String)>> {
+    if !keep.join("companion.db").try_exists()? {
+        return Ok(None);
+    }
+    let path = keep.canonicalize()?.join("companion.db");
+    let conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
+    conn.busy_timeout(Duration::ZERO)?;
+    let value: Option<String> = conn
+        .query_row(
+            "SELECT value FROM kv WHERE sid = ?1 AND key = ?2",
+            params![sid, HANDLE_KEY],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(value.map(|v| serde_json::from_str(&v)).transpose()?)
+}
+
+/// Rank orders user over derived. Only Claude Code supplies the revision within a rank.
+pub(crate) fn write_session_handle(
+    keep: &Path,
+    sid: &str,
+    rank: i64,
+    revision: i64,
+    name: &str,
+) -> Result<bool> {
+    // One deadline covers both opening a fresh database and the upsert. Each SQLite
+    // operation returns BUSY immediately so nested timeouts cannot add up.
+    let deadline = Instant::now() + HANDLE_BUSY;
+    let path = keep.join("companion.db");
+    let mut conn = None;
+    let value = serde_json::to_string(&(rank, revision, name))?;
+    loop {
+        let attempt = (|| -> Result<usize> {
+            let conn = match &conn {
+                Some(c) => c,
+                None => conn.insert(open(&path, Duration::ZERO)?),
+            };
+            Ok(conn.execute(
+                "INSERT INTO kv (sid, key, value, at) VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT (sid, key) DO UPDATE SET value = excluded.value, at = excluded.at
+         WHERE (json_extract(kv.value, '$[0]'), json_extract(kv.value, '$[1]')) <= (?5, ?4)",
+                params![sid, HANDLE_KEY, value, revision, rank],
+            )?)
+        })();
+        match attempt {
+            Ok(changed) => return Ok(changed != 0),
+            Err(error)
+                if error
+                    .downcast_ref::<rusqlite::Error>()
+                    .and_then(|e| e.sqlite_error_code())
+                    == Some(rusqlite::ErrorCode::DatabaseBusy) =>
+            {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return Err(error);
+                }
+                std::thread::sleep(left.min(Duration::from_millis(1)));
+                if Instant::now() >= deadline {
+                    return Err(error);
+                }
+            }
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 impl Store {
@@ -95,7 +178,7 @@ impl Store {
     fn with<T>(&self, work: impl FnOnce(&Connection) -> rusqlite::Result<T>) -> Result<T> {
         let mut slot = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         if slot.is_none() {
-            *slot = Some(open(&self.path)?);
+            *slot = Some(open(&self.path, BUSY)?);
         }
         let conn = slot.as_ref().expect("opened just above");
         work(conn).with_context(|| format!("reading or writing {}", self.path.display()))
@@ -216,6 +299,34 @@ mod tests {
             Some(json!("wrapped"))
         );
         assert_eq!(second.get("s2", "pace").unwrap(), None);
+    }
+
+    #[test]
+    fn late_handle_writes_compare_registry_rank_and_revision_inside_sqlite() {
+        let (home, _) = path();
+        let keep = home.path().join("keep");
+        let save = |rank, rev, name| write_session_handle(&keep, "s", rank, rev, name).unwrap();
+        assert!(save(2, 1, "Bravo"));
+        assert!(save(2, 3, "Bravo"));
+        assert!(!save(1, 400, "Late derived capture"));
+        assert!(!save(2, 2, "Late rename"));
+        assert_eq!(
+            read_session_handle(&keep, "s").unwrap(),
+            Some((2, 3, "Bravo".into()))
+        );
+    }
+
+    #[test]
+    fn later_observation_wins_at_equal_rank_and_revision() {
+        let (home, _) = path();
+        let keep = home.path().join("keep");
+        for name in ["Alpha", "Bravo", "Alpha"] {
+            assert!(write_session_handle(&keep, "s", 2, 7, name).unwrap());
+            assert_eq!(
+                read_session_handle(&keep, "s").unwrap(),
+                Some((2, 7, name.into()))
+            );
+        }
     }
 
     #[test]

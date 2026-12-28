@@ -47,7 +47,7 @@
 //! - The sweep reads the sessions that have a chapter with a read-only query of the store's own
 //!   file: `Store` has no call that lists sessions.
 
-use super::state::{config_rows, dreaming_switched_off, is_person, k, Options};
+use super::state::{config_rows, dreaming_switched_off, is_person, k, on_errand, Options};
 use crate::companion::{
     db::Db,
     dreams,
@@ -86,7 +86,8 @@ pub const SESSIONS_KEPT: usize = 20;
 pub const NEVER: f64 = 9_007_199_254_740_991.;
 
 /// The keys that belong to one session (`PER_SESSION`).
-const PER_SESSION: [&str; 11] = [
+const PER_SESSION: [&str; 12] = [
+    "errand",
     "pace",
     "chapter",
     "briefFacts",
@@ -100,7 +101,8 @@ const PER_SESSION: [&str; 11] = [
     "storyStarts",
 ];
 /// The ones the sweep of old sessions takes (the TypeScript's pattern leaves `storyStarts` out).
-const SWEPT: [&str; 10] = [
+const SWEPT: [&str; 11] = [
+    "errand",
     "pace",
     "chapter",
     "briefFacts",
@@ -913,7 +915,9 @@ fn on_step(keep: Keep) -> Handler {
                 None,
             )
             .await?;
-            if !counted {
+            // The tokens of CSR's own errand are spent like any other; it is no step of the
+            // chapter, so a dream that was sent never earns the next look.
+            if !counted || on_errand(&cx) {
                 return Ok(Reply::none());
             }
             // Steps counted in the store, so a restart of this process does not start the count

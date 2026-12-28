@@ -53,20 +53,24 @@ fn round1(n: f64) -> f64 {
     pyfmt::fixed(n, 1).parse().unwrap_or(n)
 }
 /// The session's compactions in the dreamer log, oldest first. The log is megabytes and every
-/// session writes it: the scan is kept while the file stays as it was (`memo`).
+/// session writes it: what was read is kept (`memo::grown`).
 pub fn compact_records(paths: &Paths, sid: &str) -> Vec<Value> {
     let path = paths.keep.join("dreams.jsonl");
-    let kept = super::memo::parsed(&path, &format!("compact records of {sid}"), |path| {
-        let mut records = vec![];
-        super::tail::scan(path, |r| {
-            if r.is_object() && r["kind"] == "compact" && r["session"] == sid {
-                records.push(r);
-            }
-        });
-        records.sort_by(|a, b| num(&a["at"]).total_cmp(&num(&b["at"])));
-        records
+    let what = format!("compact records of {sid}");
+    let mine = memchr::memmem::Finder::new(sid);
+    let kept = super::memo::grown(&path, &what, |records: &mut Vec<Value>, line| {
+        // Most lines are another session's, and need no parse to say so.
+        if mine.find(line).is_none() {
+            return;
+        }
+        let row = sonic_rs::from_slice::<Value>(line).unwrap_or_default();
+        if row.is_object() && row["kind"] == "compact" && row["session"] == sid {
+            records.push(row);
+        }
     });
-    kept.to_vec()
+    let mut records = kept.to_vec();
+    records.sort_by(|a, b| num(&a["at"]).total_cmp(&num(&b["at"])));
+    records
 }
 pub fn compaction_realized(
     record: &Value,

@@ -38,6 +38,7 @@ pub(crate) struct Series {
     runs_out: Option<f64>,
     seen: usize,
     points: Vec<(f64, f64)>,
+    current: bool,
 }
 
 impl Series {
@@ -48,6 +49,7 @@ impl Series {
                 let (start, resets) = (s["start"].as_f64()?, s["resets"].as_f64()?);
                 (resets > start).then(|| Series {
                     vendor: string(&s["vendor"]).to_owned(),
+                    current: true,
                     start,
                     resets,
                     used: num(&s["used"]),
@@ -63,8 +65,43 @@ impl Series {
             .collect()
     }
 
+    pub(crate) fn for_frame(c: &Composition) -> Vec<Self> {
+        let mut series = Self::all(&c.figure["series"]);
+        if crate::companion::render::instrument::material() {
+            for s in &mut series {
+                s.current = super::current_vendor(
+                    c,
+                    &s.vendor,
+                    s.used,
+                    s.resets,
+                    s.points.last().map(|v| v.0),
+                );
+            }
+        }
+        series
+    }
+
     /// The words the legend gives this vendor.
     fn legend(&self) -> String {
+        if crate::companion::render::instrument::material() {
+            let remaining = |used: f64| (100. - used).clamp(0., 100.).round() as u8;
+            if !self.current {
+                return format!("{} · history only", self.vendor);
+            }
+            let sample = if self.seen <= 1 { " · 1 reading" } else { "" };
+            return match (self.runs_out, self.at_reset) {
+                (Some(_), _) => format!("{} runs out before reset*{sample}", self.vendor),
+                (_, Some(v)) => format!("{} → {}% left*{sample}", self.vendor, remaining(v)),
+                _ => format!(
+                    "{} {}% left, no pace yet",
+                    self.vendor,
+                    remaining(self.used)
+                ),
+            };
+        }
+        if !self.current {
+            return format!("{} · last {:.0}% used", self.vendor, self.used);
+        }
         // A figure that is an estimate carries the card's one `*` (its footnote says so).
         let one = if self.seen <= 1 {
             " \u{b7} 1 reading"
@@ -119,7 +156,14 @@ pub(crate) fn plot(
     dash: &mut Dash,
 ) -> f32 {
     let series = &ls.series;
-    let caption = sans(theme::row_caption_size(), t.regular);
+    let caption = sans(
+        if material() {
+            13.0
+        } else {
+            theme::row_caption_size()
+        },
+        t.regular,
+    );
     let legend_lines = legend_rows(f, series, caption);
     // The plot area takes all the room the words leave, so the block ends on `bottom`.
     let ph = bottom - top - S2 - words_h(legend_lines.len()) - S1;
@@ -136,10 +180,15 @@ pub(crate) fn plot(
     if t1 <= t0 {
         return top;
     }
+    let remaining = crate::companion::render::instrument::material();
     let mut y = top + S2;
     c.text(
         f,
-        "Each vendor's week, to its reset",
+        if remaining {
+            "Weekly quota left until reset"
+        } else {
+            "Each vendor's week, to its reset"
+        },
         IX,
         y + f.cap(caption),
         caption,
@@ -158,17 +207,31 @@ pub(crate) fn plot(
     y += drow() + S1;
     let (py0, py1) = (y, y + ph);
     let x = |at: f64| IX + ((at - t0) / (t1 - t0)) as f32 * IW;
-    let yv = |used: f64| py1 - (used.clamp(0., 100.) / 100.) as f32 * ph;
+    let yv = |used: f64| {
+        let fraction = (used.clamp(0., 100.) / 100.) as f32;
+        if remaining {
+            py0 + fraction * ph
+        } else {
+            py1 - fraction * ph
+        }
+    };
     // The frame: 0 and 100% and now.
-    c.hair(IX, py1, IW, t.track);
+    c.hair(IX, yv(0.), IW, t.track);
     c.hair(IX, yv(100.), IW, t.risk);
-    let small = sans(theme::row_caption_size() * 0.85, t.regular);
+    let small = sans(
+        if material() {
+            12.5
+        } else {
+            theme::row_caption_size() * 0.85
+        },
+        t.regular,
+    );
     // Inside the plot, under its line at the left: the title row above stays clear.
     c.text(
         f,
-        "100%",
+        if remaining { "100% left" } else { "100%" },
         IX + 2.,
-        yv(100.) + 2. + f.cap(small),
+        py0 + 2. + f.cap(small),
         small,
         t.quiet,
         A::L,
@@ -180,16 +243,28 @@ pub(crate) fn plot(
     for s in series {
         let col = ink(&s.vendor, t);
         // From the window's start, where a week begins at 0, through its readings to now.
-        let mut path: Vec<(f32, f32)> = vec![(x(s.start), yv(0.))];
+        let mut path: Vec<(f32, f32)> = if s.current {
+            vec![(x(s.start), yv(0.))]
+        } else {
+            Vec::new()
+        };
         path.extend(
             s.points
                 .iter()
                 .filter(|(at, _)| *at >= s.start && *at <= now)
                 .map(|(at, used)| (x(*at), yv(*used))),
         );
-        path.push((nx, yv(s.used)));
+        if s.current {
+            path.push((nx, yv(s.used)));
+        }
         for w in path.windows(2) {
             c.line(w[0].0, w[0].1, w[1].0, w[1].1, LINE_W, col);
+        }
+        if !s.current {
+            if let Some(&(px, py)) = path.last() {
+                c.rrect(px - 2.5, py - 2.5, 5., 5., 2.5, col);
+            }
+            continue;
         }
         // Then dashed to where the estimate puts the reset, or flat with no estimate.
         let end_used = s.runs_out.map_or(s.at_reset.unwrap_or(s.used), |_| 100.);
@@ -240,11 +315,34 @@ pub(crate) fn plot(
 
 /// The plot in words, a vendor a line, for the text pane and the Codex or agy session's page:
 /// "Forecast · Codex 44% now, runs out around Wed 6:40 am*" (the `*` is the card's estimate mark).
-pub(crate) fn text_lines(figure: &Value, now: f64) -> Vec<String> {
+pub(crate) fn text_lines(c: &Composition) -> Vec<String> {
+    let now = c.now;
     use crate::companion::forecast::clock;
-    Series::all(&figure["series"])
+    Series::for_frame(c)
         .iter()
         .map(|s| {
+            if crate::companion::render::instrument::material() {
+                if !s.current {
+                    return format!("{} · history only · stale", s.vendor);
+                }
+                let head = format!(
+                    "Forecast · {} {:.0}% left",
+                    s.vendor,
+                    (100. - s.used).clamp(0., 100.)
+                );
+                return match (s.runs_out, s.at_reset) {
+                    (Some(at), _) => format!("{head}, runs out around {}*", clock(at, now)),
+                    (_, Some(at)) => format!(
+                        "{head} → {:.0}% left* at reset {}",
+                        (100. - at).clamp(0., 100.),
+                        clock(s.resets, now)
+                    ),
+                    _ => format!("{head}, resets {}, no pace yet", clock(s.resets, now)),
+                };
+            }
+            if !s.current {
+                return format!("History · {} last {:.0}% used · stale", s.vendor, s.used);
+            }
             let one = if s.seen <= 1 { " \u{b7} 1 reading" } else { "" };
             let head = format!("Forecast · {} {}% now", s.vendor, s.used.round() as i64);
             match (s.runs_out, s.at_reset) {

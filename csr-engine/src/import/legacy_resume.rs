@@ -59,6 +59,26 @@ pub(crate) fn resolve_with(
     conversation_id: &str,
     between: &mut dyn FnMut(Gap),
 ) -> Result<Resume> {
+    resolve_inner(storage, file_path, conversation_id, between, false)
+}
+
+/// The one-time pass needs the same durable frontier, but an unchanged
+/// waiting marker is already enough to protect and report an unplaced file.
+pub(crate) fn resolve_for_repair(
+    storage: &Storage,
+    file_path: &Path,
+    conversation_id: &str,
+) -> Result<Resume> {
+    resolve_inner(storage, file_path, conversation_id, &mut |_| {}, true)
+}
+
+fn resolve_inner(
+    storage: &Storage,
+    file_path: &Path,
+    conversation_id: &str,
+    between: &mut dyn FnMut(Gap),
+    repair: bool,
+) -> Result<Resume> {
     let placed = |after_seq, first_chunk| {
         Resume::At(ResumePoint {
             after_seq,
@@ -87,7 +107,7 @@ pub(crate) fn resolve_with(
                 "stored chunks predate the secret scrub and their place in the transcript is unknown; \
                  import leaves them alone and retries on the next change"
             );
-            storage.record_legacy_unplaced(conversation_id)?;
+            note_unplaced(storage, conversation_id, repair)?;
             return Ok(Resume::Unplaced);
         };
         between(Gap::BeforeCommit);
@@ -100,8 +120,16 @@ pub(crate) fn resolve_with(
         }
     }
     // The rows kept changing under us; nothing was written, try again next change.
-    storage.record_legacy_unplaced(conversation_id)?;
+    note_unplaced(storage, conversation_id, repair)?;
     Ok(Resume::Unplaced)
+}
+
+fn note_unplaced(storage: &Storage, conversation_id: &str, repair: bool) -> Result<()> {
+    if repair {
+        storage.record_legacy_unplaced_once(conversation_id)
+    } else {
+        storage.record_legacy_unplaced(conversation_id)
+    }
 }
 
 /// The highest message sequence the stored rows cover, or `None` when it cannot

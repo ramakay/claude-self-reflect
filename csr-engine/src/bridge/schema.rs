@@ -47,13 +47,17 @@ fn no_model() -> Model {
 pub struct Defaults {
     pub timezone: String,
     pub watch_poll_secs: u64,
-    #[serde(default)]
+    #[serde(default = "auto_handoff_default")]
     pub auto_handoff: bool,
     #[serde(default = "auto_handoff_margin")]
     pub auto_handoff_margin_pct: f64,
 }
 
-fn auto_handoff_margin() -> f64 {
+fn auto_handoff_default() -> bool {
+    true
+}
+
+pub(super) fn auto_handoff_margin() -> f64 {
     5.
 }
 #[derive(Debug, Deserialize, Serialize)]
@@ -180,6 +184,8 @@ pub struct Lane {
     pub provider: Provider,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub job: Option<super::routing::Job>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub helper_class: Option<super::routing::HelperClass>,
     #[serde(default)]
     pub allow_unguarded: bool,
     pub binary: String,

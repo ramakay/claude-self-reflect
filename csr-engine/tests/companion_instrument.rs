@@ -40,6 +40,9 @@ const PINNED_35X30: [&str; 5] = [
     "17-fresh-prompted",
 ];
 fn snapshot(state: &str, theme: Theme, cols: usize, rows: usize) -> (Value, Vec<u8>) {
+    // The two themes share a text golden; serialize only explicit golden updates.
+    static UPDATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _update = std::env::var_os("CSR_INSTRUMENT_UPDATE").map(|_| UPDATE.lock().unwrap());
     let (_home, paths) = state_home(state);
     let mut pane = Pane::new(paths.clone(), &args("main", "sess-now", cols, rows));
     pane.theme = theme;
@@ -78,6 +81,9 @@ fn snapshot(state: &str, theme: Theme, cols: usize, rows: usize) -> (Value, Vec<
         "{state} did not draw the actual main frame"
     );
     let metrics = pane.instrument_metrics.as_ref().unwrap();
+    if (cols, rows) != (35, 30) {
+        check_clearance(&pane, state, cols, rows, theme);
+    }
     assert!(
         metrics.font_fallbacks.is_empty(),
         "{state} {cols}x{rows}: font fallback {:?}",
@@ -170,36 +176,38 @@ fn snapshot(state: &str, theme: Theme, cols: usize, rows: usize) -> (Value, Vec<
         },
     )
 }
-#[test]
-fn all_nine_states_and_both_themes_have_honest_top_frame_goldens() {
+#[path = "support/instrument_matrix.rs"]
+mod instrument_matrix;
+
+fn all_nine_states_and_both_themes_have_honest_top_frame_goldens(
+    cols: usize,
+    rows: usize,
+    theme: Theme,
+) {
     let mut mismatched = Vec::new(); // every frame is checked, so one run names all that moved
-    for (cols, rows) in [(76, 67), (38, 30), (44, 30), (60, 40), (35, 30)] {
-        // 35x30 is the live pane: its cell is 26x58 px, not the headless 16x34.
-        let owner = (cols, rows) == (35, 30);
-        csr_engine::companion::render::kitty::set_cell_override(owner.then_some((26, 58)));
-        let states: &[&str] = if owner { &PINNED_35X30 } else { &STATES };
-        for theme in [Theme::Dark, Theme::Light] {
-            for &state in states {
-                let (value, png) = snapshot(state, theme, cols, rows);
-                let name = format!("{theme:?}").to_lowercase();
-                let mut dir = fixture().join("instrument");
-                if (cols, rows) != (76, 67) {
-                    dir = dir.join(format!("{cols}x{rows}"));
-                }
-                let golden = dir.join(&name).join(format!("{state}.json"));
-                if std::env::var_os("CSR_INSTRUMENT_UPDATE").is_some() {
-                    write_json(&golden, &value);
-                }
-                if let Some(dir) = std::env::var_os("CSR_INSTRUMENT_PNG") {
-                    let dir = PathBuf::from(dir).join(format!("{cols}x{rows}/{name}"));
-                    fs::create_dir_all(&dir).unwrap();
-                    fs::write(dir.join(format!("{state}.png")), png).unwrap();
-                }
-                let expected: Value = serde_json::from_slice(&fs::read(&golden).unwrap()).unwrap();
-                if value != expected {
-                    mismatched.push(format!("{name}/{state} {cols}x{rows}"));
-                }
-            }
+                                     // 35x30 is the live pane: its cell is 26x58 px, not the headless 16x34.
+    let owner = (cols, rows) == (35, 30);
+    csr_engine::companion::render::kitty::set_cell_override(owner.then_some((26, 58)));
+    let states: &[&str] = if owner { &PINNED_35X30 } else { &STATES };
+    for &state in states {
+        let (value, png) = snapshot(state, theme, cols, rows);
+        let name = format!("{theme:?}").to_lowercase();
+        let mut dir = fixture().join("instrument");
+        if (cols, rows) != (76, 67) {
+            dir = dir.join(format!("{cols}x{rows}"));
+        }
+        let golden = dir.join(&name).join(format!("{state}.json"));
+        if std::env::var_os("CSR_INSTRUMENT_UPDATE").is_some() {
+            write_json(&golden, &value);
+        }
+        if let Some(dir) = std::env::var_os("CSR_INSTRUMENT_PNG") {
+            let dir = PathBuf::from(dir).join(format!("{cols}x{rows}/{name}"));
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join(format!("{state}.png")), png).unwrap();
+        }
+        let expected: Value = serde_json::from_slice(&fs::read(&golden).unwrap()).unwrap();
+        if value != expected {
+            mismatched.push(format!("{name}/{state} {cols}x{rows}"));
         }
     }
     csr_engine::companion::render::kitty::set_cell_override(None);
@@ -227,7 +235,7 @@ fn frame_layout(
     pane.theme = theme;
     pane.pixels = true;
     pane.enable_cards();
-    pane.frame(cols, rows, NOW);
+    layout_frame(&mut pane, cols, rows);
     let m = pane
         .instrument_metrics
         .as_ref()
@@ -288,30 +296,26 @@ const D6_HEIGHTS: [(&str, [f32; 5]); 14] = [
 /// 13a4a6c4 made card titles 17 pt on a 23 pt line (13 on 18 before): 5 pt a titled card, four
 /// cards on a running session, plus the 6 pt margin the measured 44x30 case shows.
 const TITLE_GROWTH_ALLOWANCE: f32 = 27.;
-#[test]
-fn no_pane_size_draws_text_smaller_than_d6a4787f_did() {
-    for theme in [Theme::Dark, Theme::Light] {
-        for (state, d6) in D6_HEIGHTS {
-            // The performance card adds to a running session; its d6 reference is that session.
-            let mut names = vec![state];
-            if state == "02-running" {
-                names.push("14-soak");
-            }
-            for (i, (cols, rows, cell)) in D6_SIZES.into_iter().enumerate() {
-                // d6a4787f's layout, plus the title enlargement of 13a4a6c4.
-                let allowance = TITLE_GROWTH_ALLOWANCE;
-                let want = text_scale(cols, rows, cell, d6[i] + allowance);
-                for name in &names {
-                    let (height, _, _) = frame_layout(name, theme, cols, rows, cell);
-                    let got = text_scale(cols, rows, cell, height);
-                    assert!(
-                        got >= want - 1e-4,
-                        "{theme:?} {name} {cols}x{rows}@{cell:?}: text scale {got:.4} is below \
+fn no_pane_size_draws_text_smaller_than_d6a4787f_did(i: usize, theme: Theme) {
+    let (cols, rows, cell) = D6_SIZES[i];
+    for (state, d6) in D6_HEIGHTS {
+        // The performance card adds to a running session; its d6 reference is that session.
+        let mut names = vec![state];
+        if state == "02-running" {
+            names.push("14-soak");
+        }
+        // d6a4787f's layout, plus the title enlargement of 13a4a6c4.
+        let allowance = TITLE_GROWTH_ALLOWANCE;
+        let want = text_scale(cols, rows, cell, d6[i] + allowance);
+        for name in &names {
+            let (height, _, _) = frame_layout(name, theme, cols, rows, cell);
+            let got = text_scale(cols, rows, cell, height);
+            assert!(
+                got >= want - 1e-4,
+                "{theme:?} {name} {cols}x{rows}@{cell:?}: text scale {got:.4} is below \
                          d6a4787f's {want:.4} (layout {height:.1}pt vs {:.1}pt)",
-                        d6[i]
-                    );
-                }
-            }
+                d6[i]
+            );
         }
     }
 }
@@ -378,9 +382,7 @@ fn live_keys_keep_one_surface_and_switch_theme_without_restart() {
     );
 }
 
-#[test]
-fn pixel_number_keys_answer_their_own_dream_choice() {
-    let sizes = (34..=80).map(|cols| (cols, 30)).chain([(76, 67)]);
+fn pixel_number_keys_answer_their_own_dream_choice(sizes: impl Iterator<Item = (usize, usize)>) {
     for ((cols, rows), (key, word)) in sizes.flat_map(|size| {
         [
             ("1", "helpful"),
@@ -394,7 +396,7 @@ fn pixel_number_keys_answer_their_own_dream_choice() {
         let mut pane = Pane::new(paths.clone(), &args("main", "sess-now", cols, rows));
         pane.pixels = true;
         pane.enable_cards();
-        pane.frame(cols, rows, NOW);
+        layout_frame(&mut pane, cols, rows);
         let spans = pane
             .acts
             .values()
@@ -567,15 +569,14 @@ fn turns_alone_are_active_and_the_newest_open_what_if_wins() {
     assert!(!lines.contains("looked"));
 }
 
-#[test]
-fn all_states_draw_the_whole_instrument_from_32_columns_in_short_panes() {
-    for state in STATES {
+fn all_states_draw_the_whole_instrument_from_32_columns_in_short_panes(states: &[&str]) {
+    for &state in states {
         let (_home, paths) = state_home(state);
         for cols in [32, 38, 40, 41, 42, 43, 44, 45, 60, 76, 100] {
             let mut pane = Pane::new(paths.clone(), &args("main", "sess-now", cols, 30));
             pane.pixels = true;
             pane.enable_cards();
-            let lines = pane.frame(cols, 30, NOW);
+            let lines = layout_frame(&mut pane, cols, 30);
             let metrics = pane
                 .instrument_metrics
                 .as_ref()
@@ -1290,46 +1291,42 @@ fn collapsed_ring_formula_holds_for_all_token_fixtures() {
     }
 }
 
-#[test]
-fn every_home_fixture_keeps_clearance_above_the_key_row() {
-    let mut measurements = Vec::new();
-    for state in STATES {
-        for (cols, rows) in [(76, 67), (38, 30), (44, 30), (60, 40)] {
-            for theme in [Theme::Dark, Theme::Light] {
-                let (_home, paths) = state_home(state);
-                let mut pane = Pane::new(paths, &args("main", "sess-now", cols, rows));
-                pane.pixels = true;
-                pane.enable_cards();
-                pane.theme = theme;
-                pane.frame(cols, rows, NOW);
-                let metrics = pane.instrument_metrics.as_ref().unwrap();
-                let placement = &pane.placed[0];
-                let png = image::load_from_memory(&placement.png).unwrap();
-                let card = metrics.cards.last().expect("last home card");
-                // Convert the actual final card's logical bottom through the encoded PNG's
-                // scale, then measure against the terminal key row's pixel origin.
-                let card_bottom = placement.row as f32 * 34.
-                    + (card.top + card.height) * png.height() as f32 / metrics.height;
-                let key_top = (rows - 1) as f32 * 34.;
-                let gap = key_top - card_bottom;
-                assert!(
-                    gap >= 10.,
-                    "{state} {cols}x{rows} {theme:?}: key gap {gap}px"
-                );
-                if metrics.help_region.is_some() {
-                    assert!((gap - 12.).abs() <= 2., "{state}: help fills the pane");
-                }
-                assert!((metrics.last_card_gap_px - gap).abs() <= 0.1);
-                println!("key gap {state} {cols}x{rows} {theme:?}: {gap:.3}px");
-                measurements.push(json!({"state":state,"cols":cols,"rows":rows,"theme":format!("{theme:?}"),"gap_px":gap}));
-            }
-        }
+fn every_home_fixture_keeps_clearance_above_the_key_row(
+    state: &str,
+    cols: usize,
+    rows: usize,
+    theme: Theme,
+) -> Value {
+    let (_home, paths) = state_home(state);
+    let mut pane = Pane::new(paths, &args("main", "sess-now", cols, rows));
+    pane.pixels = true;
+    pane.enable_cards();
+    pane.theme = theme;
+    pane.frame(cols, rows, NOW);
+    check_clearance(&pane, state, cols, rows, theme)
+}
+
+fn check_clearance(pane: &Pane, state: &str, cols: usize, rows: usize, theme: Theme) -> Value {
+    let metrics = pane.instrument_metrics.as_ref().unwrap();
+    let placement = &pane.placed[0];
+    let png = image::load_from_memory(&placement.png).unwrap();
+    let card = metrics.cards.last().expect("last home card");
+    // Convert the actual final card's logical bottom through the encoded PNG's
+    // scale, then measure against the terminal key row's pixel origin.
+    let card_bottom = placement.row as f32 * 34.
+        + (card.top + card.height) * png.height() as f32 / metrics.height;
+    let key_top = (rows - 1) as f32 * 34.;
+    let gap = key_top - card_bottom;
+    assert!(
+        gap >= 10.,
+        "{state} {cols}x{rows} {theme:?}: key gap {gap}px"
+    );
+    if metrics.help_region.is_some() {
+        assert!((gap - 12.).abs() <= 2., "{state}: help fills the pane");
     }
-    if let Some(dir) = std::env::var_os("CSR_INSTRUMENT_PNG") {
-        let dir = PathBuf::from(dir);
-        fs::create_dir_all(&dir).unwrap();
-        write_json(&dir.join("key-gaps.json"), &json!(measurements));
-    }
+    assert!((metrics.last_card_gap_px - gap).abs() <= 0.1);
+    println!("key gap {state} {cols}x{rows} {theme:?}: {gap:.3}px");
+    json!({"state":state,"cols":cols,"rows":rows,"theme":format!("{theme:?}"),"gap_px":gap})
 }
 
 #[test]
@@ -1552,67 +1549,63 @@ fn weekly_caption_names_only_csrs_percentage_points() {
     assert_eq!(quota_caption(&data, &q), "7D · CSR — of week");
 }
 
-#[test]
-fn gauge_centres_are_even_and_positive_csr_arcs_have_a_visible_separator() {
+fn gauge_centres_are_even_and_positive_csr_arcs_have_a_visible_separator(
+    cols: usize,
+    rows: usize,
+    theme: Theme,
+) {
     let mut arcs = 0;
     let mut rows_checked = 0;
     for state in STATES {
-        for (cols, rows) in [(38, 30), (44, 30), (60, 40), (76, 67)] {
-            for theme in [Theme::Dark, Theme::Light] {
-                let (_home, paths) = state_home(state);
-                let mut pane = Pane::new(paths, &args("main", "sess-now", cols, rows));
-                pane.pixels = true;
-                pane.rings = true;
-                pane.enable_cards();
-                pane.theme = theme;
-                pane.key("v");
-                if state == "03-agents" {
-                    pane.key("i");
-                }
-                pane.frame(cols, rows, NOW);
-                let m = pane.instrument_metrics.as_ref().unwrap();
-                let gauges = &m.quota_gauges;
-                assert!(gauges.len() >= 2, "{state} {cols}: missing quota row");
-                let scale = (rows - 1) as f32 * 34. / m.height;
-                let steps: Vec<_> = gauges
-                    .windows(2)
-                    .map(|p| p[1].center.0 - p[0].center.0)
-                    .collect();
-                for step in &steps {
-                    assert!((step - steps[0]).abs() < 0.01, "{state} {cols}: {steps:?}");
-                }
-                for gauge in gauges {
-                    assert!((gauge.center.1 - gauges[0].center.1).abs() < 0.01);
-                    if let Some((rest, from, to)) = gauge.csr_segment {
-                        assert!(
-                            (to - from) * 360. >= 6. - 0.001,
-                            "{state}: sweep {}",
-                            (to - from) * 360.
-                        );
-                        assert!(from >= rest && to <= 1.);
-                        if rest > 0. {
-                            let gap_px =
-                                (from - rest) * std::f32::consts::TAU * gauge.radius * scale;
-                            assert!((gap_px - 1.).abs() < 0.01, "{state}: separator {gap_px}px");
-                        }
-                        arcs += 1;
-                    } else if gauge.code == "7D" {
-                        assert!(m.csr_cost.share.is_none_or(|v| v <= 0.));
-                    }
-                }
-                let token = theme.tokens();
-                // Distinct hue: CSR is magenta (R>B>G), quota usage is blue (B>R).
+        let (_home, paths) = state_home(state);
+        let mut pane = Pane::new(paths, &args("main", "sess-now", cols, rows));
+        pane.pixels = true;
+        pane.rings = true;
+        pane.enable_cards();
+        pane.theme = theme;
+        pane.key("v");
+        if state == "03-agents" {
+            pane.key("i");
+        }
+        pane.frame(cols, rows, NOW);
+        let m = pane.instrument_metrics.as_ref().unwrap();
+        let gauges = &m.quota_gauges;
+        assert!(gauges.len() >= 2, "{state} {cols}: missing quota row");
+        let scale = (rows - 1) as f32 * 34. / m.height;
+        let steps: Vec<_> = gauges
+            .windows(2)
+            .map(|p| p[1].center.0 - p[0].center.0)
+            .collect();
+        for step in &steps {
+            assert!((step - steps[0]).abs() < 0.01, "{state} {cols}: {steps:?}");
+        }
+        for gauge in gauges {
+            assert!((gauge.center.1 - gauges[0].center.1).abs() < 0.01);
+            if let Some((rest, from, to)) = gauge.csr_segment {
                 assert!(
-                    token.csr_share[0] > token.csr_share[2]
-                        && token.csr_share[2] > token.csr_share[1]
+                    (to - from) * 360. >= 6. - 0.001,
+                    "{state}: sweep {}",
+                    (to - from) * 360.
                 );
-                assert!(token.sky[2] > token.sky[0]);
-                rows_checked += 1;
+                assert!(from >= rest && to <= 1.);
+                if rest > 0. {
+                    let gap_px = (from - rest) * std::f32::consts::TAU * gauge.radius * scale;
+                    assert!((gap_px - 1.).abs() < 0.01, "{state}: separator {gap_px}px");
+                }
+                arcs += 1;
+            } else if gauge.code == "7D" {
+                assert!(m.csr_cost.share.is_none_or(|v| v <= 0.));
             }
         }
+        let token = theme.tokens();
+        // Distinct hue: CSR is magenta (R>B>G), quota usage is blue (B>R).
+        assert!(token.csr_share[0] > token.csr_share[2] && token.csr_share[2] > token.csr_share[1]);
+        assert!(token.sky[2] > token.sky[0]);
+        rows_checked += 1;
     }
-    assert_eq!(rows_checked, STATES.len() * 8);
-    assert!(arcs >= 56);
+    assert_eq!(rows_checked, STATES.len());
+    // Each of the eight size/theme shards contributes at least seven of the 56 arcs.
+    assert!(arcs >= 7, "only {arcs} arcs at {cols}x{rows} {theme:?}");
 }
 
 #[test]

@@ -135,6 +135,7 @@ pub(super) fn quantize_ages(b: &mut BridgeSnapshot, now: f64) {
         .iter_mut()
         .filter_map(|n| n.gauge.as_mut())
         .chain(b.card.weekly.iter_mut().flatten())
+        .chain(b.card.gemini_five_hour.as_mut())
     {
         g.resets_at = g.reset_units(now).map(|(n, unit)| (n * unit) as f64);
         g.age_seconds = match g.age_seconds {
@@ -181,6 +182,7 @@ pub(super) fn deadlines(b: &BridgeSnapshot, context_at: Option<f64>, now: f64, d
         .iter()
         .filter_map(|n| n.gauge)
         .chain(b.card.weekly.into_iter().flatten())
+        .chain(b.card.gemini_five_hour)
     {
         if let (Some(reset), Some((n, unit))) = (g.resets_at, g.reset_units(now)) {
             due.push((reset - (n * unit) as f64 + 0.01).max(now + crate::companion::gate::PROBE));
@@ -254,11 +256,20 @@ fn api_row(b: &BridgeSnapshot, h: f32) -> Option<crate::companion::bridge_view::
 }
 
 pub(super) fn height(b: &BridgeSnapshot) -> f32 {
+    let goal = if b.room.is_some() {
+        theme::row_caption_line()
+    } else {
+        0.
+    };
     if compact(b) {
-        return COMPACT_TOP + home_meters::roomy_height(None) + COMPACT_GAP + compact_state_h(b);
+        return COMPACT_TOP
+            + home_meters::roomy_height(None)
+            + COMPACT_GAP
+            + compact_state_h(b)
+            + goal;
     }
     let meters = home_meters::min_height(None);
-    node_bottom(b) + 10. + meters + 8. + list_height(b) + 28.
+    node_bottom(b) + 10. + meters + 8. + list_height(b) + 28. + goal
 }
 
 pub(super) fn color(lane: BridgeLane, t: &Tokens) -> Rgba {
@@ -299,11 +310,12 @@ pub(crate) fn row_origin(b: &BridgeSnapshot, row: &BridgeRow) -> Option<usize> {
 }
 
 pub(super) fn node_subline(
+    b: &BridgeSnapshot,
     n: &BridgeNode,
     is_last: bool,
-    folded_nodes: usize,
     bridge: bool,
 ) -> String {
+    let folded_nodes = b.card.folded_nodes;
     let fold = n
         .fold_words()
         .or_else(|| (is_last && folded_nodes > 0).then(|| format!("+{folded_nodes} more")));
@@ -316,7 +328,13 @@ pub(super) fn node_subline(
         (Some(role), Some(f)) => format!("{role} · {f}"),
         (Some(role), None) => role.to_owned(),
         (None, Some(f)) => f,
-        (None, None) if n.is_self => "this session".to_owned(),
+        (None, None) if n.is_self => {
+            if b.team.iter().any(|member| member.is_lead() && !member.you) {
+                "viewed session".to_owned()
+            } else {
+                "this session".to_owned()
+            }
+        }
         (None, None) => String::new(),
     }
 }
@@ -408,11 +426,7 @@ pub(super) fn node_lines(b: &BridgeSnapshot, now: f64, bridge: bool) -> Vec<Stri
     let mut lines = Vec::new();
     let total = b.card.nodes.len();
     for (index, n) in b.card.nodes.iter().enumerate() {
-        let sub = children::with_count(
-            b,
-            n,
-            node_subline(n, index + 1 == total, b.card.folded_nodes, bridge),
-        );
+        let sub = children::with_count(b, n, node_subline(b, n, index + 1 == total, bridge));
         let title = if n.name.is_empty() {
             n.harness.as_str()
         } else {
@@ -464,9 +478,10 @@ pub(super) fn text_rows(
 
 fn text_rows_with(b: &BridgeSnapshot, cols: usize, now: f64, api: bool) -> Vec<String> {
     let api = b.card.api.filter(|_| api);
-    let mut lines: Vec<String> = home_meters::text_lines(b.card.weekly, api, now);
+    let mut lines: Vec<String> = home_meters::text_lines(b.card.weekly, b.card.gemini(), api, now);
     if compact(b) {
         lines.push(state_words(b));
+        lines.extend(super::goals::summary(b));
         return lines
             .into_iter()
             .flat_map(|l| super::text::wrap(&l, cols.max(1), 1000))
@@ -488,6 +503,7 @@ fn text_rows_with(b: &BridgeSnapshot, cols: usize, now: f64, api: bool) -> Vec<S
                 lines.push(r.headline.to_owned());
             }
         }
+        lines.extend(super::goals::summary(b));
         if (b.card.first_waiting().is_some() || !b.card.recent.is_empty())
             && b.card.folded_updates > 0
         {
@@ -513,10 +529,16 @@ pub(crate) fn home_text_hits(
     cols: usize,
     lines: &[String],
 ) -> Vec<(usize, usize)> {
-    if compact(b) || !b.enabled {
-        return Vec::new();
-    }
     let mut hits = Vec::new();
+    if let Some(summary) = super::goals::summary(b) {
+        let wrapped = super::text::wrap(&summary, cols.max(1), 1000);
+        if let Some(start) = lines.windows(wrapped.len()).position(|w| w == wrapped) {
+            hits.extend((start..start + wrapped.len()).map(|r| (r, b.rows.len() + b.turns.len())));
+        }
+    }
+    if compact(b) || !b.enabled {
+        return hits;
+    }
     for &index in b.card.first_waiting().iter().chain(&b.card.recent) {
         let Some(row) = b.rows.get(index) else {
             continue;
@@ -582,6 +604,26 @@ pub(super) fn draw_nodes(
         } else {
             n.name.as_str()
         };
+        let unique;
+        let raw_name = if super::instrument::material()
+            && b.card
+                .nodes
+                .iter()
+                .filter(|other| other.name == n.name)
+                .count()
+                > 1
+            && !n.sessions.is_empty()
+        {
+            let id = &n.sessions[0];
+            let suffix = id
+                .chars()
+                .skip(id.chars().count().saturating_sub(4))
+                .collect::<String>();
+            unique = format!("{} · {}", raw_name, suffix);
+            unique.as_str()
+        } else {
+            raw_name
+        };
         let mut next_y = cy + 36.;
         let st = if f.width(raw_name, name_bold) <= max_text {
             name_bold
@@ -624,11 +666,7 @@ pub(super) fn draw_nodes(
             );
             next_y += 17.;
         }
-        let sub = children::with_count(
-            b,
-            n,
-            node_subline(n, i + 1 == total, b.card.folded_nodes, false),
-        );
+        let sub = children::with_count(b, n, node_subline(b, n, i + 1 == total, false));
         if !sub.is_empty() {
             canvas.text(
                 f,
@@ -718,15 +756,44 @@ pub(super) fn draw(
     let body_st = sans(theme::row_body_size(), t.medium);
     let cap_st = sans(theme::row_caption_size(), t.medium);
     let cap_reg = sans(theme::row_caption_size(), t.regular);
+    // On Journal Home the native goal selector owns both the status and the hit target.
+    let journal_home = canvas.heading_runs.is_some();
+    let goal = if journal_home {
+        None
+    } else {
+        super::goals::summary(b)
+    };
+    let goal_h = if goal.is_some() {
+        theme::row_caption_line()
+    } else {
+        0.
+    };
+    let draw_goal = |canvas: &mut Canvas, hits: &mut Vec<_>| {
+        let Some(line) = &goal else { return };
+        let base = y + h - P - if compact(b) { 0. } else { goal_h };
+        single(
+            canvas,
+            f,
+            line,
+            IX,
+            base,
+            IW,
+            theme::row_caption_size(),
+            t.ink,
+            t,
+        );
+        hits.push((ObsCard::Bridge, b.rows.len() + b.turns.len(), base - 6.));
+    };
 
     if compact(b) {
-        let state_h = compact_state_h(b);
+        let state_h = compact_state_h(b) + goal_h;
         let avail_meters =
             (h - COMPACT_TOP - COMPACT_GAP - state_h).max(home_meters::roomy_height(None));
         let drawn = home_meters::draw(
             canvas,
             f,
             b.card.weekly,
+            b.card.gemini(),
             api_row(b, h),
             now,
             [IX, y + COMPACT_TOP, IW, avail_meters],
@@ -734,9 +801,14 @@ pub(super) fn draw(
         );
         let div_y = (y + COMPACT_TOP + drawn + COMPACT_GAP).min(y + h - state_h);
         canvas.line(IX, div_y, IX + IW, div_y, 1., t.track);
-        let state = state_words(b);
+        let state = if journal_home && b.enabled && b.action_notice.is_none() {
+            "Bridge on  ·  No other agents in this repo".to_owned()
+        } else {
+            state_words(b)
+        };
         let base = div_y + S2 + f.cap(body_st) + 2.;
         draw_state_lines(canvas, f, &state, base, body_st, t);
+        draw_goal(canvas, hits);
         return;
     }
 
@@ -788,6 +860,7 @@ pub(super) fn draw(
         canvas,
         f,
         b.card.weekly,
+        b.card.gemini(),
         api_row(b, h),
         now,
         [IX, meter_y + 8., IW, home_meters::min_height(None) + extra],
@@ -898,6 +971,7 @@ pub(super) fn draw(
         let state = state_words(b);
         draw_state_lines(canvas, f, &state, at + f.cap(body_st) + 6., body_st, t);
     }
+    draw_goal(canvas, hits);
 }
 
 fn draw_state_lines(canvas: &mut Canvas, f: &Fonts, state: &str, base: f32, st: St, t: &Tokens) {
