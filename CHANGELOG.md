@@ -44,6 +44,7 @@ Known limits: a host that starts the server outside your project, for example in
 - With a very large history and a busy disk, the memory for a prompt can come too late. The prompt then goes out without it. In a test on a 63 GB store, 90 real prompts were sent to each version: one was late with 10.1.6 and four with 10.1.5, too few to tell the versions apart. With the store pushed out of memory before every prompt, 85 of 90 were late with both. In daily use on that Mac with test builds of this release, 28 of 238 prompts on December 26 and 27 went out without it.
 - A Codex session that is still growing is read again in full every 30 minutes, as in 10.1.5. For one session of 697 MB that was more than 1 GB of disk reads each time. Only changed rows are written now; 10.1.5 wrote the whole session again.
 - After upgrading, Codex asks again for approval of the changed hooks. Open `/hooks` in Codex to approve them.
+- The opening recap can be missing from a session that starts within seconds of an install or upgrade. In one check on a Mac, seven agy sessions were started: the first, 8 seconds after the install, had no recap, and the other six had it.
 
 ### Import
 

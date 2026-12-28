@@ -41,6 +41,7 @@ Known limits: a host that starts the server outside your project, for example in
 - With a very large history and a busy disk, the memory for a prompt can come too late. The prompt then goes out without it. In a test on a 63 GB store, 90 real prompts were sent to each version: one was late with 10.1.6 and four with 10.1.5, too few to tell the versions apart. With the store pushed out of memory before every prompt, 85 of 90 were late with both. In daily use on that Mac with test builds of this release, 28 of 238 prompts on December 26 and 27 went out without it.
 - A Codex session that is still growing is read again in full every 30 minutes, as in 10.1.5. For one session of 697 MB that was more than 1 GB of disk reads each time. Only changed rows are written now; 10.1.5 wrote the whole session again.
 - After upgrading, Codex asks again for approval of the changed hooks. Open `/hooks` in Codex to approve them.
+- The opening recap can be missing from a session that starts within seconds of an install or upgrade. In one check on a Mac, seven agy sessions were started: the first, 8 seconds after the install, had no recap, and the other six had it.
 
 ### Import
 
@@ -119,6 +120,7 @@ Known limits: a host that starts the server outside your project, for example in
 - **First hours after upgrade.** Expect extra disk reads from indexes, message parts and old proof links.
 - **Less repeated work.** Codex imports keep unchanged rows on append, index rebuilds limit how many run at once, hooks skip expensive stages after their deadline, and the companion pane reuses its readings within a refresh.
 - **Less repeated background disk reading.** On a large store the daemon went through all of your history again and again: to choose the next conversation to process, to look for old transcripts, and to fill counts in `csr-engine status`. It now keeps its place and reads what is new. The full counts run once a week. `csr-engine status --deep` still measures everything.
+- **The panel opens faster in a project whose history was rewritten.** When one commit in its records no longer existed, the panel asked Git for every commit in a process of its own: 268 of them, about two seconds, in our own project. It now skips the missing one and asks once.
 - **An open panel writes less to disk.** For each picture of a busy Bridge room, SQLite sorted on disk, about 21 MB a time in our busiest room. It now sorts in memory.
 - **Only the lead can start work, also on a busy machine.** If git took longer than 150 ms, Self-Reflect skipped the check for who leads the room. It now waits up to 5 seconds, and refuses if git still has no answer.
 - **Growing sessions.** Codex subagents and other growing sessions recheck changed messages and their dependent records. The background service builds indexes one at a time during idle periods, or between imports if the computer stays busy for six hours, at least a minute apart. Restarting the service preserves the wait and completed work.
